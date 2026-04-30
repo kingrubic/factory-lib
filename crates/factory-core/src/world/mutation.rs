@@ -3089,6 +3089,32 @@ impl<'a> SegmentMutation<'a> {
         let mut result = CommitResult::default();
         let mut failures = Vec::new();
         let segment = self.segment;
+
+        // Coarse decompile hook (closes #74): any queued mutation on a
+        // compiled segment decompiles before applying. The compiled snapshot
+        // captures the segment's topology and external-I/O attribution;
+        // queued mutations (add/remove factory/belt/router/storage, recipe
+        // changes, edge reconnections, power-graph changes) can invalidate
+        // any of these. We don't try to be precise about which kinds matter
+        // — recompiling on the next compile() call is cheap relative to
+        // running with a stale snapshot.
+        //
+        // NB: this hook does NOT cover the "Immediate ..." methods on
+        // `SegmentMutation` (storage_set_slot, factory_buffer_push,
+        // set_station_coords, etc.). Those operate outside the queue. They
+        // are *intentionally* exempt — the post-shore-up `run_compiled`
+        // reads storage contents and slot-limit configs fresh every tick
+        // (`can_accept` / `take_items_of_type` see the user's edits
+        // immediately), and never touches factory connection-buffer
+        // contents or station-slot state at all. So an immediate-op edit
+        // either flows through the next compiled tick correctly, or
+        // triggers a runtime decompile via `SourceInputDepleted` /
+        // `ExitOutputBlocked` if it broke a recipe assumption. Net
+        // inventory is preserved either way.
+        if !self.pending.is_empty() && segment.is_compiled() {
+            segment.decompile(super::compiled_state::DecompileReason::TopologyChanged);
+        }
+
         let ops = categorize_operations(self.pending);
         let mut routers_to_wake: Vec<RouterId> = Vec::new();
         let mut factories_to_wake: Vec<FactoryId> = Vec::new();

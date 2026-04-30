@@ -4,9 +4,9 @@
 //! intermediate factory execution while preserving externally observable behavior.
 //! Internal state is frozen; only external I/O and power side-effects are simulated.
 
-use std::collections::HashMap;
+use std::collections::BTreeMap;
 
-use factory_types::{FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
+use factory_types::{FactoryId, ItemType, PowerNetworkId, StorageId, Ticks};
 
 /// External connection from a factory output to storage.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -30,24 +30,19 @@ pub struct ExternalInput {
     pub quantity: u16,
 }
 
-/// Snapshot of router state for restoration on decompile.
-///
-/// Captures the round-robin indices that determine deterministic routing behavior.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct RouterStateSnapshot {
-    /// Round-robin index for input selection.
-    pub input_rr_index: usize,
-    /// Round-robin index for output selection.
-    pub output_rr_index: usize,
-}
-
 /// State captured when a segment is compiled for optimized execution.
 ///
 /// During compiled execution:
-/// - **Executed factories**: Sources, exits, power generators, and any factory with external I/O
-/// - **Intermediate factories**: Completely skipped (frozen state)
-/// - **Routers/belts**: Not executed; state frozen and restored on decompile
-/// - **Power scaling**: Uniform (same as interpreted mode)
+/// - **Executed factories**: Sources, exits, power generators (one tick of
+///   advancement per tick, exactly as interpreted mode does).
+/// - **Intermediate factories / routers / belts**: Skipped entirely. Their
+///   state is preserved across compiled execution untouched.
+/// - **Power scaling**: Uniform — any brownout decompiles atomically.
+///
+/// `decompile()` does not restore factory or router state from snapshots:
+/// `run_compiled` keeps phase progression bit-exact with interpreted mode and
+/// updates lazy-compute accounting per executed factory each tick, so the
+/// post-decompile state is already a valid interpreted resume point.
 #[derive(Debug, Clone)]
 pub struct CompiledSegmentState {
     /// Power network ID (all factories must be on the same network).
@@ -61,35 +56,35 @@ pub struct CompiledSegmentState {
     pub exit_factories: Vec<FactoryId>,
 
     /// All factories that execute during compiled mode.
-    /// Includes sources, exits, power generators, and any factory with external I/O.
+    /// Includes sources, exits, and power generators. Sorted by `FactoryId.idx()`
+    /// for deterministic iteration in `run_compiled` and cache-friendly access
+    /// to parallel SoA arrays in `factory_arrays`.
     pub executed_factories: Vec<FactoryId>,
 
-    /// Factories that are skipped during compiled execution.
-    /// Their state is frozen and restored on decompile.
+    /// Factories that are skipped during compiled execution. Their state is
+    /// preserved untouched.
     pub intermediate_factories: Vec<FactoryId>,
 
     /// Tick at which compilation occurred.
     pub compilation_tick: Ticks,
 
-    /// Snapshot of ALL factory `remaining_ticks_in_cycle` for decompile restoration.
-    /// Keyed by FactoryId for O(1) lookup.
-    pub factory_phases: HashMap<FactoryId, u16>,
-
-    /// Router state snapshot for deterministic routing restoration.
-    /// Captures round-robin indices at compile time.
-    pub router_state: HashMap<RouterId, RouterStateSnapshot>,
-
-    /// Cumulative power delivered at compile time.
-    /// Used for phase restoration when power fluctuates during compiled execution.
-    pub power_delivered_at_compile: u64,
-
     /// External outputs: factory outputs that connect directly to storage.
-    /// Keyed by FactoryId, contains list of external outputs.
-    pub external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
+    /// Keyed by FactoryId, contains list of external outputs. `BTreeMap` to
+    /// make ordered iteration the type-level default — `run_compiled` only
+    /// looks these up by key, but anything that iterates (sanity checks,
+    /// debug output) gets a deterministic order across processes.
+    ///
+    /// TODO(#99): once a profile flags compiled-mode tick cost, flatten
+    /// alongside `executed_factories` into parallel SoA arrays
+    /// (offsets + flat `Vec<ExternalOutput>`) so `run_compiled` can walk
+    /// in lockstep without per-FactoryId map lookups.
+    pub external_outputs: BTreeMap<FactoryId, Vec<ExternalOutput>>,
 
     /// External inputs: factory inputs that connect directly from storage.
-    /// Keyed by FactoryId, contains list of external inputs.
-    pub external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
+    /// Keyed by FactoryId, contains list of external inputs. `BTreeMap` for
+    /// the same reason as `external_outputs`. TODO(#99): see note on
+    /// `external_outputs` — same SoA-flattening opportunity.
+    pub external_inputs: BTreeMap<FactoryId, Vec<ExternalInput>>,
 }
 
 impl CompiledSegmentState {
@@ -210,11 +205,8 @@ mod tests {
             executed_factories: vec![FactoryId::new(0), FactoryId::new(2)],
             intermediate_factories: vec![FactoryId::new(1)],
             compilation_tick: 100,
-            factory_phases: HashMap::new(),
-            router_state: HashMap::new(),
-            power_delivered_at_compile: 0,
-            external_outputs: HashMap::new(),
-            external_inputs: HashMap::new(),
+            external_outputs: BTreeMap::new(),
+            external_inputs: BTreeMap::new(),
         };
 
         assert!(state.is_source(FactoryId::new(0)));

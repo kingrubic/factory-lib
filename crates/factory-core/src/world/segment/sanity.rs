@@ -3,6 +3,9 @@
 //! Contains debug-only invariant checking methods gated behind
 //! the `sanity-check` feature flag.
 
+#[cfg(feature = "sanity-check")]
+use std::collections::HashSet;
+
 use crate::logistics::SlotLimitConfigRegistry;
 
 use super::Segment;
@@ -150,6 +153,93 @@ impl Segment {
             self.belt_io_topology_cache.len(),
             self.belts.len()
         );
+
+        // 11. Compiled-state coherence
+        if let Some(compiled) = self.compiled_state.as_ref() {
+            let n_factories = self.factory_arrays.len();
+            let n_storages = self.storages.len();
+
+            // 11a. All factory IDs in classification vectors are in bounds
+            let all_factory_ids = compiled
+                .source_factories
+                .iter()
+                .chain(compiled.exit_factories.iter())
+                .chain(compiled.executed_factories.iter())
+                .chain(compiled.intermediate_factories.iter());
+            for &fid in all_factory_ids {
+                debug_assert!(
+                    fid.idx() < n_factories,
+                    "compiled_state references factory {} but segment has only {} factories",
+                    fid.idx(),
+                    n_factories
+                );
+            }
+
+            // 11b. executed_factories and intermediate_factories partition the
+            //      factory set: disjoint AND together cover every factory
+            //      slot (alive or tombstoned — neither vector should reference
+            //      a tombstoned factory because compile() rejects those, but
+            //      we don't differentiate here for simplicity).
+            let executed: HashSet<_> = compiled.executed_factories.iter().copied().collect();
+            let intermediate: HashSet<_> =
+                compiled.intermediate_factories.iter().copied().collect();
+            debug_assert!(
+                executed.is_disjoint(&intermediate),
+                "compiled_state: executed and intermediate factory sets overlap"
+            );
+            debug_assert_eq!(
+                executed.len() + intermediate.len(),
+                n_factories,
+                "compiled_state: executed ({}) + intermediate ({}) factories \
+                 don't cover all {} factory slots",
+                executed.len(),
+                intermediate.len(),
+                n_factories
+            );
+
+            // 11c. Recorded power_network_id matches every powered factory's network
+            if let Some(network_id) = compiled.power_network_id {
+                for fid_idx in 0..n_factories {
+                    let fid = factory_types::FactoryId::new(fid_idx as u16);
+                    if let Some(config) = self.factory_arrays.config(fid)
+                        && let Some(actual) = config.network_id
+                    {
+                        debug_assert_eq!(
+                            actual, network_id,
+                            "compiled_state.power_network_id={:?} but factory {:?} \
+                             is on network {:?}",
+                            network_id, fid, actual
+                        );
+                    }
+                }
+            }
+
+            // 11d. external_outputs / external_inputs reference in-bounds storages
+            for (&fid, outputs) in &compiled.external_outputs {
+                for output in outputs {
+                    debug_assert!(
+                        output.storage.idx() < n_storages,
+                        "compiled_state.external_outputs[{:?}] references storage {} \
+                         but segment has only {} storages",
+                        fid,
+                        output.storage.idx(),
+                        n_storages
+                    );
+                }
+            }
+            for (&fid, inputs) in &compiled.external_inputs {
+                for input in inputs {
+                    debug_assert!(
+                        input.storage.idx() < n_storages,
+                        "compiled_state.external_inputs[{:?}] references storage {} \
+                         but segment has only {} storages",
+                        fid,
+                        input.storage.idx(),
+                        n_storages
+                    );
+                }
+            }
+        }
     }
 
     /// No-op when sanity-check feature is disabled.

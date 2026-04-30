@@ -17,6 +17,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Wire-ABA Validation](docs/claude/wire-aba-validation.md) — apply-time wire-ref validation, cascade + remap of pending refs, error taxonomy, pending-ref contract
 - [Storage Strategies](docs/claude/storage-strategies.md) — per-entity inventory of containers (SoA, DenseMap, BTreeMap, etc.) and the DenseMap+monotonic anti-pattern
 - [Scope Boundaries](docs/claude/scope-boundaries.md) — what this library does and does not do (sim only, not renderer)
+- [Compiled Mode](docs/claude/compiled-mode.md) — when a balanced segment skips intermediates: rules, decompile triggers, conservation contract, frozen-vs-stepped table
 
 ## Build and Test Commands
 

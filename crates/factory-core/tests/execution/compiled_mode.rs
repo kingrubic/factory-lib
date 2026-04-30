@@ -450,7 +450,7 @@ fn factory_classification() {
     assert_eq!(state.power_network_id, Some(network_id.local));
 }
 
-/// Tests that compilation captures factory state.
+/// Tests that compilation captures the metadata needed for run_compiled.
 #[test]
 fn compilation_captures_factory_state() {
     let config = StackSizeConfig::default();
@@ -498,10 +498,10 @@ fn compilation_captures_factory_state() {
         .compiled_state()
         .expect("Should have compiled state");
 
-    // Factory phases should be captured
+    // Executed-factory classification should be populated for non-empty segments.
     assert!(
-        !state.factory_phases.is_empty(),
-        "Should capture factory phases"
+        !state.executed_factories.is_empty(),
+        "should classify at least one factory as executed"
     );
 
     // Compilation tick should be recorded
@@ -942,5 +942,502 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
         compiled.current_tick(),
         "Tick counters should match after {} ticks",
         prime_ticks + test_ticks
+    );
+}
+
+// =============================================================================
+// Post-shore-up correctness tests:
+//   * source-input drain (A1)
+//   * brownout decompile (A2 / #59)
+//   * mutation-driven decompile (A3 / #74)
+//   * exit-output blocked pre-check (B1)
+//   * mixed external+internal I/O rejection (B1a)
+//   * multi-storage attribution (B1b)
+//   * net-inventory conservation across compile/decompile
+// =============================================================================
+
+const FUEL_TYPE: ItemType = 7;
+const FOO: ItemType = 11;
+const BAR: ItemType = 12;
+
+/// Bundle of universe + power node + slot-limit registry used by every test
+/// in this module. Centralising it removes the 15-line copy-paste at the top
+/// of each test and the awkward `let __w = world;` rebind (which only existed
+/// because of an old borrow-checker workaround that's no longer necessary —
+/// `WorldId` is `Copy`).
+struct TestSetup {
+    universe: Universe,
+    world: factory_types::WorldId,
+    power_node: factory_types::PowerNodeRef,
+    network: factory_types::PowerNetworkRef,
+    config: StackSizeConfig,
+    registry: SlotLimitConfigRegistry,
+    cfg: factory_types::SlotLimitConfigId,
+}
+
+fn make_test_setup() -> TestSetup {
+    let config = StackSizeConfig::default();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let power_node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    let network = universe
+        .network_for_node(power_node)
+        .expect("power node should have network");
+    TestSetup {
+        universe,
+        world,
+        power_node,
+        network,
+        config,
+        registry,
+        cfg,
+    }
+}
+
+/// Drive a power network through one no-consumer/no-producer update so its
+/// per-tick satisfaction snapshot is initialised.
+fn prime_network(universe: &mut Universe, network_id: factory_types::PowerNetworkRef) {
+    universe
+        .world_mut(network_id.world)
+        .unwrap()
+        .power_network_mut(network_id)
+        .expect("network should exist")
+        .update(0, &[]);
+}
+
+/// Run a single tick on `segment` against the given network at `satisfaction`.
+fn tick_with_sat(segment: &mut factory_core::world::Segment, setup: &TestSetup, satisfaction: u64) {
+    segment.set_network_satisfactions(&[satisfaction]);
+    let net = setup
+        .universe
+        .world(setup.network.world)
+        .and_then(|w| w.power_network(setup.network))
+        .unwrap();
+    segment.prepare_sync_bitmaps();
+    segment.run(&[net], &setup.config, &setup.registry);
+}
+
+/// Run `n` ticks at full satisfaction.
+fn tick_n(segment: &mut factory_core::world::Segment, setup: &TestSetup, n: usize) {
+    for _ in 0..n {
+        tick_with_sat(segment, setup, 1024);
+    }
+}
+
+/// Brownout (satisfaction below 100% but above 0) must trigger decompile.
+/// Closes #59: previously, partial satisfaction silently advanced at full speed.
+#[test]
+fn decompile_on_brownout() {
+    let mut s = make_test_setup();
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .factory(
+            FactoryBuilder::sink(vec![(PRODUCT, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_consumer(s.power_node, FACTORY_ENERGY_PER_TICK),
+        )
+        .connect_factories(0, 0, 1, 0)
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    prime_network(&mut s.universe, s.network);
+    tick_n(&mut segment, &s, 15);
+
+    assert!(segment.compile().is_ok());
+    assert!(segment.is_compiled());
+
+    // 50% satisfaction is strictly less than full → must decompile under the
+    // 'any brownout' rule.
+    tick_with_sat(&mut segment, &s, 512);
+
+    assert!(
+        !segment.is_compiled(),
+        "brownout (sat=512) must decompile under the 'any brownout' rule"
+    );
+}
+
+/// `ExitOutputBlocked` fires when the pre-push check spots a blocked
+/// external storage on an exit path, before the actual push is attempted.
+///
+/// Uses a 1-slot storage prefilled with a *different* item type to engineer
+/// the block: stack-limit configs in tests use `unlimited`, so we can't fill
+/// a slot to its limit, but a single slot holding the wrong item type rejects
+/// any push of a different type.
+#[test]
+fn decompile_on_exit_output_blocked() {
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::{
+        BuilderBeltEndpointRef, BuilderPendingEdgeSpec, StorageSpec,
+    };
+
+    let mut s = make_test_setup();
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    // 1-slot storage already holding a different item type. Any PRODUCT push
+    // can neither merge nor place — pre-push check returns false.
+    {
+        let mut mutation = segment.begin_mutation();
+        let storage_id = mutation.add_storage(StorageSpec::with_contents(
+            1,
+            s.cfg,
+            vec![Stack::new(BAR, 1)],
+        ));
+        let _belt = mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::factory(FactoryId::new(0), 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage_id),
+            belt_length: 128,
+            belt_speed: 128,
+        });
+        mutation.commit(&s.registry).expect("commit failed");
+    }
+
+    prime_network(&mut s.universe, s.network);
+
+    let result = segment.compile();
+    assert!(
+        result.is_ok(),
+        "should compile even with a blocked exit storage: {:?}",
+        result
+    );
+
+    // Run until the source factory completes a cycle and tries to push.
+    for _ in 0..(PROCESSOR_CYCLE_TICKS as usize + 2) {
+        if !segment.is_compiled() {
+            break;
+        }
+        tick_with_sat(&mut segment, &s, 1024);
+    }
+
+    assert!(
+        !segment.is_compiled(),
+        "compiled mode should decompile when the exit storage is blocked"
+    );
+}
+
+/// Unit-level coverage for the `Storage::take_items_of_type` primitive that
+/// `run_compiled` uses for the source-input drain.
+///
+/// We can't easily exercise the full `SourceInputDepleted` decompile path in
+/// an end-to-end test because the throughput validator rejects "factory
+/// consuming from a prefilled storage with no upstream factory" segments
+/// (storage has no production rate the validator recognises). The runtime
+/// drain check is the load-bearing piece and is verified here directly.
+#[test]
+fn storage_take_items_of_type_returns_false_when_short() {
+    use factory_core::logistics::{SlotLimitConfig, Stack, Storage};
+    let mut registry = SlotLimitConfigRegistry::new();
+    let cfg = registry.add(SlotLimitConfig::unlimited());
+
+    // Storage with 3 FUEL_TYPE.
+    let mut storage = Storage::with_contents(100, cfg, vec![Stack::new(FUEL_TYPE, 3)]);
+
+    // Asking for less than available: succeeds, drains exactly the requested amount.
+    assert!(storage.take_items_of_type(FUEL_TYPE, 2));
+    assert_eq!(storage.item_count(FUEL_TYPE), 1);
+
+    // Asking for more than available: fails, leaves storage unchanged.
+    assert!(!storage.take_items_of_type(FUEL_TYPE, 5));
+    assert_eq!(storage.item_count(FUEL_TYPE), 1);
+
+    // Different item type: also fails atomically.
+    assert!(!storage.take_items_of_type(PRODUCT, 1));
+    assert_eq!(storage.item_count(FUEL_TYPE), 1);
+
+    // Drain to exact zero.
+    assert!(storage.take_items_of_type(FUEL_TYPE, 1));
+    assert_eq!(storage.item_count(FUEL_TYPE), 0);
+}
+
+/// Any non-empty mutation on a compiled segment must auto-decompile before
+/// the change is applied (closes #74), and the post-decompile segment must
+/// stay tickable: factories must continue to advance phases / complete
+/// cycles, and the new entity from the mutation must be present.
+#[test]
+fn mutation_decompiles_compiled_segment() {
+    use factory_core::world::mutation::StorageSpec;
+
+    let mut s = make_test_setup();
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .storage(1000, s.cfg)
+        .connect_factory_to_storage(0, 0)
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    prime_network(&mut s.universe, s.network);
+
+    // Run interpreted to prime, then compile, then run a few compiled ticks
+    // so we have non-trivial state that decompile must preserve.
+    tick_n(&mut segment, &s, 10);
+    assert!(segment.compile().is_ok());
+    assert!(segment.is_compiled());
+    tick_n(&mut segment, &s, 5);
+
+    let storage_count_pre_mutation = segment.storage_count();
+    let inventory_pre_mutation: u32 = segment
+        .storages()
+        .iter()
+        .map(|st| st.total_item_count())
+        .sum();
+    let tick_pre_mutation = segment.current_tick();
+
+    // Apply a mutation: add a fresh standalone storage. This must auto-
+    // decompile (#74) before the storage is added.
+    {
+        let mut mutation = segment.begin_mutation();
+        let _new_storage = mutation.add_storage(StorageSpec::new(100, s.cfg));
+        mutation.commit(&s.registry).expect("commit should succeed");
+    }
+
+    // Decompiled.
+    assert!(
+        !segment.is_compiled(),
+        "any non-empty mutation must auto-decompile"
+    );
+
+    // The new storage really did land.
+    assert_eq!(
+        segment.storage_count(),
+        storage_count_pre_mutation + 1,
+        "mutation should have added one storage despite the auto-decompile"
+    );
+
+    // Inventory hasn't been clobbered by the decompile path (the new storage
+    // starts empty so totals don't change).
+    let inventory_post_mutation: u32 = segment
+        .storages()
+        .iter()
+        .map(|s| s.total_item_count())
+        .sum();
+    assert_eq!(
+        inventory_post_mutation, inventory_pre_mutation,
+        "decompile must preserve existing inventory"
+    );
+
+    // Ticking after decompile actually advances the simulation.
+    tick_n(&mut segment, &s, PROCESSOR_CYCLE_TICKS as usize + 1);
+    assert!(
+        segment.current_tick() > tick_pre_mutation,
+        "tick counter must advance under interpreted mode after decompile"
+    );
+    let inventory_after_running: u32 = segment
+        .storages()
+        .iter()
+        .map(|s| s.total_item_count())
+        .sum();
+    assert!(
+        inventory_after_running > inventory_pre_mutation,
+        "factory must continue completing cycles after decompile (inventory \
+         pre={inventory_pre_mutation}, post-tick={inventory_after_running})"
+    );
+}
+
+/// An empty (no-op) mutation must NOT decompile — there's nothing to invalidate.
+#[test]
+fn empty_mutation_does_not_decompile() {
+    let s = make_test_setup();
+    let mut segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS))
+        .build();
+
+    assert!(segment.compile().is_ok());
+    assert!(segment.is_compiled());
+
+    let mutation = segment.begin_mutation();
+    mutation
+        .commit(&s.registry)
+        .expect("empty commit should succeed");
+
+    assert!(
+        segment.is_compiled(),
+        "empty commits must leave compiled state intact"
+    );
+}
+
+/// Mixed external+internal I/O on the same side of an executed factory is
+/// rejected at compile time: recipe-quantity attribution is otherwise
+/// under-determined (closes B1a).
+#[test]
+fn mixed_external_internal_io_rejected() {
+    let mut s = make_test_setup();
+
+    // Factory A (source: produces FOO, no inputs).
+    // Factory B (sink: consumes FOO and BAR, no outputs) — mixed inputs:
+    //   slot 0 is fed by A (internal), slot 1 is fed by Storage (external).
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::source(FOO, 1, PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .factory(
+            FactoryBuilder::sink(vec![(FOO, 1), (BAR, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_consumer(s.power_node, FACTORY_ENERGY_PER_TICK),
+        )
+        .storage(1000, s.cfg)
+        .connect_factories(0, 0, 1, 0)
+        .connect_storage_to_factory(0, 1, 1)
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    let result = segment.compile();
+    assert!(result.is_err(), "mixed I/O should reject compilation");
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            factory_core::world::ValidationError::MixedExternalInternalIO {
+                factory: _,
+                on_input_side: true,
+            }
+        )),
+        "expected MixedExternalInternalIO on input side, got {:?}",
+        errors
+    );
+}
+
+/// Multiple external storage edges to the same factory slot are rejected at
+/// compile time as ambiguous attribution (closes part of B1b).
+#[test]
+fn ambiguous_external_io_rejected() {
+    let mut s = make_test_setup();
+
+    let segment = SegmentBuilder::new()
+        .with_id(SegmentId::new(0, 0))
+        .factory(
+            FactoryBuilder::sink(vec![(FOO, 1)], PROCESSOR_CYCLE_TICKS)
+                .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+        )
+        .storage(1000, s.cfg)
+        .storage(1000, s.cfg)
+        .connect_storage_to_factory(0, 0, 0)
+        .connect_storage_to_factory(1, 0, 0)
+        .build();
+
+    s.universe
+        .insert_segment(s.world, SegmentId::new(0, 0), segment)
+        .unwrap();
+    let segment_arc = s.universe.segment(SegmentId::new(0, 0)).unwrap();
+    let mut segment = segment_arc.lock().unwrap();
+
+    let result = segment.compile();
+    assert!(
+        result.is_err(),
+        "two storages on the same input slot should reject"
+    );
+    let errors = result.unwrap_err();
+    assert!(
+        errors.iter().any(|e| matches!(
+            e,
+            factory_core::world::ValidationError::AmbiguousExternalIO {
+                slot_index: 0,
+                on_input_side: true,
+                ..
+            }
+        )),
+        "expected AmbiguousExternalIO on input slot 0, got {:?}",
+        errors
+    );
+}
+
+/// Net inventory across all storages must be preserved across a
+/// compile → tick* → decompile → tick* cycle, matching what fully-interpreted
+/// execution produces.
+#[test]
+fn conservation_through_compile_decompile_cycle() {
+    let s = make_test_setup();
+
+    // Source factory pushing PRODUCT to an external storage. Balanced cycle
+    // means each cycle adds exactly one PRODUCT to the storage.
+    let build = |id: SegmentId| {
+        SegmentBuilder::new()
+            .with_id(id)
+            .factory(
+                FactoryBuilder::source(PRODUCT, 1, PROCESSOR_CYCLE_TICKS)
+                    .with_power_producer(s.power_node, GENERATOR_POWER_OUTPUT),
+            )
+            .storage(1000, s.cfg)
+            .connect_factory_to_storage(0, 0)
+            .build_for_world(&s.universe, s.world)
+    };
+
+    let mut interpreted = build(SegmentId::new(0, 0));
+    let mut compiled = build(SegmentId::new(1, 0));
+
+    let total_inventory = |seg: &factory_core::world::Segment| -> u32 {
+        seg.storages().iter().map(|s| s.total_item_count()).sum()
+    };
+
+    // Phase 1: prime both with interpreted execution.
+    for _ in 0..15 {
+        tick_with_sat(&mut interpreted, &s, 1024);
+        tick_with_sat(&mut compiled, &s, 1024);
+    }
+
+    // Phase 2: compile one. The other stays interpreted as the oracle.
+    assert!(compiled.compile().is_ok());
+
+    // Phase 3: run K compiled ticks, K matching interpreted ticks.
+    let k_ticks = 30;
+    for _ in 0..k_ticks {
+        tick_with_sat(&mut interpreted, &s, 1024);
+        tick_with_sat(&mut compiled, &s, 1024);
+    }
+
+    // Phase 4: decompile and run M more interpreted ticks on both.
+    compiled.decompile(DecompileReason::UserRequested);
+    for _ in 0..15 {
+        tick_with_sat(&mut interpreted, &s, 1024);
+        tick_with_sat(&mut compiled, &s, 1024);
+    }
+
+    // The total inventory across all storages must match. Per-storage
+    // detail and belt residency may differ; that's expected per the contract.
+    assert_eq!(
+        total_inventory(&interpreted),
+        total_inventory(&compiled),
+        "net inventory must match across compile/decompile boundary"
     );
 }

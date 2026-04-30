@@ -86,7 +86,9 @@ src/
 ├── power/          PowerNetwork, StationPowerBuffers, active power buffers
 ├── fluid/          FluidNetwork, FluidNodeArrays, tanks, passive sources, factory fluid ports
 ├── drone/          station (SegmentStationArrays), flight, network, queues
-├── execution/      BatchSchedule, ExecutionStep, compiled (mega-factory) mode, ThreadPool
+├── execution/      BatchSchedule, ExecutionStep, ThreadPool
+                    (compiled / "mega-factory" mode lives in world/compiled_state.rs;
+                     see docs/claude/compiled-mode.md)
 ├── world/          Universe, World, Segment, SimHost, mutation, snapshot, wire ops
 └── utils/          builders (SegmentBuilder, FactoryBuilder), metrics, SoA lifecycle helpers
 ```

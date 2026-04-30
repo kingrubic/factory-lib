@@ -668,6 +668,97 @@ impl Storage {
         taken
     }
 
+    /// Returns true if this storage has room for `quantity` items of
+    /// `item_type` given the slot limit `config`. Read-only counterpart to
+    /// `push`: counts headroom in same-type partial stacks plus empty slots.
+    /// Used by compiled-mode segment execution to pre-check exit-side push
+    /// availability so a blocked exit is caught before the push is attempted.
+    pub fn can_accept(&self, item_type: ItemType, quantity: u16, config: &SlotLimitConfig) -> bool {
+        if quantity == 0 {
+            return true;
+        }
+        let stack_limit = config.get(item_type) as u32;
+        let mut headroom: u32 = 0;
+        for slot in &self.slots {
+            match slot {
+                Some(stack) if stack.item_type == item_type => {
+                    headroom += stack_limit.saturating_sub(stack.item_count as u32);
+                }
+                None => {
+                    headroom += stack_limit;
+                }
+                _ => {}
+            }
+            if headroom >= quantity as u32 {
+                return true;
+            }
+        }
+        headroom >= quantity as u32
+    }
+
+    /// Drains exactly `quantity` items of `item_type` from storage.
+    ///
+    /// Returns `true` on success, `false` if insufficient items of that type
+    /// (in which case storage is unchanged). Used by callers that don't have
+    /// a separate availability proof; compiled-mode segment execution uses
+    /// [`Storage::take_items_of_type_unchecked`] instead, since its outer
+    /// cumulative pre-check already proves availability.
+    pub fn take_items_of_type(&mut self, item_type: ItemType, quantity: u16) -> bool {
+        if quantity == 0 {
+            return true;
+        }
+        if self.item_count(item_type) < quantity as u32 {
+            return false;
+        }
+        self.take_items_of_type_unchecked(item_type, quantity);
+        true
+    }
+
+    /// Like [`take_items_of_type`] but without the precondition check.
+    ///
+    /// **Caller must ensure** `self.item_count(item_type) >= quantity` before
+    /// calling. Used by compiled-mode segment execution where an outer
+    /// cumulative pre-check has already proved feasibility per-storage —
+    /// rechecking inside the drain would be a redundant O(slots) scan.
+    /// Calling without the precondition can leave storage in an inconsistent
+    /// state in release builds (debug builds will panic via the trailing
+    /// `debug_assert_eq!`).
+    ///
+    /// [`take_items_of_type`]: Self::take_items_of_type
+    pub fn take_items_of_type_unchecked(&mut self, item_type: ItemType, quantity: u16) {
+        if quantity == 0 {
+            return;
+        }
+        let mut remaining = quantity;
+        for slot in self.slots.iter_mut() {
+            if remaining == 0 {
+                break;
+            }
+            let take = match slot.as_mut() {
+                Some(stack) if stack.item_type == item_type => {
+                    let amount = remaining.min(stack.item_count);
+                    stack.item_count -= amount;
+                    amount
+                }
+                _ => 0,
+            };
+            if take > 0 {
+                remaining -= take;
+                self.total_item_count -= take as u32;
+                if slot.as_ref().is_some_and(|s| s.item_count == 0) {
+                    *slot = None;
+                    self.occupied_count -= 1;
+                }
+            }
+        }
+        self.maybe_reset_cursors();
+        debug_assert_eq!(
+            remaining, 0,
+            "take_items_of_type_unchecked called without sufficient items \
+             of type {item_type}; precondition violated"
+        );
+    }
+
     /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
     pub fn push_stacks(&mut self, stacks: &[Stack], config: &SlotLimitConfig) -> Vec<Stack> {
         let mut overflow = Vec::new();

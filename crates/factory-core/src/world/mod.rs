@@ -21,9 +21,7 @@ pub mod validation;
 mod view;
 pub mod wire_ops;
 
-pub use compiled_state::{
-    CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput, RouterStateSnapshot,
-};
+pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,
@@ -46,7 +44,7 @@ pub use segment::Segment;
 pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot, WorldSnapshot};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
-    snapshot_factory_phases, snapshot_router_state, validate_compilation_eligibility,
+    validate_compilation_eligibility,
 };
 pub use view::{WorldMut, WorldRef};
 pub use wire_ops::{

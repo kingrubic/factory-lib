@@ -4,7 +4,7 @@
 //! compilation - replacing per-tick component execution with aggregated
 //! "mega-factory" execution.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 use factory_types::{BeltId, FactoryId, ItemType, PowerNetworkId, RouterId, StorageId, Ticks};
 
@@ -279,6 +279,43 @@ pub enum ValidationError {
         /// Input requirements that aren't satisfied (item_type, needed, available).
         missing_inputs: Vec<(ItemType, u16, u16)>,
     },
+    /// Executed factory has both external (storage) and internal
+    /// (belt/factory/router) edges on the same side.
+    ///
+    /// Compiled mode requires each executed factory's I/O to be all-external
+    /// or all-internal per side, so that recipe quantities map unambiguously
+    /// to draining/filling external storage. Mixed I/O is under-determined:
+    /// the recipe doesn't carry a per-edge quantity split, so we'd have to
+    /// either over-attribute (today's bug) or invent a rule.
+    MixedExternalInternalIO {
+        /// The factory with mixed I/O.
+        factory: FactoryId,
+        /// `true` if the mix is on the input side, `false` for output side.
+        on_input_side: bool,
+    },
+    /// Two or more external storage edges feed the same input slot of an
+    /// executed factory (or drain from the same output slot). The mapping
+    /// from recipe item to storage is ambiguous.
+    AmbiguousExternalIO {
+        /// The factory with the conflict.
+        factory: FactoryId,
+        /// Slot index on the factory.
+        slot_index: usize,
+        /// `true` if the conflict is on the input side, `false` for output side.
+        on_input_side: bool,
+    },
+    /// A graph edge references a factory slot index that doesn't exist in the
+    /// recipe (e.g., edge into input slot 3 on a factory whose recipe has only
+    /// two input requirements). Without this check, the I/O map silently drops
+    /// the edge and compiled mode runs the factory ignoring a real connection.
+    OutOfRangeFactorySlot {
+        /// The factory with the out-of-range slot.
+        factory: FactoryId,
+        /// The slot index on the factory that the edge points at.
+        slot_index: usize,
+        /// `true` if the slot is on the input side, `false` for output side.
+        on_input_side: bool,
+    },
 }
 
 /// Warnings that do not prevent compilation but indicate potential issues.
@@ -405,6 +442,46 @@ impl std::fmt::Display for ValidationError {
                     "exit factory {:?} not ready: {} input type(s) missing",
                     factory,
                     missing_inputs.len()
+                )
+            }
+            Self::MixedExternalInternalIO {
+                factory,
+                on_input_side,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} has both external (storage) and internal edges on the {} side; \
+                     compiled mode requires all-external or all-internal per side",
+                    factory,
+                    if *on_input_side { "input" } else { "output" }
+                )
+            }
+            Self::AmbiguousExternalIO {
+                factory,
+                slot_index,
+                on_input_side,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} {} slot {} has multiple external storage edges; \
+                     mapping recipe item to storage is ambiguous",
+                    factory,
+                    if *on_input_side { "input" } else { "output" },
+                    slot_index
+                )
+            }
+            Self::OutOfRangeFactorySlot {
+                factory,
+                slot_index,
+                on_input_side,
+            } => {
+                write!(
+                    f,
+                    "factory {:?} has a graph edge into {} slot {} but its recipe \
+                     does not declare that slot",
+                    factory,
+                    if *on_input_side { "input" } else { "output" },
+                    slot_index
                 )
             }
         }
@@ -1002,7 +1079,7 @@ pub fn validate_throughput(graph: &FlowGraph) -> Vec<ValidationError> {
 // Compilation Eligibility Validation
 // =============================================================================
 
-use super::compiled_state::{ExternalInput, ExternalOutput, RouterStateSnapshot};
+use super::compiled_state::{ExternalInput, ExternalOutput};
 
 /// Result of compilation eligibility validation.
 #[derive(Debug, Clone)]
@@ -1022,9 +1099,9 @@ pub struct CompilationEligibility {
     /// Power network ID (if all factories are on the same network).
     pub power_network_id: Option<PowerNetworkId>,
     /// External outputs: factory outputs that connect to storage.
-    pub external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
+    pub external_outputs: BTreeMap<FactoryId, Vec<ExternalOutput>>,
     /// External inputs: factory inputs that connect from storage.
-    pub external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
+    pub external_inputs: BTreeMap<FactoryId, Vec<ExternalInput>>,
 }
 
 impl CompilationEligibility {
@@ -1038,8 +1115,8 @@ impl CompilationEligibility {
             executed_factories: Vec::new(),
             intermediate_factories: Vec::new(),
             power_network_id: None,
-            external_outputs: HashMap::new(),
-            external_inputs: HashMap::new(),
+            external_outputs: BTreeMap::new(),
+            external_inputs: BTreeMap::new(),
         }
     }
 
@@ -1050,8 +1127,8 @@ impl CompilationEligibility {
         executed_factories: Vec<FactoryId>,
         intermediate_factories: Vec<FactoryId>,
         power_network_id: Option<PowerNetworkId>,
-        external_outputs: HashMap<FactoryId, Vec<ExternalOutput>>,
-        external_inputs: HashMap<FactoryId, Vec<ExternalInput>>,
+        external_outputs: BTreeMap<FactoryId, Vec<ExternalOutput>>,
+        external_inputs: BTreeMap<FactoryId, Vec<ExternalInput>>,
     ) -> Self {
         Self {
             is_eligible: true,
@@ -1146,9 +1223,16 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
         }
     }
 
-    let executed_factories: Vec<FactoryId> = executed_set.iter().copied().collect();
+    // `executed_factories` is iterated every tick by `run_compiled` and
+    // accesses parallel SoA arrays in `factory_arrays` (remaining_ticks,
+    // configs, etc.). Sort by index for (a) deterministic iteration order
+    // — `HashSet` is non-deterministic — and (b) cache-friendly sequential
+    // access to those arrays.
+    let mut executed_factories: Vec<FactoryId> = executed_set.iter().copied().collect();
+    executed_factories.sort_by_key(|f| f.idx());
 
-    // Intermediate factories = all factories - executed factories
+    // Intermediate factories = all factories - executed factories.
+    // Ordered by construction (0..n).
     let intermediate_factories: Vec<FactoryId> = (0..segment.factory_arrays().len())
         .map(|i| FactoryId::new(i as u16))
         .filter(|fid| !executed_set.contains(fid))
@@ -1157,12 +1241,23 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
     // 4. Check factory readiness (executed factories must be able to run)
     errors.extend(validate_factory_readiness(segment, &executed_factories));
 
+    // 5. Validate external/internal I/O classification + build the I/O maps
+    //    in one pass. Detects two structural problems before they can violate
+    //    conservation in `run_compiled`:
+    //      - mixed external+internal edges on the same side of an executed
+    //        factory (under-determined recipe-quantity attribution);
+    //      - multiple external storage edges feeding the same factory slot
+    //        (ambiguous storage→recipe-item mapping).
+    //    `StationSlot` edges are treated as internal here: compiled mode does
+    //    not yet drain/fill drone station slots, so a station-fed executed
+    //    factory must be all-internal on that side or the segment is rejected.
+    let (io_errors, external_outputs, external_inputs) =
+        validate_and_build_external_io(segment, &executed_set);
+    errors.extend(io_errors);
+
     if !errors.is_empty() {
         return CompilationEligibility::ineligible(errors);
     }
-
-    // 5. Build external I/O maps for executed factories
-    let (external_outputs, external_inputs) = build_external_io_maps(segment, &executed_factories);
 
     // Extract the power network ID from the result (already reported error above if Err)
     let network_id = power_network_id.unwrap_or_default();
@@ -1178,64 +1273,186 @@ pub fn validate_compilation_eligibility(segment: &Segment) -> CompilationEligibi
     )
 }
 
-/// Builds external I/O maps for compiled mode execution.
+/// Validates I/O classification and builds external I/O maps in one pass.
 ///
-/// Scans the segment's graph edges to find:
-/// - Factory outputs that connect to storage (external outputs)
-/// - Factory inputs that connect from storage (external inputs)
-///
-/// Returns (external_outputs, external_inputs) HashMaps keyed by FactoryId.
-fn build_external_io_maps(
+/// For each executed factory, walks the segment's graph edges and:
+///   - emits `MixedExternalInternalIO` if the factory has both external
+///     (storage) and internal (factory/router/station-slot/dangling) edges
+///     on the same side;
+///   - emits `AmbiguousExternalIO` if two or more external storage edges
+///     feed the same factory slot;
+///   - otherwise records each external storage edge in the I/O map keyed by
+///     factory and recipe slot index, so each recipe input/output gets
+///     exactly one storage attribution.
+#[allow(clippy::type_complexity)] // local helper; tuple shape is the natural return.
+fn validate_and_build_external_io(
     segment: &Segment,
-    executed_factories: &[FactoryId],
+    executed_set: &HashSet<FactoryId>,
 ) -> (
-    HashMap<FactoryId, Vec<ExternalOutput>>,
-    HashMap<FactoryId, Vec<ExternalInput>>,
+    Vec<ValidationError>,
+    BTreeMap<FactoryId, Vec<ExternalOutput>>,
+    BTreeMap<FactoryId, Vec<ExternalInput>>,
 ) {
-    let mut external_outputs: HashMap<FactoryId, Vec<ExternalOutput>> = HashMap::new();
-    let mut external_inputs: HashMap<FactoryId, Vec<ExternalInput>> = HashMap::new();
+    // `BTreeMap` instead of `HashMap` everywhere here so iteration is by
+    // key order — deterministic across processes — without an explicit
+    // `.sort()` step. The N is tiny (one entry per executed factory; one
+    // entry per slot index per factory), so log-N lookup vs O(1) is a wash.
+    #[derive(Default)]
+    struct SlotMapping {
+        /// slot index → external storages feeding this input slot
+        input_external: BTreeMap<usize, Vec<StorageId>>,
+        /// slot index → external storages drained by this output slot
+        output_external: BTreeMap<usize, Vec<StorageId>>,
+        has_internal_inputs: bool,
+        has_internal_outputs: bool,
+    }
 
-    let executed_set: HashSet<FactoryId> = executed_factories.iter().copied().collect();
+    let mut per_factory: BTreeMap<FactoryId, SlotMapping> = BTreeMap::new();
 
-    // Scan graph edges for factory-storage connections
+    // Walk every graph edge and classify each side independently. Dangling
+    // endpoints (`Some, None` and `None, Some`) count as internal-side I/O on
+    // whichever endpoint touches an executed factory: a "connected to nothing"
+    // upstream/downstream is not external storage and the recipe-quantity
+    // attribution is under-determined, just like a true internal edge.
     for edge in segment.graph_edges() {
-        let (Some(from), Some(to)) = (&edge.from, &edge.to) else {
-            continue;
-        };
-
-        // Check for factory -> storage (external output)
-        if let (GraphNode::Factory(fid), GraphNode::Storage(sid)) = (from.node(), to.node())
+        // Input side: edge points TO an executed factory's input slot.
+        if let Some(to) = &edge.to
+            && let GraphNode::Factory(fid) = to.node()
             && executed_set.contains(&fid)
-            && let Some(config) = segment.factory_arrays().config(fid)
+            && to.kind().is_input()
         {
-            for product in config.output_products() {
-                external_outputs
-                    .entry(fid)
-                    .or_default()
-                    .push(ExternalOutput {
-                        storage: sid,
-                        item_type: product.item_type,
-                        quantity: product.quantity,
-                    });
+            let entry = per_factory.entry(fid).or_default();
+            match edge.from.as_ref().map(|f| f.node()) {
+                Some(GraphNode::Storage(sid)) => {
+                    entry
+                        .input_external
+                        .entry(to.index())
+                        .or_default()
+                        .push(sid);
+                }
+                // Internal: factory / router / station-slot, OR dangling source.
+                _ => {
+                    entry.has_internal_inputs = true;
+                }
             }
         }
 
-        // Check for storage -> factory (external input)
-        if let (GraphNode::Storage(sid), GraphNode::Factory(fid)) = (from.node(), to.node())
+        // Output side: edge points FROM an executed factory's output slot.
+        if let Some(from) = &edge.from
+            && let GraphNode::Factory(fid) = from.node()
             && executed_set.contains(&fid)
-            && let Some(config) = segment.factory_arrays().config(fid)
+            && from.kind().is_output()
         {
-            for input in config.input_requirements() {
-                external_inputs.entry(fid).or_default().push(ExternalInput {
-                    storage: sid,
-                    item_type: input.item_type,
-                    quantity: input.quantity,
-                });
+            let entry = per_factory.entry(fid).or_default();
+            match edge.to.as_ref().map(|t| t.node()) {
+                Some(GraphNode::Storage(sid)) => {
+                    entry
+                        .output_external
+                        .entry(from.index())
+                        .or_default()
+                        .push(sid);
+                }
+                // Internal: factory / router / station-slot, OR dangling sink.
+                _ => {
+                    entry.has_internal_outputs = true;
+                }
             }
         }
     }
 
-    (external_outputs, external_inputs)
+    let mut errors = Vec::new();
+    let mut external_outputs: BTreeMap<FactoryId, Vec<ExternalOutput>> = BTreeMap::new();
+    let mut external_inputs: BTreeMap<FactoryId, Vec<ExternalInput>> = BTreeMap::new();
+
+    // BTreeMap iteration is in key (FactoryId) order — naturally stable
+    // for error reporting without an explicit sort.
+    for (fid, mapping) in &per_factory {
+        let fid = *fid;
+
+        // Mixed I/O check: any external + any internal on the same side
+        if !mapping.input_external.is_empty() && mapping.has_internal_inputs {
+            errors.push(ValidationError::MixedExternalInternalIO {
+                factory: fid,
+                on_input_side: true,
+            });
+        }
+        if !mapping.output_external.is_empty() && mapping.has_internal_outputs {
+            errors.push(ValidationError::MixedExternalInternalIO {
+                factory: fid,
+                on_input_side: false,
+            });
+        }
+
+        // Ambiguous-slot check (BTreeMap iterates by slot_index — sorted)
+        for (&slot_index, storages) in &mapping.input_external {
+            if storages.len() > 1 {
+                errors.push(ValidationError::AmbiguousExternalIO {
+                    factory: fid,
+                    slot_index,
+                    on_input_side: true,
+                });
+            }
+        }
+        for (&slot_index, storages) in &mapping.output_external {
+            if storages.len() > 1 {
+                errors.push(ValidationError::AmbiguousExternalIO {
+                    factory: fid,
+                    slot_index,
+                    on_input_side: false,
+                });
+            }
+        }
+
+        // Build the I/O maps, range-checking the slot index against the
+        // recipe. An out-of-range slot is an error rather than a silent
+        // drop — silently ignoring the edge would let compiled mode run
+        // the factory while a real graph connection went unaccounted for.
+        let Some(config) = segment.factory_arrays().config(fid) else {
+            continue;
+        };
+
+        for (&slot_index, storages) in &mapping.input_external {
+            if storages.len() != 1 {
+                continue;
+            }
+            let Some(input_req) = config.input_requirements().get(slot_index) else {
+                errors.push(ValidationError::OutOfRangeFactorySlot {
+                    factory: fid,
+                    slot_index,
+                    on_input_side: true,
+                });
+                continue;
+            };
+            external_inputs.entry(fid).or_default().push(ExternalInput {
+                storage: storages[0],
+                item_type: input_req.item_type,
+                quantity: input_req.quantity,
+            });
+        }
+        for (&slot_index, storages) in &mapping.output_external {
+            if storages.len() != 1 {
+                continue;
+            }
+            let Some(product) = config.output_products().get(slot_index) else {
+                errors.push(ValidationError::OutOfRangeFactorySlot {
+                    factory: fid,
+                    slot_index,
+                    on_input_side: false,
+                });
+                continue;
+            };
+            external_outputs
+                .entry(fid)
+                .or_default()
+                .push(ExternalOutput {
+                    storage: storages[0],
+                    item_type: product.item_type,
+                    quantity: product.quantity,
+                });
+        }
+    }
+
+    (errors, external_outputs, external_inputs)
 }
 
 /// Validates that all powered factories are on the same power network.
@@ -1269,6 +1486,15 @@ fn validate_single_power_network(
 /// Each executed factory must either:
 /// - Be mid-cycle (remaining_ticks > 0), OR
 /// - Be able to start a new cycle (using can_start_cycle check)
+///
+/// **Compile-time-only check.** This is asked once at compile and the answer
+/// is then thrown away — exit factories explicitly skip the input check at
+/// runtime (the user's rule: their inputs are intra-segment intermediate
+/// flow, trusted by the throughput validator). Source factories' external
+/// input availability is rechecked dynamically inside `run_compiled` and
+/// surfaces as `DecompileReason::SourceInputDepleted`. Don't refactor this
+/// helper into a runtime check expecting it to gate per-cycle execution; the
+/// runtime path is intentionally different.
 fn validate_factory_readiness(
     segment: &Segment,
     executed_factories: &[FactoryId],
@@ -1312,38 +1538,4 @@ fn validate_factory_readiness(
     }
 
     errors
-}
-
-/// Creates a snapshot of router state for compilation.
-pub fn snapshot_router_state(segment: &Segment) -> HashMap<RouterId, RouterStateSnapshot> {
-    let mut snapshots = HashMap::new();
-
-    for rid_idx in 0..segment.router_arrays().len() {
-        let rid = RouterId::new(rid_idx as u16);
-        if segment.router_arrays().is_valid(rid) {
-            let (input_rr_index, output_rr_index) = segment.router_arrays().rr_indices(rid);
-            snapshots.insert(
-                rid,
-                RouterStateSnapshot {
-                    input_rr_index,
-                    output_rr_index,
-                },
-            );
-        }
-    }
-
-    snapshots
-}
-
-/// Snapshots all factory remaining_ticks for restoration on decompile.
-pub fn snapshot_factory_phases(segment: &Segment) -> HashMap<FactoryId, u16> {
-    let mut phases = HashMap::new();
-
-    for fid_idx in 0..segment.factory_arrays().len() {
-        let fid = FactoryId::new(fid_idx as u16);
-        let remaining = segment.factory_arrays().remaining_ticks_in_cycle(fid);
-        phases.insert(fid, remaining);
-    }
-
-    phases
 }

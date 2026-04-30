@@ -374,6 +374,26 @@ pub struct Segment {
     /// When Some, segment is in compiled mode and skips intermediate factory execution.
     #[rkyv(with = rkyv::with::Skip)]
     compiled_state: Option<super::compiled_state::CompiledSegmentState>,
+
+    // === Compiled-mode scratch (transient, refilled in run_compiled) ===
+    /// Per-tick cumulative push demand by `(storage, item_type)`. Held on
+    /// `Segment` so the Vec capacity persists across ticks — most ticks
+    /// have a small bounded number of completers, so this avoids allocation
+    /// in steady state. Sorted by key (binary-search insert) so iteration
+    /// is deterministic without an explicit sort step. Cleared at the start
+    /// and end of each `run_compiled` call; meaningful only inside.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) compiled_push_demand: Vec<((StorageId, factory_types::ItemType), u32)>,
+    /// Per-tick cumulative drain demand by `(storage, item_type)`. Same
+    /// shape and lifecycle as `compiled_push_demand`.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) compiled_drain_demand: Vec<((StorageId, factory_types::ItemType), u32)>,
+    /// Per-tick list of factories that complete a cycle this tick. In
+    /// `executed_factories` order (which is sorted by `FactoryId.idx()`),
+    /// so iteration is deterministic. Cleared at the start and end of
+    /// each `run_compiled` call.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) compiled_completers: Vec<FactoryId>,
 }
 
 impl Segment {
@@ -598,6 +618,9 @@ impl Segment {
             cache_tracking: CacheTracking::default(),
             // Compiled execution state (starts in interpreted mode)
             compiled_state: None,
+            compiled_push_demand: Vec::new(),
+            compiled_drain_demand: Vec::new(),
+            compiled_completers: Vec::new(),
         };
 
         // Seed request ID counter with the full SegmentId (index +
@@ -1055,19 +1078,11 @@ impl Segment {
             return Err(eligibility.errors);
         }
 
-        // Snapshot factory phases
-        let factory_phases = super::validation::snapshot_factory_phases(self);
-
-        // Snapshot router state
-        let router_state = super::validation::snapshot_router_state(self);
-
-        // Get current power delivered for phase restoration
-        let power_delivered_at_compile = eligibility
-            .power_network_id
-            .and_then(|id| self.network_power_delivered.get(id.0 as usize).copied())
-            .unwrap_or(0);
-
-        // Create compiled state
+        // Create compiled state. No factory-phase or router-state snapshots
+        // are needed: `run_compiled` advances phases bit-exactly with
+        // interpreted mode and updates lazy-compute accounting per executed
+        // factory each tick, so `decompile()` simply preserves the current
+        // state instead of restoring a stale compile-time snapshot.
         let compiled_state = super::compiled_state::CompiledSegmentState {
             power_network_id: eligibility.power_network_id,
             source_factories: eligibility.source_factories,
@@ -1075,9 +1090,6 @@ impl Segment {
             executed_factories: eligibility.executed_factories,
             intermediate_factories: eligibility.intermediate_factories,
             compilation_tick: self.current_tick,
-            factory_phases,
-            router_state,
-            power_delivered_at_compile,
             external_outputs: eligibility.external_outputs,
             external_inputs: eligibility.external_inputs,
         };
@@ -1088,8 +1100,13 @@ impl Segment {
 
     /// Decompiles the segment back to interpreted mode.
     ///
-    /// Restores factory phases and router state, then wakes all components
-    /// for the next tick.
+    /// Preserves the current factory and router state — `run_compiled`
+    /// advances phases bit-exactly with interpreted mode and updates
+    /// `last_computed_tick`/`last_observed_power` per executed factory each
+    /// tick, so the post-decompile state is already a valid interpreted
+    /// resume point. We only need to: clear `compiled_state`, wake the
+    /// components that bypassed the wake heap during compiled execution,
+    /// and mark the execution order dirty.
     pub fn decompile(&mut self, reason: super::compiled_state::DecompileReason) {
         let Some(compiled) = self.compiled_state.take() else {
             return;
@@ -1101,60 +1118,41 @@ impl Segment {
             "Decompiling segment"
         );
 
-        // Restore factory phases with power-weighted progression
-        let current_power_delivered = compiled
-            .power_network_id
-            .and_then(|id| self.network_power_delivered.get(id.0 as usize).copied())
-            .unwrap_or(0);
-
-        // Calculate elapsed power work since compilation
-        let power_delta =
-            current_power_delivered.saturating_sub(compiled.power_delivered_at_compile);
-
-        // Restore factory remaining_ticks using power-weighted progression
-        for (&fid, &snapshot_remaining) in &compiled.factory_phases {
-            // For now, just restore the snapshot value
-            // In a full implementation, we'd apply power_delta to calculate actual progress
+        // Wake every factory that was in the executed set (their next-cycle
+        // wake schedule was bypassed by compiled mode) and every intermediate
+        // factory (whose pending wake schedule may be stale relative to the
+        // current tick). Belt and router schedules likewise didn't advance,
+        // so wake them too. `wake` folds in the cache dirty mark.
+        let next_tick = self.current_tick + 1;
+        for &fid in compiled
+            .executed_factories
+            .iter()
+            .chain(compiled.intermediate_factories.iter())
+        {
             self.factory_arrays
-                .set_remaining_ticks_in_cycle(fid, snapshot_remaining);
-
-            // Wake factory for next tick. wake folds in the cache dirty mark.
-            self.factory_arrays
-                .wake(fid, self.current_tick + 1, Some(&mut self.cache_tracking));
+                .wake(fid, next_tick, Some(&mut self.cache_tracking));
         }
-
-        // Restore router state
-        for (&rid, snapshot) in &compiled.router_state {
+        for rid_idx in 0..self.router_arrays.len() {
+            let rid = RouterId::new(rid_idx as u16);
             if self.router_arrays.is_valid(rid) {
-                self.router_arrays.set_rr_indices(
-                    rid,
-                    snapshot.input_rr_index,
-                    snapshot.output_rr_index,
-                );
-                // Wake router for next tick. wake folds in the cache dirty mark.
                 self.router_arrays
-                    .wake(rid, self.current_tick + 1, Some(&mut self.cache_tracking));
+                    .wake(rid, next_tick, Some(&mut self.cache_tracking));
             }
         }
-
-        // Wake all belts for next tick. Disjoint borrows so wake folds in
-        // the cache dirty mark.
+        // Disjoint borrows on the belt path because `belt_sleep_arrays.wake`
+        // takes `&mut Option<&mut CacheTracking>` and we want to share the
+        // cache_tracking borrow across the loop body.
         let belt_sleep_arrays = &mut self.belt_sleep_arrays;
         let cache_tracking = &mut self.cache_tracking;
-        let next_tick = self.current_tick + 1;
         for belt_idx in 0..self.belts.len() {
-            belt_sleep_arrays.wake(
-                BeltId::new(belt_idx as u16),
-                next_tick,
-                Some(cache_tracking),
-            );
+            let belt_id = BeltId::new(belt_idx as u16);
+            if belt_sleep_arrays.is_valid(belt_id) {
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
+            }
         }
 
         // Mark execution order as potentially dirty since we're resuming interpreted mode
         self.order_dirty = true;
-
-        // Suppress unused variable warning for power_delta
-        let _ = power_delta;
     }
 
     // =========================================================================
@@ -1285,13 +1283,13 @@ impl Segment {
         let _span = trace_span!("segment_run", segment_id = self.id.idx()).entered();
 
         if self.compiled_state.is_some() {
-            // Run in compiled mode
-            match self.run_compiled(networks, slot_limit_registry) {
+            // Run in compiled mode. On Err, the call returned with no side
+            // effects (atomic abort) — including no tick advance — so the
+            // interpreted fallback runs this tick from a clean state.
+            match self.run_compiled(slot_limit_registry) {
                 Ok(()) => {}
                 Err(reason) => {
-                    // Need to decompile
                     self.decompile(reason);
-                    // Continue with interpreted execution for this tick
                     self.run_interpreted(networks, stack_size_config, slot_limit_registry);
                 }
             }
@@ -1314,7 +1312,6 @@ impl Segment {
     /// Returns `Ok(())` on success, `Err(reason)` if decompilation is needed.
     fn run_compiled(
         &mut self,
-        networks: &[&PowerNetwork],
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<(), super::compiled_state::DecompileReason> {
         let _phase = tracing::info_span!("run_compiled").entered();
@@ -1324,124 +1321,275 @@ impl Segment {
             None => return Ok(()),
         };
 
-        // 1. Advance global tick counter + clear transient state
-        self.current_tick = self.current_tick.wrapping_add(1);
-        self.fluid_reports.clear();
-        self.research_counters.clear();
+        // ---------------------------------------------------------------
+        // Two-pass design (closes #59 / #74 plus the issues surfaced in
+        // the post-shore-up review):
+        //
+        //   Plan pass: brownout check, then walk executed factories to
+        //   identify which ones complete this tick and accumulate
+        //   per-(storage, item_type) cumulative push/drain demand so the
+        //   pre-check catches duplicate-storage interactions that would
+        //   silently fail in release if checked per-entry.
+        //
+        //   Pre-checks: validate push capacity and drain availability
+        //   against the cumulative demand. Any failure returns Err with
+        //   no side effects — not even the tick counter advances. The
+        //   dispatch in `Segment::run` then calls `decompile` and
+        //   `run_interpreted` for this same tick from a clean state.
+        //
+        //   Apply pass: only reached when every check passed. Advance the
+        //   tick counter, advance phases (decrement non-completers /
+        //   restart completers in one merged loop), update lazy-compute
+        //   accounting (last_computed_tick / last_observed_power) so
+        //   post-decompile interpreted fast-forward stays correct, and
+        //   then walk completers for the storage I/O and research-
+        //   contribution side effects.
+        // ---------------------------------------------------------------
 
-        // 2. Check power satisfaction
-        let satisfaction = if let Some(network_id) = compiled.power_network_id {
+        // 1. Brownout check. Compiled mode requires full satisfaction; any
+        //    brownout decompiles. With this gate, the apply pass advances
+        //    each executed factory by exactly one tick.
+        let network_power_delivered = if let Some(network_id) = compiled.power_network_id {
             let sat = self
                 .network_satisfactions
                 .get(network_id.0 as usize)
                 .copied()
                 .unwrap_or(0);
-
-            if sat == 0 {
+            if sat < 1024 {
                 return Err(super::compiled_state::DecompileReason::NoPower);
             }
-            sat
+            self.network_power_delivered
+                .get(network_id.0 as usize)
+                .copied()
+                .unwrap_or(0)
         } else {
-            1024 // Full satisfaction if no power network
+            // No power network: nothing to fast-forward against.
+            0
         };
 
-        // Suppress unused variable warnings (networks used for power_delivered in future)
-        let _ = networks;
-
-        // Disjoint-borrow handles so the loop body can mutate other Segment fields
-        // while iterating data owned by self.compiled_state.
+        // Disjoint-borrow handles so the loop bodies can read/mutate other
+        // Segment fields while iterating data owned by self.compiled_state.
         let executed_factories = &compiled.executed_factories;
         let external_outputs = &compiled.external_outputs;
+        let external_inputs = &compiled.external_inputs;
 
-        // 3. Execute each factory using power-scaled progression
+        // Reset scratch to the empty state. The Vecs are held on `Segment`
+        // (closes N1) so their capacity is preserved across ticks; only the
+        // contents are re-derived. Sorted-by-key invariant maintained on
+        // insert via binary_search_by_key, so iteration is deterministic
+        // without an explicit sort step (closes the BTreeMap-style
+        // determinism contract while amortising allocation).
+        self.compiled_completers.clear();
+        self.compiled_push_demand.clear();
+        self.compiled_drain_demand.clear();
+
+        // 2. Plan pass. Identify completers and accumulate cumulative
+        //    storage demand so the pre-checks see the *total* per
+        //    (storage, item_type) — single-entry checks would let two
+        //    recipe slots backed by the same storage and item type pass
+        //    individually but fail in aggregate.
         for &fid in executed_factories {
-            // Decrement remaining ticks (power scaling applied via satisfaction)
             let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
-            let ticks_to_advance = if satisfaction >= 1024 {
-                1 // Full power or more
-            } else if satisfaction > 0 {
-                // Partial power - advance proportionally (may be 0 for low satisfaction)
-                satisfaction / 1024
-            } else {
-                0
-            };
-
-            if remaining > 0 {
-                let new_remaining =
-                    (remaining as u64).saturating_sub(ticks_to_advance.max(1)) as u16;
-                self.factory_arrays
-                    .set_remaining_ticks_in_cycle(fid, new_remaining);
+            // A factory completes a cycle this tick iff its remaining ticks
+            // would hit 0 after the per-tick decrement: that's `remaining ==
+            // 0` (sitting at completion awaiting restart) or `remaining ==
+            // 1` (decrements to 0). Match the interpreted dispatch where
+            // decrement-then-check-zero fires on both.
+            if remaining > 1 {
+                continue;
             }
-
-            // Check if factory completed a cycle
-            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
-            if remaining == 0 {
-                // Check research cap before emitting
-                if Self::is_research_blocked_disjoint(
-                    &self.research_blocked,
-                    &self.factory_arrays,
-                    fid,
-                ) {
-                    return Err(super::compiled_state::DecompileReason::ResearchCapped {
-                        factory: fid,
-                    });
+            if Self::is_research_blocked_disjoint(&self.research_blocked, &self.factory_arrays, fid)
+            {
+                return Err(super::compiled_state::DecompileReason::ResearchCapped {
+                    factory: fid,
+                });
+            }
+            // executed_factories is sorted by FactoryId.idx() at compile, so
+            // pushing in iteration order keeps `compiled_completers` sorted.
+            self.compiled_completers.push(fid);
+            if let Some(outputs) = external_outputs.get(&fid) {
+                for output in outputs {
+                    Self::add_demand(
+                        &mut self.compiled_push_demand,
+                        (output.storage, output.item_type),
+                        output.quantity as u32,
+                    );
                 }
-
-                // Factory completed - emit outputs directly to storage
-                if let Some(outputs) = external_outputs.get(&fid) {
-                    for output in outputs {
-                        // Deposit items directly to storage using push()
-                        // push() returns overflow count (items that didn't fit)
-                        let sid = output.storage;
-                        let storage = &mut self.storages.items_mut()[sid.idx()];
-                        let config = slot_limit_registry.get(storage.slot_limit_config_id());
-                        let overflow = storage.push(output.item_type, output.quantity, config);
-                        if overflow > 0 {
-                            // Storage is full - decompile to allow proper backpressure handling
-                            return Err(super::compiled_state::DecompileReason::StorageOverflow {
-                                factory: fid,
-                                storage: sid,
-                                item_type: output.item_type,
-                            });
-                        }
-                        // `storage` borrow ends here (last use above); mark
-                        // dirty for the cache. The disjoint helper takes
-                        // `&mut self.cache_tracking` directly so the
-                        // `compiled` immutable borrow held by this loop
-                        // doesn't conflict with `&mut self`.
-                        Self::mark_storage_dirty_disjoint(
-                            &mut self.cache_tracking,
-                            self.storages.len(),
-                            sid,
-                        );
-                    }
+            }
+            if let Some(inputs) = external_inputs.get(&fid) {
+                for input in inputs {
+                    Self::add_demand(
+                        &mut self.compiled_drain_demand,
+                        (input.storage, input.item_type),
+                        input.quantity as u32,
+                    );
                 }
-
-                // Accumulate research points for completed cycle
-                if let Some(config) = self.factory_arrays.config(fid) {
-                    for contrib in config.research_contributions() {
-                        *self
-                            .research_counters
-                            .entry(contrib.research_type)
-                            .or_insert(0) += contrib.amount as u64;
-                    }
-                }
-
-                // Start new cycle
-                let ticks_per_cycle = self.factory_arrays.ticks_per_cycle(fid);
-                self.factory_arrays
-                    .set_remaining_ticks_in_cycle(fid, ticks_per_cycle);
             }
         }
 
-        // Set bits on sync bitmap for executed factories
+        // 3. Cumulative pre-checks. Any failure surfaces the *first*
+        //    completer that contributed to the failed (storage, item_type)
+        //    in iteration order — keeps error attribution stable given a
+        //    sorted `executed_factories` (see compile()).
+
+        // 3a. Output pre-check: every (storage, item_type) must accept
+        //     the cumulative push demand.
+        for &((sid, item_type), cumulative) in &self.compiled_push_demand {
+            let storage = &self.storages.items()[sid.idx()];
+            let config = slot_limit_registry.get(storage.slot_limit_config_id());
+            // can_accept takes u16; cumulative > u16::MAX implies the storage
+            // can't possibly fit the demand and we surface ExitOutputBlocked.
+            let fits = cumulative <= u16::MAX as u32
+                && storage.can_accept(item_type, cumulative as u16, config);
+            if !fits {
+                let factory = self
+                    .compiled_completers
+                    .iter()
+                    .copied()
+                    .find(|&fid| {
+                        external_outputs.get(&fid).is_some_and(|outs| {
+                            outs.iter()
+                                .any(|o| o.storage == sid && o.item_type == item_type)
+                        })
+                    })
+                    .expect("push_demand key implies a completer pushed it");
+                return Err(super::compiled_state::DecompileReason::ExitOutputBlocked {
+                    factory,
+                    item_type,
+                });
+            }
+        }
+
+        // 3b. Input pre-check: every (storage, item_type) must have
+        //     cumulative drain quantity available.
+        for &((sid, item_type), cumulative) in &self.compiled_drain_demand {
+            let storage = &self.storages.items()[sid.idx()];
+            if storage.item_count(item_type) < cumulative {
+                let factory = self
+                    .compiled_completers
+                    .iter()
+                    .copied()
+                    .find(|&fid| {
+                        external_inputs.get(&fid).is_some_and(|ins| {
+                            ins.iter()
+                                .any(|i| i.storage == sid && i.item_type == item_type)
+                        })
+                    })
+                    .expect("drain_demand key implies a completer drained it");
+                return Err(
+                    super::compiled_state::DecompileReason::SourceInputDepleted {
+                        factory,
+                        item_type,
+                    },
+                );
+            }
+        }
+
+        // ---------------------------------------------------------------
+        // 4. Apply pass. All pre-checks have passed; from here side
+        //    effects are atomic and uninterruptible. Two loops:
+        //
+        //      4a — over `executed_factories`: phase advancement,
+        //           lazy-compute accounting, and sync bitmap. Decrement
+        //           and cycle-restart are folded into a single
+        //           `set_remaining_ticks_in_cycle` call per factory by
+        //           branching on the same `remaining <= 1` predicate the
+        //           plan pass used.
+        //
+        //      4b — over `compiled_completers`: storage push, storage
+        //           drain (unchecked — pre-check proved feasibility),
+        //           and research-counter accumulation.
+        //
+        //    (closes N2: previous code did 4 separate passes over
+        //    `executed_factories` + 3 over `completers`.)
+        // ---------------------------------------------------------------
+
+        self.current_tick = self.current_tick.wrapping_add(1);
+        self.fluid_reports.clear();
+        self.research_counters.clear();
+        let current_tick = self.current_tick;
+
+        // 4a. Per executed factory: phase + accounting + sync bit.
         for &fid in executed_factories {
+            let remaining = self.factory_arrays.remaining_ticks_in_cycle(fid);
+            let new_remaining = if remaining <= 1 {
+                // Completer: cycle ends this tick, restart with a fresh count.
+                self.factory_arrays.ticks_per_cycle(fid)
+            } else {
+                remaining - 1
+            };
+            self.factory_arrays
+                .set_remaining_ticks_in_cycle(fid, new_remaining);
+            self.factory_arrays.mark_computed(fid, current_tick);
+            self.factory_arrays
+                .set_last_observed_power(fid, network_power_delivered);
             self.sync_executed_factories.set(fid.idx());
         }
+
+        // 4b. Per completer: storage I/O + research accumulation.
+        for &fid in &self.compiled_completers {
+            if let Some(outputs) = external_outputs.get(&fid) {
+                for output in outputs {
+                    let sid = output.storage;
+                    let storage = &mut self.storages.items_mut()[sid.idx()];
+                    let config = slot_limit_registry.get(storage.slot_limit_config_id());
+                    let overflow = storage.push(output.item_type, output.quantity, config);
+                    debug_assert_eq!(overflow, 0, "cumulative pre-check guarantees the push fits");
+                    Self::mark_storage_dirty_disjoint(
+                        &mut self.cache_tracking,
+                        self.storages.len(),
+                        sid,
+                    );
+                }
+            }
+            if let Some(inputs) = external_inputs.get(&fid) {
+                for input in inputs {
+                    let sid = input.storage;
+                    let storage = &mut self.storages.items_mut()[sid.idx()];
+                    storage.take_items_of_type_unchecked(input.item_type, input.quantity);
+                    Self::mark_storage_dirty_disjoint(
+                        &mut self.cache_tracking,
+                        self.storages.len(),
+                        sid,
+                    );
+                }
+            }
+            if let Some(config) = self.factory_arrays.config(fid) {
+                for contrib in config.research_contributions() {
+                    *self
+                        .research_counters
+                        .entry(contrib.research_type)
+                        .or_insert(0) += contrib.amount as u64;
+                }
+            }
+        }
+
+        // Drop scratch contents so a snapshot taken between ticks doesn't
+        // capture transient state. The capacity stays around — that's the
+        // whole point of holding the Vecs on `Segment`.
+        self.compiled_completers.clear();
+        self.compiled_push_demand.clear();
+        self.compiled_drain_demand.clear();
 
         // In compiled mode, only factories are executed (no belts/routers).
         // satisfaction_changed is populated by Universe::run() after segment execution.
         Ok(())
+    }
+
+    /// Inserts (or sums into existing) a `(key, qty)` entry in a sorted
+    /// demand vector, preserving the sort. Used by `run_compiled`'s plan
+    /// pass to accumulate per-(storage, item_type) cumulative demand
+    /// without a HashMap allocation.
+    #[inline]
+    fn add_demand(
+        demand: &mut Vec<((StorageId, factory_types::ItemType), u32)>,
+        key: (StorageId, factory_types::ItemType),
+        qty: u32,
+    ) {
+        match demand.binary_search_by_key(&key, |(k, _)| *k) {
+            Ok(idx) => demand[idx].1 += qty,
+            Err(idx) => demand.insert(idx, (key, qty)),
+        }
     }
 
     /// Interpreted execution mode (per-tick component execution).
