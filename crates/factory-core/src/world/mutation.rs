@@ -1065,9 +1065,14 @@ pub enum MutationError {
     /// A `RemoveTank { tank: Pending(N) }` referenced a [`PendingFluidTankId`]
     /// whose `AddTank` op failed (or silently skipped) earlier in the same
     /// batch. Surfaced as a [`FailureKind::DependencyFailed`] cascade so the
-    /// caller sees the dependency rather than a silent skip — symmetric with
-    /// [`Self::FactoryNotFound`] / [`Self::BeltNotFound`] in their dep-failed
-    /// helpers.
+    /// caller sees the dependency rather than a silent skip.
+    ///
+    /// Carries a dedicated variant rather than reusing one of the older
+    /// dep-failed shapes (`factory_ref_dep_failed` synthesizes
+    /// [`Self::InvalidEdgeEndpoint`]; `belt_ref_dep_failed` returns
+    /// [`Self::BeltNotFound(0)`] with a sentinel id) — those reuse a
+    /// generic error and rely on context to convey the cascade. New code
+    /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
 }
 
@@ -3133,22 +3138,26 @@ impl<'a> SegmentMutation<'a> {
             add_fluid_node_to_segment(segment, pending_id, &mut result);
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
-            match apply_tank_add(segment, pending_id, node, capacity, &mut result) {
-                Err(e) => {
-                    push_direct_failure(&mut failures, op_index, e);
-                    failed_fluid_tanks.insert(pending_id);
-                }
-                Ok(()) => {
-                    // `apply_tank_add` silently returns `Ok(())` when the
-                    // node ref doesn't resolve (e.g., `Pending(N)` out of
-                    // range). `AddFluidNode` is infallible so this path is
-                    // unreachable today, but track defensively so the
-                    // dependency cascade works if a future allocator change
-                    // makes node-add fallible.
-                    if !result.fluid_tank_id_map.contains_key(&pending_id) {
-                        failed_fluid_tanks.insert(pending_id);
-                    }
-                }
+            // `apply_tank_add` returns `Err` only on a Direct failure
+            // (e.g., target node doesn't exist) and `Ok(())` otherwise.
+            // `AddFluidNode` is infallible today, so a pending-node ref
+            // always resolves and `apply_tank_add`'s silent-skip arm is
+            // unreachable — meaning every successful return populates
+            // `result.fluid_tank_id_map`. The `debug_assert!` below
+            // pins that invariant: if a future allocator change makes
+            // `AddFluidNode` fallible, the assertion fires and the
+            // author has to extend `failed_fluid_tanks` tracking
+            // before the unhandled silent-skip path produces silently
+            // wrong cascade behavior.
+            if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+                failed_fluid_tanks.insert(pending_id);
+            } else {
+                debug_assert!(
+                    result.fluid_tank_id_map.contains_key(&pending_id),
+                    "apply_tank_add returned Ok(()) without populating fluid_tank_id_map; \
+                     a new silent-skip path needs failed_fluid_tanks tracking",
+                );
             }
         }
         for (op_index, pending_id, rate) in ops.fluid_source_adds {
