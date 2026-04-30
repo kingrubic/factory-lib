@@ -53,7 +53,8 @@ use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
     MutationScheduled, OperationFailureInfo, WireStaleRefDetail, WireValidationError,
-    apply_ops_to_mutation, collect_wire_validation_failures,
+    apply_ops_to_mutation, build_pending_remap_tables, collect_wire_validation_failures,
+    remap_pending_refs_in_op,
 };
 use factory_protocol::power_topology::{
     AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRejected,
@@ -2357,27 +2358,61 @@ fn apply_single_mutation(
         .copied()
         .collect();
 
-    // Filter ops to just the non-stale, resolved ones.
+    // Filter, remap, cascade.
     //
-    // Pending-ID numbering caveat: wire pending IDs are per-kind
-    // (`PendingFactoryId(N)` = N-th `AddFactory` in the batch). Most
-    // `Add*` variants carry no refs to validate, so filtering can't
-    // strike them — pending IDs stay aligned. The exceptions are
-    // `AddEdge` (endpoint refs) and `AddTank` (fluid-node ref): the
-    // resolver *does* match those variants in `op_has_cross_batch_ref`
-    // (`factory_protocol::resolver`), so an unresolvable cross-batch ref
-    // on either will drop the op, shifting `PendingBeltId` /
-    // `PendingFluidTankId` numbering for every subsequent op that
-    // references them. TODO: remap `Pending(N)` refs after the filter
-    // so dropped ops don't renumber survivors. Any NEW wire op that
-    // carries refs on its `Add*` variant must either update that remap
-    // or live with a known silent-renumbering hazard on partial failure.
-    let effective_ops: Vec<MutationOp> = operations
-        .into_iter()
-        .enumerate()
-        .filter(|(i, _)| !stale_op_indices.contains(i) && !unresolved_op_indices.contains(i))
-        .map(|(_, op)| op)
+    // Wire-pending IDs are per-kind and positional: `PendingFactoryId(N)` =
+    // "the N-th `AddFactory` in the wire batch", and so on. The wire-layer
+    // filter only ever drops `AddEdge` and `AddTank` (the two `Add*`
+    // variants that carry refs the validator or cross-batch resolver can
+    // reject); all other `Add*` kinds keep their original kind-positions
+    // through the filter.
+    //
+    // For `AddEdge` / `AddTank` we build per-kind remap tables ("original
+    // kind-position → post-filter kind-position or DROPPED") and rewrite
+    // every surviving op's `BeltIdRef::Pending` / `FluidTankIdRef::Pending`
+    // in place. Refs to surviving `Add*` ops are rewritten so the builder
+    // counter still resolves them; refs to dropped `Add*` ops surface as
+    // a per-op `is_dependency_failure: true` cascade and the referencing
+    // op is itself filtered from the effective batch — preserving
+    // user-intent semantics across partial failures (the user's
+    // `PendingBeltId(N)` keeps pointing at the same belt rather than
+    // silently slipping onto a different surviving belt).
+    //
+    // `original_op_index_for[k]` records the original wire batch index of
+    // `effective_ops[k]` so builder failures (whose `op_index` is the
+    // post-filter position) can be reported back in original-batch space
+    // — keeping `AppliedMutation.operation_failures` indices consistent
+    // with `AppliedMutation.operations` (the pre-rewrite ops broadcast
+    // to all clients).
+    let dropped: std::collections::HashSet<usize> = stale_op_indices
+        .iter()
+        .chain(unresolved_op_indices.iter())
+        .copied()
         .collect();
+    let (belt_remap, tank_remap) = build_pending_remap_tables(&operations, &dropped);
+    let mut effective_ops: Vec<MutationOp> = Vec::with_capacity(operations.len());
+    let mut original_op_index_for: Vec<usize> = Vec::with_capacity(operations.len());
+    let mut cascade_failures: Vec<(u32, OperationFailureInfo)> = Vec::new();
+    for (i, mut op) in operations.into_iter().enumerate() {
+        if dropped.contains(&i) {
+            continue;
+        }
+        match remap_pending_refs_in_op(&mut op, &belt_remap, &tank_remap) {
+            Ok(()) => {
+                effective_ops.push(op);
+                original_op_index_for.push(i);
+            }
+            Err(reason) => {
+                cascade_failures.push((
+                    i as u32,
+                    OperationFailureInfo {
+                        reason: reason.to_string(),
+                        is_dependency_failure: true,
+                    },
+                ));
+            }
+        }
+    }
 
     let result = universe.mutate_segment(segment_id, |m| {
         apply_ops_to_mutation(m, &effective_ops);
@@ -2399,9 +2434,16 @@ fn apply_single_mutation(
     // Fire the sink before extracting id_mappings/item_loss.
     cache_sink(segment_id, &commit_result);
     let id_mappings = factory_protocol::mutation::build_id_mappings(&commit_result);
-    // Collect per-op failures from both sources: wire-validation stale
-    // refs (pre-pass) and builder-time commit failures (direct errors +
-    // dependency cascades).
+    // Collect per-op failures from four sources, all keyed by the
+    // **original** wire batch index so consumers can correlate against
+    // `AppliedMutation.operations`:
+    //   1. Wire-validation stale refs (pre-pass; original index already).
+    //   2. Builder commit failures (direct + cascade); their op_index is
+    //      the post-filter position, remapped here via
+    //      `original_op_index_for`.
+    //   3. Cross-batch unresolved refs (resolver pre-pass; original index).
+    //   4. Pending-ref cascade failures from the wire-layer filter
+    //      (`Pending(N)` referenced a dropped `AddEdge`/`AddTank`).
     let mut operation_failures: Vec<(u32, OperationFailureInfo)> = wire_failures
         .iter()
         .filter_map(|e| match e {
@@ -2419,9 +2461,17 @@ fn apply_single_mutation(
             WireValidationError::SegmentMissing => None,
         })
         .collect();
-    operation_failures.extend(builder_failures.iter().map(|(idx, failure)| {
+    operation_failures.extend(builder_failures.iter().map(|(post_idx, failure)| {
+        // Builder's op_index is the position in the filtered effective_ops
+        // vec; map it back to the original wire batch index. The
+        // `unwrap_or` is defensive — `original_op_index_for` is built in
+        // lockstep with `effective_ops`, so post_idx is always in range.
+        let original_idx = original_op_index_for
+            .get(*post_idx)
+            .copied()
+            .unwrap_or(*post_idx);
         (
-            *idx as u32,
+            original_idx as u32,
             OperationFailureInfo {
                 reason: failure.error.to_string(),
                 is_dependency_failure: failure.kind
@@ -2440,6 +2490,9 @@ fn apply_single_mutation(
             },
         )
     }));
+    // Wire-layer cascade failures: ops whose `Pending(N)` referenced a
+    // dropped Add* op. Already keyed by original wire batch index.
+    operation_failures.extend(cascade_failures);
     Ok(AppliedMutation {
         request_id,
         handle,

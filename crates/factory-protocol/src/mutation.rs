@@ -26,8 +26,9 @@ use rkyv::{Archive, Deserialize, Serialize};
 // factory-core. Keeping the re-export here also avoids a wire-level crate
 // boundary hop for consumers that already import from this module.
 pub use factory_core::world::{
-    MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError, apply_ops_to_mutation,
-    collect_wire_validation_failures, validate_wire_ops,
+    MutationOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
+    apply_ops_to_mutation, build_pending_remap_tables, collect_wire_validation_failures,
+    remap_pending_refs_in_op, validate_wire_ops,
 };
 
 /// Build `IdMappings` from a [`CommitResult`], pairing each real id with

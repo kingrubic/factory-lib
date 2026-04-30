@@ -1609,6 +1609,175 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
     );
 }
 
+/// Pending-ref cascade + remap when the wire-layer filter drops an
+/// `AddEdge` mid-batch. Locks in the contract that a downstream
+/// `BeltIdRef::Pending(N)` either:
+///   - cascades to a per-op `is_dependency_failure: true` failure if N
+///     names the dropped `AddEdge`, OR
+///   - is silently rewritten to the surviving Add*'s post-filter
+///     kind-position so the user's "PendingBeltId(N) = my N-th
+///     AddEdge" intent is preserved across partial failures.
+///
+/// Without remap, the second op below would drop straight onto the
+/// first surviving belt — applying user-intent for op[3] against the
+/// wrong entity. Without cascade, op[2] would silently unbind whatever
+/// happens to be at PendingBeltId(0) in the post-filter ordering.
+#[test]
+fn wire_pending_ref_cascade_drops_when_target_addedge_filtered() {
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::RouterIdRef;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, PendingBeltId, PendingEdgeSpec, RouterSpec,
+    };
+    use factory_protocol::mutation::MutationRequest;
+
+    let mut h = TestHarness::new(1);
+
+    // Add a router so we have a known router_id with generation 0.
+    h.submit_mutation(
+        0,
+        vec![CoreMutationOp::AddRouter {
+            spec: RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            },
+        }],
+    );
+    h.tick();
+
+    let router_id = {
+        let seg = h.server.universe().segment(h.segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        (0u16..u16::MAX)
+            .map(factory_types::RouterId::new)
+            .find(|id| seg.router_arrays().is_valid(*id))
+            .expect("router present after add")
+    };
+
+    // 4-op batch. The structure exercises both halves of the cascade
+    // contract in a single batch:
+    //
+    //   op[0] AddEdge with STALE router endpoint    → wire-validation drops
+    //   op[1] AddEdge dangling (would survive)       → PendingBeltId(1)
+    //   op[2] RemoveBelt { Pending(0) }              → cascade-drop (target dropped)
+    //   op[3] RemoveBelt { Pending(1) }              → remap to Pending(0), applies
+    //
+    // Pre-fix: op[2] would silently target what ended up at builder
+    // position 0 (op[1]'s belt), AND op[3]'s Pending(1) would resolve
+    // to nothing (only one surviving AddEdge). Two distinct broken
+    // behaviours collapse into one failing assertion below if either
+    // regresses.
+    let stale_router_ref = RouterIdRef::Existing {
+        id: router_id,
+        generation: 99, // wrong; real generation is 0
+    };
+    let request_id = 4242u64;
+    let client_handle = h.clients[0].0;
+    let _submit = h.server.process(ServerInput::ClientMutation {
+        client: client_handle,
+        request: MutationRequest {
+            request_id,
+            segment_id: h.segment_id,
+            operations: vec![
+                CoreMutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Dangling,
+                        to: BeltEndpointRef::Connected(ConnectionTarget::Router {
+                            router: stale_router_ref,
+                            slot: factory_core::logistics::RouterPortSlot::append(
+                                factory_core::logistics::router::RouterPortKind::Priority,
+                            ),
+                        }),
+                        belt_length: 128,
+                        belt_speed: 1,
+                    },
+                },
+                CoreMutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Dangling,
+                        to: BeltEndpointRef::Dangling,
+                        belt_length: 128,
+                        belt_speed: 1,
+                    },
+                },
+                CoreMutationOp::RemoveBelt {
+                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(0)),
+                },
+                CoreMutationOp::RemoveBelt {
+                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(1)),
+                },
+            ],
+        },
+    });
+    let tick_outputs = h.server.force_tick();
+
+    let applied = tick_outputs
+        .into_iter()
+        .find_map(|o| match o {
+            ServerOutput::SendTick {
+                mutations_applied, ..
+            } => mutations_applied
+                .iter()
+                .find(|m| m.request_id == request_id)
+                .cloned(),
+            _ => None,
+        })
+        .expect("AppliedMutation for cascade test");
+
+    // Two failures, both keyed by original wire indices: op[0] (stale
+    // router endpoint, Direct) and op[2] (cascade from op[0]'s drop).
+    // op[1] (AddEdge survived) and op[3] (RemoveBelt remapped to the
+    // surviving belt, applied) carry no failures.
+    let failed_indices: Vec<u32> = applied.operation_failures.iter().map(|(i, _)| *i).collect();
+    let mut sorted = failed_indices.clone();
+    sorted.sort();
+    assert_eq!(
+        sorted,
+        vec![0, 2],
+        "expected failures at original op indices [0, 2] only; got {failed_indices:?}",
+    );
+
+    let by_idx: std::collections::HashMap<u32, _> = applied
+        .operation_failures
+        .iter()
+        .map(|(i, info)| (*i, info))
+        .collect();
+    let op0 = by_idx.get(&0).expect("op[0] failure present");
+    assert!(
+        !op0.is_dependency_failure,
+        "op[0] is a Direct stale-ref failure, not a cascade: {}",
+        op0.reason,
+    );
+    let op2 = by_idx.get(&2).expect("op[2] failure present");
+    assert!(
+        op2.is_dependency_failure,
+        "op[2] cascade must be marked is_dependency_failure: {}",
+        op2.reason,
+    );
+    assert!(
+        op2.reason.contains("PendingBeltId(0)") || op2.reason.contains("AddEdge"),
+        "op[2] cascade reason must reference the dropped AddEdge target: {}",
+        op2.reason,
+    );
+
+    // Side effects: op[1]'s belt was added then op[3] removed it via
+    // remap, so the segment ends with no live belts. If remap had
+    // misbehaved, op[3] would have failed (Pending(1) out of range)
+    // and one belt would remain.
+    let seg = h.server.universe().segment(h.segment_id).unwrap();
+    let seg = seg.lock().unwrap();
+    let live_belts = (0u16..u16::MAX)
+        .map(factory_types::BeltId::new)
+        .filter(|id| seg.belt_sleep_arrays().is_valid(*id))
+        .count();
+    assert_eq!(
+        live_belts, 0,
+        "remap of op[3]'s PendingBeltId(1) → Pending(0) should remove the surviving belt",
+    );
+}
+
 // =============================================================================
 // Lockstep determinism regression
 // =============================================================================
