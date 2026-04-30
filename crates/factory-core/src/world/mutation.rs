@@ -1062,6 +1062,13 @@ pub enum MutationError {
     /// `FluidNodeOperationFailed` but wraps `PassiveFluidSourceError`, which
     /// has its own error taxonomy (`SourceNotFound`, `NotAttached`).
     PassiveFluidSourceOperationFailed { source: PassiveFluidSourceError },
+    /// A `RemoveTank { tank: Pending(N) }` referenced a [`PendingFluidTankId`]
+    /// whose `AddTank` op failed (or silently skipped) earlier in the same
+    /// batch. Surfaced as a [`FailureKind::DependencyFailed`] cascade so the
+    /// caller sees the dependency rather than a silent skip — symmetric with
+    /// [`Self::FactoryNotFound`] / [`Self::BeltNotFound`] in their dep-failed
+    /// helpers.
+    FluidTankDependencyFailed { pending: PendingFluidTankId },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1148,6 +1155,13 @@ impl std::fmt::Display for MutationError {
             }
             Self::PassiveFluidSourceOperationFailed { source } => {
                 write!(f, "Passive fluid source operation failed: {}", source)
+            }
+            Self::FluidTankDependencyFailed { pending } => {
+                write!(
+                    f,
+                    "Fluid tank {:?} unavailable: its AddTank failed earlier in the batch",
+                    pending,
+                )
             }
         }
     }
@@ -3079,6 +3093,12 @@ impl<'a> SegmentMutation<'a> {
         let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
         let failed_routers: HashSet<PendingRouterId> = HashSet::new();
         let failed_stations: HashSet<PendingStationId> = HashSet::new();
+        // `apply_tank_add` populates `result.fluid_tank_id_map` on success
+        // and is silent on the rare unresolvable-node-ref path. Track both
+        // the `Err` and the silent-skip cases so a downstream
+        // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
+        // `tank_ref_dep_failed` instead of silently returning `Ok(())`.
+        let mut failed_fluid_tanks: HashSet<PendingFluidTankId> = HashSet::new();
 
         for (op_index, pending_id, spec) in ops.factory_adds {
             if let Err(e) = add_factory_to_segment(segment, pending_id, spec, registry, &mut result)
@@ -3113,14 +3133,22 @@ impl<'a> SegmentMutation<'a> {
             add_fluid_node_to_segment(segment, pending_id, &mut result);
         }
         for (op_index, pending_id, node, capacity) in ops.tank_adds {
-            if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+            match apply_tank_add(segment, pending_id, node, capacity, &mut result) {
+                Err(e) => {
+                    push_direct_failure(&mut failures, op_index, e);
+                    failed_fluid_tanks.insert(pending_id);
+                }
+                Ok(()) => {
+                    // `apply_tank_add` silently returns `Ok(())` when the
+                    // node ref doesn't resolve (e.g., `Pending(N)` out of
+                    // range). `AddFluidNode` is infallible so this path is
+                    // unreachable today, but track defensively so the
+                    // dependency cascade works if a future allocator change
+                    // makes node-add fallible.
+                    if !result.fluid_tank_id_map.contains_key(&pending_id) {
+                        failed_fluid_tanks.insert(pending_id);
+                    }
+                }
             }
         }
         for (op_index, pending_id, rate) in ops.fluid_source_adds {
@@ -3353,14 +3381,18 @@ impl<'a> SegmentMutation<'a> {
             }
         }
         for (op_index, tank_ref) in ops.tank_removals {
+            // Mirror the factory / storage / belt cascade: report a
+            // `DependencyFailed` when the referenced pending tank's
+            // `AddTank` failed earlier in the batch, instead of silently
+            // returning `Ok(())` from `apply_tank_removal`. Existing refs
+            // (and live pending refs) fall through to `apply_tank_removal`
+            // unchanged.
+            if let Some(dep_error) = tank_ref_dep_failed(&tank_ref, &failed_fluid_tanks) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
             if let Err(e) = apply_tank_removal(segment, tank_ref, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
+                push_direct_failure(&mut failures, op_index, e);
             }
         }
         for (op_index, node_ref) in ops.fluid_node_removals {
@@ -5659,6 +5691,26 @@ fn belt_ref_dep_failed(r: &BuilderBeltRef, result: &CommitResult) -> Option<Muta
         BuilderBeltRef::Pending(p) if !result.belt_id_map.contains_key(p) => {
             // Use a sentinel belt id; the caller cares about the kind, not the id.
             Some(MutationError::BeltNotFound(BeltId::new(0)))
+        }
+        _ => None,
+    }
+}
+
+/// Returns `Some(error)` if the tank ref names a pending tank whose
+/// `AddTank` op failed in the same batch. Mirrors
+/// [`belt_ref_dep_failed`] for the fluid-tank kind: an `AddTank` that
+/// returns `Err` (or silently skips because its node ref didn't
+/// resolve) is recorded in `failed`, and a downstream
+/// `RemoveTank { Pending(p) }` referencing it surfaces as a
+/// [`FailureKind::DependencyFailed`] cascade instead of silently
+/// returning `Ok(())` from `apply_tank_removal`.
+fn tank_ref_dep_failed(
+    r: &BuilderFluidTankRef,
+    failed: &HashSet<PendingFluidTankId>,
+) -> Option<MutationError> {
+    match r {
+        BuilderFluidTankRef::Pending(p) if failed.contains(p) => {
+            Some(MutationError::FluidTankDependencyFailed { pending: *p })
         }
         _ => None,
     }

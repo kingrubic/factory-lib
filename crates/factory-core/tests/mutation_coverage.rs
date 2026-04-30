@@ -3339,6 +3339,67 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     }
 }
 
+/// Builder cascade: when an in-batch `AddTank` fails (e.g., points at a
+/// non-existent fluid node), a downstream `RemoveTank { Pending(p) }`
+/// referencing it surfaces as `FailureKind::DependencyFailed` with the
+/// new `MutationError::FluidTankDependencyFailed { pending }` instead
+/// of silently returning `Ok(())` from `apply_tank_removal`. Mirror of
+/// the factory / belt cascade story for the fluid-tank kind.
+///
+/// Pre-fix: the AddTank failure was Direct (correct) but the downstream
+/// RemoveTank silently skipped — clients saw no failure for the second
+/// op even though it was meaningless.
+#[test]
+fn test_tank_remove_cascades_on_failed_add_in_same_batch() {
+    use factory_core::world::mutation::{
+        BuilderFluidNodeRef, BuilderFluidTankRef, MutationError, PendingFluidTankId,
+    };
+    use factory_types::FluidNodeId;
+
+    let mut segment = empty_segment();
+    let mut mutation = segment.begin_mutation();
+    // Force the AddTank to fail: target a fluid-node id that doesn't
+    // exist in the segment. `apply_tank_add` returns Err with
+    // `FluidNodeOperationFailed { source: NodeNotFound(_) }`, marking
+    // the pending tank as failed.
+    let bogus_node = BuilderFluidNodeRef::Existing(FluidNodeId(999));
+    let pending_tank = mutation.add_tank(bogus_node, 1_000);
+    // Downstream removal references the failed pending tank — must
+    // surface as DependencyFailed.
+    mutation.remove_tank(BuilderFluidTankRef::Pending(pending_tank));
+    let failures = mutation
+        .commit_default()
+        .expect_err("commit should fail with at least one entry");
+
+    // Expect exactly two failures: AddTank (Direct) + RemoveTank
+    // (DependencyFailed).
+    assert_eq!(failures.failures.len(), 2, "{:?}", failures.failures);
+    let add_failure = failures
+        .failures
+        .iter()
+        .find(|(_, f)| f.kind == FailureKind::Direct)
+        .expect("AddTank produces a Direct failure");
+    assert!(
+        matches!(
+            &add_failure.1.error,
+            MutationError::FluidNodeOperationFailed { .. }
+        ),
+        "AddTank's direct failure must surface the underlying NodeNotFound, got {:?}",
+        add_failure.1.error,
+    );
+    let dep_failure = failures
+        .failures
+        .iter()
+        .find(|(_, f)| f.kind == FailureKind::DependencyFailed)
+        .expect("RemoveTank cascades as DependencyFailed");
+    match &dep_failure.1.error {
+        MutationError::FluidTankDependencyFailed { pending } => {
+            assert_eq!(*pending, PendingFluidTankId(0));
+        }
+        other => panic!("expected FluidTankDependencyFailed, got {:?}", other),
+    }
+}
+
 /// Builder path: full passive-fluid-source lifecycle (add → attach → detach
 /// → remove) in a single atomic batch. Exercises pending-ref resolution
 /// for both the new fluid-source id map AND the attach/detach flow's
