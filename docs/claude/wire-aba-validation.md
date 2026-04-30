@@ -1,0 +1,222 @@
+# Wire-ABA Validation
+
+How the server protects against stale wire requests when slot reuse is in
+play. Companion to [id-generation.md](id-generation.md), which covers the
+internal sidecar mechanism. This doc focuses on the **wire** layer:
+what runs at apply time, where rejections surface, and what cascade
+semantics the protocol guarantees.
+
+## Threat model
+
+The server architecture allows clients to submit mutation requests
+based on an arbitrarily stale view of the world (up to the resync
+threshold). When a tombstoned/freelisted slot has been reused for a
+different entity, a stale client request would otherwise land on the
+new entity — a data-corruption-grade bug ("I clicked X and Y
+changed"). Wire-ABA validation closes this path.
+
+Threats split into:
+
+- **Intra-tick** — internal caches holding IDs across mutation points
+  inside one process. Handled by the per-array sidecar (see
+  [id-generation.md](id-generation.md)).
+- **Cross-process** — a laggy client's request reaching the server
+  after the slot it named was freed and reallocated. **This doc.**
+
+## Wire shape
+
+Every wire `MutationOp` / `PowerTopologyOp` variant that references an
+existing entity carries an `*IdRef` enum with three variants:
+
+```rust
+enum FactoryIdRef {
+    Existing { id: FactoryId, generation: u16 },
+    Pending(PendingFactoryId),
+    PendingInScheduled { handle: ScheduledMutationHandle, op_index: u16 },
+}
+```
+
+Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
+`FluidNodeIdRef`, `FluidTankIdRef`, `PassiveFluidSourceIdRef`,
+`PowerNodeIdRef`, `EnergyBufferIdRef`, `PassiveConsumerIdRef`,
+`PassiveGeneratorIdRef`, `ActivePowerBufferIdRef`. `BufferedNodeRef`
+(used by `AddEdge` endpoints) flattens the same three variants per kind.
+
+- **Existing**: ABA-validated. Server checks `generation` against the
+  per-array sidecar at apply time.
+- **Pending**: positional reference to an `Add*` op earlier in the same
+  batch. No generation; resolved at builder commit.
+- **PendingInScheduled**: cross-batch reference to an `Add*` in a
+  *different* scheduled batch. Resolved by an apply-time pre-pass that
+  rewrites it into `Existing { id, generation }` from the referenced
+  batch's `IdMappings`. Fails per-op as `UnresolvedHandle` if the handle
+  is unknown, cancelled, failed, or out of range.
+
+`IdMappings` (broadcast in `AppliedMutation`) carries
+`(pending_index, id, generation)` tuples for every kind so clients can
+record the initial generation alongside the new id and reference the
+entity in later batches as `Existing { id, generation }`.
+
+## Where validation runs
+
+The server runs validation at **apply time only**, not at schedule time.
+Concretely (`factory-server/src/lib.rs:apply_single_mutation`):
+
+1. **Cross-batch resolver** rewrites every `PendingInScheduled` into
+   `Existing { id, generation }` using the handle index. Unresolvable
+   refs become per-op `UnresolvedHandle` failures and the containing op
+   is dropped from the effective batch.
+2. **Wire validation** (`collect_wire_validation_failures`) walks every
+   op's `Existing*` refs and checks each generation claim against the
+   per-array sidecar via `Universe::validate_*_ref`. Stale refs become
+   per-op `StaleReference` failures and the containing op is dropped.
+3. **Cascade + remap** (`remap_pending_refs_in_op`) rewrites surviving
+   `BeltIdRef::Pending` and `FluidTankIdRef::Pending` refs to their
+   post-filter kind-positions; refs to dropped `Add*` ops cascade to
+   per-op `is_dependency_failure: true` failures.
+4. **Builder commit** runs the surviving ops through
+   `apply_ops_to_mutation` → `SegmentMutation::commit`. Builder failures
+   surface as `Direct` (the op itself failed) or `DependencyFailed`
+   (an in-batch `Pending` ref's `Add*` failed).
+
+All four failure sources land in `AppliedMutation::operation_failures`
+keyed by **original wire batch index** — clients can correlate against
+`AppliedMutation::operations` (which echoes the pre-rewrite ops).
+
+The schedule-time path (`handle_client_mutation_impl`) only checks
+`SegmentMissing`. Generation claims and projected-state contradictions
+are deferred to apply time. Rationale: validating at schedule time
+would require a "projected sidecar" walk over `pending_mutations` to
+account for in-flight bumps, and the apply-time validator already has
+the post-prior-applies state in hand for free. Two queued requests
+that both pass schedule-time validation but race at apply time still
+get the right answer — whichever lands second sees the bumped sidecar
+and reports `StaleReference`.
+
+## Rejection error taxonomy
+
+Wire rejections distinguish:
+
+- `MutationErrorKind::NodeNotFound` — segment unknown, or a
+  schedule-time hard error.
+- `MutationErrorKind::StaleReference { op_index, kind, claimed_gen, actual_gen }`
+  — apply-time generation mismatch. `actual_gen = Some(n)` for live-slot
+  mismatch (caller's view is older than the current allocation);
+  `actual_gen = None` for tombstoned/never-existed slots. Clients
+  separate "re-fetch state" from "user error" by inspecting `actual_gen`.
+- `MutationErrorKind::UnresolvedHandle { handle, op_index, kind }` —
+  cross-batch ref couldn't resolve. Per-op only (best-effort apply).
+
+Per-op failures carried in `AppliedMutation::operation_failures` use the
+same `is_dependency_failure: bool` flag from the builder cascade so the
+distinction between "this op failed directly" and "this op cascaded
+from an earlier failure" survives the wire crossing.
+
+## Validated\*Ref vs Wire\*Ref
+
+Two parallel type families:
+
+| Family | Lives in | Carries generation? | `Copy`? | Serialize? |
+|---|---|---|---|---|
+| Wire `*IdRef::Existing { id, generation }` | `factory-core/world/wire_ops.rs` re-exported from `factory-protocol` | yes | yes | yes (rkyv) |
+| `Validated*Ref` newtype | `factory-core/world/ref_validation.rs` (private to the crate) | implicit (only constructible via `validate_*_ref`) | no | no |
+
+Wire types are pre-validation, freely constructible by clients, and
+serialize over the wire. Validated types are post-validation,
+unforgeable proof that the sidecar check passed, and consumed by core
+mutation methods.
+
+The `Builder*Ref` types in between (`BuilderFactoryRef`,
+`BuilderBeltRef`, …) drop the generation field altogether — used by
+in-process callers that compose mutations without owning a generation
+they couldn't have ABA-validated. Wire→builder conversion explicitly
+discards the generation; `validate_wire_ops` has already consumed it
+by that point.
+
+## Pending-ref cascade contract
+
+`PendingBeltId(N)` and `PendingFluidTankId(N)` are positional:
+"the N-th `AddEdge` / `AddTank` in the original wire batch". Two ways
+the cascade can fire:
+
+- **Builder cascade** — the `Add*` queued cleanly but fails at commit
+  (e.g., `AddEdge` with an invalid endpoint, `AddTank` on a non-existent
+  node). Builder records the pending id in its `failed_*` set and
+  emits `DependencyFailed` for any later op referencing it. Covered by
+  `factory_ref_dep_failed` / `tank_ref_dep_failed` / siblings.
+- **Wire-layer cascade** — the `Add*` itself was filtered before
+  reaching the builder (stale `Existing*` endpoint or unresolvable
+  cross-batch ref). The remap pass in `apply_single_mutation` builds
+  per-kind tables `[Option<u16>]` from the original batch and either
+  rewrites surviving `Pending(N)` refs to their post-filter kind-position
+  or drops the referencing op as a `WireCascadeReason::DroppedAdd*`
+  cascade.
+
+Only `AddEdge` and `AddTank` are filterable at the wire layer — they're
+the only `Add*` variants carrying refs that the validator or resolver
+can reject. Other `Add*` kinds (factory, storage, router, station,
+fluid node, fluid source) carry no refs and can't be filtered, so
+their pending-ref kind-positions never shift.
+
+## Sidecar serialization
+
+Sidecars ride along with the segment / world snapshot. Per-segment
+sidecars (`FactoryArrays.generations`, `BeltSleepArrays.generations`,
+…) are part of the SoA structs that serialize with `Segment`; world-
+level ones (`power_network_generations`, `drone_network_generations`)
+are explicit fields on `WorldSnapshot` / `UniverseSnapshot`. New
+clients joining mid-session inherit the live sidecar state through the
+same `UniverseSnapshot` mechanism used for save/load.
+
+## Cross-segment validation
+
+Wire `MutationOp` is single-segment by construction — `MutationRequest`
+carries one `segment_id`, and segment-local refs (factory, storage,
+router, etc.) are validated against that segment's sidecar.
+Cross-segment ABA in the drone path is handled separately:
+`RequestId.segment_generation` defeats reuse of a freed segment
+slot in flight messages (see the `RequestId::from_segment` usage in
+`drone/queues.rs`).
+
+`PowerTopologyOp` is world-scoped — `ConnectPowerNodes(a, b)` can name
+power nodes in different segments of the same world. Validation runs
+against the world's sidecar; `validate_power_topology_ops` (client-
+side pre-pass) and `apply_power_topology_ops` (server apply) share the
+same checks.
+
+## Forward-compat fields with no real sidecar
+
+Two pending IDs use a monotonic counter (no slot reuse): `FluidNodeId`
+and `PowerNodeId`. Their `Existing` wire variant still carries a
+`generation: u16` field for symmetry, but the validator only fires
+`NotFound` (slot doesn't exist) and accepts the claimed generation
+as-is. Adopting a slot-reusing allocator for either kind would only
+need a new sidecar wired into `validate_*_ref`; the wire format stays
+the same.
+
+## Save-file migration
+
+`SAVE_VERSION` is currently a placeholder (pinned at `0`). Per the
+breaking-changes-are-acceptable policy, any change to the archived
+shape of `Segment` / `World` / `Universe` would bump it; older blobs
+fail `Universe::from_save_bytes` with `SaveError::VersionMismatch`.
+When external save consumers appear, restart the running counter and
+maintain a `Version history` section in
+`factory-core/src/world/snapshot.rs`.
+
+## Pointers
+
+- `factory-core/src/world/wire_ops.rs` — `MutationOp`,
+  `apply_ops_to_mutation`, `validate_wire_ops`,
+  `collect_wire_validation_failures`, `remap_pending_refs_in_op`,
+  `build_pending_remap_tables`.
+- `factory-core/src/world/power_wire_ops.rs` /
+  `factory-core/src/world/power_wire_validate.rs` /
+  `factory-core/src/world/power_wire_apply.rs` — power-topology wire
+  IR + validator + executor.
+- `factory-core/src/world/ref_validation.rs` — `Validated*Ref`
+  newtypes and the `Universe::validate_*_ref` methods.
+- `factory-server/src/lib.rs::apply_single_mutation` — single
+  source of truth for the apply-time validation pipeline.
+- `factory-protocol/src/mutation.rs` — `IdMappings`,
+  `AppliedMutation`, `MutationErrorKind`, `OperationFailureInfo`.
