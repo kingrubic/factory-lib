@@ -1778,6 +1778,165 @@ fn wire_pending_ref_cascade_drops_when_target_addedge_filtered() {
     );
 }
 
+/// Lockstep regression: a batch where the wire-layer filter drops an
+/// `AddEdge` AND a downstream op references a surviving `AddEdge` via
+/// `PendingBeltId(N)` must produce byte-identical state on server +
+/// every networked client.
+///
+/// Before the apply pipeline was hoisted, the server ran a remap pass
+/// that rewrote `Pending(N)` refs to post-filter kind-positions; the
+/// client only filtered. So:
+///   - op[0]: AddEdge with stale router endpoint → drops on both
+///     sides during wire validation.
+///   - op[1]: AddEdge dangling → survives; PendingBeltId(0) on server,
+///     PendingBeltId(0) on client.
+///   - op[2]: AddEdge dangling → survives; PendingBeltId(1) on server,
+///     PendingBeltId(1) on client.
+///   - op[3]: ConnectBeltToRouter { belt: Pending(2), … } → user
+///     intent: connect op[2]'s belt to the router.
+///
+/// Server (post-fix): remap rewrites op[3]'s Pending(2) to Pending(1).
+/// Resolves to op[2]'s belt. Connection applied. Client (pre-fix):
+/// no remap; Pending(2) doesn't resolve in belt_id_map; surfaces as
+/// `DependencyFailed`. No connection.
+///
+/// State diverges. The state_hash check below would fail without
+/// the shared apply pipeline.
+#[test]
+fn lockstep_remap_when_addedge_filtered_with_downstream_pending_ref() {
+    use factory_core::logistics::RouterPortSlot;
+    use factory_core::logistics::router::RouterPortKind;
+    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::RouterIdRef;
+    use factory_core::world::mutation::{
+        BeltEndpointRef, ConnectionTarget, PendingBeltId, PendingEdgeSpec, RouterSpec,
+    };
+
+    let (mut server, segment_id, _cfg) = setup_production_server();
+    let handle_a = ClientHandle(1);
+    let handle_b = ClientHandle(2);
+    let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
+    let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
+
+    let check =
+        |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
+            let server_hash = server.universe().state_hash();
+            let a_hash = a.universe().state_hash();
+            let b_hash = b.universe().state_hash();
+            assert_eq!(
+                a_hash, server_hash,
+                "client A diverged at {label} (a={a_hash:016x}, server={server_hash:016x})",
+            );
+            assert_eq!(
+                b_hash, server_hash,
+                "client B diverged at {label} (b={b_hash:016x}, server={server_hash:016x})",
+            );
+        };
+
+    check("post-join", &server, &client_a, &client_b);
+
+    // Step 1: add a router so we have a known router_id on every
+    // participant. Plain mutation, no Pending refs.
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 1,
+            segment_id,
+            operations: vec![CoreMutationOp::AddRouter {
+                spec: RouterSpec {
+                    priority_input_count: 1,
+                    rr_input_count: 0,
+                    priority_output_count: 1,
+                    rr_output_count: 0,
+                },
+            }],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+    let tick_outputs = server.force_tick();
+    dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+    check("after AddRouter", &server, &client_a, &client_b);
+
+    let router_id = {
+        let seg = server.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        (0u16..u16::MAX)
+            .map(factory_types::RouterId::new)
+            .find(|id| seg.router_arrays().is_valid(*id))
+            .expect("router present after add")
+    };
+
+    // Step 2: the divergence-prone batch. op[0] is forced to fail wire
+    // validation by carrying a stale generation on its router endpoint.
+    // op[3]'s Pending(2) names op[2]'s belt — the third AddEdge in the
+    // original wire batch. Without the shared remap pass, the client's
+    // builder allocates only PendingBeltId(0) and (1), so Pending(2)
+    // fails to resolve and the connection isn't applied; the server's
+    // remap rewrites Pending(2) to Pending(1) and applies the connect.
+    let stale_router_ref = RouterIdRef::Existing {
+        id: router_id,
+        generation: 99, // wrong; real generation is 0
+    };
+    let outputs = server.process(ServerInput::ClientMutation {
+        client: handle_a,
+        request: MutationRequest {
+            request_id: 2,
+            segment_id,
+            operations: vec![
+                CoreMutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Dangling,
+                        to: BeltEndpointRef::Connected(ConnectionTarget::Router {
+                            router: stale_router_ref,
+                            slot: RouterPortSlot::append(RouterPortKind::Priority),
+                        }),
+                        belt_length: 128,
+                        belt_speed: 1,
+                    },
+                },
+                CoreMutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Dangling,
+                        to: BeltEndpointRef::Dangling,
+                        belt_length: 128,
+                        belt_speed: 1,
+                    },
+                },
+                CoreMutationOp::AddEdge {
+                    spec: PendingEdgeSpec {
+                        from: BeltEndpointRef::Dangling,
+                        to: BeltEndpointRef::Dangling,
+                        belt_length: 128,
+                        belt_speed: 1,
+                    },
+                },
+                CoreMutationOp::ConnectBeltToRouter {
+                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(2)),
+                    belt_end: factory_core::world::BeltEnd::Front,
+                    router: RouterIdRef::Existing {
+                        id: router_id,
+                        generation: 0,
+                    },
+                    port_slot: RouterPortSlot::append(RouterPortKind::RoundRobin),
+                },
+            ],
+        },
+    });
+    dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &outputs, handle_b, &mut client_b);
+    let tick_outputs = server.force_tick();
+    dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
+    dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
+    check(
+        "after divergence-prone batch",
+        &server,
+        &client_a,
+        &client_b,
+    );
+}
+
 // =============================================================================
 // Lockstep determinism regression
 // =============================================================================
