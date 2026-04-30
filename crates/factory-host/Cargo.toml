@@ -11,11 +11,6 @@ sanity-check = [
     "factory-core/sanity-check",
     "factory-client/sanity-check",
 ]
-# Adds the `ConcurrentListenHost` wrapper. Pulls in factory-client's
-# `concurrent` feature so the underlying sync_render_caches_inner /
-# tick_sim_inner free fns are available, plus parking_lot for the
-# Mutex / RwLock primitives.
-concurrent = ["factory-client/concurrent", "dep:parking_lot"]
 
 [dependencies]
 factory-types = { workspace = true }
@@ -23,7 +18,10 @@ factory-core = { workspace = true }
 factory-protocol = { workspace = true }
 factory-client = { workspace = true }
 factory-server = { workspace = true }
-parking_lot = { workspace = true, optional = true }
+# Powers `ConcurrentListenHost` (Mutex / RwLock primitives). Mandatory
+# because the wrapper is part of the always-compiled API surface; see the
+# matching note in factory-client/Cargo.toml.
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 factory-core = { workspace = true, features = ["testing"] }

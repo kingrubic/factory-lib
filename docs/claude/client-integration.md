@@ -436,19 +436,13 @@ Cache sync is automatic during `process(ReceiveTick)` / `tick()`. Queries never 
 
 There is **no client-side prediction layer**. Ghost placement, rollback on rejection, and UI animation between `MutationAccepted` and `MutationApplied` are game-engine concerns — the library supplies the events but not the rendering (see [`multiplayer.md` § Prediction as overlay, not simulation](multiplayer.md)).
 
-## Multi-threaded sim/render (`concurrent` feature)
+## Multi-threaded sim/render
 
-Behind the `concurrent` feature flag, both `factory-client` and
-`factory-host` expose wrapper types that let a sim thread run ticks
-concurrently with one or more render threads. The render thread blocks
-only briefly during `sync_render_caches` (services-write window), not
-for the duration of `tick_sim`.
-
-```toml
-# Cargo.toml
-[dependencies]
-factory-host = { version = "*", features = ["concurrent"] }
-```
+Both `factory-client` and `factory-host` expose wrapper types that let
+a sim thread run ticks concurrently with one or more render threads.
+The render thread blocks only briefly during `sync_render_caches`
+(services-write window), not for the duration of `tick_sim`. No
+feature flag — the wrappers are always available.
 
 Setup happens on the bare `ListenHost`; wrap when ready to share.
 

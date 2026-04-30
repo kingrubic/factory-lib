@@ -156,14 +156,13 @@ tick path bypasses it.
 | Manage drone networks / transport cost configs             | `client` directly (flat methods)     |
 | Query `Universe` state not covered by a facade             | `client.universe()` (read-only)      |
 | Work against `Universe` without cache sync (server/host)   | core tier: `universe.world(w)?`      |
-| Drive sim+render concurrently across threads               | `ConcurrentNetworkedClient` / `ConcurrentListenHost` (`concurrent` feature) |
+| Drive sim+render concurrently across threads               | `ConcurrentNetworkedClient` / `ConcurrentListenHost` |
 
-## Concurrent wrappers (`concurrent` feature)
+## Concurrent wrappers
 
-Behind the `concurrent` feature flag (off by default; pulls in
-`parking_lot`), `factory-client::concurrent::ConcurrentNetworkedClient`
-and `factory-host::concurrent::ConcurrentListenHost` wrap their bare
-counterparts with two locks:
+`factory-client::concurrent::ConcurrentNetworkedClient` and
+`factory-host::concurrent::ConcurrentListenHost` wrap their bare
+counterparts with two locks (no feature flag; always available):
 
 - `parking_lot::Mutex<SimSlot>` — sim-side state. Held by the sim thread
   for the duration of [`tick_sim`]. Render reads are unaffected because

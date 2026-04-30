@@ -8,11 +8,6 @@ license.workspace = true
 [features]
 default = []
 sanity-check = ["factory-core/sanity-check"]
-# Adds the `ConcurrentNetworkedClient` wrapper for sim+render thread
-# splitting (parking_lot::Mutex<SimSlot> + parking_lot::RwLock<ClientServices>).
-# Single-threaded users pay nothing — the wrapper module and the
-# parking_lot dep are gated behind this flag.
-concurrent = ["dep:parking_lot"]
 
 [dependencies]
 factory-types = { workspace = true }
@@ -24,7 +19,11 @@ factory-types = { workspace = true }
 factory-core = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
 tracing = { workspace = true }
-parking_lot = { workspace = true, optional = true }
+# Powers `ConcurrentNetworkedClient` (Mutex<SimSlot> + RwLock<ClientServices>).
+# Mandatory because the wrapper is part of the always-compiled API surface.
+# Single-threaded embedders that never reference the wrapper still pay the
+# dep's compile time, but link-time DCE prunes unused wrapper code.
+parking_lot = { workspace = true }
 
 [dev-dependencies]
 factory-core = { workspace = true, features = ["testing"] }

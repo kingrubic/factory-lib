@@ -12,8 +12,6 @@
 //! the contract that matters: MT mode behaves identically to single
 //! mode under the same input sequence.
 
-#![cfg(feature = "concurrent")]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;

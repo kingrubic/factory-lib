@@ -93,7 +93,6 @@
 mod active_power_buffer_cache;
 mod belt_cache;
 mod buffer_cache;
-#[cfg(feature = "concurrent")]
 pub mod concurrent;
 mod entity_cache;
 mod factory_cache;

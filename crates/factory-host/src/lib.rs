@@ -71,7 +71,6 @@
 //! }
 //! ```
 
-#[cfg(feature = "concurrent")]
 pub mod concurrent;
 
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};

@@ -11,8 +11,6 @@
 //! favour of deterministic ordering tests (see
 //! `process_receive_tick_releases_services_during_sim_phase`).
 
-#![cfg(feature = "concurrent")]
-
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
