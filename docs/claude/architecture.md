@@ -44,7 +44,7 @@ Components skip execution when idle using a sleep/wake system:
 
 Sleep conditions:
 - **Factories**: Sleep mid-cycle until completion tick; sleep when waiting for inputs/outputs/power
-- **Belts**: Sleep when empty with no input; sleep when items blocked at front with no output
+- **Belts**: Sleep when empty with no input; sleep when front-stalled (`output_blocked && has_front_item`) AND fully compressed (`!needs_compaction()` — all items packed into one continuous group at the front, no internal gaps still being closed). While not yet compressed, the belt must keep a timed wake live so back-pulls and gap-closing advances keep firing — see [review-checklists.md](review-checklists.md#belt-system-high-complexity) "Front blocked ≠ belt idle" for why "back room" and "pulled this tick" are misleading proxies for this
 - **Routers**: Sleep when inputs empty or outputs full
 
 ## Cache Sync (Sim ↔ Client Coupling)

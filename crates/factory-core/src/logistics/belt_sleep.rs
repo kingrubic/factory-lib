@@ -623,4 +623,39 @@ mod tests {
         assert_eq!(arrays.last_computed_tick(BeltId::new(0)), 50);
         assert_eq!(arrays.last_computed_tick(BeltId::new(1)), 50);
     }
+
+    /// Event-waking a belt from `TICK_NEVER` must reset `last_computed_tick`
+    /// to `tick - 1` so the next `run_lazy` computes `elapsed = 1` (not the
+    /// full sleep duration). A subsequent `current_tick + 1` wake set after
+    /// execution must then dispatch on the very next tick.
+    #[test]
+    fn wake_from_tick_never_resets_lct_and_next_tick_dispatches() {
+        let mut arrays = BeltSleepArrays::new();
+        let bid = arrays.add(40);
+
+        arrays.set_sleeping_batch(&[bid], 100);
+        assert_eq!(arrays.get_wake_at_tick(bid), TICK_NEVER);
+        assert_eq!(arrays.last_computed_tick(bid), 100);
+
+        arrays.wake(bid, 150, None);
+        assert_eq!(arrays.get_wake_at_tick(bid), 150);
+        assert_eq!(
+            arrays.last_computed_tick(bid),
+            149,
+            "event-wake from TICK_NEVER must make the next run_lazy elapsed exactly 1"
+        );
+
+        let due = arrays.drain_due(150);
+        assert_eq!(due, vec![bid]);
+        arrays.reschedule_after_execution(bid, 151, 150);
+        assert_eq!(arrays.get_wake_at_tick(bid), 151);
+        assert_eq!(arrays.last_computed_tick(bid), 150);
+
+        let due = arrays.drain_due(151);
+        assert_eq!(
+            due,
+            vec![bid],
+            "a current_tick + 1 wake recorded after execution must dispatch next tick"
+        );
+    }
 }

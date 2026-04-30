@@ -244,11 +244,26 @@ impl BeltStateSnapshot {
         let has_front_item = belt.empty_space_front == 0 && !belt.items.is_empty();
         let has_back_space = belt.empty_space_back >= ITEM_SIZE;
 
-        // When the output endpoint blocked (buffer full, filter mismatch, etc.),
-        // sleep until event-woken rather than busy-waiting at current_tick + 1.
-        // BeltSleepArrays::wake() resets last_computed_tick when waking from
-        // TICK_NEVER, preventing fast-forward of accumulated sleep ticks.
-        let wake_at_tick = if belt.output_blocked && has_front_item {
+        // Sleep with TICK_NEVER (event-wake only) when the belt is fully
+        // idle: front is blocked AND no internal motion is still pending.
+        // `!needs_compaction()` directly expresses this — when there are
+        // no internal gaps, items are packed at the front and can't advance
+        // further, back space won't grow on its own, and the only meaningful
+        // next wake is event-driven (upstream emit, sink unblock).
+        //
+        // While the belt is still compacting, trailing groups are advancing
+        // forward to close gaps; the timed wake from `compute_next_wake` is
+        // required so back-pulls keep firing as space opens. Without it,
+        // the chain deadlocks against an upstream that is itself
+        // output-blocked: that upstream's only wake is its threshold-on-drain,
+        // which fires only when WE drain. `BeltSleepArrays::wake()` resets
+        // `last_computed_tick` on wake-from-TICK_NEVER so fast-forward does
+        // not accumulate sleep ticks.
+        //
+        // See review-checklists.md (Belt System → "Front blocked ≠ belt
+        // idle") for why "back room" and "pulled this tick" are misleading
+        // proxies for compaction.
+        let wake_at_tick = if belt.output_blocked && has_front_item && !belt.needs_compaction() {
             TICK_NEVER
         } else {
             belt.compute_next_wake(current_tick)
@@ -3857,6 +3872,359 @@ mod tests {
         assert_eq!(belt.items.len(), 1);
         assert_eq!(belt.items[0].stack.multiplicity, 3);
         belt.sanity_check();
+    }
+
+    // =========================================================================
+    // Wake state from `BeltStateSnapshot::into_run_result`
+    //
+    // The override `output_blocked && has_front_item -> TICK_NEVER` must
+    // additionally check that we did NOT just pull (`last_run_back_added > 0`).
+    // When we have just pulled, the upstream's buffer had items and likely
+    // still has more; we need a self-scheduled wake to keep draining it,
+    // because the upstream — if itself output-blocked — only re-engages via
+    // its threshold-on-drain, which only fires when WE drain. Without that
+    // self-scheduled wake the belt+upstream chain deadlocks.
+    //
+    // When we did NOT pull, sleeping with TICK_NEVER is correct: the belt is
+    // "compressed and idle from its own perspective" (front blocked, nothing
+    // came in), so a timed wake from `compute_next_wake` would just busy-wait.
+    // The next meaningful wake is event-driven (upstream emit or sink filter
+    // change).
+    // =========================================================================
+
+    /// We just pulled an item from upstream while front-stalled. The belt
+    /// must NOT sleep with TICK_NEVER — the upstream may have more in its
+    /// buffer and we need to keep draining it. (Original regression: the
+    /// override forced TICK_NEVER unconditionally on `output_blocked &&
+    /// has_front_item`, deadlocking the chain when the upstream was also
+    /// output-blocked.)
+    #[test]
+    fn wake_does_not_strand_back_adds_after_pulling_while_output_blocked() {
+        let config = StackSizeConfig::default();
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
+
+        // Place an item at the very front (it will be presented to the sink).
+        assert!(belt.add_item(sample_stack(1)));
+        let to_front = belt.empty_space_front;
+        run_distance(&mut belt, to_front);
+        assert_eq!(belt.empty_space_front, 0);
+
+        // Sink rejects everything → drain_to_output reports `output_blocked = true`.
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+
+        // Source has items ready to feed in.
+        let mut source = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            1,
+            BufferFilter::Typed(1),
+        );
+        assert!(source.accept_multistack(&MultiStack::new(1, 1)));
+
+        // run_lazy threads through BeltStateSnapshot::into_run_result.
+        let result = belt.run_lazy(
+            BeltEndpoints::new(
+                Some(&mut source as &mut dyn BeltSource),
+                SinkEndpoint::ItemBuffer(&mut sink),
+                &config,
+            ),
+            /* current_tick */ 100,
+            /* last_computed_tick */ 99,
+        );
+
+        assert!(
+            result.output_blocked,
+            "sink should have rejected everything"
+        );
+        assert!(
+            belt.last_run_back_added() > 0,
+            "we should have actually pulled from the source this tick \
+             (precondition for the regression)"
+        );
+        assert_ne!(
+            result.wake_at_tick, TICK_NEVER,
+            "Belt that just pulled while output-blocked must schedule a timed \
+             wake — the upstream may still have items in its buffer, and if it \
+             is itself output-blocked, our timed wake is the only thing that \
+             keeps the chain alive. See `BeltStateSnapshot::into_run_result`."
+        );
+    }
+
+    /// When the belt is output-blocked AND didn't pull anything this tick,
+    /// `TICK_NEVER` is correct: the belt is idle from its own perspective
+    /// (compressed, nothing to push, nothing came in from the back). The
+    /// next meaningful wake is event-driven.
+    ///
+    /// Sub-case 1: belt full at the back — nowhere to put incoming items.
+    #[test]
+    fn wake_is_tick_never_when_output_blocked_and_full() {
+        let config = StackSizeConfig::default();
+        // Construct a 2-slot belt fully packed (front=0, back=0, two adjacent stacks).
+        let mut belt = Belt::with_state(
+            (ITEM_SIZE * 2) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            0, // empty_space_front: head item at front
+            0, // empty_space_back: full
+            vec![
+                (MultiStack::new(1, 1), Some(0)), // contiguous with next
+                (MultiStack::new(1, 1), None),
+            ],
+        );
+        assert!(belt.is_full());
+
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+
+        let result = belt.run_lazy(
+            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut sink), &config),
+            /* current_tick */ 50,
+            /* last_computed_tick */ 49,
+        );
+
+        assert!(result.output_blocked);
+        assert!(belt.is_full());
+        assert_eq!(belt.last_run_back_added(), 0, "no pull from a full belt");
+        assert_eq!(result.wake_at_tick, TICK_NEVER);
+    }
+
+    /// Sub-case 2: belt has back room but the source was empty (or absent).
+    /// Nothing came in this tick, so a timed wake would busy-wait — we'd
+    /// just check an empty source repeatedly. TICK_NEVER is correct; the
+    /// belt re-engages on upstream emit.
+    #[test]
+    fn wake_is_tick_never_when_output_blocked_and_no_pull_this_tick() {
+        let config = StackSizeConfig::default();
+        let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
+
+        // Item at the very front, plenty of back room.
+        assert!(belt.add_item(sample_stack(1)));
+        let to_front = belt.empty_space_front;
+        run_distance(&mut belt, to_front);
+        assert_eq!(belt.empty_space_front, 0);
+        assert!(!belt.is_full(), "belt should have back room");
+
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+
+        // No source — nothing to pull this tick.
+        let result = belt.run_lazy(
+            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut sink), &config),
+            /* current_tick */ 100,
+            /* last_computed_tick */ 99,
+        );
+
+        assert!(result.output_blocked);
+        assert!(!belt.is_full());
+        assert_eq!(
+            belt.last_run_back_added(),
+            0,
+            "no source → no back additions this tick"
+        );
+        assert_eq!(
+            result.wake_at_tick, TICK_NEVER,
+            "Belt output-blocked at the front with no pull this tick has no \
+             productive timed wake — should sleep until event-woken (upstream \
+             emit, sink filter change)."
+        );
+    }
+
+    /// Belt is front-stalled but still has an internal gap. After a
+    /// successful pull that creates a gap with the existing items, the
+    /// next tick should close the gap (advance), free back room, and
+    /// allow another pull. The override must NOT fire because
+    /// `needs_compaction()` is true.
+    #[test]
+    fn wake_keeps_compacting_after_pull_with_gap() {
+        let config = StackSizeConfig::default();
+        let mut belt = Belt::with_state(
+            (ITEM_SIZE * 4) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            0,
+            (ITEM_SIZE * 2) as BeltDistance,
+            vec![
+                (MultiStack::new(1, 1), Some(0)),
+                (MultiStack::new(1, 1), None),
+            ],
+        );
+
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+        let mut source = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            1,
+            BufferFilter::Typed(1),
+        );
+        assert!(source.accept_multistack(&MultiStack::new(1, 1)));
+
+        let first = belt.run_lazy(
+            BeltEndpoints::new(
+                Some(&mut source as &mut dyn BeltSource),
+                SinkEndpoint::ItemBuffer(&mut sink),
+                &config,
+            ),
+            10,
+            9,
+        );
+        assert!(first.output_blocked);
+        assert_eq!(belt.last_run_back_added(), 1);
+        assert_eq!(belt.item_count(), 3);
+        assert_eq!(
+            first.wake_at_tick, 11,
+            "after pulling into a one-slot gap, compute_next_wake should schedule \
+             the compaction/pull retry for the next tick"
+        );
+
+        assert!(source.accept_multistack(&MultiStack::new(1, 1)));
+        let second = belt.run_lazy(
+            BeltEndpoints::new(
+                Some(&mut source as &mut dyn BeltSource),
+                SinkEndpoint::ItemBuffer(&mut sink),
+                &config,
+            ),
+            11,
+            10,
+        );
+        assert!(second.output_blocked);
+        assert_eq!(
+            belt.last_run_back_added(),
+            1,
+            "the tick-11 wake should close the gap, create back room, and pull again"
+        );
+        assert_eq!(belt.item_count(), 4);
+        assert_eq!(belt.empty_space_back, 0);
+    }
+
+    /// Pull-to-fill: when the belt pulls and the pull EXACTLY fills the
+    /// remaining back slot (`empty_space_back` goes from `ITEM_SIZE` → 0 and
+    /// the new item merges adjacent into the head group), the belt is
+    /// stable and full. `compute_next_wake` would busy-wait at
+    /// `current_tick + 1` (the `(0, None)` branch), so the override should
+    /// fire — `!needs_compaction()` correctly detects this even though
+    /// `last_run_back_added > 0`.
+    #[test]
+    fn wake_is_tick_never_when_output_blocked_after_pull_to_fill() {
+        let config = StackSizeConfig::default();
+        // 2-slot belt at speed=ITEM_SIZE. Belt has 1 item at the front (the
+        // head item, blocked by a reject-all sink). empty_space_back =
+        // ITEM_SIZE — exactly enough for one more pull.
+        let mut belt = Belt::with_state(
+            (ITEM_SIZE * 2) as BeltDistance,
+            ITEM_SIZE as BeltSpeed,
+            0,                         // empty_space_front: head at 0
+            ITEM_SIZE as BeltDistance, // empty_space_back: room for 1 more
+            vec![(MultiStack::new(1, 1), None)],
+        );
+        assert!(!belt.needs_compaction());
+        assert!(!belt.is_full());
+
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+        let mut source = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            1,
+            BufferFilter::Typed(1), // same type → will merge
+        );
+        assert!(source.accept_multistack(&MultiStack::new(1, 1)));
+
+        let result = belt.run_lazy(
+            BeltEndpoints::new(
+                Some(&mut source as &mut dyn BeltSource),
+                SinkEndpoint::ItemBuffer(&mut sink),
+                &config,
+            ),
+            10,
+            9,
+        );
+
+        assert!(result.output_blocked);
+        assert!(belt.is_full(), "pull should have filled the back");
+        assert!(belt.last_run_back_added() > 0, "we did pull this tick");
+        assert!(
+            !belt.needs_compaction(),
+            "the new item merged adjacent with the head group — no gaps remain"
+        );
+        // Show what `compute_next_wake` would return absent any override:
+        let raw_wake = belt.compute_next_wake(10);
+        assert_eq!(
+            raw_wake, 11,
+            "compute_next_wake busy-waits at current_tick+1 because items at \
+             front and belt full ((0, None) branch). This is the over-eager \
+             timed wake that the override is supposed to suppress."
+        );
+        // The override (`!needs_compaction()`) correctly fires here:
+        assert_eq!(
+            result.wake_at_tick, TICK_NEVER,
+            "Belt that pull-filled to a compressed state must sleep TICK_NEVER \
+             — there is no productive timed wake."
+        );
+    }
+
+    /// Sub-ITEM_SIZE back room with internal gap: a front-stalled belt
+    /// where `empty_space_back < ITEM_SIZE` (so we can't pull this tick)
+    /// but the head group still has a trailing gap. Items will close the
+    /// gap on subsequent ticks, eventually freeing enough back room for a
+    /// pull. The override MUST NOT fire here — `needs_compaction()` is
+    /// true, so the timed wake from `compute_next_wake` keeps the
+    /// compaction chain alive. Originally surfaced by the codex audit pass.
+    #[test]
+    fn wake_keeps_compacting_when_back_room_sub_item_size_with_gap() {
+        let config = StackSizeConfig::default();
+        let mut belt = Belt::with_state(
+            (ITEM_SIZE * 4) as BeltDistance,
+            64 as BeltSpeed,
+            0,
+            1,
+            vec![
+                (
+                    MultiStack::new(1, 1),
+                    Some((ITEM_SIZE * 2 - 1) as BeltDistance),
+                ),
+                (MultiStack::new(1, 1), None),
+            ],
+        );
+
+        let slot_limit = SlotLimitConfig::new(10);
+        let mut sink =
+            InputItemBuffer::new(SlotLimitConfigId(0), &slot_limit, BufferFilter::RejectAll);
+        let mut source = OutputItemBuffer::new(
+            SlotLimitConfigId(0),
+            &SlotLimitConfig::new(10),
+            1,
+            BufferFilter::Typed(1),
+        );
+        assert!(source.accept_multistack(&MultiStack::new(1, 1)));
+
+        let result = belt.run_lazy(
+            BeltEndpoints::new(
+                Some(&mut source as &mut dyn BeltSource),
+                SinkEndpoint::ItemBuffer(&mut sink),
+                &config,
+            ),
+            20,
+            19,
+        );
+
+        assert!(result.output_blocked);
+        assert_eq!(
+            belt.last_run_back_added(),
+            0,
+            "64 distance only grows back room from 1 to 65, still below ITEM_SIZE"
+        );
+        assert_eq!(belt.empty_space_back, 65);
+        assert!(belt.needs_compaction());
+        assert_ne!(
+            result.wake_at_tick, TICK_NEVER,
+            "the belt still has an internal gap that will create enough back room \
+             on the next tick; sleeping forever strands the ready source item"
+        );
     }
 }
 
