@@ -3,7 +3,7 @@
 //!
 //! This module owns [`MutationOp`] (the canonical IR), the
 //! [`apply_ops_to_mutation`] executor, and [`validate_wire_ops`] — the
-//! pre-apply pass that checks each `*IdRef::Existing` generation claim
+//! pre-apply pass that checks each `*IdRef::External` generation claim
 //! against the server's per-array sidecars via `Universe::validate_*_ref`.
 //!
 //! `factory-protocol` re-exports these so existing wire-layer callers keep
@@ -218,7 +218,7 @@ const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
 /// This is the single source of truth for wire-to-runtime translation —
 /// server and client both call it when applying a broadcast or locally
 /// replayed mutation, so the two never drift. Wire-level validation of
-/// `*IdRef::Existing` generation claims is a separate pre-pass; see
+/// `*IdRef::External` generation claims is a separate pre-pass; see
 /// [`validate_wire_ops`].
 pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
     for op in ops {
@@ -381,7 +381,7 @@ pub enum WireValidationError {
     /// The op's target segment isn't in the universe. Caller context
     /// (segment id) is supplied by the wire handler.
     SegmentMissing,
-    /// An `*IdRef::Existing` in op at `op_index` failed ABA validation.
+    /// An `*IdRef::External` in op at `op_index` failed ABA validation.
     StaleRef {
         op_index: usize,
         kind: WireRefKind,
@@ -478,7 +478,7 @@ impl<R> From<StaleRefError<R>> for WireStaleRefDetail {
     }
 }
 
-/// Validates all `*IdRef::Existing` refs in `ops` against the server's
+/// Validates all `*IdRef::External` refs in `ops` against the server's
 /// current per-array sidecars. Pending refs are skipped (their entity is
 /// being created right now; no generation is meaningful yet).
 ///
@@ -559,7 +559,7 @@ fn validate_op_at_index(
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
         | MutationOp::DisconnectFluidOutput { factory, .. } => {
-            if let FactoryIdRef::Existing { id, generation } = factory {
+            if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -572,7 +572,7 @@ fn validate_op_at_index(
         }
         MutationOp::ConnectFluidInput { factory, node, .. }
         | MutationOp::ConnectFluidOutput { factory, node, .. } => {
-            if let FactoryIdRef::Existing { id, generation } = factory {
+            if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -585,7 +585,7 @@ fn validate_op_at_index(
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
         MutationOp::RemoveStorage { storage, .. } => {
-            if let StorageIdRef::Existing { id, generation } = storage {
+            if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
                 universe.validate_storage_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -597,7 +597,7 @@ fn validate_op_at_index(
             }
         }
         MutationOp::RemoveRouter { router, .. } => {
-            if let RouterIdRef::Existing { id, generation } = router {
+            if let RouterIdRef::External { id, generation } = router {
                 let r = RouterRef::new(segment_id, *id);
                 universe.validate_router_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -609,7 +609,7 @@ fn validate_op_at_index(
             }
         }
         MutationOp::RemoveStation { station, .. } => {
-            if let StationIdRef::Existing { id, generation } = station {
+            if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe.validate_station_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -621,7 +621,7 @@ fn validate_op_at_index(
             }
         }
         MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
-            if let BeltIdRef::Existing { id, generation } = belt {
+            if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
                 universe.validate_belt_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -633,7 +633,7 @@ fn validate_op_at_index(
             }
         }
         MutationOp::ConnectBeltToRouter { belt, router, .. } => {
-            if let BeltIdRef::Existing { id, generation } = belt {
+            if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
                 universe.validate_belt_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -643,7 +643,7 @@ fn validate_op_at_index(
                     }
                 })?;
             }
-            if let RouterIdRef::Existing { id, generation } = router {
+            if let RouterIdRef::External { id, generation } = router {
                 let r = RouterRef::new(segment_id, *id);
                 universe.validate_router_ref(r, *generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -672,7 +672,7 @@ fn validate_op_at_index(
             // First fluid-kind op with real ABA validation on ingress.
             // `FluidTankArrays.generations` is the sidecar;
             // `Universe::validate_fluid_tank_ref` checks the claim.
-            if let FluidTankIdRef::Existing { id, generation } = tank {
+            if let FluidTankIdRef::External { id, generation } = tank {
                 let r = FluidTankRef::new(segment_id, *id);
                 universe
                     .validate_fluid_tank_ref(r, *generation)
@@ -693,7 +693,7 @@ fn validate_op_at_index(
             // `RemoveTank`). `PassiveFluidSourceArrays.generations` is the
             // sidecar; `Universe::validate_passive_fluid_source_ref` checks
             // the claim.
-            if let PassiveFluidSourceIdRef::Existing { id, generation } = source {
+            if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
                     .validate_passive_fluid_source_ref(r, *generation)
@@ -705,7 +705,7 @@ fn validate_op_at_index(
             }
         }
         MutationOp::AttachPassiveFluidSource { source, node } => {
-            if let PassiveFluidSourceIdRef::Existing { id, generation } = source {
+            if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
                     .validate_passive_fluid_source_ref(r, *generation)
@@ -721,7 +721,7 @@ fn validate_op_at_index(
     Ok(())
 }
 
-/// Validates the `node` arg on any op that takes a `FluidNodeIdRef::Existing`.
+/// Validates the `node` arg on any op that takes a `FluidNodeIdRef::External`.
 /// Fluid nodes use a monotonic ID counter so only `NotFound` fires here; the
 /// claimed generation is accepted as-is (see `validate_fluid_node_ref`).
 fn validate_fluid_node_id_ref(
@@ -730,7 +730,7 @@ fn validate_fluid_node_id_ref(
     op_index: usize,
     node: &FluidNodeIdRef,
 ) -> Result<(), WireValidationError> {
-    if let FluidNodeIdRef::Existing { id, generation } = node {
+    if let FluidNodeIdRef::External { id, generation } = node {
         let r = FluidNodeRef::new(segment_id, *id);
         universe
             .validate_fluid_node_ref(r, *generation)
@@ -803,7 +803,7 @@ fn validate_endpoint(
             | BufferedNodeRef::ScheduledStationSlot { .. } => {}
         },
         ConnectionTarget::Router { router, .. } => match *router {
-            RouterIdRef::Existing { id, generation } => {
+            RouterIdRef::External { id, generation } => {
                 let r = RouterRef::new(segment_id, id);
                 universe.validate_router_ref(r, generation).map_err(|e| {
                     WireValidationError::StaleRef {
@@ -1273,7 +1273,7 @@ mod cascade_remap_tests {
     #[test]
     fn remap_existing_refs_passthrough() {
         let mut op = MutationOp::RemoveBelt {
-            belt: BeltIdRef::Existing {
+            belt: BeltIdRef::External {
                 id: factory_types::BeltId::new(7),
                 generation: 3,
             },
@@ -1281,7 +1281,7 @@ mod cascade_remap_tests {
         assert!(remap_pending_refs_in_op(&mut op, &[None], &[]).is_ok());
         match op {
             MutationOp::RemoveBelt {
-                belt: BeltIdRef::Existing { id, generation },
+                belt: BeltIdRef::External { id, generation },
             } => {
                 assert_eq!(id.idx(), 7);
                 assert_eq!(generation, 3);
@@ -1301,7 +1301,7 @@ mod cascade_remap_tests {
         let mut op = MutationOp::ConnectBeltToRouter {
             belt: BeltIdRef::Pending(PendingBeltId(1)),
             belt_end: BeltEnd::Front,
-            router: RouterIdRef::Existing {
+            router: RouterIdRef::External {
                 id: factory_types::RouterId::new(1),
                 generation: 0,
             },

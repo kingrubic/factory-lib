@@ -208,9 +208,9 @@ pub enum WireApplyError {
 ///
 /// Pipeline:
 ///
-/// 1. Cross-batch resolver: rewrites `PendingInScheduled` → `Existing`
+/// 1. Cross-batch resolver: rewrites `PendingInScheduled` → `External`
 ///    via `handle_lookup`. Unresolvable refs go to per-op failures.
-/// 2. Wire validation: checks `Existing*` generation claims against
+/// 2. Wire validation: checks `External` generation claims against
 ///    the universe's per-array sidecars. Stale refs go to per-op
 ///    failures. `SegmentMissing` aborts.
 /// 3. Cascade + remap: drops ops that failed (1) or (2), rewrites
@@ -474,7 +474,7 @@ pub struct OperationFailureInfo {
 ///
 /// `generation` is the per-array sidecar value captured at the moment the
 /// entity was allocated. Clients record it alongside the id so later wire
-/// mutations that reference the entity as `Existing { id, generation }`
+/// mutations that reference the entity as `External { id, generation }`
 /// carry the claim needed by `validate_wire_ops`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
 pub struct IdMappings {
@@ -491,13 +491,13 @@ pub struct IdMappings {
     pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,
     /// Fluid-tank id mappings. First fluid-kind mapping with a real
     /// generation: clients record the third tuple element and supply it
-    /// back via `FluidTankIdRef::Existing { id, generation }` so later
+    /// back via `FluidTankIdRef::External { id, generation }` so later
     /// wire ops pass `validate_wire_ops`.
     pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
     /// Passive-fluid-source id mappings. Second fluid-kind mapping with a
     /// real per-slot generation sidecar (after tanks). Used by
     /// `{Remove,Attach,Detach}PassiveFluidSource` wire ops that cite the
-    /// generation on `Existing` refs.
+    /// generation on `External` refs.
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 
@@ -531,7 +531,7 @@ pub enum MutationErrorKind {
     InvalidOperation { reason: String },
     /// Client is not authorized to mutate this segment.
     SegmentNotAssigned,
-    /// An `Existing` wire ref did not resolve to a live slot matching the
+    /// An `External` wire ref did not resolve to a live slot matching the
     /// caller's generation claim. `op_index` is the position within the
     /// request's `operations` vec; `kind` identifies which entity kind the
     /// failing ref pointed at.
@@ -731,7 +731,7 @@ mod tests {
         let rt = roundtrip!(op, MutationOp);
         match rt {
             MutationOp::RemoveFactory {
-                factory: FactoryIdRef::Existing { id, generation },
+                factory: FactoryIdRef::External { id, generation },
                 cascade,
             } => {
                 assert_eq!(id.idx(), 3);
@@ -790,13 +790,13 @@ mod tests {
         match rt {
             MutationOp::ConnectBeltToRouter {
                 belt:
-                    BeltIdRef::Existing {
+                    BeltIdRef::External {
                         id: belt,
                         generation: belt_gen,
                     },
                 belt_end,
                 router:
-                    RouterIdRef::Existing {
+                    RouterIdRef::External {
                         id: router,
                         generation: router_gen,
                     },

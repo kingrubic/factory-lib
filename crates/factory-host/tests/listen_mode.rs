@@ -442,11 +442,11 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
         request_id: 1,
         world_id: world_a,
         ops: vec![PowerTopologyOp::ConnectPowerNodes {
-            a: PowerNodeIdRef::Existing {
+            a: PowerNodeIdRef::External {
                 node: node_a,
                 generation: 0,
             },
-            b: PowerNodeIdRef::Existing {
+            b: PowerNodeIdRef::External {
                 node: node_b,
                 generation: 0,
             },
@@ -498,11 +498,11 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
         .add_power_node();
 
     let ops = vec![PowerTopologyOp::ConnectPowerNodes {
-        a: PowerNodeIdRef::Existing {
+        a: PowerNodeIdRef::External {
             node: factory_client::factory_types::PowerNodeRef::new(world_a, node_a_local),
             generation: 0,
         },
-        b: PowerNodeIdRef::Existing {
+        b: PowerNodeIdRef::External {
             node: factory_client::factory_types::PowerNodeRef::new(world_b, node_b_local),
             generation: 0,
         },
@@ -599,11 +599,11 @@ fn power_topology_disconnect_roundtrip_splits_network() {
         request_id: 2,
         world_id,
         ops: vec![PowerTopologyOp::DisconnectPowerNodes {
-            a: PowerNodeIdRef::Existing {
+            a: PowerNodeIdRef::External {
                 node: node_0,
                 generation: 0,
             },
-            b: PowerNodeIdRef::Existing {
+            b: PowerNodeIdRef::External {
                 node: node_1,
                 generation: 0,
             },
@@ -666,7 +666,7 @@ fn power_topology_creation_chain_attaches_generator() {
             },
             PowerTopologyOp::AttachPassiveGenerator {
                 id: PassiveGeneratorIdRef::PendingInBatch(0),
-                node: PowerNodeIdRef::Existing {
+                node: PowerNodeIdRef::External {
                     node,
                     generation: 0,
                 },
@@ -757,7 +757,7 @@ fn power_topology_best_effort_partial_success() {
             PowerTopologyOp::AddPowerNode,
             // 1: fails — consumer is not currently attached to any node.
             PowerTopologyOp::DetachPassiveConsumer {
-                id: factory_protocol::power_topology::PassiveConsumerIdRef::Existing {
+                id: factory_protocol::power_topology::PassiveConsumerIdRef::External {
                     id: consumer_id,
                     generation: 0,
                 },

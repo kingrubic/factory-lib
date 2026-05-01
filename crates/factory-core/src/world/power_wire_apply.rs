@@ -143,7 +143,7 @@ fn resolve_node(
     world_id: WorldId,
 ) -> Result<PowerNodeRef, PowerTopologyErrorKind> {
     match *r {
-        PowerNodeIdRef::Existing { node, .. } => Ok(node),
+        PowerNodeIdRef::External { node, .. } => Ok(node),
         PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
             Some(Some(local)) => Ok(PowerNodeRef::new(world_id, local)),
             _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
@@ -162,7 +162,7 @@ macro_rules! apply_resolver {
             op_index: u32,
         ) -> Result<$id_ty, PowerTopologyErrorKind> {
             match *r {
-                $ref_ty::Existing { id, .. } => Ok(id),
+                $ref_ty::External { id, .. } => Ok(id),
                 $ref_ty::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok(id),
                     _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
@@ -211,7 +211,7 @@ fn resolve_node_for_remove(
     world_id: WorldId,
 ) -> Result<(PowerNodeRef, Option<usize>), PowerTopologyErrorKind> {
     match *r {
-        PowerNodeIdRef::Existing { node, .. } => Ok((node, None)),
+        PowerNodeIdRef::External { node, .. } => Ok((node, None)),
         PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
             Some(Some(local)) => Ok((PowerNodeRef::new(world_id, local), Some(n as usize))),
             _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
@@ -230,7 +230,7 @@ macro_rules! apply_remove_resolver {
             op_index: u32,
         ) -> Result<($id_ty, Option<usize>), PowerTopologyErrorKind> {
             match *r {
-                $ref_ty::Existing { id, .. } => Ok((id, None)),
+                $ref_ty::External { id, .. } => Ok((id, None)),
                 $ref_ty::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok((id, Some(n as usize))),
                     _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
@@ -630,7 +630,7 @@ mod tests {
             },
             PowerTopologyOp::AttachPassiveGenerator {
                 id: PassiveGeneratorIdRef::PendingInBatch(0),
-                node: PowerNodeIdRef::Existing {
+                node: PowerNodeIdRef::External {
                     node,
                     generation: 0,
                 },

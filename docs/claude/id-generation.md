@@ -4,9 +4,9 @@ Most internal IDs in this library (`FactoryId`, `BeltId`, `RouterId`, `StorageId
 `ConnectionBufferId`, `StationId`, `FluidNetworkId`, `PowerNetworkId`,
 `PowerNodeId`, `DroneNetworkId`) are **narrow newtypes** (u16, or u32 for
 universe-wide power IDs) with **no embedded generation counter**. Generation lives
-in a per-array **sidecar** alongside the SoA it indexes into. External API
-ingress bundles an ID with a claimed generation and validates against the
-sidecar through a `Validated*Ref` wrapper.
+in a per-array **sidecar** alongside the SoA it indexes into. External entry
+paths bundle an ID with a claimed generation and validate against the
+sidecar at the wire boundary.
 
 ## Why not `{ index, generation }` types
 
@@ -20,7 +20,7 @@ sidecar through a `Validated*Ref` wrapper.
   meaningful at the boundary where a caller hands us back an ID they received
   an arbitrary amount of time ago.
 - A sidecar is a single `Vec<u16>` indexed in parallel. Reading it is one extra
-  load, gated behind `Validated*Ref::validate()` at ingress.
+  load, paid once at the wire ingress check.
 
 ## Shape
 
@@ -37,55 +37,56 @@ pub struct BeltSleepArrays {
     // ...
 }
 
-// In factory-core/world/ref_validation.rs: ingress wrapper.
-// Tuple struct, module-private, no Copy/Clone — unforgeable proof
-// that a claimed generation was checked against the sidecar.
-pub(super) struct ValidatedBeltRef(BeltRef);
-
-impl ValidatedBeltRef {
-    pub(super) fn new(r: BeltRef) -> Self { Self(r) }
-    pub(super) fn raw(&self) -> BeltRef { self.0 }
-}
-
-// Validation is driven by a Universe method, not by the ref itself.
-// The claimed generation is supplied alongside the raw ref at the
-// wire boundary; the method consults the sidecar and returns the
-// wrapper only on success.
+// In factory-core/world/orchestrator.rs (and fluid_api.rs for fluid kinds):
+// Validation runs at the wire boundary. The method takes the raw ref +
+// claimed generation, consults the sidecar, and returns Ok(()) or a
+// StaleRefError. Mutation methods downstream take raw refs and trust
+// them, since every external entry path routes through wire ingress
+// before reaching them.
 impl Universe {
     pub(super) fn validate_belt_ref(
         &self,
         r: BeltRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedBeltRef, StaleRefError<BeltRef>> { /* ... */ }
+    ) -> Result<(), StaleRefError<BeltRef>> { /* ... */ }
 }
 ```
 
 When a slot is freed, its sidecar generation is bumped. When a slot is reused,
 any caller holding the previous generation fails validation cleanly at the
-ingress boundary, instead of silently indexing into an unrelated entity.
+wire boundary, instead of silently indexing into an unrelated entity.
 
 ## Which IDs have sidecars today
 
-| ID | Sidecar location | Validated ref |
-|----|------------------|---------------|
-| `BeltId` | `BeltSleepArrays.generations` | `ValidatedBeltRef` |
-| `RouterId` | `RouterArrays.generations` | `ValidatedRouterRef` |
-| `StorageId` | `StorageArrays.generations` | `ValidatedStorageRef` |
-| `ConnectionBufferId` | `ConnectionBufferArrays.generations` | `ValidatedConnectionBufferRef` |
-| `FluidNetworkId` | `Segment.fluid_network_generations` | `ValidatedFluidNetworkRef` |
-| `PowerNetworkId` | `World.power_network_generations` | `ValidatedPowerNetworkRef` |
-| `DroneNetworkId` | `Universe.drone_network_generations` | `ValidatedDroneNetworkRef` |
-| `FactoryId` | `FactoryArrays.generations` | `ValidatedFactoryRef` (not wired at ingress) |
-| `StationId` | `SegmentStationArrays.generations` | `ValidatedStationRef` (not wired at ingress) |
-| `PowerNodeId` | not applicable (monotonic allocation) | `PowerTopologyOp` ingress checks existence via `WorldRef::network_for_node` |
+| ID | Sidecar location | Wire validate method | Wire-consumed today? |
+|----|------------------|----------------------|----------------------|
+| `BeltId` | `BeltSleepArrays.generations` | `validate_belt_ref` | yes |
+| `RouterId` | `RouterArrays.generations` | `validate_router_ref` | yes |
+| `StorageId` | `StorageArrays.generations` | `validate_storage_ref` | yes |
+| `FactoryId` | `FactoryArrays.generations` | `validate_factory_ref` | yes |
+| `StationId` | `SegmentStationArrays.generations` | `validate_station_ref` | yes |
+| `FluidTankId` | `FluidTankArrays.generations` | `validate_fluid_tank_ref` | yes |
+| `FluidNodeId` | (monotonic; no sidecar) | `validate_fluid_node_ref` | yes (existence-only) |
+| `PassiveFluidSourceId` | `PassiveFluidSourceArrays.generations` | `validate_passive_fluid_source_ref` | yes |
+| `PassiveGeneratorId` | `World.passive_generator_arrays.generations` | `validate_passive_generator_ref` | yes |
+| `EnergyBufferId` | `World.energy_buffer_arrays.generations` | `validate_energy_buffer_ref` | yes |
+| `PassiveConsumerId` | `World.passive_consumer_arrays.generations` | `validate_passive_consumer_ref` | yes |
+| `ActivePowerBufferId` | `World.active_power_buffer_arrays.generations` | `validate_active_power_buffer_ref` | yes |
+| `ConnectionBufferId` | `ConnectionBufferArrays.generations` | `validate_connection_buffer_ref` | no (test-only) |
+| `FluidNetworkId` | `Segment.fluid_network_generations` | `validate_fluid_network_ref` | no (test-only) |
+| `FluidConsumerId` | `FluidConsumerBufferArrays.generations` | `validate_fluid_consumer_ref` | no (test-only) |
+| `FluidProducerId` | `FluidProducerBufferArrays.generations` | `validate_fluid_producer_ref` | no (test-only) |
+| `PowerConsumerId` | `StationPowerBuffers.generations` | `validate_power_consumer_ref` | no (test-only) |
+| `CyclicGeneratorId` | `World.cyclic_generator_arrays.generations` | `validate_cyclic_generator_ref` | no (test-only) |
+| `PowerNetworkId` | `World.power_network_generations` | `validate_power_network_ref` | no (test-only) |
+| `DroneNetworkId` | `Universe.drone_network_generations` | `validate_drone_network_ref` | no (test-only) |
+| `PowerNodeId` | (monotonic; no sidecar) | `PowerTopologyOp` ingress checks existence via `WorldRef::network_for_node` | n/a |
 
-`FactoryId` and `StationId` have the sidecar storage *and* a `Validated*Ref`
-type today, but no wire mutation handler consumes them yet — the ingress
-path still accepts raw `FactoryRef` / `StationRef`. Wiring the validators
-into the wire handlers is tracked as #86 (see the `TODO(#86)` gates in
-`ref_validation.rs` and `orchestrator.rs`). Closing the wiring gap is
-higher priority than its current status suggests because these are the
-handles game code holds longest.
+The "test-only" rows have the validator written but no wire handler reaches
+them yet — clients today address those entities indirectly through their parent
+ref kind (e.g. fluid consumers via the owning factory). Each gets a
+`#[cfg_attr(not(test), allow(dead_code))]` gate that comes off when the first
+wire op carries the kind.
 
 ## Exception: `SegmentId`
 
@@ -110,9 +111,11 @@ thousands).
 
 - **Do not** widen an ID type to embed a generation. If a new ID needs ABA
   protection, add a sidecar on the array that owns the slots.
-- **Do not** expose a raw ID on an external ingress that can store it long-term.
-  Expose a `Validated*Ref` (or construct one from the raw ID plus a generation
-  source at call time) and `validate()` on entry.
-- Egress of a freshly-minted ID is fine to return raw — the caller sees the
-  current generation implicitly.
+- **External-input refs** carry an `*IdRef::External { id, generation }`
+  variant on the wire, validated at apply time via `validate_*_ref`.
+  Internal callers and fresh allocations don't carry generations — they're
+  trusted by construction.
+- Egress of a freshly-minted ID is fine to return raw — `IdMappings`
+  pairs each new id with its initial generation so the next external
+  reference can carry the claim.
 - When removing or overwriting a slot, bump its sidecar entry.

@@ -1574,7 +1574,7 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
                 spec: PendingEdgeSpec {
                     from: BeltEndpointRef::Dangling,
                     to: BeltEndpointRef::Connected(ConnectionTarget::Router {
-                        router: RouterIdRef::Existing {
+                        router: RouterIdRef::External {
                             id: router_id,
                             generation: 77,
                         },
@@ -1669,7 +1669,7 @@ fn wire_pending_ref_cascade_drops_when_target_addedge_filtered() {
     // to nothing (only one surviving AddEdge). Two distinct broken
     // behaviours collapse into one failing assertion below if either
     // regresses.
-    let stale_router_ref = RouterIdRef::Existing {
+    let stale_router_ref = RouterIdRef::External {
         id: router_id,
         generation: 99, // wrong; real generation is 0
     };
@@ -1875,7 +1875,7 @@ fn lockstep_remap_when_addedge_filtered_with_downstream_pending_ref() {
     // builder allocates only PendingBeltId(0) and (1), so Pending(2)
     // fails to resolve and the connection isn't applied; the server's
     // remap rewrites Pending(2) to Pending(1) and applies the connect.
-    let stale_router_ref = RouterIdRef::Existing {
+    let stale_router_ref = RouterIdRef::External {
         id: router_id,
         generation: 99, // wrong; real generation is 0
     };
@@ -1915,7 +1915,7 @@ fn lockstep_remap_when_addedge_filtered_with_downstream_pending_ref() {
                 CoreMutationOp::ConnectBeltToRouter {
                     belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(2)),
                     belt_end: factory_core::world::BeltEnd::Front,
-                    router: RouterIdRef::Existing {
+                    router: RouterIdRef::External {
                         id: router_id,
                         generation: 0,
                     },

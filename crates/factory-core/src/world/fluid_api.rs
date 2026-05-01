@@ -28,10 +28,7 @@ use std::sync::{Arc, Mutex};
 use super::Universe;
 use super::mutation::{PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId};
 use super::orchestrator::InsertError;
-use super::ref_validation::{
-    StaleRefError, ValidatedFluidConsumerRef, ValidatedFluidNetworkRef, ValidatedFluidNodeRef,
-    ValidatedFluidProducerRef, ValidatedFluidTankRef, ValidatedPassiveFluidSourceRef,
-};
+use super::ref_validation::StaleRefError;
 use super::segment::Segment;
 
 /// Narrows a caller-supplied `usize` port index to the `u8` the wire + graph
@@ -801,7 +798,7 @@ pub(super) fn add_tank_to_segment(
     let tank_id = segment.fluid_tanks_mut().add(capacity, node);
 
     // Capture the per-slot generation sidecar value. This is what
-    // `validate_wire_ops` checks against `FluidTankIdRef::Existing.generation`
+    // `validate_wire_ops` checks against `FluidTankIdRef::External.generation`
     // on later wire ops; it must be surfaced via `CommitResult` →
     // `IdMappings.fluid_tanks` so clients can claim it correctly.
     let generation = segment
@@ -1642,30 +1639,24 @@ impl Universe {
         Ok(true)
     }
 
-    /// Validates a wire-borne `FluidNetworkRef` against the server's current
-    /// per-slot generation sidecar (#76).
+    /// Validates an external `FluidNetworkRef` against the server's
+    /// current per-slot generation sidecar (#76).
     ///
-    /// Returns a `ValidatedFluidNetworkRef` when the claimed generation
-    /// matches the server's current value for the slot. Returns
-    /// `StaleRefError::Mismatch` when the slot is still occupied but the
-    /// generation differs, and `StaleRefError::NotFound` when the segment is
-    /// missing, the slot is out of range, or the slot is currently empty
-    /// (freed without reuse).
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella. No wire
-    /// handler consumes the returned `ValidatedFluidNetworkRef` yet — it
-    /// exists to settle the pattern shape end to end before the later
-    /// migrations inherit it.
+    /// Returns `Ok(())` when the claimed generation matches the server's
+    /// current value for the slot. Returns `StaleRefError::Mismatch` when
+    /// the slot is still occupied but the generation differs, and
+    /// `StaleRefError::NotFound` when the segment is missing, the slot is
+    /// out of range, or the slot is currently empty (freed without
+    /// reuse).
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a fluid network mutation consumes the returned
-    // `ValidatedFluidNetworkRef`. Today only `sidecar_tests` calls this.
+    // Test-only consumer today — fluid networks don't have wire ops yet
+    // (clients touch them indirectly through node/tank/source ops).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_fluid_network_ref(
         &self,
         r: FluidNetworkRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedFluidNetworkRef, StaleRefError<FluidNetworkRef>> {
+    ) -> Result<(), StaleRefError<FluidNetworkRef>> {
         use super::ref_validation::check_generation_parts;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1679,11 +1670,10 @@ impl Universe {
             segment.fluid_network(r.local).is_some(),
             r,
             claimed_generation,
-        )?;
-        Ok(ValidatedFluidNetworkRef::new(r))
+        )
     }
 
-    /// Validates a wire-borne `FluidNodeRef` against the target segment's
+    /// Validates an external `FluidNodeRef` against the target segment's
     /// current `FluidNodeGraph`. Rejects claims that reference a node id
     /// that doesn't exist (never allocated or already removed).
     ///
@@ -1691,12 +1681,12 @@ impl Universe {
     /// reused — so `Mismatch` is structurally impossible; the validator
     /// only emits `NotFound` for missing segments or missing nodes. The
     /// `claimed_generation` is accepted as-is for forward-compat with a
-    /// future slot-reusing allocator. See `ValidatedFluidNodeRef`.
+    /// future slot-reusing allocator.
     pub(super) fn validate_fluid_node_ref(
         &self,
         r: FluidNodeRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedFluidNodeRef, StaleRefError<FluidNodeRef>> {
+    ) -> Result<(), StaleRefError<FluidNodeRef>> {
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1710,20 +1700,20 @@ impl Universe {
                 claimed_generation,
             });
         }
-        Ok(ValidatedFluidNodeRef::new(r))
+        Ok(())
     }
 
-    /// Validates a wire-borne `FluidTankRef` against the server's current
+    /// Validates an external `FluidTankRef` against the server's current
     /// per-slot generation sidecar inside `FluidTankArrays` (#82).
     ///
-    /// See `validate_fluid_network_ref` for the general shape and error
-    /// semantics. Consumed by `validate_wire_ops` for the `RemoveTank`
-    /// variant.
+    /// See [`Self::validate_fluid_network_ref`] for the general shape and
+    /// error semantics. Consumed by `validate_wire_ops` for the
+    /// `RemoveTank` variant.
     pub(super) fn validate_fluid_tank_ref(
         &self,
         r: FluidTankRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedFluidTankRef, StaleRefError<FluidTankRef>> {
+    ) -> Result<(), StaleRefError<FluidTankRef>> {
         use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1732,23 +1722,22 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.fluid_tanks(), r, r.local, claimed_generation)?;
-        Ok(ValidatedFluidTankRef::new(r))
+        check_tombstoned_generation(segment.fluid_tanks(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-borne `PassiveFluidSourceRef` against the server's
+    /// Validates an external `PassiveFluidSourceRef` against the server's
     /// current per-slot generation sidecar inside
     /// `PassiveFluidSourceArrays` (#82).
     ///
-    /// See `validate_fluid_network_ref` for the general shape and error
-    /// semantics. Consumed by `validate_wire_ops` for
+    /// See [`Self::validate_fluid_network_ref`] for the general shape and
+    /// error semantics. Consumed by `validate_wire_ops` for
     /// `RemovePassiveFluidSource`, `AttachPassiveFluidSource`, and
     /// `DetachPassiveFluidSource`.
     pub(super) fn validate_passive_fluid_source_ref(
         &self,
         r: PassiveFluidSourceRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedPassiveFluidSourceRef, StaleRefError<PassiveFluidSourceRef>> {
+    ) -> Result<(), StaleRefError<PassiveFluidSourceRef>> {
         use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1757,19 +1746,19 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.fluid_sources(), r, r.local, claimed_generation)?;
-        Ok(ValidatedPassiveFluidSourceRef::new(r))
+        check_tombstoned_generation(segment.fluid_sources(), r, r.local, claimed_generation)
     }
 
     /// Validates a `FluidConsumerRef` against the per-slot generation
     /// sidecar inside `FluidConsumerBufferArrays`. See #90.
-    // TODO(#86): remove the dead-code gate when a wire handler consumes this.
+    //
+    // Test-only consumer today — addressed via parent factory ref.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_fluid_consumer_ref(
         &self,
         r: FluidConsumerRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedFluidConsumerRef, StaleRefError<FluidConsumerRef>> {
+    ) -> Result<(), StaleRefError<FluidConsumerRef>> {
         use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1783,19 +1772,19 @@ impl Universe {
             r,
             r.local,
             claimed_generation,
-        )?;
-        Ok(ValidatedFluidConsumerRef::new(r))
+        )
     }
 
     /// Validates a `FluidProducerRef` against the per-slot generation
     /// sidecar inside `FluidProducerBufferArrays`. See #90.
-    // TODO(#86): remove the dead-code gate when a wire handler consumes this.
+    //
+    // Test-only consumer today — addressed via parent factory ref.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_fluid_producer_ref(
         &self,
         r: FluidProducerRef,
         claimed_generation: u16,
-    ) -> Result<ValidatedFluidProducerRef, StaleRefError<FluidProducerRef>> {
+    ) -> Result<(), StaleRefError<FluidProducerRef>> {
         use super::ref_validation::check_tombstoned_generation;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
@@ -1809,8 +1798,7 @@ impl Universe {
             r,
             r.local,
             claimed_generation,
-        )?;
-        Ok(ValidatedFluidProducerRef::new(r))
+        )
     }
 
     /// Returns the current sidecar generation for a fluid consumer, or
@@ -2885,8 +2873,7 @@ mod sidecar_tests {
     fn validate_accepts_current_generation() {
         let (mut universe, seg_id) = make_world_with_segment();
         let r = universe.add_fluid_network(seg_id).unwrap();
-        let validated = universe.validate_fluid_network_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_fluid_network_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3056,8 +3043,7 @@ mod fluid_tank_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (mut universe, _seg_id, node) = make_world_with_node();
         let r = alloc_tank(&mut universe, node);
-        let validated = universe.validate_fluid_tank_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_fluid_tank_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3142,10 +3128,8 @@ mod fluid_node_sidecar_tests {
         let (universe, _seg_id, node) = make_world_with_node();
         // Generation is irrelevant for fluid nodes today — accept both
         // the canonical-0 claim and any forward-compat claim.
-        let validated_zero = universe.validate_fluid_node_ref(node, 0).unwrap();
-        assert_eq!(validated_zero.raw(), node);
-        let validated_nonzero = universe.validate_fluid_node_ref(node, 7).unwrap();
-        assert_eq!(validated_nonzero.raw(), node);
+        universe.validate_fluid_node_ref(node, 0).unwrap();
+        universe.validate_fluid_node_ref(node, 7).unwrap();
     }
 
     #[test]
@@ -3243,8 +3227,7 @@ mod passive_fluid_source_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (mut universe, seg_id) = make_world();
         let r = alloc_source(&mut universe, seg_id);
-        let validated = universe.validate_passive_fluid_source_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_passive_fluid_source_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3370,8 +3353,7 @@ mod fluid_consumer_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (mut universe, seg_id) = make_world();
         let r = alloc_consumer(&mut universe, seg_id);
-        let validated = universe.validate_fluid_consumer_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_fluid_consumer_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3485,8 +3467,7 @@ mod fluid_producer_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (mut universe, seg_id) = make_world();
         let r = alloc_producer(&mut universe, seg_id);
-        let validated = universe.validate_fluid_producer_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_fluid_producer_ref(r, 0).unwrap();
     }
 
     #[test]

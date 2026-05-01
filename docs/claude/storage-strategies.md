@@ -3,7 +3,7 @@
 This doc inventories the storage containers used for factory entities and explains the choice at each site. It is the catalog companion to the **decision rubric** in [architecture.md → "Container Choice"](architecture.md#container-choice-densemap-vs-btreemap-vs-soa) — read that first for the *why*; come here for the *where*.
 
 Related:
-- [id-generation.md](id-generation.md) — narrow IDs + per-array generation sidecars + `Validated*Ref` ingress
+- [id-generation.md](id-generation.md) — narrow IDs + per-array generation sidecars + wire-ingress validation
 - [patterns.md](patterns.md) — safe borrowing patterns over SoA storage
 
 ## Inventory by entity

@@ -179,7 +179,7 @@ macro_rules! id_ref {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
         pub enum $ref_name {
-            Existing {
+            External {
                 id: $id,
                 /// Generation claimed at ref-creation time. On the wire path
                 /// this is checked against the server's per-slot sidecar;
@@ -191,7 +191,7 @@ macro_rules! id_ref {
             /// batch (cross-batch ref). Resolved at the server's
             /// apply-time pre-pass by projecting the referenced handle's
             /// `IdMappings` at `op_index` of this entity kind; the pre-pass
-            /// rewrites the ref into `Existing { id, generation }` before
+            /// rewrites the ref into `External { id, generation }` before
             /// the builder ever sees it. If resolution fails (unknown
             /// handle, handle Failed/cancelled, `op_index` out of range,
             /// kind mismatch) the op surfaces as `UnresolvedHandle` in
@@ -215,7 +215,7 @@ macro_rules! id_ref {
 
         impl From<($id, u16)> for $ref_name {
             fn from((id, generation): ($id, u16)) -> Self {
-                Self::Existing { id, generation }
+                Self::External { id, generation }
             }
         }
 
@@ -226,9 +226,9 @@ macro_rules! id_ref {
         }
 
         impl $ref_name {
-            /// Construct an `Existing` ref with an explicit claimed generation.
+            /// Construct an `External` ref with an explicit claimed generation.
             pub fn existing(id: $id, generation: u16) -> Self {
-                Self::Existing { id, generation }
+                Self::External { id, generation }
             }
 
             /// Construct a `PendingInScheduled` cross-batch reference.
@@ -249,7 +249,7 @@ macro_rules! id_ref {
             /// path.
             pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
                 match self {
-                    Self::Existing { id, .. } => Some(*id),
+                    Self::External { id, .. } => Some(*id),
                     Self::Pending(p) => map.get(p).copied(),
                     Self::PendingInScheduled { .. } => {
                         panic!(
@@ -358,11 +358,11 @@ macro_rules! builder_ref {
             /// Wire -> builder conversion. Drops the generation claim (which
             /// `validate_wire_ops` has already consumed by this point).
             /// Panics on `PendingInScheduled` — the apply-time resolver
-            /// pre-pass rewrites cross-batch refs to `Existing` before
+            /// pre-pass rewrites cross-batch refs to `External` before
             /// this conversion ever runs.
             fn from(r: $wire) -> Self {
                 match r {
-                    $wire::Existing { id, .. } => Self::Existing(id),
+                    $wire::External { id, .. } => Self::Existing(id),
                     $wire::Pending(p) => Self::Pending(p),
                     $wire::PendingInScheduled { .. } => {
                         panic!(
@@ -572,7 +572,7 @@ impl ConnectionTarget {
     /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterIdRef::Existing { id, generation: 0 },
+            router: RouterIdRef::External { id, generation: 0 },
             slot,
         }
     }
@@ -1406,7 +1406,7 @@ pub struct CommitResult {
     /// Per-tank generation sidecar values captured at allocation time.
     /// Populated in parallel with `fluid_tank_id_map` — the server emits
     /// these in `IdMappings.fluid_tanks` so clients can construct
-    /// `FluidTankIdRef::Existing { id, generation }` for subsequent wire
+    /// `FluidTankIdRef::External { id, generation }` for subsequent wire
     /// refs that must pass `validate_wire_ops`.
     pub fluid_tank_generations: HashMap<PendingFluidTankId, u16>,
     /// Fluid tanks removed during this mutation. Each entry is
@@ -4055,7 +4055,7 @@ fn add_fluid_node_to_segment(
 ) {
     let (node_id, _network_id) = segment.fluid_graph_add_node();
     // FluidNode has no per-slot generation sidecar today (unlike
-    // `FactoryArrays.generations` etc.). The wire `FluidNodeIdRef::Existing`
+    // `FactoryArrays.generations` etc.). The wire `FluidNodeIdRef::External`
     // still carries a generation for future use, but `validate_wire_ops`
     // currently accepts any claim. Emit 0 here until the per-node sidecar
     // lands; clients observe 0 and re-claim 0 on subsequent refs.
@@ -6536,7 +6536,7 @@ mod tests {
 
         assert!(matches!(
             RouterIdRef::from((router_id, 0u16)),
-            RouterIdRef::Existing { .. }
+            RouterIdRef::External { .. }
         ));
         assert!(matches!(
             RouterIdRef::from(pending_router),

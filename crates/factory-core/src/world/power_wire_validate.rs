@@ -16,7 +16,7 @@
 //! The validator catches the failure classes that would otherwise leak
 //! partial state under apply:
 //!
-//! - **Cross-world refs**: every `*IdRef::Existing` naming an entity in
+//! - **Cross-world refs**: every `*IdRef::External` naming an entity in
 //!   a world other than the request's `world_id`.
 //! - **Entity cross-world**: `AttachToPowerNode` / `DetachFromPower`
 //!   with an entity whose segment is not owned by the request's world.
@@ -494,7 +494,7 @@ fn resolve_node_with_index(
     op_index: u32,
 ) -> Result<(factory_types::PowerNodeRef, Option<usize>), PowerTopologyErrorKind> {
     match *r {
-        PowerNodeIdRef::Existing { node, .. } => {
+        PowerNodeIdRef::External { node, .. } => {
             if node.world != world_id {
                 return Err(PowerTopologyErrorKind::CrossWorld {
                     op_index,
@@ -531,7 +531,7 @@ macro_rules! resolver_for_world_scoped_kind {
             op_index: u32,
         ) -> Result<($id_ty, Option<usize>), PowerTopologyErrorKind> {
             match *r {
-                $ref_ty::Existing { id, .. } => {
+                $ref_ty::External { id, .. } => {
                     if state.$removed_field.contains_key(&id) {
                         return Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
                             op_index,
@@ -628,7 +628,7 @@ fn check_gen_exists(
 ) -> Result<(), PowerTopologyErrorKind> {
     match *r {
         PassiveGeneratorIdRef::PendingInBatch(_) => Ok(()),
-        PassiveGeneratorIdRef::Existing {
+        PassiveGeneratorIdRef::External {
             generation: claimed,
             ..
         } => match universe.validate_passive_generator_ref(world_id, id, claimed) {
@@ -648,7 +648,7 @@ fn check_buf_exists(
 ) -> Result<(), PowerTopologyErrorKind> {
     match *r {
         EnergyBufferIdRef::PendingInBatch(_) => Ok(()),
-        EnergyBufferIdRef::Existing {
+        EnergyBufferIdRef::External {
             generation: claimed,
             ..
         } => match universe.validate_energy_buffer_ref(world_id, id, claimed) {
@@ -668,7 +668,7 @@ fn check_con_exists(
 ) -> Result<(), PowerTopologyErrorKind> {
     match *r {
         PassiveConsumerIdRef::PendingInBatch(_) => Ok(()),
-        PassiveConsumerIdRef::Existing {
+        PassiveConsumerIdRef::External {
             generation: claimed,
             ..
         } => match universe.validate_passive_consumer_ref(world_id, id, claimed) {
@@ -688,7 +688,7 @@ fn check_apb_exists(
 ) -> Result<(), PowerTopologyErrorKind> {
     match *r {
         ActivePowerBufferIdRef::PendingInBatch(_) => Ok(()),
-        ActivePowerBufferIdRef::Existing {
+        ActivePowerBufferIdRef::External {
             generation: claimed,
             ..
         } => match universe.validate_active_power_buffer_ref(world_id, id, claimed) {
@@ -767,11 +767,11 @@ mod tests {
         let world = universe.world(world_a).unwrap();
 
         let ops = vec![PowerTopologyOp::ConnectPowerNodes {
-            a: PowerNodeIdRef::Existing {
+            a: PowerNodeIdRef::External {
                 node: PowerNodeRef::new(world_a, node_a_local),
                 generation: 0,
             },
-            b: PowerNodeIdRef::Existing {
+            b: PowerNodeIdRef::External {
                 node: PowerNodeRef::new(world_b, node_b_local),
                 generation: 0,
             },
@@ -856,7 +856,7 @@ mod tests {
         // cross-world segment.
         let ops = vec![PowerTopologyOp::AttachToPowerNode {
             entity: PoweredEntityId::Factory(FactoryRef::new(seg_b, FactoryId::new(0))),
-            node: PowerNodeIdRef::Existing {
+            node: PowerNodeIdRef::External {
                 node: PowerNodeRef::new(world_a, node_a_local),
                 generation: 0,
             },
@@ -896,7 +896,7 @@ mod tests {
         let world = universe.world(world_id).unwrap();
         // Client still holds generation=0 for the first allocation.
         let ops = vec![PowerTopologyOp::DetachPassiveGenerator {
-            id: PassiveGeneratorIdRef::Existing {
+            id: PassiveGeneratorIdRef::External {
                 id: gen_id,
                 generation: 0,
             },
@@ -928,7 +928,7 @@ mod tests {
 
         let world = universe.world(world_id).unwrap();
         let ops = vec![PowerTopologyOp::RemovePowerNode {
-            node: PowerNodeIdRef::Existing {
+            node: PowerNodeIdRef::External {
                 node,
                 generation: 0,
             },

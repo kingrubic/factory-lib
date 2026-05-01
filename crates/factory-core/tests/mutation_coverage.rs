@@ -3218,7 +3218,7 @@ fn test_wire_add_remove_tank_with_pending_refs() {
     assert_eq!(removed_cap, 1_000);
 }
 
-/// Wire-ingress ABA: a stale `FluidTankIdRef::Existing { generation: 0 }`
+/// Wire-ingress ABA: a stale `FluidTankIdRef::External { generation: 0 }`
 /// claim on a slot that was freed and reallocated (slot alive, current
 /// generation = 1) must be rejected as
 /// `WireStaleRefDetail::Mismatch { claimed_generation: 0, current_generation: 1 }`
@@ -3494,7 +3494,7 @@ fn test_wire_passive_fluid_source_lifecycle_with_pending_refs() {
 }
 
 /// Wire-ingress ABA, reused-slot path: a stale
-/// `PassiveFluidSourceIdRef::Existing { generation: 0 }` claim on a slot
+/// `PassiveFluidSourceIdRef::External { generation: 0 }` claim on a slot
 /// that was freed and reallocated (gen 0 → 1) must surface as
 /// `WireStaleRefDetail::Mismatch` with `WireRefKind::PassiveFluidSource`.
 /// Second fluid-kind ABA lock-in on the wire (after tanks).
@@ -3830,7 +3830,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 }
 
 /// Wire-ingress ABA, reused-slot path: a stale
-/// `FactoryIdRef::Existing { generation: 0 }` claim on a slot that was
+/// `FactoryIdRef::External { generation: 0 }` claim on a slot that was
 /// freed and reallocated (gen 0 → 1) must surface as
 /// `WireStaleRefDetail::Mismatch` with `WireRefKind::Factory` via the
 /// shared connect/disconnect validation arm. The `RemoveFactory` /
@@ -3928,7 +3928,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
 /// with `WireRefKind::FluidNode`. Fluid nodes use a monotonic ID counter
 /// (no slot reuse), so `Mismatch` is structurally impossible — only
 /// `NotFound` fires. One test per op family that carries a
-/// `FluidNodeIdRef::Existing` arg (RemoveFluidNode covers the
+/// `FluidNodeIdRef::External` arg (RemoveFluidNode covers the
 /// `validate_fluid_node_id_ref` helper shared by all seven arms).
 #[test]
 fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {

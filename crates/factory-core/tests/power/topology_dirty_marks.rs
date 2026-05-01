@@ -163,7 +163,7 @@ fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
             },
             PowerTopologyOp::AttachToPowerNode {
                 entity: PoweredEntityId::Factory(factory_ref),
-                node: PowerNodeIdRef::Existing {
+                node: PowerNodeIdRef::External {
                     node: node_b,
                     generation: 0,
                 },
@@ -336,7 +336,7 @@ fn power_topology_remove_node_split_marks_factories_dirty() {
     let result = apply_power_topology_ops(
         &mut world,
         &[PowerTopologyOp::RemovePowerNode {
-            node: PowerNodeIdRef::Existing {
+            node: PowerNodeIdRef::External {
                 node: node_bridge,
                 generation: 0,
             },

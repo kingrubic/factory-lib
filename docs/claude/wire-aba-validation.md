@@ -30,7 +30,7 @@ existing entity carries an `*IdRef` enum with three variants:
 
 ```rust
 enum FactoryIdRef {
-    Existing { id: FactoryId, generation: u16 },
+    External { id: FactoryId, generation: u16 },
     Pending(PendingFactoryId),
     PendingInScheduled { handle: ScheduledMutationHandle, op_index: u16 },
 }
@@ -42,20 +42,25 @@ Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
 `PassiveGeneratorIdRef`, `ActivePowerBufferIdRef`. `BufferedNodeRef`
 (used by `AddEdge` endpoints) flattens the same three variants per kind.
 
-- **Existing**: ABA-validated. Server checks `generation` against the
-  per-array sidecar at apply time.
+- **External**: ABA-validated. Server checks `generation` against the
+  per-array sidecar at apply time. Named "External" because the
+  generation claim only matters for refs that crossed a trust
+  boundary — wire input from a network client, an embedder query
+  result cached across a tick, a save-file id, a scenario script. Refs
+  that originate inside `factory-core` and never escape don't need
+  validation.
 - **Pending**: positional reference to an `Add*` op earlier in the same
   batch. No generation; resolved at builder commit.
 - **PendingInScheduled**: cross-batch reference to an `Add*` in a
   *different* scheduled batch. Resolved by an apply-time pre-pass that
-  rewrites it into `Existing { id, generation }` from the referenced
+  rewrites it into `External { id, generation }` from the referenced
   batch's `IdMappings`. Fails per-op as `UnresolvedHandle` if the handle
   is unknown, cancelled, failed, or out of range.
 
 `IdMappings` (broadcast in `AppliedMutation`) carries
 `(pending_index, id, generation)` tuples for every kind so clients can
 record the initial generation alongside the new id and reference the
-entity in later batches as `Existing { id, generation }`.
+entity in later batches as `External { id, generation }`.
 
 ## Where validation runs
 
@@ -63,11 +68,11 @@ The server runs validation at **apply time only**, not at schedule time.
 Concretely (`factory-server/src/lib.rs:apply_single_mutation`):
 
 1. **Cross-batch resolver** rewrites every `PendingInScheduled` into
-   `Existing { id, generation }` using the handle index. Unresolvable
+   `External { id, generation }` using the handle index. Unresolvable
    refs become per-op `UnresolvedHandle` failures and the containing op
    is dropped from the effective batch.
 2. **Wire validation** (`collect_wire_validation_failures`) walks every
-   op's `Existing*` refs and checks each generation claim against the
+   op's `External` refs and checks each generation claim against the
    per-array sidecar via `Universe::validate_*_ref`. Stale refs become
    per-op `StaleReference` failures and the containing op is dropped.
 3. **Cascade + remap** (`remap_pending_refs_in_op`) rewrites surviving
@@ -112,26 +117,29 @@ same `is_dependency_failure: bool` flag from the builder cascade so the
 distinction between "this op failed directly" and "this op cascaded
 from an earlier failure" survives the wire crossing.
 
-## Validated\*Ref vs Wire\*Ref
+## Type families: External vs Builder
 
-Two parallel type families:
+Two parallel ref families, distinguished by trust:
 
 | Family | Lives in | Carries generation? | `Copy`? | Serialize? |
 |---|---|---|---|---|
-| Wire `*IdRef::Existing { id, generation }` | `factory-core/world/wire_ops.rs` re-exported from `factory-protocol` | yes | yes | yes (rkyv) |
-| `Validated*Ref` newtype | `factory-core/world/ref_validation.rs` (private to the crate) | implicit (only constructible via `validate_*_ref`) | no | no |
+| Wire `*IdRef::External { id, generation }` | `factory-core/world/mutation.rs` (`id_ref!` macro) re-exported through `factory-protocol` | yes | yes | yes (rkyv) |
+| `Builder*Ref::Existing(id)` | `factory-core/world/mutation.rs` (`builder_ref!` macro) | no | yes | no |
 
-Wire types are pre-validation, freely constructible by clients, and
-serialize over the wire. Validated types are post-validation,
-unforgeable proof that the sidecar check passed, and consumed by core
-mutation methods.
+External refs are the wire shape: the type that crosses a trust
+boundary (network, save file, embedder cache held across a tick).
+Server validates the generation at apply time via
+`Universe::validate_*_ref` and converts External → Builder by
+dropping the generation. Mutation methods take raw refs (or builder
+refs); they trust their input by construction because every external
+entry path routes through wire validation first.
 
-The `Builder*Ref` types in between (`BuilderFactoryRef`,
-`BuilderBeltRef`, …) drop the generation field altogether — used by
-in-process callers that compose mutations without owning a generation
-they couldn't have ABA-validated. Wire→builder conversion explicitly
-discards the generation; `validate_wire_ops` has already consumed it
-by that point.
+There is no separate `Validated*Ref` newtype layer. Validation is a
+side-effect check at the wire boundary; the validated raw ref flows
+into mutation methods directly. If a future entry path bypasses wire
+validation, the type system won't catch it — restrict the
+constructors of raw refs (`FactoryRef::new` etc.) to `pub(crate)` if
+that situation arises.
 
 ## Pending-ref cascade contract
 
@@ -145,7 +153,7 @@ the cascade can fire:
   emits `DependencyFailed` for any later op referencing it. Covered by
   `factory_ref_dep_failed` / `tank_ref_dep_failed` / siblings.
 - **Wire-layer cascade** — the `Add*` itself was filtered before
-  reaching the builder (stale `Existing*` endpoint or unresolvable
+  reaching the builder (stale `External` endpoint or unresolvable
   cross-batch ref). The remap pass in `apply_single_mutation` builds
   per-kind tables `[Option<u16>]` from the original batch and either
   rewrites surviving `Pending(N)` refs to their post-filter kind-position
@@ -187,7 +195,7 @@ same checks.
 ## Forward-compat fields with no real sidecar
 
 Two pending IDs use a monotonic counter (no slot reuse): `FluidNodeId`
-and `PowerNodeId`. Their `Existing` wire variant still carries a
+and `PowerNodeId`. Their `External` wire variant still carries a
 `generation: u16` field for symmetry, but the validator only fires
 `NotFound` (slot doesn't exist) and accepts the claimed generation
 as-is. Adopting a slot-reusing allocator for either kind would only
@@ -214,8 +222,10 @@ maintain a `Version history` section in
   `factory-core/src/world/power_wire_validate.rs` /
   `factory-core/src/world/power_wire_apply.rs` — power-topology wire
   IR + validator + executor.
-- `factory-core/src/world/ref_validation.rs` — `Validated*Ref`
-  newtypes and the `Universe::validate_*_ref` methods.
+- `factory-core/src/world/ref_validation.rs` — `StaleRefError` plus
+  the generic `check_*_generation` primitives that
+  `Universe::validate_*_ref` (in `orchestrator.rs` and `fluid_api.rs`)
+  composes.
 - `factory-server/src/lib.rs::apply_single_mutation` — single
   source of truth for the apply-time validation pipeline.
 - `factory-protocol/src/mutation.rs` — `IdMappings`,

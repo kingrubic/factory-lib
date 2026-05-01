@@ -32,26 +32,26 @@ use rkyv::{Archive, Deserialize, Serialize};
 
 /// Wire reference to a power node.
 ///
-/// `Existing` carries the per-slot generation from `Universe::power_node_generations`
+/// `External` carries the per-slot generation from `Universe::power_node_generations`
 /// for wire-ABA validation. `PendingInBatch(n)` names the `n`-th
 /// `AddPowerNode` op earlier in the same request (0-based).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PowerNodeIdRef {
-    Existing { node: PowerNodeRef, generation: u16 },
+    External { node: PowerNodeRef, generation: u16 },
     PendingInBatch(u16),
 }
 
 impl PowerNodeIdRef {
     #[inline]
     pub const fn existing(node: PowerNodeRef, generation: u16) -> Self {
-        Self::Existing { node, generation }
+        Self::External { node, generation }
     }
 }
 
 /// Wire reference to a passive generator.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassiveGeneratorIdRef {
-    Existing {
+    External {
         id: PassiveGeneratorId,
         generation: u16,
     },
@@ -61,14 +61,14 @@ pub enum PassiveGeneratorIdRef {
 /// Wire reference to an energy buffer.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EnergyBufferIdRef {
-    Existing { id: EnergyBufferId, generation: u16 },
+    External { id: EnergyBufferId, generation: u16 },
     PendingInBatch(u16),
 }
 
 /// Wire reference to a passive consumer.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PassiveConsumerIdRef {
-    Existing {
+    External {
         id: PassiveConsumerId,
         generation: u16,
     },
@@ -78,7 +78,7 @@ pub enum PassiveConsumerIdRef {
 /// Wire reference to an active power buffer.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ActivePowerBufferIdRef {
-    Existing {
+    External {
         id: ActivePowerBufferId,
         generation: u16,
     },
@@ -237,7 +237,7 @@ pub enum PowerTopologyOp {
 /// of that kind within the request's `ops` vec, and `generation` is
 /// the per-slot sidecar value captured at allocation time. Clients
 /// record the generation alongside the id so later wire ops that
-/// reference the entity as `Existing { id, generation }` carry the
+/// reference the entity as `External { id, generation }` carry the
 /// claim needed by wire-ABA validation.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default)]
 pub struct PowerIdMappings {

@@ -352,7 +352,7 @@ macro_rules! rewrite_ref {
                     $project,
                 ) {
                     Ok((id, generation)) => {
-                        *$r = $wire_ty::Existing { id, generation };
+                        *$r = $wire_ty::External { id, generation };
                     }
                     Err(kind) => {
                         $failures.push(($op_idx, kind));

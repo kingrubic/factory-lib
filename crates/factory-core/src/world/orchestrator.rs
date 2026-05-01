@@ -955,36 +955,21 @@ impl Universe {
         segment.storage_arrays().generation(r.local.idx())
     }
 
-    /// Validates a wire-borne `StorageRef` against the server's current
+    /// Validates an external `StorageRef` against the server's current
     /// per-slot generation sidecar (#77).
     ///
-    /// Returns a `ValidatedStorageRef` when the claimed generation matches
-    /// the server's current value for the slot. Returns
-    /// `StaleRefError::Mismatch` when the slot is still occupied but the
-    /// generation differs, and `StaleRefError::NotFound` when the segment
-    /// is missing, the slot is out of range, or the slot is currently
-    /// tombstoned (freed without reuse).
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella. No wire
-    /// handler consumes the returned `ValidatedStorageRef` yet — it
-    /// exists to settle the pattern shape end to end before the later
-    /// migrations inherit it.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a storage mutation consumes the returned `ValidatedStorageRef`.
-    // Today only `storage_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// Returns `Ok(())` when the claimed generation matches the server's
+    /// current value for the slot. Returns `StaleRefError::Mismatch` when
+    /// the slot is still occupied but the generation differs, and
+    /// `StaleRefError::NotFound` when the segment is missing, the slot is
+    /// out of range, or the slot is currently tombstoned (freed without
+    /// reuse).
     pub(super) fn validate_storage_ref(
         &self,
         r: StorageRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedStorageRef,
-        super::ref_validation::StaleRefError<StorageRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedStorageRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<StorageRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -992,40 +977,27 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.storage_arrays(), r, r.local, claimed_generation)?;
-        Ok(ValidatedStorageRef::new(r))
+        check_tombstoned_generation(segment.storage_arrays(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-supplied `ConnectionBufferRef` against the
-    /// per-slot generation sidecar in the segment's
-    /// `ConnectionBufferArrays`.
+    /// Validates an external `ConnectionBufferRef` against the per-slot
+    /// generation sidecar in the segment's `ConnectionBufferArrays` (#78).
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
-    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// Returns `Mismatch` when the slot is alive but the caller's claimed
     /// generation does not match the server's current sidecar value.
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella (#78). No
-    /// wire handler consumes the returned `ValidatedConnectionBufferRef`
-    /// yet — it exists to settle the pattern shape end to end before the
-    /// later migrations inherit it.
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a connection-buffer mutation consumes the returned
-    // `ValidatedConnectionBufferRef`. Today only
-    // `connection_buffer_sidecar_tests` calls this.
+    // Test-only consumer today — clients address connection buffers
+    // through belt/router refs, not directly. Gate comes off when a wire
+    // op carries a `ConnectionBufferRef` with claimed generation.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_connection_buffer_ref(
         &self,
         r: ConnectionBufferRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedConnectionBufferRef,
-        super::ref_validation::StaleRefError<ConnectionBufferRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedConnectionBufferRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<ConnectionBufferRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1033,38 +1005,22 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.connection_buffers(), r, r.local, claimed_generation)?;
-        Ok(ValidatedConnectionBufferRef::new(r))
+        check_tombstoned_generation(segment.connection_buffers(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-supplied `RouterRef` against the per-slot
-    /// generation sidecar in the segment's `RouterArrays`.
+    /// Validates an external `RouterRef` against the per-slot generation
+    /// sidecar in the segment's `RouterArrays` (#79).
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
-    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// Returns `Mismatch` when the slot is alive but the caller's claimed
     /// generation does not match the server's current sidecar value.
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella (#79). No
-    /// wire handler consumes the returned `ValidatedRouterRef` yet — it
-    /// exists to settle the pattern shape end to end before the later
-    /// migrations inherit it.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a router mutation consumes the returned `ValidatedRouterRef`.
-    // Today only `router_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_router_ref(
         &self,
         r: RouterRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedRouterRef,
-        super::ref_validation::StaleRefError<RouterRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedRouterRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<RouterRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1072,36 +1028,22 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.router_arrays(), r, r.local, claimed_generation)?;
-        Ok(ValidatedRouterRef::new(r))
+        check_tombstoned_generation(segment.router_arrays(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-supplied `BeltRef` against the per-slot
-    /// generation sidecar in the segment's `BeltSleepArrays`.
+    /// Validates an external `BeltRef` against the per-slot generation
+    /// sidecar in the segment's `BeltSleepArrays` (#80).
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
-    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// Returns `Mismatch` when the slot is alive but the caller's claimed
     /// generation does not match the server's current sidecar value.
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella (#80). No
-    /// wire handler consumes the returned `ValidatedBeltRef` yet — it
-    /// exists to settle the pattern shape end to end before the later
-    /// migrations inherit it.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a belt mutation consumes the returned `ValidatedBeltRef`.
-    // Today only `belt_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_belt_ref(
         &self,
         r: BeltRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedBeltRef,
-        super::ref_validation::StaleRefError<BeltRef>,
-    > {
-        use super::ref_validation::{StaleRefError, ValidatedBeltRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<BeltRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1109,38 +1051,22 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.belt_sleep_arrays(), r, r.local, claimed_generation)?;
-        Ok(ValidatedBeltRef::new(r))
+        check_tombstoned_generation(segment.belt_sleep_arrays(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-supplied `FactoryRef` against the per-slot
-    /// generation sidecar in the segment's `FactoryArrays`.
+    /// Validates an external `FactoryRef` against the per-slot generation
+    /// sidecar in the segment's `FactoryArrays` (#81).
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
-    /// Returns `Mismatch` when the slot is alive but the client's claimed
+    /// Returns `Mismatch` when the slot is alive but the caller's claimed
     /// generation does not match the server's current sidecar value.
-    ///
-    /// This is infrastructure for the wire-ABA defense umbrella (#81). No
-    /// wire handler consumes the returned `ValidatedFactoryRef` yet — it
-    /// exists to settle the pattern shape end to end, completing the
-    /// bespoke-SoA track of the umbrella.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a factory mutation consumes the returned `ValidatedFactoryRef`.
-    // Today only `factory_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_factory_ref(
         &self,
         r: FactoryRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedFactoryRef,
-        super::ref_validation::StaleRefError<FactoryRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedFactoryRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<FactoryRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1148,36 +1074,27 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.factory_arrays(), r, r.local, claimed_generation)?;
-        Ok(ValidatedFactoryRef::new(r))
+        check_tombstoned_generation(segment.factory_arrays(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-borne `PowerConsumerRef` against the server's
+    /// Validates an external `PowerConsumerRef` against the server's
     /// current per-slot generation sidecar inside `StationPowerBuffers`
     /// (#82).
     ///
-    /// See `validate_factory_ref` for the general shape and error
-    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
-    /// wire handler consumes the returned `ValidatedPowerConsumerRef`
-    /// yet — clients today address stations via `StationRef`, not via
-    /// direct power-buffer slot handles.
+    /// See [`Self::validate_factory_ref`] for the general shape and error
+    /// semantics. Clients today address stations via `StationRef`, not via
+    /// direct power-buffer slot handles, so wire callers of this validate
+    /// are limited to internal cross-segment lookups.
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a power consumer mutation consumes the returned
-    // `ValidatedPowerConsumerRef`. Today only
-    // `power_consumer_sidecar_tests` calls this.
+    // Test-only consumer today — see comment on `validate_connection_buffer_ref`
+    // for the same shape of "addressed via parent ref" rationale.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_power_consumer_ref(
         &self,
         r: PowerConsumerRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedPowerConsumerRef,
-        super::ref_validation::StaleRefError<PowerConsumerRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedPowerConsumerRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<PowerConsumerRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1185,33 +1102,21 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        check_tombstoned_generation(segment.power_buffers(), r, r.local, claimed_generation)?;
-        Ok(ValidatedPowerConsumerRef::new(r))
+        check_tombstoned_generation(segment.power_buffers(), r, r.local, claimed_generation)
     }
 
-    /// Validates a wire-borne `StationRef` against the server's current
+    /// Validates an external `StationRef` against the server's current
     /// per-slot generation sidecar inside `SegmentStationArrays` (#83
     /// Part B).
     ///
-    /// See `validate_factory_ref` for the general shape and error
-    /// semantics. Infrastructure for the wire-ABA defense umbrella; no
-    /// wire handler consumes the returned `ValidatedStationRef` yet.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a station mutation consumes the returned `ValidatedStationRef`.
-    // Today only `station_sidecar_tests` calls this.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// See [`Self::validate_factory_ref`] for the general shape and error
+    /// semantics.
     pub(super) fn validate_station_ref(
         &self,
         r: StationRef,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedStationRef,
-        super::ref_validation::StaleRefError<StationRef>,
-    > {
-        use super::ref_validation::{
-            StaleRefError, ValidatedStationRef, check_tombstoned_generation,
-        };
+    ) -> Result<(), super::ref_validation::StaleRefError<StationRef>> {
+        use super::ref_validation::{StaleRefError, check_tombstoned_generation};
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1224,35 +1129,23 @@ impl Universe {
             r,
             r.local,
             claimed_generation,
-        )?;
-        Ok(ValidatedStationRef::new(r))
+        )
     }
 
-    /// Validates a wire-supplied `EnergyBufferId` against the per-slot
-    /// generation sidecar in `Universe.energy_buffer_arrays`.
+    /// Validates an external `EnergyBufferId` against the per-slot
+    /// generation sidecar in `Universe.energy_buffer_arrays` (#83).
     ///
     /// Returns `NotFound` when the slot is out of range or has been
     /// tombstoned (freed without reuse). Returns `Mismatch` when the
-    /// slot is alive but the client's claimed generation does not match
+    /// slot is alive but the caller's claimed generation does not match
     /// the server's current sidecar value.
-    ///
-    /// Infrastructure for the wire-ABA defense umbrella (#83). No wire
-    /// handler consumes the returned `ValidatedEnergyBufferRef` yet.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for an energy buffer mutation consumes the returned
-    // `ValidatedEnergyBufferRef`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_energy_buffer_ref(
         &self,
         world: WorldId,
         id: EnergyBufferId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedEnergyBufferRef,
-        super::ref_validation::StaleRefError<EnergyBufferId>,
-    > {
-        use super::ref_validation::{ValidatedEnergyBufferRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<EnergyBufferId>> {
+        use super::ref_validation::check_tombstoned_generation;
         check_tombstoned_generation(
             &self
                 .world_data(world)
@@ -1261,28 +1154,20 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedEnergyBufferRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `PassiveConsumerId` against the per-slot
+    /// Validates an external `PassiveConsumerId` against the per-slot
     /// generation sidecar in `Universe.passive_consumer_arrays`. See
-    /// `validate_energy_buffer_ref` for the shape and error semantics.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a passive consumer mutation consumes the returned
-    // `ValidatedPassiveConsumerRef`.
-    #[cfg_attr(not(test), allow(dead_code))]
+    /// [`Self::validate_energy_buffer_ref`] for the shape and error
+    /// semantics.
     pub(super) fn validate_passive_consumer_ref(
         &self,
         world: WorldId,
         id: PassiveConsumerId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedPassiveConsumerRef,
-        super::ref_validation::StaleRefError<PassiveConsumerId>,
-    > {
-        use super::ref_validation::{ValidatedPassiveConsumerRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<PassiveConsumerId>> {
+        use super::ref_validation::check_tombstoned_generation;
         check_tombstoned_generation(
             &self
                 .world_data(world)
@@ -1291,29 +1176,20 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedPassiveConsumerRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `ActivePowerBufferId` against the
-    /// per-slot generation sidecar in `Universe.active_power_buffer_arrays`.
-    /// See `validate_energy_buffer_ref` for the shape and error
+    /// Validates an external `ActivePowerBufferId` against the per-slot
+    /// generation sidecar in `Universe.active_power_buffer_arrays`. See
+    /// [`Self::validate_energy_buffer_ref`] for the shape and error
     /// semantics.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for an active power buffer mutation consumes the returned
-    // `ValidatedActivePowerBufferRef`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_active_power_buffer_ref(
         &self,
         world: WorldId,
         id: ActivePowerBufferId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedActivePowerBufferRef,
-        super::ref_validation::StaleRefError<ActivePowerBufferId>,
-    > {
-        use super::ref_validation::{ValidatedActivePowerBufferRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<ActivePowerBufferId>> {
+        use super::ref_validation::check_tombstoned_generation;
         check_tombstoned_generation(
             &self
                 .world_data(world)
@@ -1322,29 +1198,20 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedActivePowerBufferRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `PassiveGeneratorId` against the
-    /// per-slot generation sidecar in `Universe.passive_generator_arrays`.
-    /// See `validate_energy_buffer_ref` for the shape and error
+    /// Validates an external `PassiveGeneratorId` against the per-slot
+    /// generation sidecar in `Universe.passive_generator_arrays`. See
+    /// [`Self::validate_energy_buffer_ref`] for the shape and error
     /// semantics.
-    //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a passive generator mutation consumes the returned
-    // `ValidatedPassiveGeneratorRef`.
-    #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_passive_generator_ref(
         &self,
         world: WorldId,
         id: PassiveGeneratorId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedPassiveGeneratorRef,
-        super::ref_validation::StaleRefError<PassiveGeneratorId>,
-    > {
-        use super::ref_validation::{ValidatedPassiveGeneratorRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<PassiveGeneratorId>> {
+        use super::ref_validation::check_tombstoned_generation;
         check_tombstoned_generation(
             &self
                 .world_data(world)
@@ -1353,28 +1220,23 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedPassiveGeneratorRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `CyclicGeneratorId` against the per-slot
+    /// Validates an external `CyclicGeneratorId` against the per-slot
     /// generation sidecar in `Universe.cyclic_generator_arrays`. See
-    /// `validate_energy_buffer_ref` for the shape and error semantics.
+    /// [`Self::validate_energy_buffer_ref`] for the shape and error
+    /// semantics.
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a cyclic generator mutation consumes the returned
-    // `ValidatedCyclicGeneratorRef`.
+    // Test-only consumer today — no wire op for cyclic generators yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_cyclic_generator_ref(
         &self,
         world: WorldId,
         id: CyclicGeneratorId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedCyclicGeneratorRef,
-        super::ref_validation::StaleRefError<CyclicGeneratorId>,
-    > {
-        use super::ref_validation::{ValidatedCyclicGeneratorRef, check_tombstoned_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<CyclicGeneratorId>> {
+        use super::ref_validation::check_tombstoned_generation;
         check_tombstoned_generation(
             &self
                 .world_data(world)
@@ -1383,37 +1245,30 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedCyclicGeneratorRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `PowerNetworkId` against the per-slot
+    /// Validates an external `PowerNetworkId` against the per-slot
     /// generation sidecar in `Universe.power_network_generations` (#83
     /// Part B).
     ///
     /// Returns `NotFound` when the slot is out of range or has been
     /// freed (including absorbed merges, where the DenseMap entry is
     /// released back to the free list). Returns `Mismatch` when the
-    /// slot is alive but the client's claimed generation does not match
+    /// slot is alive but the caller's claimed generation does not match
     /// the server's current sidecar value.
-    ///
-    /// Infrastructure for the wire-ABA defense umbrella. No wire
-    /// handler consumes the returned `ValidatedPowerNetworkRef` yet.
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a power network mutation consumes the returned
-    // `ValidatedPowerNetworkRef`.
+    // Test-only consumer today — wire ops for power networks aren't
+    // exposed yet (clients touch power networks indirectly through
+    // generator/buffer/consumer ops).
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_power_network_ref(
         &self,
         world: WorldId,
         id: PowerNetworkId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedPowerNetworkRef,
-        super::ref_validation::StaleRefError<PowerNetworkId>,
-    > {
-        use super::ref_validation::{ValidatedPowerNetworkRef, check_dense_map_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<PowerNetworkId>> {
+        use super::ref_validation::check_dense_map_generation;
         let w = self.world_data(world).expect("world not found");
         check_dense_map_generation(
             &w.power_networks,
@@ -1421,40 +1276,33 @@ impl Universe {
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedPowerNetworkRef::new(id))
+        )
     }
 
-    /// Validates a wire-supplied `DroneNetworkId` against the per-slot
+    /// Validates an external `DroneNetworkId` against the per-slot
     /// generation sidecar in `Universe.drone_network_generations` (#83
     /// Part B).
     ///
-    /// See `validate_power_network_ref` for the general shape. No
+    /// See [`Self::validate_power_network_ref`] for the general shape. No
     /// remove path exists for drone networks today, so the `Mismatch`
     /// branch is unreachable via normal operation; tests exercise it by
     /// claiming a non-zero generation on a freshly-allocated slot.
     //
-    // TODO(#86): remove this dead-code gate when the first wire handler
-    // for a drone network mutation consumes the returned
-    // `ValidatedDroneNetworkRef`.
+    // Test-only consumer today — drone networks don't have wire ops yet.
     #[cfg_attr(not(test), allow(dead_code))]
     pub(super) fn validate_drone_network_ref(
         &self,
         id: DroneNetworkId,
         claimed_generation: u16,
-    ) -> Result<
-        super::ref_validation::ValidatedDroneNetworkRef,
-        super::ref_validation::StaleRefError<DroneNetworkId>,
-    > {
-        use super::ref_validation::{ValidatedDroneNetworkRef, check_dense_map_generation};
+    ) -> Result<(), super::ref_validation::StaleRefError<DroneNetworkId>> {
+        use super::ref_validation::check_dense_map_generation;
         check_dense_map_generation(
             &self.drone_networks,
             &self.drone_network_generations,
             id,
             id,
             claimed_generation,
-        )?;
-        Ok(ValidatedDroneNetworkRef::new(id))
+        )
     }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
@@ -3008,8 +2856,7 @@ mod storage_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = add_storage(&universe, seg_id);
-        let validated = universe.validate_storage_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_storage_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3166,8 +3013,7 @@ mod connection_buffer_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = alloc_buffer(&universe, seg_id);
-        let validated = universe.validate_connection_buffer_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_connection_buffer_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3334,8 +3180,7 @@ mod router_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = alloc_router(&universe, seg_id);
-        let validated = universe.validate_router_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_router_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3545,8 +3390,7 @@ mod belt_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = alloc_belt(&universe, seg_id);
-        let validated = universe.validate_belt_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_belt_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -3808,8 +3652,7 @@ mod factory_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id, cfg) = make_world_with_segment();
         let r = alloc_factory(&universe, seg_id, cfg);
-        let validated = universe.validate_factory_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_factory_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -4002,8 +3845,7 @@ mod power_consumer_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = alloc_consumer(&universe, seg_id);
-        let validated = universe.validate_power_consumer_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_power_consumer_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -4179,8 +4021,7 @@ mod station_sidecar_tests {
     fn validate_accepts_current_generation() {
         let (universe, seg_id) = make_world_with_segment();
         let r = alloc_station(&universe, seg_id);
-        let validated = universe.validate_station_ref(r, 0).unwrap();
-        assert_eq!(validated.raw(), r);
+        universe.validate_station_ref(r, 0).unwrap();
     }
 
     #[test]
@@ -4557,8 +4398,7 @@ mod world_network_sidecar_tests {
             .power_node_graph
             .network_for_node(node.local)
             .unwrap();
-        let validated = universe.validate_power_network_ref(world, net, 0).unwrap();
-        assert_eq!(validated.raw(), net);
+        universe.validate_power_network_ref(world, net, 0).unwrap();
     }
 
     #[test]
@@ -4742,8 +4582,7 @@ mod world_network_sidecar_tests {
         let mut universe = Universe::new();
         let _world = universe.add_world(factory_types::WorldCoords::default());
         let id = universe.add_drone_network();
-        let validated = universe.validate_drone_network_ref(id, 0).unwrap();
-        assert_eq!(validated.raw(), id);
+        universe.validate_drone_network_ref(id, 0).unwrap();
     }
 
     #[test]
@@ -4826,8 +4665,7 @@ mod world_power_sidecar_tests {
                 .generation(id.idx()),
             Some(0)
         );
-        let validated = universe.validate_energy_buffer_ref(world, id, 0).unwrap();
-        assert_eq!(validated.raw(), id);
+        universe.validate_energy_buffer_ref(world, id, 0).unwrap();
     }
 
     #[test]
@@ -4924,10 +4762,9 @@ mod world_power_sidecar_tests {
             .validate_passive_consumer_ref(world, id0, 0)
             .unwrap_err();
         assert!(matches!(err, StaleRefError::Mismatch { .. }));
-        let validated = universe
+        universe
             .validate_passive_consumer_ref(world, id1, 1)
             .unwrap();
-        assert_eq!(validated.raw(), id1);
     }
 
     #[test]
@@ -4977,10 +4814,9 @@ mod world_power_sidecar_tests {
                 .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe
+        universe
             .validate_passive_generator_ref(world, id1, 1)
             .unwrap();
-        assert_eq!(validated.raw(), id1);
     }
 
     #[test]
@@ -5040,10 +4876,9 @@ mod world_power_sidecar_tests {
                 .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe
+        universe
             .validate_cyclic_generator_ref(world, id1, 1)
             .unwrap();
-        assert_eq!(validated.raw(), id1);
     }
 
     #[test]
@@ -5093,10 +4928,9 @@ mod world_power_sidecar_tests {
                 .unwrap_err(),
             StaleRefError::Mismatch { .. }
         ));
-        let validated = universe
+        universe
             .validate_active_power_buffer_ref(world, id1, 1)
             .unwrap();
-        assert_eq!(validated.raw(), id1);
     }
 
     #[test]

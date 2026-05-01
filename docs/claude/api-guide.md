@@ -452,7 +452,7 @@ Reach them from a `ClientWorldRef` via `client.world(id)?.universe().validate_wi
 **`WorldMutationClient::request_power_topology` already runs `validate_power_topology_ops` for you** and returns `WorldMutationError::InvalidPowerTopology` on failure — you only need to call the validator manually for pre-submit / ghost-time checks. `request_segment` does **not** pre-validate the mutation-family ops today (other than the cross-world segment check); ghost-time callers must invoke `Universe::validate_wire_ops` explicitly.
 
 **What they catch:**
-- Stale `*IdRef::Existing { id, generation }` (ABA via per-array generation sidecars).
+- Stale `*IdRef::External { id, generation }` (ABA via per-array generation sidecars).
 - Cross-world refs (segment not in the request's world; entities not in the world the request targets).
 - Pending-ref bounds (a `Pending(N)` that outruns the batch's `Add{Kind}` count).
 - Structural double-moves within one batch (double-Connect / double-Attach / double-Detach on the same endpoint, via the in-batch attach-map projection).
