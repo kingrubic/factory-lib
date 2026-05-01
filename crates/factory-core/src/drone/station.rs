@@ -4,7 +4,7 @@
 //! Each station has multiple storage slots, each locked to a specific item type.
 
 use super::DroneError;
-use super::config::{StationConfig, StationSlotConfig};
+use super::config::{SlotMode, StationConfig, StationSlotConfig};
 use crate::logistics::buffer::ConnectionBufferArrays;
 use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
@@ -12,8 +12,8 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
     CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, GlobalPosition, ItemType,
-    PowerConsumerId, SegmentId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks,
-    TransportMode,
+    PowerConsumerId, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
+    TICK_NEVER, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -1168,6 +1168,61 @@ impl SegmentStationArrays {
     /// Returns a reference to the station config.
     pub fn config(&self, id: StationId) -> Option<&StationConfig> {
         self.configs.get(id.idx())
+    }
+
+    /// Sets the `item_type` on one slot of a station.
+    ///
+    /// Returns the previous `Option<ItemType>`, or `None` if the station or
+    /// slot id is out of range. The connected belt buffers' filters are NOT
+    /// touched here — the segment-level mutation that wraps this call is
+    /// responsible for rebuilding filters via the connection-buffer pool.
+    pub fn set_slot_item_type(
+        &mut self,
+        id: StationId,
+        slot: StationSlotId,
+        item_type: Option<ItemType>,
+    ) -> Option<Option<ItemType>> {
+        let cfg = self.configs.get_mut(id.idx())?;
+        let slot_cfg = cfg.slots.get_mut(slot.0 as usize)?;
+        let prev = slot_cfg.item_type;
+        slot_cfg.item_type = item_type;
+        Some(prev)
+    }
+
+    /// Sets the `SlotMode` on one slot of a station.
+    ///
+    /// Returns the previous mode, or `None` if the station or slot id is
+    /// out of range.
+    pub fn set_slot_mode(
+        &mut self,
+        id: StationId,
+        slot: StationSlotId,
+        mode: SlotMode,
+    ) -> Option<SlotMode> {
+        let cfg = self.configs.get_mut(id.idx())?;
+        let slot_cfg = cfg.slots.get_mut(slot.0 as usize)?;
+        let prev = slot_cfg.mode;
+        slot_cfg.mode = mode;
+        Some(prev)
+    }
+
+    /// Replaces the station's `slot_limit_config_id`. Affects every slot
+    /// (the field is one-per-station, not one-per-slot).
+    ///
+    /// Returns the previous id, or `None` if the station id is out of
+    /// range. The connected belt buffers' stored config_ids are NOT
+    /// touched here — the segment-level mutation that wraps this call is
+    /// responsible for updating each buffer via
+    /// `ConnectionBuffer::set_slot_limit_config_id`.
+    pub fn set_slot_limit_config_id(
+        &mut self,
+        id: StationId,
+        config_id: SlotLimitConfigId,
+    ) -> Option<SlotLimitConfigId> {
+        let cfg = self.configs.get_mut(id.idx())?;
+        let prev = cfg.slot_limit_config_id;
+        cfg.slot_limit_config_id = config_id;
+        Some(prev)
     }
 
     /// Returns the per-station slot slice for direct access.

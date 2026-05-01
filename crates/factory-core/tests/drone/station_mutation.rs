@@ -1,6 +1,7 @@
 //! Tests for station mutation API, query APIs, and incremental drone management.
 
-use factory_core::drone::{StationConfig, StationSlotConfig};
+use factory_core::drone::{SlotMode, StationConfig, StationSlotConfig};
+use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
@@ -700,5 +701,201 @@ fn manual_add_items_wakes_downstream_belt() {
     assert!(
         items_after > 0,
         "Downstream belt should have been woken and delivered items to storage"
+    );
+}
+
+// =========================================================================
+// Slot reconfiguration (gh#98 items 1, 2, 6)
+// =========================================================================
+
+#[test]
+fn set_station_slot_item_type_updates_config() {
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+    assert_eq!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .item_type,
+        Some(ITEM_A)
+    );
+
+    // Swap item_type from A to B.
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .item_type,
+        Some(ITEM_B),
+        "set_station_slot_item_type must update the slot's stored item_type"
+    );
+
+    // Clear item_type entirely.
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_item_type(StationId::new(0), StationSlotId(0), None);
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .item_type,
+        None
+    );
+}
+
+#[test]
+fn set_station_slot_mode_updates_config() {
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+    // Initial mode is Supply { push_enabled: true }.
+    assert!(matches!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .mode,
+        SlotMode::Supply { push_enabled: true }
+    ));
+
+    // Flip to Demand.
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .mode,
+        SlotMode::Demand
+    ));
+
+    // Disable the slot.
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
+        })
+        .unwrap()
+        .unwrap();
+    assert!(matches!(
+        universe.station_info(station_ref).unwrap().slots[0]
+            .config
+            .mode,
+        SlotMode::Disabled
+    ));
+}
+
+#[test]
+fn set_station_slot_limit_config_id_updates_station_config() {
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Register a second config to swap to.
+    let new_cfg = universe.add_slot_limit_config(SlotLimitConfig::new(50));
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+    let initial_id = universe
+        .station_info(station_ref)
+        .unwrap()
+        .config
+        .slot_limit_config_id;
+    assert_ne!(initial_id, new_cfg);
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_limit_config_id(StationId::new(0), new_cfg);
+        })
+        .unwrap()
+        .unwrap();
+
+    assert_eq!(
+        universe
+            .station_info(station_ref)
+            .unwrap()
+            .config
+            .slot_limit_config_id,
+        new_cfg,
+        "set_station_slot_limit_config_id must update the StationConfig field"
+    );
+}
+
+#[test]
+fn set_station_slot_item_type_unknown_station_silent_skip() {
+    // When a station is removed earlier in the same batch, the reconfig
+    // op silently skips (matching the recipe-op cascade pattern).
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Remove the station and immediately try to reconfigure it in a later
+    // batch — the reconfig must not return an error (the station is gone
+    // and silent-skip matches the existing recipe-op semantics).
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.remove_station(StationId::new(0));
+        })
+        .unwrap()
+        .unwrap();
+
+    let result = universe
+        .mutate_segment(segment_id, |m| {
+            m.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        })
+        .unwrap();
+    assert!(
+        result.is_ok(),
+        "reconfig on tombstoned station must silent-skip, got {:?}",
+        result
     );
 }

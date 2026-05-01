@@ -587,6 +587,15 @@ impl InputItemBuffer {
         self.state.slot_limit_config_id
     }
 
+    /// Replaces the buffer's stored `SlotLimitConfigId`. Buffer contents are
+    /// preserved: limits are resolved from the registry at every hot-path
+    /// call, so a wider config is observed automatically and a narrower one
+    /// only constrains future pushes (existing items drain naturally rather
+    /// than being silently displaced on swap).
+    pub fn set_slot_limit_config_id(&mut self, config_id: SlotLimitConfigId) {
+        self.state.slot_limit_config_id = config_id;
+    }
+
     /// Returns the maximum number of items this buffer can hold for its
     /// current contents/filter, resolved from the supplied config.
     pub fn item_limit(&self, config: &SlotLimitConfig) -> u16 {
@@ -935,6 +944,13 @@ impl OutputItemBuffer {
     /// Returns the slot limit config ID this buffer was allocated against.
     pub fn slot_limit_config_id(&self) -> SlotLimitConfigId {
         self.state.slot_limit_config_id
+    }
+
+    /// Replaces the buffer's stored `SlotLimitConfigId`. Buffer contents are
+    /// preserved; see [`InputItemBuffer::set_slot_limit_config_id`] for the
+    /// rationale.
+    pub fn set_slot_limit_config_id(&mut self, config_id: SlotLimitConfigId) {
+        self.state.slot_limit_config_id = config_id;
     }
 
     /// Returns the maximum number of items this buffer can hold for its
@@ -1362,6 +1378,17 @@ impl ConnectionBuffer {
             Self::InputItem(b) => Some(b.slot_limit_config_id()),
             Self::OutputItem(b) => Some(b.slot_limit_config_id()),
             Self::InputStack(_) | Self::OutputStack(_) => None,
+        }
+    }
+
+    /// Updates the stored `SlotLimitConfigId` on item buffers; no-op for
+    /// stack buffers (which have no slot-limit concept). Buffer contents
+    /// are preserved.
+    pub fn set_slot_limit_config_id(&mut self, config_id: SlotLimitConfigId) {
+        match self {
+            Self::InputItem(b) => b.set_slot_limit_config_id(config_id),
+            Self::OutputItem(b) => b.set_slot_limit_config_id(config_id),
+            Self::InputStack(_) | Self::OutputStack(_) => {}
         }
     }
 }
