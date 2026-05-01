@@ -100,9 +100,8 @@ fn test_potential_underflow_with_stale_group_size() {
     // Now try to use append_stack_from_connection which uses tail group_size
     // If group_size is stale, this might cause issues
     let unlimited = SlotLimitConfig::unlimited();
-    let mut output_conn =
-        OutputItemBuffer::new(SlotLimitConfigId(0), &unlimited, 1, BufferFilter::RejectAll);
-    output_conn.inc_item_count(50, 5);
+    let mut output_conn = OutputItemBuffer::new(SlotLimitConfigId(0), 1, BufferFilter::RejectAll);
+    output_conn.inc_item_count(50, 5, &unlimited);
 
     // Try to pull items from connection into belt
     let endpoints = BeltEndpoints::new(Some(&mut output_conn), SinkEndpoint::Disconnected, &config);

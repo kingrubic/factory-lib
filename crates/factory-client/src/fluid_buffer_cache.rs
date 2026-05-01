@@ -13,6 +13,7 @@
 //! - **Drain-rate interpolation**: Producers drain at `pool_net_drain_rate/1024` mB/tick
 
 use factory_core::fluid::FLUID_SCALE;
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
 use factory_types::{CompactFluidVolume, FactoryId, FluidNetworkId, FluidType, Ticks};
@@ -85,7 +86,13 @@ impl SyncFromSegment for FluidBufferCacheEntry {
     /// satisfaction to pre-compute interpolation rates. Returns `false` if
     /// `factory_id` is no longer valid in the segment so the owning
     /// `EntityCache` can prune the entry.
-    fn sync_from_segment(&mut self, factory_id: FactoryId, segment: &Segment, tick: Ticks) -> bool {
+    fn sync_from_segment(
+        &mut self,
+        factory_id: FactoryId,
+        segment: &Segment,
+        _slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool {
         if !segment.factory_arrays().is_valid(factory_id) {
             return false;
         }

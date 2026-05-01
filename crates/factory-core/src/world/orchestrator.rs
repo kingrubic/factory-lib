@@ -729,7 +729,7 @@ impl Universe {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_buffer_info(factory.local)
+            .factory_buffer_info(factory.local, &self.slot_limit_registry)
     }
 
     /// Returns per-buffer information for a factory's fluid inputs and outputs.
@@ -776,7 +776,7 @@ impl Universe {
         self.segment(factory.segment)?
             .lock()
             .ok()?
-            .factory_status(factory.local)
+            .factory_status(factory.local, &self.slot_limit_registry)
     }
 
     /// Returns network stats for a factory's power network.
@@ -864,7 +864,7 @@ impl Universe {
         let mut seg = seg.lock().expect("segment lock poisoned");
         let mut mutation = seg.begin_mutation();
         mutation
-            .factory_buffer_push(factory.local, port, stack)
+            .factory_buffer_push(factory.local, port, stack, &self.slot_limit_registry)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
 

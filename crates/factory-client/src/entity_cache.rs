@@ -26,6 +26,7 @@
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::WorldRef;
 use factory_core::world::segment::Segment;
 use factory_types::Ticks;
@@ -79,7 +80,13 @@ impl EntityId for factory_types::StorageId {
 /// segment — the cache will prune both the entry and the observation slot.
 pub trait SyncFromSegment {
     type Id: EntityId;
-    fn sync_from_segment(&mut self, id: Self::Id, segment: &Segment, tick: Ticks) -> bool;
+    fn sync_from_segment(
+        &mut self,
+        id: Self::Id,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool;
 }
 
 /// Per-entry sync glue for cache entries whose authoritative source is a
@@ -330,14 +337,19 @@ where
     /// Disjoint field destructure (`observed` / `entries`) lets the loop
     /// hold `&Vec<Id>` while each iteration takes `&mut Entry` from
     /// `entries` — no per-tick `cache.observed().to_vec()` clone.
-    pub fn sync_from_segment(&mut self, segment: &Segment, tick: Ticks) {
+    pub fn sync_from_segment(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let Self {
             observed, entries, ..
         } = self;
         let mut prune: Vec<Id> = Vec::new();
         for &id in observed.iter() {
             let entry = entries.entry(id).or_default();
-            if !entry.sync_from_segment(id, segment, tick) {
+            if !entry.sync_from_segment(id, segment, slot_limit_registry, tick) {
                 prune.push(id);
             }
         }
@@ -361,8 +373,15 @@ where
     /// `dirty` is cleared as a side effect — every dirty id is consumed
     /// regardless of sync outcome. Callers re-mark dirty for the next tick
     /// via [`EntityCache::mark_dirty`].
-    pub fn sync_dirty_from_segment(&mut self, segment: &Segment, tick: Ticks) {
-        self.sync_dirty_with(|id, entry| entry.sync_from_segment(id, segment, tick));
+    pub fn sync_dirty_from_segment(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
+        self.sync_dirty_with(|id, entry| {
+            entry.sync_from_segment(id, segment, slot_limit_registry, tick)
+        });
     }
 }
 

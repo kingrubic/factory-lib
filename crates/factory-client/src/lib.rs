@@ -1336,8 +1336,8 @@ pub(crate) fn post_tick_sync(
             // Process bitmap-driven mutation-time deltas (dirty + removed)
             // first, then post-tick execution/satisfaction state. Both share
             // the same per-segment lock cycle.
-            services.apply_dirty_caches(world_id, &segment, tick);
-            services.sync_entities(&mut segment, tick);
+            services.apply_dirty_caches(world_id, &segment, universe.slot_limit_registry(), tick);
+            services.sync_entities(&mut segment, universe.slot_limit_registry(), tick);
         }
     }
     let tick = universe.current_tick();

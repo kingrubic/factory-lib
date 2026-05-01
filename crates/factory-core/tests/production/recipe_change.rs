@@ -8,8 +8,8 @@
 //! - Resets factory cycle state
 
 use factory_core::fluid::FluidBuffers;
-use factory_core::logistics::SlotLimitConfig;
 use factory_core::logistics::buffer::{BufferFilter, ConnectionBufferArrays};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
 use factory_core::production::{
     BufferParams, FactoryArrays, FactoryConfig, Recipe, RecipeChangeError,
 };
@@ -70,21 +70,17 @@ fn create_factory(
         .input_requirements()
         .iter()
         .map(|req| {
-            buffers.allocate_input_item(
-                slot_limit_config_id,
-                &slot_limit_config,
-                BufferFilter::Typed(req.item_type),
-            )
+            buffers.allocate_input_item(slot_limit_config_id, BufferFilter::Typed(req.item_type))
         })
         .collect();
 
+    let _ = slot_limit_config;
     let output_ids: Vec<_> = config
         .output_products()
         .iter()
         .map(|prod| {
             buffers.allocate_output_item(
                 slot_limit_config_id,
-                &slot_limit_config,
                 buffer_params.output_stack_size,
                 BufferFilter::Typed(prod.item_type),
             )
@@ -104,6 +100,8 @@ fn same_types_preserves_items() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -111,7 +109,7 @@ fn same_types_preserves_items() {
 
     // Add some items to the input buffer
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    buffers.inc_item_count(input_buffer_id, IRON, 5);
+    buffers.inc_item_count(input_buffer_id, IRON, 5, &registry);
 
     // Set same recipe (same buffer count, no resize needed)
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -121,7 +119,6 @@ fn same_types_preserves_items() {
             recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -143,6 +140,8 @@ fn type_change_displaces_items() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -150,11 +149,11 @@ fn type_change_displaces_items() {
 
     // Add items to input buffer
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    buffers.inc_item_count(input_buffer_id, IRON, 5);
+    buffers.inc_item_count(input_buffer_id, IRON, 5, &registry);
 
     // Add items to output buffer
     let output_buffer_id = factory_arrays.output_buffer_ids(factory_id)[0];
-    buffers.inc_item_count(output_buffer_id, PLATE, 3);
+    buffers.inc_item_count(output_buffer_id, PLATE, 3, &registry);
 
     // Change to different recipe (same buffer count, no resize needed)
     let new_recipe = make_recipe(&[(COPPER, 1)], &[(WIRE, 1)]);
@@ -164,7 +163,6 @@ fn type_change_displaces_items() {
             new_recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -193,6 +191,8 @@ fn shrinking_removes_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1), (COAL, 1)], &[(STEEL, 1)]);
@@ -200,22 +200,15 @@ fn shrinking_removes_buffers() {
 
     // Add items to both input buffers
     let input_ids: Vec<_> = factory_arrays.input_buffer_ids(factory_id).to_vec();
-    buffers.inc_item_count(input_ids[0], IRON, 5);
-    buffers.inc_item_count(input_ids[1], COAL, 3);
+    buffers.inc_item_count(input_ids[0], IRON, 5, &registry);
+    buffers.inc_item_count(input_ids[1], COAL, 3, &registry);
 
     // Clear recipe first — resize below active recipe is rejected
     factory_arrays.clear_recipe(factory_id).unwrap();
 
     // Resize: shrink from 2 inputs to 1
     let resize_result = factory_arrays
-        .resize_buffers(
-            factory_id,
-            1,
-            1,
-            &mut buffers,
-            &SlotLimitConfig::new(10),
-            buffer_params,
-        )
+        .resize_buffers(factory_id, 1, 1, &mut buffers, buffer_params)
         .unwrap();
 
     // Coal buffer removed with displaced items
@@ -236,7 +229,6 @@ fn shrinking_removes_buffers() {
             new_recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -255,6 +247,8 @@ fn expanding_recipe_adds_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(COPPER, 1)], &[(WIRE, 1)]);
@@ -262,18 +256,11 @@ fn expanding_recipe_adds_buffers() {
 
     // Add items to input buffer
     let original_input_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    buffers.inc_item_count(original_input_id, COPPER, 5);
+    buffers.inc_item_count(original_input_id, COPPER, 5, &registry);
 
     // Resize: grow from 1 input to 2
     let resize_result = factory_arrays
-        .resize_buffers(
-            factory_id,
-            2,
-            1,
-            &mut buffers,
-            &SlotLimitConfig::new(10),
-            buffer_params,
-        )
+        .resize_buffers(factory_id, 2, 1, &mut buffers, buffer_params)
         .unwrap();
 
     // New buffer allocated
@@ -295,7 +282,6 @@ fn expanding_recipe_adds_buffers() {
             new_recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -313,20 +299,15 @@ fn invalid_factory_returns_error() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let invalid_id = FactoryId::new(999);
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
 
     // resize_buffers with invalid ID
-    let result = factory_arrays.resize_buffers(
-        invalid_id,
-        1,
-        1,
-        &mut buffers,
-        &SlotLimitConfig::new(10),
-        buffer_params,
-    );
+    let result = factory_arrays.resize_buffers(invalid_id, 1, 1, &mut buffers, buffer_params);
     assert!(matches!(result, Err(RecipeChangeError::InvalidFactory)));
 
     // set_recipe with invalid ID
@@ -335,7 +316,6 @@ fn invalid_factory_returns_error() {
         recipe,
         10,
         &mut buffers,
-        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -349,6 +329,8 @@ fn empty_buffers_no_displacement() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -364,7 +346,6 @@ fn empty_buffers_no_displacement() {
             new_recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -383,6 +364,8 @@ fn position_stable_partial_match() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1), (COAL, 1)], &[(STEEL, 1)]);
@@ -390,8 +373,8 @@ fn position_stable_partial_match() {
 
     // Add items to both input buffers
     let input_ids: Vec<_> = factory_arrays.input_buffer_ids(factory_id).to_vec();
-    buffers.inc_item_count(input_ids[0], IRON, 5);
-    buffers.inc_item_count(input_ids[1], COAL, 3);
+    buffers.inc_item_count(input_ids[0], IRON, 5, &registry);
+    buffers.inc_item_count(input_ids[1], COAL, 3, &registry);
 
     // Change to recipe where slot 0 stays iron, slot 1 changes to copper (same buffer count)
     let new_recipe = make_recipe(&[(IRON, 1), (COPPER, 1)], &[(PLATE, 1)]);
@@ -401,7 +384,6 @@ fn position_stable_partial_match() {
             new_recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -427,6 +409,8 @@ fn set_recipe_fails_with_insufficient_input_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     // Create factory with 1 input buffer
@@ -440,7 +424,6 @@ fn set_recipe_fails_with_insufficient_input_buffers() {
         recipe,
         10,
         &mut buffers,
-        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -457,6 +440,8 @@ fn set_recipe_fails_with_insufficient_output_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     // Create factory with 1 output buffer
@@ -470,7 +455,6 @@ fn set_recipe_fails_with_insufficient_output_buffers() {
         recipe,
         10,
         &mut buffers,
-        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -488,6 +472,8 @@ fn set_recipe_allows_extra_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1), (COAL, 1), (COPPER, 1)], &[(STEEL, 1)]);
@@ -500,7 +486,6 @@ fn set_recipe_allows_extra_buffers() {
         recipe,
         10,
         &mut buffers,
-        &SlotLimitConfig::new(10),
         &mut fluid_buffers,
         &[],
         0,
@@ -519,6 +504,8 @@ fn set_recipe_allows_extra_buffers() {
 fn clear_recipe_preserves_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -526,7 +513,7 @@ fn clear_recipe_preserves_buffers() {
 
     // Add items
     let input_buffer_id = factory_arrays.input_buffer_ids(factory_id)[0];
-    buffers.inc_item_count(input_buffer_id, IRON, 5);
+    buffers.inc_item_count(input_buffer_id, IRON, 5, &registry);
 
     // Clear recipe
     factory_arrays.clear_recipe(factory_id).unwrap();
@@ -543,6 +530,8 @@ fn clear_recipe_preserves_buffers() {
 #[test]
 fn clear_recipe_on_no_recipe_factory_errors() {
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let config = FactoryConfig {
         recipe: None,
         power_role: PowerRole::None,
@@ -574,27 +563,18 @@ fn create_factory_with_extra_buffers(
     let recipe_inputs = config.input_requirements().len();
     let recipe_outputs = config.output_products().len();
     let slot_limit_config_id = SlotLimitConfigId(0);
-    let slot_limit_config = SlotLimitConfig::new(10);
 
     // Allocate recipe-matched buffers with correct filters
     let mut input_ids: Vec<ConnectionBufferId> = config
         .input_requirements()
         .iter()
         .map(|req| {
-            buffers.allocate_input_item(
-                slot_limit_config_id,
-                &slot_limit_config,
-                BufferFilter::Typed(req.item_type),
-            )
+            buffers.allocate_input_item(slot_limit_config_id, BufferFilter::Typed(req.item_type))
         })
         .collect();
     // Allocate extra input buffers with RejectAll filter
     for _ in recipe_inputs..total_inputs {
-        input_ids.push(buffers.allocate_input_item(
-            slot_limit_config_id,
-            &slot_limit_config,
-            BufferFilter::RejectAll,
-        ));
+        input_ids.push(buffers.allocate_input_item(slot_limit_config_id, BufferFilter::RejectAll));
     }
 
     let mut output_ids: Vec<ConnectionBufferId> = config
@@ -603,7 +583,6 @@ fn create_factory_with_extra_buffers(
         .map(|prod| {
             buffers.allocate_output_item(
                 slot_limit_config_id,
-                &slot_limit_config,
                 buffer_params.output_stack_size,
                 BufferFilter::Typed(prod.item_type),
             )
@@ -613,7 +592,6 @@ fn create_factory_with_extra_buffers(
     for _ in recipe_outputs..total_outputs {
         output_ids.push(buffers.allocate_output_item(
             slot_limit_config_id,
-            &slot_limit_config,
             buffer_params.output_stack_size,
             BufferFilter::RejectAll,
         ));
@@ -632,6 +610,8 @@ fn set_recipe_locks_unused_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let config = make_config(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -653,7 +633,6 @@ fn set_recipe_locks_unused_buffers() {
             recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,
@@ -703,26 +682,18 @@ fn set_recipe_displaces_items_from_unused_buffers() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let _ = registry.add(SlotLimitConfig::new(10));
     let buffer_params = BufferParams::default();
 
     let slot_limit_config_id = SlotLimitConfigId(0);
-    let slot_limit_config = SlotLimitConfig::new(10);
 
     // Allocate buffers: recipe needs 1 input (IRON) + 1 output (PLATE),
     // plus an extra input allocated as Typed(COPPER) to hold items.
-    let input_id_0 = buffers.allocate_input_item(
-        slot_limit_config_id,
-        &slot_limit_config,
-        BufferFilter::Typed(IRON),
-    );
-    let input_id_1 = buffers.allocate_input_item(
-        slot_limit_config_id,
-        &slot_limit_config,
-        BufferFilter::Typed(COPPER),
-    );
+    let input_id_0 = buffers.allocate_input_item(slot_limit_config_id, BufferFilter::Typed(IRON));
+    let input_id_1 = buffers.allocate_input_item(slot_limit_config_id, BufferFilter::Typed(COPPER));
     let output_id = buffers.allocate_output_item(
         slot_limit_config_id,
-        &slot_limit_config,
         buffer_params.output_stack_size,
         BufferFilter::Typed(PLATE),
     );
@@ -734,7 +705,7 @@ fn set_recipe_displaces_items_from_unused_buffers() {
 
     // Put items in the extra input buffer (index 1, typed COPPER)
     let unused_input_id = input_id_1;
-    buffers.inc_item_count(unused_input_id, COPPER, 3);
+    buffers.inc_item_count(unused_input_id, COPPER, 3, &registry);
 
     // Set recipe (uses only 1 input)
     let recipe = make_recipe(&[(IRON, 1)], &[(PLATE, 1)]);
@@ -744,7 +715,6 @@ fn set_recipe_displaces_items_from_unused_buffers() {
             recipe,
             10,
             &mut buffers,
-            &SlotLimitConfig::new(10),
             &mut fluid_buffers,
             &[],
             0,

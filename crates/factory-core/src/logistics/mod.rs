@@ -18,7 +18,7 @@ pub use belt_endpoints::{
 };
 pub use belt_sleep::BeltSleepArrays;
 pub use buffer::{
-    BeltSink, BeltSource, Buffer, BufferFilter, BufferRef, BufferSlotInfo, ConnectionBufferArrays,
+    BeltSink, BeltSource, BufferFilter, BufferRef, BufferSlotInfo, ConnectionBufferArrays,
     InputStackBuffer, OutputBatch, OutputStackBuffer,
 };
 pub use config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig};

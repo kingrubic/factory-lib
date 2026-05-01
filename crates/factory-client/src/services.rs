@@ -9,6 +9,7 @@
 
 use std::collections::HashMap;
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
 use factory_types::{
@@ -176,7 +177,12 @@ impl ClientServices {
     ///
     /// Only syncs factories that are both executed AND observed.
     /// Call this after `segment.run()` to update factory caches.
-    pub fn sync_executed_factories(&mut self, segment: &Segment, tick: Ticks) {
+    pub fn sync_executed_factories(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let Some(cache) = self.factory_caches.get_mut(&segment.id()) else {
             return;
         };
@@ -186,7 +192,7 @@ impl ClientServices {
             let id = FactoryId::new(idx as u16);
             if cache.is_observed(id) {
                 let entry = cache.get_or_create(id);
-                entry.sync_from_segment(id, segment, tick);
+                entry.sync_from_segment(id, segment, slot_limit_registry, tick);
             }
         }
     }
@@ -610,6 +616,7 @@ impl ClientServices {
         &mut self,
         world_id: Option<WorldId>,
         segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
         let segment_id = segment.id();
@@ -702,7 +709,7 @@ impl ClientServices {
                         && cache.is_observed(id)
                     {
                         let entry = cache.get_or_create(id);
-                        if !entry.sync_from_segment(id, segment, tick) {
+                        if !entry.sync_from_segment(id, segment, slot_limit_registry, tick) {
                             cache.remove(id);
                             cache.unobserve(id);
                         }
@@ -711,7 +718,7 @@ impl ClientServices {
                         && cache.is_observed(id)
                     {
                         let entry = cache.get_or_create(id);
-                        if !entry.sync_from_segment(id, segment, tick) {
+                        if !entry.sync_from_segment(id, segment, slot_limit_registry, tick) {
                             cache.remove(id);
                             cache.unobserve(id);
                         }
@@ -748,7 +755,7 @@ impl ClientServices {
                     cache.mark_dirty(id);
                 }
             }
-            cache.sync_dirty_from_segment(segment, tick);
+            cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
         }
 
         // --- Storages ---
@@ -763,7 +770,7 @@ impl ClientServices {
                     cache.mark_dirty(id);
                 }
             }
-            cache.sync_dirty_from_segment(segment, tick);
+            cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
         }
 
         // --- Stations ---
@@ -778,7 +785,7 @@ impl ClientServices {
                     cache.mark_dirty(id);
                 }
             }
-            cache.sync_dirty_from_segment(segment, tick);
+            cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
         }
 
         // --- Belts (mutation-time) ---
@@ -830,7 +837,12 @@ impl ClientServices {
     /// bits set in `apply_pending_mutations` and execution-time bits
     /// set during `run()`, so `prepare_sync_bitmaps` only resizes them
     /// — clearing happens here, after consumption.
-    pub fn sync_entities(&mut self, segment: &mut Segment, tick: Ticks) {
+    pub fn sync_entities(
+        &mut self,
+        segment: &mut Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let segment_id = segment.id();
 
         // Sync belts from bitmap, gated on per-segment observation.
@@ -863,12 +875,12 @@ impl ClientServices {
                     return;
                 }
                 let entry = factory_cache.get_or_create(id);
-                entry.sync_from_segment(id, segment, tick);
+                entry.sync_from_segment(id, segment, slot_limit_registry, tick);
                 if let Some(ref mut fc) = fluid_cache
                     && fc.is_observed(id)
                 {
                     let fluid_entry = fc.get_or_create(id);
-                    fluid_entry.sync_from_segment(id, segment, tick);
+                    fluid_entry.sync_from_segment(id, segment, slot_limit_registry, tick);
                 }
             };
 
@@ -894,13 +906,13 @@ impl ClientServices {
                     let entry = factory_cache.get_or_create(id);
                     // Use satisfaction-only sync to avoid overwriting interpolation
                     // state with stale SoA values from sleeping factories.
-                    entry.sync_satisfaction_only(id, segment);
+                    entry.sync_satisfaction_only(id, segment, slot_limit_registry);
 
                     if let Some(ref mut fc) = fluid_cache
                         && fc.is_observed(id)
                     {
                         let fluid_entry = fc.get_or_create(id);
-                        fluid_entry.sync_from_segment(id, segment, tick);
+                        fluid_entry.sync_from_segment(id, segment, slot_limit_registry, tick);
                     }
                 }
             }
@@ -912,17 +924,17 @@ impl ClientServices {
         // (avoids one HashMap probe per segment per tick — matches the
         // belt / factory paths above).
         if self.station_caches.contains_key(&segment_id) {
-            self.sync_stations(segment, tick);
+            self.sync_stations(segment, slot_limit_registry, tick);
         }
         // Sync routers (dirty-only via `cache_tracking.router_dirty`;
         // stale ids pruned in-place).
         if self.router_caches.contains_key(&segment_id) {
-            self.sync_routers(segment, tick);
+            self.sync_routers(segment, slot_limit_registry, tick);
         }
         // Sync storages (dirty-only via `cache_tracking.storage_dirty`;
         // stale ids pruned in-place).
         if self.storage_caches.contains_key(&segment_id) {
-            self.sync_storages(segment, tick);
+            self.sync_storages(segment, slot_limit_registry, tick);
         }
 
         // All dirty-bitmap consumers have run for this segment — clear the
@@ -944,13 +956,14 @@ impl ClientServices {
         factory_id: FactoryId,
         segment_id: SegmentId,
         segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
         if let Some(factory_cache) = self.factory_caches.get_mut(&segment_id)
             && factory_cache.is_observed(factory_id)
         {
             let entry = factory_cache.get_or_create(factory_id);
-            if !entry.sync_from_segment(factory_id, segment, tick) {
+            if !entry.sync_from_segment(factory_id, segment, slot_limit_registry, tick) {
                 factory_cache.remove(factory_id);
                 factory_cache.unobserve(factory_id);
             }
@@ -959,7 +972,7 @@ impl ClientServices {
             && fluid_cache.is_observed(factory_id)
         {
             let entry = fluid_cache.get_or_create(factory_id);
-            if !entry.sync_from_segment(factory_id, segment, tick) {
+            if !entry.sync_from_segment(factory_id, segment, slot_limit_registry, tick) {
                 fluid_cache.remove(factory_id);
                 fluid_cache.unobserve(factory_id);
             }
@@ -983,10 +996,11 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
 
         if let Some(cache) = self.factory_cache_mut(segment_id) {
             let entry = cache.get_or_create(factory_id);
-            if !entry.sync_from_segment(factory_id, &segment, tick) {
+            if !entry.sync_from_segment(factory_id, &segment, slot_limit_registry, tick) {
                 cache.remove(factory_id);
                 cache.unobserve(factory_id);
             }
@@ -995,7 +1009,7 @@ impl ClientServices {
             && cache.is_observed(factory_id)
         {
             let entry = cache.get_or_create(factory_id);
-            if !entry.sync_from_segment(factory_id, &segment, tick) {
+            if !entry.sync_from_segment(factory_id, &segment, slot_limit_registry, tick) {
                 cache.remove(factory_id);
                 cache.unobserve(factory_id);
             }
@@ -1014,6 +1028,7 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
 
         // Disjoint-field destructure: factory_caches / fluid_buffer_caches /
         // buffer_caches are independent fields on `Self`, so each gets its
@@ -1032,7 +1047,7 @@ impl ClientServices {
         // ids get pruned from both `entries` and `observed` in one pass.
         // The fluid + populate loops then read the post-prune observed set.
         if let Some(cache) = factory_caches.get_mut(&segment_id) {
-            cache.sync_from_segment(&segment, tick);
+            cache.sync_from_segment(&segment, slot_limit_registry, tick);
         }
         let observed: &[FactoryId] = factory_caches
             .get(&segment_id)
@@ -1044,7 +1059,7 @@ impl ClientServices {
         // observed set still tracks (until the next explicit unobserve)
         // converge on the next pass instead of leaking phantom entries.
         if let Some(fluid_cache) = fluid_buffer_caches.get_mut(&segment_id) {
-            fluid_cache.sync_from_segment(&segment, tick);
+            fluid_cache.sync_from_segment(&segment, slot_limit_registry, tick);
         }
 
         for &id in observed {
@@ -1080,12 +1095,19 @@ impl ClientServices {
                 .push(factory_ref.local);
         }
 
+        let slot_limit_registry = universe.slot_limit_registry();
         for (segment_id, factory_ids) in by_segment {
             if let Some(segment_arc) = universe.segment(segment_id) {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_network_satisfactions(&power_satisfactions);
                 for &factory_id in &factory_ids {
-                    self.sync_factory(factory_id, segment_id, &segment, segment.current_tick());
+                    self.sync_factory(
+                        factory_id,
+                        segment_id,
+                        &segment,
+                        slot_limit_registry,
+                        segment.current_tick(),
+                    );
                 }
             }
         }
@@ -1248,7 +1270,12 @@ impl ClientServices {
     /// unconditionally — slightly over-approximating, since it fires for
     /// idle slots too, but tightening would require finer-grained hooks
     /// inside `execute_station_slot`.
-    pub fn sync_stations(&mut self, segment: &Segment, tick: Ticks) {
+    pub fn sync_stations(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let segment_id = segment.id();
         let Some(cache) = self.station_caches.get_mut(&segment_id) else {
             return;
@@ -1263,7 +1290,7 @@ impl ClientServices {
                 cache.mark_dirty(id);
             }
         }
-        cache.sync_dirty_from_segment(segment, tick);
+        cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
     }
 
     /// Returns the number of segments with station caches.
@@ -1290,11 +1317,12 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         if let Some(cache) = self.station_cache_mut(segment_id)
             && cache.is_observed(station_id)
         {
             let entry = cache.get_or_create(station_id);
-            if !entry.sync_from_segment(station_id, &segment, tick) {
+            if !entry.sync_from_segment(station_id, &segment, slot_limit_registry, tick) {
                 cache.remove(station_id);
                 cache.unobserve(station_id);
             }
@@ -1315,13 +1343,14 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         let Some(cache) = self.station_caches.get_mut(&segment_id) else {
             return;
         };
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(&segment, tick);
+        cache.sync_from_segment(&segment, slot_limit_registry, tick);
     }
 
     // === Router Cache Operations ===
@@ -1411,7 +1440,12 @@ impl ClientServices {
     /// Routers' observable state (port topology, RR indices) is mutation- and
     /// execution-driven — most ticks the dirty set is empty, making this
     /// O(dirty) rather than O(observed).
-    pub fn sync_routers(&mut self, segment: &Segment, tick: Ticks) {
+    pub fn sync_routers(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let segment_id = segment.id();
         let Some(cache) = self.router_caches.get_mut(&segment_id) else {
             return;
@@ -1426,7 +1460,7 @@ impl ClientServices {
                 cache.mark_dirty(id);
             }
         }
-        cache.sync_dirty_from_segment(segment, tick);
+        cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
     }
 
     /// Returns the number of segments with router caches.
@@ -1453,11 +1487,12 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         if let Some(cache) = self.router_cache_mut(segment_id)
             && cache.is_observed(router_id)
         {
             let entry = cache.get_or_create(router_id);
-            if !entry.sync_from_segment(router_id, &segment, tick) {
+            if !entry.sync_from_segment(router_id, &segment, slot_limit_registry, tick) {
                 cache.remove(router_id);
                 cache.unobserve(router_id);
             }
@@ -1477,13 +1512,14 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         let Some(cache) = self.router_caches.get_mut(&segment_id) else {
             return;
         };
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(&segment, tick);
+        cache.sync_from_segment(&segment, slot_limit_registry, tick);
     }
 
     // === Storage Cache Operations ===
@@ -1574,7 +1610,12 @@ impl ClientServices {
     /// pushes/pops on belt arrival, mode changes via mutation). Most ticks
     /// the dirty set is empty for any given observed storage, so this is
     /// O(dirty) rather than O(observed).
-    pub fn sync_storages(&mut self, segment: &Segment, tick: Ticks) {
+    pub fn sync_storages(
+        &mut self,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
         let segment_id = segment.id();
         let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
             return;
@@ -1589,7 +1630,7 @@ impl ClientServices {
                 cache.mark_dirty(id);
             }
         }
-        cache.sync_dirty_from_segment(segment, tick);
+        cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
     }
 
     /// Returns the number of segments with storage caches.
@@ -1616,11 +1657,12 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         if let Some(cache) = self.storage_cache_mut(segment_id)
             && cache.is_observed(storage_id)
         {
             let entry = cache.get_or_create(storage_id);
-            if !entry.sync_from_segment(storage_id, &segment, tick) {
+            if !entry.sync_from_segment(storage_id, &segment, slot_limit_registry, tick) {
                 cache.remove(storage_id);
                 cache.unobserve(storage_id);
             }
@@ -1641,13 +1683,14 @@ impl ClientServices {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         let tick = segment.current_tick();
+        let slot_limit_registry = universe.slot_limit_registry();
         let Some(cache) = self.storage_caches.get_mut(&segment_id) else {
             return;
         };
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(&segment, tick);
+        cache.sync_from_segment(&segment, slot_limit_registry, tick);
     }
 }
 

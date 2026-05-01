@@ -6,7 +6,6 @@
 
 use crate::logistics::BeltSleepArrays;
 use crate::logistics::buffer::{BufferRef, BufferSlotInfo};
-use crate::logistics::config::SlotLimitConfig;
 use crate::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Storage, StorageArrays};
 use crate::production::FactoryArrays;
 use crate::production::factory::{
@@ -76,24 +75,39 @@ impl Segment {
     /// Buffer ordering matches recipe slot ordering.
     ///
     /// Returns `None` if the factory doesn't exist.
-    pub fn factory_buffer_info(&self, factory_id: FactoryId) -> Option<FactoryBufferInfo> {
+    pub fn factory_buffer_info(
+        &self,
+        factory_id: FactoryId,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> Option<FactoryBufferInfo> {
         self.factory_arrays
-            .buffer_info(factory_id, &self.connection_buffers)
+            .buffer_info(factory_id, &self.connection_buffers, slot_limit_registry)
     }
 
     /// Returns [`BufferSlotInfo`] for a single connection buffer by its raw ID.
     ///
     /// Works for both input and output item buffers. Returns `None` for
     /// invalid IDs or stack buffers (which belong to routers, not factories).
-    pub fn buffer_slot_info(&self, buffer_id: ConnectionBufferId) -> Option<BufferSlotInfo> {
-        self.connection_buffers.get(buffer_id)?.item_slot_info()
+    pub fn buffer_slot_info(
+        &self,
+        buffer_id: ConnectionBufferId,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> Option<BufferSlotInfo> {
+        let buf = self.connection_buffers.get(buffer_id)?;
+        let config_id = buf.slot_limit_config_id()?;
+        let config = slot_limit_registry.get(config_id);
+        buf.item_slot_info(config)
     }
 
     /// Returns the current status of a factory.
     ///
     /// Useful for diagnostics and UI display to show what a factory is doing.
     /// Returns `None` if the factory ID is invalid.
-    pub fn factory_status(&self, factory_id: FactoryId) -> Option<FactoryStatus> {
+    pub fn factory_status(
+        &self,
+        factory_id: FactoryId,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> Option<FactoryStatus> {
         if !self.factory_arrays.is_valid(factory_id) {
             return None;
         }
@@ -117,11 +131,15 @@ impl Segment {
             return Some(FactoryStatus::InCycle);
         }
 
+        let slot_limit_config =
+            slot_limit_registry.get(self.factory_arrays.slot_limit_config_id(factory_id));
+
         // Check I/O using existing classification logic
-        if !self
-            .factory_arrays
-            .can_start_cycle_from_config(factory_id, &self.connection_buffers)
-        {
+        if !self.factory_arrays.can_start_cycle_from_config(
+            factory_id,
+            &self.connection_buffers,
+            slot_limit_registry,
+        ) {
             // Determine if input or output is the issue
             let output_bufs: Vec<_> = self
                 .factory_arrays
@@ -131,7 +149,8 @@ impl Segment {
                 .collect();
             let outputs_full = !output_bufs.is_empty()
                 && output_bufs.iter().all(|buf| {
-                    buf.item_limit() > 0 && buf.buffered_item_count() >= buf.item_limit()
+                    let limit = buf.item_limit(slot_limit_config);
+                    limit > 0 && buf.buffered_item_count() >= limit
                 });
             if outputs_full {
                 return Some(FactoryStatus::OutputsFull);
@@ -202,13 +221,11 @@ impl Segment {
         config: FactoryConfig,
         ticks_per_cycle: u16,
         buffer_config: FactoryBufferConfig,
-        slot_limit_config: &SlotLimitConfig,
     ) -> FactoryId {
         let id = self.factory_arrays.add_with_buffers(
             config,
             ticks_per_cycle,
             buffer_config,
-            slot_limit_config,
             &mut self.connection_buffers,
         );
         // Clear stale bits in case this slot was reused from a tombstoned factory.
@@ -236,7 +253,6 @@ impl Segment {
         id: FactoryId,
         target_inputs: usize,
         target_outputs: usize,
-        slot_limit_config: &SlotLimitConfig,
         buffer_params: BufferParams,
     ) -> Result<BufferResizeResult, RecipeChangeError> {
         self.factory_arrays.resize_buffers(
@@ -244,7 +260,6 @@ impl Segment {
             target_inputs,
             target_outputs,
             &mut self.connection_buffers,
-            slot_limit_config,
             buffer_params,
         )
     }
@@ -291,16 +306,12 @@ impl Segment {
         id: FactoryId,
         recipe: Recipe,
         ticks_per_cycle: u16,
-        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Result<SetRecipeResult, RecipeChangeError> {
-        let slot_limit_config =
-            slot_limit_registry.get(self.factory_arrays.slot_limit_config_id(id));
         let result = self.factory_arrays.set_recipe(
             id,
             recipe,
             ticks_per_cycle,
             &mut self.connection_buffers,
-            slot_limit_config,
             &mut self.fluid_buffers,
             &self.fluid_delivered,
             self.current_tick,

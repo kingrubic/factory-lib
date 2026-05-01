@@ -74,7 +74,7 @@ pub(crate) fn apply_dirty_segment_effects(
     let segment = segment_arc.lock().expect("segment lock poisoned");
     let tick = segment.current_tick();
     let world_id = universe.world_for_segment(segment_id);
-    services.apply_dirty_caches(world_id, &segment, tick);
+    services.apply_dirty_caches(world_id, &segment, universe.slot_limit_registry(), tick);
 }
 
 /// Drop entries from `handle_mappings` whose `apply_at_tick +

@@ -1967,13 +1967,15 @@ fn cancel_does_not_optimistically_clear_local_queue() {
 #[test]
 fn factory_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
     use factory_client::{FactoryCacheEntry, SyncFromSegment};
+    use factory_core::logistics::SlotLimitConfigRegistry;
 
     let segment = empty_segment();
+    let registry = SlotLimitConfigRegistry::with_unlimited().0;
     let mut entry = FactoryCacheEntry::default();
     let stale_id = FactoryId::new(99);
 
     assert!(
-        !entry.sync_from_segment(stale_id, &segment, 0),
+        !entry.sync_from_segment(stale_id, &segment, &registry, 0),
         "sync_from_segment must return false for ids absent from factory_arrays \
          so EntityCache::sync_from_segment prunes them",
     );
@@ -1987,13 +1989,15 @@ fn factory_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
 #[test]
 fn fluid_buffer_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
     use factory_client::{FluidBufferCacheEntry, SyncFromSegment};
+    use factory_core::logistics::SlotLimitConfigRegistry;
 
     let segment = empty_segment();
+    let registry = SlotLimitConfigRegistry::with_unlimited().0;
     let mut entry = FluidBufferCacheEntry::default();
     let stale_id = FactoryId::new(99);
 
     assert!(
-        !entry.sync_from_segment(stale_id, &segment, 0),
+        !entry.sync_from_segment(stale_id, &segment, &registry, 0),
         "sync_from_segment must return false for ids absent from factory_arrays \
          so EntityCache::sync_from_segment prunes them",
     );

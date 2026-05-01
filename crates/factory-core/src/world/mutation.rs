@@ -2760,6 +2760,7 @@ impl<'a> SegmentMutation<'a> {
         factory_id: FactoryId,
         port: FactoryBufferPort,
         stack: Stack,
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<u16> {
         let buffer_id = self
             .segment
@@ -2767,8 +2768,14 @@ impl<'a> SegmentMutation<'a> {
             .resolve_buffer_port(factory_id, port)?;
         let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
         let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
-            ConnectionBuffer::OutputItem(b) => b.inc_item_count(stack.item_type, stack.item_count),
+            ConnectionBuffer::InputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(stack.item_type, stack.item_count, config)
+            }
+            ConnectionBuffer::OutputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(stack.item_type, stack.item_count, config)
+            }
             ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
         };
         // No-op fast-path: nothing was actually accepted (count was 0, or
@@ -2959,11 +2966,18 @@ impl<'a> SegmentMutation<'a> {
         buffer_id: ConnectionBufferId,
         item_type: factory_types::ItemType,
         count: u16,
+        registry: &SlotLimitConfigRegistry,
     ) -> Option<u16> {
         let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
         let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.inc_item_count(item_type, count),
-            ConnectionBuffer::OutputItem(b) => b.inc_item_count(item_type, count),
+            ConnectionBuffer::InputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(item_type, count, config)
+            }
+            ConnectionBuffer::OutputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(item_type, count, config)
+            }
             ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
         };
         Some(leftover)
@@ -3297,7 +3311,6 @@ impl<'a> SegmentMutation<'a> {
                 pending_id,
                 spec,
                 &mut result,
-                registry,
                 &mut routers_to_wake,
                 &mut factories_to_wake,
             ) {
@@ -3340,7 +3353,7 @@ impl<'a> SegmentMutation<'a> {
             if !segment.factory_arrays().is_valid(fid) {
                 continue;
             }
-            if let Err(e) = apply_recipe_op(segment, recipe_op, registry, &mut result) {
+            if let Err(e) = apply_recipe_op(segment, recipe_op, &mut result) {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -3488,7 +3501,6 @@ impl<'a> SegmentMutation<'a> {
                         segment,
                         resolved,
                         &mut result,
-                        registry,
                         &mut routers_to_wake,
                         &mut factories_to_wake,
                     );
@@ -3892,21 +3904,17 @@ fn add_factory_to_segment(
     registry: &SlotLimitConfigRegistry,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let slot_limit_config = registry.try_get(spec.slot_limit_config_id).ok_or(
-        MutationError::InvalidSlotLimitConfigId {
+    if registry.try_get(spec.slot_limit_config_id).is_none() {
+        return Err(MutationError::InvalidSlotLimitConfigId {
             config_id: spec.slot_limit_config_id,
-        },
-    )?;
+        });
+    }
     let buffer_config = FactoryBufferConfig {
         slot_limit_config_id: spec.slot_limit_config_id,
         output_stack_size: spec.output_stack_size.map(|s| s as u16),
     };
-    let factory_id = segment.add_factory_with_buffers(
-        spec.to_config(),
-        spec.ticks_per_cycle,
-        buffer_config,
-        slot_limit_config,
-    );
+    let factory_id =
+        segment.add_factory_with_buffers(spec.to_config(), spec.ticks_per_cycle, buffer_config);
 
     // Allocate additional buffers if num_inputs/num_outputs exceeds recipe slot count
     let recipe_inputs = spec.recipe_input_count();
@@ -3914,11 +3922,9 @@ fn add_factory_to_segment(
     if spec.num_inputs > recipe_inputs {
         let extra_count = spec.num_inputs - recipe_inputs;
         for _ in 0..extra_count {
-            let bid = segment.connection_buffers.allocate_input_item(
-                spec.slot_limit_config_id,
-                slot_limit_config,
-                BufferFilter::RejectAll,
-            );
+            let bid = segment
+                .connection_buffers
+                .allocate_input_item(spec.slot_limit_config_id, BufferFilter::RejectAll);
             segment.factory_arrays.add_input_buffer_id(factory_id, bid);
         }
     }
@@ -3927,7 +3933,6 @@ fn add_factory_to_segment(
         for _ in 0..extra_count {
             let bid = segment.connection_buffers.allocate_output_item(
                 spec.slot_limit_config_id,
-                slot_limit_config,
                 spec.output_stack_size.map(|s| s as u16),
                 BufferFilter::RejectAll,
             );
@@ -4382,7 +4387,6 @@ fn add_edge_to_segment(
     pending_id: PendingBeltId,
     spec: BuilderPendingEdgeSpec,
     result: &mut CommitResult,
-    registry: &SlotLimitConfigRegistry,
     routers_to_wake: &mut Vec<RouterId>,
     factories_to_wake: &mut Vec<FactoryId>,
 ) -> Result<(), EdgeAddError> {
@@ -4401,9 +4405,9 @@ fn add_edge_to_segment(
     }
 
     // Resolve each endpoint
-    let from_resolved = resolve_belt_endpoint(segment, &spec.from, result, false, registry)
+    let from_resolved = resolve_belt_endpoint(segment, &spec.from, result, false)
         .map_err(|error| EdgeAddError { belt_id, error })?;
-    let to_resolved = resolve_belt_endpoint(segment, &spec.to, result, true, registry)
+    let to_resolved = resolve_belt_endpoint(segment, &spec.to, result, true)
         .map_err(|error| EdgeAddError { belt_id, error })?;
 
     // Track source-side factories for waking (may be output-blocked and sleeping)
@@ -4445,7 +4449,6 @@ fn add_edge_to_segment(
 fn apply_recipe_op(
     segment: &mut Segment,
     recipe_op: RecipeOp,
-    registry: &SlotLimitConfigRegistry,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     // Resolve the factory ref against the pending→real map. Falling through
@@ -4461,16 +4464,8 @@ fn apply_recipe_op(
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
             }
-            let config_id = segment.factory_arrays().slot_limit_config_id(id);
-            let slot_limit_config = registry.get(config_id);
             let r = segment
-                .resize_factory_buffers(
-                    id,
-                    target_inputs,
-                    target_outputs,
-                    slot_limit_config,
-                    BufferParams::default(),
-                )
+                .resize_factory_buffers(id, target_inputs, target_outputs, BufferParams::default())
                 .map_err(|source| MutationError::RecipeOperationFailed {
                     factory: id,
                     source,
@@ -4640,7 +4635,7 @@ fn apply_recipe_op(
             collect_power_offline_reports(segment, id, result);
             collect_fluid_offline_reports(segment, id, result);
             let r = segment
-                .set_factory_recipe(id, recipe, ticks_per_cycle, registry)
+                .set_factory_recipe(id, recipe, ticks_per_cycle)
                 .map_err(|source| MutationError::RecipeOperationFailed {
                     factory: id,
                     source,
@@ -5483,7 +5478,6 @@ fn apply_resolved_reconnect(
     segment: &mut Segment,
     resolved: ResolvedReconnect,
     result: &mut CommitResult,
-    registry: &SlotLimitConfigRegistry,
     routers_to_wake: &mut Vec<RouterId>,
     factories_to_wake: &mut Vec<FactoryId>,
 ) {
@@ -5497,7 +5491,7 @@ fn apply_resolved_reconnect(
         }
         ResolvedEndpoint::ConnectBuffered { node_id, index } => {
             let graph_node: GraphNode = node_id.into();
-            let buffer = allocate_buffer_for_node(segment, node_id, index, false, registry);
+            let buffer = allocate_buffer_for_node(segment, node_id, index, false);
             let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Output, index);
             segment
                 .graph_edge_mut(resolved.belt_id)
@@ -5533,7 +5527,7 @@ fn apply_resolved_reconnect(
         }
         ResolvedEndpoint::ConnectBuffered { node_id, index } => {
             let graph_node: GraphNode = node_id.into();
-            let buffer = allocate_buffer_for_node(segment, node_id, index, true, registry);
+            let buffer = allocate_buffer_for_node(segment, node_id, index, true);
             let handle = GraphConnectionHandle::new(graph_node, GraphConnectionKind::Input, index);
             segment
                 .graph_edge_mut(resolved.belt_id)
@@ -6226,7 +6220,6 @@ fn allocate_buffer_for_node(
     node_id: NodeId,
     index: usize,
     is_sink: bool,
-    registry: &SlotLimitConfigRegistry,
 ) -> BufferRef {
     if is_sink {
         match node_id {
@@ -6248,10 +6241,9 @@ fn allocate_buffer_for_node(
                     .and_then(|c| c.slots.get(slot_id.0 as usize))
                     .and_then(|s| s.item_type)
                     .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
-                let config = registry.get(config_id);
                 let id = segment
                     .connection_buffers
-                    .allocate_input_item(config_id, config, filter);
+                    .allocate_input_item(config_id, filter);
                 BufferRef::Buffer(id)
             }
             NodeId::Router(_) => {
@@ -6279,10 +6271,8 @@ fn allocate_buffer_for_node(
                     .and_then(|c| c.slots.get(slot_id.0 as usize))
                     .and_then(|s| s.item_type)
                     .map_or(BufferFilter::RejectAll, BufferFilter::Typed);
-                let config = registry.get(config_id);
                 let id = segment.connection_buffers.allocate_output_item(
                     config_id,
-                    config,
                     Some(DEFAULT_OUTPUT_STACK_SIZE),
                     filter,
                 );
@@ -6309,7 +6299,6 @@ fn resolve_belt_endpoint(
     endpoint: &BuilderBeltEndpointRef,
     result: &CommitResult,
     is_sink: bool,
-    registry: &SlotLimitConfigRegistry,
 ) -> Result<Option<(GraphConnectionHandle, BufferRef)>, MutationError> {
     let target = match endpoint {
         BuilderBeltEndpointRef::Dangling => return Ok(None),
@@ -6349,7 +6338,7 @@ fn resolve_belt_endpoint(
         BuilderConnectionTarget::Buffered { node, index } => {
             let node_id = resolve_buffered_node_ref(segment, *node, result)?;
             let graph_node: GraphNode = node_id.into();
-            let buffer = allocate_buffer_for_node(segment, node_id, *index, is_sink, registry);
+            let buffer = allocate_buffer_for_node(segment, node_id, *index, is_sink);
 
             let kind = if is_sink {
                 GraphConnectionKind::Input

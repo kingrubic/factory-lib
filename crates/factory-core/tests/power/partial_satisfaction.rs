@@ -6,7 +6,7 @@
 //! 3. Power accumulation works correctly over time
 
 use super::super::common::{BeltOrderChecker, run_segment_checked};
-use factory_core::logistics::SlotLimitConfig;
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
@@ -437,6 +437,7 @@ fn consumer_without_network_is_no_power() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     // Create a segment directly with a consumer factory that has no network_id
     let mut segment = Segment::new(
         vec![],
@@ -474,7 +475,7 @@ fn consumer_without_network_is_no_power() {
     run_segment_checked(&mut segment, &networks, 20);
 
     // Factory should have NoPower status
-    let status = segment.factory_status(factory_id);
+    let status = segment.factory_status(factory_id, &registry);
     assert_eq!(
         status,
         Some(FactoryStatus::NoPower),
@@ -511,6 +512,7 @@ fn power_role_none_runs_at_full_speed() {
     use factory_core::world::mutation::FactorySpec;
     use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
 
+    let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
     // Create a segment directly with a factory that has PowerRole::None
     let mut segment = Segment::new(
         vec![],
@@ -555,7 +557,7 @@ fn power_role_none_runs_at_full_speed() {
     run_segment_checked(&mut segment, &networks, 10);
 
     // Factory should NOT be NoPower (it should be producing or waiting for output space)
-    let status = segment.factory_status(factory_id);
+    let status = segment.factory_status(factory_id, &registry);
     assert_ne!(
         status,
         Some(FactoryStatus::NoPower),

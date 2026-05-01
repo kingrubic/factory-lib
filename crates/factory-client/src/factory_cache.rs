@@ -10,6 +10,7 @@
 //! - **Lazy interpolation**: Progress computed on query using [`RenderTick`]
 //! - **No allocation**: All values stored in the entry, no per-query allocation
 
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::production::FactoryStatus;
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::segment::Segment;
@@ -47,13 +48,18 @@ impl FactoryCacheEntry {
     /// Call this when satisfaction changes but the factory did NOT execute this tick.
     /// Leaves `remaining_at_sync`, `sync_tick`, and `ticks_per_cycle` untouched so
     /// progress interpolation continues smoothly from the last execution sync.
-    pub fn sync_satisfaction_only(&mut self, factory_id: FactoryId, segment: &Segment) {
+    pub fn sync_satisfaction_only(
+        &mut self,
+        factory_id: FactoryId,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) {
         if !segment.factory_arrays().is_valid(factory_id) {
             return;
         }
         self.power_satisfaction = segment.factory_satisfaction(factory_id);
         self.fluid_satisfaction = segment.factory_fluid_satisfaction(factory_id);
-        if let Some(status) = segment.factory_status(factory_id) {
+        if let Some(status) = segment.factory_status(factory_id, slot_limit_registry) {
             self.status = status;
         }
     }
@@ -139,13 +145,21 @@ impl Default for FactoryCacheEntry {
 impl SyncFromSegment for FactoryCacheEntry {
     type Id = FactoryId;
 
-    fn sync_from_segment(&mut self, id: FactoryId, segment: &Segment, tick: Ticks) -> bool {
+    fn sync_from_segment(
+        &mut self,
+        id: FactoryId,
+        segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool {
         if !segment.factory_arrays().is_valid(id) {
             return false;
         }
         self.sync_tick = tick;
         self.ticks_per_cycle = segment.factory_arrays().ticks_per_cycle(id);
-        self.status = segment.factory_status(id).unwrap_or(FactoryStatus::Ready);
+        self.status = segment
+            .factory_status(id, slot_limit_registry)
+            .unwrap_or(FactoryStatus::Ready);
         self.power_satisfaction = segment.factory_satisfaction(id);
         self.fluid_satisfaction = segment.factory_fluid_satisfaction(id);
 

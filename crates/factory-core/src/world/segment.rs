@@ -1051,8 +1051,12 @@ impl Segment {
     /// Checks if the segment can be compiled.
     ///
     /// Returns Ok(()) if eligible, or Err with validation errors if not.
-    pub fn can_compile(&self) -> Result<(), Vec<super::validation::ValidationError>> {
-        let eligibility = super::validation::validate_compilation_eligibility(self);
+    pub fn can_compile(
+        &self,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> Result<(), Vec<super::validation::ValidationError>> {
+        let eligibility =
+            super::validation::validate_compilation_eligibility(self, slot_limit_registry);
         if eligibility.is_eligible {
             Ok(())
         } else {
@@ -1066,14 +1070,18 @@ impl Segment {
     /// externally observable behavior. Internal state is frozen.
     ///
     /// Returns Ok(()) on success, or Err with validation errors if compilation fails.
-    pub fn compile(&mut self) -> Result<(), Vec<super::validation::ValidationError>> {
+    pub fn compile(
+        &mut self,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+    ) -> Result<(), Vec<super::validation::ValidationError>> {
         // Already compiled?
         if self.is_compiled() {
             return Ok(());
         }
 
         // Validate eligibility
-        let eligibility = super::validation::validate_compilation_eligibility(self);
+        let eligibility =
+            super::validation::validate_compilation_eligibility(self, slot_limit_registry);
         if !eligibility.is_eligible {
             return Err(eligibility.errors);
         }
@@ -1728,6 +1736,7 @@ impl Segment {
         station_id: StationId,
         slot_id: StationSlotId,
         current_tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
         self.batch_metrics.components_executed += 1;
         // Slot drain/fill may move items; mark the station dirty for the cache.
@@ -1745,6 +1754,10 @@ impl Segment {
             Some(t) => t,
             None => return, // Unconfigured slot — nothing to transfer
         };
+        let slot_limit_config_id = station_cfg
+            .map(|c| c.slot_limit_config_id)
+            .expect("station_cfg checked above");
+        let slot_limit_config = slot_limit_registry.get(slot_limit_config_id);
 
         // Phase 1+2: Drain input buffers + fill output buffers in one pass.
         // `execute_slot_transfer` looks the station's `StationSlots` up once
@@ -1757,6 +1770,7 @@ impl Segment {
             capacity,
             item_type,
             &mut self.connection_buffers,
+            slot_limit_config,
         );
 
         // Phase 3: Wake neighboring belts on state transitions
@@ -2376,13 +2390,22 @@ fn endpoints_for_graph_edge<'a>(
 
 /// Resolves a connection buffer to a `SinkEndpoint`.
 ///
-/// `InputItem` buffers get the `ItemBuffer` variant. `InputStack` buffers get
-/// the simpler `StackBuffer` variant. Output buffers are never sinks.
+/// `InputItem` buffers get the `ItemBuffer` variant with a fresh
+/// `&SlotLimitConfig` resolved from the supplied registry — never cached
+/// on the buffer, so a registry-level config swap is observed instantly.
+/// `InputStack` buffers get the simpler `StackBuffer` variant. Output
+/// buffers are never sinks.
 #[inline]
-fn make_sink_endpoint<'a>(buf: &'a mut ConnectionBuffer) -> SinkEndpoint<'a> {
+fn make_sink_endpoint<'a>(
+    buf: &'a mut ConnectionBuffer,
+    slot_limit_registry: &'a SlotLimitConfigRegistry,
+) -> SinkEndpoint<'a> {
     match buf {
         ConnectionBuffer::InputStack(b) => SinkEndpoint::StackBuffer(b),
-        ConnectionBuffer::InputItem(b) => SinkEndpoint::ItemBuffer(b),
+        ConnectionBuffer::InputItem(b) => {
+            let config = slot_limit_registry.get(b.slot_limit_config_id());
+            SinkEndpoint::ItemBuffer { buffer: b, config }
+        }
         // Output buffers are never sinks
         _ => SinkEndpoint::Disconnected,
     }
@@ -2408,7 +2431,7 @@ fn endpoints_for_buffer_refs<'a>(
             BeltEndpoints {
                 input: source.map(|b| b as &mut dyn BeltSource),
                 output: match sink {
-                    Some(b) => make_sink_endpoint(b),
+                    Some(b) => make_sink_endpoint(b, slot_limit_registry),
                     None => SinkEndpoint::Disconnected,
                 },
                 stack_size_config,
@@ -2446,7 +2469,7 @@ fn endpoints_for_buffer_refs<'a>(
                 .get_mut(from_id.idx())
                 .map(|s| s as &mut dyn BeltSource);
             let output = match buffers.get_mut(to_id) {
-                Some(b) => make_sink_endpoint(b),
+                Some(b) => make_sink_endpoint(b, slot_limit_registry),
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
@@ -2458,7 +2481,7 @@ fn endpoints_for_buffer_refs<'a>(
         // Dangling source (from is None)
         (None, Some(BufferRef::Buffer(to_id))) => {
             let output = match buffers.get_mut(to_id) {
-                Some(b) => make_sink_endpoint(b),
+                Some(b) => make_sink_endpoint(b, slot_limit_registry),
                 None => SinkEndpoint::Disconnected,
             };
             BeltEndpoints {
@@ -2503,7 +2526,6 @@ fn endpoints_for_buffer_refs<'a>(
 mod buffer_endpoint_tests {
     use super::*;
     use crate::logistics::buffer::BufferFilter;
-    use crate::logistics::config::SlotLimitConfig;
     use crate::logistics::{BufferRef, ConnectionBufferArrays, ConnectionBufferId, Storage};
     use crate::world::graph::{
         GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
@@ -2514,15 +2536,9 @@ mod buffer_endpoint_tests {
     fn test_buffer_to_buffer_endpoints() {
         // Test that two buffers can be resolved via endpoints_for_graph_edge
         let mut buffers = ConnectionBufferArrays::new();
-        let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(
-            SlotLimitConfigId(0),
-            &slot_cfg,
-            Some(1),
-            BufferFilter::RejectAll,
-        );
-        let to_id =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
+        let from_id =
+            buffers.allocate_output_item(SlotLimitConfigId(0), Some(1), BufferFilter::RejectAll);
+        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), BufferFilter::RejectAll);
 
         let from_node = GraphNode::Factory(FactoryId::new(0));
         let to_node = GraphNode::Factory(FactoryId::new(1));
@@ -2555,13 +2571,8 @@ mod buffer_endpoint_tests {
     fn test_buffer_to_storage_endpoints() {
         // Test mixed buffer and storage endpoints
         let mut buffers = ConnectionBufferArrays::new();
-        let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(
-            SlotLimitConfigId(0),
-            &slot_cfg,
-            Some(1),
-            BufferFilter::RejectAll,
-        );
+        let from_id =
+            buffers.allocate_output_item(SlotLimitConfigId(0), Some(1), BufferFilter::RejectAll);
 
         let storage_id = StorageId::new(0);
         let from_node = GraphNode::Factory(FactoryId::new(0));
@@ -2595,9 +2606,7 @@ mod buffer_endpoint_tests {
     fn test_storage_to_buffer_endpoints() {
         // Test storage source to buffer sink
         let mut buffers = ConnectionBufferArrays::new();
-        let slot_cfg = SlotLimitConfig::new(10);
-        let to_id =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
+        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), BufferFilter::RejectAll);
 
         let storage_id = StorageId::new(0);
         let from_node = GraphNode::Storage(storage_id);
@@ -2740,13 +2749,8 @@ mod buffer_endpoint_tests {
     #[test]
     fn dangling_from_source_resolves_source_only() {
         let mut buffers = ConnectionBufferArrays::new();
-        let slot_cfg = SlotLimitConfig::new(10);
-        let from_id = buffers.allocate_output_item(
-            SlotLimitConfigId(0),
-            &slot_cfg,
-            Some(1),
-            BufferFilter::RejectAll,
-        );
+        let from_id =
+            buffers.allocate_output_item(SlotLimitConfigId(0), Some(1), BufferFilter::RejectAll);
 
         let from_node = GraphNode::Factory(FactoryId::new(0));
         let edge = GraphEdge::dangling_from_source(
@@ -2773,9 +2777,7 @@ mod buffer_endpoint_tests {
     #[test]
     fn dangling_to_sink_resolves_sink_only() {
         let mut buffers = ConnectionBufferArrays::new();
-        let slot_cfg = SlotLimitConfig::new(10);
-        let to_id =
-            buffers.allocate_input_item(SlotLimitConfigId(0), &slot_cfg, BufferFilter::RejectAll);
+        let to_id = buffers.allocate_input_item(SlotLimitConfigId(0), BufferFilter::RejectAll);
 
         let to_node = GraphNode::Factory(FactoryId::new(0));
         let edge = GraphEdge::dangling_to_sink(
@@ -2878,17 +2880,12 @@ mod dangling_wake_tests {
 
         let mut registry = SlotLimitConfigRegistry::new();
         let config_id = registry.add(SlotLimitConfig::new(10));
-        let slot_cfg = registry.get(config_id);
 
         let edge = match dangling_end {
             "sink" => {
                 // Source connected to factory output, sink dangling
-                let buf_id = buffers.allocate_output_item(
-                    config_id,
-                    slot_cfg,
-                    Some(1),
-                    BufferFilter::RejectAll,
-                );
+                let buf_id =
+                    buffers.allocate_output_item(config_id, Some(1), BufferFilter::RejectAll);
                 GraphEdge::dangling_from_source(
                     belt_id,
                     GraphEndpoint::new(
@@ -2899,8 +2896,7 @@ mod dangling_wake_tests {
             }
             "source" => {
                 // Source dangling, sink connected to factory input
-                let buf_id =
-                    buffers.allocate_input_item(config_id, slot_cfg, BufferFilter::RejectAll);
+                let buf_id = buffers.allocate_input_item(config_id, BufferFilter::RejectAll);
                 GraphEdge::dangling_to_sink(
                     belt_id,
                     GraphEndpoint::new(

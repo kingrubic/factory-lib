@@ -21,6 +21,7 @@ const TEST_CONFIG_ID: SlotLimitConfigId = SlotLimitConfigId(0);
 #[test]
 fn shrink_back_preserves_group_size_for_append() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Build a group of 3 contiguous BeltItems at the front: [A B C _ _ _]
     let mut belt = Belt::with_state(
@@ -42,13 +43,8 @@ fn shrink_back_preserves_group_size_for_append() {
     belt.sanity_check();
 
     // Now add an item via the connection path — this reads tail group_size
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -65,6 +61,7 @@ fn shrink_back_preserves_group_size_for_append() {
 #[test]
 fn shrink_back_through_group_preserves_group_size() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Group of 4 BeltItems: [A B C D _ _]
     let mut belt = Belt::with_state(
@@ -88,13 +85,8 @@ fn shrink_back_through_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append should not panic — reads tail group_size
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -111,6 +103,7 @@ fn shrink_back_through_group_preserves_group_size() {
 #[test]
 fn shrink_back_multistack_group_preserves_group_size() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC]
     // Total occupied space: 3 * 2 * ITEM_SIZE = 6 * ITEM_SIZE
@@ -134,13 +127,8 @@ fn shrink_back_multistack_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection — reads tail group_size, must not underflow
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -157,6 +145,7 @@ fn shrink_back_multistack_group_preserves_group_size() {
 #[test]
 fn shrink_back_partial_multistack_in_group_then_append() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Group of 2 BeltItems: [A(m=1) B(m=3)] — 4 total stacks
     let mut belt = Belt::with_state(
@@ -180,13 +169,8 @@ fn shrink_back_partial_multistack_in_group_then_append() {
     belt.sanity_check();
 
     // Append should work — tail is the survivor with group_size=1
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -206,6 +190,7 @@ fn shrink_back_partial_multistack_in_group_then_append() {
 #[test]
 fn shrink_front_through_group_preserves_group_size() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Group of 4 BeltItems at front: [A B C D _ _]
     let mut belt = Belt::with_state(
@@ -229,13 +214,8 @@ fn shrink_front_through_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection should work
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -251,6 +231,7 @@ fn shrink_front_through_group_preserves_group_size() {
 #[test]
 fn shrink_front_multistack_group_preserves_group_size() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Group of 3 BeltItems, each with multiplicity 2: [AA BB CC _ _]
     let mut belt = Belt::with_state(
@@ -273,13 +254,8 @@ fn shrink_front_multistack_group_preserves_group_size() {
     belt.sanity_check();
 
     // Append via connection
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(99),
-    );
-    assert!(input.accept_multistack(&MultiStack::new(99, 1)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::new(99, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(

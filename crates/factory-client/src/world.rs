@@ -149,7 +149,7 @@ impl<'a> ClientWorldRef<'a> {
             };
             let arc = self.core.segment(factory.segment)?;
             let seg = arc.lock().expect("segment lock poisoned");
-            return seg.buffer_slot_info(buffer_id);
+            return seg.buffer_slot_info(buffer_id, self.core.universe().slot_limit_registry());
         }
         let info = self.core.factory_buffer_info(factory)?;
         match port {

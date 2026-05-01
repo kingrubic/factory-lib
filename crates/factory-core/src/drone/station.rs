@@ -6,6 +6,7 @@
 use super::DroneError;
 use super::config::{StationConfig, StationSlotConfig};
 use crate::logistics::buffer::ConnectionBufferArrays;
+use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
@@ -1425,6 +1426,7 @@ impl SegmentStationArrays {
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) {
         let sl = slot_id.idx();
         let slots = match self.slot_states.get_mut(station_id.idx()) {
@@ -1432,7 +1434,7 @@ impl SegmentStationArrays {
             _ => return,
         };
 
-        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers);
+        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers, slot_limit_config);
     }
 
     /// Combined drain + fill for one station slot in a single `StationSlots`
@@ -1446,6 +1448,7 @@ impl SegmentStationArrays {
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) {
         let sl = slot_id.idx();
         let slots = match self.slot_states.get_mut(station_id.idx()) {
@@ -1454,7 +1457,7 @@ impl SegmentStationArrays {
         };
 
         Self::drain_input_buffers_into(slots, sl, capacity, buffers);
-        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers);
+        Self::fill_output_buffers_into(slots, sl, capacity, item_type, buffers, slot_limit_config);
     }
 
     /// Inner drain helper that operates on a pre-borrowed `StationSlots`
@@ -1499,6 +1502,7 @@ impl SegmentStationArrays {
         capacity: u16,
         item_type: ItemType,
         buffers: &mut ConnectionBufferArrays,
+        slot_limit_config: &SlotLimitConfig,
     ) {
         let buffer_count = slots.output_buffer_ids(sl).len();
         for i in 0..buffer_count {
@@ -1510,7 +1514,8 @@ impl SegmentStationArrays {
             if let Some(buf) = buffers.get_mut(buf_id)
                 && let Some(output_buf) = buf.as_output_item_mut()
             {
-                let remainder = output_buf.inc_item_count(item_type, current_count);
+                let remainder =
+                    output_buf.inc_item_count(item_type, current_count, slot_limit_config);
                 let pushed = current_count - remainder;
                 if pushed > 0 {
                     let was_full = slots.item_count_unchecked(sl) >= capacity;

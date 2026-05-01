@@ -261,6 +261,7 @@ impl Segment {
                         batch,
                         ctx.current_tick,
                         ctx.networks,
+                        ctx.slot_limit_registry,
                         ctx.due_factory_set,
                     );
                 }
@@ -272,7 +273,12 @@ impl Segment {
             }
             BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
             BatchStep::StationSlot(station_id, slot_id) => {
-                self.execute_station_slot(station_id, slot_id, ctx.current_tick);
+                self.execute_station_slot(
+                    station_id,
+                    slot_id,
+                    ctx.current_tick,
+                    ctx.slot_limit_registry,
+                );
             }
             BatchStep::Scalar(step) => self.run_step_scalar(
                 step,
@@ -314,6 +320,7 @@ impl Segment {
                             batch,
                             ctx.current_tick,
                             ctx.networks,
+                            ctx.slot_limit_registry,
                             ctx.due_factory_set,
                         );
                     }
@@ -325,7 +332,12 @@ impl Segment {
                 }
                 BatchStep::Storage(sid) => self.execute_storage(sid, ctx.current_tick),
                 BatchStep::StationSlot(station_id, slot_id) => {
-                    self.execute_station_slot(station_id, slot_id, ctx.current_tick);
+                    self.execute_station_slot(
+                        station_id,
+                        slot_id,
+                        ctx.current_tick,
+                        ctx.slot_limit_registry,
+                    );
                 }
                 BatchStep::Scalar(step) => {
                     self.batch_metrics.scc_components_total += 1;
@@ -750,6 +762,7 @@ impl Segment {
         batch: &BatchGroup<FactoryId>,
         current_tick: Ticks,
         networks: &[&PowerNetwork],
+        slot_limit_registry: &SlotLimitConfigRegistry,
         due_factory_set: &PackedBitmap,
     ) {
         let _span = tracing::trace_span!("execute_factory_batch").entered();
@@ -892,10 +905,15 @@ impl Segment {
         self.batch_metrics.factories_no_power += no_power.len() as u64;
 
         // === Phase 2: Process completing factories (emit → try consume) ===
-        let mut result = self.process_completing_factories(&completing_this_tick, current_tick);
+        let mut result = self.process_completing_factories(
+            &completing_this_tick,
+            current_tick,
+            slot_limit_registry,
+        );
 
         // === Phase 2b: Process already-idle factories (skip emit → try consume) ===
-        let idle_result = self.process_idle_factories(&already_idle, current_tick);
+        let idle_result =
+            self.process_idle_factories(&already_idle, current_tick, slot_limit_registry);
         result.merge(idle_result);
 
         self.batch_metrics.factories_emitted += result.emitted.len() as u64;
@@ -1100,6 +1118,7 @@ impl Segment {
         &mut self,
         completing: &[FactoryId],
         current_tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_completing_factories").entered();
 
@@ -1122,9 +1141,11 @@ impl Segment {
 
         for &fid in completing {
             // has_output_space returns false for NoRecipe, so they land in output_blocked
-            let item_output_ok = self
-                .factory_arrays
-                .has_output_space(fid, &self.connection_buffers);
+            let item_output_ok = self.factory_arrays.has_output_space(
+                fid,
+                &self.connection_buffers,
+                slot_limit_registry,
+            );
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
             let research_ok = !self.is_research_blocked(fid);
@@ -1139,8 +1160,11 @@ impl Segment {
         // Item thresholds only set for item-type deficits; fluid thresholds
         // cover fluid-output-blocked factories.
         if !output_blocked.is_empty() {
-            self.factory_arrays
-                .set_output_wake_thresholds_batch(&output_blocked, &mut self.connection_buffers);
+            self.factory_arrays.set_output_wake_thresholds_batch(
+                &output_blocked,
+                &mut self.connection_buffers,
+                slot_limit_registry,
+            );
             self.factory_arrays
                 .set_fluid_producer_wake_thresholds_batch(&output_blocked, &mut self.fluid_buffers);
             // Mark ff-completed output-blocked factories as having a pending emission.
@@ -1159,6 +1183,7 @@ impl Segment {
                 &can_emit,
                 current_tick,
                 &mut self.connection_buffers,
+                slot_limit_registry,
             )
         } else {
             Vec::new()
@@ -1258,6 +1283,7 @@ impl Segment {
         &mut self,
         idle_factories: &[FactoryId],
         current_tick: Ticks,
+        slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> CompletedFactoriesResult {
         let _span = tracing::trace_span!("process_idle_factories").entered();
 
@@ -1279,9 +1305,11 @@ impl Segment {
         let mut still_blocked: Vec<FactoryId> = Vec::new();
 
         for &fid in idle_factories {
-            let item_ok = self
-                .factory_arrays
-                .can_start_cycle_from_config(fid, &self.connection_buffers);
+            let item_ok = self.factory_arrays.can_start_cycle_from_config(
+                fid,
+                &self.connection_buffers,
+                slot_limit_registry,
+            );
             let fluid_input_ok = has_fluid_inputs(&self.factory_arrays, &self.fluid_buffers, fid);
             let fluid_output_ok =
                 has_fluid_output_space(&self.factory_arrays, &self.fluid_buffers, fid);
@@ -1296,8 +1324,11 @@ impl Segment {
         // Set wake thresholds on blocked factories.
         // Safe for mixed blocks: each method only sets thresholds for actual deficits.
         if !still_blocked.is_empty() {
-            self.factory_arrays
-                .set_output_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
+            self.factory_arrays.set_output_wake_thresholds_batch(
+                &still_blocked,
+                &mut self.connection_buffers,
+                slot_limit_registry,
+            );
             self.factory_arrays
                 .set_input_wake_thresholds_batch(&still_blocked, &mut self.connection_buffers);
             self.factory_arrays

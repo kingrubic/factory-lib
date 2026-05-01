@@ -126,7 +126,6 @@ fn build_linear_pipeline_segment(
     power_node_id: PowerNodeRef,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
-    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -141,12 +140,8 @@ fn build_linear_pipeline_segment(
         // Layer 0: Producer (no input, one output)
         let layer0_item = item_type_offset + (pipeline_idx * 100) as ItemType;
         let _producer_id = add_producer(&mut factory_arrays, layer0_item, power_node_id);
-        let producer_output = pool.allocate_output_item(
-            slot_limit_config,
-            &unlimited,
-            Some(1),
-            BufferFilter::Typed(layer0_item),
-        );
+        let producer_output =
+            pool.allocate_output_item(slot_limit_config, Some(1), BufferFilter::Typed(layer0_item));
         factory_output_buffers.push(producer_output);
         factory_input_buffers.push(None); // Producers have no inputs
 
@@ -161,14 +156,10 @@ fn build_linear_pipeline_segment(
                 PROCESSOR_CYCLE_TICKS,
                 power_node_id,
             );
-            let processor_input = pool.allocate_input_item(
-                slot_limit_config,
-                &unlimited,
-                BufferFilter::Typed(input_item),
-            );
+            let processor_input =
+                pool.allocate_input_item(slot_limit_config, BufferFilter::Typed(input_item));
             let processor_output = pool.allocate_output_item(
                 slot_limit_config,
-                &unlimited,
                 Some(1),
                 BufferFilter::Typed(output_item),
             );
@@ -283,7 +274,6 @@ fn build_merging_segment(
     power_node_id: PowerNodeRef,
     slot_limit_config: SlotLimitConfigId,
 ) -> Segment {
-    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -311,19 +301,12 @@ fn build_merging_segment(
             power_node_id,
         );
         // Allocate 2 input buffers (cross-segment inputs) and 1 output buffer
-        let input0 = pool.allocate_input_item(
-            slot_limit_config,
-            &unlimited,
-            BufferFilter::Typed(seg1_input_item),
-        );
-        let input1 = pool.allocate_input_item(
-            slot_limit_config,
-            &unlimited,
-            BufferFilter::Typed(seg2_input_item),
-        );
+        let input0 =
+            pool.allocate_input_item(slot_limit_config, BufferFilter::Typed(seg1_input_item));
+        let input1 =
+            pool.allocate_input_item(slot_limit_config, BufferFilter::Typed(seg2_input_item));
         let output = pool.allocate_output_item(
             slot_limit_config,
-            &unlimited,
             Some(1),
             BufferFilter::Typed(merger_item_base + i as ItemType),
         );
@@ -354,16 +337,11 @@ fn build_merging_segment(
         let input_bufs: Vec<_> = inputs
             .iter()
             .map(|&item_type| {
-                pool.allocate_input_item(
-                    slot_limit_config,
-                    &unlimited,
-                    BufferFilter::Typed(item_type),
-                )
+                pool.allocate_input_item(slot_limit_config, BufferFilter::Typed(item_type))
             })
             .collect();
         let output = pool.allocate_output_item(
             slot_limit_config,
-            &unlimited,
             Some(1),
             BufferFilter::Typed(reduction_item_base + i as ItemType),
         );
@@ -389,16 +367,11 @@ fn build_merging_segment(
     let final_input_bufs: Vec<_> = final_inputs
         .iter()
         .map(|&item_type| {
-            pool.allocate_input_item(
-                slot_limit_config,
-                &unlimited,
-                BufferFilter::Typed(item_type),
-            )
+            pool.allocate_input_item(slot_limit_config, BufferFilter::Typed(item_type))
         })
         .collect();
     let final_output_buf = pool.allocate_output_item(
         slot_limit_config,
-        &unlimited,
         Some(1),
         BufferFilter::Typed(final_output),
     );

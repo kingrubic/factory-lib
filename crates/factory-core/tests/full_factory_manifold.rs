@@ -44,7 +44,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
-use common::{TEST_CFG, empty_segment};
+use common::{TEST_CFG, empty_segment, test_registry};
 
 use factory_core::world::mutation::{BeltEndpointRef, FactorySpec, PendingEdgeSpec, StorageSpec};
 use factory_core::world::validation::{FlowGraph, validate_compilation_eligibility};
@@ -357,7 +357,8 @@ fn test_multi_stage_processing_chain() {
     }
 
     // Check compilation eligibility
-    let eligibility = validate_compilation_eligibility(&segment);
+    let registry = test_registry();
+    let eligibility = validate_compilation_eligibility(&segment, &registry);
 
     assert!(
         eligibility.is_eligible,

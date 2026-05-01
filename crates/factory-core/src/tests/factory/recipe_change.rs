@@ -1,7 +1,6 @@
 use crate::fluid::FluidBuffers;
 use crate::logistics::ConnectionBufferArrays;
 use crate::logistics::buffer::BufferFilter;
-use crate::logistics::config::SlotLimitConfig;
 use crate::production::factory::DisplacedFluidSource;
 use crate::production::{FactoryArrays, Recipe, RecipeChangeError};
 use factory_types::{FluidBatch, FluidType, ItemBatch, ItemType, PowerRole, SlotLimitConfigId};
@@ -15,7 +14,6 @@ fn mid_cycle_resets_progress_on_recipe_change() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut fluid_buffers = FluidBuffers::new();
     let mut factory_arrays = FactoryArrays::new();
-    let slot_limit = SlotLimitConfig::unlimited();
 
     let recipe = Recipe::new(
         vec![ItemBatch {
@@ -39,14 +37,9 @@ fn mid_cycle_resets_progress_on_recipe_change() {
 
     // Allocate buffers manually
     let factory_id = factory_arrays.add_from_config(config, 100, TEST_CONFIG_ID);
-    let input_buf =
-        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(INPUT_TYPE));
-    let output_buf = buffers.allocate_output_item(
-        TEST_CONFIG_ID,
-        &slot_limit,
-        None,
-        BufferFilter::Typed(OUTPUT_TYPE),
-    );
+    let input_buf = buffers.allocate_input_item(TEST_CONFIG_ID, BufferFilter::Typed(INPUT_TYPE));
+    let output_buf =
+        buffers.allocate_output_item(TEST_CONFIG_ID, None, BufferFilter::Typed(OUTPUT_TYPE));
     factory_arrays.set_input_buffer_ids(factory_id, &[input_buf]);
     factory_arrays.set_output_buffer_ids(factory_id, &[output_buf]);
 
@@ -60,7 +53,6 @@ fn mid_cycle_resets_progress_on_recipe_change() {
             recipe,
             100,
             &mut buffers,
-            &slot_limit,
             &mut fluid_buffers,
             &[],
             0,
@@ -133,7 +125,6 @@ fn fluid_type_change_displaces_consumer() {
             new_recipe,
             60,
             &mut buffers,
-            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -207,7 +198,6 @@ fn fluid_type_change_displaces_producer() {
             new_recipe,
             60,
             &mut buffers,
-            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -278,7 +268,6 @@ fn same_fluid_type_preserves_level() {
             new_recipe,
             60,
             &mut buffers,
-            &SlotLimitConfig::unlimited(),
             &mut fluid_buffers,
             &[],
             0,
@@ -300,7 +289,6 @@ fn same_fluid_type_preserves_level() {
 fn resize_below_active_recipe_rejected_items() {
     let mut buffers = ConnectionBufferArrays::new();
     let mut factory_arrays = FactoryArrays::new();
-    let slot_limit = SlotLimitConfig::unlimited();
 
     let recipe = Recipe::new(
         vec![ItemBatch {
@@ -323,26 +311,14 @@ fn resize_below_active_recipe_rejected_items() {
     };
 
     let factory_id = factory_arrays.add_from_config(config, 60, TEST_CONFIG_ID);
-    let input_buf =
-        buffers.allocate_input_item(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(INPUT_TYPE));
-    let output_buf = buffers.allocate_output_item(
-        TEST_CONFIG_ID,
-        &slot_limit,
-        None,
-        BufferFilter::Typed(OUTPUT_TYPE),
-    );
+    let input_buf = buffers.allocate_input_item(TEST_CONFIG_ID, BufferFilter::Typed(INPUT_TYPE));
+    let output_buf =
+        buffers.allocate_output_item(TEST_CONFIG_ID, None, BufferFilter::Typed(OUTPUT_TYPE));
     factory_arrays.set_input_buffer_ids(factory_id, &[input_buf]);
     factory_arrays.set_output_buffer_ids(factory_id, &[output_buf]);
 
     // Try to shrink inputs to 0 — should fail
-    let result = factory_arrays.resize_buffers(
-        factory_id,
-        0,
-        1,
-        &mut buffers,
-        &slot_limit,
-        Default::default(),
-    );
+    let result = factory_arrays.resize_buffers(factory_id, 0, 1, &mut buffers, Default::default());
     assert!(matches!(
         result,
         Err(RecipeChangeError::ResizeBelowActiveRecipe {
@@ -353,14 +329,7 @@ fn resize_below_active_recipe_rejected_items() {
     ));
 
     // Try to shrink outputs to 0 — should fail
-    let result = factory_arrays.resize_buffers(
-        factory_id,
-        1,
-        0,
-        &mut buffers,
-        &slot_limit,
-        Default::default(),
-    );
+    let result = factory_arrays.resize_buffers(factory_id, 1, 0, &mut buffers, Default::default());
     assert!(matches!(
         result,
         Err(RecipeChangeError::ResizeBelowActiveRecipe {

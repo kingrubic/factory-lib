@@ -12,7 +12,7 @@
 //! for every observed router. Observation gates sync — unobserved routers
 //! incur zero memory and zero per-tick cost.
 
-use factory_core::logistics::RouterInfo;
+use factory_core::logistics::{RouterInfo, SlotLimitConfigRegistry};
 use factory_core::world::segment::Segment;
 use factory_types::{RouterId, Ticks};
 
@@ -60,7 +60,13 @@ impl RouterCacheEntry {
 impl SyncFromSegment for RouterCacheEntry {
     type Id = RouterId;
 
-    fn sync_from_segment(&mut self, id: RouterId, segment: &Segment, tick: Ticks) -> bool {
+    fn sync_from_segment(
+        &mut self,
+        id: RouterId,
+        segment: &Segment,
+        _slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool {
         let Some(info) = segment.router_info(id) else {
             return false;
         };

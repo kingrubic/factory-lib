@@ -167,8 +167,11 @@ pub enum SinkEndpoint<'a> {
     Disconnected,
     /// Output goes to a router input (single-stack passthrough, no config needed).
     StackBuffer(&'a mut InputStackBuffer),
-    /// Output goes to a factory/station input buffer.
-    ItemBuffer(&'a mut InputItemBuffer),
+    /// Output goes to a factory/station input buffer (config-aware slot limits).
+    ItemBuffer {
+        buffer: &'a mut InputItemBuffer,
+        config: &'a SlotLimitConfig,
+    },
     /// Output goes to a storage container (config-aware slot limits).
     Storage {
         storage: &'a mut Storage,
@@ -182,14 +185,13 @@ impl SinkEndpoint<'_> {
     /// Returns `None` if disconnected, otherwise the leftover item count
     /// (0 = fully accepted, `stack.item_count` = fully rejected).
     ///
-    /// Per-item-type slot limits are resolved automatically for the `Storage`
-    /// variant.
+    /// Per-item-type slot limits are resolved automatically.
     #[inline]
     pub fn try_accept_stack(&mut self, stack: &Stack) -> Option<u16> {
         match self {
             Self::Disconnected => None,
             Self::StackBuffer(b) => Some(b.try_accept_stack(stack)),
-            Self::ItemBuffer(buffer) => Some(buffer.try_accept_stack(stack)),
+            Self::ItemBuffer { buffer, config } => Some(buffer.try_accept_stack(stack, config)),
             Self::Storage { storage, config } => {
                 Some(storage.try_accept_stack_with_config(stack, config))
             }
@@ -207,7 +209,7 @@ impl fmt::Debug for SinkEndpoint<'_> {
         match self {
             SinkEndpoint::Disconnected => write!(f, "Disconnected"),
             SinkEndpoint::StackBuffer(_) => write!(f, "StackBuffer(..)"),
-            SinkEndpoint::ItemBuffer(_) => write!(f, "ItemBuffer(..)"),
+            SinkEndpoint::ItemBuffer { .. } => write!(f, "ItemBuffer(..)"),
             SinkEndpoint::Storage { .. } => write!(f, "Storage(..)"),
         }
     }

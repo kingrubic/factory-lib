@@ -94,10 +94,8 @@ fn build_supplier_segment(
     let storage = Storage::new(1000, cfg);
 
     let mut pool = ConnectionBufferArrays::new();
-    let unlimited = SlotLimitConfig::unlimited();
     let src_out = pool.allocate_output_item(
         SlotLimitConfigId(0),
-        &unlimited,
         Some(1),
         factory_core::logistics::buffer::BufferFilter::Typed(output),
     );

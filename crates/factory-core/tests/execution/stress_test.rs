@@ -104,7 +104,6 @@ fn dense_connection_various_belt_speeds() {
 /// No power requirements - factories run freely.
 fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -119,7 +118,6 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
         // Allocate output buffer for this producer (for belt endpoints)
         let output_buffer = pool.allocate_output_item(
             slot_limit_cfg,
-            &unlimited,
             Some(1),
             factory_core::logistics::buffer::BufferFilter::Typed(item_type),
         );
@@ -128,7 +126,6 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
         // Allocate input buffer for processor (for belt endpoints)
         let input_buffer = pool.allocate_input_item(
             slot_limit_cfg,
-            &unlimited,
             factory_core::logistics::buffer::BufferFilter::Typed(item_type),
         );
         processor_input_buffers.push(input_buffer);
@@ -156,7 +153,6 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Allocate output buffer for processor (for belt endpoints)
     let processor_output_buffer = pool.allocate_output_item(
         slot_limit_cfg,
-        &unlimited,
         Some(1),
         factory_core::logistics::buffer::BufferFilter::Typed(100),
     );
@@ -270,7 +266,6 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 /// No power requirements - factories run freely.
 fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
-    let unlimited = SlotLimitConfig::unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
 
@@ -284,7 +279,6 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
         // Allocate output buffer for this producer (for belt endpoints)
         let output_buffer = pool.allocate_output_item(
             slot_limit_cfg,
-            &unlimited,
             Some(1),
             factory_core::logistics::buffer::BufferFilter::Typed(item_type),
         );
@@ -293,7 +287,6 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
         // Allocate input buffer for processor (for belt endpoints)
         let input_buffer = pool.allocate_input_item(
             slot_limit_cfg,
-            &unlimited,
             factory_core::logistics::buffer::BufferFilter::Typed(item_type),
         );
         processor_input_buffers.push(input_buffer);
@@ -321,7 +314,6 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Allocate output buffer for processor (for belt endpoints)
     let processor_output_buffer = pool.allocate_output_item(
         slot_limit_cfg,
-        &unlimited,
         Some(1),
         factory_core::logistics::buffer::BufferFilter::Typed(100),
     );

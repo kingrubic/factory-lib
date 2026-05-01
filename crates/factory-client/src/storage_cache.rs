@@ -12,7 +12,7 @@
 //! for every observed storage. Observation gates sync — unobserved storages
 //! incur zero memory and zero per-tick cost.
 
-use factory_core::logistics::{ObservedStorageState, Stack, StorageMode};
+use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode};
 use factory_core::world::segment::Segment;
 use factory_types::{StorageId, Ticks};
 
@@ -74,7 +74,13 @@ impl StorageCacheEntry {
 impl SyncFromSegment for StorageCacheEntry {
     type Id = StorageId;
 
-    fn sync_from_segment(&mut self, id: StorageId, segment: &Segment, tick: Ticks) -> bool {
+    fn sync_from_segment(
+        &mut self,
+        id: StorageId,
+        segment: &Segment,
+        _slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool {
         let Some(info) = segment.storage_info(id) else {
             return false;
         };

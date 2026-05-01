@@ -13,6 +13,7 @@
 
 use factory_core::drone::config::StationConfig;
 use factory_core::drone::{StationInfo, StationSlotInfo};
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::segment::Segment;
 use factory_types::{
     CompactEnergy, CompactPower, DroneNetworkId, GlobalPosition, StationId, Ticks,
@@ -90,7 +91,13 @@ impl StationCacheEntry {
 impl SyncFromSegment for StationCacheEntry {
     type Id = StationId;
 
-    fn sync_from_segment(&mut self, id: StationId, segment: &Segment, tick: Ticks) -> bool {
+    fn sync_from_segment(
+        &mut self,
+        id: StationId,
+        segment: &Segment,
+        _slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool {
         let Some(info) = segment.station_info(id) else {
             return false;
         };

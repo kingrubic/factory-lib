@@ -1,5 +1,7 @@
 use crate::logistics::buffer::BufferFilter;
-use crate::logistics::{Buffer, ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig};
+use crate::logistics::{
+    ConnectionBufferArrays, ConnectionBufferId, SlotLimitConfig, SlotLimitConfigRegistry,
+};
 use crate::power::{POWER_SCALE, PowerNetwork};
 use crate::production::{FactoryArrays, FactoryConfig, Recipe};
 use crate::utils::WakeableArrays;
@@ -13,13 +15,17 @@ const OUTPUT_TYPE: ItemType = 2;
 struct TestFixture {
     arrays: FactoryArrays,
     buffers: ConnectionBufferArrays,
+    registry: SlotLimitConfigRegistry,
 }
 
 impl TestFixture {
     fn new() -> Self {
+        let mut registry = SlotLimitConfigRegistry::new();
+        let _ = registry.add(SlotLimitConfig::unlimited());
         Self {
             arrays: FactoryArrays::new(),
             buffers: ConnectionBufferArrays::new(),
+            registry,
         }
     }
 }
@@ -49,14 +55,11 @@ fn sample_factory(
     let fid = fixture
         .arrays
         .add_from_config(config, ticks_per_cycle, TEST_CONFIG_ID);
-    let input_buf = fixture.buffers.allocate_input_item(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        BufferFilter::Typed(INPUT_TYPE),
-    );
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(TEST_CONFIG_ID, BufferFilter::Typed(INPUT_TYPE));
     let output_buf = fixture.buffers.allocate_output_item(
         TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
@@ -91,14 +94,11 @@ fn consumer_factory(
     let fid = fixture
         .arrays
         .add_from_config(config, ticks_per_cycle, TEST_CONFIG_ID);
-    let input_buf = fixture.buffers.allocate_input_item(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        BufferFilter::Typed(INPUT_TYPE),
-    );
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(TEST_CONFIG_ID, BufferFilter::Typed(INPUT_TYPE));
     let output_buf = fixture.buffers.allocate_output_item(
         TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
@@ -133,14 +133,11 @@ fn producer_factory(
     let fid = fixture
         .arrays
         .add_from_config(config, ticks_per_cycle, TEST_CONFIG_ID);
-    let input_buf = fixture.buffers.allocate_input_item(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        BufferFilter::Typed(INPUT_TYPE),
-    );
+    let input_buf = fixture
+        .buffers
+        .allocate_input_item(TEST_CONFIG_ID, BufferFilter::Typed(INPUT_TYPE));
     let output_buf = fixture.buffers.allocate_output_item(
         TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
         Some(3),
         BufferFilter::Typed(OUTPUT_TYPE),
     );
@@ -166,6 +163,7 @@ fn scales_factory_progress() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -193,6 +191,7 @@ fn truncation_at_low_elapsed() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -220,6 +219,7 @@ fn accumulates_over_elapsed_time() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -251,6 +251,7 @@ fn power_fluctuation_during_sleep_uses_accumulated_power() {
         power_delivered,
         &[],
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -280,7 +281,7 @@ fn consumer_reports_online_when_starting_cycle() {
         .unwrap()
         .as_input_item_mut()
         .unwrap()
-        .buffer_push(INPUT_TYPE, 2);
+        .inc_item_count(INPUT_TYPE, 2, fixture.registry.get(TEST_CONFIG_ID));
 
     assert!(!fixture.arrays.is_online(fid));
     assert_eq!(network.online_consumption(), 0);
@@ -293,6 +294,7 @@ fn consumer_reports_online_when_starting_cycle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -317,7 +319,7 @@ fn consumer_reports_offline_when_going_idle() {
         .unwrap()
         .as_input_item_mut()
         .unwrap()
-        .buffer_push(INPUT_TYPE, 2);
+        .inc_item_count(INPUT_TYPE, 2, fixture.registry.get(TEST_CONFIG_ID));
 
     fixture.arrays.wake(fid, 1, None);
     fixture.arrays.run_lazy(
@@ -327,6 +329,7 @@ fn consumer_reports_offline_when_going_idle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
     assert!(fixture.arrays.is_online(fid));
@@ -339,6 +342,7 @@ fn consumer_reports_offline_when_going_idle() {
         2 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
     assert!(fixture.arrays.is_online(fid));
@@ -350,6 +354,7 @@ fn consumer_reports_offline_when_going_idle() {
         3 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 
@@ -371,7 +376,7 @@ fn producer_reports_offline_when_going_idle() {
         .unwrap()
         .as_input_item_mut()
         .unwrap()
-        .buffer_push(INPUT_TYPE, 2);
+        .inc_item_count(INPUT_TYPE, 2, fixture.registry.get(TEST_CONFIG_ID));
 
     fixture.arrays.wake(fid, 1, None);
     fixture.arrays.run_lazy(
@@ -381,6 +386,7 @@ fn producer_reports_offline_when_going_idle() {
         POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
     assert!(fixture.arrays.is_online(fid));
@@ -393,6 +399,7 @@ fn producer_reports_offline_when_going_idle() {
         2 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
     assert!(fixture.arrays.is_online(fid));
@@ -404,6 +411,7 @@ fn producer_reports_offline_when_going_idle() {
         3 * POWER_SCALE,
         &networks,
         &mut fixture.buffers,
+        &fixture.registry,
         false,
     );
 

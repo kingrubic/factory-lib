@@ -630,7 +630,7 @@ fn test_create_no_recipe_factory() {
     use factory_core::production::FactoryStatus;
     use factory_types::PowerRole;
 
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory without a recipe
@@ -653,7 +653,7 @@ fn test_create_no_recipe_factory() {
 
     // Factory should report NoRecipe status
     assert_eq!(
-        segment.factory_status(factory_id),
+        segment.factory_status(factory_id, &registry),
         Some(FactoryStatus::NoRecipe)
     );
 }
@@ -2219,7 +2219,7 @@ fn lifecycle_add_run_remove_run() {
 fn test_remove_factory_reports_buffer_item_loss() {
     use factory_types::ItemBatch;
 
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut segment = empty_segment();
 
     // Create a factory with 1 input and 1 output buffer
@@ -2256,7 +2256,9 @@ fn test_remove_factory_reports_buffer_item_loss() {
         );
         let leftover = {
             let mut mutation = segment.begin_mutation();
-            mutation.buffer_inc_item_count(input_ids[0], 1, 5).unwrap()
+            mutation
+                .buffer_inc_item_count(input_ids[0], 1, 5, &registry)
+                .unwrap()
         };
         assert_eq!(leftover, 0, "should accept all items");
     }
@@ -2274,7 +2276,9 @@ fn test_remove_factory_reports_buffer_item_loss() {
         );
         let leftover = {
             let mut mutation = segment.begin_mutation();
-            mutation.buffer_inc_item_count(output_ids[0], 2, 3).unwrap()
+            mutation
+                .buffer_inc_item_count(output_ids[0], 2, 3, &registry)
+                .unwrap()
         };
         assert_eq!(leftover, 0, "should accept all items");
     }

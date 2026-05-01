@@ -61,10 +61,17 @@ fn empty_belt_drain_preserves_invariants() {
 
     // Run the belt with an output connection (simulating drain_to_output path)
     let slot_limit = SlotLimitConfig::new(10);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
     belt.run_with_endpoints(
         1, // 1 tick of movement
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
 
     // After running, empty belt should still have valid invariants
@@ -92,18 +99,14 @@ fn empty_belt_drain_preserves_invariants() {
 #[test]
 fn input_connection_places_items_at_back_not_front() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Create a 10-slot belt with speed = ITEM_SIZE (1 slot per tick)
     let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
-    let mut connection = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(42),
-    );
+    let mut connection = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
 
     // Add items to the output buffer (simulating upstream factory output)
-    assert!(connection.accept_multistack(&MultiStack::new(42, 1)));
+    assert!(connection.accept_multistack(&MultiStack::new(42, 1), &slot_limit));
 
     // Run one tick to pull items from connection onto belt
     belt.run_with_endpoints(
@@ -149,6 +152,7 @@ fn input_connection_places_items_at_back_not_front() {
 #[test]
 fn input_connection_matches_add_item_placement() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Belt 1: add item via add_item
     let mut belt_add = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
@@ -156,13 +160,8 @@ fn input_connection_matches_add_item_placement() {
 
     // Belt 2: add item via input connection
     let mut belt_conn = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
-    let mut connection = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(connection.accept_multistack(&MultiStack::new(42, 1)));
+    let mut connection = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(connection.accept_multistack(&MultiStack::new(42, 1), &slot_limit));
     belt_conn.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -190,6 +189,7 @@ fn input_connection_matches_add_item_placement() {
 #[test]
 fn append_to_empty_belt_sets_back_space_to_zero() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Create an empty belt
     let mut belt = belt_with_slots(5, ITEM_SIZE as BeltSpeed);
@@ -199,13 +199,8 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
     assert_eq!(belt.empty_space_back(), belt.length());
 
     // Add item via input connection (uses append_stack_from_connection internally)
-    let mut connection = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(1),
-    );
-    assert!(connection.accept_multistack(&MultiStack::new(1, 1)));
+    let mut connection = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(1));
+    assert!(connection.accept_multistack(&MultiStack::new(1, 1), &slot_limit));
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
@@ -243,15 +238,11 @@ fn append_to_empty_belt_sets_back_space_to_zero() {
 #[test]
 fn empty_belt_multi_stack_input_updates_front_space() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     let mut belt = belt_with_slots(8, ITEM_SIZE as BeltSpeed);
-    let mut connection = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(10),
-        1,
-        BufferFilter::Typed(1),
-    );
-    assert!(connection.accept_multistack(&MultiStack::new(1, 2)));
+    let mut connection = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(1));
+    assert!(connection.accept_multistack(&MultiStack::new(1, 2), &slot_limit));
 
     // On an empty belt with speed=ITEM_SIZE, one run allows 2 input slots
     // (immediate placement + one slot earned by movement).
@@ -312,12 +303,19 @@ fn partial_drain_updates_front_space() {
 
     // Create an output that accepts only 1 item
     let slot_limit = SlotLimitConfig::new(1);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
 
     // Drain with 0 ticks of movement (item already at front, drains immediately)
     belt.run_with_endpoints(
         0, // No movement, just immediate drain
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
 
     // Output should have received 1 item
@@ -376,15 +374,22 @@ fn belt_stalls_when_output_full() {
 
     // Create a full output buffer (capacity 0 remaining)
     let slot_limit = SlotLimitConfig::new(1);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
     // Fill the buffer by accepting a stack directly
-    assert!(output.accept_multistack(&MultiStack::new(1, 1)));
+    assert!(output.accept_multistack(&MultiStack::new(1, 1), &slot_limit));
     assert_eq!(output.buffered_item_count(), 1);
 
     // Run belt with full output - item should not transfer
     let transferred = belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
 
     // Belt should be stalled (item still at front)
@@ -405,18 +410,14 @@ fn belt_stalls_when_output_full() {
 #[test]
 fn multiple_items_back_up_behind_stalled_front() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     // Create a 10-slot belt
     let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     // OutputItemBuffer can only hold one item type, so use same type for all items
     // Pre-fill with 10 items of type 42
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10), &slot_limit));
 
     // Run belt with input but NO output - items will back up at front.
     // At speed=ITEM_SIZE, 1 item enters per tick. After 50 ticks, all 10 items
@@ -487,12 +488,19 @@ fn slow_belt_output_respects_speed() {
     );
 
     let slot_limit = SlotLimitConfig::new(10);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
 
     // Tick 1: item at position 0 drains immediately via .max(1)
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -510,7 +518,14 @@ fn slow_belt_output_respects_speed() {
     for _ in 0..126 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
+                &config,
+            ),
         );
     }
     assert_eq!(
@@ -523,7 +538,14 @@ fn slow_belt_output_respects_speed() {
     for _ in 0..2 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
+                &config,
+            ),
         );
     }
     assert_eq!(
@@ -541,15 +563,11 @@ fn slow_belt_output_respects_speed() {
 #[test]
 fn slow_belt_input_does_not_fill_instantly() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     let mut belt = belt_with_slots(4, 1); // 4-slot belt, speed=1
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10), &slot_limit));
 
     // Tick 1: 1 immediate slot (back >= ITEM_SIZE) + 0 from distance. 1 item enters.
     belt.run_with_endpoints(
@@ -616,12 +634,19 @@ fn half_speed_belt_output() {
     );
 
     let slot_limit = SlotLimitConfig::new(10);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
 
     // Tick 1: item at front drains, gap opens
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
     assert_eq!(output.buffered_item_count(), 1);
     assert!(belt.empty_space_front() > 0, "gap should exist");
@@ -629,7 +654,14 @@ fn half_speed_belt_output() {
     // Tick 2: 64 more distance closes gap halfway
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -640,7 +672,14 @@ fn half_speed_belt_output() {
     // Tick 3: 64 more distance fully closes gap (64+64+64=192 > 128), drain occurs
     belt.run_with_endpoints(
         1,
-        BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+        BeltEndpoints::new(
+            None,
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
+            &config,
+        ),
     );
     assert_eq!(
         output.buffered_item_count(),
@@ -665,12 +704,19 @@ fn normal_speed_belt_unaffected() {
         vec![(MultiStack::with_multiplicity(1, 1, 4), None)],
     );
     let slot_limit = SlotLimitConfig::new(10);
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
 
     for tick in 1..=4u32 {
         belt.run_with_endpoints(
             1,
-            BeltEndpoints::new(None, SinkEndpoint::ItemBuffer(&mut output), &config),
+            BeltEndpoints::new(
+                None,
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
+                &config,
+            ),
         );
         assert_eq!(
             output.buffered_item_count(),
@@ -683,13 +729,8 @@ fn normal_speed_belt_unaffected() {
     // Input: empty belt, speed=ITEM_SIZE
     // Tick 1: 1 immediate + 1 from distance = 2 items. Then 1/tick after.
     let mut belt = belt_with_slots(4, ITEM_SIZE as BeltSpeed);
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10), &slot_limit));
 
     belt.run_with_endpoints(
         1,
@@ -736,15 +777,11 @@ fn normal_speed_belt_unaffected() {
 #[test]
 fn slow_belt_fractional_input_accumulates() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     let mut belt = belt_with_slots(4, 1); // speed=1
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10), &slot_limit));
 
     // Tick 1: immediate slot, first item enters
     belt.run_with_endpoints(
@@ -824,15 +861,11 @@ fn slow_belt_fractional_input_accumulates() {
 #[test]
 fn slow_belt_lazy_wake_input() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(10);
 
     let mut belt = belt_with_slots(4, 1); // speed=1
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(42),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 10), &slot_limit));
 
     // Single call with 256 ticks at speed=1:
     // 1 immediate + 256/128 = 1 + 2 = 3 items
@@ -864,9 +897,9 @@ fn slow_belt_end_to_end() {
 
     let mut belt = belt_with_slots(4, 1); // speed=1
     let slot_limit = SlotLimitConfig::new(100);
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 50)));
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(42));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 50), &slot_limit));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(42));
 
     // Run tick-by-tick. First item enters on tick 1 (immediate slot).
     // At speed=1: items enter every ~128 ticks, traverse 4 slots (4*128=512 ticks),
@@ -876,7 +909,10 @@ fn slow_belt_end_to_end() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -918,9 +954,9 @@ fn steady_state_throughput_full_speed() {
 
     let mut belt = belt_with_slots(10, ITEM_SIZE as BeltSpeed);
     let slot_limit = SlotLimitConfig::new(200);
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 150)));
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(42));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 150), &slot_limit));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(42));
 
     // Prime phase: ticks 1–8 fill the belt, no item has reached the front yet.
     // Tick 1: 2 items enter (1 immediate + 1 from distance). front = 8 slots.
@@ -930,7 +966,10 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -958,7 +997,10 @@ fn steady_state_throughput_full_speed() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -992,9 +1034,9 @@ fn steady_state_throughput_slow_belt() {
 
     let mut belt = belt_with_slots(4, 1);
     let slot_limit = SlotLimitConfig::new(200);
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 100)));
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(42));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 100), &slot_limit));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(42));
 
     let mut total_ticks = 0u64;
 
@@ -1006,7 +1048,10 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1024,7 +1069,10 @@ fn steady_state_throughput_slow_belt() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(&mut output),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1043,7 +1091,10 @@ fn steady_state_throughput_slow_belt() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1073,9 +1124,9 @@ fn one_slot_belt_passthrough() {
 
     let mut belt = belt_with_slots(1, ITEM_SIZE as BeltSpeed);
     let slot_limit = SlotLimitConfig::new(100);
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(42));
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 30)));
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(42));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(42));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(42, 1, 30), &slot_limit));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(42));
 
     // Tick 1: item enters empty belt. On a 1-slot belt, the item is immediately at
     // the front (empty_space_front = length - ITEM_SIZE = 0).
@@ -1083,7 +1134,10 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(&mut output),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1102,7 +1156,10 @@ fn one_slot_belt_passthrough() {
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(&mut output),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1119,7 +1176,10 @@ fn one_slot_belt_passthrough() {
             1,
             BeltEndpoints::new(
                 Some(&mut input as &mut dyn BeltSource),
-                SinkEndpoint::ItemBuffer(&mut output),
+                SinkEndpoint::ItemBuffer {
+                    buffer: &mut output,
+                    config: &slot_limit,
+                },
                 &config,
             ),
         );
@@ -1156,17 +1216,20 @@ fn simultaneous_io_drains_and_fills() {
 
     // Source: different item type so we can distinguish new from existing
     let slot_limit = SlotLimitConfig::new(10);
-    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, 1, BufferFilter::Typed(99));
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(99, 1, 5)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(99));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(99, 1, 5), &slot_limit));
 
-    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, &slot_limit, BufferFilter::Typed(1));
+    let mut output = InputItemBuffer::new(TEST_CONFIG_ID, BufferFilter::Typed(1));
 
     // 1 tick: drain front item, advance remaining, fill from back
     belt.run_with_endpoints(
         1,
         BeltEndpoints::new(
             Some(&mut input as &mut dyn BeltSource),
-            SinkEndpoint::ItemBuffer(&mut output),
+            SinkEndpoint::ItemBuffer {
+                buffer: &mut output,
+                config: &slot_limit,
+            },
             &config,
         ),
     );
@@ -1196,6 +1259,7 @@ fn simultaneous_io_drains_and_fills() {
 #[test]
 fn nearly_full_belt_accepts_exactly_one() {
     let config = StackSizeConfig::default();
+    let slot_limit = SlotLimitConfig::new(100);
 
     // 10-slot belt, 9 items packed at front, 1 slot free at back.
     let mut belt = Belt::with_state(
@@ -1208,13 +1272,8 @@ fn nearly_full_belt_accepts_exactly_one() {
     assert_eq!(belt.item_count(), 9);
 
     // Source has 50 items of a different type
-    let mut input = OutputItemBuffer::new(
-        TEST_CONFIG_ID,
-        &SlotLimitConfig::new(100),
-        1,
-        BufferFilter::Typed(2),
-    );
-    assert!(input.accept_multistack(&MultiStack::with_multiplicity(2, 1, 50)));
+    let mut input = OutputItemBuffer::new(TEST_CONFIG_ID, 1, BufferFilter::Typed(2));
+    assert!(input.accept_multistack(&MultiStack::with_multiplicity(2, 1, 50), &slot_limit));
 
     belt.run_with_endpoints(
         1,
