@@ -1328,18 +1328,6 @@ impl<'a> WorldMut<'a> {
         self.universe.set_storage_mode(storage, mode)
     }
 
-    pub fn set_storage_slot_limit_config_id(
-        &mut self,
-        storage: StorageRef,
-        config_id: SlotLimitConfigId,
-    ) -> Result<(), SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe
-            .set_storage_slot_limit_config_id(storage, config_id)
-    }
-
     // -------------------------------------------------------------------------
     // Factory buffer mutations. `Universe::factory_buffer_*` take `&self`, but
     // we expose them on `WorldMut` for symmetry with other mutations.

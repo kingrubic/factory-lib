@@ -1331,22 +1331,6 @@ impl Universe {
             .storage_slot_limit_config_id(storage.local)
     }
 
-    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
-    pub fn set_storage_slot_limit_config_id(
-        &self,
-        storage: StorageRef,
-        config_id: SlotLimitConfigId,
-    ) -> Result<(), SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .set_storage_slot_limit_config_id(storage.local, config_id)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
     /// Places a stack at a specific slot in a storage.
     ///
     /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.

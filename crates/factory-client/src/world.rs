@@ -30,8 +30,8 @@ use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMu
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
-    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
+    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StationSlotId,
+    StorageId, StorageRef, TransportMode, WorldId,
 };
 
 use std::collections::HashMap;
@@ -564,18 +564,6 @@ impl<'a> ClientWorldMut<'a> {
         mode: StorageMode,
     ) -> Result<(), SegmentEntityError> {
         let result = self.core.set_storage_mode(storage, mode);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn set_storage_slot_limit_config_id(
-        &mut self,
-        storage: StorageRef,
-        config_id: SlotLimitConfigId,
-    ) -> Result<(), SegmentEntityError> {
-        let result = self
-            .core
-            .set_storage_slot_limit_config_id(storage, config_id);
         self.flush_dirty(storage.segment);
         result
     }

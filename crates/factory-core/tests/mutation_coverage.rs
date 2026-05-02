@@ -4324,3 +4324,110 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
         "factory B connected",
     );
 }
+
+// =============================================================================
+// set_storage_slot_limit_config_id (queued) Tests
+// =============================================================================
+
+#[test]
+fn set_storage_slot_limit_config_id_updates_field() {
+    let mut segment = empty_segment();
+    let mut registry = SlotLimitConfigRegistry::new();
+    let initial = registry.add(SlotLimitConfig::unlimited());
+    let upgraded = registry.add(SlotLimitConfig::new(50));
+
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_storage(StorageSpec::new(100, initial));
+    mutation.set_storage_slot_limit_config_id(pending, upgraded);
+    let result = mutation.commit(&registry).expect("commit succeeded");
+
+    let storage_id = result.storage_id_map[&pending];
+    assert_eq!(
+        segment.storage_slot_limit_config_id(storage_id),
+        Some(upgraded),
+        "queued set_storage_slot_limit_config_id must update the field"
+    );
+}
+
+#[test]
+fn set_storage_slot_limit_config_id_invalid_id_fails() {
+    let mut segment = empty_segment();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let bad = SlotLimitConfigId(99); // not registered
+
+    // First commit: create the storage.
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_storage(StorageSpec::new(100, cfg));
+    let result = mutation.commit(&registry).expect("add succeeded");
+    let storage_id = result.storage_id_map[&pending];
+
+    // Second commit: try to swap to an unregistered id — must fail with
+    // InvalidSlotLimitConfigId, leaving the original field intact.
+    let mut mutation = segment.begin_mutation();
+    mutation.set_storage_slot_limit_config_id(storage_id, bad);
+    let cf = mutation.commit(&registry).unwrap_err();
+
+    assert_eq!(cf.failures.len(), 1);
+    let (idx, ref fail) = cf.failures[0];
+    assert_eq!(idx, 0);
+    assert_eq!(fail.kind, FailureKind::Direct);
+    assert!(matches!(
+        fail.error,
+        MutationError::InvalidSlotLimitConfigId { config_id } if config_id == bad
+    ));
+    assert_eq!(
+        segment.storage_slot_limit_config_id(storage_id),
+        Some(cfg),
+        "field must be unchanged after failed swap"
+    );
+}
+
+#[test]
+fn set_storage_slot_limit_config_id_tombstoned_storage_silent_skip() {
+    let mut segment = empty_segment();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+
+    let mut mutation = segment.begin_mutation();
+    let pending = mutation.add_storage(StorageSpec::new(100, cfg));
+    let result = mutation.commit(&registry).expect("add succeeded");
+    let storage_id = result.storage_id_map[&pending];
+
+    // Remove the storage in one batch, then attempt a reconfig in a later
+    // batch — must silently skip (matches the recipe-op cascade pattern).
+    let mut mutation = segment.begin_mutation();
+    mutation.remove_storage(storage_id);
+    mutation.commit(&registry).expect("remove succeeded");
+
+    let mut mutation = segment.begin_mutation();
+    mutation.set_storage_slot_limit_config_id(storage_id, cfg);
+    let result = mutation.commit(&registry);
+    assert!(
+        result.is_ok(),
+        "reconfig on tombstoned storage must silent-skip, got {:?}",
+        result.err()
+    );
+}
+
+#[test]
+fn set_storage_slot_limit_config_id_failed_pending_dep_cascades() {
+    let mut segment = empty_segment();
+    let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
+    let bad_cfg = SlotLimitConfigId(99); // not registered
+
+    let mut mutation = segment.begin_mutation();
+    // add_storage with bad_cfg fails inside the same batch
+    let bad_pending = mutation.add_storage(StorageSpec::new(100, bad_cfg));
+    // Reconfig op in the same batch refers to the failed pending storage
+    // and must surface as DependencyFailed, not silently succeed.
+    mutation.set_storage_slot_limit_config_id(bad_pending, cfg);
+    let cf = mutation.commit(&registry).unwrap_err();
+
+    // Two failures: the add and the dependent reconfig.
+    assert_eq!(cf.failures.len(), 2);
+    let (idx0, ref fail0) = cf.failures[0];
+    assert_eq!(idx0, 0);
+    assert_eq!(fail0.kind, FailureKind::Direct);
+    let (idx1, ref fail1) = cf.failures[1];
+    assert_eq!(idx1, 1);
+    assert_eq!(fail1.kind, FailureKind::DependencyFailed);
+}

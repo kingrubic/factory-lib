@@ -1955,6 +1955,16 @@ pub(crate) enum PendingOperation {
         station: BuilderStationRef,
         config_id: SlotLimitConfigId,
     },
+    /// Replace a storage container's `slot_limit_config_id`. Storage
+    /// belt-side buffers wire as `BufferRef::Storage` (not as separate
+    /// `ConnectionBuffer`s holding a copy of the id), so this op only
+    /// updates the field on the `Storage` itself. Buffer contents are
+    /// preserved. Unregistered ids fail with
+    /// `MutationError::InvalidSlotLimitConfigId`.
+    SetStorageSlotLimitConfigId {
+        storage: BuilderStorageRef,
+        config_id: SlotLimitConfigId,
+    },
 }
 
 // =============================================================================
@@ -2474,6 +2484,35 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
+    // Storage Reconfiguration
+    // =========================================================================
+
+    /// Queues a change to a storage container's `slot_limit_config_id`
+    /// (e.g., for tier upgrades).
+    ///
+    /// Storage belt-side connections wire as `BufferRef::Storage` rather
+    /// than via separate `ConnectionBuffer`s, so unlike the station
+    /// counterpart no per-buffer field needs syncing — only the
+    /// `Storage`'s own field updates. Buffer contents are preserved
+    /// (limits resolve at runtime).
+    ///
+    /// `config_id` must be registered in the universe's
+    /// [`SlotLimitConfigRegistry`] — unregistered ids fail with
+    /// `MutationError::InvalidSlotLimitConfigId`.
+    pub fn set_storage_slot_limit_config_id(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        config_id: SlotLimitConfigId,
+    ) -> &mut Self {
+        self.pending
+            .push(PendingOperation::SetStorageSlotLimitConfigId {
+                storage: storage.into(),
+                config_id,
+            });
+        self
+    }
+
+    // =========================================================================
     // Edge Reconnection
     // =========================================================================
 
@@ -2761,18 +2800,6 @@ impl<'a> SegmentMutation<'a> {
     pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
         let storage = self.segment.storages.get_mut(storage_id)?;
         storage.set_mode(mode);
-        self.segment.mark_storage_dirty(storage_id);
-        Some(())
-    }
-
-    /// Sets the slot limit config ID for a storage (e.g., for tier upgrades).
-    pub fn set_storage_slot_limit_config_id(
-        &mut self,
-        storage_id: StorageId,
-        config_id: SlotLimitConfigId,
-    ) -> Option<()> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        storage.set_slot_limit_config_id(config_id);
         self.segment.mark_storage_dirty(storage_id);
         Some(())
     }
@@ -3503,6 +3530,36 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
+        // Storage slot reconfiguration (slot_limit_config_id). Same
+        // dep_failed → resolve+is_valid silent-skip → apply shape as the
+        // station counterpart above.
+        for (op_index, storage_ref, config_id) in ops.storage_slot_ops {
+            if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            let Some(sid) = storage_ref.resolve(&result.storage_id_map) else {
+                continue;
+            };
+            if !segment.storage_arrays().is_valid(sid) {
+                continue;
+            }
+            if let Err(e) = apply_storage_slot_limit_config_id(segment, sid, config_id, registry) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
         for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
             if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
                 failures.push((
@@ -3818,6 +3875,7 @@ struct CategorizedOps {
     fluid_port_output_connects: Vec<(usize, BuilderFactoryRef, u8, BuilderFluidNodeRef)>,
     fluid_port_output_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
     station_slot_ops: Vec<(usize, StationSlotOp)>,
+    storage_slot_ops: Vec<(usize, BuilderStorageRef, SlotLimitConfigId)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -3858,6 +3916,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_port_output_connects = Vec::new();
     let mut fluid_port_output_disconnects = Vec::new();
     let mut station_slot_ops = Vec::new();
+    let mut storage_slot_ops = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4026,6 +4085,9 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                     StationSlotOp::SetSlotLimitConfigId(station, config_id),
                 ));
             }
+            PendingOperation::SetStorageSlotLimitConfigId { storage, config_id } => {
+                storage_slot_ops.push((op_index, storage, config_id));
+            }
         }
     }
 
@@ -4055,6 +4117,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_port_output_connects,
         fluid_port_output_disconnects,
         station_slot_ops,
+        storage_slot_ops,
     }
 }
 
@@ -5063,6 +5126,33 @@ fn rebuild_station_slot_filters(
                 .wake(belt_id, next_tick, Some(&mut segment.cache_tracking));
         }
     }
+}
+
+/// Applies a `slot_limit_config_id` change to a storage container.
+/// Validates the new id against the registry first so an unregistered
+/// id surfaces as a `Direct` failure rather than corrupting the field.
+/// Storage belt-side connections wire as `BufferRef::Storage` directly,
+/// so unlike the station counterpart there are no per-buffer copies of
+/// the id to walk and update — the field write + dirty mark is the
+/// whole apply.
+fn apply_storage_slot_limit_config_id(
+    segment: &mut Segment,
+    sid: StorageId,
+    new_config_id: SlotLimitConfigId,
+    registry: &SlotLimitConfigRegistry,
+) -> Result<(), MutationError> {
+    if registry.try_get(new_config_id).is_none() {
+        return Err(MutationError::InvalidSlotLimitConfigId {
+            config_id: new_config_id,
+        });
+    }
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .ok_or(MutationError::StorageNotFound(sid))?;
+    storage.set_slot_limit_config_id(new_config_id);
+    segment.mark_storage_dirty(sid);
+    Ok(())
 }
 
 /// Applies a belt modification (extend or shrink).
