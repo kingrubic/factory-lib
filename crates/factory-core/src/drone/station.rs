@@ -1065,8 +1065,8 @@ impl SegmentStationArrays {
         mode: TransportMode,
         new_count: u16,
     ) -> Result<u16, DroneError> {
-        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         let idx = id.idx();
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
         let avail = available.get(idx).copied().unwrap_or(0);
         let flying = in_flight.get(idx).copied().unwrap_or(0);
         let old_total = avail + flying;
@@ -1077,6 +1077,14 @@ impl SegmentStationArrays {
             });
         }
         available[idx] = new_count - flying;
+        // Mirror the new total onto the StationConfig so the
+        // available + in_flight == config.drone_count invariant
+        // (asserted by `sanity_check`) holds.
+        let cfg_field = match mode {
+            TransportMode::Local => &mut self.configs[idx].local_drones.drone_count,
+            TransportMode::Global => &mut self.configs[idx].global_drones.drone_count,
+        };
+        *cfg_field = new_count;
         Ok(old_total)
     }
 

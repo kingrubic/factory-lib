@@ -1558,23 +1558,6 @@ impl Universe {
         }
     }
 
-    /// Sets the total drone count for a station.
-    ///
-    /// Adjusts available drones by the delta. Returns the previous total count.
-    pub fn set_station_drone_count(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, crate::drone::DroneError> {
-        let seg_arc = self
-            .segment_arc(station.segment)
-            .ok_or(crate::drone::DroneError::StationNotFound)?;
-        let mut seg = seg_arc.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation.set_station_drone_count(station.local, mode, count)
-    }
-
     /// Gets the coordinates of a drone station.
     ///
     /// Returns None if the segment or station doesn't exist.
@@ -1651,34 +1634,6 @@ impl Universe {
         let mut seg = seg.lock().unwrap();
         let mut mutation = seg.begin_mutation();
         mutation.station_slot_remove_items(station.local, slot, quantity)
-    }
-
-    /// Increases drone count for a station. Returns new total. Wakes the station.
-    pub fn add_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Option<u16> {
-        let seg = self.segment_arc(station.segment)?.clone();
-        let mut seg = seg.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station_drones(station.local, mode, count)
-    }
-
-    /// Decreases drone count for a station. Returns new total.
-    pub fn remove_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, crate::drone::DroneError> {
-        let seg_arc = self
-            .segment_arc(station.segment)
-            .ok_or(crate::drone::DroneError::StationNotFound)?;
-        let mut seg = seg_arc.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation.remove_station_drones(station.local, mode, count)
     }
 
     /// Returns the current universe tick.

@@ -17,7 +17,6 @@
 //! handled inside `ClientWorldMut` as an internal side-effect; the
 //! user-visible observation API has no mutation surface.
 
-use factory_core::drone::DroneError;
 use factory_core::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
@@ -31,7 +30,7 @@ use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
     PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StationSlotId,
-    StorageId, StorageRef, TransportMode, WorldId,
+    StorageId, StorageRef, WorldId,
 };
 
 use std::collections::HashMap;
@@ -603,17 +602,6 @@ impl<'a> ClientWorldMut<'a> {
         self.flush_dirty(station.segment);
     }
 
-    pub fn set_station_drone_count(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, DroneError> {
-        let result = self.core.set_station_drone_count(station, mode, count);
-        self.flush_dirty(station.segment);
-        result
-    }
-
     pub fn station_slot_add_items(
         &mut self,
         station: StationRef,
@@ -636,34 +624,12 @@ impl<'a> ClientWorldMut<'a> {
         result
     }
 
-    pub fn add_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Option<u16> {
-        let result = self.core.add_station_drones(station, mode, count);
-        self.flush_dirty(station.segment);
-        result
-    }
-
-    pub fn remove_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, DroneError> {
-        let result = self.core.remove_station_drones(station, mode, count);
-        self.flush_dirty(station.segment);
-        result
-    }
-
     /// Flush sim-side dirty marks into render caches same-frame. Called by
     /// every direct-mutation method that bypasses the commit pipeline
-    /// (`storage_*`, `set_storage_*`, `set_station_*`, `station_slot_*`,
-    /// `*_station_drones`, `set_station_coords`, `factory_buffer_*`) so a UI
-    /// reading the cache after the call sees the new state without waiting
-    /// for the next `tick()`.
+    /// (`storage_*`, `set_storage_mode`, `station_slot_*`,
+    /// `set_station_coords`, `factory_buffer_*`) so a UI reading the cache
+    /// after the call sees the new state without waiting for the next
+    /// `tick()`.
     fn flush_dirty(&mut self, segment: SegmentId) {
         crate::mutation_pump::apply_dirty_segment_effects(
             self.core.universe_mut(),

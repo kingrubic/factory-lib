@@ -27,9 +27,8 @@
 //!   node lives in a *different* world. The new variant on each error enum
 //!   (`PowerNodeError::EntityCrossWorld`, `EnergyBufferError::CrossWorld`,
 //!   `FluidNodeError::CrossWorld`, `FluidNetworkError::CrossWorld`,
-//!   `PassiveFluidSourceError::CrossWorld`, `SegmentEntityError::CrossWorld`,
-//!   `DroneError::CrossWorld`) makes the cause distinguishable from a
-//!   genuine "doesn't exist" miss.
+//!   `PassiveFluidSourceError::CrossWorld`, `SegmentEntityError::CrossWorld`)
+//!   makes the cause distinguishable from a genuine "doesn't exist" miss.
 //! - **`*NotFound` (legacy)** — segment / handle is unknown to *any* world
 //!   (dangling ref, pre-`add_segment` bootstrap path, test fixture).
 //!   Preserved as the existing variants so callers that intentionally
@@ -57,7 +56,7 @@ use factory_types::{
 use super::mutation::{CommitFailures, CommitResult, SegmentMutation};
 use super::orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 use super::segment::Segment;
-use crate::drone::{DroneError, StationInfo};
+use crate::drone::StationInfo;
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
@@ -681,17 +680,6 @@ impl<'a> WorldMut<'a> {
             }
         } else {
             SegmentEntityError::SegmentNotFound(segment)
-        }
-    }
-
-    fn drone_segment_err(&self, segment: SegmentId) -> DroneError {
-        if self.universe.world_for_segment(segment).is_some() {
-            DroneError::CrossWorld {
-                segment,
-                facade_world: self.world_id,
-            }
-        } else {
-            DroneError::StationNotFound
         }
     }
 
@@ -1371,18 +1359,6 @@ impl<'a> WorldMut<'a> {
         self.universe.set_station_coords(station, coords);
     }
 
-    pub fn set_station_drone_count(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, DroneError> {
-        if !self.contains_segment(station.segment) {
-            return Err(self.drone_segment_err(station.segment));
-        }
-        self.universe.set_station_drone_count(station, mode, count)
-    }
-
     pub fn station_slot_add_items(
         &mut self,
         station: StationRef,
@@ -1407,30 +1383,6 @@ impl<'a> WorldMut<'a> {
         }
         self.universe
             .station_slot_remove_items(station, slot, quantity)
-    }
-
-    pub fn add_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Option<u16> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe.add_station_drones(station, mode, count)
-    }
-
-    pub fn remove_station_drones(
-        &mut self,
-        station: StationRef,
-        mode: TransportMode,
-        count: u16,
-    ) -> Result<u16, DroneError> {
-        if !self.contains_segment(station.segment) {
-            return Err(self.drone_segment_err(station.segment));
-        }
-        self.universe.remove_station_drones(station, mode, count)
     }
 }
 

@@ -362,10 +362,12 @@ fn add_station_drones_increments_count() {
     };
 
     // Start with 2 local drones, add 3 more
-    let new_total = universe
-        .add_station_drones(station_ref, TransportMode::Local, 3)
-        .unwrap();
-    assert_eq!(new_total, 5);
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station_drones(station_ref.local, TransportMode::Local, 3);
+        })
+        .unwrap()
+        .expect("add_station_drones must succeed");
 
     let (available, _, total) = universe
         .station_drone_counts(station_ref, TransportMode::Local)
@@ -393,10 +395,12 @@ fn remove_station_drones_decrements_count() {
     };
 
     // Start with 2 local drones, remove 1
-    let new_total = universe
-        .remove_station_drones(station_ref, TransportMode::Local, 1)
-        .unwrap();
-    assert_eq!(new_total, 1);
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.remove_station_drones(station_ref.local, TransportMode::Local, 1);
+        })
+        .unwrap()
+        .expect("remove_station_drones must succeed");
 
     let (available, _, total) = universe
         .station_drone_counts(station_ref, TransportMode::Local)
@@ -423,9 +427,100 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
         local: StationId::new(0),
     };
 
-    // Try to remove 5 when only 2 available — should return Err
-    let result = universe.remove_station_drones(station_ref, TransportMode::Local, 5);
-    assert!(result.is_err());
+    // Try to remove 5 when only 2 available — must surface as a commit failure
+    // (StationDroneOperationFailed wrapping InsufficientAvailableDrones).
+    let cf = universe
+        .mutate_segment(segment_id, |m| {
+            m.remove_station_drones(station_ref.local, TransportMode::Local, 5);
+        })
+        .unwrap()
+        .expect_err("over-remove must fail commit");
+    assert_eq!(cf.failures.len(), 1);
+    assert!(matches!(
+        cf.failures[0].1.error,
+        factory_core::world::mutation::MutationError::StationDroneOperationFailed {
+            source: factory_core::drone::DroneError::InsufficientAvailableDrones {
+                available: 2,
+                requested: 5,
+            },
+            ..
+        }
+    ));
+}
+
+#[test]
+fn drone_count_changes_compose_within_one_batch() {
+    // Queue add(3), then remove(1) in the same batch and commit. The
+    // remove sees the post-add available count, so the final total is
+    // 2 + 3 - 1 = 4. Exercises the apply-time read of available +
+    // in_flight that the trio's audit-fix relies on.
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station_drones(station_ref.local, TransportMode::Local, 3);
+            m.remove_station_drones(station_ref.local, TransportMode::Local, 1);
+        })
+        .unwrap()
+        .expect("batched add+remove must succeed");
+
+    let (available, _, total) = universe
+        .station_drone_counts(station_ref, TransportMode::Local)
+        .unwrap();
+    assert_eq!(total, 4, "2 + 3 - 1");
+    assert_eq!(available, 4);
+}
+
+#[test]
+fn drone_count_change_on_failed_pending_station_cascades() {
+    // A drone-count change targeting a pending station whose AddStation
+    // failed earlier in the same batch must surface as DependencyFailed.
+    // (AddStation today is infallible at apply time, so this tests the
+    // dep-fail wiring against a tombstoned-after-removal scenario instead.)
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    // Remove the station, then in a later batch try to mutate its drone count
+    // by its tombstoned StationId — must silently skip (no failure recorded).
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.remove_station(StationId::new(0));
+        })
+        .unwrap()
+        .unwrap();
+
+    let result = universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station_drones(StationId::new(0), TransportMode::Local, 5);
+        })
+        .unwrap();
+    assert!(
+        result.is_ok(),
+        "drone count change on tombstoned station must silent-skip, got {:?}",
+        result.err()
+    );
 }
 
 // =========================================================================

@@ -1078,6 +1078,13 @@ pub enum MutationError {
     /// generic error and rely on context to convey the cascade. New code
     /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
+    /// A station drone-count change (set / add / remove) failed. The
+    /// underlying [`DroneError`] carries the specific cause (insufficient
+    /// available drones, in-flight overflow, etc.).
+    StationDroneOperationFailed {
+        station: StationId,
+        source: DroneError,
+    },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1173,6 +1180,13 @@ impl std::fmt::Display for MutationError {
                     f,
                     "Fluid tank {:?} unavailable: its AddTank failed earlier in the batch",
                     pending,
+                )
+            }
+            Self::StationDroneOperationFailed { station, source } => {
+                write!(
+                    f,
+                    "Station {:?} drone operation failed: {}",
+                    station, source
                 )
             }
         }
@@ -1965,6 +1979,38 @@ pub(crate) enum PendingOperation {
         storage: BuilderStorageRef,
         config_id: SlotLimitConfigId,
     },
+    /// Change a station's drone count for a given [`TransportMode`]. The
+    /// `change` selects between absolute set, additive add, and
+    /// available-only remove — the apply helper resolves the new total
+    /// at apply time after reading current available + in-flight, so
+    /// queueing several changes in one batch composes correctly.
+    /// Failures (insufficient available drones, in-flight overflow on
+    /// shrink) surface as
+    /// [`MutationError::StationDroneOperationFailed`].
+    SetStationDroneCount {
+        station: BuilderStationRef,
+        mode: TransportMode,
+        change: DroneCountChange,
+    },
+}
+
+/// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
+/// station's drone count for one [`TransportMode`].
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum DroneCountChange {
+    /// Absolute new total (matches the old immediate
+    /// `set_station_drone_count`). Fails with
+    /// [`DroneError::InFlightDronesExceedCount`] if the requested total
+    /// is below the in-flight count for `mode`.
+    Set(u16),
+    /// Add `count` to the current total. Infallible at apply time
+    /// (already-flying drones plus the increase always fit in the new
+    /// total).
+    Add(u16),
+    /// Remove `count` from the available (non-in-flight) pool. Fails
+    /// with [`DroneError::InsufficientAvailableDrones`] if `count`
+    /// exceeds the current available.
+    Remove(u16),
 }
 
 // =============================================================================
@@ -2982,24 +3028,24 @@ impl<'a> SegmentMutation<'a> {
         self.segment.mark_station_dirty(station_id);
     }
 
-    /// Sets the total drone count for a station.
+    /// Queues a change to a station's absolute drone count for `mode`.
     ///
-    /// Adjusts available drones by the delta. Returns the previous total count.
+    /// Resolves at apply time. Fails the queued op with
+    /// [`MutationError::StationDroneOperationFailed`] wrapping
+    /// [`DroneError::InFlightDronesExceedCount`] if the requested total
+    /// is below the in-flight count for `mode` at apply time.
     pub fn set_station_drone_count(
         &mut self,
-        station_id: StationId,
+        station: impl Into<BuilderStationRef>,
         mode: TransportMode,
         count: u16,
-    ) -> Result<u16, DroneError> {
-        let result = self
-            .segment
-            .drone_state
-            .station_arrays_mut()
-            .set_drone_count(station_id, mode, count);
-        if result.is_ok() {
-            self.segment.mark_station_dirty(station_id);
-        }
-        result
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetStationDroneCount {
+            station: station.into(),
+            mode,
+            change: DroneCountChange::Set(count),
+        });
+        self
     }
 
     /// Adds items to a station slot. Returns the new item count, or None if invalid.
@@ -3039,50 +3085,41 @@ impl<'a> SegmentMutation<'a> {
         Some(removed)
     }
 
-    /// Increases drone count for a station. Returns new total. Wakes the station.
+    /// Queues an increase to a station's drone count for `mode`. The
+    /// new total is computed at apply time as
+    /// `available + in_flight + count`. Always succeeds at apply time
+    /// (the in-flight floor is unchanged when growing).
     pub fn add_station_drones(
         &mut self,
-        id: StationId,
+        station: impl Into<BuilderStationRef>,
         mode: TransportMode,
         count: u16,
-    ) -> Option<u16> {
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        if (id.0 as usize) >= arrays.len() {
-            return None;
-        }
-        let available = arrays.available_drones_for_mode(id, mode);
-        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        let new_total = available + in_flight + count;
-        arrays
-            .set_drone_count(id, mode, new_total)
-            .expect("new_total >= in_flight is guaranteed when adding drones");
-        arrays.wake(id, Some(&mut self.segment.cache_tracking));
-        Some(new_total)
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetStationDroneCount {
+            station: station.into(),
+            mode,
+            change: DroneCountChange::Add(count),
+        });
+        self
     }
 
-    /// Decreases drone count for a station. Returns new total.
+    /// Queues a decrease to a station's drone count for `mode`. Removes
+    /// only from the available (non-in-flight) pool. Fails the queued
+    /// op with [`MutationError::StationDroneOperationFailed`] wrapping
+    /// [`DroneError::InsufficientAvailableDrones`] if `count` exceeds
+    /// available at apply time.
     pub fn remove_station_drones(
         &mut self,
-        id: StationId,
+        station: impl Into<BuilderStationRef>,
         mode: TransportMode,
         count: u16,
-    ) -> Result<u16, DroneError> {
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        if (id.0 as usize) >= arrays.len() {
-            return Err(DroneError::StationNotFound);
-        }
-        let available = arrays.available_drones_for_mode(id, mode);
-        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        if count > available {
-            return Err(DroneError::InsufficientAvailableDrones {
-                available,
-                requested: count,
-            });
-        }
-        let new_total = available + in_flight - count;
-        arrays.set_drone_count(id, mode, new_total)?;
-        self.segment.mark_station_dirty(id);
-        Ok(new_total)
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetStationDroneCount {
+            station: station.into(),
+            mode,
+            change: DroneCountChange::Remove(count),
+        });
+        self
     }
 
     // =========================================================================
@@ -3560,6 +3597,37 @@ impl<'a> SegmentMutation<'a> {
                 ));
             }
         }
+        // Station drone-count changes (set / add / remove). Each op
+        // re-reads available + in-flight at apply time so multiple
+        // changes in one batch compose. Same dep_failed → resolve +
+        // is_valid silent-skip shape as the slot ops above.
+        for (op_index, station_ref, mode, change) in ops.station_drone_ops {
+            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            let Some(sid) = station_ref.resolve(&result.station_id_map) else {
+                continue;
+            };
+            if !segment.drone_state().station_arrays().is_valid(sid) {
+                continue;
+            }
+            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
         for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
             if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
                 failures.push((
@@ -3876,6 +3944,7 @@ struct CategorizedOps {
     fluid_port_output_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
     station_slot_ops: Vec<(usize, StationSlotOp)>,
     storage_slot_ops: Vec<(usize, BuilderStorageRef, SlotLimitConfigId)>,
+    station_drone_ops: Vec<(usize, BuilderStationRef, TransportMode, DroneCountChange)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -3917,6 +3986,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_port_output_disconnects = Vec::new();
     let mut station_slot_ops = Vec::new();
     let mut storage_slot_ops = Vec::new();
+    let mut station_drone_ops = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4088,6 +4158,13 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::SetStorageSlotLimitConfigId { storage, config_id } => {
                 storage_slot_ops.push((op_index, storage, config_id));
             }
+            PendingOperation::SetStationDroneCount {
+                station,
+                mode,
+                change,
+            } => {
+                station_drone_ops.push((op_index, station, mode, change));
+            }
         }
     }
 
@@ -4118,6 +4195,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_port_output_disconnects,
         station_slot_ops,
         storage_slot_ops,
+        station_drone_ops,
     }
 }
 
@@ -5152,6 +5230,49 @@ fn apply_storage_slot_limit_config_id(
         .ok_or(MutationError::StorageNotFound(sid))?;
     storage.set_slot_limit_config_id(new_config_id);
     segment.mark_storage_dirty(sid);
+    Ok(())
+}
+
+/// Applies a queued [`PendingOperation::SetStationDroneCount`] op:
+/// reads current `available` + `in_flight` for `mode`, resolves the
+/// requested change to a target total, and writes it via
+/// `set_drone_count`. Wakes the station so the next tick re-evaluates
+/// dispatch with the new pool size — single helper means a consistent
+/// wake-vs-dirty contract across set / add / remove (the prior
+/// immediate trio drifted: `add` woke the station, `set` and `remove`
+/// only marked dirty).
+fn apply_station_drone_count_op(
+    segment: &mut Segment,
+    sid: StationId,
+    mode: TransportMode,
+    change: DroneCountChange,
+) -> Result<(), MutationError> {
+    let arrays = segment.drone_state.station_arrays_mut();
+    let available = arrays.available_drones_for_mode(sid, mode);
+    let in_flight = arrays.in_flight_drones_for_mode(sid, mode);
+    let new_total = match change {
+        DroneCountChange::Set(count) => count,
+        DroneCountChange::Add(count) => available + in_flight + count,
+        DroneCountChange::Remove(count) => {
+            if count > available {
+                return Err(MutationError::StationDroneOperationFailed {
+                    station: sid,
+                    source: DroneError::InsufficientAvailableDrones {
+                        available,
+                        requested: count,
+                    },
+                });
+            }
+            available + in_flight - count
+        }
+    };
+    arrays.set_drone_count(sid, mode, new_total).map_err(|e| {
+        MutationError::StationDroneOperationFailed {
+            station: sid,
+            source: e,
+        }
+    })?;
+    arrays.wake(sid, Some(&mut segment.cache_tracking));
     Ok(())
 }
 
