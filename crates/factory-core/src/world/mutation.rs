@@ -114,38 +114,20 @@ macro_rules! pending_id {
 
         impl $name {
             /// Construct from a per-kind position counter. `pub(crate)`:
-            /// only the builder, wire-IR remap, and inline tests should
-            /// fabricate pending IDs by position. External callers
-            /// capture the value from `SegmentMutation::add_*` returns.
+            /// only the builder, wire-IR remap, and inline `#[cfg(test)]`
+            /// modules in factory-core should fabricate pending IDs by
+            /// position. External callers capture the value from
+            /// `SegmentMutation::add_*` typed returns.
             #[allow(dead_code)] // some kinds construct only via add_* returns
             pub(crate) fn from_position(n: u16) -> Self {
                 Self(n)
             }
 
-            /// Per-kind position within the batch. `pub(crate)`: needed
-            /// by wire-IR remap; not part of the public API.
+            /// Per-kind position within the batch. `pub(crate)`: used
+            /// by wire-IR remap and inline tests; not part of the
+            /// public API.
             #[allow(dead_code)] // wire-IR remap only consumes a few kinds today
             pub(crate) fn position(self) -> u16 {
-                self.0
-            }
-
-            /// Test-only constructor for crates that build wire
-            /// `MutationOp` values with literal pending positions in
-            /// their integration tests (factory-server,
-            /// factory-client). Gated behind the `testing` feature so
-            /// it never appears in production builds. Production
-            /// callers use `SegmentMutation::add_*` typed returns; do
-            /// not call this in non-test code.
-            #[cfg(any(test, feature = "testing"))]
-            pub fn from_position_for_tests(n: u16) -> Self {
-                Self(n)
-            }
-
-            /// Test-only position accessor. Mirrors
-            /// [`Self::from_position_for_tests`]'s gating: feature-gated
-            /// so production callers can't reach into the opaque field.
-            #[cfg(any(test, feature = "testing"))]
-            pub fn position_for_tests(self) -> u16 {
                 self.0
             }
         }
@@ -8880,5 +8862,395 @@ mod tests {
             }
             Ok(_) => panic!("expected InvalidSlotLimitConfigId"),
         }
+    }
+
+    // =========================================================================
+    // Migrated from tests/mutation_coverage.rs — these tests construct typed
+    // PendingFooId values via the pub(crate) from_position constructor and so
+    // must live in-crate.
+    // =========================================================================
+
+    #[test]
+    fn test_invalid_edge_endpoint_pending_factory() {
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+
+        // Try to create an edge with an invalid pending factory ID
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let invalid_factory = PendingFactoryId::from_position(999);
+        let storage = mutation.add_storage(StorageSpec::new(100, cfg));
+
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(invalid_factory, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit_default();
+        assert!(result.is_err());
+
+        let err = result.unwrap_err();
+        if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
+            assert_eq!(
+                *endpoint,
+                BuilderConnectionTarget::pending_factory(invalid_factory, 0)
+            );
+        } else {
+            panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
+        }
+    }
+
+    #[test]
+    fn test_invalid_edge_endpoint_pending_storage() {
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
+        let invalid_storage = PendingStorageId::from_position(999);
+
+        mutation.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(factory, 0),
+            to: BuilderBeltEndpointRef::pending_storage(invalid_storage),
+            belt_length: 1000,
+            belt_speed: 100,
+        });
+
+        let result = mutation.commit_default();
+        assert!(result.is_err());
+
+        let err = result.unwrap_err();
+        if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
+            assert_eq!(
+                *endpoint,
+                BuilderConnectionTarget::pending_storage(invalid_storage, 0)
+            );
+        } else {
+            panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
+        }
+    }
+
+    #[test]
+    fn test_error_display_invalid_edge_endpoint() {
+        let error = MutationError::InvalidEdgeEndpoint {
+            endpoint: BuilderConnectionTarget::pending_factory(
+                PendingFactoryId::from_position(5),
+                0,
+            ),
+        };
+        let display = format!("{}", error);
+        assert!(display.contains("Invalid edge endpoint"));
+    }
+
+    #[test]
+    fn test_commit_result_router_lookup() {
+        let mut result = crate::world::mutation::CommitResult::default();
+
+        let pending = PendingRouterId::from_position(0);
+        let actual = RouterId::new(10);
+        result.added_routers.push(Some((actual, 0)));
+
+        assert_eq!(result.router(pending), Some(actual));
+        assert_eq!(result.router(PendingRouterId::from_position(1)), None);
+    }
+
+    #[test]
+    fn test_commit_result_belt_lookup() {
+        let mut result = crate::world::mutation::CommitResult::default();
+
+        let pending = PendingBeltId::from_position(0);
+        let actual = factory_types::BeltId::new(7);
+        result.added_belts.push(Some((actual, 0)));
+
+        assert_eq!(result.belt(pending), Some(actual));
+        assert_eq!(result.belt(PendingBeltId::from_position(1)), None);
+    }
+
+    #[test]
+    fn test_fluid_node_add_then_remove_in_one_batch() {
+        use crate::world::mutation::PendingFluidNodeId;
+
+        let mut segment = empty_segment();
+        let mut mutation = segment.begin_mutation();
+        let pending = mutation.add_fluid_node();
+        mutation.remove_fluid_node(pending);
+        let commit = mutation.commit_default().expect("atomic commit");
+
+        let real_node = commit
+            .fluid_node(pending)
+            .expect("add_fluid_node populates added_fluid_nodes");
+        assert_eq!(
+            pending,
+            PendingFluidNodeId::from_position(0),
+            "first add_fluid_node allocates index 0",
+        );
+        let (removed_id, _removal_result) = commit
+            .removed_fluid_nodes
+            .first()
+            .expect("remove_fluid_node populates removed_fluid_nodes");
+        assert_eq!(*removed_id, real_node);
+    }
+
+    #[test]
+    fn test_fluid_node_connect_disconnect_in_one_batch() {
+        use crate::world::mutation::PendingFluidNodeId;
+
+        let mut segment = empty_segment();
+        let mut mutation = segment.begin_mutation();
+        let a = mutation.add_fluid_node();
+        let b = mutation.add_fluid_node();
+        mutation.connect_fluid_nodes(a, b);
+        mutation.disconnect_fluid_nodes(a, b);
+        let commit = mutation.commit_default().expect("atomic commit");
+
+        assert_eq!(a, PendingFluidNodeId::from_position(0));
+        assert_eq!(b, PendingFluidNodeId::from_position(1));
+        let real_a = commit
+            .fluid_node(a)
+            .expect("add_fluid_node populates added_fluid_nodes for a");
+        let real_b = commit
+            .fluid_node(b)
+            .expect("add_fluid_node populates added_fluid_nodes for b");
+        assert_ne!(real_a, real_b);
+
+        assert_eq!(
+            commit.fluid_connections.len(),
+            1,
+            "connect_fluid_nodes populates fluid_connections",
+        );
+        assert_eq!(
+            commit.fluid_disconnections.len(),
+            1,
+            "disconnect_fluid_nodes populates fluid_disconnections",
+        );
+        // Connecting two freshly-added singleton networks must merge them; the
+        // connection result carries the graph-level topology change.
+        let merge = &commit.fluid_connections[0];
+        assert!(
+            merge.connection.absorbed_network.is_some(),
+            "connect across two singleton networks must absorb one side",
+        );
+    }
+
+    #[test]
+    fn test_tank_add_then_remove_in_one_batch() {
+        use crate::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
+
+        let mut segment = empty_segment();
+        let mut mutation = segment.begin_mutation();
+        let node = mutation.add_fluid_node();
+        let tank = mutation.add_tank(node, 2_500);
+        mutation.remove_tank(tank);
+        let commit = mutation.commit_default().expect("atomic commit");
+
+        assert_eq!(node, PendingFluidNodeId::from_position(0));
+        assert_eq!(tank, PendingFluidTankId::from_position(0));
+        let real_tank = commit
+            .fluid_tank(tank)
+            .expect("add_tank populates added_fluid_tanks");
+        let (removed_id, removed_cap) = commit
+            .removed_tanks
+            .first()
+            .copied()
+            .expect("remove_tank populates removed_tanks");
+        assert_eq!(removed_id, real_tank);
+        assert_eq!(removed_cap, 2_500);
+        // Fresh allocation: generation sidecar starts at 0.
+        assert_eq!(
+            commit
+                .added_fluid_tanks
+                .get(tank.position() as usize)
+                .and_then(|s| s.as_ref())
+                .map(|(_, generation)| *generation),
+            Some(0),
+            "first add_tank on a fresh segment has generation 0",
+        );
+    }
+
+    #[test]
+    fn test_tank_remove_cascades_on_failed_add_in_same_batch() {
+        use crate::world::mutation::{
+            BuilderFluidNodeRef, BuilderFluidTankRef, MutationError, PendingFluidTankId,
+        };
+        use factory_types::FluidNodeId;
+
+        let mut segment = empty_segment();
+        let mut mutation = segment.begin_mutation();
+        // Force the AddTank to fail: target a fluid-node id that doesn't
+        // exist in the segment. `apply_tank_add` returns Err with
+        // `FluidNodeOperationFailed { source: NodeNotFound(_) }`, marking
+        // the pending tank as failed.
+        let bogus_node = BuilderFluidNodeRef::Existing(FluidNodeId(999));
+        let pending_tank = mutation.add_tank(bogus_node, 1_000);
+        // Downstream removal references the failed pending tank — must
+        // surface as DependencyFailed.
+        mutation.remove_tank(BuilderFluidTankRef::Pending(pending_tank));
+        let failures = mutation
+            .commit_default()
+            .expect_err("commit should fail with at least one entry");
+
+        // Expect exactly two failures: AddTank (Direct) + RemoveTank
+        // (DependencyFailed).
+        assert_eq!(failures.failures.len(), 2, "{:?}", failures.failures);
+        let add_failure = failures
+            .failures
+            .iter()
+            .find(|(_, f)| f.kind == FailureKind::Direct)
+            .expect("AddTank produces a Direct failure");
+        assert!(
+            matches!(
+                &add_failure.1.error,
+                MutationError::FluidNodeOperationFailed { .. }
+            ),
+            "AddTank's direct failure must surface the underlying NodeNotFound, got {:?}",
+            add_failure.1.error,
+        );
+        let dep_failure = failures
+            .failures
+            .iter()
+            .find(|(_, f)| f.kind == FailureKind::DependencyFailed)
+            .expect("RemoveTank cascades as DependencyFailed");
+        match &dep_failure.1.error {
+            MutationError::FluidTankDependencyFailed { pending } => {
+                assert_eq!(*pending, PendingFluidTankId::from_position(0));
+            }
+            other => panic!("expected FluidTankDependencyFailed, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_passive_fluid_source_lifecycle_in_one_batch() {
+        use crate::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
+
+        let mut segment = empty_segment();
+        let mut mutation = segment.begin_mutation();
+        let node = mutation.add_fluid_node();
+        let source = mutation.add_passive_fluid_source(500);
+        mutation.attach_passive_fluid_source(source, node);
+        mutation.detach_passive_fluid_source(source);
+        mutation.remove_passive_fluid_source(source);
+        let commit = mutation.commit_default().expect("atomic commit");
+
+        assert_eq!(node, PendingFluidNodeId::from_position(0));
+        assert_eq!(source, PendingPassiveFluidSourceId::from_position(0));
+        let real_source = commit
+            .fluid_source(source)
+            .expect("add_passive_fluid_source populates added_fluid_sources");
+        let (removed_id, removed_rate) = commit
+            .removed_fluid_sources
+            .first()
+            .copied()
+            .expect("remove_passive_fluid_source populates removed_fluid_sources");
+        assert_eq!(removed_id, real_source);
+        assert_eq!(removed_rate, 500);
+        // Fresh allocation: generation starts at 0 (second fluid-kind with a
+        // real sidecar captured in CommitResult).
+        assert_eq!(
+            commit
+                .added_fluid_sources
+                .get(source.position() as usize)
+                .and_then(|s| s.as_ref())
+                .map(|(_, generation)| *generation),
+            Some(0),
+            "first add_passive_fluid_source on a fresh segment has generation 0",
+        );
+    }
+
+    #[test]
+    fn test_factory_fluid_port_lifecycle_in_one_batch() {
+        use crate::world::mutation::PendingFluidNodeId;
+        use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
+
+        let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
+        let water: FluidType = 1;
+
+        let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
+        spec.fluid_inputs = vec![FluidRequirement {
+            fluid_type: water,
+            volume_per_cycle: 100 as CompactFluidVolume,
+            buffer_capacity: 1000 as CompactFluidVolume,
+        }];
+        spec.fluid_outputs = vec![FluidRequirement {
+            fluid_type: water,
+            volume_per_cycle: 100 as CompactFluidVolume,
+            buffer_capacity: 1000 as CompactFluidVolume,
+        }];
+
+        let mut segment = empty_segment();
+        // Batch 1: add factory + node, connect both ports. Disconnects run
+        // before connects in the commit loop (so same-batch "port move"
+        // works), so this batch only queues the forward lifecycle.
+        let mut mutation = segment.begin_mutation();
+        let factory = mutation.add_factory(spec);
+        let node = mutation.add_fluid_node();
+        mutation.connect_fluid_input(factory, 0, node);
+        mutation.connect_fluid_output(factory, 0, node);
+        let commit = mutation.commit_default().expect("atomic commit");
+
+        assert_eq!(node, PendingFluidNodeId::from_position(0));
+        let real_factory = commit
+            .factory(factory)
+            .expect("pending factory ref must resolve");
+        assert_eq!(
+            commit.fluid_port_connections.len(),
+            2,
+            "two connects should record two results (input + output)"
+        );
+
+        // Batch 2: disconnect both ports via concrete ref. Separate batch so
+        // we don't trip the builder invariant (disconnects-before-connects
+        // inside a single batch would fail if the ports weren't connected
+        // first).
+        let mut mutation = segment.begin_mutation();
+        mutation.disconnect_fluid_input(real_factory, 0);
+        mutation.disconnect_fluid_output(real_factory, 0);
+        let commit = mutation.commit_default().expect("atomic commit");
+        assert_eq!(
+            commit.fluid_port_disconnections.len(),
+            2,
+            "two disconnects should record two results (input + output)"
+        );
+    }
+
+    #[test]
+    fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
+        use crate::world::mutation::PendingFluidNodeId;
+
+        let bad_cfg = SlotLimitConfigId(99); // unregistered → AddFactory fails
+        let mut segment = empty_segment();
+
+        let mut mutation = segment.begin_mutation();
+        let node = mutation.add_fluid_node();
+        let bad_factory =
+            mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, bad_cfg));
+        // Exercise all four port-op loops. Each must emit DependencyFailed
+        // because the factory pending-add failed upstream.
+        mutation.connect_fluid_input(bad_factory, 0, node);
+        mutation.connect_fluid_output(bad_factory, 0, node);
+        mutation.disconnect_fluid_input(bad_factory, 0);
+        mutation.disconnect_fluid_output(bad_factory, 0);
+        let cf = mutation.commit_default().unwrap_err();
+
+        assert_eq!(node, PendingFluidNodeId::from_position(0));
+        // Five failure entries: AddFactory (Direct) + 4 port ops (DepFailed).
+        assert_eq!(cf.failures.len(), 5, "expected one Direct + four DepFailed");
+        let direct_count = cf
+            .failures
+            .iter()
+            .filter(|(_, f)| matches!(f.kind, FailureKind::Direct))
+            .count();
+        let dep_count = cf
+            .failures
+            .iter()
+            .filter(|(_, f)| matches!(f.kind, FailureKind::DependencyFailed))
+            .count();
+        assert_eq!(direct_count, 1, "exactly one Direct failure (AddFactory)");
+        assert_eq!(
+            dep_count, 4,
+            "all four port ops must cascade as DependencyFailed",
+        );
     }
 }

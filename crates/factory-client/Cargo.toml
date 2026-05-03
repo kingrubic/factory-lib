@@ -26,6 +26,5 @@ tracing = { workspace = true }
 parking_lot = { workspace = true }
 
 [dev-dependencies]
-factory-core = { workspace = true, features = ["testing"] }
 factory-host = { workspace = true }
 factory-server = { workspace = true }

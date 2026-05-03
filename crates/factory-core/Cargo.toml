@@ -8,12 +8,13 @@ license.workspace = true
 [features]
 default = []
 # `sanity-check` is the per-commit dev feature flag. It enables runtime
-# invariant `debug_assert!`s and pulls in `testing` (which itself pulls
-# `client-cache-tracking`) so the topology-dirty regression tests run as
-# part of the pre-commit suite and the test-only opaque-id constructors
-# (`Pending*Id::from_position_for_tests`) are reachable from
-# integration-test crates.
-sanity-check = ["testing"]
+# invariant `debug_assert!`s and pulls in `client-cache-tracking` so the
+# topology-dirty regression tests run as part of the pre-commit suite.
+# Reserved for O(N) or heavier checks that consumers should opt into
+# only for their own sanity passes — debug builds without it stay fast
+# enough to be playable. O(1) `debug_assert!`s belong in plain debug
+# builds, not behind this flag.
+sanity-check = ["client-cache-tracking"]
 stress-tests = []
 # Enables client-side cache-sync tracking: per-segment dirty / removed /
 # buffer-ids-changed bitmaps and the `mark_*_dirty` mutators that
@@ -23,9 +24,6 @@ stress-tests = []
 # `factory-server` build without it for zero memory + zero per-mutation
 # bitmap-set cost.
 client-cache-tracking = []
-# `testing` implies `client-cache-tracking` so factory-core's own
-# integration tests can assert against the bitmap state.
-testing = ["client-cache-tracking"]
 
 [dependencies]
 factory-types = { workspace = true }

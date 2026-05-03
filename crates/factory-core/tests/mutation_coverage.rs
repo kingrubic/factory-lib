@@ -279,71 +279,6 @@ fn test_remove_router_only() {
 // =============================================================================
 
 #[test]
-fn test_invalid_edge_endpoint_pending_factory() {
-    let mut segment = empty_segment();
-
-    let mut mutation = segment.begin_mutation();
-
-    // Try to create an edge with an invalid pending factory ID
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let invalid_factory =
-        factory_core::world::mutation::PendingFactoryId::from_position_for_tests(999);
-    let storage = mutation.add_storage(StorageSpec::new(100, cfg));
-
-    mutation.add_edge(BuilderPendingEdgeSpec {
-        from: BuilderBeltEndpointRef::pending_factory(invalid_factory, 0),
-        to: BuilderBeltEndpointRef::pending_storage(storage),
-        belt_length: 1000,
-        belt_speed: 100,
-    });
-
-    let result = mutation.commit_default();
-    assert!(result.is_err());
-
-    let err = result.unwrap_err();
-    if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
-        assert_eq!(
-            *endpoint,
-            BuilderConnectionTarget::pending_factory(invalid_factory, 0)
-        );
-    } else {
-        panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
-    }
-}
-
-#[test]
-fn test_invalid_edge_endpoint_pending_storage() {
-    let mut segment = empty_segment();
-
-    let mut mutation = segment.begin_mutation();
-
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 1, cfg));
-    let invalid_storage =
-        factory_core::world::mutation::PendingStorageId::from_position_for_tests(999);
-
-    mutation.add_edge(BuilderPendingEdgeSpec {
-        from: BuilderBeltEndpointRef::pending_factory(factory, 0),
-        to: BuilderBeltEndpointRef::pending_storage(invalid_storage),
-        belt_length: 1000,
-        belt_speed: 100,
-    });
-
-    let result = mutation.commit_default();
-    assert!(result.is_err());
-
-    let err = result.unwrap_err();
-    if let MutationError::InvalidEdgeEndpoint { endpoint, .. } = err.expect_direct() {
-        assert_eq!(
-            *endpoint,
-            BuilderConnectionTarget::pending_storage(invalid_storage, 0)
-        );
-    } else {
-        panic!("Expected InvalidEdgeEndpoint error, got {:?}", err);
-    }
-}
-
-#[test]
 fn test_storage_not_found_error() {
     let mut segment = empty_segment();
 
@@ -418,18 +353,6 @@ fn test_error_display_router_not_found() {
 }
 
 #[test]
-fn test_error_display_invalid_edge_endpoint() {
-    let error = MutationError::InvalidEdgeEndpoint {
-        endpoint: BuilderConnectionTarget::pending_factory(
-            factory_core::world::mutation::PendingFactoryId::from_position_for_tests(5),
-            0,
-        ),
-    };
-    let display = format!("{}", error);
-    assert!(display.contains("Invalid edge endpoint"));
-}
-
-#[test]
 fn test_error_display_dangling_edge() {
     let error = MutationError::DanglingEdge {
         belt: factory_types::BeltId::new(2),
@@ -450,36 +373,6 @@ fn test_error_display_node_has_connections() {
 // =============================================================================
 // CommitResult Lookups
 // =============================================================================
-
-#[test]
-fn test_commit_result_router_lookup() {
-    let mut result = factory_core::world::mutation::CommitResult::default();
-
-    let pending = factory_core::world::mutation::PendingRouterId::from_position_for_tests(0);
-    let actual = RouterId::new(10);
-    result.added_routers.push(Some((actual, 0)));
-
-    assert_eq!(result.router(pending), Some(actual));
-    assert_eq!(
-        result.router(factory_core::world::mutation::PendingRouterId::from_position_for_tests(1)),
-        None
-    );
-}
-
-#[test]
-fn test_commit_result_belt_lookup() {
-    let mut result = factory_core::world::mutation::CommitResult::default();
-
-    let pending = factory_core::world::mutation::PendingBeltId::from_position_for_tests(0);
-    let actual = factory_types::BeltId::new(7);
-    result.added_belts.push(Some((actual, 0)));
-
-    assert_eq!(result.belt(pending), Some(actual));
-    assert_eq!(
-        result.belt(factory_core::world::mutation::PendingBeltId::from_position_for_tests(1)),
-        None
-    );
-}
 
 // =============================================================================
 // Remove Storage Only (without cascade)
@@ -1198,9 +1091,7 @@ fn dangling_belt_from_factory_receives_items() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId::from_position_for_tests(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run enough ticks for factory to produce and items to flow onto belt
     run_checked(&mut universe, segment_id, 20);
@@ -1256,9 +1147,7 @@ fn dangling_belt_to_factory_delivers_items() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId::from_position_for_tests(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Manually place items on the belt
     {
@@ -1812,8 +1701,9 @@ fn add_factory_to_running_segment_integrates_into_execution() {
         .unwrap()
         .unwrap();
 
-    let storage_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId::from_position_for_tests(0))
+    let storage_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, storage_id);
 
@@ -1927,14 +1817,14 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId::from_position_for_tests(0))
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let storage_a_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
-    let storage_a_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId::from_position_for_tests(0))
-        .unwrap();
-    let storage_b_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId::from_position_for_tests(1))
+    let storage_b_id = commit.added_storages[1]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let storage_a = StorageRef::new(segment_id, storage_a_id);
     let storage_b = StorageRef::new(segment_id, storage_b_id);
@@ -2135,11 +2025,13 @@ fn lifecycle_add_run_remove_run() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId::from_position_for_tests(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
-    let storage_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId::from_position_for_tests(0))
+    let storage_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let storage_ref = StorageRef::new(segment_id, storage_id);
 
@@ -3033,259 +2925,6 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
 // Fluid-node wire path
 // =============================================================================
 
-/// Sanity: `SegmentMutation::add_fluid_node` + `remove_fluid_node` committed
-/// in one batch populates `added_fluid_nodes` and `removed_fluid_nodes`, and
-/// the pending ref in the remove op resolves against the add.
-#[test]
-fn test_fluid_node_add_then_remove_in_one_batch() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-
-    let mut segment = empty_segment();
-    let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_fluid_node();
-    mutation.remove_fluid_node(pending);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_node = commit
-        .fluid_node(pending)
-        .expect("add_fluid_node populates added_fluid_nodes");
-    assert_eq!(
-        pending,
-        PendingFluidNodeId::from_position_for_tests(0),
-        "first add_fluid_node allocates index 0",
-    );
-    let (removed_id, _removal_result) = commit
-        .removed_fluid_nodes
-        .first()
-        .expect("remove_fluid_node populates removed_fluid_nodes");
-    assert_eq!(*removed_id, real_node);
-}
-
-/// Wire path: `MutationOp::AddFluidNode` + `MutationOp::RemoveFluidNode` with
-/// a `Pending` ref resolves end-to-end through `apply_ops_to_mutation`.
-#[test]
-fn test_wire_add_remove_fluid_node_with_pending_ref() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
-    use factory_core::world::{FluidNodeIdRef, Segment};
-
-    let mut segment = Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    );
-
-    let ops = vec![
-        MutationOp::AddFluidNode,
-        MutationOp::RemoveFluidNode {
-            node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0)),
-        },
-    ];
-
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_node = commit
-        .fluid_node(PendingFluidNodeId::from_position_for_tests(0))
-        .expect("AddFluidNode populates added_fluid_nodes");
-    let (removed_id, _removal) = commit
-        .removed_fluid_nodes
-        .first()
-        .expect("RemoveFluidNode populates removed_fluid_nodes");
-    assert_eq!(*removed_id, real_node);
-}
-
-/// Builder path: `SegmentMutation::add_fluid_node` ×2 → `connect_fluid_nodes`
-/// → `disconnect_fluid_nodes` in one batch. Pending refs in the connect and
-/// disconnect ops resolve against the adds. Commit populates
-/// `fluid_connections` and `fluid_disconnections` in op order.
-#[test]
-fn test_fluid_node_connect_disconnect_in_one_batch() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-
-    let mut segment = empty_segment();
-    let mut mutation = segment.begin_mutation();
-    let a = mutation.add_fluid_node();
-    let b = mutation.add_fluid_node();
-    mutation.connect_fluid_nodes(a, b);
-    mutation.disconnect_fluid_nodes(a, b);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    assert_eq!(a, PendingFluidNodeId::from_position_for_tests(0));
-    assert_eq!(b, PendingFluidNodeId::from_position_for_tests(1));
-    let real_a = commit
-        .fluid_node(a)
-        .expect("add_fluid_node populates added_fluid_nodes for a");
-    let real_b = commit
-        .fluid_node(b)
-        .expect("add_fluid_node populates added_fluid_nodes for b");
-    assert_ne!(real_a, real_b);
-
-    assert_eq!(
-        commit.fluid_connections.len(),
-        1,
-        "connect_fluid_nodes populates fluid_connections",
-    );
-    assert_eq!(
-        commit.fluid_disconnections.len(),
-        1,
-        "disconnect_fluid_nodes populates fluid_disconnections",
-    );
-    // Connecting two freshly-added singleton networks must merge them; the
-    // connection result carries the graph-level topology change.
-    let merge = &commit.fluid_connections[0];
-    assert!(
-        merge.connection.absorbed_network.is_some(),
-        "connect across two singleton networks must absorb one side",
-    );
-}
-
-/// Wire path: `MutationOp::AddFluidNode` ×2 → `ConnectFluidNodes` →
-/// `DisconnectFluidNodes` with `FluidNodeIdRef::Pending` refs resolves
-/// end-to-end through `apply_ops_to_mutation` and populates the per-op
-/// result vectors on `CommitResult`.
-#[test]
-fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
-    use factory_core::world::{FluidNodeIdRef, Segment};
-
-    let mut segment = Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    );
-
-    let pending_a = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0));
-    let pending_b = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(1));
-    let ops = vec![
-        MutationOp::AddFluidNode,
-        MutationOp::AddFluidNode,
-        MutationOp::ConnectFluidNodes {
-            a: pending_a,
-            b: pending_b,
-        },
-        MutationOp::DisconnectFluidNodes {
-            a: pending_a,
-            b: pending_b,
-        },
-    ];
-
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_a = commit
-        .fluid_node(PendingFluidNodeId::from_position_for_tests(0))
-        .expect("AddFluidNode populates added_fluid_nodes for index 0");
-    let real_b = commit
-        .fluid_node(PendingFluidNodeId::from_position_for_tests(1))
-        .expect("AddFluidNode populates added_fluid_nodes for index 1");
-    assert_ne!(real_a, real_b);
-    assert_eq!(
-        commit.fluid_connections.len(),
-        1,
-        "ConnectFluidNodes wire op populates fluid_connections",
-    );
-    assert_eq!(
-        commit.fluid_disconnections.len(),
-        1,
-        "DisconnectFluidNodes wire op populates fluid_disconnections",
-    );
-}
-
-/// Builder path: `SegmentMutation::add_tank` via a pending node ref, then
-/// `remove_tank` via the pending tank ref. Exercises the
-/// `added_fluid_tanks` / `removed_tanks` population end-to-end within a
-/// single atomic batch.
-#[test]
-fn test_tank_add_then_remove_in_one_batch() {
-    use factory_core::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
-
-    let mut segment = empty_segment();
-    let mut mutation = segment.begin_mutation();
-    let node = mutation.add_fluid_node();
-    let tank = mutation.add_tank(node, 2_500);
-    mutation.remove_tank(tank);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    assert_eq!(node, PendingFluidNodeId::from_position_for_tests(0));
-    assert_eq!(tank, PendingFluidTankId::from_position_for_tests(0));
-    let real_tank = commit
-        .fluid_tank(tank)
-        .expect("add_tank populates added_fluid_tanks");
-    let (removed_id, removed_cap) = commit
-        .removed_tanks
-        .first()
-        .copied()
-        .expect("remove_tank populates removed_tanks");
-    assert_eq!(removed_id, real_tank);
-    assert_eq!(removed_cap, 2_500);
-    // Fresh allocation: generation sidecar starts at 0.
-    assert_eq!(
-        commit
-            .added_fluid_tanks
-            .get(tank.position_for_tests() as usize)
-            .and_then(|s| s.as_ref())
-            .map(|(_, generation)| *generation),
-        Some(0),
-        "first add_tank on a fresh segment has generation 0",
-    );
-}
-
-/// Wire path: a batch of `AddFluidNode`, `AddTank { node: Pending(0), … }`,
-/// and `RemoveTank { tank: Pending(0) }` fed through `apply_ops_to_mutation`
-/// resolves both pending refs end-to-end and populates the tank id map
-/// alongside `removed_tanks`.
-#[test]
-fn test_wire_add_remove_tank_with_pending_refs() {
-    use factory_core::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
-    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
-    use factory_core::world::{FluidNodeIdRef, FluidTankIdRef, Segment};
-
-    let mut segment = Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    );
-
-    let ops = vec![
-        MutationOp::AddFluidNode,
-        MutationOp::AddTank {
-            node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0)),
-            capacity: 1_000,
-        },
-        MutationOp::RemoveTank {
-            tank: FluidTankIdRef::Pending(PendingFluidTankId::from_position_for_tests(0)),
-        },
-    ];
-
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_tank = commit
-        .fluid_tank(PendingFluidTankId::from_position_for_tests(0))
-        .expect("AddTank populates added_fluid_tanks");
-    let (removed_id, removed_cap) = commit
-        .removed_tanks
-        .first()
-        .copied()
-        .expect("RemoveTank populates removed_tanks");
-    assert_eq!(removed_id, real_tank);
-    assert_eq!(removed_cap, 1_000);
-}
-
 /// Wire-ingress ABA: a stale `FluidTankIdRef::External { generation: 0 }`
 /// claim on a slot that was freed and reallocated (slot alive, current
 /// generation = 1) must be rejected as
@@ -3407,164 +3046,6 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     }
 }
 
-/// Builder cascade: when an in-batch `AddTank` fails (e.g., points at a
-/// non-existent fluid node), a downstream `RemoveTank { Pending(p) }`
-/// referencing it surfaces as `FailureKind::DependencyFailed` with the
-/// new `MutationError::FluidTankDependencyFailed { pending }` instead
-/// of silently returning `Ok(())` from `apply_tank_removal`. Mirror of
-/// the factory / belt cascade story for the fluid-tank kind.
-///
-/// Pre-fix: the AddTank failure was Direct (correct) but the downstream
-/// RemoveTank silently skipped — clients saw no failure for the second
-/// op even though it was meaningless.
-#[test]
-fn test_tank_remove_cascades_on_failed_add_in_same_batch() {
-    use factory_core::world::mutation::{
-        BuilderFluidNodeRef, BuilderFluidTankRef, MutationError, PendingFluidTankId,
-    };
-    use factory_types::FluidNodeId;
-
-    let mut segment = empty_segment();
-    let mut mutation = segment.begin_mutation();
-    // Force the AddTank to fail: target a fluid-node id that doesn't
-    // exist in the segment. `apply_tank_add` returns Err with
-    // `FluidNodeOperationFailed { source: NodeNotFound(_) }`, marking
-    // the pending tank as failed.
-    let bogus_node = BuilderFluidNodeRef::Existing(FluidNodeId(999));
-    let pending_tank = mutation.add_tank(bogus_node, 1_000);
-    // Downstream removal references the failed pending tank — must
-    // surface as DependencyFailed.
-    mutation.remove_tank(BuilderFluidTankRef::Pending(pending_tank));
-    let failures = mutation
-        .commit_default()
-        .expect_err("commit should fail with at least one entry");
-
-    // Expect exactly two failures: AddTank (Direct) + RemoveTank
-    // (DependencyFailed).
-    assert_eq!(failures.failures.len(), 2, "{:?}", failures.failures);
-    let add_failure = failures
-        .failures
-        .iter()
-        .find(|(_, f)| f.kind == FailureKind::Direct)
-        .expect("AddTank produces a Direct failure");
-    assert!(
-        matches!(
-            &add_failure.1.error,
-            MutationError::FluidNodeOperationFailed { .. }
-        ),
-        "AddTank's direct failure must surface the underlying NodeNotFound, got {:?}",
-        add_failure.1.error,
-    );
-    let dep_failure = failures
-        .failures
-        .iter()
-        .find(|(_, f)| f.kind == FailureKind::DependencyFailed)
-        .expect("RemoveTank cascades as DependencyFailed");
-    match &dep_failure.1.error {
-        MutationError::FluidTankDependencyFailed { pending } => {
-            assert_eq!(*pending, PendingFluidTankId::from_position_for_tests(0));
-        }
-        other => panic!("expected FluidTankDependencyFailed, got {:?}", other),
-    }
-}
-
-/// Builder path: full passive-fluid-source lifecycle (add → attach → detach
-/// → remove) in a single atomic batch. Exercises pending-ref resolution
-/// for both the new fluid-source id map AND the attach/detach flow's
-/// rate accounting.
-#[test]
-fn test_passive_fluid_source_lifecycle_in_one_batch() {
-    use factory_core::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
-
-    let mut segment = empty_segment();
-    let mut mutation = segment.begin_mutation();
-    let node = mutation.add_fluid_node();
-    let source = mutation.add_passive_fluid_source(500);
-    mutation.attach_passive_fluid_source(source, node);
-    mutation.detach_passive_fluid_source(source);
-    mutation.remove_passive_fluid_source(source);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    assert_eq!(node, PendingFluidNodeId::from_position_for_tests(0));
-    assert_eq!(
-        source,
-        PendingPassiveFluidSourceId::from_position_for_tests(0)
-    );
-    let real_source = commit
-        .fluid_source(source)
-        .expect("add_passive_fluid_source populates added_fluid_sources");
-    let (removed_id, removed_rate) = commit
-        .removed_fluid_sources
-        .first()
-        .copied()
-        .expect("remove_passive_fluid_source populates removed_fluid_sources");
-    assert_eq!(removed_id, real_source);
-    assert_eq!(removed_rate, 500);
-    // Fresh allocation: generation starts at 0 (second fluid-kind with a
-    // real sidecar captured in CommitResult).
-    assert_eq!(
-        commit
-            .added_fluid_sources
-            .get(source.position_for_tests() as usize)
-            .and_then(|s| s.as_ref())
-            .map(|(_, generation)| *generation),
-        Some(0),
-        "first add_passive_fluid_source on a fresh segment has generation 0",
-    );
-}
-
-/// Wire path: full source lifecycle through `apply_ops_to_mutation` with
-/// `FluidNodeIdRef::Pending` / `PassiveFluidSourceIdRef::Pending` refs
-/// resolving end-to-end.
-#[test]
-fn test_wire_passive_fluid_source_lifecycle_with_pending_refs() {
-    use factory_core::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
-    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
-    use factory_core::world::{FluidNodeIdRef, PassiveFluidSourceIdRef, Segment};
-
-    let mut segment = Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    );
-
-    let pending_node = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0));
-    let pending_source =
-        PassiveFluidSourceIdRef::Pending(PendingPassiveFluidSourceId::from_position_for_tests(0));
-    let ops = vec![
-        MutationOp::AddFluidNode,
-        MutationOp::AddPassiveFluidSource { rate: 750 },
-        MutationOp::AttachPassiveFluidSource {
-            source: pending_source,
-            node: pending_node,
-        },
-        MutationOp::DetachPassiveFluidSource {
-            source: pending_source,
-        },
-        MutationOp::RemovePassiveFluidSource {
-            source: pending_source,
-        },
-    ];
-
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_source = commit
-        .fluid_source(PendingPassiveFluidSourceId::from_position_for_tests(0))
-        .expect("AddPassiveFluidSource populates added_fluid_sources");
-    let (removed_id, removed_rate) = commit
-        .removed_fluid_sources
-        .first()
-        .copied()
-        .expect("RemovePassiveFluidSource populates removed_fluid_sources");
-    assert_eq!(removed_id, real_source);
-    assert_eq!(removed_rate, 750);
-}
-
 /// Wire-ingress ABA, reused-slot path: a stale
 /// `PassiveFluidSourceIdRef::External { generation: 0 }` claim on a slot
 /// that was freed and reallocated (gen 0 → 1) must surface as
@@ -3680,156 +3161,6 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
 // Bundle 4 — factory fluid ports lifecycle coverage
 // =============================================================================
 
-/// Builder path: add a factory with fluid ports + add a fluid node + connect
-/// both input and output + disconnect both, all inside a single atomic
-/// batch via pending refs. Validates intra-batch resolution for
-/// `BuilderFactoryRef::Pending` + `BuilderFluidNodeRef::Pending` and that
-/// the apply helpers populate `fluid_port_connections` /
-/// `fluid_port_disconnections` in op order.
-#[test]
-fn test_factory_fluid_port_lifecycle_in_one_batch() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
-
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let water: FluidType = 1;
-
-    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
-    spec.fluid_inputs = vec![FluidRequirement {
-        fluid_type: water,
-        volume_per_cycle: 100 as CompactFluidVolume,
-        buffer_capacity: 1000 as CompactFluidVolume,
-    }];
-    spec.fluid_outputs = vec![FluidRequirement {
-        fluid_type: water,
-        volume_per_cycle: 100 as CompactFluidVolume,
-        buffer_capacity: 1000 as CompactFluidVolume,
-    }];
-
-    let mut segment = empty_segment();
-    // Batch 1: add factory + node, connect both ports. Disconnects run
-    // before connects in the commit loop (so same-batch "port move"
-    // works), so this batch only queues the forward lifecycle.
-    let mut mutation = segment.begin_mutation();
-    let factory = mutation.add_factory(spec);
-    let node = mutation.add_fluid_node();
-    mutation.connect_fluid_input(factory, 0, node);
-    mutation.connect_fluid_output(factory, 0, node);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    assert_eq!(node, PendingFluidNodeId::from_position_for_tests(0));
-    let real_factory = commit
-        .factory(factory)
-        .expect("pending factory ref must resolve");
-    assert_eq!(
-        commit.fluid_port_connections.len(),
-        2,
-        "two connects should record two results (input + output)"
-    );
-
-    // Batch 2: disconnect both ports via concrete ref. Separate batch so
-    // we don't trip the builder invariant (disconnects-before-connects
-    // inside a single batch would fail if the ports weren't connected
-    // first).
-    let mut mutation = segment.begin_mutation();
-    mutation.disconnect_fluid_input(real_factory, 0);
-    mutation.disconnect_fluid_output(real_factory, 0);
-    let commit = mutation.commit_default().expect("atomic commit");
-    assert_eq!(
-        commit.fluid_port_disconnections.len(),
-        2,
-        "two disconnects should record two results (input + output)"
-    );
-}
-
-/// Wire path: same factory fluid port lifecycle as above, routed through
-/// `apply_ops_to_mutation` with `FactoryIdRef::Pending` + `FluidNodeIdRef::Pending`.
-#[test]
-fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
-    use factory_core::world::mutation::{PendingFactoryId, PendingFluidNodeId};
-    use factory_core::world::wire_ops::{MutationOp, apply_ops_to_mutation};
-    use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Segment};
-    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
-
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let water: FluidType = 1;
-
-    let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
-    spec.fluid_inputs = vec![FluidRequirement {
-        fluid_type: water,
-        volume_per_cycle: 100 as CompactFluidVolume,
-        buffer_capacity: 1000 as CompactFluidVolume,
-    }];
-    spec.fluid_outputs = vec![FluidRequirement {
-        fluid_type: water,
-        volume_per_cycle: 100 as CompactFluidVolume,
-        buffer_capacity: 1000 as CompactFluidVolume,
-    }];
-
-    let mut segment = Segment::new(
-        vec![],
-        Default::default(),
-        Default::default(),
-        vec![],
-        Default::default(),
-        vec![],
-    );
-
-    let pending_factory = FactoryIdRef::Pending(PendingFactoryId::from_position_for_tests(0));
-    let pending_node = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0));
-
-    // Batch 1: add + forward connect.
-    let forward_ops = vec![
-        MutationOp::AddFactory { spec: spec.clone() },
-        MutationOp::AddFluidNode,
-        MutationOp::ConnectFluidInput {
-            factory: pending_factory,
-            port: 0,
-            node: pending_node,
-        },
-        MutationOp::ConnectFluidOutput {
-            factory: pending_factory,
-            port: 0,
-            node: pending_node,
-        },
-    ];
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &forward_ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-
-    let real_factory = commit
-        .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("AddFactory populates added_factories");
-    assert_eq!(
-        commit.fluid_port_connections.len(),
-        2,
-        "wire-path connects produce two results"
-    );
-
-    // Batch 2: disconnect via concrete refs. Separate batch so
-    // disconnects-before-connects ordering doesn't fail on unconnected
-    // ports queued in the same batch as their connect.
-    let factory_ref = FactoryIdRef::existing(real_factory, 0);
-    let disconnect_ops = vec![
-        MutationOp::DisconnectFluidInput {
-            factory: factory_ref,
-            port: 0,
-        },
-        MutationOp::DisconnectFluidOutput {
-            factory: factory_ref,
-            port: 0,
-        },
-    ];
-    let mut mutation = segment.begin_mutation();
-    apply_ops_to_mutation(&mut mutation, &disconnect_ops);
-    let commit = mutation.commit_default().expect("atomic commit");
-    assert_eq!(
-        commit.fluid_port_disconnections.len(),
-        2,
-        "wire-path disconnects produce two results"
-    );
-}
-
 /// Shim-boundary port-index narrowing guard: the four
 /// `Universe::{connect,disconnect}_fluid_{input,output}` shims accept
 /// `input_index: usize` but the downstream builder/wire types use `u8`
@@ -3872,7 +3203,9 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
         })
         .unwrap()
         .unwrap()
-        .factory(factory_core::world::mutation::PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .map(|id| factory_types::FactoryRef::new(seg_id, id))
         .expect("factory was added");
     let (junction, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -3898,96 +3231,6 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
             "disconnect must reject out-of-range port index, got {:?}",
             result,
         );
-    }
-}
-
-/// Wire-ingress ABA, reused-slot path: a stale
-/// `FactoryIdRef::External { generation: 0 }` claim on a slot that was
-/// freed and reallocated (gen 0 → 1) must surface as
-/// `WireStaleRefDetail::Mismatch` with `WireRefKind::Factory` via the
-/// shared connect/disconnect validation arm. The `RemoveFactory` /
-/// `SetFactoryRecipe` arm already covers the tombstoned-`NotFound` path,
-/// so a single reused-slot test locks in the new-op coverage.
-#[test]
-fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
-    use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::mutation::PendingFluidNodeId;
-    use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
-    };
-    use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
-    use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
-
-    let water: FluidType = 1;
-    let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
-    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    let mut fluid_spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
-    fluid_spec.fluid_inputs = vec![FluidRequirement {
-        fluid_type: water,
-        volume_per_cycle: 100 as CompactFluidVolume,
-        buffer_capacity: 1000 as CompactFluidVolume,
-    }];
-
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
-
-    // Add, remove, re-add the factory so the slot generation bumps 0 → 1.
-    use factory_core::world::mutation::PendingFactoryId;
-    let factory_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(fluid_spec.clone());
-        })
-        .unwrap()
-        .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("first add populated added_factories");
-    universe
-        .mutate_segment(seg_id, |m| {
-            m.remove_factory(factory_id);
-        })
-        .unwrap()
-        .unwrap();
-    let reused_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(fluid_spec.clone());
-        })
-        .unwrap()
-        .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("reused slot populated added_factories");
-    assert_eq!(reused_id, factory_id, "slot should be reused");
-
-    let ops = vec![MutationOp::ConnectFluidInput {
-        factory: FactoryIdRef::existing(factory_id, 0),
-        port: 0,
-        node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position_for_tests(0)),
-    }];
-
-    let failures = universe.collect_wire_validation_failures(seg_id, &ops);
-    assert_eq!(failures.len(), 1, "stale factory gen must be caught");
-    match &failures[0] {
-        WireValidationError::StaleRef {
-            op_index,
-            kind,
-            error,
-        } => {
-            assert_eq!(*op_index, 0);
-            assert_eq!(*kind, WireRefKind::Factory);
-            assert_eq!(
-                *error,
-                WireStaleRefDetail::Mismatch {
-                    claimed_generation: 0,
-                    current_generation: 1,
-                },
-                "reused factory slot must surface Mismatch with post-bump generation",
-            );
-        }
-        other => panic!("expected StaleRef, got {:?}", other),
     }
 }
 
@@ -4042,7 +3285,6 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
 #[test]
 fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::mutation::PendingFactoryId;
     use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireStaleRefDetail};
     use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
     use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
@@ -4070,7 +3312,9 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .expect("factory added");
     let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
     universe.remove_fluid_node(node_ref).unwrap();
@@ -4104,7 +3348,6 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 fn test_same_batch_fluid_port_move_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::Universe;
-    use factory_core::world::mutation::PendingFactoryId;
     use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
 
     let water: FluidType = 1;
@@ -4130,7 +3373,9 @@ fn test_same_batch_fluid_port_move_succeeds() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .expect("factory added");
     let factory = FactoryRef::new(seg_id, factory_id);
     let (old_node, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -4163,48 +3408,6 @@ fn test_same_batch_fluid_port_move_succeeds() {
     );
 }
 
-/// Best-effort cascade: when an `AddFactory` fails, downstream fluid-port
-/// ops (all four: connect/disconnect × input/output) referencing the
-/// failed pending factory must emit `DependencyFailed`, not silent-skip.
-/// Mirrors the same-shape check for `recipe_ops` / `edge_adds`.
-#[test]
-fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
-    use factory_core::world::mutation::PendingFluidNodeId;
-
-    let bad_cfg = SlotLimitConfigId(99); // unregistered → AddFactory fails
-    let mut segment = empty_segment();
-
-    let mut mutation = segment.begin_mutation();
-    let node = mutation.add_fluid_node();
-    let bad_factory = mutation.add_factory(FactorySpec::simple(vec![], vec![], 10, 0, 0, bad_cfg));
-    // Exercise all four port-op loops. Each must emit DependencyFailed
-    // because the factory pending-add failed upstream.
-    mutation.connect_fluid_input(bad_factory, 0, node);
-    mutation.connect_fluid_output(bad_factory, 0, node);
-    mutation.disconnect_fluid_input(bad_factory, 0);
-    mutation.disconnect_fluid_output(bad_factory, 0);
-    let cf = mutation.commit_default().unwrap_err();
-
-    assert_eq!(node, PendingFluidNodeId::from_position_for_tests(0));
-    // Five failure entries: AddFactory (Direct) + 4 port ops (DepFailed).
-    assert_eq!(cf.failures.len(), 5, "expected one Direct + four DepFailed");
-    let direct_count = cf
-        .failures
-        .iter()
-        .filter(|(_, f)| matches!(f.kind, FailureKind::Direct))
-        .count();
-    let dep_count = cf
-        .failures
-        .iter()
-        .filter(|(_, f)| matches!(f.kind, FailureKind::DependencyFailed))
-        .count();
-    assert_eq!(direct_count, 1, "exactly one Direct failure (AddFactory)");
-    assert_eq!(
-        dep_count, 4,
-        "all four port ops must cascade as DependencyFailed",
-    );
-}
-
 /// Same-batch pair: `DisconnectFluidInput(f) + RemoveFactory(f)` must
 /// succeed under atomic commit. `apply_removal::Factory` cascades a full
 /// fluid-port detach, so if disconnect ran AFTER `removals` the cascade
@@ -4216,7 +3419,6 @@ fn test_best_effort_fluid_port_dep_failed_cascades_from_failed_factory() {
 fn test_same_batch_disconnect_then_remove_factory_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::Universe;
-    use factory_core::world::mutation::PendingFactoryId;
     use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
 
     let water: FluidType = 1;
@@ -4242,7 +3444,9 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .expect("factory added");
     let factory = FactoryRef::new(seg_id, factory_id);
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -4275,7 +3479,6 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
 fn test_disconnect_only_batch_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::Universe;
-    use factory_core::world::mutation::PendingFactoryId;
     use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
 
     let water: FluidType = 1;
@@ -4301,7 +3504,9 @@ fn test_disconnect_only_batch_succeeds() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .expect("factory added");
     let factory = FactoryRef::new(seg_id, factory_id);
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -4330,7 +3535,6 @@ fn test_disconnect_only_batch_succeeds() {
 fn test_mixed_factory_connect_disconnect_batch_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::Universe;
-    use factory_core::world::mutation::PendingFactoryId;
     use factory_types::{CompactFluidVolume, FactoryRef, FluidRequirement, FluidType};
 
     let water: FluidType = 1;
@@ -4356,7 +3560,9 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .map(|id| FactoryRef::new(seg_id, id))
         .expect("factory A added");
     let factory_b = universe
@@ -4365,7 +3571,9 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
         })
         .unwrap()
         .unwrap()
-        .factory(PendingFactoryId::from_position_for_tests(0))
+        .added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .map(|id| FactoryRef::new(seg_id, id))
         .expect("factory B added");
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();

@@ -23,5 +23,3 @@ factory-server = { workspace = true }
 # matching note in factory-client/Cargo.toml.
 parking_lot = { workspace = true }
 
-[dev-dependencies]
-factory-core = { workspace = true, features = ["testing"] }

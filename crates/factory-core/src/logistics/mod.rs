@@ -34,9 +34,12 @@ pub use storage_arrays::StorageArrays;
 
 /// Re-exports of internal types for cross-crate testing.
 ///
-/// These types are implementation details and not part of the stable public API.
-/// Enabled via the `testing` feature or in `#[cfg(test)]` builds.
-#[cfg(any(test, feature = "testing"))]
+/// These types are implementation details and not part of the stable
+/// public API. The module is unconditionally `pub` because the types
+/// inside are already `pub` in their own modules — gating the re-export
+/// behind a feature would have only hidden the convenient grouping, not
+/// the underlying types. Production callers should not import from this
+/// module; consider it advanced/internal use.
 pub mod testing {
     pub use super::belt_endpoints::{BeltEndpoints, SinkEndpoint};
     pub use super::buffer::{InputItemBuffer, OutputItemBuffer};
