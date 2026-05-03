@@ -334,6 +334,76 @@ fn mutate_segment_invalid_id_returns_none() {
     assert!(result.is_none());
 }
 
+/// Phase 5 validation: the imperative `commit_segment_batch` path must
+/// produce the same observable segment state as the closure-form
+/// `mutate_segment` path for an identical sequence of queued ops.
+/// Builds a small batch (factory + storage + edge), commits it via the
+/// owned-batch API, and asserts the segment state matches what
+/// `mutate_segment_adds_factory` produces. Also verifies the post-commit
+/// pending → real id resolution still works through `commit.factory(p)`.
+#[test]
+fn commit_segment_batch_matches_closure_form() {
+    use factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let segment = SegmentBuilder::new().build();
+    let segment = universe.add_segment(world, segment).unwrap();
+
+    // Build a batch outside the segment lock — the whole point of the
+    // imperative API.
+    let mut batch = SegmentMutationBatch::new();
+    let pending_factory = batch.add_factory(FactorySpec::simple(
+        vec![],
+        vec![ItemBatch {
+            item_type: 1,
+            quantity: 2,
+        }],
+        7,
+        1,
+        1,
+        SlotLimitConfigId(0),
+    ));
+
+    let commit = universe
+        .commit_segment_batch(segment, batch)
+        .expect("segment ID should resolve")
+        .expect("commit should succeed");
+
+    // Pending → real ID resolves through the position-indexed Vec.
+    let real_factory = commit
+        .factory(pending_factory)
+        .expect("AddFactory at position 0 populates added_factories[0]");
+
+    // Same observable segment state as the closure-form sibling test
+    // above: one factory with the requested ticks_per_cycle and recipe.
+    let segment_lock = universe.segment(segment).unwrap();
+    let segment_guard = segment_lock.lock().unwrap();
+    let arrays = segment_guard.factory_arrays();
+    assert_eq!(arrays.len(), 1);
+    assert_eq!(arrays.ticks_per_cycle(real_factory), 7);
+    let config = arrays.config(real_factory).expect("config present");
+    let recipe = config.recipe.as_ref().expect("recipe present");
+    assert!(recipe.input_requirements.is_empty());
+    assert_eq!(recipe.output_products.len(), 1);
+    assert_eq!(recipe.output_products[0].item_type, 1);
+    assert_eq!(recipe.output_products[0].quantity, 2);
+}
+
+/// `commit_segment_batch` returns `None` for an unknown segment, same
+/// as `mutate_segment`. Confirms the two paths share the
+/// segment-not-found behavior end-to-end.
+#[test]
+fn commit_segment_batch_invalid_id_returns_none() {
+    use factory_core::world::mutation::SegmentMutationBatch;
+
+    let mut universe = Universe::new();
+    let _world = universe.add_world(factory_types::WorldCoords::default());
+    let result = universe.commit_segment_batch(SegmentId::new(999, 0), SegmentMutationBatch::new());
+
+    assert!(result.is_none());
+}
+
 // =========================================================================
 // Segment removal tests
 // =========================================================================

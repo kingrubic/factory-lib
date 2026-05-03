@@ -151,6 +151,7 @@ pub use factory_core::production::{
 pub use factory_core::utils::DenseMap;
 pub use factory_core::world::mutation::{
     CommitFailures, CommitResult, MutationError, RecipeChangeInfo, SegmentMutation,
+    SegmentMutationBatch,
 };
 pub use factory_core::world::{AddSegmentError, InsertError, SegmentEntityError};
 pub use factory_types::{ResearchContribution, ResearchTypeId};
@@ -1079,7 +1080,43 @@ impl<'a> ClientView<'a> {
         F: FnOnce(&mut SegmentMutation<'_>),
     {
         let result = self.universe.mutate_segment(segment_id, f);
+        self.pump_cache_for_commit(segment_id, &result);
+        result
+    }
 
+    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
+    /// and synchronizes render caches same-frame. Mirrors
+    /// [`Universe::commit_segment_batch`] with the post-commit cache
+    /// pump layered on top — same as [`Self::mutate_segment`] does for
+    /// the closure form.
+    ///
+    /// Even when `batch.is_empty()`, the cache pump still runs: prior
+    /// immediate-op edits in the same frame may have set dirty bits on
+    /// `Segment::cache_tracking` that need to flush before the next
+    /// render. Don't skip the pump on empty batches.
+    ///
+    /// [`SegmentMutationBatch`]: factory_core::world::mutation::SegmentMutationBatch
+    /// [`Universe::commit_segment_batch`]: factory_core::world::Universe::commit_segment_batch
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch(
+        &mut self,
+        segment_id: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        let result = self.universe.commit_segment_batch(segment_id, batch);
+        self.pump_cache_for_commit(segment_id, &result);
+        result
+    }
+
+    /// Shared post-commit cache pump for both [`Self::mutate_segment`]
+    /// and [`Self::commit_segment_batch`]. Walks the segment's
+    /// `CacheTracking` bitmaps so any dirty / removed / buffer-IDs-changed
+    /// signals from the just-applied commit propagate same-frame.
+    fn pump_cache_for_commit(
+        &mut self,
+        segment_id: SegmentId,
+        result: &Option<Result<CommitResult, CommitFailures>>,
+    ) {
         if let Some(inner) = result.as_ref() {
             let commit: &CommitResult = match inner {
                 Ok(r) => r,
@@ -1092,8 +1129,6 @@ impl<'a> ClientView<'a> {
                 commit,
             );
         }
-
-        result
     }
 
     /// Apply cache-effect consequences of a `CommitResult`. Public so the

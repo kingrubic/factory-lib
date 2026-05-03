@@ -29,8 +29,8 @@ pub use mutation::{
     FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError, OperationFailure,
     PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
     PendingFluidTankId, PendingPassiveFluidSourceId, PendingRouterId, PendingStationId,
-    PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
-    StationSpec, StorageIdRef, StorageSpec,
+    PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
+    SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};

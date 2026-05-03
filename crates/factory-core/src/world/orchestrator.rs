@@ -1846,6 +1846,44 @@ impl Universe {
         })
     }
 
+    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
+    /// built outside the segment lock. Mirrors [`mutate_segment`]'s
+    /// commit + side-effect pipeline exactly — both go through
+    /// [`commit_segment_locked`].
+    ///
+    /// Lets callers compose mutations imperatively with `?` propagation
+    /// and helper-function reuse, then submit the whole batch as one
+    /// transaction without holding the segment `Mutex` across user code:
+    ///
+    /// ```ignore
+    /// let mut batch = SegmentMutationBatch::new();
+    /// let f = batch.add_factory(spec);
+    /// let s = batch.add_storage(StorageSpec::new(100, cfg));
+    /// batch.add_edge(PendingEdgeSpec {
+    ///     from: BeltEndpointRef::pending_factory(f, 0),
+    ///     to:   BeltEndpointRef::pending_storage(s),
+    ///     ..
+    /// });
+    /// let commit = universe.commit_segment_batch(seg, batch).unwrap()?;
+    /// let real_factory = commit.factory(f).unwrap();
+    /// ```
+    ///
+    /// Returns [`None`] if `segment` isn't in the universe.
+    ///
+    /// [`mutate_segment`]: Universe::mutate_segment
+    /// [`commit_segment_locked`]: Universe::commit_segment_locked
+    /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch(
+        &mut self,
+        segment: SegmentId,
+        batch: super::mutation::SegmentMutationBatch,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
+        self.commit_segment_locked(segment, |seg, registry| {
+            super::mutation::SegmentMutation::from_batch(seg, batch).commit(registry)
+        })
+    }
+
     /// Locks the segment, runs `f` to produce a [`CommitResult`], releases
     /// the lock, then runs [`apply_commit_side_effects`] for the
     /// world-level bookkeeping (power-node graph membership, power/fluid
