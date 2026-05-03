@@ -2196,6 +2196,26 @@ impl SegmentMutationBatch {
     pub fn is_empty(&self) -> bool {
         self.pending.is_empty()
     }
+
+    /// `true` if every per-kind pending counter is at 0 and no operations
+    /// are queued — i.e. this batch hasn't allocated any pending IDs yet.
+    /// Equivalent to [`is_empty`] in practice (every counter increment is
+    /// paired with a `pending` push), but checks both explicitly for the
+    /// wire-IR pending-position contract enforced by
+    /// [`super::wire_ops::apply_ops_to_batch`].
+    ///
+    /// [`is_empty`]: Self::is_empty
+    pub(crate) fn is_fresh(&self) -> bool {
+        self.pending.is_empty()
+            && self.pending_factory_count == 0
+            && self.pending_storage_count == 0
+            && self.pending_router_count == 0
+            && self.pending_belt_count == 0
+            && self.pending_station_count == 0
+            && self.pending_fluid_node_count == 0
+            && self.pending_fluid_tank_count == 0
+            && self.pending_fluid_source_count == 0
+    }
 }
 
 impl<'a> SegmentMutation<'a> {

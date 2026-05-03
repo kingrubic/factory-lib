@@ -235,18 +235,27 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
 /// owned batch. Used by callers building a wire-IR-driven batch outside
 /// any segment lock.
 ///
-/// **Precondition**: the target batch's per-kind counters must be empty
-/// (or refs in `ops` must have been pre-remapped to match the existing
-/// counter offsets). Wire `Pending(N)` refs resolve by per-kind position
-/// against the counters this function increments, so any prior `add_*`
-/// calls on the batch shift those positions and break resolution. Every
-/// production caller satisfies this by routing through a fresh
-/// `SegmentMutation` via [`Universe::mutate_segment`] or through a
-/// freshly-constructed `SegmentMutationBatch`.
+/// **Precondition**: the target batch must be fresh on entry (no queued
+/// ops, all per-kind counters at 0). Wire `Pending(N)` refs resolve by
+/// per-kind counter offset, so any prior `add_*` calls on the batch
+/// shift every subsequent wire ref's resolution. Debug builds enforce
+/// this with a `debug_assert!`; release builds would silently
+/// misresolve. Every production caller satisfies the precondition by
+/// routing through a fresh `SegmentMutation` via
+/// [`Universe::mutate_segment`] or through a freshly-constructed
+/// `SegmentMutationBatch`.
 pub fn apply_ops_to_batch(
     m: &mut crate::world::mutation::SegmentMutationBatch,
     ops: &[MutationOp],
 ) {
+    debug_assert!(
+        m.is_fresh(),
+        "apply_ops_to_batch requires a fresh batch: wire Pending(N) refs \
+         resolve by per-kind counter offset, so any prior add_* on this \
+         batch shifts every subsequent wire ref's resolution. Build a \
+         fresh SegmentMutationBatch (or use the closure form via \
+         Universe::mutate_segment) before applying wire ops."
+    );
     for op in ops {
         match op {
             MutationOp::AddFactory { spec } => {
