@@ -53,8 +53,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::logistics::{MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack};
+use factory_core::production::FactoryBufferPort;
 use factory_protocol::ScheduledMutationHandle;
-use factory_types::StorageId;
+use factory_types::{FactoryId, StorageId};
+
+use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 
 /// Default per-`OverlayService` cap on in-flight prediction entries.
 /// Submitting a request that would push the queue past this cap returns
@@ -77,12 +80,16 @@ pub struct RequestKey {
 
 /// Display domain a prediction touches. The per-domain index lets the
 /// resolver enumerate prior overlay entries against the same view
-/// without walking the full queue. PR3 only ships the storage variant;
-/// later PRs add `FactoryItemBuffer` and `StationSlot` per their op
-/// families.
+/// without walking the full queue. PR5 adds `FactoryItemBuffer`
+/// (per-port — two ops on the same factory but different ports touch
+/// disjoint state and don't compose). PR6 will add `StationSlot`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
     Storage(StorageId),
+    /// One factory connection-buffer port. Push and pull on the same
+    /// `(factory, port)` chain; ops on different ports of the same
+    /// factory don't.
+    FactoryItemBuffer(FactoryId, FactoryBufferPort),
 }
 
 /// Predicted return value for an overlayable op. Mirrors the
@@ -99,6 +106,8 @@ pub enum OpPrediction {
     StorageMoveStack(PredictedStorageMoveStack),
     StorageSplitStack(PredictedStorageSplitStack),
     StoragePushStacks(PredictedStoragePushStacks),
+    FactoryBufferPush(PredictedFactoryBufferPush),
+    FactoryBufferPull(PredictedFactoryBufferPull),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -134,6 +143,22 @@ pub enum PredictedStorageSplitStack {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PredictedStoragePushStacks {
     Predicted(Vec<Stack>),
+    Unobserved,
+}
+
+/// Predicted leftover (un-accepted) item count for a
+/// `factory_buffer_push`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedFactoryBufferPush {
+    Predicted(u16),
+    Unobserved,
+}
+
+/// Predicted pulled stack for a `factory_buffer_pull` (or `None` for
+/// an empty buffer).
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedFactoryBufferPull {
+    Predicted(Option<Stack>),
     Unobserved,
 }
 
@@ -179,6 +204,16 @@ pub enum PendingOpInputs {
     StoragePushStacks {
         storage_id: StorageId,
         stacks: Vec<Stack>,
+    },
+    FactoryBufferPush {
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        stack: Stack,
+    },
+    FactoryBufferPull {
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        count: u16,
     },
 }
 
@@ -468,6 +503,10 @@ fn replay_into_temp_storage(
         PendingOpInputs::StoragePushStacks { stacks, .. } => {
             let _ = temp.push_stacks(stacks, config);
         }
+        // Non-storage priors (FactoryBuffer*) shouldn't appear on a
+        // Storage-keyed prior list — the per-domain index is the source
+        // of truth. Tolerate by leaving the temp untouched.
+        PendingOpInputs::FactoryBufferPush { .. } | PendingOpInputs::FactoryBufferPull { .. } => {}
     }
 }
 
@@ -560,4 +599,121 @@ pub fn predict_storage_push_stacks(
     let mut temp = build_replayed_temp_storage(cached, priors, registry);
     let config = registry.get(temp.slot_limit_config_id());
     temp.push_stacks(stacks, config)
+}
+
+// =============================================================================
+// Factory connection-buffer item ops (push + pull)
+// =============================================================================
+//
+// PR5 — value-resolver follows the same pattern as PR4's storage ops:
+// build a temp `InputItemBuffer` from the cached `BufferSlotInfo`
+// (`InputItemBuffer::from_observed_buffer_state`), replay any prior
+// overlay entries against the same `(factory, port)` domain, then run
+// the new op's `inc_item_count` / `dec_item_count` against the temp.
+// `InputItemBuffer` and `OutputItemBuffer` share `ItemBufferState`
+// arithmetic, so we always build the temp as `InputItemBuffer`
+// regardless of port direction — see
+// `InputItemBuffer::from_observed_buffer_state` doc.
+
+use factory_core::logistics::buffer::{BufferSlotInfo, InputItemBuffer};
+
+/// Replay a prior in-flight pending op against a temp
+/// `InputItemBuffer` so the next prediction sees the post-replay state.
+/// Match on `op_inputs` and call the corresponding `inc_item_count` /
+/// `dec_item_count`; discard the return (the prior already captured it
+/// as `predicted`).
+///
+/// `Unobserved` priors are skipped — same reasoning as the storage
+/// resolver: we couldn't predict their effect at submit time, so we
+/// can't replay either.
+fn replay_into_temp_factory_buffer(
+    temp: &mut InputItemBuffer,
+    prior: &PendingOp,
+    registry: &SlotLimitConfigRegistry,
+) {
+    let was_unobserved = matches!(
+        prior.predicted,
+        OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Unobserved)
+            | OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Unobserved)
+    );
+    if was_unobserved {
+        return;
+    }
+    let config = registry.get(temp.slot_limit_config_id());
+    match &prior.op_inputs {
+        PendingOpInputs::FactoryBufferPush { stack, .. } => {
+            let _ = temp.inc_item_count(stack.item_type, stack.item_count, config);
+        }
+        PendingOpInputs::FactoryBufferPull { count, .. } => {
+            let _ = temp.dec_item_count(*count);
+        }
+        // The other PendingOpInputs variants only touch storage domains —
+        // they should never appear on a FactoryItemBuffer-keyed prior,
+        // but the per-domain index is the source of truth here so we
+        // tolerate a mismatch by leaving the temp untouched.
+        _ => {}
+    }
+}
+
+/// Build a temp `InputItemBuffer` from the cached `BufferSlotInfo` and
+/// replay every prior in-flight overlay entry that touches the same
+/// `(factory, port)` domain. Returns the post-replay temp ready for
+/// the new op's `inc_item_count` / `dec_item_count` to run against.
+fn build_replayed_temp_factory_buffer(
+    cached: &BufferSlotInfo,
+    priors: &[&PendingOp],
+    registry: &SlotLimitConfigRegistry,
+) -> InputItemBuffer {
+    let mut temp = InputItemBuffer::from_observed_buffer_state(cached);
+    for prior in priors {
+        replay_into_temp_factory_buffer(&mut temp, prior, registry);
+    }
+    temp
+}
+
+/// Predict `factory_buffer_push` against the cached buffer slot plus
+/// priors. Returns the leftover (un-accepted) item count.
+pub fn predict_factory_buffer_push(
+    cached: &BufferSlotInfo,
+    priors: &[&PendingOp],
+    stack: Stack,
+    registry: &SlotLimitConfigRegistry,
+) -> u16 {
+    let mut temp = build_replayed_temp_factory_buffer(cached, priors, registry);
+    let config = registry.get(temp.slot_limit_config_id());
+    temp.inc_item_count(stack.item_type, stack.item_count, config)
+}
+
+/// Predict `factory_buffer_pull` against the cached buffer slot plus
+/// priors. Returns `Some(stack)` if items were pulled, `None` for an
+/// empty buffer (or `count == 0`).
+pub fn predict_factory_buffer_pull(
+    cached: &BufferSlotInfo,
+    priors: &[&PendingOp],
+    count: u16,
+    registry: &SlotLimitConfigRegistry,
+) -> Option<Stack> {
+    let mut temp = build_replayed_temp_factory_buffer(cached, priors, registry);
+    let item_type = temp.current_item_type()?;
+    let leftover = temp.dec_item_count(count);
+    let pulled = count - leftover;
+    if pulled == 0 {
+        return None;
+    }
+    Some(Stack::new(item_type, pulled))
+}
+
+/// Looks up the `BufferSlotInfo` for a `(factory, port)` view inside
+/// the cache entry. Returns `None` if the port index is out of range
+/// for the cached factory's buffer arrays. `pub(crate)` so the
+/// world-mutations module can call it without re-implementing the
+/// port-resolution match.
+pub(crate) fn buffer_slot_info_for(
+    cached: &FactoryBufferStateCacheEntry,
+    port: FactoryBufferPort,
+) -> Option<&BufferSlotInfo> {
+    match port {
+        FactoryBufferPort::Input(idx) => cached.inputs().get(idx),
+        FactoryBufferPort::Output(idx) => cached.outputs().get(idx),
+    }
 }

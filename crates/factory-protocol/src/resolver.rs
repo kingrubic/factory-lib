@@ -173,7 +173,9 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::ResizeFactoryBuffers { factory, .. }
             | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
             | MutationOp::DisconnectFluidInput { factory, .. }
-            | MutationOp::DisconnectFluidOutput { factory, .. } => push_factory(factory, out),
+            | MutationOp::DisconnectFluidOutput { factory, .. }
+            | MutationOp::FactoryBufferPush { factory, .. }
+            | MutationOp::FactoryBufferPull { factory, .. } => push_factory(factory, out),
             MutationOp::RemoveStorage { storage, .. }
             | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
             | MutationOp::StoragePull { storage, .. }
@@ -278,7 +280,9 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::ResizeFactoryBuffers { factory, .. }
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. } => is_cb_factory(factory),
+        | MutationOp::DisconnectFluidOutput { factory, .. }
+        | MutationOp::FactoryBufferPush { factory, .. }
+        | MutationOp::FactoryBufferPull { factory, .. } => is_cb_factory(factory),
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
         | MutationOp::StoragePull { storage, .. }
@@ -408,7 +412,9 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | MutationOp::ResizeFactoryBuffers { factory, .. }
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. } => {
+        | MutationOp::DisconnectFluidOutput { factory, .. }
+        | MutationOp::FactoryBufferPush { factory, .. }
+        | MutationOp::FactoryBufferPull { factory, .. } => {
             rewrite_ref!(
                 factory,
                 WireRefKind::Factory,

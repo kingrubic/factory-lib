@@ -1,19 +1,70 @@
 //! Integration tests for external factory buffer push/pull API.
 //!
-//! Tests the `factory_buffer_push` and `factory_buffer_pull` methods
+//! Tests the queued `factory_buffer_push` / `factory_buffer_pull` ops
 //! that allow players to manually feed items into factory input buffers
-//! and take completed items from output buffers.
+//! and take completed items from output buffers. Routed through
+//! `SegmentMutationBatch` + `commit_segment_batch` per the queued
+//! mutation pipeline (see `.tmp/plan_overlay_implementation.md`).
 
 use super::super::common::run_checked;
 use factory_core::logistics::{SlotLimitConfig, Stack};
 use factory_core::production::FactoryBufferPort;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_types::{FactoryId, FactoryRef, ItemType};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
 const CYCLE_TICKS: u16 = 5;
+
+/// Test helper: queue + commit a single `factory_buffer_push`. Returns
+/// `Some(leftover)` from `OpResult::FactoryBufferPush`, or `None` if
+/// the op was silently skipped (invalid factory id / out-of-range port
+/// / stack-typed buffer). Mirrors the dropped immediate
+/// `Universe::factory_buffer_push`'s `Result<u16, SegmentEntityError>`
+/// return — tests that previously asserted `.is_err()` now assert
+/// `.is_none()`.
+fn factory_buffer_push_via_queue(
+    universe: &mut Universe,
+    factory: FactoryRef,
+    port: FactoryBufferPort,
+    stack: Stack,
+) -> Option<u16> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.factory_buffer_push(factory.local, port, stack);
+    let commit = universe
+        .commit_segment_batch(factory.segment, batch)
+        .expect("segment exists")
+        .expect("factory_buffer_push should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::FactoryBufferPush(leftover)) => Some(leftover),
+        None => None,
+        other => panic!("expected OpResult::FactoryBufferPush, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `factory_buffer_pull`. Returns
+/// `Some(Option<Stack>)` per `OpResult::FactoryBufferPull`, or `None`
+/// if the op was silently skipped.
+fn factory_buffer_pull_via_queue(
+    universe: &mut Universe,
+    factory: FactoryRef,
+    port: FactoryBufferPort,
+    count: u16,
+) -> Option<Option<Stack>> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.factory_buffer_pull(factory.local, port, count);
+    let commit = universe
+        .commit_segment_batch(factory.segment, batch)
+        .expect("segment exists")
+        .expect("factory_buffer_pull should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::FactoryBufferPull(stack)) => Some(stack),
+        None => None,
+        other => panic!("expected OpResult::FactoryBufferPull, got {other:?}"),
+    }
+}
 
 /// Helper: creates a universe with a processor factory (ITEM_A → ITEM_B)
 /// and returns (universe, segment_id, factory_ref).
@@ -39,15 +90,15 @@ fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
 
 #[test]
 fn push_to_input_buffer_accepted() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 2),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 2),
+    )
+    .unwrap();
     assert_eq!(leftover, 0, "all items should be accepted");
 
     // Verify buffer contents
@@ -58,16 +109,16 @@ fn push_to_input_buffer_accepted() {
 
 #[test]
 fn push_wrong_type_rejected_by_filter() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
     // Push ITEM_B into a buffer filtered for ITEM_A
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_B, 5),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_B, 5),
+    )
+    .unwrap();
     assert_eq!(leftover, 5, "all items should be rejected by filter");
 
     // Buffer should remain empty
@@ -77,18 +128,18 @@ fn push_wrong_type_rejected_by_filter() {
 
 #[test]
 fn push_respects_capacity() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
     let info = universe.factory_buffer_info(factory_ref).unwrap();
     let capacity = info.inputs[0].capacity;
 
     // Push more than capacity
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, capacity + 5),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, capacity + 5),
+    )
+    .unwrap();
     assert_eq!(leftover, 5, "5 items should overflow");
 
     let info = universe.factory_buffer_info(factory_ref).unwrap();
@@ -97,15 +148,15 @@ fn push_respects_capacity() {
 
 #[test]
 fn push_to_output_buffer_accepted() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Output(0),
-            Stack::new(ITEM_B, 3),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Output(0),
+        Stack::new(ITEM_B, 3),
+    )
+    .unwrap();
     assert_eq!(leftover, 0);
 
     let info = universe.factory_buffer_info(factory_ref).unwrap();
@@ -118,32 +169,32 @@ fn push_to_output_buffer_accepted() {
 
 #[test]
 fn pull_from_empty_buffer_returns_none() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
-    let result = universe
-        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 5)
-        .unwrap();
+    let result =
+        factory_buffer_pull_via_queue(&mut universe, factory_ref, FactoryBufferPort::Input(0), 5)
+            .unwrap();
     assert_eq!(result, None, "pulling from empty buffer should return None");
 }
 
 #[test]
 fn pull_from_buffer_with_items() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
     // Push items first
-    universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 8),
-        )
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 8),
+    )
+    .unwrap();
 
     // Pull some
-    let result = universe
-        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 3)
-        .unwrap()
-        .unwrap();
+    let result =
+        factory_buffer_pull_via_queue(&mut universe, factory_ref, FactoryBufferPort::Input(0), 3)
+            .unwrap()
+            .unwrap();
     assert_eq!(result.item_type, ITEM_A);
     assert_eq!(result.item_count, 3);
 
@@ -154,21 +205,21 @@ fn pull_from_buffer_with_items() {
 
 #[test]
 fn pull_more_than_available() {
-    let (universe, _, factory_ref) = setup_processor();
+    let (mut universe, _, factory_ref) = setup_processor();
 
-    universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 3),
-        )
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 3),
+    )
+    .unwrap();
 
     // Pull more than available
-    let result = universe
-        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 10)
-        .unwrap()
-        .unwrap();
+    let result =
+        factory_buffer_pull_via_queue(&mut universe, factory_ref, FactoryBufferPort::Input(0), 10)
+            .unwrap()
+            .unwrap();
     assert_eq!(result.item_type, ITEM_A);
     assert_eq!(result.item_count, 3, "should only get what's available");
 
@@ -186,13 +237,13 @@ fn push_wakes_factory_to_start_cycle() {
     let (mut universe, segment_id, factory_ref) = setup_processor();
 
     // Push enough items to satisfy the recipe (needs 2 of ITEM_A)
-    universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 2),
-        )
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 2),
+    )
+    .unwrap();
 
     // Run enough ticks for the factory to complete a cycle
     run_checked(&mut universe, segment_id, u32::from(CYCLE_TICKS) + 2);
@@ -212,13 +263,13 @@ fn pull_from_output_wakes_factory_to_resume() {
     let output_capacity = info.outputs[0].capacity;
 
     // Fill input buffer with many items
-    universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, output_capacity * 2),
-        )
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, output_capacity * 2),
+    )
+    .unwrap();
 
     // Run enough ticks to fill the output buffer completely
     run_checked(
@@ -233,22 +284,22 @@ fn pull_from_output_wakes_factory_to_resume() {
     assert!(output_count_before > 0, "output should have items");
 
     // Pull all items from output
-    universe
-        .factory_buffer_pull(
-            factory_ref,
-            FactoryBufferPort::Output(0),
-            output_count_before,
-        )
-        .unwrap();
+    factory_buffer_pull_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Output(0),
+        output_count_before,
+    )
+    .unwrap();
 
     // Replenish input so the factory can produce again
-    universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 2),
-        )
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 2),
+    )
+    .unwrap();
 
     // Run more ticks — factory should resume producing
     run_checked(&mut universe, segment_id, u32::from(CYCLE_TICKS) + 2);
@@ -265,40 +316,49 @@ fn pull_from_output_wakes_factory_to_resume() {
 // =========================================================================
 
 #[test]
-fn push_with_wrong_factory_ref_returns_err() {
-    let (universe, segment_id, _) = setup_processor();
+fn push_with_wrong_factory_id_silently_skipped() {
+    // The dropped immediate `Universe::factory_buffer_push` returned
+    // `Err(EntityNotFound)` for an unknown factory id. The queued path
+    // silently skips ops on missing factories — `op_results[i]` stays
+    // `None`. Same intent ("wrong id never lands"), different surface.
+    let (mut universe, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
-    let result = universe.factory_buffer_push(
+    let result = factory_buffer_push_via_queue(
+        &mut universe,
         bogus_factory,
         FactoryBufferPort::Input(0),
         Stack::new(ITEM_A, 1),
     );
-    assert!(result.is_err());
+    assert!(result.is_none(), "bogus factory id should silently skip");
 }
 
 #[test]
-fn pull_with_wrong_factory_ref_returns_err() {
-    let (universe, segment_id, _) = setup_processor();
+fn pull_with_wrong_factory_id_silently_skipped() {
+    let (mut universe, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
-    let result = universe.factory_buffer_pull(bogus_factory, FactoryBufferPort::Input(0), 1);
-    assert!(result.is_err());
+    let result =
+        factory_buffer_pull_via_queue(&mut universe, bogus_factory, FactoryBufferPort::Input(0), 1);
+    assert!(result.is_none(), "bogus factory id should silently skip");
 }
 
 #[test]
-fn push_out_of_range_port_returns_err() {
-    let (universe, _, factory_ref) = setup_processor();
+fn push_out_of_range_port_silently_skipped() {
+    let (mut universe, _, factory_ref) = setup_processor();
 
-    // Factory has 1 input buffer (index 0), so index 5 is out of range
-    let result = universe.factory_buffer_push(
+    // Factory has 1 input buffer (index 0), so index 5 is out of range.
+    // The queued path silently skips when `resolve_buffer_port` returns
+    // `None` — symmetric with the bogus-factory case above.
+    let result = factory_buffer_push_via_queue(
+        &mut universe,
         factory_ref,
         FactoryBufferPort::Input(5),
         Stack::new(ITEM_A, 1),
     );
     assert!(
-        result.is_err(),
-        "should return Err for out-of-range port index"
+        result.is_none(),
+        "out-of-range port should silently skip (op_results[i] = None)"
     );
 }
 
@@ -311,13 +371,13 @@ fn remove_handfed_factory_returns_unconsumed_items() {
     let (mut universe, segment_id, factory_ref) = setup_processor();
 
     // Hand-feed 6 items into the input buffer (recipe needs 2 per cycle)
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 6),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 6),
+    )
+    .unwrap();
     assert_eq!(leftover, 0);
 
     // Don't run any ticks — factory hasn't started a cycle, all items are unconsumed
@@ -342,13 +402,13 @@ fn remove_handfed_factory_mid_production_returns_remaining_items() {
     let (mut universe, segment_id, factory_ref) = setup_processor();
 
     // Hand-feed 10 items (recipe consumes 2 per 5-tick cycle)
-    let leftover = universe
-        .factory_buffer_push(
-            factory_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(ITEM_A, 10),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut universe,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(ITEM_A, 10),
+    )
+    .unwrap();
     assert_eq!(leftover, 0);
 
     // Run enough ticks for at least one cycle to complete

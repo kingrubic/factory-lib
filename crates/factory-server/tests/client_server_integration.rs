@@ -3369,3 +3369,559 @@ mod overlay_pr4 {
         );
     }
 }
+
+// =============================================================================
+// PR5 — overlay coverage for the 2 factory connection-buffer item ops
+// (`factory_buffer_push`, `factory_buffer_pull`). Mirrors overlay_pr4's
+// shape: round-trip per op, in-batch composition, in-batch mixed-kind
+// across bins (storage_item_ops vs factory_buffer_item_ops), unobserved
+// factory, 2-client mismatch on a near-full output buffer, determinism
+// with a mixed factory-buffer + storage workload.
+// =============================================================================
+
+mod overlay_pr5 {
+    use super::*;
+    use factory_client::FactoryBufferPort;
+    use factory_client::overlay::{
+        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
+        PredictedStorageSetSlot,
+    };
+    use factory_core::logistics::Stack;
+    use factory_core::world::{FactoryIdRef, StorageIdRef};
+    use factory_types::{FactoryId, ItemType, WorldId};
+
+    const ITEM_X: ItemType = 7;
+    const WORLD: WorldId = WorldId(0);
+
+    /// Build a harness with a single processor factory (ITEM_X →
+    /// ITEM_X) and a chest. Both sides (server + each client) must
+    /// build identical segments — the lockstep contract requires byte-
+    /// equal world state across participants.
+    fn build_harness_with_factory(num_clients: usize) -> TestHarness {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
+
+        let segment_builder = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
+                    .with_slot_limit_config(cfg),
+            )
+            .storage(100, cfg);
+        let segment = segment_builder.build_for_world(&universe, world);
+        let segment_id = universe.add_segment(world, segment).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+
+        let mut clients = Vec::new();
+        for i in 0..num_clients {
+            let handle = ClientHandle(i as u64 + 1);
+            server.process(ServerInput::AssignClient {
+                client: handle,
+                worlds: vec![WorldId(0)],
+            });
+
+            let mut client = NetworkedClient::new_standalone();
+            client.add_slot_limit_config(SlotLimitConfig::new(100));
+            client.set_client_id(factory_protocol::ClientId(handle.0));
+            let client_seg = SegmentBuilder::new()
+                .factory(
+                    FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
+                        .with_slot_limit_config(cfg),
+                )
+                .storage(100, cfg)
+                .build_for_world(client.universe(), WORLD);
+            client
+                .world_mut(WORLD)
+                .unwrap()
+                .insert_segment(segment_id, client_seg)
+                .unwrap();
+            clients.push((handle, client));
+        }
+
+        TestHarness {
+            server,
+            clients,
+            segment_id,
+            cfg,
+            next_request_id: 0,
+        }
+    }
+
+    /// The factory ID added by `build_harness_with_factory` is always
+    /// FactoryId(0) on the first add (segment is otherwise empty of
+    /// factories). Generation 0 — never removed in these tests.
+    fn factory_ref_external() -> FactoryIdRef {
+        FactoryIdRef::existing(FactoryId::new(0), 0)
+    }
+
+    /// Storage ID 0 (the chest) at generation 0.
+    fn chest_ref() -> StorageIdRef {
+        StorageIdRef::existing(StorageId::new(0), 0)
+    }
+
+    /// Mark the harness's factory as observed on `client_index`.
+    /// Required before the overlay can predict against the cached
+    /// per-port `BufferSlotInfo`.
+    fn observe_factory(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_factory(segment, FactoryId::new(0));
+    }
+
+    /// Mark the harness's chest as observed (mirrors overlay_pr3's
+    /// helper but local to PR5's harness).
+    fn observe_chest(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_storage(segment, StorageId::new(0));
+    }
+
+    /// Submit a single op through the overlay submission path,
+    /// dispatch the resulting `SendMutationRequest` to the server,
+    /// and return `(request_id, predictions)`.
+    fn submit_one_op(
+        h: &mut TestHarness,
+        client_index: usize,
+        op: MutationOp,
+    ) -> (u64, Vec<Option<OpPrediction>>) {
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[client_index];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(segment, vec![op])
+            .unwrap();
+        let request_id = ack.request_id;
+        let predictions = ack.predictions;
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        (request_id, predictions)
+    }
+
+    /// Run one tick across the harness and collect every client's
+    /// outputs in a single pass. Mirror of overlay_pr3's
+    /// `tick_and_collect_all`.
+    fn tick_and_collect_all(h: &mut TestHarness) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
+        let server_outputs = h.server.force_tick();
+        let client_outputs = h.dispatch_server_outputs(&server_outputs);
+        h.forward_client_acks(&client_outputs);
+        client_outputs
+    }
+
+    fn outputs_for(
+        all: &[(ClientHandle, Vec<ClientOutput>)],
+        target: ClientHandle,
+    ) -> Vec<ClientOutput> {
+        all.iter()
+            .filter(|(h, _)| *h == target)
+            .flat_map(|(_, outs)| outs.iter().cloned())
+            .collect()
+    }
+
+    /// `factory_buffer_push` round-trip: predicted leftover matches
+    /// authoritative; overlay drops; no mismatch.
+    #[test]
+    fn factory_buffer_push_round_trip() {
+        let mut h = build_harness_with_factory(1);
+        observe_factory(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 4),
+            },
+        );
+        // Predicted leftover = 0 (4 fits in a 100-cap input buffer).
+        match &predictions[0] {
+            Some(OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Predicted(
+                leftover,
+            ))) => assert_eq!(*leftover, 0),
+            other => panic!("expected Predicted(0), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "predicted match should not emit mismatch"
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// `factory_buffer_pull` round-trip on an empty buffer: predicted
+    /// `None`, authoritative `None`, no mismatch.
+    #[test]
+    fn factory_buffer_pull_empty_round_trip() {
+        let mut h = build_harness_with_factory(1);
+        observe_factory(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::FactoryBufferPull {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                count: 5,
+            },
+        );
+        assert!(matches!(
+            &predictions[0],
+            Some(OpPrediction::FactoryBufferPull(
+                PredictedFactoryBufferPull::Predicted(None)
+            )),
+        ));
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// In-batch composition: a single `request_segment` with `[push,
+    /// pull]` against the same `(factory, port)` domain. The pull's
+    /// prediction must see the post-push state — so the predicted
+    /// pulled stack equals the count we just pushed (capped at the
+    /// pull's `count`).
+    #[test]
+    fn in_batch_push_then_pull_chains_correctly() {
+        let mut h = build_harness_with_factory(1);
+        observe_factory(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    MutationOp::FactoryBufferPush {
+                        factory: factory_ref_external(),
+                        port: FactoryBufferPort::Input(0),
+                        stack: Stack::new(ITEM_X, 6),
+                    },
+                    MutationOp::FactoryBufferPull {
+                        factory: factory_ref_external(),
+                        port: FactoryBufferPort::Input(0),
+                        count: 4,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Push leftover 0; pull sees post-push state of 6 items, so
+        // pulls 4 of ITEM_X.
+        assert!(matches!(
+            &ack.predictions[0],
+            Some(OpPrediction::FactoryBufferPush(
+                PredictedFactoryBufferPush::Predicted(0)
+            )),
+        ));
+        match &ack.predictions[1] {
+            Some(OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Predicted(Some(
+                s,
+            )))) => {
+                assert_eq!(s.item_type, ITEM_X);
+                assert_eq!(s.item_count, 4);
+            }
+            other => panic!("expected Predicted(Some(ITEM_X(4))), got {other:?}"),
+        }
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "in-batch push-then-pull predictions must match authoritative"
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// In-batch mixed-kind across bins: storage_item_ops bin (kind=0)
+    /// applies before factory_buffer_item_ops bin (kind=1). The two
+    /// bins touch disjoint domains, so the predictions don't compose;
+    /// they simply must each match their authoritative apply result
+    /// after both bins land in the same tick.
+    #[test]
+    fn in_batch_mixed_kinds_across_bins_match_authoritative() {
+        let mut h = build_harness_with_factory(1);
+        observe_factory(&mut h, 0);
+        observe_chest(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    // Bin: storage_item_ops (kind=0). Sets ITEM_X(20)
+                    // at the empty chest's slot 0 — predicted None.
+                    MutationOp::StorageSetSlot {
+                        storage: chest_ref(),
+                        index: 0,
+                        stack: Stack::new(ITEM_X, 20),
+                    },
+                    // Bin: factory_buffer_item_ops (kind=1). Push
+                    // ITEM_X(3) into the factory's input port —
+                    // predicted leftover 0.
+                    MutationOp::FactoryBufferPush {
+                        factory: factory_ref_external(),
+                        port: FactoryBufferPort::Input(0),
+                        stack: Stack::new(ITEM_X, 3),
+                    },
+                ],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            &ack.predictions[0],
+            Some(OpPrediction::StorageSetSlot(
+                PredictedStorageSetSlot::Predicted(None)
+            )),
+        ));
+        assert!(matches!(
+            &ack.predictions[1],
+            Some(OpPrediction::FactoryBufferPush(
+                PredictedFactoryBufferPush::Predicted(0)
+            )),
+        ));
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "mixed-bin predictions must each match their bin's apply",
+        );
+    }
+
+    /// Unobserved factory — request still ships, but the prediction
+    /// surfaces as `Unobserved`. Authoritative apply lands and the
+    /// reconciler treats `Unobserved` as "never matches" (mirrors
+    /// PR3's `unobserved_storage_predicts_unobserved_request_still_ships`),
+    /// so a `PendingResultMismatch` fires once.
+    #[test]
+    fn unobserved_factory_predicts_unobserved_request_still_ships() {
+        let mut h = build_harness_with_factory(1);
+        // No observe_factory call.
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 4),
+            },
+        );
+        assert!(matches!(
+            &predictions[0],
+            Some(OpPrediction::FactoryBufferPush(
+                PredictedFactoryBufferPush::Unobserved
+            )),
+        ));
+        // Overlay still tracks the entry; reconciler drops it at
+        // apply time as a "mismatch" since Unobserved != any value.
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        let mismatch_count = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatch_count, 1,
+            "Unobserved → mismatch when authoritative result arrives",
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Two-client race on a near-full output buffer: client A pushes
+    /// 50 items, client B pushes 60 items. Both predict `leftover = 0`
+    /// against the cached empty buffer. Capacity is 100, so the
+    /// loser's push has 10 items overflow — predicted vs authoritative
+    /// diverge for the second-applied push, surfacing as
+    /// `PendingResultMismatch` on exactly one client.
+    #[test]
+    fn two_clients_racing_factory_buffer_push_loser_emits_mismatch() {
+        let mut h = build_harness_with_factory(2);
+        observe_factory(&mut h, 0);
+        observe_factory(&mut h, 1);
+
+        let (_, p_a) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 50),
+            },
+        );
+        let (_, p_b) = submit_one_op(
+            &mut h,
+            1,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 60),
+            },
+        );
+        // Both clients predict leftover = 0 against the empty cache.
+        for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
+            match pred {
+                Some(OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Predicted(
+                    leftover,
+                ))) => {
+                    assert_eq!(*leftover, 0, "client {label} predicts no overflow");
+                }
+                other => panic!("client {label}: expected Predicted(0), got {other:?}"),
+            }
+        }
+
+        let handle_a = h.clients[0].0;
+        let handle_b = h.clients[1].0;
+        let all = tick_and_collect_all(&mut h);
+        let outputs_a = outputs_for(&all, handle_a);
+        let outputs_b = outputs_for(&all, handle_b);
+        let mismatches_a = outputs_a
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        let mismatches_b = outputs_b
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatches_a + mismatches_b,
+            1,
+            "exactly one client should see PendingResultMismatch (loser of the apply-order race), got a={mismatches_a} b={mismatches_b}",
+        );
+    }
+
+    /// Determinism: a mixed workload of factory-buffer + storage ops
+    /// across 2 clients leaves server + both clients with byte-
+    /// identical `state_hash`. PR4's mixed-write test extended to
+    /// PR5's ops. Specifically guards against the wake state from a
+    /// successful push leaking into overlay state and desyncing
+    /// participants.
+    #[test]
+    fn mixed_factory_and_storage_workload_state_hash_matches_across_participants() {
+        let mut h = build_harness_with_factory(2);
+        observe_factory(&mut h, 0);
+        observe_factory(&mut h, 1);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        // Client 0: push to factory + storage write.
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 8),
+            },
+        );
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSetSlot {
+                storage: chest_ref(),
+                index: 1,
+                stack: Stack::new(ITEM_X, 12),
+            },
+        );
+        // Client 1: pull from factory + storage write.
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::FactoryBufferPull {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                count: 3,
+            },
+        );
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StoragePushStacks {
+                storage: chest_ref(),
+                stacks: vec![Stack::new(ITEM_X, 6)],
+            },
+        );
+
+        for _ in 0..4 {
+            let server_outputs = h.server.force_tick();
+            let client_outputs = h.dispatch_server_outputs(&server_outputs);
+            h.forward_client_acks(&client_outputs);
+        }
+
+        let server_hash = h.server.universe().state_hash();
+        let a_hash = h.clients[0].1.universe().state_hash();
+        let b_hash = h.clients[1].1.universe().state_hash();
+        assert_eq!(
+            a_hash, server_hash,
+            "client A must hash identically to server (overlay must be sim-invisible)"
+        );
+        assert_eq!(
+            b_hash, server_hash,
+            "client B must hash identically to server"
+        );
+    }
+}

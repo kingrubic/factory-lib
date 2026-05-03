@@ -1492,7 +1492,8 @@ fn pair_matches(
     authoritative: &factory_protocol::mutation::OpResult,
 ) -> bool {
     use crate::overlay::{
-        OpPrediction, PredictedStorageMoveStack, PredictedStoragePull, PredictedStoragePushStacks,
+        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
+        PredictedStorageMoveStack, PredictedStoragePull, PredictedStoragePushStacks,
         PredictedStorageSetSlot, PredictedStorageSplitStack, PredictedStorageTakeSlot,
     };
     use factory_protocol::mutation::OpResult;
@@ -1520,6 +1521,14 @@ fn pair_matches(
         (OpPrediction::StoragePushStacks(p), OpResult::StoragePushStacks(a)) => match p {
             PredictedStoragePushStacks::Predicted(s) => s == a,
             PredictedStoragePushStacks::Unobserved => false,
+        },
+        (OpPrediction::FactoryBufferPush(p), OpResult::FactoryBufferPush(a)) => match p {
+            PredictedFactoryBufferPush::Predicted(s) => s == a,
+            PredictedFactoryBufferPush::Unobserved => false,
+        },
+        (OpPrediction::FactoryBufferPull(p), OpResult::FactoryBufferPull(a)) => match p {
+            PredictedFactoryBufferPull::Predicted(s) => s == a,
+            PredictedFactoryBufferPull::Unobserved => false,
         },
         // Cross-variant pairing: predicted one kind, authoritative
         // is another. Treat as mismatch so the shape change is

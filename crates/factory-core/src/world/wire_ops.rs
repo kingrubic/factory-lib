@@ -13,7 +13,7 @@
 
 use crate::drone::SlotMode;
 use crate::logistics::{RouterPortSlot, Stack};
-use crate::production::Recipe;
+use crate::production::{FactoryBufferPort, Recipe};
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, DroneCountChange,
     FactoryIdRef, FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
@@ -304,6 +304,25 @@ pub enum MutationOp {
         storage: StorageIdRef,
         stacks: Vec<Stack>,
     },
+    /// Push a stack into a factory's connection buffer. Maps to
+    /// `SegmentMutationBatch::factory_buffer_push`. Wakes the
+    /// factory; respects the buffer's item filter. Returns the
+    /// leftover (un-accepted) item count via
+    /// `OpResult::FactoryBufferPush`.
+    FactoryBufferPush {
+        factory: FactoryIdRef,
+        port: FactoryBufferPort,
+        stack: Stack,
+    },
+    /// Pull up to `count` items from a factory's connection buffer.
+    /// Maps to `SegmentMutationBatch::factory_buffer_pull`. Wakes the
+    /// factory. Returns the pulled `Stack` (or `None` if the buffer
+    /// was empty) via `OpResult::FactoryBufferPull`.
+    FactoryBufferPull {
+        factory: FactoryIdRef,
+        port: FactoryBufferPort,
+        count: u16,
+    },
 }
 
 // =============================================================================
@@ -564,6 +583,20 @@ pub fn apply_ops_to_batch(
             MutationOp::StoragePushStacks { storage, stacks } => {
                 m.storage_push_stacks(*storage, stacks.clone());
             }
+            MutationOp::FactoryBufferPush {
+                factory,
+                port,
+                stack,
+            } => {
+                m.factory_buffer_push(*factory, *port, *stack);
+            }
+            MutationOp::FactoryBufferPull {
+                factory,
+                port,
+                count,
+            } => {
+                m.factory_buffer_pull(*factory, *port, *count);
+            }
         }
     }
 }
@@ -760,7 +793,9 @@ fn validate_op_at_index(
         | MutationOp::ResizeFactoryBuffers { factory, .. }
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. } => {
+        | MutationOp::DisconnectFluidOutput { factory, .. }
+        | MutationOp::FactoryBufferPush { factory, .. }
+        | MutationOp::FactoryBufferPull { factory, .. } => {
             if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
@@ -1175,7 +1210,9 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::StorageTakeSlot { .. }
         | MutationOp::StorageMoveStack { .. }
         | MutationOp::StorageSplitStack { .. }
-        | MutationOp::StoragePushStacks { .. } => Ok(()),
+        | MutationOp::StoragePushStacks { .. }
+        | MutationOp::FactoryBufferPush { .. }
+        | MutationOp::FactoryBufferPull { .. } => Ok(()),
     }
 }
 
@@ -1438,7 +1475,9 @@ mod cascade_remap_tests {
                 | MutationOp::StorageTakeSlot { .. }
                 | MutationOp::StorageMoveStack { .. }
                 | MutationOp::StorageSplitStack { .. }
-                | MutationOp::StoragePushStacks { .. } => "no-pending-belt-or-tank",
+                | MutationOp::StoragePushStacks { .. }
+                | MutationOp::FactoryBufferPush { .. }
+                | MutationOp::FactoryBufferPull { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -2475,6 +2514,185 @@ mod cascade_remap_tests {
             match &failures[0] {
                 WireValidationError::StaleRef { kind, .. } => {
                     assert_eq!(*kind, WireRefKind::Storage);
+                }
+                other => panic!("expected StaleRef, got {other:?}"),
+            }
+        }
+    }
+
+    /// PR5 — wire round-trip for `FactoryBufferPush` + `FactoryBufferPull`
+    /// emit `OpResult::FactoryBuffer{Push,Pull}` slots. Combined into one
+    /// test (mirroring `wire_storage_write_ops_round_trip_emit_op_results`)
+    /// because the two ops naturally compose: push items, then pull them
+    /// back; both observe the post-push state in wire order within a
+    /// single batch.
+    #[test]
+    fn wire_factory_buffer_ops_round_trip_emit_op_results() {
+        use crate::logistics::{SlotLimitConfig, Stack};
+        use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
+        use crate::world::mutation::OpResult;
+        use crate::world::{FactoryIdRef, Universe};
+        use factory_types::{FactoryId, ItemType};
+        const ITEM_X: ItemType = 7;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
+        // Processor: ITEM_X → ITEM_X (filter ensures only X is accepted).
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::processor(
+                    vec![(ITEM_X, 1)],
+                    vec![(ITEM_X, 1)],
+                    /*cycle_ticks*/ 5,
+                )
+                .with_slot_limit_config(cfg),
+            )
+            .build_for_world(&universe, world);
+        let seg_id = universe.add_segment(world, segment).unwrap();
+        let factory_id = FactoryId::new(0);
+        // External factory ref with current generation 0 (only one
+        // factory ever added, so generation is 0).
+        let factory_ref = FactoryIdRef::existing(factory_id, 0);
+
+        // Push 4 items into input port 0 — predicted leftover 0.
+        let push_ops = vec![MutationOp::FactoryBufferPush {
+            factory: factory_ref,
+            port: FactoryBufferPort::Input(0),
+            stack: Stack::new(ITEM_X, 4),
+        }];
+        let push_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &push_ops))
+            .unwrap()
+            .unwrap();
+        match push_commit.op_results[0] {
+            Some(OpResult::FactoryBufferPush(leftover)) => {
+                assert_eq!(leftover, 0, "all 4 items should fit");
+            }
+            ref other => panic!("expected FactoryBufferPush, got {other:?}"),
+        }
+
+        // Pull 2 items from input port 0 — should return Some(stack of 2).
+        let pull_ops = vec![MutationOp::FactoryBufferPull {
+            factory: factory_ref,
+            port: FactoryBufferPort::Input(0),
+            count: 2,
+        }];
+        let pull_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &pull_ops))
+            .unwrap()
+            .unwrap();
+        match &pull_commit.op_results[0] {
+            Some(OpResult::FactoryBufferPull(Some(stack))) => {
+                assert_eq!(stack.item_type, ITEM_X);
+                assert_eq!(stack.item_count, 2);
+            }
+            other => panic!("expected FactoryBufferPull Some, got {other:?}"),
+        }
+
+        // Pull-from-empty: drain remaining 2, then pull again to confirm
+        // empty buffer surfaces as `Some(OpResult::FactoryBufferPull(None))`
+        // (well-formed op, nothing to give).
+        let drain_ops = vec![
+            MutationOp::FactoryBufferPull {
+                factory: factory_ref,
+                port: FactoryBufferPort::Input(0),
+                count: 2,
+            },
+            MutationOp::FactoryBufferPull {
+                factory: factory_ref,
+                port: FactoryBufferPort::Input(0),
+                count: 1,
+            },
+        ];
+        let drain_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &drain_ops))
+            .unwrap()
+            .unwrap();
+        // First pull drains the last 2; second pull sees empty.
+        assert!(matches!(
+            drain_commit.op_results[0],
+            Some(OpResult::FactoryBufferPull(Some(_))),
+        ));
+        assert!(matches!(
+            drain_commit.op_results[1],
+            Some(OpResult::FactoryBufferPull(None)),
+        ));
+    }
+
+    /// PR5 — stale `FactoryIdRef::External` generation on each of
+    /// `FactoryBufferPush` / `FactoryBufferPull` surfaces through
+    /// `validate_op_at_index` (proves the new variants are folded
+    /// into the factory-ref validation arm).
+    #[test]
+    fn wire_factory_buffer_ops_stale_ref_validates() {
+        use crate::logistics::{SlotLimitConfig, Stack};
+        use crate::utils::builders::{FactoryBuilder, SegmentBuilder};
+        use crate::world::{FactoryIdRef, Universe};
+        use factory_types::{FactoryId, ItemType};
+        const ITEM_X: ItemType = 7;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
+                    .with_slot_limit_config(cfg),
+            )
+            .build_for_world(&universe, world);
+        let seg_id = universe.add_segment(world, segment).unwrap();
+        // Add → remove → re-add to bump the generation.
+        let factory_id = FactoryId::new(0);
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.remove_factory(factory_id);
+            })
+            .unwrap()
+            .unwrap();
+        // Re-add via the segment mutation surface; we don't care about the new
+        // factory's generation, just that the original generation 0 is stale.
+        let _reused = universe
+            .mutate_segment(seg_id, |m| {
+                m.add_factory(crate::world::mutation::FactorySpec::simple(
+                    vec![factory_types::ItemBatch {
+                        item_type: ITEM_X,
+                        quantity: 1,
+                    }],
+                    vec![factory_types::ItemBatch {
+                        item_type: ITEM_X,
+                        quantity: 1,
+                    }],
+                    5,
+                    1,
+                    1,
+                    cfg,
+                ));
+            })
+            .unwrap()
+            .unwrap();
+        let stale = FactoryIdRef::existing(factory_id, 0);
+        let cases: Vec<MutationOp> = vec![
+            MutationOp::FactoryBufferPush {
+                factory: stale,
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 1),
+            },
+            MutationOp::FactoryBufferPull {
+                factory: stale,
+                port: FactoryBufferPort::Input(0),
+                count: 1,
+            },
+        ];
+        for op in &cases {
+            let failures =
+                universe.collect_wire_validation_failures(seg_id, std::slice::from_ref(op));
+            assert_eq!(
+                failures.len(),
+                1,
+                "stale factory gen on {op:?} must be caught",
+            );
+            match &failures[0] {
+                WireValidationError::StaleRef { kind, .. } => {
+                    assert_eq!(*kind, WireRefKind::Factory);
                 }
                 other => panic!("expected StaleRef, got {other:?}"),
             }

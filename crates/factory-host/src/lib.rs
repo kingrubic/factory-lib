@@ -74,7 +74,7 @@
 pub mod concurrent;
 
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
-use factory_client::factory_core::logistics::{SlotLimitConfig, Stack};
+use factory_client::factory_core::logistics::SlotLimitConfig;
 use factory_client::factory_core::power::{
     ActivePowerBufferError, NetworkStats, PassiveGeneratorError, PowerAttachResult,
     PowerConnectionMutationResult, PowerDetachResult, PowerDisconnectionMutationResult,
@@ -989,42 +989,6 @@ impl ListenHost {
     pub fn factory_buffer_port_count(&self, factory: FactoryRef) -> Option<(usize, usize)> {
         let world = self.client.universe().world_for_segment(factory.segment)?;
         self.client.world(world)?.factory_buffer_port_count(factory)
-    }
-
-    /// Pushes a stack into a factory's connection buffer.
-    pub fn factory_buffer_push(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        stack: Stack,
-    ) -> Result<u16, factory_client::SegmentEntityError> {
-        let world = self
-            .client
-            .universe()
-            .world_for_segment(factory.segment)
-            .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
-                factory.segment,
-            ))?;
-        self.world_mut_unchecked(world)
-            .factory_buffer_push(factory, port, stack)
-    }
-
-    /// Pulls up to `count` items from a factory's connection buffer.
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Result<Option<Stack>, factory_client::SegmentEntityError> {
-        let world = self
-            .client
-            .universe()
-            .world_for_segment(factory.segment)
-            .ok_or(factory_client::SegmentEntityError::SegmentNotFound(
-                factory.segment,
-            ))?;
-        self.world_mut_unchecked(world)
-            .factory_buffer_pull(factory, port, count)
     }
 
     /// Returns info about a single slot of a factory's connection buffer.

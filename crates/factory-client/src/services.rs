@@ -155,12 +155,14 @@ impl ClientServices {
         let Self {
             overlay,
             storage_caches,
+            factory_buffer_state_caches,
             ..
         } = self;
         (
             overlay,
             OverlayCacheView {
                 storage_caches: &*storage_caches,
+                factory_buffer_state_caches: &*factory_buffer_state_caches,
             },
         )
     }
@@ -1122,6 +1124,22 @@ impl ClientServices {
                 cache.unobserve(factory_id);
             }
         }
+        // Populate `factory_buffer_state_caches` too — the
+        // dirty-bitmap-driven `apply_dirty_caches` path only fires on
+        // mutated factories, so a freshly-observed factory's buffer
+        // state cache would otherwise stay empty until something woke
+        // the factory. Render-overlay prediction reads from this cache,
+        // so eager population matches the contract for the other
+        // factory-shaped caches above.
+        if let Some(cache) = self.factory_buffer_state_cache_mut(segment_id)
+            && cache.is_observed(factory_id)
+        {
+            let entry = cache.get_or_create(factory_id);
+            if !entry.sync_from_segment(factory_id, &segment, slot_limit_registry, tick) {
+                cache.remove(factory_id);
+                cache.unobserve(factory_id);
+            }
+        }
 
         self.populate_buffer_cache(segment_id, factory_id, &segment);
     }
@@ -1147,6 +1165,7 @@ impl ClientServices {
         let Self {
             factory_caches,
             fluid_buffer_caches,
+            factory_buffer_state_caches,
             buffer_caches,
             ..
         } = self;
@@ -1168,6 +1187,14 @@ impl ClientServices {
         // converge on the next pass instead of leaking phantom entries.
         if let Some(fluid_cache) = fluid_buffer_caches.get_mut(&segment_id) {
             fluid_cache.sync_from_segment(&segment, slot_limit_registry, tick);
+        }
+
+        // Render-overlay prediction reads `factory_buffer_state_caches`
+        // — eager population must match the other factory-shaped
+        // caches so a freshly-observed factory has buffer state ready
+        // for the overlay's resolvers (PR5+).
+        if let Some(cache) = factory_buffer_state_caches.get_mut(&segment_id) {
+            cache.sync_from_segment(&segment, slot_limit_registry, tick);
         }
 
         for &id in observed {
@@ -1809,9 +1836,11 @@ impl ClientServices {
 /// the queue-push pass can share one `&mut self.services` borrow.
 ///
 /// Only the cache fields the overlay consumes are exposed; adding
-/// new domains in PR4-PR6 means adding fields here.
+/// new domains means adding fields here.
 pub(crate) struct OverlayCacheView<'a> {
     pub(crate) storage_caches: &'a HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
+    pub(crate) factory_buffer_state_caches:
+        &'a HashMap<SegmentId, EntityCache<FactoryId, FactoryBufferStateCacheEntry>>,
 }
 
 impl<'a> OverlayCacheView<'a> {
@@ -1824,6 +1853,20 @@ impl<'a> OverlayCacheView<'a> {
     ) -> Option<&factory_core::logistics::ObservedStorageState> {
         let cache = self.storage_caches.get(&segment)?;
         cache.get(storage).map(|entry| entry.info())
+    }
+
+    /// Returns the cached [`FactoryBufferStateCacheEntry`] for
+    /// `(segment, factory)`, or `None` if the factory isn't observed.
+    /// PR5 — used by `predict_factory_buffer_push` /
+    /// `predict_factory_buffer_pull` overlay resolvers to look up the
+    /// cached per-port `BufferSlotInfo`.
+    pub(crate) fn observed_factory_buffer(
+        &self,
+        segment: SegmentId,
+        factory: FactoryId,
+    ) -> Option<&FactoryBufferStateCacheEntry> {
+        let cache = self.factory_buffer_state_caches.get(&segment)?;
+        cache.get(factory)
     }
 }
 

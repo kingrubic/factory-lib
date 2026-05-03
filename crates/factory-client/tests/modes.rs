@@ -44,6 +44,56 @@ fn empty_segment() -> Segment {
     )
 }
 
+/// Test helper: queue + commit a single `factory_buffer_push` through
+/// the listen host. Returns `Some(leftover)` from
+/// `OpResult::FactoryBufferPush`, or `None` if the op was silently
+/// skipped (invalid factory id / out-of-range port). Mirrors the
+/// dropped immediate `ListenHost::factory_buffer_push` —
+/// `Result<u16, _>::Err(EntityNotFound)` becomes `None`.
+fn factory_buffer_push_via_queue(
+    host: &mut ListenHost,
+    factory: factory_types::FactoryRef,
+    port: factory_client::FactoryBufferPort,
+    stack: factory_core::logistics::Stack,
+) -> Option<u16> {
+    use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
+    let mut batch = SegmentMutationBatch::new();
+    batch.factory_buffer_push(factory.local, port, stack);
+    let commit = host
+        .commit_segment_batch(factory.segment, batch)
+        .expect("segment exists")
+        .expect("factory_buffer_push commit should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::FactoryBufferPush(leftover)) => Some(leftover),
+        None => None,
+        other => panic!("expected OpResult::FactoryBufferPush, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `factory_buffer_pull` through
+/// the listen host. Returns `Some(Option<Stack>)` per
+/// `OpResult::FactoryBufferPull`, or `None` if the op was silently
+/// skipped.
+fn factory_buffer_pull_via_queue(
+    host: &mut ListenHost,
+    factory: factory_types::FactoryRef,
+    port: factory_client::FactoryBufferPort,
+    count: u16,
+) -> Option<Option<factory_core::logistics::Stack>> {
+    use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
+    let mut batch = SegmentMutationBatch::new();
+    batch.factory_buffer_pull(factory.local, port, count);
+    let commit = host
+        .commit_segment_batch(factory.segment, batch)
+        .expect("segment exists")
+        .expect("factory_buffer_pull commit should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::FactoryBufferPull(stack)) => Some(stack),
+        None => None,
+        other => panic!("expected OpResult::FactoryBufferPull, got {other:?}"),
+    }
+}
+
 #[test]
 fn offline_client_runs_ticks() {
     let mut client = ListenHost::new();
@@ -3031,9 +3081,13 @@ fn factory_buffer_push_pull_via_port() {
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Push items into input port 0
-    let leftover = client
-        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut client,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 4),
+    )
+    .unwrap();
     assert_eq!(leftover, 0, "all 4 items should fit");
 
     // Verify via buffer info
@@ -3042,10 +3096,10 @@ fn factory_buffer_push_pull_via_port() {
     assert_eq!(info.inputs[0].current_item_type, Some(1));
 
     // Pull 2 items back out
-    let pulled = client
-        .factory_buffer_pull(factory_ref, FactoryBufferPort::Input(0), 2)
-        .unwrap()
-        .unwrap();
+    let pulled =
+        factory_buffer_pull_via_queue(&mut client, factory_ref, FactoryBufferPort::Input(0), 2)
+            .unwrap()
+            .unwrap();
     assert_eq!(pulled.item_type, 1);
     assert_eq!(pulled.item_count, 2);
 
@@ -3064,10 +3118,10 @@ fn factory_buffer_push_pull_via_port() {
     );
 
     // Pull from output port 0
-    let output = client
-        .factory_buffer_pull(factory_ref, FactoryBufferPort::Output(0), 1)
-        .unwrap()
-        .unwrap();
+    let output =
+        factory_buffer_pull_via_queue(&mut client, factory_ref, FactoryBufferPort::Output(0), 1)
+            .unwrap()
+            .unwrap();
     assert_eq!(output.item_type, 2);
 }
 
@@ -3111,10 +3165,16 @@ fn factory_buffer_push_out_of_range_port() {
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
-    // Port index 5 doesn't exist (only 1 input)
-    let result =
-        client.factory_buffer_push(factory_ref, FactoryBufferPort::Input(5), Stack::new(1, 1));
-    assert!(result.is_err());
+    // Port index 5 doesn't exist (only 1 input). The dropped immediate
+    // returned `Err(EntityNotFound)`; the queued path silently skips —
+    // op_results stays `None` so the helper returns `None`.
+    let result = factory_buffer_push_via_queue(
+        &mut client,
+        factory_ref,
+        FactoryBufferPort::Input(5),
+        Stack::new(1, 1),
+    );
+    assert!(result.is_none(), "out-of-range port should silently skip");
 }
 
 // =========================================================================
@@ -3224,9 +3284,13 @@ fn factory_slot_reuse_buffer_correctness() {
         .observation_mut(WorldId(0))
         .unwrap()
         .observe_factory(segment_id, factory_a);
-    let leftover = client
-        .factory_buffer_push(factory_a_ref, FactoryBufferPort::Input(0), Stack::new(1, 3))
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut client,
+        factory_a_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 3),
+    )
+    .unwrap();
     assert_eq!(leftover, 0);
 
     // Delete factory A
@@ -3286,19 +3350,23 @@ fn factory_slot_reuse_buffer_correctness() {
     assert_eq!(info.outputs[0].filter, BufferFilter::Typed(20));
 
     // Push new item type to B should succeed
-    let leftover = client
-        .factory_buffer_push(
-            factory_b_ref,
-            FactoryBufferPort::Input(0),
-            Stack::new(10, 2),
-        )
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut client,
+        factory_b_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(10, 2),
+    )
+    .unwrap();
     assert_eq!(leftover, 0);
 
     // Old item type (from factory A) should be rejected by B's filter
-    let leftover = client
-        .factory_buffer_push(factory_b_ref, FactoryBufferPort::Input(0), Stack::new(1, 2))
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut client,
+        factory_b_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 2),
+    )
+    .unwrap();
     assert_eq!(
         leftover, 2,
         "old item type should be rejected by new factory"
@@ -3313,9 +3381,13 @@ fn factory_slot_reuse_buffer_correctness() {
     // lives in `Universe::validate_factory_ref` and is exercised by
     // `factory_sidecar_tests` in factory-core.
     if factory_a.idx() == factory_b.idx() {
-        let leftover = client
-            .factory_buffer_push(factory_a_ref, FactoryBufferPort::Input(0), Stack::new(1, 1))
-            .unwrap();
+        let leftover = factory_buffer_push_via_queue(
+            &mut client,
+            factory_a_ref,
+            FactoryBufferPort::Input(0),
+            Stack::new(1, 1),
+        )
+        .unwrap();
         assert_eq!(
             leftover, 1,
             "old item type should be rejected by the reused slot's new filter"
@@ -3406,16 +3478,26 @@ fn recipe_change_buffer_correctness() {
     assert_eq!(outputs, 1, "should have 1 output buffer after recipe set");
 
     // Verify the new buffers work with the new item types
-    let leftover = client
-        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(5, 3))
-        .unwrap();
+    let leftover = factory_buffer_push_via_queue(
+        &mut client,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(5, 3),
+    )
+    .unwrap();
     assert_eq!(leftover, 0, "new item type should be accepted");
 
-    // Old input port 1 should no longer exist
+    // Old input port 1 should no longer exist — queued path silently
+    // skips the op (op_results = None) where the dropped immediate
+    // returned `Err(EntityNotFound)`.
     assert!(
-        client
-            .factory_buffer_push(factory_ref, FactoryBufferPort::Input(1), Stack::new(5, 1))
-            .is_err(),
+        factory_buffer_push_via_queue(
+            &mut client,
+            factory_ref,
+            FactoryBufferPort::Input(1),
+            Stack::new(5, 1),
+        )
+        .is_none(),
         "old port 1 should not exist after resize"
     );
 
@@ -3479,9 +3561,13 @@ fn factory_buffer_slot_info_returns_correct_port() {
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Push items to input 0 only
-    client
-        .factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 5))
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut client,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 5),
+    )
+    .unwrap();
 
     // Query individual slots
     let slot0 = client
@@ -5136,8 +5222,13 @@ fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
     // same-frame. We then run a tick — which itself may execute the
     // factory (executed bitmap), but B has nothing to do.
     let factory_ref = FactoryRef::new(segment_id, factory_a);
-    host.factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut host,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 4),
+    )
+    .unwrap();
 
     let (a_immediate, b_immediate) = snapshot(&host);
     assert!(
@@ -5211,8 +5302,13 @@ fn factory_cache_buffer_push_visible_same_frame() {
 
     // Push items — but DO NOT call host.tick() afterwards. Same-frame
     // coherency must come from apply_commit_cache_effects_impl.
-    host.factory_buffer_push(factory_ref, FactoryBufferPort::Input(0), Stack::new(1, 4))
-        .unwrap();
+    factory_buffer_push_via_queue(
+        &mut host,
+        factory_ref,
+        FactoryBufferPort::Input(0),
+        Stack::new(1, 4),
+    )
+    .unwrap();
 
     let post_push_sync_tick = host
         .render_view()

@@ -768,7 +768,7 @@ pub struct ObservedFactoryState {
 ///
 /// Port indices match recipe slot ordering: port 0 = first recipe input/output.
 /// Use this instead of [`ConnectionBufferId`] to address factory buffers.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum FactoryBufferPort {
     /// Input buffer at the given index (matches recipe input slot ordering).
     Input(usize),

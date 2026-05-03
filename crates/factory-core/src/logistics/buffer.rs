@@ -665,6 +665,45 @@ impl InputItemBuffer {
     ) -> u16 {
         self.state.inc_item_count(item_type, item_count, config)
     }
+
+    /// Removes up to `item_count` items from the buffer. Returns the
+    /// number of items that could not be removed (because the buffer
+    /// was empty or held fewer items).
+    ///
+    /// Mirror of [`OutputItemBuffer::dec_item_count`] (in spirit: the
+    /// state-side `dec_item_count` is shared); exposed as a public
+    /// `pub` method here so render-overlay prediction in
+    /// `factory-client` can compute `factory_buffer_pull` results
+    /// against a temp [`InputItemBuffer`] built from cached
+    /// [`BufferSlotInfo`].
+    pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
+        self.state.dec_item_count(item_count)
+    }
+
+    /// Reconstructs a temp [`InputItemBuffer`] from a cached
+    /// [`BufferSlotInfo`] snapshot. Used by render-overlay prediction
+    /// in `factory-client` so the same `inc_item_count` / `dec_item_count`
+    /// arithmetic that the sim apply path runs against can be replayed
+    /// against an off-segment temp without locking the segment.
+    ///
+    /// Both `InputItem` and `OutputItem` connection buffers share
+    /// [`ItemBufferState`] semantics for `inc_item_count` and
+    /// `dec_item_count`, so the overlay layer doesn't need to
+    /// distinguish — it always builds the temp as an
+    /// `InputItemBuffer` regardless of the cached buffer's actual
+    /// direction. The wake-threshold field is irrelevant for
+    /// prediction (overlay never affects wake state), so it's left
+    /// at the default `None`.
+    pub fn from_observed_buffer_state(info: &BufferSlotInfo) -> Self {
+        let buffer = match info.current_item_type {
+            Some(item_type) if info.item_count > 0 => Some(Stack {
+                item_type,
+                item_count: info.item_count,
+            }),
+            _ => None,
+        };
+        InputItemBuffer::with_buffer(info.slot_limit_config_id, info.filter, buffer)
+    }
 }
 
 impl std::ops::Deref for InputItemBuffer {

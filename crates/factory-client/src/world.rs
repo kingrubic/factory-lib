@@ -21,7 +21,7 @@ use factory_core::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
-use factory_core::logistics::{Stack, StorageMode};
+use factory_core::logistics::StorageMode;
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
 use factory_core::world::mutation::{
     CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
@@ -563,32 +563,6 @@ impl<'a> ClientWorldMut<'a> {
     ) -> Result<(), SegmentEntityError> {
         let result = self.core.set_storage_mode(storage, mode);
         self.flush_dirty(storage.segment);
-        result
-    }
-
-    // -------------------------------------------------------------------------
-    // Factory buffer mutations.
-    // -------------------------------------------------------------------------
-
-    pub fn factory_buffer_push(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        stack: Stack,
-    ) -> Result<u16, SegmentEntityError> {
-        let result = self.core.factory_buffer_push(factory, port, stack);
-        self.flush_dirty(factory.segment);
-        result
-    }
-
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let result = self.core.factory_buffer_pull(factory, port, count);
-        self.flush_dirty(factory.segment);
         result
     }
 

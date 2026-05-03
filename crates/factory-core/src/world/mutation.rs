@@ -2199,6 +2199,24 @@ pub(crate) enum PendingOperation {
         storage: BuilderStorageRef,
         stacks: Vec<Stack>,
     },
+    /// Push a stack into a factory's connection buffer. Wakes the
+    /// factory; respects the buffer's item filter. Returns the count
+    /// of items that did not fit via `OpResult::FactoryBufferPush`.
+    /// PR5 — see PR3's `StoragePull` for the queued + overlayed
+    /// pattern.
+    FactoryBufferPush {
+        factory: BuilderFactoryRef,
+        port: FactoryBufferPort,
+        stack: Stack,
+    },
+    /// Pull up to `count` items from a factory's connection buffer.
+    /// Wakes the factory. Returns the pulled stack (or `None` for an
+    /// empty buffer) via `OpResult::FactoryBufferPull`.
+    FactoryBufferPull {
+        factory: BuilderFactoryRef,
+        port: FactoryBufferPort,
+        count: u16,
+    },
 }
 
 /// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
@@ -2377,96 +2395,6 @@ impl<'a> SegmentMutation<'a> {
         storage.set_mode(mode);
         self.segment.mark_storage_dirty(storage_id);
         Some(())
-    }
-
-    // =========================================================================
-    // Immediate Factory Buffer Operations (not queued — execute directly)
-    // =========================================================================
-
-    /// Pushes a stack into a factory's connection buffer.
-    ///
-    /// Respects the buffer's item filter. Wakes the factory on the next tick.
-    /// Returns the number of items that could not fit (0 = fully accepted).
-    pub fn factory_buffer_push(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        stack: Stack,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<u16> {
-        let buffer_id = self
-            .segment
-            .factory_arrays
-            .resolve_buffer_port(factory_id, port)?;
-        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(stack.item_type, stack.item_count, config)
-            }
-            ConnectionBuffer::OutputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(stack.item_type, stack.item_count, config)
-            }
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        // No-op fast-path: nothing was actually accepted (count was 0, or
-        // the filter rejected everything). Skip wake + dirty mark so the
-        // cache doesn't get a spurious resync on a state-preserving call.
-        if leftover == stack.item_count {
-            return Some(leftover);
-        }
-        // wake folds in the dirty mark — the buffer push changed observable
-        // state and the cache should resync.
-        let next_tick = self.segment.current_tick + 1;
-        self.segment.factory_arrays.wake(
-            factory_id,
-            next_tick,
-            Some(&mut self.segment.cache_tracking),
-        );
-        Some(leftover)
-    }
-
-    /// Pulls items from a factory's connection buffer.
-    ///
-    /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
-    /// Wakes the factory on the next tick.
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Option<Option<Stack>> {
-        let buffer_id = self
-            .segment
-            .factory_arrays
-            .resolve_buffer_port(factory_id, port)?;
-        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
-        let item_type = match buf {
-            ConnectionBuffer::InputItem(b) => b.current_item_type(),
-            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        let Some(item_type) = item_type else {
-            return Some(None);
-        };
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
-        };
-        let pulled = count - leftover;
-        if pulled == 0 {
-            return Some(None);
-        }
-        // wake folds in the dirty mark.
-        let next_tick = self.segment.current_tick + 1;
-        self.segment.factory_arrays.wake(
-            factory_id,
-            next_tick,
-            Some(&mut self.segment.cache_tracking),
-        );
-        Some(Some(Stack::new(item_type, pulled)))
     }
 
     // =========================================================================
@@ -3140,6 +3068,41 @@ impl SegmentMutationBatch {
                         op_index,
                         &mut result,
                     );
+                }
+            }
+        }
+        // Factory connection-buffer item ops (push + pull) are applied
+        // here in **wire order** within the bin — same shape as the
+        // storage_item_ops loop above. Routed through this consolidated
+        // bin so a `push then pull` batch observes the post-push state
+        // (matches caller intuition for player-driven inventory flows).
+        for (op_index, op) in ops.factory_buffer_item_ops {
+            let factory_ref = *op.factory_ref();
+            if let Some(dep_error) = factory_ref_dep_failed(&factory_ref, &failed_factories) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            // Silently skip ops on factories removed earlier in the same batch.
+            let Some(fid) = factory_ref.resolve(&result.added_factories) else {
+                continue;
+            };
+            if !segment.factory_arrays().is_valid(fid) {
+                continue;
+            }
+            match op {
+                FactoryBufferItemOp::Push { port, stack, .. } => {
+                    apply_factory_buffer_push(
+                        segment,
+                        fid,
+                        port,
+                        stack,
+                        registry,
+                        op_index,
+                        &mut result,
+                    );
+                }
+                FactoryBufferItemOp::Pull { port, count, .. } => {
+                    apply_factory_buffer_pull(segment, fid, port, count, op_index, &mut result);
                 }
             }
         }
@@ -4264,6 +4227,38 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    /// Queues a `factory_buffer_push`. Writes `OpResult::FactoryBufferPush`
+    /// with the leftover item count.
+    pub fn factory_buffer_push(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: FactoryBufferPort,
+        stack: Stack,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::FactoryBufferPush {
+            factory: factory.into(),
+            port,
+            stack,
+        });
+        self
+    }
+
+    /// Queues a `factory_buffer_pull`. Writes `OpResult::FactoryBufferPull`
+    /// with the pulled stack (or `None` if the buffer was empty).
+    pub fn factory_buffer_pull(
+        &mut self,
+        factory: impl Into<BuilderFactoryRef>,
+        port: FactoryBufferPort,
+        count: u16,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::FactoryBufferPull {
+            factory: factory.into(),
+            port,
+            count,
+        });
+        self
+    }
 }
 
 // =============================================================================
@@ -4395,6 +4390,10 @@ struct CategorizedOps {
     /// Filled in wire order; commit_inner iterates in that order.
     /// See `StorageItemOp` doc for the rationale.
     storage_item_ops: Vec<(usize, StorageItemOp)>,
+    /// Consolidated bin for the 2 factory connection-buffer item ops
+    /// (push + pull). Filled in wire order; commit_inner iterates in
+    /// that order. See `FactoryBufferItemOp` doc.
+    factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -4438,6 +4437,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut storage_slot_ops = Vec::new();
     let mut station_drone_ops = Vec::new();
     let mut storage_item_ops: Vec<(usize, StorageItemOp)> = Vec::new();
+    let mut factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)> = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4669,6 +4669,34 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::StoragePushStacks { storage, stacks } => {
                 storage_item_ops.push((op_index, StorageItemOp::PushStacks { storage, stacks }));
             }
+            PendingOperation::FactoryBufferPush {
+                factory,
+                port,
+                stack,
+            } => {
+                factory_buffer_item_ops.push((
+                    op_index,
+                    FactoryBufferItemOp::Push {
+                        factory,
+                        port,
+                        stack,
+                    },
+                ));
+            }
+            PendingOperation::FactoryBufferPull {
+                factory,
+                port,
+                count,
+            } => {
+                factory_buffer_item_ops.push((
+                    op_index,
+                    FactoryBufferItemOp::Pull {
+                        factory,
+                        port,
+                        count,
+                    },
+                ));
+            }
         }
     }
 
@@ -4701,6 +4729,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         storage_slot_ops,
         station_drone_ops,
         storage_item_ops,
+        factory_buffer_item_ops,
     }
 }
 
@@ -5898,6 +5927,102 @@ fn apply_storage_push_stacks(
     }
     segment.mark_storage_dirty(sid);
     result.op_results[op_index] = Some(OpResult::StoragePushStacks(leftover));
+}
+
+/// Applies a queued [`PendingOperation::FactoryBufferPush`] op:
+/// resolves the port to a connection-buffer id, calls
+/// `inc_item_count` on the matching item-buffer variant (stack
+/// buffers are skipped — only item buffers are valid push targets),
+/// wakes the factory if any items were accepted, and writes
+/// `OpResult::FactoryBufferPush(leftover)` into
+/// `result.op_results[op_index]`. Mirrors the dropped immediate
+/// `SegmentMutation::factory_buffer_push` body exactly.
+fn apply_factory_buffer_push(
+    segment: &mut Segment,
+    factory_id: FactoryId,
+    port: FactoryBufferPort,
+    stack: Stack,
+    registry: &SlotLimitConfigRegistry,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let Some(buffer_id) = segment.factory_arrays.resolve_buffer_port(factory_id, port) else {
+        return;
+    };
+    let Some(buf) = segment.connection_buffers.get_mut(buffer_id) else {
+        return;
+    };
+    let leftover = match buf {
+        ConnectionBuffer::InputItem(b) => {
+            let config = registry.get(b.slot_limit_config_id());
+            b.inc_item_count(stack.item_type, stack.item_count, config)
+        }
+        ConnectionBuffer::OutputItem(b) => {
+            let config = registry.get(b.slot_limit_config_id());
+            b.inc_item_count(stack.item_type, stack.item_count, config)
+        }
+        ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return,
+    };
+    result.op_results[op_index] = Some(OpResult::FactoryBufferPush(leftover));
+    if leftover == stack.item_count {
+        // No-op fast-path: nothing was accepted (count 0 or filter rejected
+        // everything). Skip wake + dirty so the cache doesn't get a spurious
+        // resync on a state-preserving call. Mirrors the dropped immediate.
+        return;
+    }
+    let next_tick = segment.current_tick + 1;
+    segment
+        .factory_arrays
+        .wake(factory_id, next_tick, Some(&mut segment.cache_tracking));
+}
+
+/// Applies a queued [`PendingOperation::FactoryBufferPull`] op:
+/// resolves the port to a connection-buffer id, reads the current
+/// item type, calls `dec_item_count`, wakes the factory if any
+/// items were pulled, and writes
+/// `OpResult::FactoryBufferPull(Option<Stack>)`. Mirrors the dropped
+/// immediate `SegmentMutation::factory_buffer_pull` body exactly.
+fn apply_factory_buffer_pull(
+    segment: &mut Segment,
+    factory_id: FactoryId,
+    port: FactoryBufferPort,
+    count: u16,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let Some(buffer_id) = segment.factory_arrays.resolve_buffer_port(factory_id, port) else {
+        return;
+    };
+    let Some(buf) = segment.connection_buffers.get_mut(buffer_id) else {
+        return;
+    };
+    let item_type = match buf {
+        ConnectionBuffer::InputItem(b) => b.current_item_type(),
+        ConnectionBuffer::OutputItem(b) => b.current_item_type(),
+        ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return,
+    };
+    let Some(item_type) = item_type else {
+        // Empty buffer — nothing to pull, but the op is well-formed.
+        result.op_results[op_index] = Some(OpResult::FactoryBufferPull(None));
+        return;
+    };
+    let leftover = match buf {
+        ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
+        ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
+        ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
+    };
+    let pulled = count - leftover;
+    if pulled == 0 {
+        result.op_results[op_index] = Some(OpResult::FactoryBufferPull(None));
+        return;
+    }
+    result.op_results[op_index] = Some(OpResult::FactoryBufferPull(Some(Stack::new(
+        item_type, pulled,
+    ))));
+    let next_tick = segment.current_tick + 1;
+    segment
+        .factory_arrays
+        .wake(factory_id, next_tick, Some(&mut segment.cache_tracking));
 }
 
 fn apply_storage_slot_limit_config_id(
@@ -7743,6 +7868,37 @@ impl StorageItemOp {
             | Self::MoveStack { storage, .. }
             | Self::SplitStack { storage, .. }
             | Self::PushStacks { storage, .. } => storage,
+        }
+    }
+}
+
+/// One of the two factory connection-buffer item ops (push + pull).
+/// Carried in the consolidated `CategorizedOps::factory_buffer_item_ops`
+/// bin so push and pull apply in **wire order** within a single batch
+/// — same shape as `StorageItemOp` (PR4 design decision #8 in
+/// `.tmp/plan_overlay_implementation.md`). Wire order matches caller
+/// intuition for player-driven inventory flows ("push then pull"
+/// observes the post-push state).
+#[derive(Debug, Clone)]
+enum FactoryBufferItemOp {
+    Push {
+        factory: BuilderFactoryRef,
+        port: FactoryBufferPort,
+        stack: Stack,
+    },
+    Pull {
+        factory: BuilderFactoryRef,
+        port: FactoryBufferPort,
+        count: u16,
+    },
+}
+
+impl FactoryBufferItemOp {
+    /// Returns the `BuilderFactoryRef` this op targets — used by the
+    /// commit pipeline's dep_failed → resolve → is_valid pre-pass.
+    fn factory_ref(&self) -> &BuilderFactoryRef {
+        match self {
+            Self::Push { factory, .. } | Self::Pull { factory, .. } => factory,
         }
     }
 }

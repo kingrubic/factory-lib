@@ -8,11 +8,10 @@ use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
-    ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
-    StackSizeConfig,
+    ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, StackSizeConfig,
 };
 use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
-use crate::production::factory::{FactoryBufferInfo, FactoryBufferPort, FactoryStatus};
+use crate::production::factory::{FactoryBufferInfo, FactoryStatus};
 use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
@@ -841,53 +840,6 @@ impl Universe {
                 .expect("segment lock poisoned")
                 .router_count(),
         )
-    }
-
-    /// Pushes a stack into a factory's connection buffer.
-    ///
-    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index).
-    /// Respects the buffer's item filter. Returns the number of items that could
-    /// **not** fit (0 = fully accepted). The caller should treat the leftover as
-    /// items returned to the player's hand.
-    ///
-    /// Returns `None` if the factory or segment doesn't exist, or the port index
-    /// is out of range.
-    pub fn factory_buffer_push(
-        &self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        stack: Stack,
-    ) -> Result<u16, SegmentEntityError> {
-        let seg = self
-            .segment(factory.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .factory_buffer_push(factory.local, port, stack, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Pulls items from a factory's connection buffer.
-    ///
-    /// The buffer is identified by a [`FactoryBufferPort`] (input/output + port index).
-    /// Returns the pulled `Stack`, or inner `None` if the buffer is empty.
-    /// Returns outer `None` if the factory or segment doesn't exist, or the port
-    /// index is out of range.
-    pub fn factory_buffer_pull(
-        &self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(factory.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(factory.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .factory_buffer_pull(factory.local, port, count)
-            .ok_or(SegmentEntityError::EntityNotFound)
     }
 
     // =========================================================================

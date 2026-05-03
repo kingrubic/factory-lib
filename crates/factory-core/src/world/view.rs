@@ -62,14 +62,13 @@ use crate::fluid::{
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
     PassiveFluidSourceError,
 };
-use crate::logistics::{ObservedStorageState, RouterInfo, Stack, StorageMode};
+use crate::logistics::{ObservedStorageState, RouterInfo, StorageMode};
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
     NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
     PowerAttachResult, PowerConnectionMutationResult, PowerDetachResult,
     PowerDisconnectionMutationResult, PowerNetwork, PowerNodeError,
 };
-use crate::production::factory::FactoryBufferPort;
 use crate::production::{FactoryBufferInfo, FactoryStatus};
 
 // =============================================================================
@@ -1266,35 +1265,6 @@ impl<'a> WorldMut<'a> {
             return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.set_storage_mode(storage, mode)
-    }
-
-    // -------------------------------------------------------------------------
-    // Factory buffer mutations. `Universe::factory_buffer_*` take `&self`, but
-    // we expose them on `WorldMut` for symmetry with other mutations.
-    // -------------------------------------------------------------------------
-
-    pub fn factory_buffer_push(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        stack: Stack,
-    ) -> Result<u16, SegmentEntityError> {
-        if !self.contains_segment(factory.segment) {
-            return Err(self.segment_entity_err(factory.segment));
-        }
-        self.universe.factory_buffer_push(factory, port, stack)
-    }
-
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory: FactoryRef,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        if !self.contains_segment(factory.segment) {
-            return Err(self.segment_entity_err(factory.segment));
-        }
-        self.universe.factory_buffer_pull(factory, port, count)
     }
 
     // -------------------------------------------------------------------------
