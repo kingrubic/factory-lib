@@ -25,12 +25,12 @@ pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, E
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,
-    CompactionResult, ConnectionTarget, EndpointChange, FactoryIdRef, FactorySpec, FailureKind,
-    FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError, OperationFailure,
-    PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId,
-    PendingFluidTankId, PendingPassiveFluidSourceId, PendingRouterId, PendingStationId,
-    PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation,
-    SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    CompactionResult, ConnectionTarget, DroneCountChange, EndpointChange, FactoryIdRef,
+    FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError,
+    OpResult, OperationFailure, PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec,
+    PendingFactoryId, PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId,
+    PendingRouterId, PendingStationId, PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec,
+    SegmentMutation, SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};

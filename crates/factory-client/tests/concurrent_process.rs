@@ -214,6 +214,7 @@ fn process_receive_tick_emits_mutation_applied() {
         id_mappings: IdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
+        op_results: vec![],
     };
 
     let mut bare = build_running_client();

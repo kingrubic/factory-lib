@@ -174,9 +174,14 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
             | MutationOp::DisconnectFluidInput { factory, .. }
             | MutationOp::DisconnectFluidOutput { factory, .. } => push_factory(factory, out),
-            MutationOp::RemoveStorage { storage, .. } => push_storage(storage, out),
+            MutationOp::RemoveStorage { storage, .. }
+            | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => push_storage(storage, out),
             MutationOp::RemoveRouter { router, .. } => push_router(router, out),
-            MutationOp::RemoveStation { station, .. } => push_station(station, out),
+            MutationOp::RemoveStation { station, .. }
+            | MutationOp::SetStationSlotItemType { station, .. }
+            | MutationOp::SetStationSlotMode { station, .. }
+            | MutationOp::SetStationSlotLimitConfigId { station, .. }
+            | MutationOp::SetStationDroneCount { station, .. } => push_station(station, out),
             MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
@@ -268,9 +273,14 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
         | MutationOp::DisconnectFluidInput { factory, .. }
         | MutationOp::DisconnectFluidOutput { factory, .. } => is_cb_factory(factory),
-        MutationOp::RemoveStorage { storage, .. } => is_cb_storage(storage),
+        MutationOp::RemoveStorage { storage, .. }
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => is_cb_storage(storage),
         MutationOp::RemoveRouter { router, .. } => is_cb_router(router),
-        MutationOp::RemoveStation { station, .. } => is_cb_station(station),
+        MutationOp::RemoveStation { station, .. }
+        | MutationOp::SetStationSlotItemType { station, .. }
+        | MutationOp::SetStationSlotMode { station, .. }
+        | MutationOp::SetStationSlotLimitConfigId { station, .. }
+        | MutationOp::SetStationDroneCount { station, .. } => is_cb_station(station),
         MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
@@ -399,7 +409,8 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 |m: &IdMappings| m.factories.as_slice()
             );
         }
-        MutationOp::RemoveStorage { storage, .. } => {
+        MutationOp::RemoveStorage { storage, .. }
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => {
             rewrite_ref!(
                 storage,
                 WireRefKind::Storage,
@@ -425,7 +436,11 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 |m: &IdMappings| m.routers.as_slice()
             );
         }
-        MutationOp::RemoveStation { station, .. } => {
+        MutationOp::RemoveStation { station, .. }
+        | MutationOp::SetStationSlotItemType { station, .. }
+        | MutationOp::SetStationSlotMode { station, .. }
+        | MutationOp::SetStationSlotLimitConfigId { station, .. }
+        | MutationOp::SetStationDroneCount { station, .. } => {
             rewrite_ref!(
                 station,
                 WireRefKind::Station,

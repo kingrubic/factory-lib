@@ -26,7 +26,7 @@ use rkyv::{Archive, Deserialize, Serialize};
 // factory-core. Keeping the re-export here also avoids a wire-level crate
 // boundary hop for consumers that already import from this module.
 pub use factory_core::world::{
-    MutationOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
+    MutationOp, OpResult, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
     apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
     collect_wire_validation_failures, invert_pending_remap, remap_pending_refs_in_op,
     validate_wire_ops,
@@ -154,6 +154,12 @@ pub struct WireApplyOutcome {
     /// `is_dependency_failure` distinguishing direct failures from
     /// in-batch cascades.
     pub failures: Vec<(u32, OperationFailureInfo)>,
+    /// Per-op synchronous return values, length equal to the original
+    /// wire batch size and indexed by **original wire op_index**. Re-
+    /// keyed from `commit_result.op_results` (which is keyed by
+    /// apply-time op_index) via the same `original_op_index_for` shim
+    /// the failure pipeline uses. Dropped/failed ops stay `None`.
+    pub op_results: Vec<Option<OpResult>>,
 }
 
 /// Categorizes hard apply-time errors that abort the whole batch.
@@ -310,10 +316,34 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     }));
     failures.extend(cascade_failures);
 
+    // 7. Re-key `op_results` from apply-time op_index (the position in
+    //    `effective_ops`) back to original wire op_index, mirroring the
+    //    builder-failure re-keying above. Dropped/failed ops stay `None`
+    //    in the output. Length matches the original wire batch length
+    //    (`cap`); consumers compose against `AppliedMutation.operations`,
+    //    which is the same length.
+    let mut op_results: Vec<Option<OpResult>> = Vec::with_capacity(cap);
+    op_results.resize_with(cap, || None);
+    // `commit_result.op_results` is keyed by apply-time op_index — i.e.
+    // the position in the `pending` queue `commit_inner` walked. Wire
+    // apply enqueues `effective_ops` into a fresh batch, so apply-time
+    // op_index matches `effective_ops` index, which `original_op_index_for`
+    // maps back to original wire op_index.
+    for (post_idx, slot) in commit_result.op_results.iter().enumerate() {
+        if let Some(result) = slot.clone() {
+            let original_idx = original_op_index_for
+                .get(post_idx)
+                .copied()
+                .expect("op_results post_idx must be in range of effective_ops");
+            op_results[original_idx] = Some(result);
+        }
+    }
+
     Ok(WireApplyOutcome {
         commit_result,
         id_mappings,
         failures,
+        op_results,
     })
 }
 
@@ -417,6 +447,27 @@ pub struct AppliedMutation {
     /// where `op_index` is the position in `operations`. Empty if every
     /// op committed cleanly.
     pub operation_failures: Vec<(u32, OperationFailureInfo)>,
+    /// Per-op synchronous return values, indexed by **broadcast wire
+    /// op_index** (i.e. the position in [`Self::operations`]). Length
+    /// equals `operations.len()`. `Some(OpResult::*)` for ops that
+    /// produced a sync return value (e.g. `storage_pull` →
+    /// `OpResult::StoragePull(Vec<MultiStack>)`); `None` otherwise.
+    ///
+    /// **Disambiguation contract**: a `None` slot means either (a) the
+    /// op succeeded but had no sync return value (e.g. queued config
+    /// ops like `SetStationSlotMode`), or (b) the op was dropped /
+    /// failed at apply time. Consult [`Self::operation_failures`] —
+    /// if `op_index` appears there, the op didn't apply; otherwise it
+    /// applied with no result. Ops that *do* emit a result will
+    /// always have `Some(OpResult)` on success, so for those a `None`
+    /// slot unambiguously means "didn't apply."
+    ///
+    /// **Re-keying note**: the in-process `CommitResult.op_results`
+    /// is keyed by apply-time op_index (post-categorize order);
+    /// `apply_wire_segment_batch` re-keys to broadcast op_index for
+    /// this field. Mirrors the existing
+    /// [`Self::operation_failures`] keying contract.
+    pub op_results: Vec<Option<OpResult>>,
 }
 
 /// Describes why a single operation failed during apply.
@@ -853,6 +904,7 @@ mod tests {
             },
             item_loss: ItemLossReport::default(),
             operation_failures: vec![],
+            op_results: vec![None],
         };
         let rt = roundtrip!(msg, AppliedMutation);
         assert_eq!(rt.request_id, 7);

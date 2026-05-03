@@ -1798,6 +1798,7 @@ fn mutations_applied_output_forwarded_from_server() {
         id_mappings: IdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
+        op_results: vec![],
     };
 
     let outputs = client.process(ClientInput::ReceiveTick {

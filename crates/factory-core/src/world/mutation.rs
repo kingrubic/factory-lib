@@ -1381,6 +1381,53 @@ pub struct BeltModificationInfo {
 }
 
 // =============================================================================
+// Per-op result (synchronous return values for predictable mutations)
+// =============================================================================
+
+/// Synchronous return value emitted by a queued op whose immediate-form
+/// counterpart returned a value to its caller (e.g. `storage_pull`'s
+/// `Vec<MultiStack>`, `factory_buffer_push`'s leftover count). Carried in
+/// [`CommitResult::op_results`] at the apply-time op_index, then re-keyed
+/// to original wire op_index when populating
+/// `AppliedMutation.op_results` so remote clients see indexes that
+/// match the wire batch they broadcast.
+///
+/// Variants are seeded for every op the render-overlay design plan
+/// (see `.tmp/plan_render_overlay_prediction.md`) calls out as
+/// "needs overlay first." Emission paths fill in per-op as the
+/// individual queueing PRs land — variants here without a writer arm
+/// today are a forward-looking commitment, not dead code.
+///
+/// This enum lives in `factory-core` so `CommitResult` can carry it;
+/// `factory-protocol::mutation` re-exports it for wire consumers.
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum OpResult {
+    /// `storage_pull` — items pulled from the storage as multi-stacks.
+    StoragePull(Vec<MultiStack>),
+    /// `storage_set_slot` — displaced or overflow stack from the
+    /// existing slot contents.
+    StorageSetSlot(Option<Stack>),
+    /// `storage_take_slot` — stack removed from the slot, if any.
+    StorageTakeSlot(Option<Stack>),
+    /// `storage_move_stack` — overflow stack from a same-type merge,
+    /// or displaced stack on a swap.
+    StorageMoveStack(Option<Stack>),
+    /// `storage_split_stack` — overflow stack from a same-type merge
+    /// at the destination.
+    StorageSplitStack(Option<Stack>),
+    /// `storage_push_stacks` — stacks that could not fit.
+    StoragePushStacks(Vec<Stack>),
+    /// `factory_buffer_push` — count of items that could not fit.
+    FactoryBufferPush(u16),
+    /// `factory_buffer_pull` — pulled stack, if any.
+    FactoryBufferPull(Option<Stack>),
+    /// `station_slot_add_items` — new item count after the add.
+    StationSlotAddItems(u16),
+    /// `station_slot_remove_items` — count of items actually removed.
+    StationSlotRemoveItems(u16),
+}
+
+// =============================================================================
 // Commit Result
 // =============================================================================
 
@@ -1508,6 +1555,22 @@ pub struct CommitResult {
     /// entry is the implicit-node removal result (network-splits described
     /// by `FluidNodeRemovalResult`). Emitted in op order.
     pub fluid_port_disconnections: Vec<FluidNodeRemovalResult>,
+    /// Per-op synchronous return values, indexed by **apply-time
+    /// op_index** (i.e. the position in the post-categorize apply
+    /// order this commit drove). Pre-allocated to the queued op count
+    /// at the top of `commit_inner`. `Some(OpResult::*)` for ops that
+    /// emit a sync result; `None` otherwise (or for ops that failed
+    /// at apply time — consult [`CommitFailures::failures`] /
+    /// `AppliedMutation.operation_failures` to disambiguate).
+    ///
+    /// **Wire re-keying contract**:
+    /// `apply_wire_segment_batch` re-keys this from apply-time op_index
+    /// back to the broadcast `AppliedMutation.operations` op_index by
+    /// walking `original_op_index_for[apply_idx] -> applied[orig]`.
+    /// Wire consumers see the original wire op_index space; in-process
+    /// callers driving `commit_inner` directly see the apply-time
+    /// space (matches `failures` keying).
+    pub op_results: Vec<Option<OpResult>>,
 }
 
 impl CommitResult {
@@ -2085,8 +2148,11 @@ pub(crate) enum PendingOperation {
 
 /// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
 /// station's drone count for one [`TransportMode`].
-#[derive(Debug, Clone, Copy)]
-pub(crate) enum DroneCountChange {
+///
+/// Public + rkyv-derivable so the wire `MutationOp::SetStationDroneCount`
+/// variant can carry the same enum across the network.
+#[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum DroneCountChange {
     /// Absolute new total (matches the old immediate
     /// `set_station_drone_count`). Fails with
     /// [`DroneError::InFlightDronesExceedCount`] if the requested total
@@ -2683,6 +2749,14 @@ impl SegmentMutationBatch {
         result
             .added_fluid_sources
             .resize_with(self.pending_fluid_source_count as usize, || None);
+        // `op_results` parallels `self.pending`: every queued op gets a
+        // slot at its apply-time op_index. Apply helpers for ops that
+        // emit a sync return value (storage_pull, factory_buffer_*,
+        // station_slot_*_items, etc. — landing in PR3+) write
+        // `Some(OpResult::*)` into their slot. Config-only ops leave
+        // `None`; failed ops also leave `None` (consult `failures` to
+        // disambiguate).
+        result.op_results.resize_with(self.pending.len(), || None);
         let mut failures = Vec::new();
 
         // Coarse decompile hook (closes #74): any queued mutation on a
@@ -4040,6 +4114,26 @@ impl SegmentMutationBatch {
             station: station.into(),
             mode,
             change: DroneCountChange::Remove(count),
+        });
+        self
+    }
+
+    /// Queues a drone-count change with an explicit [`DroneCountChange`]
+    /// — used by the wire executor (`MutationOp::SetStationDroneCount`)
+    /// to forward set/add/remove without dispatching on the variant. The
+    /// three typed wrappers ([`Self::set_station_drone_count`],
+    /// [`Self::add_station_drones`], [`Self::remove_station_drones`])
+    /// remain the preferred direct-call surface.
+    pub fn set_station_drone_count_change(
+        &mut self,
+        station: impl Into<BuilderStationRef>,
+        mode: TransportMode,
+        change: DroneCountChange,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetStationDroneCount {
+            station: station.into(),
+            mode,
+            change,
         });
         self
     }

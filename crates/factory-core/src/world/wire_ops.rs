@@ -11,19 +11,21 @@
 //! reach `validate_*_ref` (whose wrappers stay `pub(super)` — see
 //! `ref_validation.rs`).
 
+use crate::drone::SlotMode;
 use crate::logistics::RouterPortSlot;
 use crate::production::Recipe;
 use crate::world::mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
-    FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, PendingBeltId,
-    PendingEdgeSpec, PendingFluidTankId, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
-    StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, DroneCountChange,
+    FactoryIdRef, FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
+    PendingBeltId, PendingEdgeSpec, PendingFluidTankId, RouterIdRef, RouterSpec, SegmentMutation,
+    StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
     BeltRef, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef, FluidVolume,
-    PassiveFluidSourceRef, RouterRef, SegmentId, StationRef, StorageRef,
+    ItemType, PassiveFluidSourceRef, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
+    StationSlotId, StorageRef, TransportMode,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -195,6 +197,58 @@ pub enum MutationOp {
     /// Disconnect a factory's fluid output port. Mirror of
     /// `DisconnectFluidInput` for producer buffers.
     DisconnectFluidOutput { factory: FactoryIdRef, port: u8 },
+    /// Set or clear a station slot's filtered item type. Maps to
+    /// `SegmentMutation::set_station_slot_item_type`. Rebuilds the
+    /// implied `BufferFilter` on every belt buffer attached to the
+    /// slot at apply time; items incompatible with the new filter
+    /// land in `CommitResult::item_loss.station_slots`.
+    SetStationSlotItemType {
+        station: StationIdRef,
+        slot: StationSlotId,
+        item_type: Option<ItemType>,
+    },
+    /// Set a station slot's [`SlotMode`]. Maps to
+    /// `SegmentMutation::set_station_slot_mode`. Filter rebuilds only
+    /// happen when the implied filter actually changes (Disabled ↔
+    /// Supply/Demand); same-shape transitions skip the walk.
+    SetStationSlotMode {
+        station: StationIdRef,
+        slot: StationSlotId,
+        mode: SlotMode,
+    },
+    /// Set a station's slot-limit config id. Maps to
+    /// `SegmentMutation::set_station_slot_limit_config_id`. Writes the
+    /// new id onto `StationConfig` and every connected belt buffer's
+    /// stored `slot_limit_config_id`. Fails apply with
+    /// `MutationError::InvalidSlotLimitConfigId` if the id isn't
+    /// registered.
+    SetStationSlotLimitConfigId {
+        station: StationIdRef,
+        config_id: SlotLimitConfigId,
+    },
+    /// Set a storage's slot-limit config id. Maps to
+    /// `SegmentMutation::set_storage_slot_limit_config_id`. Pure local
+    /// field write; storage belt-side connections wire as
+    /// `BufferRef::Storage` (no per-buffer copy of the id), so only
+    /// the storage struct is mutated. Fails apply with
+    /// `MutationError::InvalidSlotLimitConfigId` if the id isn't
+    /// registered.
+    SetStorageSlotLimitConfigId {
+        storage: StorageIdRef,
+        config_id: SlotLimitConfigId,
+    },
+    /// Change a station's drone count for one [`TransportMode`]. Maps
+    /// to `SegmentMutation::{set_station_drone_count, add_station_drones,
+    /// remove_station_drones}` — the [`DroneCountChange`] discriminant
+    /// picks set/add/remove. Fails apply with
+    /// `MutationError::StationDroneOperationFailed` wrapping a
+    /// `DroneError` if the resulting total is below the in-flight
+    /// floor (Set/Remove) at apply time.
+    SetStationDroneCount {
+        station: StationIdRef,
+        mode: TransportMode,
+        change: DroneCountChange,
+    },
 }
 
 // =============================================================================
@@ -396,6 +450,33 @@ pub fn apply_ops_to_batch(
             }
             MutationOp::DisconnectFluidOutput { factory, port } => {
                 m.disconnect_fluid_output(*factory, *port);
+            }
+            MutationOp::SetStationSlotItemType {
+                station,
+                slot,
+                item_type,
+            } => {
+                m.set_station_slot_item_type(*station, *slot, *item_type);
+            }
+            MutationOp::SetStationSlotMode {
+                station,
+                slot,
+                mode,
+            } => {
+                m.set_station_slot_mode(*station, *slot, *mode);
+            }
+            MutationOp::SetStationSlotLimitConfigId { station, config_id } => {
+                m.set_station_slot_limit_config_id(*station, *config_id);
+            }
+            MutationOp::SetStorageSlotLimitConfigId { storage, config_id } => {
+                m.set_storage_slot_limit_config_id(*storage, *config_id);
+            }
+            MutationOp::SetStationDroneCount {
+                station,
+                mode,
+                change,
+            } => {
+                m.set_station_drone_count_change(*station, *mode, *change);
             }
         }
     }
@@ -619,7 +700,8 @@ fn validate_op_at_index(
             }
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
-        MutationOp::RemoveStorage { storage, .. } => {
+        MutationOp::RemoveStorage { storage, .. }
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => {
             if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
                 universe.validate_storage_ref(r, *generation).map_err(|e| {
@@ -643,7 +725,11 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::RemoveStation { station, .. } => {
+        MutationOp::RemoveStation { station, .. }
+        | MutationOp::SetStationSlotItemType { station, .. }
+        | MutationOp::SetStationSlotMode { station, .. }
+        | MutationOp::SetStationSlotLimitConfigId { station, .. }
+        | MutationOp::SetStationDroneCount { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe.validate_station_ref(r, *generation).map_err(|e| {
@@ -986,7 +1072,12 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::ConnectFluidInput { .. }
         | MutationOp::DisconnectFluidInput { .. }
         | MutationOp::ConnectFluidOutput { .. }
-        | MutationOp::DisconnectFluidOutput { .. } => Ok(()),
+        | MutationOp::DisconnectFluidOutput { .. }
+        | MutationOp::SetStationSlotItemType { .. }
+        | MutationOp::SetStationSlotMode { .. }
+        | MutationOp::SetStationSlotLimitConfigId { .. }
+        | MutationOp::SetStorageSlotLimitConfigId { .. }
+        | MutationOp::SetStationDroneCount { .. } => Ok(()),
     }
 }
 
@@ -1238,7 +1329,12 @@ mod cascade_remap_tests {
                 | MutationOp::ConnectFluidInput { .. }
                 | MutationOp::DisconnectFluidInput { .. }
                 | MutationOp::ConnectFluidOutput { .. }
-                | MutationOp::DisconnectFluidOutput { .. } => "no-pending-belt-or-tank",
+                | MutationOp::DisconnectFluidOutput { .. }
+                | MutationOp::SetStationSlotItemType { .. }
+                | MutationOp::SetStationSlotMode { .. }
+                | MutationOp::SetStationSlotLimitConfigId { .. }
+                | MutationOp::SetStorageSlotLimitConfigId { .. }
+                | MutationOp::SetStationDroneCount { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -1791,6 +1887,137 @@ mod cascade_remap_tests {
                         current_generation: 1,
                     },
                     "reused factory slot must surface Mismatch with post-bump generation",
+                );
+            }
+            other => panic!("expected StaleRef, got {:?}", other),
+        }
+    }
+
+    // =========================================================================
+    // PR1: queued-config-op wire variants — round-trip + validation
+    //
+    // Compile-time exhaustiveness for `apply_ops_to_batch`,
+    // `validate_op_at_index`, `remap_pending_refs_in_op`, the resolver
+    // matches, and `every_mutation_op_variant_is_classified_for_remap`
+    // is the load-bearing regression net for the 5 new variants. The
+    // tests below additionally prove the wire variant actually routes
+    // to the right queued builder method (round-trip), and that the
+    // ABA validation arms fire (stale-ref).
+    //
+    // Picked SetStorageSlotLimitConfigId as the canonical case because
+    // its builder counterpart has the simplest segment-state assertion
+    // (`storage_slot_limit_config_id` query). The other 4 variants
+    // share executor / validator / resolver shape; their builder
+    // counterparts are covered end-to-end in
+    // `tests/drone/station_mutation.rs` and `tests/mutation_coverage.rs`.
+    // =========================================================================
+
+    /// `MutationOp::SetStorageSlotLimitConfigId` round-trips through
+    /// `apply_ops_to_batch` to the `set_storage_slot_limit_config_id`
+    /// builder method, which writes the new id onto the storage at
+    /// commit time.
+    #[test]
+    fn wire_set_storage_slot_limit_config_id_round_trip() {
+        use crate::logistics::SlotLimitConfig;
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let initial = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let upgraded = universe.add_slot_limit_config(SlotLimitConfig::new(50));
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+
+        let added = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, initial));
+            })
+            .unwrap()
+            .unwrap();
+        let (storage_id, gen_) = added.added_storages[0].unwrap();
+
+        let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
+            storage: StorageIdRef::existing(storage_id, gen_),
+            config_id: upgraded,
+        }];
+        universe
+            .mutate_segment(seg_id, |m| {
+                apply_ops_to_mutation(m, &ops);
+            })
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            universe
+                .storage_slot_limit_config_id(factory_types::StorageRef::new(seg_id, storage_id)),
+            Some(upgraded),
+            "wire SetStorageSlotLimitConfigId must write the new config id",
+        );
+    }
+
+    /// Stale `StorageIdRef::External` generation surfaces as a wire
+    /// validation failure (proves the new variant is plumbed through
+    /// `validate_op_at_index`).
+    #[test]
+    fn wire_set_storage_slot_limit_config_id_stale_ref_validates() {
+        use crate::logistics::SlotLimitConfig;
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+
+        let storage_id = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, cfg));
+            })
+            .unwrap()
+            .unwrap()
+            .added_storages[0]
+            .unwrap()
+            .0;
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.remove_storage(storage_id);
+            })
+            .unwrap()
+            .unwrap();
+        let _reused = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, cfg));
+            })
+            .unwrap()
+            .unwrap();
+
+        let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
+            storage: StorageIdRef::existing(storage_id, 0), // stale gen
+            config_id: cfg,
+        }];
+        let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+        assert_eq!(failures.len(), 1, "stale storage gen must be caught");
+        match &failures[0] {
+            WireValidationError::StaleRef {
+                op_index,
+                kind,
+                error,
+            } => {
+                assert_eq!(*op_index, 0);
+                assert_eq!(*kind, WireRefKind::Storage);
+                assert_eq!(
+                    *error,
+                    WireStaleRefDetail::Mismatch {
+                        claimed_generation: 0,
+                        current_generation: 1,
+                    },
                 );
             }
             other => panic!("expected StaleRef, got {:?}", other),

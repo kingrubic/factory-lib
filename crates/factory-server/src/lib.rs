@@ -2337,6 +2337,7 @@ fn apply_single_mutation(
         id_mappings: outcome.id_mappings,
         item_loss: outcome.commit_result.item_loss,
         operation_failures: outcome.failures,
+        op_results: outcome.op_results,
     })
 }
 
