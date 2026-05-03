@@ -1839,19 +1839,59 @@ impl Universe {
     where
         F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
     {
-        let segment_arc = self.segment_arc(segment)?.clone();
-
-        // Commit mutation while segment is locked, then drop the lock before
-        // processing side effects (fluid node cleanup needs to lock segments).
-        let result = {
-            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+        self.commit_segment_locked(segment, |seg, registry| {
             let mut mutation = seg.begin_mutation();
             f(&mut mutation);
-            mutation.commit(&self.slot_limit_registry)
+            mutation.commit(registry)
+        })
+    }
+
+    /// Locks the segment, runs `f` to produce a [`CommitResult`], releases
+    /// the lock, then runs [`apply_commit_side_effects`] for the
+    /// world-level bookkeeping (power-node graph membership, power/fluid
+    /// offline reports, fluid detachment for removed factories).
+    ///
+    /// Single source of truth for the segment-mutation lock + post-commit
+    /// pipeline. Both [`mutate_segment`] (closure form) and
+    /// `commit_segment_batch` (owned-batch form, see future phases) call
+    /// this helper. Keeping the post-commit step here means alternative
+    /// mutation entry points cannot diverge on side-effect handling.
+    ///
+    /// `f` receives a `&mut Segment` and the universe's slot-limit registry
+    /// and returns the commit result. Building the [`SegmentMutation`] is
+    /// the caller's responsibility — closure callers do `begin_mutation()`,
+    /// owned-batch callers do `SegmentMutation::from_batch(...)`.
+    ///
+    /// [`apply_commit_side_effects`]: Universe::apply_commit_side_effects
+    /// [`CommitResult`]: super::mutation::CommitResult
+    /// [`mutate_segment`]: Universe::mutate_segment
+    /// [`SegmentMutation`]: super::mutation::SegmentMutation
+    #[allow(clippy::result_large_err)]
+    fn commit_segment_locked<F>(
+        &mut self,
+        segment: SegmentId,
+        f: F,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>>
+    where
+        F: FnOnce(
+            &mut Segment,
+            &SlotLimitConfigRegistry,
+        )
+            -> Result<super::mutation::CommitResult, super::mutation::CommitFailures>,
+    {
+        let segment_arc = self.segment_arc(segment)?.clone();
+
+        // Commit while segment is locked, then drop the lock before
+        // processing side effects (fluid node cleanup needs to lock
+        // segments).
+        let result = {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            f(&mut seg, &self.slot_limit_registry)
         };
 
-        // Side effects fire for whatever committed — Ok's `CommitResult` or
-        // Err's `partial_result`. The segment has been mutated either way.
+        // Side effects fire for whatever committed — Ok's `CommitResult`
+        // or Err's `partial_result`. The segment has been mutated either
+        // way.
         let commit_ref: &super::mutation::CommitResult = match &result {
             Ok(r) => r,
             Err(cf) => &cf.partial_result,

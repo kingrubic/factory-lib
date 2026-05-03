@@ -18,7 +18,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Storage Strategies](docs/claude/storage-strategies.md) — per-entity inventory of containers (SoA, DenseMap, BTreeMap, etc.) and the DenseMap+monotonic anti-pattern
 - [Scope Boundaries](docs/claude/scope-boundaries.md) — what this library does and does not do (sim only, not renderer)
 - [Compiled Mode](docs/claude/compiled-mode.md) — when a balanced segment skips intermediates: rules, decompile triggers, conservation contract, frozen-vs-stepped table
-- [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
+- [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: tiered mutation wire types (Segment / World / Universe), per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
 
 ## Build and Test Commands
 
