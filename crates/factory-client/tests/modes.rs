@@ -1686,8 +1686,9 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
         .unwrap()
         .unwrap();
 
-    let consumer_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(1))
+    let consumer_id = commit.added_factories[1]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     client
@@ -1875,11 +1876,13 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
         .unwrap()
         .unwrap();
 
-    let generator_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let generator_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
-    let consumer_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(1))
+    let consumer_id = commit.added_factories[1]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     client
@@ -2016,11 +2019,10 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
-    let storage_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId(0))
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let storage_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
@@ -2147,11 +2149,10 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
-    let storage_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId(0))
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let storage_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     let storage_ref = factory_types::StorageRef::new(segment_id, storage_id);
@@ -2262,8 +2263,9 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     // Observe the factory and run a few ticks so it's producing
@@ -2359,9 +2361,7 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Prime the belt with some items
     for _ in 0..20 {
@@ -2473,9 +2473,7 @@ fn belt_cache_after_belt_removal() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     client
         .client_mut()
@@ -2560,8 +2558,9 @@ fn factory_cache_after_factory_removal() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     // Observe the factory and run a few ticks
@@ -2651,14 +2650,14 @@ fn belt_cache_after_reconnect_edge() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let storage_a_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
-    let storage_a_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId(0))
-        .unwrap();
-    let storage_b_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId(1))
+    let storage_b_id = commit.added_storages[1]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let storage_a_ref = factory_types::StorageRef::new(segment_id, storage_a_id);
     let storage_b_ref = factory_types::StorageRef::new(segment_id, storage_b_id);
@@ -2747,8 +2746,9 @@ fn factory_cache_after_set_recipe_with_buffers() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     // Observe and verify NoRecipe status
@@ -2849,8 +2849,9 @@ fn add_factory_then_observe_cache_syncs() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     // Observe the new factory
@@ -2923,9 +2924,7 @@ fn belt_cache_after_shrink_belt() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     client
         .client_mut()
@@ -3025,8 +3024,9 @@ fn factory_buffer_push_pull_via_port() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -3105,8 +3105,9 @@ fn factory_buffer_push_out_of_range_port() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -3152,8 +3153,9 @@ fn observe_factory_enables_buffer_port_count() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_ref = factory_types::FactoryRef::new(segment_id, factory_id);
 
@@ -3210,8 +3212,9 @@ fn factory_slot_reuse_buffer_correctness() {
         .unwrap()
         .unwrap();
 
-    let factory_a = commit_a
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_a = commit_a.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_a_ref = FactoryRef::new(segment_id, factory_a);
 
@@ -3264,8 +3267,9 @@ fn factory_slot_reuse_buffer_correctness() {
         .unwrap()
         .unwrap();
 
-    let factory_b = commit_b
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_b = commit_b.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_b_ref = FactoryRef::new(segment_id, factory_b);
 
@@ -3352,8 +3356,9 @@ fn recipe_change_buffer_correctness() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -3467,8 +3472,9 @@ fn factory_buffer_slot_info_returns_correct_port() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit
-        .factory(factory_core::world::mutation::PendingFactoryId(0))
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -5049,7 +5055,7 @@ fn fluid_buffer_cache_observe_stale_id_does_not_create_phantom() {
 fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
     use factory_client::FactoryBufferPort;
     use factory_core::logistics::Stack;
-    use factory_core::world::mutation::{FactorySpec, PendingFactoryId};
+    use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch, Ticks};
 
     let mut host = ListenHost::new();
@@ -5091,8 +5097,14 @@ fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
         .unwrap()
         .unwrap();
 
-    let factory_a = commit.factory(PendingFactoryId(0)).unwrap();
-    let factory_b = commit.factory(PendingFactoryId(1)).unwrap();
+    let factory_a = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
+        .unwrap();
+    let factory_b = commit.added_factories[1]
+        .as_ref()
+        .map(|(id, _)| *id)
+        .unwrap();
     let world = WorldId(0);
 
     host.client_mut()
@@ -5146,7 +5158,7 @@ fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
 fn factory_cache_buffer_push_visible_same_frame() {
     use factory_client::FactoryBufferPort;
     use factory_core::logistics::Stack;
-    use factory_core::world::mutation::{FactorySpec, PendingFactoryId};
+    use factory_core::world::mutation::FactorySpec;
     use factory_types::{FactoryRef, ItemBatch};
 
     let mut host = ListenHost::new();
@@ -5174,7 +5186,10 @@ fn factory_cache_buffer_push_visible_same_frame() {
         .unwrap()
         .unwrap();
 
-    let factory_id = commit.factory(PendingFactoryId(0)).unwrap();
+    let factory_id = commit.added_factories[0]
+        .as_ref()
+        .map(|(id, _)| *id)
+        .unwrap();
     let factory_ref = FactoryRef::new(segment_id, factory_id);
     let world = WorldId(0);
 

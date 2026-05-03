@@ -1703,10 +1703,14 @@ fn wire_pending_ref_cascade_drops_when_target_addedge_filtered() {
                     },
                 },
                 CoreMutationOp::RemoveBelt {
-                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(0)),
+                    belt: factory_core::world::BeltIdRef::Pending(
+                        PendingBeltId::from_position_for_tests(0),
+                    ),
                 },
                 CoreMutationOp::RemoveBelt {
-                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(1)),
+                    belt: factory_core::world::BeltIdRef::Pending(
+                        PendingBeltId::from_position_for_tests(1),
+                    ),
                 },
             ],
         },
@@ -1913,7 +1917,9 @@ fn lockstep_remap_when_addedge_filtered_with_downstream_pending_ref() {
                     },
                 },
                 CoreMutationOp::ConnectBeltToRouter {
-                    belt: factory_core::world::BeltIdRef::Pending(PendingBeltId(2)),
+                    belt: factory_core::world::BeltIdRef::Pending(
+                        PendingBeltId::from_position_for_tests(2),
+                    ),
                     belt_end: factory_core::world::BeltEnd::Front,
                     router: RouterIdRef::External {
                         id: router_id,

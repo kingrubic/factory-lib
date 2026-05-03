@@ -1048,7 +1048,7 @@ impl SegmentBuilder {
                 }
                 Endpoint::Router(rid, kind) => {
                     BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::Router {
-                        router: BuilderRouterRef::Pending(PendingRouterId(
+                        router: BuilderRouterRef::Pending(PendingRouterId::from_position(
                             u16::try_from(rid).expect("router index exceeds u16::MAX"),
                         )),
                         slot: RouterPortSlot::append(kind),

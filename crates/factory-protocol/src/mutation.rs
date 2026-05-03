@@ -938,66 +938,13 @@ mod tests {
         }
     }
 
-    // =========================================================================
-    // Wire IR end-to-end: pending refs across apply_ops_to_mutation
-    // =========================================================================
-
-    /// Constructs `Vec<MutationOp>` with a downstream op that references an
-    /// entity via `Pending(...)`, runs it through `apply_ops_to_mutation`,
-    /// commits, and verifies the pending ref resolved correctly.
-    /// Exercises the in-batch pending-ref contract (wire ops can
-    /// reference entities added earlier in the same batch) end-to-end
-    /// through the shared executor — not just the builder path.
-    #[test]
-    fn apply_ops_to_mutation_resolves_pending_factory_ref() {
-        use factory_core::production::Recipe;
-        use factory_core::world::{PendingFactoryId, Segment};
-        use factory_types::SlotLimitConfigId;
-
-        let mut segment = Segment::new(
-            vec![],
-            Default::default(),
-            Default::default(),
-            vec![],
-            Default::default(),
-            vec![],
-        );
-
-        let ops = vec![
-            MutationOp::AddFactory {
-                // Config id 0 is the unlimited config that `commit_default`
-                // installs via `SlotLimitConfigRegistry::with_unlimited`.
-                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, SlotLimitConfigId(0)),
-            },
-            MutationOp::SetFactoryRecipe {
-                factory: FactoryIdRef::Pending(PendingFactoryId(0)),
-                recipe: Recipe {
-                    input_requirements: vec![],
-                    output_products: vec![],
-                    fluid_inputs: vec![],
-                    fluid_outputs: vec![],
-                    research_contributions: vec![],
-                },
-                ticks_per_cycle: 30,
-            },
-            MutationOp::RemoveFactory {
-                factory: FactoryIdRef::Pending(PendingFactoryId(0)),
-                cascade: true,
-            },
-        ];
-
-        let mut mutation = segment.begin_mutation();
-        apply_ops_to_mutation(&mut mutation, &ops);
-        let result = mutation.commit_default().expect("atomic commit");
-
-        // The pending factory was added, its recipe was set via a pending
-        // ref, then it was removed via the same pending ref — all within
-        // one wire-IR batch with no round-trip to learn the real id.
-        let real_id = result
-            .factory(PendingFactoryId(0))
-            .expect("pending→real mapping recorded");
-        assert!(result.removed_factories.contains(&real_id));
-    }
+    // Wire-IR pending-ref end-to-end test (`apply_ops_to_mutation_resolves_
+    // pending_factory_ref`) lives in `factory-core/src/world/wire_ops.rs`.
+    // It needs `pub(crate) PendingFactoryId::from_position` to construct
+    // the wire-side `FactoryIdRef::Pending` value, which factory-protocol
+    // (a separate crate) cannot reach. Since `apply_ops_to_mutation` and
+    // its tests already live in factory-core, the test is naturally
+    // placed there.
 
     #[test]
     fn mutation_error_variants_roundtrip() {

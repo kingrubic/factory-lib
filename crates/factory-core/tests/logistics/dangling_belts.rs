@@ -68,9 +68,7 @@ fn dangling_belt_fills_from_storage() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // --- Intermediate observation: after a few ticks, items are on the belt
     //     but haven't reached the front yet. They form a contiguous block
@@ -178,9 +176,7 @@ fn dangling_belt_fills_from_factory() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // --- Intermediate observation after ~16 ticks:
     //     Factory has produced ~4 items. The leading item has reached the
@@ -277,9 +273,7 @@ fn dangling_belt_stalls_when_full() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Fill the belt. With 5 slots and speed=ITEM_SIZE:
     //   ~5 ticks for the first item to reach front
@@ -394,15 +388,9 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         .unwrap()
         .unwrap();
 
-    let input_belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
-    let output_a_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(1))
-        .unwrap();
-    let output_b_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(2))
-        .unwrap();
+    let input_belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let output_a_id = commit.added_belts[1].as_ref().map(|(id, _)| *id).unwrap();
+    let output_b_id = commit.added_belts[2].as_ref().map(|(id, _)| *id).unwrap();
 
     // --- Phase 1: Input belt filling ---
     // After ~15 ticks, items should be flowing from storage through input belt.
@@ -538,9 +526,7 @@ fn full_dangling_belt_wake_is_tick_never() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Fill the belt completely
     run_checked(&mut universe, segment_id, 20);
@@ -605,9 +591,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run until belt has items at front but is not full
     // With slow speed, items take longer to reach front
@@ -696,9 +680,7 @@ fn slow_belt_pull_rate_matches_speed() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Track item count on each tick
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);

@@ -1885,7 +1885,7 @@ impl Universe {
         &mut self,
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
-        let pending = PendingFluidNodeId(0);
+        let pending = PendingFluidNodeId::from_position(0);
         let commit = self
             .mutate_segment(segment_id, |m| {
                 let _ = m.add_fluid_node();
@@ -2093,7 +2093,7 @@ impl Universe {
             .map_err(|e| expect_fluid_node_error(e, "add_tank"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
-            .fluid_tank(PendingFluidTankId(0))
+            .fluid_tank(PendingFluidTankId::from_position(0))
             .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
@@ -2180,7 +2180,7 @@ impl Universe {
         // The apply helper for AddPassiveFluidSource has no silent-skip path
         // (no refs to resolve), so this `ok_or` is unreachable today.
         commit
-            .fluid_source(PendingPassiveFluidSourceId(0))
+            .fluid_source(PendingPassiveFluidSourceId::from_position(0))
             .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 

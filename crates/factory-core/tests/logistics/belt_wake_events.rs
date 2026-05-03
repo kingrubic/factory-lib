@@ -83,9 +83,7 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
         .unwrap()
         .unwrap();
 
-    let _belt_0 = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run enough ticks for the middle storage to fill up and belt 0 to block
     run_checked(&mut universe, segment_id, 30);
@@ -319,12 +317,8 @@ fn storage_empty_to_non_empty_wakes_downstream() {
         .unwrap()
         .unwrap();
 
-    let _belt_0 = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
-    let _belt_1 = commit
-        .belt(factory_core::world::mutation::PendingBeltId(1))
-        .unwrap();
+    let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
+    let _belt_1 = commit.added_belts[1].as_ref().map(|(id, _)| *id).unwrap();
 
     // Initially, belt 1 should be sleeping because middle storage is empty
     // and belt 1 has nothing to pull.
@@ -431,9 +425,7 @@ fn storage_full_to_non_full_wakes_upstream() {
         .unwrap()
         .unwrap();
 
-    let _belt_0 = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run the system for a while — items should flow through the bottleneck
     run_checked(&mut universe, segment_id, 200);
@@ -817,9 +809,7 @@ fn factory_consumes_wakes_upstream_belt() {
         .unwrap()
         .unwrap();
 
-    let belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run for a while — factory should cycle multiple times, consuming items
     // and upstream belt should keep feeding it
@@ -910,9 +900,7 @@ fn router_consumes_wakes_upstream_belt() {
         .unwrap()
         .unwrap();
 
-    let _belt_0 = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run for a while — items should flow through the system
     run_checked(&mut universe, segment_id, 100);
@@ -985,9 +973,7 @@ fn belt_sleeps_on_full_factory_buffer() {
         .unwrap()
         .unwrap();
 
-    let _belt_id = commit
-        .belt(factory_core::world::mutation::PendingBeltId(0))
-        .unwrap();
+    let _belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Run enough to fill the factory's input buffer
     // Belt speed = ITEM_SIZE means ~1 item/tick, buffer fills quickly

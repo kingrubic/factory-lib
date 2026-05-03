@@ -95,65 +95,133 @@ const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 // Pending ID Types
 // =============================================================================
 
-/// Pending factory ID for a factory that will be created on commit.
+/// Generates an opaque pending-ID newtype: `pub struct $name(u16)` where
+/// the inner `u16` is private. External callers cannot fabricate or
+/// inspect the position; the only constructions are via the builder
+/// (`SegmentMutation::add_factory` etc., which return the typed value)
+/// and the in-crate `pub(crate) fn from_position` constructor used by
+/// wire-IR remap and inline tests.
 ///
-/// The inner value is the 0-based index into the `AddFactory` ops within the
-/// same mutation batch. Narrow (`u16`) for wire efficiency — a batch is
-/// capped at 65,536 adds of any one kind.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingFactoryId(pub u16);
+/// Wire format is byte-identical to the prior `pub u16` shape: rkyv
+/// archives the field by position regardless of visibility.
+macro_rules! pending_id {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize,
+        )]
+        pub struct $name(u16);
 
-/// Pending storage ID for a storage container that will be created on commit.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingStorageId(pub u16);
+        impl $name {
+            /// Construct from a per-kind position counter. `pub(crate)`:
+            /// only the builder, wire-IR remap, and inline tests should
+            /// fabricate pending IDs by position. External callers
+            /// capture the value from `SegmentMutation::add_*` returns.
+            #[allow(dead_code)] // some kinds construct only via add_* returns
+            pub(crate) fn from_position(n: u16) -> Self {
+                Self(n)
+            }
 
-/// Pending router ID for a router that will be created on commit.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingRouterId(pub u16);
+            /// Per-kind position within the batch. `pub(crate)`: needed
+            /// by wire-IR remap; not part of the public API.
+            #[allow(dead_code)] // wire-IR remap only consumes a few kinds today
+            pub(crate) fn position(self) -> u16 {
+                self.0
+            }
 
-/// Pending belt ID for a belt that will be created on commit.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingBeltId(pub u16);
+            /// Test-only constructor for crates that build wire
+            /// `MutationOp` values with literal pending positions in
+            /// their integration tests (factory-server,
+            /// factory-client). Gated behind the `testing` feature so
+            /// it never appears in production builds. Production
+            /// callers use `SegmentMutation::add_*` typed returns; do
+            /// not call this in non-test code.
+            #[cfg(any(test, feature = "testing"))]
+            pub fn from_position_for_tests(n: u16) -> Self {
+                Self(n)
+            }
 
-/// Pending station ID for a station that will be created on commit.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingStationId(pub u16);
+            /// Test-only position accessor. Mirrors
+            /// [`Self::from_position_for_tests`]'s gating: feature-gated
+            /// so production callers can't reach into the opaque field.
+            #[cfg(any(test, feature = "testing"))]
+            pub fn position_for_tests(self) -> u16 {
+                self.0
+            }
+        }
+    };
+}
 
-/// Pending fluid node ID for a fluid node (pipe junction) that will be created
-/// on commit.
-///
-/// Fluid networks are not directly addressable as pending — they're
-/// implicitly materialized when a node is added or an existing network is
-/// split by disconnect. Clients reference fluid topology by node, tank, or
-/// passive-source handles; the wire carries no `PendingFluidNetworkId`.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingFluidNodeId(pub u16);
+pending_id!(
+    /// Pending factory ID for a factory that will be created on commit.
+    ///
+    /// The inner value is the 0-based index into the `AddFactory` ops
+    /// within the same mutation batch. Narrow (`u16`) for wire efficiency
+    /// — a batch is capped at 65,536 adds of any one kind.
+    PendingFactoryId
+);
 
-/// Pending fluid tank ID for a tank that will be created on commit.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingFluidTankId(pub u16);
+pending_id!(
+    /// Pending storage ID for a storage container that will be created on
+    /// commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingStorageId
+);
 
-/// Pending passive fluid source ID for a source that will be created on commit.
-///
-/// Sources allocate unattached — the returned id resolves against
-/// `CommitResult::fluid_source_id_map` in subsequent attach/detach/remove
-/// ops inside the same batch.
-///
-/// See [`PendingFactoryId`] for sizing rationale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct PendingPassiveFluidSourceId(pub u16);
+pending_id!(
+    /// Pending router ID for a router that will be created on commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingRouterId
+);
+
+pending_id!(
+    /// Pending belt ID for a belt that will be created on commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingBeltId
+);
+
+pending_id!(
+    /// Pending station ID for a station that will be created on commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingStationId
+);
+
+pending_id!(
+    /// Pending fluid node ID for a fluid node (pipe junction) that will be
+    /// created on commit.
+    ///
+    /// Fluid networks are not directly addressable as pending — they're
+    /// implicitly materialized when a node is added or an existing
+    /// network is split by disconnect. Clients reference fluid topology
+    /// by node, tank, or passive-source handles; the wire carries no
+    /// `PendingFluidNetworkId`.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingFluidNodeId
+);
+
+pending_id!(
+    /// Pending fluid tank ID for a tank that will be created on commit.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingFluidTankId
+);
+
+pending_id!(
+    /// Pending passive fluid source ID for a source that will be created
+    /// on commit.
+    ///
+    /// Sources allocate unattached — `CommitResult::fluid_source` resolves
+    /// the returned handle to a real id in subsequent attach/detach/remove
+    /// ops inside the same batch.
+    ///
+    /// See [`PendingFactoryId`] for sizing rationale.
+    PendingPassiveFluidSourceId
+);
 
 // =============================================================================
 // Entity ID references (existing | pending-in-batch)
@@ -2124,7 +2192,7 @@ impl<'a> SegmentMutation<'a> {
     /// Queues a factory to be added.
     /// Returns a pending ID that can be used in edge specifications.
     pub fn add_factory(&mut self, spec: FactorySpec) -> PendingFactoryId {
-        let id = PendingFactoryId(Self::alloc_pending(
+        let id = PendingFactoryId::from_position(Self::alloc_pending(
             &mut self.pending_factory_count,
             "factory",
         ));
@@ -2138,7 +2206,7 @@ impl<'a> SegmentMutation<'a> {
     /// Queues a storage container to be added.
     /// Returns a pending ID that can be used in edge specifications.
     pub fn add_storage(&mut self, spec: StorageSpec) -> PendingStorageId {
-        let id = PendingStorageId(Self::alloc_pending(
+        let id = PendingStorageId::from_position(Self::alloc_pending(
             &mut self.pending_storage_count,
             "storage",
         ));
@@ -2154,7 +2222,8 @@ impl<'a> SegmentMutation<'a> {
     /// Each endpoint can be connected to a buffered node (factory, storage, station slot),
     /// a router port, or left dangling. Returns a pending belt ID.
     pub fn add_edge(&mut self, spec: impl Into<BuilderPendingEdgeSpec>) -> PendingBeltId {
-        let id = PendingBeltId(Self::alloc_pending(&mut self.pending_belt_count, "belt"));
+        let id =
+            PendingBeltId::from_position(Self::alloc_pending(&mut self.pending_belt_count, "belt"));
         self.pending.push(PendingOperation::AddEdge {
             pending_id: id,
             spec: spec.into(),
@@ -2168,7 +2237,7 @@ impl<'a> SegmentMutation<'a> {
     /// are pre-allocated for each port during commit. Belts connect to router ports
     /// via `ConnectionTarget::Router` in `PendingEdgeSpec`.
     pub fn add_router(&mut self, spec: RouterSpec) -> PendingRouterId {
-        let id = PendingRouterId(Self::alloc_pending(
+        let id = PendingRouterId::from_position(Self::alloc_pending(
             &mut self.pending_router_count,
             "router",
         ));
@@ -2184,7 +2253,7 @@ impl<'a> SegmentMutation<'a> {
     /// Returns a pending ID that can be used in edge specifications to connect
     /// belts to the station's slots via `BeltEndpointRef::pending_station_slot`.
     pub fn add_station(&mut self, spec: StationSpec) -> PendingStationId {
-        let id = PendingStationId(Self::alloc_pending(
+        let id = PendingStationId::from_position(Self::alloc_pending(
             &mut self.pending_station_count,
             "station",
         ));
@@ -2202,7 +2271,7 @@ impl<'a> SegmentMutation<'a> {
     /// Returns a [`PendingFluidNodeId`] that later ops in the same batch can
     /// reference via [`BuilderFluidNodeRef::Pending`].
     pub fn add_fluid_node(&mut self) -> PendingFluidNodeId {
-        let id = PendingFluidNodeId(Self::alloc_pending(
+        let id = PendingFluidNodeId::from_position(Self::alloc_pending(
             &mut self.pending_fluid_node_count,
             "fluid node",
         ));
@@ -2267,7 +2336,7 @@ impl<'a> SegmentMutation<'a> {
         node: impl Into<BuilderFluidNodeRef>,
         capacity: FluidVolume,
     ) -> PendingFluidTankId {
-        let id = PendingFluidTankId(Self::alloc_pending(
+        let id = PendingFluidTankId::from_position(Self::alloc_pending(
             &mut self.pending_fluid_tank_count,
             "fluid tank",
         ));
@@ -2293,7 +2362,7 @@ impl<'a> SegmentMutation<'a> {
     /// [`SegmentMutation::attach_passive_fluid_source`] to bind the returned
     /// pending id to a node.
     pub fn add_passive_fluid_source(&mut self, rate: FluidRate) -> PendingPassiveFluidSourceId {
-        let id = PendingPassiveFluidSourceId(Self::alloc_pending(
+        let id = PendingPassiveFluidSourceId::from_position(Self::alloc_pending(
             &mut self.pending_fluid_source_count,
             "passive fluid source",
         ));

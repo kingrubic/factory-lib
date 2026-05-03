@@ -826,8 +826,8 @@ fn validate_endpoint(
 /// Why a `Pending(N)` ref couldn't be remapped after the wire-layer filter
 /// dropped one or more `Add*` ops earlier in the same batch.
 ///
-/// Wire-pending IDs are per-kind and positional: `PendingBeltId(N)` means
-/// "the N-th `AddEdge` in the original wire batch", and `PendingFluidTankId(N)`
+/// Wire-pending IDs are per-kind and positional: `PendingBeltId::from_position(N)` means
+/// "the N-th `AddEdge` in the original wire batch", and `PendingFluidTankId::from_position(N)`
 /// means "the N-th `AddTank`". When the server filters those `Add*` ops
 /// (stale `Existing*` endpoint, unresolvable `PendingInScheduled`),
 /// downstream `Pending(N)` refs either:
@@ -959,13 +959,13 @@ fn remap_belt_ref(r: &mut BeltIdRef, remap: &[Option<u16>]) -> Result<(), WireCa
     let BeltIdRef::Pending(p) = r else {
         return Ok(());
     };
-    let claimed = p.0;
+    let claimed = p.position();
     let slot = remap
         .get(claimed as usize)
         .copied()
         .ok_or(WireCascadeReason::OutOfRangeBelt { claimed })?;
     let new_pos = slot.ok_or(WireCascadeReason::DroppedAddEdge { claimed })?;
-    *p = PendingBeltId(new_pos);
+    *p = PendingBeltId::from_position(new_pos);
     Ok(())
 }
 
@@ -973,13 +973,13 @@ fn remap_tank_ref(r: &mut FluidTankIdRef, remap: &[Option<u16>]) -> Result<(), W
     let FluidTankIdRef::Pending(p) = r else {
         return Ok(());
     };
-    let claimed = p.0;
+    let claimed = p.position();
     let slot = remap
         .get(claimed as usize)
         .copied()
         .ok_or(WireCascadeReason::OutOfRangeTank { claimed })?;
     let new_pos = slot.ok_or(WireCascadeReason::DroppedAddTank { claimed })?;
-    *p = PendingFluidTankId(new_pos);
+    *p = PendingFluidTankId::from_position(new_pos);
     Ok(())
 }
 
@@ -1083,27 +1083,29 @@ mod cascade_remap_tests {
 
     fn add_tank_op() -> MutationOp {
         MutationOp::AddTank {
-            node: FluidNodeIdRef::Pending(crate::world::mutation::PendingFluidNodeId(0)),
+            node: FluidNodeIdRef::Pending(
+                crate::world::mutation::PendingFluidNodeId::from_position(0),
+            ),
             capacity: 1_000 as FluidVolume,
         }
     }
 
     fn remove_belt(p: u16) -> MutationOp {
         MutationOp::RemoveBelt {
-            belt: BeltIdRef::Pending(PendingBeltId(p)),
+            belt: BeltIdRef::Pending(PendingBeltId::from_position(p)),
         }
     }
 
     fn disconnect_belt(p: u16) -> MutationOp {
         MutationOp::DisconnectBeltEnd {
-            belt: BeltIdRef::Pending(PendingBeltId(p)),
+            belt: BeltIdRef::Pending(PendingBeltId::from_position(p)),
             belt_end: BeltEnd::Front,
         }
     }
 
     fn remove_tank(p: u16) -> MutationOp {
         MutationOp::RemoveTank {
-            tank: FluidTankIdRef::Pending(PendingFluidTankId(p)),
+            tank: FluidTankIdRef::Pending(PendingFluidTankId::from_position(p)),
         }
     }
 
@@ -1153,8 +1155,8 @@ mod cascade_remap_tests {
         // them.
         let belt_remap = vec![None, Some(0), Some(1)];
         let inverse = invert_pending_remap(&belt_remap);
-        // Builder PendingBeltId(0) came from original kind-position 1.
-        // Builder PendingBeltId(1) came from original kind-position 2.
+        // Builder PendingBeltId::from_position(0) came from original kind-position 1.
+        // Builder PendingBeltId::from_position(1) came from original kind-position 2.
         assert_eq!(inverse, vec![1, 2]);
     }
 
@@ -1215,7 +1217,7 @@ mod cascade_remap_tests {
     /// Remap rewrites surviving `Pending(N)` refs in place.
     #[test]
     fn remap_in_place_rewrites_pending_belt_ref() {
-        // Survivor PendingBeltId(2) was originally the third AddEdge,
+        // Survivor PendingBeltId::from_position(2) was originally the third AddEdge,
         // shifted to new kind-position 1 after dropping op[0].
         let belt_remap = vec![None, Some(0), Some(1)];
         let mut op = remove_belt(2);
@@ -1223,8 +1225,8 @@ mod cascade_remap_tests {
         assert!(r.is_ok());
         match op {
             MutationOp::RemoveBelt {
-                belt: BeltIdRef::Pending(PendingBeltId(p)),
-            } => assert_eq!(p, 1, "PendingBeltId(2) must remap to Pending(1)"),
+                belt: BeltIdRef::Pending(p),
+            } => assert_eq!(p.position(), 1, "PendingBeltId(2) must remap to Pending(1)"),
             _ => panic!("expected RemoveBelt with rewritten Pending"),
         }
     }
@@ -1233,7 +1235,7 @@ mod cascade_remap_tests {
     /// `DroppedAddEdge` so the caller can cascade-drop the op.
     #[test]
     fn remap_dropped_target_surfaces_cascade() {
-        // PendingBeltId(0) referenced the dropped op[0]'s AddEdge.
+        // PendingBeltId::from_position(0) referenced the dropped op[0]'s AddEdge.
         let belt_remap = vec![None, Some(0)];
         let mut op = remove_belt(0);
         let err = remap_pending_refs_in_op(&mut op, &belt_remap, &[]).unwrap_err();
@@ -1259,8 +1261,8 @@ mod cascade_remap_tests {
         assert!(remap_pending_refs_in_op(&mut survive, &[], &tank_remap).is_ok());
         match survive {
             MutationOp::RemoveTank {
-                tank: FluidTankIdRef::Pending(PendingFluidTankId(p)),
-            } => assert_eq!(p, 0),
+                tank: FluidTankIdRef::Pending(p),
+            } => assert_eq!(p.position(), 0),
             _ => panic!("unexpected"),
         }
         let mut dropped = remove_tank(0);
@@ -1299,7 +1301,7 @@ mod cascade_remap_tests {
         use crate::logistics::router::RouterPortKind;
         let belt_remap = vec![None, Some(0)];
         let mut op = MutationOp::ConnectBeltToRouter {
-            belt: BeltIdRef::Pending(PendingBeltId(1)),
+            belt: BeltIdRef::Pending(PendingBeltId::from_position(1)),
             belt_end: BeltEnd::Front,
             router: RouterIdRef::External {
                 id: factory_types::RouterId::new(1),
@@ -1310,9 +1312,9 @@ mod cascade_remap_tests {
         assert!(remap_pending_refs_in_op(&mut op, &belt_remap, &[]).is_ok());
         match op {
             MutationOp::ConnectBeltToRouter {
-                belt: BeltIdRef::Pending(PendingBeltId(p)),
+                belt: BeltIdRef::Pending(p),
                 ..
-            } => assert_eq!(p, 0),
+            } => assert_eq!(p.position(), 0),
             _ => panic!("unexpected"),
         }
     }
@@ -1325,5 +1327,73 @@ mod cascade_remap_tests {
         let mut op = disconnect_belt(0);
         let err = remap_pending_refs_in_op(&mut op, &belt_remap, &[]).unwrap_err();
         assert_eq!(err, WireCascadeReason::DroppedAddEdge { claimed: 0 });
+    }
+
+    // =========================================================================
+    // Wire IR end-to-end: pending refs across apply_ops_to_mutation
+    //
+    // Relocated from `factory-protocol/src/mutation.rs` — the test needs
+    // `pub(crate) PendingFactoryId::from_position` to construct a wire
+    // `FactoryIdRef::Pending` value, which factory-protocol can't reach
+    // across the crate boundary. Since `apply_ops_to_mutation` lives in
+    // this module, the test is more naturally placed here.
+    // =========================================================================
+
+    /// Constructs `Vec<MutationOp>` with a downstream op that references an
+    /// entity via `Pending(...)`, runs it through `apply_ops_to_mutation`,
+    /// commits, and verifies the pending ref resolved correctly. Exercises
+    /// the in-batch pending-ref contract (wire ops can reference entities
+    /// added earlier in the same batch) end-to-end through the shared
+    /// executor — not just the builder path.
+    #[test]
+    fn apply_ops_to_mutation_resolves_pending_factory_ref() {
+        use crate::production::Recipe;
+        use crate::world::Segment;
+        use crate::world::mutation::{FactoryIdRef, FactorySpec, PendingFactoryId};
+        use factory_types::SlotLimitConfigId;
+
+        let mut segment = Segment::new(
+            vec![],
+            Default::default(),
+            Default::default(),
+            vec![],
+            Default::default(),
+            vec![],
+        );
+
+        let ops = vec![
+            MutationOp::AddFactory {
+                // Config id 0 is the unlimited config that `commit_default`
+                // installs via `SlotLimitConfigRegistry::with_unlimited`.
+                spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, SlotLimitConfigId(0)),
+            },
+            MutationOp::SetFactoryRecipe {
+                factory: FactoryIdRef::Pending(PendingFactoryId::from_position(0)),
+                recipe: Recipe {
+                    input_requirements: vec![],
+                    output_products: vec![],
+                    fluid_inputs: vec![],
+                    fluid_outputs: vec![],
+                    research_contributions: vec![],
+                },
+                ticks_per_cycle: 30,
+            },
+            MutationOp::RemoveFactory {
+                factory: FactoryIdRef::Pending(PendingFactoryId::from_position(0)),
+                cascade: true,
+            },
+        ];
+
+        let mut mutation = segment.begin_mutation();
+        apply_ops_to_mutation(&mut mutation, &ops);
+        let result = mutation.commit_default().expect("atomic commit");
+
+        // The pending factory was added, its recipe was set via a pending
+        // ref, then it was removed via the same pending ref — all within
+        // one wire-IR batch with no round-trip to learn the real id.
+        let real_id = result
+            .factory(PendingFactoryId::from_position(0))
+            .expect("pending→real mapping recorded");
+        assert!(result.removed_factories.contains(&real_id));
     }
 }

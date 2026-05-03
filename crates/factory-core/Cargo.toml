@@ -8,9 +8,12 @@ license.workspace = true
 [features]
 default = []
 # `sanity-check` is the per-commit dev feature flag. It enables runtime
-# invariant `debug_assert!`s and pulls in `client-cache-tracking` so the
-# topology-dirty regression tests run as part of the pre-commit suite.
-sanity-check = ["client-cache-tracking"]
+# invariant `debug_assert!`s and pulls in `testing` (which itself pulls
+# `client-cache-tracking`) so the topology-dirty regression tests run as
+# part of the pre-commit suite and the test-only opaque-id constructors
+# (`Pending*Id::from_position_for_tests`) are reachable from
+# integration-test crates.
+sanity-check = ["testing"]
 stress-tests = []
 # Enables client-side cache-sync tracking: per-segment dirty / removed /
 # buffer-ids-changed bitmaps and the `mark_*_dirty` mutators that

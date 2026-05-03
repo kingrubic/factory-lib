@@ -49,8 +49,9 @@ fn setup_source_belt_storage(
         .unwrap()
         .unwrap();
 
-    let storage_id = commit
-        .storage(factory_core::world::mutation::PendingStorageId(0))
+    let storage_id = commit.added_storages[0]
+        .as_ref()
+        .map(|(id, _)| *id)
         .unwrap();
 
     (universe, segment_id, storage_id)
