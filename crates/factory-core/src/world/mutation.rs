@@ -2131,18 +2131,23 @@ pub(crate) enum DroneCountChange {
 // Segment Mutation Handle
 // =============================================================================
 
-/// Handle for batched modifications to a segment.
+/// Owned, segment-detached queue of mutations to be applied as one batch.
 ///
-/// Supports two kinds of operations:
+/// All "queued" operations from [`SegmentMutation`] (`add_factory`,
+/// `add_edge`, `remove_router`, `set_factory_recipe`, etc.) live here.
+/// Building a batch holds no segment lock — callers can construct one
+/// imperatively with `?` propagation, pass it across function boundaries,
+/// inspect it, log it, and finally hand it to
+/// `Universe::commit_segment_batch` (or its `ClientView` counterpart) to
+/// apply.
 ///
-/// - **Queued operations** (add, remove, reconnect, recipe changes, belt
-///   extend/shrink) are buffered and applied atomically on [`commit()`].
-///   If dropped without committing, queued changes are discarded.
-/// - **Immediate operations** (storage slot manipulation, factory buffer
-///   push/pull, station item/drone changes, coordinate updates) execute
-///   directly on the segment and are **not** reversible on drop.
-pub struct SegmentMutation<'a> {
-    segment: &'a mut Segment,
+/// `SegmentMutation` is the closure-form facade that combines a batch
+/// with a `&mut Segment`; it [`Deref`]s to `SegmentMutationBatch` so the
+/// closure-form callers can call queued-op methods through the existing
+/// `&mut SegmentMutation<'_>` handle without behavior change. Immediate
+/// operations (`storage_set_slot`, `factory_buffer_push`, `wake_belt`,
+/// etc.) stay on `SegmentMutation` because they need the segment borrow.
+pub struct SegmentMutationBatch {
     pending: Vec<PendingOperation>,
     pending_factory_count: u16,
     pending_storage_count: u16,
@@ -2154,11 +2159,46 @@ pub struct SegmentMutation<'a> {
     pending_fluid_source_count: u16,
 }
 
-impl<'a> SegmentMutation<'a> {
-    /// Creates a new mutation handle for a segment.
-    pub(crate) fn new(segment: &'a mut Segment) -> Self {
+impl Default for SegmentMutationBatch {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Handle for batched modifications to a segment.
+///
+/// Supports two kinds of operations:
+///
+/// - **Queued operations** (add, remove, reconnect, recipe changes, belt
+///   extend/shrink) are buffered and applied atomically on [`commit()`].
+///   If dropped without committing, queued changes are discarded. These
+///   live on [`SegmentMutationBatch`]; `SegmentMutation` reaches them via
+///   [`Deref`], so callers continue to write `m.add_factory(...)` etc.
+/// - **Immediate operations** (storage slot manipulation, factory buffer
+///   push/pull, station item changes, coordinate updates) execute
+///   directly on the segment and are **not** reversible on drop.
+pub struct SegmentMutation<'a> {
+    segment: &'a mut Segment,
+    batch: SegmentMutationBatch,
+}
+
+impl<'a> std::ops::Deref for SegmentMutation<'a> {
+    type Target = SegmentMutationBatch;
+    fn deref(&self) -> &SegmentMutationBatch {
+        &self.batch
+    }
+}
+
+impl<'a> std::ops::DerefMut for SegmentMutation<'a> {
+    fn deref_mut(&mut self) -> &mut SegmentMutationBatch {
+        &mut self.batch
+    }
+}
+
+impl SegmentMutationBatch {
+    /// Construct an empty batch.
+    pub fn new() -> Self {
         Self {
-            segment,
             pending: Vec::new(),
             pending_factory_count: 0,
             pending_storage_count: 0,
@@ -2171,6 +2211,1019 @@ impl<'a> SegmentMutation<'a> {
         }
     }
 
+    /// Number of queued operations in this batch.
+    pub fn pending_count(&self) -> usize {
+        self.pending.len()
+    }
+
+    /// `true` if no operations are queued. Mirrors `Vec::is_empty` on the
+    /// underlying queue.
+    pub fn is_empty(&self) -> bool {
+        self.pending.is_empty()
+    }
+}
+
+impl<'a> SegmentMutation<'a> {
+    /// Creates a new mutation handle for a segment.
+    pub(crate) fn new(segment: &'a mut Segment) -> Self {
+        Self {
+            segment,
+            batch: SegmentMutationBatch::new(),
+        }
+    }
+
+    /// Construct a `SegmentMutation` from a pre-built `SegmentMutationBatch`
+    /// and a segment borrow. Used by `Universe::commit_segment_batch` /
+    /// `ClientView::commit_segment_batch` (Phase 5) to apply an owned
+    /// batch built outside the lock inside the same commit pipeline the
+    /// closure form uses. `pub(in crate::world)` so only the world
+    /// module's submodules can call it; external callers go through
+    /// `commit_segment_batch`.
+    #[allow(dead_code)] // wired up by Phase 5 commit_segment_batch
+    pub(in crate::world) fn from_batch(
+        segment: &'a mut Segment,
+        batch: SegmentMutationBatch,
+    ) -> Self {
+        Self { segment, batch }
+    }
+
+    // =========================================================================
+    // Immediate Storage Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
+    ///
+    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
+    /// Handles transition flags for wake propagation on the next tick.
+    pub fn storage_set_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+        stack: Stack,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_empty = storage.is_empty();
+        let was_full = storage.is_full();
+        let result = storage.set_slot(index, stack, config);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
+    }
+
+    /// Removes and returns the stack at a specific slot index.
+    ///
+    /// Handles transition flags for wake propagation on the next tick.
+    pub fn storage_take_slot(
+        &mut self,
+        storage_id: StorageId,
+        index: usize,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let was_full = storage.is_full();
+        let result = storage.take_slot(index);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
+    }
+
+    /// Sets the extraction mode (FIFO or LIFO) for a storage.
+    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        storage.set_mode(mode);
+        self.segment.mark_storage_dirty(storage_id);
+        Some(())
+    }
+
+    /// Moves a stack from one slot to another within a storage.
+    ///
+    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
+    pub fn storage_move_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        to: usize,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_full = storage.is_full();
+        let result = storage.move_stack(from, to, config);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
+    }
+
+    /// Splits items from one slot into another within a storage.
+    pub fn storage_split_stack(
+        &mut self,
+        storage_id: StorageId,
+        from: usize,
+        count: u16,
+        to: usize,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Option<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let result = storage.split_stack(from, count, to, config);
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
+    }
+
+    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
+    pub fn storage_push_stacks(
+        &mut self,
+        storage_id: StorageId,
+        stacks: &[Stack],
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<Vec<Stack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let config = registry.get(storage.slot_limit_config_id());
+        let was_empty = storage.is_empty();
+        let result = storage.push_stacks(stacks, config);
+        if was_empty && !storage.is_empty() {
+            storage.set_became_non_empty();
+        }
+        self.segment.mark_storage_dirty(storage_id);
+        Some(result)
+    }
+
+    /// Pulls items from storage as stacks.
+    pub fn storage_pull(
+        &mut self,
+        storage_id: StorageId,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> Option<Vec<MultiStack>> {
+        let storage = self.segment.storages.get_mut(storage_id)?;
+        let was_full = storage.is_full();
+        let result = storage.pull(max_stacks, stack_size);
+        if was_full && !storage.is_full() {
+            storage.set_became_non_full();
+        }
+        // No-op fast-path: storage was empty / nothing pulled.
+        if !result.is_empty() {
+            self.segment.mark_storage_dirty(storage_id);
+        }
+        Some(result)
+    }
+
+    // =========================================================================
+    // Immediate Factory Buffer Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Pushes a stack into a factory's connection buffer.
+    ///
+    /// Respects the buffer's item filter. Wakes the factory on the next tick.
+    /// Returns the number of items that could not fit (0 = fully accepted).
+    pub fn factory_buffer_push(
+        &mut self,
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        stack: Stack,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<u16> {
+        let buffer_id = self
+            .segment
+            .factory_arrays
+            .resolve_buffer_port(factory_id, port)?;
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(stack.item_type, stack.item_count, config)
+            }
+            ConnectionBuffer::OutputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(stack.item_type, stack.item_count, config)
+            }
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        // No-op fast-path: nothing was actually accepted (count was 0, or
+        // the filter rejected everything). Skip wake + dirty mark so the
+        // cache doesn't get a spurious resync on a state-preserving call.
+        if leftover == stack.item_count {
+            return Some(leftover);
+        }
+        // wake folds in the dirty mark — the buffer push changed observable
+        // state and the cache should resync.
+        let next_tick = self.segment.current_tick + 1;
+        self.segment.factory_arrays.wake(
+            factory_id,
+            next_tick,
+            Some(&mut self.segment.cache_tracking),
+        );
+        Some(leftover)
+    }
+
+    /// Pulls items from a factory's connection buffer.
+    ///
+    /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
+    /// Wakes the factory on the next tick.
+    pub fn factory_buffer_pull(
+        &mut self,
+        factory_id: FactoryId,
+        port: FactoryBufferPort,
+        count: u16,
+    ) -> Option<Option<Stack>> {
+        let buffer_id = self
+            .segment
+            .factory_arrays
+            .resolve_buffer_port(factory_id, port)?;
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let item_type = match buf {
+            ConnectionBuffer::InputItem(b) => b.current_item_type(),
+            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        let Some(item_type) = item_type else {
+            return Some(None);
+        };
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
+            ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
+        };
+        let pulled = count - leftover;
+        if pulled == 0 {
+            return Some(None);
+        }
+        // wake folds in the dirty mark.
+        let next_tick = self.segment.current_tick + 1;
+        self.segment.factory_arrays.wake(
+            factory_id,
+            next_tick,
+            Some(&mut self.segment.cache_tracking),
+        );
+        Some(Some(Stack::new(item_type, pulled)))
+    }
+
+    // =========================================================================
+    // Immediate Station Operations (not queued — execute directly)
+    // =========================================================================
+
+    /// Sets the coordinates for a station in this segment.
+    pub fn set_station_coords(&mut self, station_id: StationId, coords: GlobalPosition) {
+        self.segment
+            .drone_state
+            .station_arrays_mut()
+            .set_coordinates(station_id, coords);
+        self.segment.mark_station_dirty(station_id);
+    }
+
+    /// Adds items to a station slot. Returns the new item count, or None if invalid.
+    /// Wakes the station so it can evaluate dispatch opportunities.
+    pub fn station_slot_add_items(
+        &mut self,
+        id: StationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let sl = slot.0 as usize;
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        let count_before = arrays.station_slots(id)?.item_count(sl)?;
+        arrays.add_items(id, slot, quantity);
+        // wake folds in the cache dirty mark; `cache_tracking` is a
+        // disjoint field on Segment relative to `drone_state`, so we
+        // hand it to `arrays.wake` even while `arrays` itself was
+        // borrowed via `drone_state.station_arrays_mut()`.
+        arrays.wake(id, Some(&mut self.segment.cache_tracking));
+        Some(count_before + quantity)
+    }
+
+    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
+    /// Wakes the station so it can re-evaluate demand.
+    pub fn station_slot_remove_items(
+        &mut self,
+        id: StationId,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> Option<u16> {
+        let sl = slot.0 as usize;
+        let arrays = self.segment.drone_state.station_arrays_mut();
+        let count = arrays.station_slots(id)?.item_count(sl)?;
+        let removed = quantity.min(count);
+        arrays.remove_items(id, slot, removed);
+        arrays.wake(id, Some(&mut self.segment.cache_tracking));
+        Some(removed)
+    }
+
+    // =========================================================================
+    // Test Support Methods (direct buffer/array access for test setup)
+    // =========================================================================
+
+    /// Pushes items into a connection buffer by raw buffer ID.
+    ///
+    /// Returns the number of items that could not fit (0 = fully accepted).
+    /// Intended for test setup where buffer IDs are known.
+    pub fn buffer_inc_item_count(
+        &mut self,
+        buffer_id: ConnectionBufferId,
+        item_type: factory_types::ItemType,
+        count: u16,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Option<u16> {
+        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
+        let leftover = match buf {
+            ConnectionBuffer::InputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(item_type, count, config)
+            }
+            ConnectionBuffer::OutputItem(b) => {
+                let config = registry.get(b.slot_limit_config_id());
+                b.inc_item_count(item_type, count, config)
+            }
+            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
+        };
+        Some(leftover)
+    }
+
+    /// Places a stack into a stack buffer by raw buffer ID.
+    ///
+    /// Returns true if successful. Intended for test setup.
+    pub fn buffer_stack_put(&mut self, buffer_id: ConnectionBufferId, stack: Stack) -> bool {
+        self.segment
+            .connection_buffers
+            .stack_buffer_put(buffer_id, stack)
+    }
+
+    /// Wakes a belt so it executes on the given tick. The arena `wake`
+    /// folds in the cache dirty mark, matching `wake_router`'s contract.
+    pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
+        self.segment
+            .belt_sleep_arrays
+            .wake(belt_id, tick, Some(&mut self.segment.cache_tracking));
+    }
+
+    /// Wakes a router so it executes on the given tick. The arena `wake`
+    /// folds in the cache dirty mark.
+    pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
+        self.segment
+            .router_arrays
+            .wake(router_id, tick, Some(&mut self.segment.cache_tracking));
+    }
+
+    // =========================================================================
+    // Commit / Discard
+    // =========================================================================
+
+    /// Discards all pending changes without applying them.
+    pub fn discard(self) {
+        // Just drop self - pending operations are discarded
+    }
+
+    /// Convenience commit using an unlimited slot-limit registry.
+    ///
+    /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
+    /// Panics under `--features sanity-check` if the segment contains entities
+    /// with other config IDs. Prefer [`commit`] with the real registry in
+    /// production code and tests that register custom configs.
+    // Result is wide (~1.4 KB): `CommitResult` on the Ok side already
+    // carries ~30 HashMap/Vec fields, so shrinking Err doesn't help the
+    // Result's stack footprint — it's dominated by Ok. We rely on NRVO
+    // to elide the return copy. Allow the lint at the declaration site
+    // so new Err fields would re-open the discussion if they ever
+    // landed.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_default(self) -> Result<CommitResult, CommitFailures> {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        self.commit(&registry)
+    }
+
+    /// Applies all pending changes.
+    ///
+    /// The commit walks every op independently. Ops that fail directly
+    /// produce a [`FailureKind::Direct`] entry in
+    /// [`CommitFailures::failures`]; ops whose pending ref depends on
+    /// an earlier failed add produce a [`FailureKind::DependencyFailed`]
+    /// cascade. Ops that would succeed are applied regardless of earlier
+    /// failures, so the segment reflects everything that committed cleanly.
+    ///
+    /// Returns:
+    /// - `Ok(CommitResult)` if every op applied without error.
+    /// - `Err(CommitFailures)` if any op failed. `CommitFailures`
+    ///   carries the failure list and the partial [`CommitResult`] for
+    ///   the ops that did succeed — use it for diagnostics or to
+    ///   construct a client-side inverse-op batch.
+    ///
+    /// The segment is always left in a valid state after this call, whether
+    /// the result is `Ok` or `Err`.
+    ///
+    /// The `registry` is used to resolve slot-limit configs for initial
+    /// storage contents and sanity checking. Use
+    /// `universe.slot_limit_registry()` in production, or the registry
+    /// used to build the segment in tests.
+    ///
+    /// **Note on repeated `DependencyFailed` entries**: every op in the
+    /// batch that references a failed pending ref emits its own
+    /// `DependencyFailed` failure — the batch preserves op-order in
+    /// `failures` rather than deduping. A batch like
+    /// `AddFactory(bad) + DisconnectFluidInput(pending) + RemoveFactory(pending)`
+    /// produces three entries: one `Direct` (AddFactory) and two
+    /// `DependencyFailed`. Callers that need a per-ref cascade summary
+    /// should dedupe by the root `op_index` themselves.
+    // See `commit_default` for the rationale behind the lint allow.
+    #[allow(clippy::result_large_err)]
+    pub fn commit(
+        self,
+        registry: &SlotLimitConfigRegistry,
+    ) -> Result<CommitResult, CommitFailures> {
+        let SegmentMutation { segment, batch } = self;
+        let (result, failures) = batch.commit_inner(segment, registry);
+        if failures.is_empty() {
+            Ok(result)
+        } else {
+            Err(CommitFailures {
+                failures,
+                partial_result: result,
+            })
+        }
+    }
+}
+
+impl SegmentMutationBatch {
+    /// Internal: shared commit pipeline used by
+    /// [`SegmentMutation::commit`] and (Phase 5)
+    /// `Universe::commit_segment_batch`. Consumes `self` (taking
+    /// ownership of the queue), applies ops to `segment`, and returns the
+    /// `CommitResult` plus per-op failures (empty on full success).
+    pub(crate) fn commit_inner(
+        self,
+        segment: &mut Segment,
+        registry: &SlotLimitConfigRegistry,
+    ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
+        let mut result = CommitResult::default();
+        let mut failures = Vec::new();
+
+        // Coarse decompile hook (closes #74): any queued mutation on a
+        // compiled segment decompiles before applying. The compiled snapshot
+        // captures the segment's topology and external-I/O attribution;
+        // queued mutations (add/remove factory/belt/router/storage, recipe
+        // changes, edge reconnections, power-graph changes) can invalidate
+        // any of these. We don't try to be precise about which kinds matter
+        // — recompiling on the next compile() call is cheap relative to
+        // running with a stale snapshot.
+        //
+        // NB: this hook does NOT cover the "Immediate ..." methods on
+        // `SegmentMutation` (storage_set_slot, factory_buffer_push,
+        // set_station_coords, etc.). Those operate outside the queue. They
+        // are *intentionally* exempt — the post-shore-up `run_compiled`
+        // reads storage contents and slot-limit configs fresh every tick
+        // (`can_accept` / `take_items_of_type` see the user's edits
+        // immediately), and never touches factory connection-buffer
+        // contents or station-slot state at all. So an immediate-op edit
+        // either flows through the next compiled tick correctly, or
+        // triggers a runtime decompile via `SourceInputDepleted` /
+        // `ExitOutputBlocked` if it broke a recipe assumption. Net
+        // inventory is preserved either way.
+        if !self.pending.is_empty() && segment.is_compiled() {
+            segment.decompile(super::compiled_state::DecompileReason::TopologyChanged);
+        }
+
+        let ops = categorize_operations(self.pending);
+        let mut routers_to_wake: Vec<RouterId> = Vec::new();
+        let mut factories_to_wake: Vec<FactoryId> = Vec::new();
+        // Track failed pending IDs for dependency propagation.
+        // Routers and stations are infallible today — make `mut` if that changes.
+        let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
+        let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
+        let failed_routers: HashSet<PendingRouterId> = HashSet::new();
+        let failed_stations: HashSet<PendingStationId> = HashSet::new();
+        // `apply_tank_add` populates `result.fluid_tank_id_map` on success
+        // and is silent on the rare unresolvable-node-ref path. Track both
+        // the `Err` and the silent-skip cases so a downstream
+        // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
+        // `tank_ref_dep_failed` instead of silently returning `Ok(())`.
+        let mut failed_fluid_tanks: HashSet<PendingFluidTankId> = HashSet::new();
+
+        for (op_index, pending_id, spec) in ops.factory_adds {
+            if let Err(e) = add_factory_to_segment(segment, pending_id, spec, registry, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+                failed_factories.insert(pending_id);
+            }
+        }
+        for (op_index, pending_id, spec) in ops.storage_adds {
+            if let Err(e) = add_storage_to_segment(segment, pending_id, spec, registry, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+                failed_storages.insert(pending_id);
+            }
+        }
+        for (_, pending_id, spec) in ops.station_adds {
+            add_station_to_segment(segment, pending_id, spec, &mut result);
+        }
+        for (_, pending_id) in ops.fluid_node_adds {
+            add_fluid_node_to_segment(segment, pending_id, &mut result);
+        }
+        for (op_index, pending_id, node, capacity) in ops.tank_adds {
+            // `apply_tank_add` returns `Err` only on a Direct failure
+            // (e.g., target node doesn't exist) and `Ok(())` otherwise.
+            // `AddFluidNode` is infallible today, so a pending-node ref
+            // always resolves and `apply_tank_add`'s silent-skip arm is
+            // unreachable — meaning every successful return populates
+            // `result.fluid_tank_id_map`. The `debug_assert!` below
+            // pins that invariant: if a future allocator change makes
+            // `AddFluidNode` fallible, the assertion fires and the
+            // author has to extend `failed_fluid_tanks` tracking
+            // before the unhandled silent-skip path produces silently
+            // wrong cascade behavior.
+            if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+                failed_fluid_tanks.insert(pending_id);
+            } else {
+                debug_assert!(
+                    result.fluid_tank(pending_id).is_some(),
+                    "apply_tank_add returned Ok(()) without populating added_fluid_tanks; \
+                     a new silent-skip path needs failed_fluid_tanks tracking",
+                );
+            }
+        }
+        for (op_index, pending_id, rate) in ops.fluid_source_adds {
+            if let Err(e) = apply_passive_fluid_source_add(segment, pending_id, rate, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, source_ref, node_ref) in ops.fluid_source_attaches {
+            if let Err(e) =
+                apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // See the matching comment in `commit` for the ordering rationale:
+        // disconnects run before connects so a same-batch "port move"
+        // succeeds, AND both block before `removals` so the cascade
+        // doesn't tombstone the factory first. Unlike `recipe_ops` below
+        // (which does `dep_failed → resolve+is_valid silent-skip →
+        // apply`), the four port-op loops go `dep_failed → apply` with
+        // no is_valid skip. Safe today because `removals` runs AFTER
+        // these loops, so there's no way for the factory to be
+        // tombstoned mid-batch between the dep_failed check and the
+        // apply. If a future reorder moves `removals` earlier, add the
+        // is_valid skip for symmetry.
+        for (op_index, factory, port) in ops.fluid_port_input_disconnects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+            }
+        }
+        for (op_index, factory, port) in ops.fluid_port_output_disconnects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
+            {
+                push_direct_failure(&mut failures, op_index, e);
+            }
+        }
+        for (op_index, factory, port, node) in ops.fluid_port_input_connects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            if let Err(e) =
+                apply_fluid_port_input_connect(segment, factory, port, node, &mut result)
+            {
+                push_direct_failure(&mut failures, op_index, e);
+            }
+        }
+        for (op_index, factory, port, node) in ops.fluid_port_output_connects {
+            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            if let Err(e) =
+                apply_fluid_port_output_connect(segment, factory, port, node, &mut result)
+            {
+                push_direct_failure(&mut failures, op_index, e);
+            }
+        }
+        for (_, pending_id, spec) in ops.router_adds {
+            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
+        }
+        // Edge adds with dependency checking
+        for (op_index, pending_id, spec) in ops.edge_adds {
+            if let Some(dep_error) = endpoint_depends_on_failed(
+                &spec.from,
+                &failed_factories,
+                &failed_storages,
+                &failed_routers,
+                &failed_stations,
+            )
+            .or_else(|| {
+                endpoint_depends_on_failed(
+                    &spec.to,
+                    &failed_factories,
+                    &failed_storages,
+                    &failed_routers,
+                    &failed_stations,
+                )
+            }) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            match add_edge_to_segment(
+                segment,
+                pending_id,
+                spec,
+                &mut result,
+                &mut routers_to_wake,
+                &mut factories_to_wake,
+            ) {
+                Ok(()) => {}
+                Err(e) => {
+                    // Rollback after add_edge_to_segment failure: the belt
+                    // was tombstoned before any cache observed it, so we
+                    // pass None — no removed bit needed.
+                    segment.belt_sleep_arrays.remove(e.belt_id, None);
+                    failures.push((
+                        op_index,
+                        OperationFailure {
+                            error: e.error,
+                            kind: FailureKind::Direct,
+                        },
+                    ));
+                }
+            }
+        }
+        for (op_index, recipe_op) in ops.recipe_ops {
+            // If the target factory's pending add failed, report a
+            // dependency failure so callers see the cascade explicitly
+            // (symmetric with edge_adds / reconnects).
+            let factory_ref = recipe_op.factory_ref();
+            if let Some(dep_error) = factory_ref_dep_failed(&factory_ref, &failed_factories) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            // Silently skip ops on factories that were removed earlier in
+            // this same batch — the removal is the user's stated intent.
+            let Some(fid) = factory_ref.resolve(&result.added_factories) else {
+                continue;
+            };
+            if !segment.factory_arrays().is_valid(fid) {
+                continue;
+            }
+            if let Err(e) = apply_recipe_op(segment, recipe_op, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // Station slot reconfiguration (item_type / mode / slot_limit_config_id).
+        // Runs after edge_adds so newly-wired buffers are visible, after
+        // recipe_ops to keep all "config-style" mutations adjacent, and
+        // before removals so a cascade can't tombstone the station mid-op.
+        // Same dep_failed → resolve+is_valid silent-skip → apply shape
+        // recipe_ops uses.
+        for (op_index, op) in ops.station_slot_ops {
+            let station_ref = op.station_ref();
+            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            // Silently skip ops on stations removed earlier in the same batch.
+            let Some(sid) = station_ref.resolve(&result.added_stations) else {
+                continue;
+            };
+            if !segment.drone_state().station_arrays().is_valid(sid) {
+                continue;
+            }
+            if let Err(e) = apply_station_slot_op(segment, sid, op, registry, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // Storage slot reconfiguration (slot_limit_config_id). Same
+        // dep_failed → resolve+is_valid silent-skip → apply shape as the
+        // station counterpart above.
+        for (op_index, storage_ref, config_id) in ops.storage_slot_ops {
+            if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            let Some(sid) = storage_ref.resolve(&result.added_storages) else {
+                continue;
+            };
+            if !segment.storage_arrays().is_valid(sid) {
+                continue;
+            }
+            if let Err(e) = apply_storage_slot_limit_config_id(segment, sid, config_id, registry) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // Station drone-count changes (set / add / remove). Each op
+        // re-reads available + in-flight at apply time so multiple
+        // changes in one batch compose. Same dep_failed → resolve +
+        // is_valid silent-skip shape as the slot ops above.
+        for (op_index, station_ref, mode, change) in ops.station_drone_ops {
+            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            let Some(sid) = station_ref.resolve(&result.added_stations) else {
+                continue;
+            };
+            if !segment.drone_state().station_arrays().is_valid(sid) {
+                continue;
+            }
+            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
+            if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            if let Err(e) =
+                apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, removal_op) in ops.removals {
+            let dep_error = match &removal_op {
+                RemovalOp::Factory(r, _) => factory_ref_dep_failed(r, &failed_factories),
+                RemovalOp::Storage(r, _) => storage_ref_dep_failed(r, &failed_storages),
+                RemovalOp::Router(r, _) => router_ref_dep_failed(r, &failed_routers),
+                RemovalOp::Station(r, _) => station_ref_dep_failed(r, &failed_stations),
+                RemovalOp::Belt(r) => belt_ref_dep_failed(r, &result),
+            };
+            if let Some(dep_error) = dep_error {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            apply_removal(segment, removal_op, &mut result);
+        }
+        for (op_index, source_ref) in ops.fluid_source_detaches {
+            if let Err(e) = apply_passive_fluid_source_detach(segment, source_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, source_ref) in ops.fluid_source_removals {
+            if let Err(e) = apply_passive_fluid_source_removal(segment, source_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, tank_ref) in ops.tank_removals {
+            // Mirror the factory / storage / belt cascade: report a
+            // `DependencyFailed` when the referenced pending tank's
+            // `AddTank` failed earlier in the batch, instead of silently
+            // returning `Ok(())` from `apply_tank_removal`. Existing refs
+            // (and live pending refs) fall through to `apply_tank_removal`
+            // unchanged.
+            if let Some(dep_error) = tank_ref_dep_failed(&tank_ref, &failed_fluid_tanks) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            if let Err(e) = apply_tank_removal(segment, tank_ref, &mut result) {
+                push_direct_failure(&mut failures, op_index, e);
+            }
+        }
+        for (op_index, node_ref) in ops.fluid_node_removals {
+            if let Err(e) = apply_fluid_node_removal(segment, node_ref, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, a, b) in ops.fluid_node_connects {
+            if let Err(e) = apply_fluid_node_connect(segment, a, b, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        for (op_index, a, b) in ops.fluid_node_disconnects {
+            if let Err(e) = apply_fluid_node_disconnect(segment, a, b, &mut result) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        // Single-pass reconnections with dependency checking
+        for (op_index, belt_ref, new_from, new_to) in ops.reconnects {
+            if let Some(dep_error) = reconnect_depends_on_failed(
+                &new_from,
+                &new_to,
+                &failed_factories,
+                &failed_storages,
+                &failed_routers,
+                &failed_stations,
+            ) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            match resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result) {
+                Ok(Some(resolved)) => {
+                    apply_resolved_reconnect(
+                        segment,
+                        resolved,
+                        &mut result,
+                        &mut routers_to_wake,
+                        &mut factories_to_wake,
+                    );
+                }
+                Ok(None) => {
+                    // Pending belt that didn't get added — the AddEdge failure
+                    // already produced a failure entry; nothing to do here.
+                }
+                Err(e) => {
+                    failures.push((
+                        op_index,
+                        OperationFailure {
+                            error: e,
+                            kind: FailureKind::Direct,
+                        },
+                    ));
+                }
+            }
+        }
+        for (op_index, router_ref, belt_ref, target) in ops.port_reassignments {
+            let dep_error = router_ref_dep_failed(&router_ref, &failed_routers)
+                .or_else(|| belt_ref_dep_failed(&belt_ref, &result));
+            if let Some(dep_error) = dep_error {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            if let Err(e) = apply_port_reassignment(
+                segment,
+                router_ref,
+                belt_ref,
+                target,
+                &result,
+                &mut routers_to_wake,
+            ) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: e,
+                        kind: FailureKind::Direct,
+                    },
+                ));
+            }
+        }
+        finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
+        (result, failures)
+    }
+}
+
+// =============================================================================
+// SegmentMutationBatch — queued ops
+//
+// All queued mutation operations live here so they're reachable both via
+// the closure form (m: &mut SegmentMutation) — through Deref — and via the
+// owned-batch form (b: SegmentMutationBatch) used by
+// Universe::commit_segment_batch. Bodies use self.pending and the per-kind
+// counters directly; SegmentMutation Derefs to SegmentMutationBatch so
+// closure-form callers see no behavior change.
+// =============================================================================
+
+impl SegmentMutationBatch {
     // =========================================================================
     // Add Operations
     // =========================================================================
@@ -2910,238 +3963,9 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
-    // Immediate Storage Operations (not queued — execute directly)
+    // Drone Queued Operations (interspersed with immediate station-slot ops in
+    // the original layout — kept here in the queued impl block per refactor)
     // =========================================================================
-
-    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
-    ///
-    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
-    /// Handles transition flags for wake propagation on the next tick.
-    pub fn storage_set_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-        stack: Stack,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let was_full = storage.is_full();
-        let result = storage.set_slot(index, stack, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Removes and returns the stack at a specific slot index.
-    ///
-    /// Handles transition flags for wake propagation on the next tick.
-    pub fn storage_take_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let was_full = storage.is_full();
-        let result = storage.take_slot(index);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Sets the extraction mode (FIFO or LIFO) for a storage.
-    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        storage.set_mode(mode);
-        self.segment.mark_storage_dirty(storage_id);
-        Some(())
-    }
-
-    /// Moves a stack from one slot to another within a storage.
-    ///
-    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
-    pub fn storage_move_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_full = storage.is_full();
-        let result = storage.move_stack(from, to, config);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Splits items from one slot into another within a storage.
-    pub fn storage_split_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        count: u16,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let result = storage.split_stack(from, count, to, config);
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
-    pub fn storage_push_stacks(
-        &mut self,
-        storage_id: StorageId,
-        stacks: &[Stack],
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Vec<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let result = storage.push_stacks(stacks, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Pulls items from storage as stacks.
-    pub fn storage_pull(
-        &mut self,
-        storage_id: StorageId,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Option<Vec<MultiStack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let was_full = storage.is_full();
-        let result = storage.pull(max_stacks, stack_size);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        // No-op fast-path: storage was empty / nothing pulled.
-        if !result.is_empty() {
-            self.segment.mark_storage_dirty(storage_id);
-        }
-        Some(result)
-    }
-
-    // =========================================================================
-    // Immediate Factory Buffer Operations (not queued — execute directly)
-    // =========================================================================
-
-    /// Pushes a stack into a factory's connection buffer.
-    ///
-    /// Respects the buffer's item filter. Wakes the factory on the next tick.
-    /// Returns the number of items that could not fit (0 = fully accepted).
-    pub fn factory_buffer_push(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        stack: Stack,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<u16> {
-        let buffer_id = self
-            .segment
-            .factory_arrays
-            .resolve_buffer_port(factory_id, port)?;
-        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(stack.item_type, stack.item_count, config)
-            }
-            ConnectionBuffer::OutputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(stack.item_type, stack.item_count, config)
-            }
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        // No-op fast-path: nothing was actually accepted (count was 0, or
-        // the filter rejected everything). Skip wake + dirty mark so the
-        // cache doesn't get a spurious resync on a state-preserving call.
-        if leftover == stack.item_count {
-            return Some(leftover);
-        }
-        // wake folds in the dirty mark — the buffer push changed observable
-        // state and the cache should resync.
-        let next_tick = self.segment.current_tick + 1;
-        self.segment.factory_arrays.wake(
-            factory_id,
-            next_tick,
-            Some(&mut self.segment.cache_tracking),
-        );
-        Some(leftover)
-    }
-
-    /// Pulls items from a factory's connection buffer.
-    ///
-    /// Returns the pulled `Stack`, or `None` (inner) if the buffer is empty.
-    /// Wakes the factory on the next tick.
-    pub fn factory_buffer_pull(
-        &mut self,
-        factory_id: FactoryId,
-        port: FactoryBufferPort,
-        count: u16,
-    ) -> Option<Option<Stack>> {
-        let buffer_id = self
-            .segment
-            .factory_arrays
-            .resolve_buffer_port(factory_id, port)?;
-        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
-        let item_type = match buf {
-            ConnectionBuffer::InputItem(b) => b.current_item_type(),
-            ConnectionBuffer::OutputItem(b) => b.current_item_type(),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        let Some(item_type) = item_type else {
-            return Some(None);
-        };
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::OutputItem(b) => b.dec_item_count(count),
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => unreachable!(),
-        };
-        let pulled = count - leftover;
-        if pulled == 0 {
-            return Some(None);
-        }
-        // wake folds in the dirty mark.
-        let next_tick = self.segment.current_tick + 1;
-        self.segment.factory_arrays.wake(
-            factory_id,
-            next_tick,
-            Some(&mut self.segment.cache_tracking),
-        );
-        Some(Some(Stack::new(item_type, pulled)))
-    }
-
-    // =========================================================================
-    // Immediate Station Operations (not queued — execute directly)
-    // =========================================================================
-
-    /// Sets the coordinates for a station in this segment.
-    pub fn set_station_coords(&mut self, station_id: StationId, coords: GlobalPosition) {
-        self.segment
-            .drone_state
-            .station_arrays_mut()
-            .set_coordinates(station_id, coords);
-        self.segment.mark_station_dirty(station_id);
-    }
 
     /// Queues a change to a station's absolute drone count for `mode`.
     ///
@@ -3161,43 +3985,6 @@ impl<'a> SegmentMutation<'a> {
             change: DroneCountChange::Set(count),
         });
         self
-    }
-
-    /// Adds items to a station slot. Returns the new item count, or None if invalid.
-    /// Wakes the station so it can evaluate dispatch opportunities.
-    pub fn station_slot_add_items(
-        &mut self,
-        id: StationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let sl = slot.0 as usize;
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        let count_before = arrays.station_slots(id)?.item_count(sl)?;
-        arrays.add_items(id, slot, quantity);
-        // wake folds in the cache dirty mark; `cache_tracking` is a
-        // disjoint field on Segment relative to `drone_state`, so we
-        // hand it to `arrays.wake` even while `arrays` itself was
-        // borrowed via `drone_state.station_arrays_mut()`.
-        arrays.wake(id, Some(&mut self.segment.cache_tracking));
-        Some(count_before + quantity)
-    }
-
-    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
-    /// Wakes the station so it can re-evaluate demand.
-    pub fn station_slot_remove_items(
-        &mut self,
-        id: StationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let sl = slot.0 as usize;
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        let count = arrays.station_slots(id)?.item_count(sl)?;
-        let removed = quantity.min(count);
-        arrays.remove_items(id, slot, removed);
-        arrays.wake(id, Some(&mut self.segment.cache_tracking));
-        Some(removed)
     }
 
     /// Queues an increase to a station's drone count for `mode`. The
@@ -3235,703 +4022,6 @@ impl<'a> SegmentMutation<'a> {
             change: DroneCountChange::Remove(count),
         });
         self
-    }
-
-    // =========================================================================
-    // Test Support Methods (direct buffer/array access for test setup)
-    // =========================================================================
-
-    /// Pushes items into a connection buffer by raw buffer ID.
-    ///
-    /// Returns the number of items that could not fit (0 = fully accepted).
-    /// Intended for test setup where buffer IDs are known.
-    pub fn buffer_inc_item_count(
-        &mut self,
-        buffer_id: ConnectionBufferId,
-        item_type: factory_types::ItemType,
-        count: u16,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<u16> {
-        let buf = self.segment.connection_buffers.get_mut(buffer_id)?;
-        let leftover = match buf {
-            ConnectionBuffer::InputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(item_type, count, config)
-            }
-            ConnectionBuffer::OutputItem(b) => {
-                let config = registry.get(b.slot_limit_config_id());
-                b.inc_item_count(item_type, count, config)
-            }
-            ConnectionBuffer::InputStack(_) | ConnectionBuffer::OutputStack(_) => return None,
-        };
-        Some(leftover)
-    }
-
-    /// Places a stack into a stack buffer by raw buffer ID.
-    ///
-    /// Returns true if successful. Intended for test setup.
-    pub fn buffer_stack_put(&mut self, buffer_id: ConnectionBufferId, stack: Stack) -> bool {
-        self.segment
-            .connection_buffers
-            .stack_buffer_put(buffer_id, stack)
-    }
-
-    /// Wakes a belt so it executes on the given tick. The arena `wake`
-    /// folds in the cache dirty mark, matching `wake_router`'s contract.
-    pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
-        self.segment
-            .belt_sleep_arrays
-            .wake(belt_id, tick, Some(&mut self.segment.cache_tracking));
-    }
-
-    /// Wakes a router so it executes on the given tick. The arena `wake`
-    /// folds in the cache dirty mark.
-    pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
-        self.segment
-            .router_arrays
-            .wake(router_id, tick, Some(&mut self.segment.cache_tracking));
-    }
-
-    // =========================================================================
-    // Commit / Discard
-    // =========================================================================
-
-    /// Returns the number of pending operations.
-    pub fn pending_count(&self) -> usize {
-        self.pending.len()
-    }
-
-    /// Returns true if there are no pending operations.
-    pub fn is_empty(&self) -> bool {
-        self.pending.is_empty()
-    }
-
-    /// Discards all pending changes without applying them.
-    pub fn discard(self) {
-        // Just drop self - pending operations are discarded
-    }
-
-    /// Convenience commit using an unlimited slot-limit registry.
-    ///
-    /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
-    /// Panics under `--features sanity-check` if the segment contains entities
-    /// with other config IDs. Prefer [`commit`] with the real registry in
-    /// production code and tests that register custom configs.
-    // Result is wide (~1.4 KB): `CommitResult` on the Ok side already
-    // carries ~30 HashMap/Vec fields, so shrinking Err doesn't help the
-    // Result's stack footprint — it's dominated by Ok. We rely on NRVO
-    // to elide the return copy. Allow the lint at the declaration site
-    // so new Err fields would re-open the discussion if they ever
-    // landed.
-    #[allow(clippy::result_large_err)]
-    pub fn commit_default(self) -> Result<CommitResult, CommitFailures> {
-        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-        self.commit(&registry)
-    }
-
-    /// Applies all pending changes.
-    ///
-    /// The commit walks every op independently. Ops that fail directly
-    /// produce a [`FailureKind::Direct`] entry in
-    /// [`CommitFailures::failures`]; ops whose pending ref depends on
-    /// an earlier failed add produce a [`FailureKind::DependencyFailed`]
-    /// cascade. Ops that would succeed are applied regardless of earlier
-    /// failures, so the segment reflects everything that committed cleanly.
-    ///
-    /// Returns:
-    /// - `Ok(CommitResult)` if every op applied without error.
-    /// - `Err(CommitFailures)` if any op failed. `CommitFailures`
-    ///   carries the failure list and the partial [`CommitResult`] for
-    ///   the ops that did succeed — use it for diagnostics or to
-    ///   construct a client-side inverse-op batch.
-    ///
-    /// The segment is always left in a valid state after this call, whether
-    /// the result is `Ok` or `Err`.
-    ///
-    /// The `registry` is used to resolve slot-limit configs for initial
-    /// storage contents and sanity checking. Use
-    /// `universe.slot_limit_registry()` in production, or the registry
-    /// used to build the segment in tests.
-    ///
-    /// **Note on repeated `DependencyFailed` entries**: every op in the
-    /// batch that references a failed pending ref emits its own
-    /// `DependencyFailed` failure — the batch preserves op-order in
-    /// `failures` rather than deduping. A batch like
-    /// `AddFactory(bad) + DisconnectFluidInput(pending) + RemoveFactory(pending)`
-    /// produces three entries: one `Direct` (AddFactory) and two
-    /// `DependencyFailed`. Callers that need a per-ref cascade summary
-    /// should dedupe by the root `op_index` themselves.
-    // See `commit_default` for the rationale behind the lint allow.
-    #[allow(clippy::result_large_err)]
-    pub fn commit(
-        self,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Result<CommitResult, CommitFailures> {
-        let (result, failures) = self.commit_inner(registry);
-        if failures.is_empty() {
-            Ok(result)
-        } else {
-            Err(CommitFailures {
-                failures,
-                partial_result: result,
-            })
-        }
-    }
-
-    /// Internal: shared commit pipeline used by [`commit`]. Returns the
-    /// `CommitResult` plus per-op failures (empty on full success).
-    fn commit_inner(
-        self,
-        registry: &SlotLimitConfigRegistry,
-    ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
-        let mut result = CommitResult::default();
-        let mut failures = Vec::new();
-        let segment = self.segment;
-
-        // Coarse decompile hook (closes #74): any queued mutation on a
-        // compiled segment decompiles before applying. The compiled snapshot
-        // captures the segment's topology and external-I/O attribution;
-        // queued mutations (add/remove factory/belt/router/storage, recipe
-        // changes, edge reconnections, power-graph changes) can invalidate
-        // any of these. We don't try to be precise about which kinds matter
-        // — recompiling on the next compile() call is cheap relative to
-        // running with a stale snapshot.
-        //
-        // NB: this hook does NOT cover the "Immediate ..." methods on
-        // `SegmentMutation` (storage_set_slot, factory_buffer_push,
-        // set_station_coords, etc.). Those operate outside the queue. They
-        // are *intentionally* exempt — the post-shore-up `run_compiled`
-        // reads storage contents and slot-limit configs fresh every tick
-        // (`can_accept` / `take_items_of_type` see the user's edits
-        // immediately), and never touches factory connection-buffer
-        // contents or station-slot state at all. So an immediate-op edit
-        // either flows through the next compiled tick correctly, or
-        // triggers a runtime decompile via `SourceInputDepleted` /
-        // `ExitOutputBlocked` if it broke a recipe assumption. Net
-        // inventory is preserved either way.
-        if !self.pending.is_empty() && segment.is_compiled() {
-            segment.decompile(super::compiled_state::DecompileReason::TopologyChanged);
-        }
-
-        let ops = categorize_operations(self.pending);
-        let mut routers_to_wake: Vec<RouterId> = Vec::new();
-        let mut factories_to_wake: Vec<FactoryId> = Vec::new();
-        // Track failed pending IDs for dependency propagation.
-        // Routers and stations are infallible today — make `mut` if that changes.
-        let mut failed_factories: HashSet<PendingFactoryId> = HashSet::new();
-        let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
-        let failed_routers: HashSet<PendingRouterId> = HashSet::new();
-        let failed_stations: HashSet<PendingStationId> = HashSet::new();
-        // `apply_tank_add` populates `result.fluid_tank_id_map` on success
-        // and is silent on the rare unresolvable-node-ref path. Track both
-        // the `Err` and the silent-skip cases so a downstream
-        // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
-        // `tank_ref_dep_failed` instead of silently returning `Ok(())`.
-        let mut failed_fluid_tanks: HashSet<PendingFluidTankId> = HashSet::new();
-
-        for (op_index, pending_id, spec) in ops.factory_adds {
-            if let Err(e) = add_factory_to_segment(segment, pending_id, spec, registry, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-                failed_factories.insert(pending_id);
-            }
-        }
-        for (op_index, pending_id, spec) in ops.storage_adds {
-            if let Err(e) = add_storage_to_segment(segment, pending_id, spec, registry, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-                failed_storages.insert(pending_id);
-            }
-        }
-        for (_, pending_id, spec) in ops.station_adds {
-            add_station_to_segment(segment, pending_id, spec, &mut result);
-        }
-        for (_, pending_id) in ops.fluid_node_adds {
-            add_fluid_node_to_segment(segment, pending_id, &mut result);
-        }
-        for (op_index, pending_id, node, capacity) in ops.tank_adds {
-            // `apply_tank_add` returns `Err` only on a Direct failure
-            // (e.g., target node doesn't exist) and `Ok(())` otherwise.
-            // `AddFluidNode` is infallible today, so a pending-node ref
-            // always resolves and `apply_tank_add`'s silent-skip arm is
-            // unreachable — meaning every successful return populates
-            // `result.fluid_tank_id_map`. The `debug_assert!` below
-            // pins that invariant: if a future allocator change makes
-            // `AddFluidNode` fallible, the assertion fires and the
-            // author has to extend `failed_fluid_tanks` tracking
-            // before the unhandled silent-skip path produces silently
-            // wrong cascade behavior.
-            if let Err(e) = apply_tank_add(segment, pending_id, node, capacity, &mut result) {
-                push_direct_failure(&mut failures, op_index, e);
-                failed_fluid_tanks.insert(pending_id);
-            } else {
-                debug_assert!(
-                    result.fluid_tank(pending_id).is_some(),
-                    "apply_tank_add returned Ok(()) without populating added_fluid_tanks; \
-                     a new silent-skip path needs failed_fluid_tanks tracking",
-                );
-            }
-        }
-        for (op_index, pending_id, rate) in ops.fluid_source_adds {
-            if let Err(e) = apply_passive_fluid_source_add(segment, pending_id, rate, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, source_ref, node_ref) in ops.fluid_source_attaches {
-            if let Err(e) =
-                apply_passive_fluid_source_attach(segment, source_ref, node_ref, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // See the matching comment in `commit` for the ordering rationale:
-        // disconnects run before connects so a same-batch "port move"
-        // succeeds, AND both block before `removals` so the cascade
-        // doesn't tombstone the factory first. Unlike `recipe_ops` below
-        // (which does `dep_failed → resolve+is_valid silent-skip →
-        // apply`), the four port-op loops go `dep_failed → apply` with
-        // no is_valid skip. Safe today because `removals` runs AFTER
-        // these loops, so there's no way for the factory to be
-        // tombstoned mid-batch between the dep_failed check and the
-        // apply. If a future reorder moves `removals` earlier, add the
-        // is_valid skip for symmetry.
-        for (op_index, factory, port) in ops.fluid_port_input_disconnects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                push_dep_failure(&mut failures, op_index, dep_error);
-                continue;
-            }
-            if let Err(e) = apply_fluid_port_input_disconnect(segment, factory, port, &mut result) {
-                push_direct_failure(&mut failures, op_index, e);
-            }
-        }
-        for (op_index, factory, port) in ops.fluid_port_output_disconnects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                push_dep_failure(&mut failures, op_index, dep_error);
-                continue;
-            }
-            if let Err(e) = apply_fluid_port_output_disconnect(segment, factory, port, &mut result)
-            {
-                push_direct_failure(&mut failures, op_index, e);
-            }
-        }
-        for (op_index, factory, port, node) in ops.fluid_port_input_connects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                push_dep_failure(&mut failures, op_index, dep_error);
-                continue;
-            }
-            if let Err(e) =
-                apply_fluid_port_input_connect(segment, factory, port, node, &mut result)
-            {
-                push_direct_failure(&mut failures, op_index, e);
-            }
-        }
-        for (op_index, factory, port, node) in ops.fluid_port_output_connects {
-            if let Some(dep_error) = factory_ref_dep_failed(&factory, &failed_factories) {
-                push_dep_failure(&mut failures, op_index, dep_error);
-                continue;
-            }
-            if let Err(e) =
-                apply_fluid_port_output_connect(segment, factory, port, node, &mut result)
-            {
-                push_direct_failure(&mut failures, op_index, e);
-            }
-        }
-        for (_, pending_id, spec) in ops.router_adds {
-            add_router_to_segment(segment, pending_id, spec, &mut result, &mut routers_to_wake);
-        }
-        // Edge adds with dependency checking
-        for (op_index, pending_id, spec) in ops.edge_adds {
-            if let Some(dep_error) = endpoint_depends_on_failed(
-                &spec.from,
-                &failed_factories,
-                &failed_storages,
-                &failed_routers,
-                &failed_stations,
-            )
-            .or_else(|| {
-                endpoint_depends_on_failed(
-                    &spec.to,
-                    &failed_factories,
-                    &failed_storages,
-                    &failed_routers,
-                    &failed_stations,
-                )
-            }) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            match add_edge_to_segment(
-                segment,
-                pending_id,
-                spec,
-                &mut result,
-                &mut routers_to_wake,
-                &mut factories_to_wake,
-            ) {
-                Ok(()) => {}
-                Err(e) => {
-                    // Rollback after add_edge_to_segment failure: the belt
-                    // was tombstoned before any cache observed it, so we
-                    // pass None — no removed bit needed.
-                    segment.belt_sleep_arrays.remove(e.belt_id, None);
-                    failures.push((
-                        op_index,
-                        OperationFailure {
-                            error: e.error,
-                            kind: FailureKind::Direct,
-                        },
-                    ));
-                }
-            }
-        }
-        for (op_index, recipe_op) in ops.recipe_ops {
-            // If the target factory's pending add failed, report a
-            // dependency failure so callers see the cascade explicitly
-            // (symmetric with edge_adds / reconnects).
-            let factory_ref = recipe_op.factory_ref();
-            if let Some(dep_error) = factory_ref_dep_failed(&factory_ref, &failed_factories) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            // Silently skip ops on factories that were removed earlier in
-            // this same batch — the removal is the user's stated intent.
-            let Some(fid) = factory_ref.resolve(&result.added_factories) else {
-                continue;
-            };
-            if !segment.factory_arrays().is_valid(fid) {
-                continue;
-            }
-            if let Err(e) = apply_recipe_op(segment, recipe_op, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // Station slot reconfiguration (item_type / mode / slot_limit_config_id).
-        // Runs after edge_adds so newly-wired buffers are visible, after
-        // recipe_ops to keep all "config-style" mutations adjacent, and
-        // before removals so a cascade can't tombstone the station mid-op.
-        // Same dep_failed → resolve+is_valid silent-skip → apply shape
-        // recipe_ops uses.
-        for (op_index, op) in ops.station_slot_ops {
-            let station_ref = op.station_ref();
-            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            // Silently skip ops on stations removed earlier in the same batch.
-            let Some(sid) = station_ref.resolve(&result.added_stations) else {
-                continue;
-            };
-            if !segment.drone_state().station_arrays().is_valid(sid) {
-                continue;
-            }
-            if let Err(e) = apply_station_slot_op(segment, sid, op, registry, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // Storage slot reconfiguration (slot_limit_config_id). Same
-        // dep_failed → resolve+is_valid silent-skip → apply shape as the
-        // station counterpart above.
-        for (op_index, storage_ref, config_id) in ops.storage_slot_ops {
-            if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            let Some(sid) = storage_ref.resolve(&result.added_storages) else {
-                continue;
-            };
-            if !segment.storage_arrays().is_valid(sid) {
-                continue;
-            }
-            if let Err(e) = apply_storage_slot_limit_config_id(segment, sid, config_id, registry) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // Station drone-count changes (set / add / remove). Each op
-        // re-reads available + in-flight at apply time so multiple
-        // changes in one batch compose. Same dep_failed → resolve +
-        // is_valid silent-skip shape as the slot ops above.
-        for (op_index, station_ref, mode, change) in ops.station_drone_ops {
-            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            let Some(sid) = station_ref.resolve(&result.added_stations) else {
-                continue;
-            };
-            if !segment.drone_state().station_arrays().is_valid(sid) {
-                continue;
-            }
-            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
-            if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            if let Err(e) =
-                apply_belt_modification(segment, belt_ref, end, amount, is_extend, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, removal_op) in ops.removals {
-            let dep_error = match &removal_op {
-                RemovalOp::Factory(r, _) => factory_ref_dep_failed(r, &failed_factories),
-                RemovalOp::Storage(r, _) => storage_ref_dep_failed(r, &failed_storages),
-                RemovalOp::Router(r, _) => router_ref_dep_failed(r, &failed_routers),
-                RemovalOp::Station(r, _) => station_ref_dep_failed(r, &failed_stations),
-                RemovalOp::Belt(r) => belt_ref_dep_failed(r, &result),
-            };
-            if let Some(dep_error) = dep_error {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            apply_removal(segment, removal_op, &mut result);
-        }
-        for (op_index, source_ref) in ops.fluid_source_detaches {
-            if let Err(e) = apply_passive_fluid_source_detach(segment, source_ref, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, source_ref) in ops.fluid_source_removals {
-            if let Err(e) = apply_passive_fluid_source_removal(segment, source_ref, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, tank_ref) in ops.tank_removals {
-            // Mirror the factory / storage / belt cascade: report a
-            // `DependencyFailed` when the referenced pending tank's
-            // `AddTank` failed earlier in the batch, instead of silently
-            // returning `Ok(())` from `apply_tank_removal`. Existing refs
-            // (and live pending refs) fall through to `apply_tank_removal`
-            // unchanged.
-            if let Some(dep_error) = tank_ref_dep_failed(&tank_ref, &failed_fluid_tanks) {
-                push_dep_failure(&mut failures, op_index, dep_error);
-                continue;
-            }
-            if let Err(e) = apply_tank_removal(segment, tank_ref, &mut result) {
-                push_direct_failure(&mut failures, op_index, e);
-            }
-        }
-        for (op_index, node_ref) in ops.fluid_node_removals {
-            if let Err(e) = apply_fluid_node_removal(segment, node_ref, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, a, b) in ops.fluid_node_connects {
-            if let Err(e) = apply_fluid_node_connect(segment, a, b, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        for (op_index, a, b) in ops.fluid_node_disconnects {
-            if let Err(e) = apply_fluid_node_disconnect(segment, a, b, &mut result) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        // Single-pass reconnections with dependency checking
-        for (op_index, belt_ref, new_from, new_to) in ops.reconnects {
-            if let Some(dep_error) = reconnect_depends_on_failed(
-                &new_from,
-                &new_to,
-                &failed_factories,
-                &failed_storages,
-                &failed_routers,
-                &failed_stations,
-            ) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            match resolve_reconnect(segment, belt_ref, &new_from, &new_to, &result) {
-                Ok(Some(resolved)) => {
-                    apply_resolved_reconnect(
-                        segment,
-                        resolved,
-                        &mut result,
-                        &mut routers_to_wake,
-                        &mut factories_to_wake,
-                    );
-                }
-                Ok(None) => {
-                    // Pending belt that didn't get added — the AddEdge failure
-                    // already produced a failure entry; nothing to do here.
-                }
-                Err(e) => {
-                    failures.push((
-                        op_index,
-                        OperationFailure {
-                            error: e,
-                            kind: FailureKind::Direct,
-                        },
-                    ));
-                }
-            }
-        }
-        for (op_index, router_ref, belt_ref, target) in ops.port_reassignments {
-            let dep_error = router_ref_dep_failed(&router_ref, &failed_routers)
-                .or_else(|| belt_ref_dep_failed(&belt_ref, &result));
-            if let Some(dep_error) = dep_error {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            if let Err(e) = apply_port_reassignment(
-                segment,
-                router_ref,
-                belt_ref,
-                target,
-                &result,
-                &mut routers_to_wake,
-            ) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
-        finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
-        (result, failures)
     }
 }
 
