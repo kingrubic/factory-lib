@@ -234,7 +234,8 @@ pending_id!(
 
 /// Declares an `{Kind}IdRef` enum pairing an ABA-validated `Existing { id,
 /// generation }` with `Pending(PendingFooId)`, plus `From` impls and a
-/// `resolve(&HashMap<PendingFooId, FooId>) -> Option<FooId>` helper.
+/// `resolve(&[Option<(FooId, u16)>]) -> Option<FooId>` helper that walks
+/// the position-indexed `CommitResult::added_*` slot vec.
 ///
 /// The `generation` field carries the caller's claimed value; wire ingress
 /// checks it against the server's per-array sidecar in
@@ -1573,14 +1574,6 @@ impl CommitResult {
     }
 }
 
-/// Number of successful adds in a position-indexed slot vec
-/// (`Some` entries — `None` slots are failed adds whose positions
-/// are preserved so downstream pending refs in the same batch see
-/// stable kind-positions).
-pub fn added_count<I>(slots: &[Option<I>]) -> usize {
-    slots.iter().filter(|s| s.is_some()).count()
-}
-
 fn lookup_id<I: Copy>(slots: &[Option<(I, u16)>], position: u16) -> Option<I> {
     slots.get(position as usize)?.as_ref().map(|(id, _)| *id)
 }
@@ -2234,12 +2227,10 @@ impl<'a> SegmentMutation<'a> {
 
     /// Construct a `SegmentMutation` from a pre-built `SegmentMutationBatch`
     /// and a segment borrow. Used by `Universe::commit_segment_batch` /
-    /// `ClientView::commit_segment_batch` (Phase 5) to apply an owned
-    /// batch built outside the lock inside the same commit pipeline the
-    /// closure form uses. `pub(in crate::world)` so only the world
-    /// module's submodules can call it; external callers go through
-    /// `commit_segment_batch`.
-    #[allow(dead_code)] // wired up by Phase 5 commit_segment_batch
+    /// `ClientView::commit_segment_batch` to apply an owned batch built
+    /// outside the lock inside the same commit pipeline the closure form
+    /// uses. `pub(in crate::world)` so only the world module's submodules
+    /// can call it; external callers go through `commit_segment_batch`.
     pub(in crate::world) fn from_batch(
         segment: &'a mut Segment,
         batch: SegmentMutationBatch,
@@ -2588,12 +2579,11 @@ impl<'a> SegmentMutation<'a> {
     /// Panics under `--features sanity-check` if the segment contains entities
     /// with other config IDs. Prefer [`commit`] with the real registry in
     /// production code and tests that register custom configs.
-    // Result is wide (~1.4 KB): `CommitResult` on the Ok side already
-    // carries ~30 HashMap/Vec fields, so shrinking Err doesn't help the
-    // Result's stack footprint — it's dominated by Ok. We rely on NRVO
-    // to elide the return copy. Allow the lint at the declaration site
-    // so new Err fields would re-open the discussion if they ever
-    // landed.
+    // Result is wide: `CommitResult` on the Ok side already carries ~30
+    // Vec fields, so shrinking Err doesn't help the Result's stack
+    // footprint — it's dominated by Ok. We rely on NRVO to elide the
+    // return copy. Allow the lint at the declaration site so new Err
+    // fields would re-open the discussion if they ever landed.
     #[allow(clippy::result_large_err)]
     pub fn commit_default(self) -> Result<CommitResult, CommitFailures> {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
@@ -2663,6 +2653,34 @@ impl SegmentMutationBatch {
         registry: &SlotLimitConfigRegistry,
     ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
         let mut result = CommitResult::default();
+        // Size every `added_*` slot vec to its pending counter up front so
+        // each `set_slot` lands in-place. The counters cap each kind at
+        // u16::MAX, so even a saturated batch is at most ~65k slots × 8
+        // kinds — well within a single allocation per kind.
+        result
+            .added_factories
+            .resize_with(self.pending_factory_count as usize, || None);
+        result
+            .added_storages
+            .resize_with(self.pending_storage_count as usize, || None);
+        result
+            .added_routers
+            .resize_with(self.pending_router_count as usize, || None);
+        result
+            .added_belts
+            .resize_with(self.pending_belt_count as usize, || None);
+        result
+            .added_stations
+            .resize_with(self.pending_station_count as usize, || None);
+        result
+            .added_fluid_nodes
+            .resize_with(self.pending_fluid_node_count as usize, || None);
+        result
+            .added_fluid_tanks
+            .resize_with(self.pending_fluid_tank_count as usize, || None);
+        result
+            .added_fluid_sources
+            .resize_with(self.pending_fluid_source_count as usize, || None);
         let mut failures = Vec::new();
 
         // Coarse decompile hook (closes #74): any queued mutation on a
@@ -2699,7 +2717,7 @@ impl SegmentMutationBatch {
         let mut failed_storages: HashSet<PendingStorageId> = HashSet::new();
         let failed_routers: HashSet<PendingRouterId> = HashSet::new();
         let failed_stations: HashSet<PendingStationId> = HashSet::new();
-        // `apply_tank_add` populates `result.fluid_tank_id_map` on success
+        // `apply_tank_add` populates `result.added_fluid_tanks` on success
         // and is silent on the rare unresolvable-node-ref path. Track both
         // the `Err` and the silent-skip cases so a downstream
         // `RemoveTank { Pending(p) }` surfaces as `DependencyFailed` via
@@ -2744,7 +2762,7 @@ impl SegmentMutationBatch {
             // `AddFluidNode` is infallible today, so a pending-node ref
             // always resolves and `apply_tank_add`'s silent-skip arm is
             // unreachable — meaning every successful return populates
-            // `result.fluid_tank_id_map`. The `debug_assert!` below
+            // `result.added_fluid_tanks`. The `debug_assert!` below
             // pins that invariant: if a future allocator change makes
             // `AddFluidNode` fallible, the assertion fires and the
             // author has to extend `failed_fluid_tanks` tracking
@@ -4736,7 +4754,7 @@ fn apply_passive_fluid_source_removal(
 
 /// Applies a queued `AttachPassiveFluidSource`. Resolves both refs
 /// (source + target node) and delegates. Source refs resolve against
-/// `fluid_source_id_map`; node refs resolve against `fluid_node_id_map`.
+/// `added_fluid_sources`; node refs resolve against `added_fluid_nodes`.
 /// Returns `FluidNodeOperationFailed` on error (attach returns
 /// `FluidNodeError`, not `PassiveFluidSourceError`).
 fn apply_passive_fluid_source_attach(

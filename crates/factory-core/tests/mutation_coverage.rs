@@ -3034,7 +3034,7 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
 // =============================================================================
 
 /// Sanity: `SegmentMutation::add_fluid_node` + `remove_fluid_node` committed
-/// in one batch populates `fluid_node_id_map` and `removed_fluid_nodes`, and
+/// in one batch populates `added_fluid_nodes` and `removed_fluid_nodes`, and
 /// the pending ref in the remove op resolves against the add.
 #[test]
 fn test_fluid_node_add_then_remove_in_one_batch() {
@@ -3048,7 +3048,7 @@ fn test_fluid_node_add_then_remove_in_one_batch() {
 
     let real_node = commit
         .fluid_node(pending)
-        .expect("add_fluid_node populates fluid_node_id_map");
+        .expect("add_fluid_node populates added_fluid_nodes");
     assert_eq!(
         pending,
         PendingFluidNodeId::from_position_for_tests(0),
@@ -3119,10 +3119,10 @@ fn test_fluid_node_connect_disconnect_in_one_batch() {
     assert_eq!(b, PendingFluidNodeId::from_position_for_tests(1));
     let real_a = commit
         .fluid_node(a)
-        .expect("add_fluid_node populates fluid_node_id_map for a");
+        .expect("add_fluid_node populates added_fluid_nodes for a");
     let real_b = commit
         .fluid_node(b)
-        .expect("add_fluid_node populates fluid_node_id_map for b");
+        .expect("add_fluid_node populates added_fluid_nodes for b");
     assert_ne!(real_a, real_b);
 
     assert_eq!(
@@ -3203,7 +3203,7 @@ fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
 
 /// Builder path: `SegmentMutation::add_tank` via a pending node ref, then
 /// `remove_tank` via the pending tank ref. Exercises the
-/// `fluid_tank_id_map` / `removed_tanks` population end-to-end within a
+/// `added_fluid_tanks` / `removed_tanks` population end-to-end within a
 /// single atomic batch.
 #[test]
 fn test_tank_add_then_remove_in_one_batch() {
@@ -3220,7 +3220,7 @@ fn test_tank_add_then_remove_in_one_batch() {
     assert_eq!(tank, PendingFluidTankId::from_position_for_tests(0));
     let real_tank = commit
         .fluid_tank(tank)
-        .expect("add_tank populates fluid_tank_id_map");
+        .expect("add_tank populates added_fluid_tanks");
     let (removed_id, removed_cap) = commit
         .removed_tanks
         .first()
@@ -3492,7 +3492,7 @@ fn test_passive_fluid_source_lifecycle_in_one_batch() {
     );
     let real_source = commit
         .fluid_source(source)
-        .expect("add_passive_fluid_source populates fluid_source_id_map");
+        .expect("add_passive_fluid_source populates added_fluid_sources");
     let (removed_id, removed_rate) = commit
         .removed_fluid_sources
         .first()
@@ -3799,7 +3799,7 @@ fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
 
     let real_factory = commit
         .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("AddFactory populates factory_id_map");
+        .expect("AddFactory populates added_factories");
     assert_eq!(
         commit.fluid_port_connections.len(),
         2,
@@ -3945,7 +3945,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
         .unwrap()
         .unwrap()
         .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("first add populated factory_id_map");
+        .expect("first add populated added_factories");
     universe
         .mutate_segment(seg_id, |m| {
             m.remove_factory(factory_id);
@@ -3959,7 +3959,7 @@ fn test_wire_connect_fluid_input_rejects_reused_factory_slot_with_mismatch() {
         .unwrap()
         .unwrap()
         .factory(PendingFactoryId::from_position_for_tests(0))
-        .expect("reused slot populated factory_id_map");
+        .expect("reused slot populated added_factories");
     assert_eq!(reused_id, factory_id, "slot should be reused");
 
     let ops = vec![MutationOp::ConnectFluidInput {

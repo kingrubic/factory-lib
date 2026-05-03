@@ -233,7 +233,16 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
 /// Replays a list of wire [`MutationOp`]s into a [`SegmentMutationBatch`]
 /// — same body as [`apply_ops_to_mutation`] but operating directly on the
 /// owned batch. Used by callers building a wire-IR-driven batch outside
-/// any segment lock (Phase 5 imperative path).
+/// any segment lock.
+///
+/// **Precondition**: the target batch's per-kind counters must be empty
+/// (or refs in `ops` must have been pre-remapped to match the existing
+/// counter offsets). Wire `Pending(N)` refs resolve by per-kind position
+/// against the counters this function increments, so any prior `add_*`
+/// calls on the batch shift those positions and break resolution. Every
+/// production caller satisfies this by routing through a fresh
+/// `SegmentMutation` via [`Universe::mutate_segment`] or through a
+/// freshly-constructed `SegmentMutationBatch`.
 pub fn apply_ops_to_batch(
     m: &mut crate::world::mutation::SegmentMutationBatch,
     ops: &[MutationOp],

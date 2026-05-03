@@ -3478,7 +3478,7 @@ mod tests {
         assert_eq!(observed[0].0, segment_id);
         assert_eq!(
             observed[0].1, 1,
-            "sink observed CommitResult must carry the full storage_id_map (not pre-extracted)"
+            "sink observed CommitResult must carry the full added_storages (not pre-extracted)"
         );
     }
 
