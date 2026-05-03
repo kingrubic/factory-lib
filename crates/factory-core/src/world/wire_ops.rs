@@ -220,7 +220,24 @@ const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
 /// replayed mutation, so the two never drift. Wire-level validation of
 /// `*IdRef::External` generation claims is a separate pre-pass; see
 /// [`validate_wire_ops`].
+///
+/// Compat wrapper: forwards to [`apply_ops_to_batch`] via `SegmentMutation`'s
+/// `DerefMut<Target = SegmentMutationBatch>`. Wire callers that already
+/// hold a `&mut SegmentMutation<'_>` (e.g. inside a `mutate_segment`
+/// closure) keep their existing call shape; new callers building an
+/// owned batch outside the lock can use [`apply_ops_to_batch`] directly.
 pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
+    apply_ops_to_batch(m, ops)
+}
+
+/// Replays a list of wire [`MutationOp`]s into a [`SegmentMutationBatch`]
+/// — same body as [`apply_ops_to_mutation`] but operating directly on the
+/// owned batch. Used by callers building a wire-IR-driven batch outside
+/// any segment lock (Phase 5 imperative path).
+pub fn apply_ops_to_batch(
+    m: &mut crate::world::mutation::SegmentMutationBatch,
+    ops: &[MutationOp],
+) {
     for op in ops {
         match op {
             MutationOp::AddFactory { spec } => {

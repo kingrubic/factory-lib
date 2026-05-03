@@ -49,6 +49,7 @@ pub use validation::{
 pub use view::{WorldMut, WorldRef};
 pub use wire_ops::{
     MutationOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
-    apply_ops_to_mutation, build_pending_remap_tables, collect_wire_validation_failures,
-    invert_pending_remap, remap_pending_refs_in_op, validate_wire_ops,
+    apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
+    collect_wire_validation_failures, invert_pending_remap, remap_pending_refs_in_op,
+    validate_wire_ops,
 };
