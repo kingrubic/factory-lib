@@ -14,7 +14,7 @@
 
 use factory_core::logistics::{ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode};
 use factory_core::world::segment::Segment;
-use factory_types::{StorageId, Ticks};
+use factory_types::{SlotLimitConfigId, StorageId, Ticks};
 
 use crate::entity_cache::SyncFromSegment;
 
@@ -68,6 +68,17 @@ impl StorageCacheEntry {
 
     pub fn next_fill(&self) -> Option<u32> {
         self.info.next_fill
+    }
+
+    /// The storage's slot-limit config id at sync time. Resolves
+    /// against `Universe::slot_limit_registry()` for per-item-type
+    /// stack limits — needed by render-overlay prediction
+    /// (planned, see `.tmp/plan_render_overlay_prediction.md`) so
+    /// overlay arithmetic for `storage_set_slot` / `move` / `split` /
+    /// `push_stacks` can compute overflow without locking the
+    /// segment.
+    pub fn slot_limit_config_id(&self) -> SlotLimitConfigId {
+        self.info.slot_limit_config_id
     }
 }
 

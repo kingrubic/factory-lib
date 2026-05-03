@@ -36,6 +36,12 @@ pub struct ObservedStorageState {
     pub next_drain: Option<u32>,
     /// Index of the next slot that would be filled (`None` if full).
     pub next_fill: Option<u32>,
+    /// The storage's slot-limit config id. Carried so render-overlay
+    /// prediction (`docs/claude/overlay.md`, planned) can resolve
+    /// per-item-type stack limits without locking the segment for
+    /// every predicted op. Resolved against
+    /// `Universe::slot_limit_registry()` at the call site.
+    pub slot_limit_config_id: SlotLimitConfigId,
 }
 
 impl Default for ObservedStorageState {
@@ -48,6 +54,7 @@ impl Default for ObservedStorageState {
             slots: Vec::new(),
             next_drain: None,
             next_fill: None,
+            slot_limit_config_id: SlotLimitConfigId::NONE,
         }
     }
 }
@@ -314,6 +321,7 @@ impl Storage {
             slots: self.slots.clone(),
             next_drain: self.next_drain_index(),
             next_fill: self.next_fill_index(),
+            slot_limit_config_id: self.slot_limit_config_id,
         }
     }
 

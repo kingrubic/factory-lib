@@ -21,6 +21,7 @@ use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
 use crate::entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
+use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
@@ -60,6 +61,16 @@ pub struct ClientServices {
     /// Mirrors the factory observation set — observed factories automatically
     /// have their fluid buffers cached for sub-tick interpolation.
     fluid_buffer_caches: HashMap<SegmentId, EntityCache<FactoryId, FluidBufferCacheEntry>>,
+    /// Per-segment factory item-buffer state caches with observation
+    /// tracking. Holds per-port [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo)
+    /// for observed factories so render-overlay prediction (planned)
+    /// can compute predicted overflow on `factory_buffer_push` /
+    /// `factory_buffer_pull` against cached state alone — no segment
+    /// lock needed for the prediction read. Mirrors the factory
+    /// observation set; resync runs in `apply_dirty_caches` against
+    /// the factory dirty bitmap.
+    factory_buffer_state_caches:
+        HashMap<SegmentId, EntityCache<FactoryId, FactoryBufferStateCacheEntry>>,
     /// Per-world active power buffer caches with observation tracking.
     ///
     /// APBs are world-local entities (each world has its own power graph), so
@@ -144,6 +155,10 @@ impl ClientServices {
             .entry(segment_id)
             .or_default()
             .set_observed(ids);
+        self.factory_buffer_state_caches
+            .entry(segment_id)
+            .or_default()
+            .set_observed(ids);
     }
 
     /// Adds a factory to the observation set.
@@ -156,6 +171,10 @@ impl ClientServices {
             .entry(segment_id)
             .or_default()
             .observe(id);
+        self.factory_buffer_state_caches
+            .entry(segment_id)
+            .or_default()
+            .observe(id);
     }
 
     /// Removes a factory from the observation set.
@@ -164,6 +183,9 @@ impl ClientServices {
             cache.unobserve(id);
         }
         if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
+            cache.unobserve(id);
+        }
+        if let Some(cache) = self.factory_buffer_state_caches.get_mut(&segment_id) {
             cache.unobserve(id);
         }
     }
@@ -247,6 +269,28 @@ impl ClientServices {
         segment_id: SegmentId,
     ) -> Option<&mut EntityCache<FactoryId, FluidBufferCacheEntry>> {
         self.fluid_buffer_caches.get_mut(&segment_id)
+    }
+
+    // === Factory Item-Buffer State Cache Operations ===
+
+    /// Returns a reference to the factory item-buffer state cache for
+    /// a segment. Holds per-port [`BufferSlotInfo`] for observed
+    /// factories — render-overlay prediction reads here for
+    /// `factory_buffer_push` / `factory_buffer_pull` overflow
+    /// computation.
+    pub fn factory_buffer_state_cache(
+        &self,
+        segment_id: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryBufferStateCacheEntry>> {
+        self.factory_buffer_state_caches.get(&segment_id)
+    }
+
+    /// Mutable accessor mirror of [`Self::factory_buffer_state_cache`].
+    pub fn factory_buffer_state_cache_mut(
+        &mut self,
+        segment_id: SegmentId,
+    ) -> Option<&mut EntityCache<FactoryId, FactoryBufferStateCacheEntry>> {
+        self.factory_buffer_state_caches.get_mut(&segment_id)
     }
 
     // === Belt Cache Operations ===
@@ -650,6 +694,9 @@ impl ClientServices {
             if let Some(cache) = self.fluid_buffer_caches.get_mut(&segment_id) {
                 cache.cleanup_stale();
             }
+            if let Some(cache) = self.factory_buffer_state_caches.get_mut(&segment_id) {
+                cache.cleanup_stale();
+            }
         }
         let removed_routers = segment.removed_routers_bitmap();
         if removed_routers.any() {
@@ -698,11 +745,13 @@ impl ClientServices {
             let Self {
                 factory_caches,
                 fluid_buffer_caches,
+                factory_buffer_state_caches,
                 ..
             } = self;
             let mut factory_cache = factory_caches.get_mut(&segment_id);
             let mut fluid_cache = fluid_buffer_caches.get_mut(&segment_id);
-            if factory_cache.is_some() || fluid_cache.is_some() {
+            let mut buffer_state_cache = factory_buffer_state_caches.get_mut(&segment_id);
+            if factory_cache.is_some() || fluid_cache.is_some() || buffer_state_cache.is_some() {
                 for idx in dirty_factories.iter_set_bits() {
                     let id = FactoryId::new(idx as u16);
                     if let Some(cache) = factory_cache.as_deref_mut()
@@ -715,6 +764,15 @@ impl ClientServices {
                         }
                     }
                     if let Some(cache) = fluid_cache.as_deref_mut()
+                        && cache.is_observed(id)
+                    {
+                        let entry = cache.get_or_create(id);
+                        if !entry.sync_from_segment(id, segment, slot_limit_registry, tick) {
+                            cache.remove(id);
+                            cache.unobserve(id);
+                        }
+                    }
+                    if let Some(cache) = buffer_state_cache.as_deref_mut()
                         && cache.is_observed(id)
                     {
                         let entry = cache.get_or_create(id);
@@ -1141,6 +1199,7 @@ impl ClientServices {
         self.belt_observations.remove(&segment_id);
         self.buffer_caches.remove(&segment_id);
         self.fluid_buffer_caches.remove(&segment_id);
+        self.factory_buffer_state_caches.remove(&segment_id);
         self.station_caches.remove(&segment_id);
         self.router_caches.remove(&segment_id);
         self.storage_caches.remove(&segment_id);

@@ -65,6 +65,13 @@ pub struct BufferSlotInfo {
     pub item_count: u16,
     /// Maximum number of items this buffer can hold.
     pub capacity: u16,
+    /// The buffer's slot-limit config id. Resolves against
+    /// `Universe::slot_limit_registry()` for per-item-type stack
+    /// limits. Carried so render-overlay prediction (planned, see
+    /// `.tmp/plan_render_overlay_prediction.md`) can compute
+    /// `factory_buffer_push` overflow against the cached buffer
+    /// state without locking the segment.
+    pub slot_limit_config_id: SlotLimitConfigId,
 }
 
 // =============================================================================
@@ -1241,12 +1248,14 @@ impl ConnectionBuffer {
                 current_item_type: b.current_item_type(),
                 item_count: b.buffered_item_count(),
                 capacity: b.item_limit(config),
+                slot_limit_config_id: b.slot_limit_config_id(),
             }),
             Self::OutputItem(b) => Some(BufferSlotInfo {
                 filter: b.filter(),
                 current_item_type: b.current_item_type(),
                 item_count: b.buffered_item_count(),
                 capacity: b.item_limit(config),
+                slot_limit_config_id: b.slot_limit_config_id(),
             }),
             Self::InputStack(_) | Self::OutputStack(_) => None,
         }

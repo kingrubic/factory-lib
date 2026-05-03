@@ -2006,3 +2006,53 @@ fn fluid_buffer_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
     assert_eq!(entry.producer_count(), 0);
     assert_eq!(entry.sync_tick(), 0);
 }
+
+#[test]
+fn factory_buffer_state_cache_entry_sync_from_segment_returns_false_for_invalid_id() {
+    use factory_client::{FactoryBufferStateCacheEntry, SyncFromSegment};
+    use factory_core::logistics::SlotLimitConfigRegistry;
+
+    let segment = empty_segment();
+    let registry = SlotLimitConfigRegistry::with_unlimited().0;
+    let mut entry = FactoryBufferStateCacheEntry::default();
+    let stale_id = FactoryId::new(99);
+
+    assert!(
+        !entry.sync_from_segment(stale_id, &segment, &registry, 0),
+        "sync_from_segment must return false for ids absent from factory_arrays \
+         so EntityCache::sync_from_segment prunes them",
+    );
+    assert!(entry.inputs().is_empty());
+    assert!(entry.outputs().is_empty());
+    assert_eq!(entry.sync_tick(), 0);
+}
+
+#[test]
+fn observed_storage_state_carries_slot_limit_config_id() {
+    // Storage cache extension regression: `ObservedStorageState` must
+    // carry the storage's `slot_limit_config_id` so render-overlay
+    // prediction can resolve per-item-type stack limits without
+    // locking the segment. The field flows through
+    // `Storage::observe()` and `Segment::storage_info()` to
+    // `StorageCacheEntry::slot_limit_config_id()`.
+    use factory_client::factory_core::logistics::{
+        SlotLimitConfig, SlotLimitConfigRegistry, Storage,
+    };
+    use factory_client::factory_types::SlotLimitConfigId;
+
+    let mut registry = SlotLimitConfigRegistry::new();
+    let cfg = registry.add(SlotLimitConfig::new(50));
+    let storage = Storage::new(10, cfg);
+    let observed = storage.observe(factory_client::factory_types::StorageId::new(0));
+    assert_eq!(
+        observed.slot_limit_config_id, cfg,
+        "Storage::observe must populate slot_limit_config_id",
+    );
+
+    let unset_observed = factory_client::factory_core::logistics::ObservedStorageState::default();
+    assert_eq!(
+        unset_observed.slot_limit_config_id,
+        SlotLimitConfigId::NONE,
+        "Default ObservedStorageState uses SlotLimitConfigId::NONE sentinel",
+    );
+}

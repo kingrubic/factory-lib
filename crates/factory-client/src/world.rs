@@ -40,6 +40,7 @@ use std::collections::HashMap;
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::entity_cache::EntityCache;
+use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
@@ -106,6 +107,22 @@ impl<'a> ClientWorldRef<'a> {
             return None;
         }
         self.services.fluid_buffer_cache(segment)
+    }
+
+    /// Returns the factory item-buffer state cache for `segment`, or
+    /// `None` if no cache exists or the segment doesn't belong to this
+    /// world. Holds per-port [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo)
+    /// for observed factories — render-overlay prediction reads here
+    /// for `factory_buffer_push` / `factory_buffer_pull` overflow
+    /// computation against cached state alone (no segment lock needed).
+    pub fn factory_buffer_state_cache(
+        &self,
+        segment: SegmentId,
+    ) -> Option<&EntityCache<FactoryId, FactoryBufferStateCacheEntry>> {
+        if !self.core.contains_segment(segment) {
+            return None;
+        }
+        self.services.factory_buffer_state_cache(segment)
     }
 
     /// Returns `(input_count, output_count)` for a factory's connection-buffer
