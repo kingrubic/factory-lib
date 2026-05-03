@@ -59,7 +59,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 
 ### MutationOp Variants
 
-Maps 1:1 to `SegmentMutation` API methods:
+Maps 1:1 to `SegmentMutationBatch` queued-op methods (also reachable through `SegmentMutation` via `Deref`). The shared executor `apply_ops_to_batch(&mut SegmentMutationBatch, &[MutationOp])` walks a wire batch and replays it against a builder; `apply_ops_to_mutation(&mut SegmentMutation, ...)` is a thin compat wrapper for closure-form callers.
 
 Field types use `*IdRef` wire references (generation-validated at ingress) unless noted. Canonical definition: [`crates/factory-core/src/world/wire_ops.rs`](../../crates/factory-core/src/world/wire_ops.rs).
 

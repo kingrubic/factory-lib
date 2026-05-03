@@ -736,6 +736,24 @@ impl<'a> WorldMut<'a> {
         self.universe.mutate_segment(segment, f)
     }
 
+    /// Imperative-form sibling of [`Self::mutate_segment`]: applies an
+    /// owned [`SegmentMutationBatch`] built outside any segment lock.
+    /// Returns `None` if the segment is not in this world (same
+    /// cross-world guard as `mutate_segment`).
+    ///
+    /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch(
+        &mut self,
+        segment: SegmentId,
+        batch: super::mutation::SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        if !self.contains_segment(segment) {
+            return None;
+        }
+        self.universe.commit_segment_batch(segment, batch)
+    }
+
     // -------------------------------------------------------------------------
     // Power network CRUD.
     // -------------------------------------------------------------------------

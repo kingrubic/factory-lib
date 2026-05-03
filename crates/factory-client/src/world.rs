@@ -23,7 +23,9 @@ use factory_core::fluid::{
 };
 use factory_core::logistics::{MultiStack, Stack, StorageMode};
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
-use factory_core::world::mutation::{CommitFailures, CommitResult, SegmentMutation};
+use factory_core::world::mutation::{
+    CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
+};
 use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMut, WorldRef};
 use factory_types::{
@@ -259,9 +261,41 @@ impl<'a> ClientWorldMut<'a> {
         F: FnOnce(&mut SegmentMutation<'_>),
     {
         let result = self.core.mutate_segment(segment, f);
-        // Cache effects fire for whatever committed — both the happy
-        // `Ok(CommitResult)` path and the `Err(CommitFailures)` path
-        // carry the same committed state, just on different branches.
+        self.pump_cache_for_commit(segment, &result);
+        result
+    }
+
+    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
+    /// built outside any segment lock, then runs the same post-commit
+    /// cache-invalidation pump as [`Self::mutate_segment`]. Mirrors
+    /// [`ClientView::commit_segment_batch`] with an extra cross-world
+    /// guard against passing a segment that doesn't belong to this
+    /// world.
+    ///
+    /// Returns `None` if the segment does not belong to this world.
+    ///
+    /// [`ClientView::commit_segment_batch`]: crate::ClientView::commit_segment_batch
+    /// [`SegmentMutationBatch`]: factory_core::world::mutation::SegmentMutationBatch
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch(
+        &mut self,
+        segment: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        let result = self.core.commit_segment_batch(segment, batch);
+        self.pump_cache_for_commit(segment, &result);
+        result
+    }
+
+    /// Cache-pump shared by [`Self::mutate_segment`] and
+    /// [`Self::commit_segment_batch`]. Even on `None`/empty results it
+    /// is safe to call (no-op short-circuit); the pump only runs when
+    /// the universe-side commit produced a `CommitResult`.
+    fn pump_cache_for_commit(
+        &mut self,
+        segment: SegmentId,
+        result: &Option<Result<CommitResult, CommitFailures>>,
+    ) {
         if let Some(inner) = result.as_ref() {
             let commit: &CommitResult = match inner {
                 Ok(r) => r,
@@ -274,7 +308,6 @@ impl<'a> ClientWorldMut<'a> {
                 commit,
             );
         }
-        result
     }
 
     // -------------------------------------------------------------------------

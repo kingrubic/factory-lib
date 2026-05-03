@@ -107,11 +107,13 @@ The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
    sees insufficient items and decompiles with `SourceInputDepleted`. The
    factory's phase is restored from the snapshot; interpreted mode resumes.
 
-8. **Mid-run topology change.** A `SegmentMutation` adds, removes, or
-   rewires anything on a compiled segment. The mutation's `commit_inner`
-   detects `compiled_state.is_some()` and decompiles with `TopologyChanged`
-   *before* applying the mutation, so the snapshot can never be used against
-   a mutated segment.
+8. **Mid-run topology change.** A `SegmentMutation` (closure form) or a
+   `SegmentMutationBatch` submitted via `commit_segment_batch` (owned-batch
+   form) adds, removes, or rewires anything on a compiled segment. Both
+   forms route through `SegmentMutationBatch::commit_inner`, which detects
+   `compiled_state.is_some()` and decompiles with `TopologyChanged`
+   *before* applying the operations, so the snapshot can never be used
+   against a mutated segment.
 
 ## Decompile triggers
 
@@ -124,7 +126,7 @@ The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
 | `StorageOverflow { factory, storage, item_type }` | `run_compiled` push returned overflow despite the pre-check (invariant violation) | (2) |
 | `NoPower` | `run_compiled` saw `satisfaction < 1024` | (4) |
 | `ResearchCapped { factory }` | `run_compiled` saw a factory whose research output is at cap | runtime cap |
-| `TopologyChanged` | `SegmentMutation::commit_inner` saw a non-empty mutation on a compiled segment | (6) |
+| `TopologyChanged` | `SegmentMutationBatch::commit_inner` saw a non-empty mutation on a compiled segment (reached via either `SegmentMutation::commit` or `Universe::commit_segment_batch`) | (6) |
 | `UserRequested` | external `Segment::decompile` call from API | n/a |
 
 ## What is frozen vs stepped
@@ -147,8 +149,12 @@ The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
 
 ## Mutation hook (closes #74)
 
-`SegmentMutation::commit_inner` decompiles any compiled segment with at least
-one queued operation, before applying the operations. Coarse on purpose: a
+`SegmentMutationBatch::commit_inner` decompiles any compiled segment with at
+least one queued operation, before applying the operations. Reached by both
+`SegmentMutation::commit` (closure form, which destructures
+`{ segment, batch }` and delegates) and `Universe::commit_segment_batch`
+(owned-batch form, which constructs `SegmentMutation::from_batch` and
+delegates) — neither path can skip the trigger. Coarse on purpose: a
 recompile after the mutation lands is cheap relative to the risk of running
 with a stale `CompiledSegmentState`. Empty mutations are a no-op and leave
 compiled state intact (see test `empty_mutation_does_not_decompile`).

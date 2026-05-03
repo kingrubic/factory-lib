@@ -82,7 +82,7 @@ use factory_client::factory_core::power::{
 };
 use factory_client::factory_core::production::{FactoryBufferInfo, FactoryBufferPort};
 use factory_client::factory_core::world::mutation::{
-    CommitFailures, CommitResult, SegmentMutation,
+    CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
 };
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe};
@@ -651,6 +651,22 @@ impl ListenHost {
         let world_id = self.client.universe().world_for_segment(segment_id)?;
         self.world_mut_unchecked(world_id)
             .mutate_segment(segment_id, f)
+    }
+
+    /// Imperative-form sibling of [`Self::mutate_segment`]: applies an
+    /// owned [`SegmentMutationBatch`] to a segment by inferring its
+    /// world. Same direct client-side path; prefer
+    /// `server_view().process(ClientMutation { .. })` for gameplay
+    /// mutations.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch(
+        &mut self,
+        segment_id: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        let world_id = self.client.universe().world_for_segment(segment_id)?;
+        self.world_mut_unchecked(world_id)
+            .commit_segment_batch(segment_id, batch)
     }
 
     /// Returns an Arc handle to a segment for locking.

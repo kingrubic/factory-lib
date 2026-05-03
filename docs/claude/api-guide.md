@@ -24,7 +24,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
 | Single-process / game engine integration | `factory-host` | `ListenHost::new()`, `tick(inputs)`, `render_view().belt_cache(seg)` |
-| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)`, `client.world_mut(w)?.mutations().request_power_topology(ops)`, `client.world_mut(w)?.add_segment(seg)` |
+| All mutations (game client) | `NetworkedClient` | `client.world_mut(w)?.mutate_segment(...)` (closure) or `client.world_mut(w)?.commit_segment_batch(...)` (owned batch), `client.world_mut(w)?.mutations().request_power_topology(ops)`, `client.world_mut(w)?.add_segment(seg)` |
 | Add/remove segments | `NetworkedClient` | `client.world_mut(w)?.add_segment(seg)`, `client.world_mut(w)?.insert_segment(id, seg)`, `client.world_mut(w)?.remove_segment(id)` |
 | Power infrastructure (wire) | `NetworkedClient` | `client.world_mut(w)?.mutations().request_power_topology(vec![PowerTopologyOp::AddPowerNode, PowerTopologyOp::AddPassiveGenerator { .. }, PowerTopologyOp::AttachPassiveGenerator { .. }])` |
 | Power infrastructure (listen-host setup) | `ListenHost` | `client.add_power_node(w)`, `client.add_passive_generator(w, ...)`, `client.attach_passive_generator(id, node)` |
@@ -285,7 +285,7 @@ client.observation_mut(world).unwrap().clear_observation();
 Render caches use **dirty-only sync**: per tick, only entries whose underlying segment state actually changed are re-synced. Per-tick dirty / removed / buffer-ids-changed signals are bundled into a [`CacheTracking`](../../crates/factory-core/src/utils/cache_tracking.rs) substruct on `Segment`. Two sync points fire:
 
 1. **Tick-aligned sync** in `sync_entities` (called once per segment per `tick()` after `Universe::run` returns): reads the segment's per-kind dirty bitmaps via accessors (`dirty_factories_bitmap`, `dirty_routers_bitmap`, `dirty_storages_bitmap`, `dirty_stations_bitmap`, `dirty_belts_bitmap`) plus `executed_factories_bitmap`, `executed_belts_bitmap`, `satisfaction_changed_bitmap`. Propagates dirty marks into each `EntityCache::dirty` set, drains the set via `sync_dirty_from_segment`, then clears the segment-side bitmaps via `clear_dirty_bitmaps`.
-2. **Same-frame sync** in `apply_commit_cache_effects_impl` (fires after every `mutate_segment` commit) and in the direct `factory_buffer_push` / `factory_buffer_pull` wrappers: walks every cache-tracking bitmap immediately so mutations (recipe changes, buffer pushes/pulls, player drag-and-drop, fluid attach/detach, power topology changes) are visible to the renderer **without waiting for the next tick**.
+2. **Same-frame sync** in `apply_commit_cache_effects_impl` (fires after every `mutate_segment` / `commit_segment_batch` commit) and in the direct `factory_buffer_push` / `factory_buffer_pull` wrappers: walks every cache-tracking bitmap immediately so mutations (recipe changes, buffer pushes/pulls, player drag-and-drop, fluid attach/detach, power topology changes) are visible to the renderer **without waiting for the next tick**.
 
 Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which delegates to the corresponding `CacheTracking` helper). Arena `wake()` / `remove()` methods take `Option<&mut CacheTracking>` and fold the dirty mark into the operation — so most mutation paths get the dirty mark for free without an explicit `mark_*` call. Sim execution sets dirty too where appropriate (e.g. `wake_storage_neighbors` marks dirty on transition; `execute_router_batch` marks dirty when routing actually moves items). The bitmaps survive `prepare_sync_bitmaps` (resize-not-clear) so mutation-time bits persist through `Universe::run` until consumed by `sync_entities`.
 
@@ -327,13 +327,19 @@ let satisfaction = universe.world(world).unwrap()
 
 **Preferred for setup-time fixture construction:** `ListenHost::mutate_segment(segment, |m| ...)` (host-side, infers world) or `NetworkedClient::world_mut(world).unwrap().mutate_segment(segment, |m| ...)` (raw client-side). Both forms mutate the shared universe directly and prune render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::mutate_segment()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
 
+Two forms are available — pick whichever reads more naturally:
+
+| Form | Entry | When |
+|---|---|---|
+| **Closure** | `Universe::mutate_segment(seg, \|m\| { ... })` (and `ClientView` / `ListenHost` mirrors) | Most setup code; mixed immediate+queued ops in one call (immediate ops only exist on `SegmentMutation`, not on `SegmentMutationBatch`). |
+| **Owned batch** | `let mut b = SegmentMutationBatch::new(); ... view.commit_segment_batch(seg, b)` | Imperative top-to-bottom flows; `?` propagation across construction; helper functions that take `&mut SegmentMutationBatch`; never holds the segment `Mutex` during user code. |
+
+Both go through the same `commit_segment_locked` pipeline, so post-commit side-effects (power-graph membership, fluid cleanup, render-cache pump) are byte-identical. `SegmentMutation` `Deref`s to `SegmentMutationBatch` — closure callers keep writing `m.add_factory(...)` unchanged.
+
 ```rust
-// Setup-time / test fixture: direct closure form (keeps caches in sync).
-// For gameplay, prefer LocalClientRequest::Mutation via ListenHost::tick.
-//
-// On a ListenHost the segment-id alone is enough; on a raw NetworkedClient
-// route through the per-world facade:
-//   client.world_mut(world).unwrap().mutate_segment(segment_id, |mutation| { ... });
+// Closure form — segment lock is held across the closure body.
+// Best when you need to mix immediate ops (storage_set_slot, factory_buffer_push)
+// with queued topology changes in one call.
 host.mutate_segment(segment_id, |mutation| {
     // Add factory
     let factory = mutation.add_factory(FactorySpec {
@@ -358,6 +364,21 @@ host.mutate_segment(segment_id, |mutation| {
     });
     // commit() is called automatically by mutate_segment
 });
+
+// Owned-batch form — build outside the segment lock, submit as one transaction.
+// `?` propagation across construction; pending IDs are plain values; no FnOnce
+// generic propagation through wrapper layers.
+let mut batch = SegmentMutationBatch::new();
+let factory = batch.add_factory(FactorySpec { /* … */ });
+let storage = batch.add_storage(StorageSpec { /* … */ });
+batch.add_edge(PendingEdgeSpec {
+    from: BeltEndpointRef::pending_factory(factory, 0),
+    to:   BeltEndpointRef::pending_storage(storage),
+    belt_length: 512,
+    belt_speed: 64,
+});
+let commit = host.commit_segment_batch(segment_id, batch).unwrap()?;
+let real_factory: FactoryId = commit.factory(factory).unwrap();
 ```
 
 ### Router Mutation
@@ -582,7 +603,8 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | **Power topology (wire)** — game clients | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::...])` (see `PowerTopologyOp` variants: `AddPowerNode`, `RemovePowerNode`, `ConnectPowerNodes`, `DisconnectPowerNodes`, `AttachToPowerNode`, `DetachFromPower`, `AddPassiveGenerator`, `RemovePassiveGenerator`, `AttachPassiveGenerator`, `DetachPassiveGenerator`, `AddEnergyBuffer`, `RemoveEnergyBuffer`, `AttachEnergyBuffer`, `DetachEnergyBuffer`) |
 | **Power topology (listen-host setup)** — single-process | factory-host | `client.add_power_node(w)`, `client.remove_passive_generator(w, id)`, `client.add_passive_generator(w, out)`, `client.attach_passive_generator(id, node)`, `client.attach_to_power_node(entity, node)`, `client.detach_from_power(w, entity)`, `client.connect_power_nodes(a, b)`, `client.disconnect_power_nodes(a, b)` |
 | Add power cycle | factory-core | `universe.add_power_cycle(cycle)` |
-| Mutate segment | factory-client | `client.world_mut(world).unwrap().mutate_segment(id, \|m\| { ... })` |
+| Mutate segment (closure) | factory-client | `client.world_mut(world).unwrap().mutate_segment(id, \|m\| { ... })` |
+| Mutate segment (owned batch) | factory-client | `client.world_mut(world).unwrap().commit_segment_batch(id, batch)` |
 | Query power satisfaction | factory-client | `client.world(world).unwrap().power_satisfaction(network)` |
 | Query network stats | factory-client | `client.world(world).unwrap().network_stats(network)` |
 | Query node stats | factory-client | `client.world(node.world).unwrap().power_node_stats(node)` |

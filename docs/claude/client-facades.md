@@ -136,8 +136,8 @@ held by `tick_sim` / `sync_render_caches`, so the borrow checker statically
 prevents rendering from racing with sim advance or cache sync.
 
 `ClientView` is now used only by single-segment cache-sync paths
-(`mutate_segment`, `apply_commit_cache_effects`). The full three-phase
-tick path bypasses it.
+(`mutate_segment`, `commit_segment_batch`, `apply_commit_cache_effects`).
+The full three-phase tick path bypasses it.
 
 ## When to use which
 
