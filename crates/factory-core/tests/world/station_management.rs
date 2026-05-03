@@ -103,7 +103,12 @@ fn set_and_get_station_coords() {
         .unwrap()
         .unwrap();
 
-    let station_local = *result.station_id_map.values().next().unwrap();
+    let station_local = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef::new(segment_id, station_local);
 
     // Verify initial coords
@@ -156,7 +161,11 @@ fn coord_change_persists_through_simulation() {
         .unwrap()
         .unwrap();
 
-    let station_ids: Vec<_> = result.station_id_map.values().copied().collect();
+    let station_ids: Vec<_> = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .collect();
     let supplier = StationRef::new(segment_id, station_ids[0]);
     let demander = StationRef::new(segment_id, station_ids[1]);
 

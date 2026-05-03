@@ -100,7 +100,10 @@ fn add_station_via_mutation() {
         .unwrap();
 
     // station_id_map should have one entry
-    assert_eq!(result.station_id_map.len(), 1);
+    assert_eq!(
+        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        1
+    );
 
     // station count should be 1
     assert_eq!(universe.station_count(segment_id), Some(1));
@@ -120,7 +123,10 @@ fn add_multiple_stations_in_one_batch() {
         .unwrap()
         .unwrap();
 
-    assert_eq!(result.station_id_map.len(), 2);
+    assert_eq!(
+        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        2
+    );
     assert_eq!(universe.station_count(segment_id), Some(2));
 }
 
@@ -146,8 +152,11 @@ fn add_station_with_belt_to_pending_slot() {
         .unwrap();
 
     // Both station and belt should be created
-    assert_eq!(result.station_id_map.len(), 1);
-    assert!(!result.belt_id_map.is_empty());
+    assert_eq!(
+        result.added_stations.iter().filter(|s| s.is_some()).count(),
+        1
+    );
+    assert!(!result.added_belts.iter().all(|s| s.is_none()));
 }
 
 // =========================================================================
@@ -182,7 +191,12 @@ fn station_info_returns_correct_data() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,
@@ -558,7 +572,12 @@ fn station_info_returns_none_for_tombstoned_station() {
         })
         .unwrap()
         .unwrap();
-    let station_local = *commit.station_id_map.values().next().unwrap();
+    let station_local = commit
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: station_local,
@@ -652,7 +671,12 @@ fn belt_to_station_slot_transfers_items() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,
@@ -705,7 +729,12 @@ fn station_slot_to_belt_to_storage_transfers_items() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,
@@ -769,7 +798,12 @@ fn manual_add_items_wakes_downstream_belt() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,

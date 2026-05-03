@@ -373,7 +373,12 @@ fn add_supply_station(
         .expect("mutate_segment should succeed")
         .expect("mutation should commit");
 
-    *result.station_id_map.values().next().unwrap()
+    result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap()
 }
 
 /// Adds a demand station connected to `demand_storage_idx` via belt.
@@ -416,7 +421,12 @@ fn add_demand_station(
         .expect("mutate_segment should succeed")
         .expect("mutation should commit");
 
-    *result.station_id_map.values().next().unwrap()
+    result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap()
 }
 
 /// Pre-seeds a supply station with initial items to bootstrap the pipeline.

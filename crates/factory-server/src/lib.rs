@@ -3463,7 +3463,10 @@ mod tests {
         let mut sink = |sid: SegmentId, commit: &CommitResult| {
             // Record enough of the commit to prove we saw the full struct,
             // not just a pre-extraction subset.
-            observed.push((sid, commit.storage_id_map.len()));
+            observed.push((
+                sid,
+                commit.added_storages.iter().filter(|s| s.is_some()).count(),
+            ));
         };
         let _outputs = subsystem.view_mut().force_tick(&mut sink, &mut |_, _| {});
 

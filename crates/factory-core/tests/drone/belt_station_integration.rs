@@ -361,7 +361,12 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,
@@ -517,7 +522,12 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     // Run ticks until station slot fills up
     for _ in 0..100 {
         universe.run();

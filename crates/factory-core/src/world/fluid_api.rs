@@ -1892,10 +1892,9 @@ impl Universe {
             })
             .ok_or(FluidNodeError::SegmentNotFound)?
             .unwrap_or_else(|e| panic!("fluid-node add failed inside mutation: {:?}", e));
-        let node_id = *commit
-            .fluid_node_id_map
-            .get(&pending)
-            .expect("add_fluid_node populates fluid_node_id_map");
+        let node_id = commit
+            .fluid_node(pending)
+            .expect("add_fluid_node populates added_fluid_nodes");
         let segment_arc = self
             .segment_arc(segment_id)
             .ok_or(FluidNodeError::SegmentNotFound)?;
@@ -2094,9 +2093,7 @@ impl Universe {
             .map_err(|e| expect_fluid_node_error(e, "add_tank"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
         commit
-            .fluid_tank_id_map
-            .get(&PendingFluidTankId(0))
-            .copied()
+            .fluid_tank(PendingFluidTankId(0))
             .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 
@@ -2183,9 +2180,7 @@ impl Universe {
         // The apply helper for AddPassiveFluidSource has no silent-skip path
         // (no refs to resolve), so this `ok_or` is unreachable today.
         commit
-            .fluid_source_id_map
-            .get(&PendingPassiveFluidSourceId(0))
-            .copied()
+            .fluid_source(PendingPassiveFluidSourceId(0))
             .ok_or(FluidNodeError::ShimInvariantBroken)
     }
 

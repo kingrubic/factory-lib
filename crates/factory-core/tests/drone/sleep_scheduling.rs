@@ -324,7 +324,12 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
         .unwrap()
         .unwrap();
 
-    let local_id = result.station_id_map.values().next().copied().unwrap();
+    let local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let station_ref = StationRef {
         segment: segment_id,
         local: local_id,
@@ -782,7 +787,12 @@ fn full_to_not_full_resumes_demand() {
         .unwrap()
         .unwrap();
 
-    let demand_local_id = result.station_id_map.values().next().copied().unwrap();
+    let demand_local_id = result
+        .added_stations
+        .iter()
+        .filter_map(|s| s.as_ref().map(|(id, _)| *id))
+        .next()
+        .unwrap();
     let demand_ref = StationRef {
         segment: seg_b_id,
         local: demand_local_id,

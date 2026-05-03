@@ -455,7 +455,7 @@ fn test_commit_result_router_lookup() {
 
     let pending = factory_core::world::mutation::PendingRouterId(0);
     let actual = RouterId::new(10);
-    result.router_id_map.insert(pending, actual);
+    result.added_routers.push(Some((actual, 0)));
 
     assert_eq!(result.router(pending), Some(actual));
     assert_eq!(
@@ -470,7 +470,7 @@ fn test_commit_result_belt_lookup() {
 
     let pending = factory_core::world::mutation::PendingBeltId(0);
     let actual = factory_types::BeltId::new(7);
-    result.belt_id_map.insert(pending, actual);
+    result.added_belts.push(Some((actual, 0)));
 
     assert_eq!(result.belt(pending), Some(actual));
     assert_eq!(
@@ -2704,9 +2704,19 @@ mod best_effort {
         });
         let result = mutation.commit_default().expect("commit succeeded");
 
-        assert_eq!(result.factory_id_map.len(), 1);
-        assert_eq!(result.storage_id_map.len(), 1);
-        assert_eq!(result.belt_id_map.len(), 1);
+        assert_eq!(
+            result
+                .added_factories
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            result.added_storages.iter().filter(|s| s.is_some()).count(),
+            1
+        );
+        assert_eq!(result.added_belts.iter().filter(|s| s.is_some()).count(), 1);
     }
 
     #[test]
@@ -2746,10 +2756,22 @@ mod best_effort {
         assert_eq!(fail1.kind, FailureKind::DependencyFailed);
 
         // Storage succeeded
-        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
+        assert_eq!(
+            cf.partial_result
+                .added_storages
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
         // Factory and belt did not
-        assert!(cf.partial_result.factory_id_map.is_empty());
-        assert!(cf.partial_result.belt_id_map.is_empty());
+        assert!(
+            cf.partial_result
+                .added_factories
+                .iter()
+                .all(|s| s.is_none())
+        );
+        assert!(cf.partial_result.added_belts.iter().all(|s| s.is_none()));
     }
 
     #[test]
@@ -2783,9 +2805,30 @@ mod best_effort {
         assert_eq!(fail.kind, FailureKind::Direct);
 
         // Good entities all succeeded
-        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
-        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
-        assert_eq!(cf.partial_result.belt_id_map.len(), 1);
+        assert_eq!(
+            cf.partial_result
+                .added_factories
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            cf.partial_result
+                .added_storages
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            cf.partial_result
+                .added_belts
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2816,7 +2859,14 @@ mod best_effort {
         assert_eq!(fail1.kind, FailureKind::DependencyFailed);
 
         // Factory succeeded
-        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
+        assert_eq!(
+            cf.partial_result
+                .added_factories
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2854,10 +2904,31 @@ mod best_effort {
         assert_eq!(cf.failures[1].0, 4); // dependent belt
 
         // Good entities in result
-        assert_eq!(cf.partial_result.factory_id_map.len(), 1);
-        assert!(cf.partial_result.factory_id_map.contains_key(&good_f));
-        assert_eq!(cf.partial_result.storage_id_map.len(), 1);
-        assert_eq!(cf.partial_result.belt_id_map.len(), 1);
+        assert_eq!(
+            cf.partial_result
+                .added_factories
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
+        assert!(cf.partial_result.factory(good_f).is_some());
+        assert_eq!(
+            cf.partial_result
+                .added_storages
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
+        assert_eq!(
+            cf.partial_result
+                .added_belts
+                .iter()
+                .filter(|s| s.is_some())
+                .count(),
+            1
+        );
     }
 
     #[test]
@@ -2866,7 +2937,7 @@ mod best_effort {
         let mutation = segment.begin_mutation();
         let result = mutation.commit_default().expect("commit succeeded");
 
-        assert!(result.factory_id_map.is_empty());
+        assert!(result.added_factories.iter().all(|s| s.is_none()));
     }
 }
 
@@ -2904,9 +2975,7 @@ fn test_intra_batch_pending_factory_ref_set_recipe_then_remove() {
     // records the mapping because the factory existed at the time of recipe
     // set, and `removed_factories` holds the resolved real id.
     let real_id = result
-        .factory_id_map
-        .get(&pending)
-        .copied()
+        .factory(pending)
         .expect("pending→real mapping recorded");
     assert!(
         result.removed_factories.contains(&real_id),
@@ -2950,7 +3019,12 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
         cf.failures[1].1.kind,
         FailureKind::DependencyFailed,
     ));
-    assert!(cf.partial_result.factory_id_map.is_empty());
+    assert!(
+        cf.partial_result
+            .added_factories
+            .iter()
+            .all(|s| s.is_none())
+    );
 }
 
 // =============================================================================
@@ -2971,9 +3045,7 @@ fn test_fluid_node_add_then_remove_in_one_batch() {
     let commit = mutation.commit_default().expect("atomic commit");
 
     let real_node = commit
-        .fluid_node_id_map
-        .get(&pending)
-        .copied()
+        .fluid_node(pending)
         .expect("add_fluid_node populates fluid_node_id_map");
     assert_eq!(
         pending,
@@ -3016,10 +3088,8 @@ fn test_wire_add_remove_fluid_node_with_pending_ref() {
     let commit = mutation.commit_default().expect("atomic commit");
 
     let real_node = commit
-        .fluid_node_id_map
-        .get(&PendingFluidNodeId(0))
-        .copied()
-        .expect("AddFluidNode populates fluid_node_id_map");
+        .fluid_node(PendingFluidNodeId(0))
+        .expect("AddFluidNode populates added_fluid_nodes");
     let (removed_id, _removal) = commit
         .removed_fluid_nodes
         .first()
@@ -3046,14 +3116,10 @@ fn test_fluid_node_connect_disconnect_in_one_batch() {
     assert_eq!(a, PendingFluidNodeId(0));
     assert_eq!(b, PendingFluidNodeId(1));
     let real_a = commit
-        .fluid_node_id_map
-        .get(&a)
-        .copied()
+        .fluid_node(a)
         .expect("add_fluid_node populates fluid_node_id_map for a");
     let real_b = commit
-        .fluid_node_id_map
-        .get(&b)
-        .copied()
+        .fluid_node(b)
         .expect("add_fluid_node populates fluid_node_id_map for b");
     assert_ne!(real_a, real_b);
 
@@ -3115,15 +3181,11 @@ fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
     let commit = mutation.commit_default().expect("atomic commit");
 
     let real_a = commit
-        .fluid_node_id_map
-        .get(&PendingFluidNodeId(0))
-        .copied()
-        .expect("AddFluidNode populates fluid_node_id_map for index 0");
+        .fluid_node(PendingFluidNodeId(0))
+        .expect("AddFluidNode populates added_fluid_nodes for index 0");
     let real_b = commit
-        .fluid_node_id_map
-        .get(&PendingFluidNodeId(1))
-        .copied()
-        .expect("AddFluidNode populates fluid_node_id_map for index 1");
+        .fluid_node(PendingFluidNodeId(1))
+        .expect("AddFluidNode populates added_fluid_nodes for index 1");
     assert_ne!(real_a, real_b);
     assert_eq!(
         commit.fluid_connections.len(),
@@ -3155,9 +3217,7 @@ fn test_tank_add_then_remove_in_one_batch() {
     assert_eq!(node, PendingFluidNodeId(0));
     assert_eq!(tank, PendingFluidTankId(0));
     let real_tank = commit
-        .fluid_tank_id_map
-        .get(&tank)
-        .copied()
+        .fluid_tank(tank)
         .expect("add_tank populates fluid_tank_id_map");
     let (removed_id, removed_cap) = commit
         .removed_tanks
@@ -3168,7 +3228,11 @@ fn test_tank_add_then_remove_in_one_batch() {
     assert_eq!(removed_cap, 2_500);
     // Fresh allocation: generation sidecar starts at 0.
     assert_eq!(
-        commit.fluid_tank_generations.get(&tank).copied(),
+        commit
+            .added_fluid_tanks
+            .get(tank.0 as usize)
+            .and_then(|s| s.as_ref())
+            .map(|(_, generation)| *generation),
         Some(0),
         "first add_tank on a fresh segment has generation 0",
     );
@@ -3209,10 +3273,8 @@ fn test_wire_add_remove_tank_with_pending_refs() {
     let commit = mutation.commit_default().expect("atomic commit");
 
     let real_tank = commit
-        .fluid_tank_id_map
-        .get(&PendingFluidTankId(0))
-        .copied()
-        .expect("AddTank populates fluid_tank_id_map");
+        .fluid_tank(PendingFluidTankId(0))
+        .expect("AddTank populates added_fluid_tanks");
     let (removed_id, removed_cap) = commit
         .removed_tanks
         .first()
@@ -3424,9 +3486,7 @@ fn test_passive_fluid_source_lifecycle_in_one_batch() {
     assert_eq!(node, PendingFluidNodeId(0));
     assert_eq!(source, PendingPassiveFluidSourceId(0));
     let real_source = commit
-        .fluid_source_id_map
-        .get(&source)
-        .copied()
+        .fluid_source(source)
         .expect("add_passive_fluid_source populates fluid_source_id_map");
     let (removed_id, removed_rate) = commit
         .removed_fluid_sources
@@ -3438,7 +3498,11 @@ fn test_passive_fluid_source_lifecycle_in_one_batch() {
     // Fresh allocation: generation starts at 0 (second fluid-kind with a
     // real sidecar captured in CommitResult).
     assert_eq!(
-        commit.fluid_source_generations.get(&source).copied(),
+        commit
+            .added_fluid_sources
+            .get(source.0 as usize)
+            .and_then(|s| s.as_ref())
+            .map(|(_, generation)| *generation),
         Some(0),
         "first add_passive_fluid_source on a fresh segment has generation 0",
     );
@@ -3484,10 +3548,8 @@ fn test_wire_passive_fluid_source_lifecycle_with_pending_refs() {
     let commit = mutation.commit_default().expect("atomic commit");
 
     let real_source = commit
-        .fluid_source_id_map
-        .get(&PendingPassiveFluidSourceId(0))
-        .copied()
-        .expect("AddPassiveFluidSource populates fluid_source_id_map");
+        .fluid_source(PendingPassiveFluidSourceId(0))
+        .expect("AddPassiveFluidSource populates added_fluid_sources");
     let (removed_id, removed_rate) = commit
         .removed_fluid_sources
         .first()
@@ -4341,7 +4403,7 @@ fn set_storage_slot_limit_config_id_updates_field() {
     mutation.set_storage_slot_limit_config_id(pending, upgraded);
     let result = mutation.commit(&registry).expect("commit succeeded");
 
-    let storage_id = result.storage_id_map[&pending];
+    let storage_id = result.storage(pending).unwrap();
     assert_eq!(
         segment.storage_slot_limit_config_id(storage_id),
         Some(upgraded),
@@ -4359,7 +4421,7 @@ fn set_storage_slot_limit_config_id_invalid_id_fails() {
     let mut mutation = segment.begin_mutation();
     let pending = mutation.add_storage(StorageSpec::new(100, cfg));
     let result = mutation.commit(&registry).expect("add succeeded");
-    let storage_id = result.storage_id_map[&pending];
+    let storage_id = result.storage(pending).unwrap();
 
     // Second commit: try to swap to an unregistered id — must fail with
     // InvalidSlotLimitConfigId, leaving the original field intact.
@@ -4390,7 +4452,7 @@ fn set_storage_slot_limit_config_id_tombstoned_storage_silent_skip() {
     let mut mutation = segment.begin_mutation();
     let pending = mutation.add_storage(StorageSpec::new(100, cfg));
     let result = mutation.commit(&registry).expect("add succeeded");
-    let storage_id = result.storage_id_map[&pending];
+    let storage_id = result.storage(pending).unwrap();
 
     // Remove the storage in one batch, then attempt a reconfig in a later
     // batch — must silently skip (matches the recipe-op cascade pattern).

@@ -89,28 +89,25 @@ pub fn build_id_mappings_remapped(
     belt_inverse: &[u16],
     tank_inverse: &[u16],
 ) -> IdMappings {
-    const MISSING_GEN: &str = "pending id in id_map has no matching generations entry";
-    fn sorted<P: Copy, I: Copy>(
-        id_map: &std::collections::HashMap<P, I>,
-        get_generation: impl Fn(&P) -> Option<u16>,
-        extract_pending: impl Fn(P) -> u16,
+    /// Walk a position-indexed slot vec and collect successful adds.
+    /// `translate` rewrites a builder kind-position into the original
+    /// wire kind-position so cross-batch refs from later batches resolve
+    /// against the wire-side numbering the user wrote (only meaningful
+    /// for `belts` / `fluid_tanks`, which can be filtered by the wire
+    /// pre-pass; other kinds pass identity via empty inverse).
+    fn collect<I: Copy>(
+        slots: &[Option<(I, u16)>],
+        translate: impl Fn(u16) -> u16,
     ) -> Vec<(u16, I, u16)> {
-        let mut out: Vec<(u16, I, u16)> = id_map
+        slots
             .iter()
-            .map(|(pending, actual)| {
-                let generation = get_generation(pending).expect(MISSING_GEN);
-                (extract_pending(*pending), *actual, generation)
+            .enumerate()
+            .filter_map(|(builder_pos, slot)| {
+                slot.as_ref()
+                    .map(|(id, generation)| (translate(builder_pos as u16), *id, *generation))
             })
-            .collect();
-        out.sort_by_key(|(pending_index, _, _)| *pending_index);
-        out
+            .collect()
     }
-    // Translate a builder kind-position to its original wire
-    // kind-position via the inverse table. Empty inverse = identity
-    // (no remap happened); look up otherwise. A missing entry is a
-    // builder bug — the inverse table has one slot per surviving
-    // `Add*` op, so every `pending_id.0` from `belt_id_map` /
-    // `fluid_tank_id_map` must be in range.
     let translate = |inverse: &[u16], builder_pos: u16| -> u16 {
         if inverse.is_empty() {
             builder_pos
@@ -120,49 +117,15 @@ pub fn build_id_mappings_remapped(
                 .expect("builder kind-position must be in range of the inverse remap table")
         }
     };
-    let belt_inverse_owned: Vec<u16> = belt_inverse.to_vec();
-    let tank_inverse_owned: Vec<u16> = tank_inverse.to_vec();
     IdMappings {
-        factories: sorted(
-            &result.factory_id_map,
-            |p| result.factory_generations.get(p).copied(),
-            |p| p.0,
-        ),
-        storages: sorted(
-            &result.storage_id_map,
-            |p| result.storage_generations.get(p).copied(),
-            |p| p.0,
-        ),
-        routers: sorted(
-            &result.router_id_map,
-            |p| result.router_generations.get(p).copied(),
-            |p| p.0,
-        ),
-        belts: sorted(
-            &result.belt_id_map,
-            |p| result.belt_generations.get(p).copied(),
-            |p| translate(&belt_inverse_owned, p.0),
-        ),
-        stations: sorted(
-            &result.station_id_map,
-            |p| result.station_generations.get(p).copied(),
-            |p| p.0,
-        ),
-        fluid_nodes: sorted(
-            &result.fluid_node_id_map,
-            |p| result.fluid_node_generations.get(p).copied(),
-            |p| p.0,
-        ),
-        fluid_tanks: sorted(
-            &result.fluid_tank_id_map,
-            |p| result.fluid_tank_generations.get(p).copied(),
-            |p| translate(&tank_inverse_owned, p.0),
-        ),
-        fluid_sources: sorted(
-            &result.fluid_source_id_map,
-            |p| result.fluid_source_generations.get(p).copied(),
-            |p| p.0,
-        ),
+        factories: collect(&result.added_factories, |p| p),
+        storages: collect(&result.added_storages, |p| p),
+        routers: collect(&result.added_routers, |p| p),
+        belts: collect(&result.added_belts, |p| translate(belt_inverse, p)),
+        stations: collect(&result.added_stations, |p| p),
+        fluid_nodes: collect(&result.added_fluid_nodes, |p| p),
+        fluid_tanks: collect(&result.added_fluid_tanks, |p| translate(tank_inverse, p)),
+        fluid_sources: collect(&result.added_fluid_sources, |p| p),
     }
 }
 
@@ -1031,9 +994,7 @@ mod tests {
         // ref, then it was removed via the same pending ref — all within
         // one wire-IR batch with no round-trip to learn the real id.
         let real_id = result
-            .factory_id_map
-            .get(&PendingFactoryId(0))
-            .copied()
+            .factory(PendingFactoryId(0))
             .expect("pending→real mapping recorded");
         assert!(result.removed_factories.contains(&real_id));
     }

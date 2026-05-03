@@ -1923,7 +1923,11 @@ impl Universe {
         {
             let world = self.worlds.get_mut(world_id).expect("world not found");
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
-            for &factory_id in commit_result.factory_id_map.values() {
+            for factory_id in commit_result
+                .added_factories
+                .iter()
+                .filter_map(|slot| slot.as_ref().map(|(id, _)| *id))
+            {
                 let power_info = seg.factory_arrays().config(factory_id).and_then(|config| {
                     let node_id = config.power_node_id?;
                     if config.power_role.participates() {
@@ -1952,9 +1956,10 @@ impl Universe {
             let factory_attachments: Vec<(FactoryId, PowerNodeId)> = {
                 let seg = segment_arc.lock().expect("segment lock poisoned");
                 commit_result
-                    .factory_id_map
-                    .values()
-                    .filter_map(|&factory_id| {
+                    .added_factories
+                    .iter()
+                    .filter_map(|slot| slot.as_ref().map(|(id, _)| *id))
+                    .filter_map(|factory_id| {
                         let config = seg.factory_arrays().config(factory_id)?;
                         let node_id = config.power_node_id?;
                         if config.power_role.participates() {

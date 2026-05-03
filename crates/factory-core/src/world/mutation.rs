@@ -239,18 +239,21 @@ macro_rules! id_ref {
                 Self::PendingInScheduled { handle, op_index }
             }
 
-            /// Resolve against the pending→real map built during `commit()`.
+            /// Resolve against the position-indexed `added_*` slots
+            /// populated by `commit()`. `slots[N]` is `Some((id, gen))`
+            /// for a successful `Add*` at kind-position `N`, `None` for a
+            /// failed add.
             ///
-            /// Returns `None` when the ref names a pending entity whose add op
-            /// failed as a Direct failure or has not been processed yet.
-            /// Panics on `PendingInScheduled` — by invariant, the apply-time
-            /// pre-pass rewrites cross-batch refs into `Existing` before
-            /// `commit()` runs. If this fires, the pre-pass bypassed a code
-            /// path.
-            pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
+            /// Returns `None` when the ref names a pending entity whose
+            /// add op failed as a Direct failure or has not been
+            /// processed yet. Panics on `PendingInScheduled` — by
+            /// invariant, the apply-time pre-pass rewrites cross-batch
+            /// refs into `Existing` before `commit()` runs. If this
+            /// fires, the pre-pass bypassed a code path.
+            pub fn resolve(&self, slots: &[Option<($id, u16)>]) -> Option<$id> {
                 match self {
                     Self::External { id, .. } => Some(*id),
-                    Self::Pending(p) => map.get(p).copied(),
+                    Self::Pending(p) => slots.get(p.0 as usize)?.as_ref().map(|(id, _)| *id),
                     Self::PendingInScheduled { .. } => {
                         panic!(
                             "resolve() on PendingInScheduled — apply-time pre-pass \
@@ -378,14 +381,13 @@ macro_rules! builder_ref {
         }
 
         impl $builder {
-            /// Resolve against the pending->real map built during `commit()`.
-            ///
-            /// Returns `None` when the ref names a pending entity whose add op
-            /// failed as a Direct failure or has not been processed yet.
-            pub fn resolve(&self, map: &HashMap<$pending, $id>) -> Option<$id> {
+            /// Resolve against the position-indexed `added_*` slots
+            /// populated by `commit()`. See the `id_ref!`-generated
+            /// `resolve` for slot semantics.
+            pub fn resolve(&self, slots: &[Option<($id, u16)>]) -> Option<$id> {
                 match self {
                     Self::Existing(id) => Some(*id),
-                    Self::Pending(p) => map.get(p).copied(),
+                    Self::Pending(p) => slots.get(p.0 as usize)?.as_ref().map(|(id, _)| *id),
                 }
             }
         }
@@ -1333,33 +1335,39 @@ pub struct BeltModificationInfo {
 
 /// Result of committing a segment mutation.
 ///
-/// Contains mappings from pending IDs to actual IDs, allowing callers to
-/// track the created entities.
+/// Each `added_*` field is a position-indexed Vec where the index matches
+/// `Pending*Id`'s per-kind counter — `added_factories[N]` is the result
+/// of the `(N+1)`th `add_factory` call within the batch. `Some((id, gen))`
+/// holds the allocated id and the per-slot generation captured at
+/// allocation time; `None` represents a failed add (the position survives
+/// in the vec so downstream pending refs in the same batch keep their
+/// kind-positions stable).
+///
+/// The `(id, generation)` tuple replaces the prior parallel
+/// `factory_id_map` + `factory_generations` HashMap pair: id and
+/// generation are populated atomically by every add helper, so fusing
+/// them eliminates the cross-map invariant the old shape carried. Wire
+/// `IdMappings` are built by walking these vecs with
+/// `iter().enumerate().filter_map(...)`.
 #[derive(Debug, Clone, Default)]
 pub struct CommitResult {
-    /// Mapping from pending factory IDs to actual factory IDs.
-    pub factory_id_map: HashMap<PendingFactoryId, FactoryId>,
-    /// Mapping from pending storage IDs to actual storage IDs.
-    pub storage_id_map: HashMap<PendingStorageId, StorageId>,
-    /// Mapping from pending router IDs to actual router IDs.
-    pub router_id_map: HashMap<PendingRouterId, RouterId>,
-    /// Mapping from pending belt IDs to actual belt IDs.
-    pub belt_id_map: HashMap<PendingBeltId, BeltId>,
-    /// Mapping from pending station IDs to actual segment-local station IDs.
-    pub station_id_map: HashMap<PendingStationId, StationId>,
-    /// Mapping from pending fluid-node IDs to actual segment-local fluid-node IDs.
-    pub fluid_node_id_map: HashMap<PendingFluidNodeId, FluidNodeId>,
-    /// Per-kind generation sidecar values, captured at the moment each
-    /// corresponding `Add*` op allocated its slot. Used by the server to
-    /// emit `IdMappings` entries that include the generation the client
-    /// must claim on subsequent wire refs — see
-    /// [`super::wire_ops::validate_wire_ops`].
-    pub factory_generations: HashMap<PendingFactoryId, u16>,
-    pub storage_generations: HashMap<PendingStorageId, u16>,
-    pub router_generations: HashMap<PendingRouterId, u16>,
-    pub belt_generations: HashMap<PendingBeltId, u16>,
-    pub station_generations: HashMap<PendingStationId, u16>,
-    pub fluid_node_generations: HashMap<PendingFluidNodeId, u16>,
+    /// Per-position results for queued `AddFactory` ops in this batch.
+    /// `Some((id, gen))` for each successful add; `None` for failed adds.
+    /// Pre-allocated to `pending_factory_count` at commit start.
+    pub added_factories: Vec<Option<(FactoryId, u16)>>,
+    /// Per-position results for queued `AddStorage` ops. See
+    /// [`Self::added_factories`] for the shape rationale.
+    pub added_storages: Vec<Option<(StorageId, u16)>>,
+    /// Per-position results for queued `AddRouter` ops.
+    pub added_routers: Vec<Option<(RouterId, u16)>>,
+    /// Per-position results for queued `AddEdge` ops.
+    pub added_belts: Vec<Option<(BeltId, u16)>>,
+    /// Per-position results for queued `AddStation` ops.
+    pub added_stations: Vec<Option<(StationId, u16)>>,
+    /// Per-position results for queued `AddFluidNode` ops. Fluid nodes
+    /// have no per-slot generation sidecar today; the second tuple
+    /// element is always `0`.
+    pub added_fluid_nodes: Vec<Option<(FluidNodeId, u16)>>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Power generators that went offline during removal.
@@ -1422,26 +1430,20 @@ pub struct CommitResult {
     /// Fluid node disconnections applied during this mutation. Each entry
     /// is the full disconnection result. Emitted in op order.
     pub fluid_disconnections: Vec<FluidDisconnectionMutationResult>,
-    /// Mapping from pending fluid-tank IDs to actual segment-local tank IDs.
-    pub fluid_tank_id_map: HashMap<PendingFluidTankId, FluidTankId>,
-    /// Per-tank generation sidecar values captured at allocation time.
-    /// Populated in parallel with `fluid_tank_id_map` — the server emits
-    /// these in `IdMappings.fluid_tanks` so clients can construct
-    /// `FluidTankIdRef::External { id, generation }` for subsequent wire
-    /// refs that must pass `validate_wire_ops`.
-    pub fluid_tank_generations: HashMap<PendingFluidTankId, u16>,
+    /// Per-position results for queued `AddTank` ops. First fluid-kind
+    /// with a real per-slot generation sidecar — the second tuple
+    /// element flows into `IdMappings.fluid_tanks` for client-side
+    /// `FluidTankIdRef::External { id, generation }` construction.
+    pub added_fluid_tanks: Vec<Option<(FluidTankId, u16)>>,
     /// Fluid tanks removed during this mutation. Each entry is
     /// `(tank_id, capacity)` — the capacity is the value the direct-path
     /// shim `Universe::remove_tank` returns.
     pub removed_tanks: Vec<(FluidTankId, FluidVolume)>,
-    /// Mapping from pending passive-fluid-source IDs to actual
-    /// segment-local source IDs.
-    pub fluid_source_id_map: HashMap<PendingPassiveFluidSourceId, PassiveFluidSourceId>,
-    /// Per-source generation sidecar values captured at allocation time
-    /// (second fluid-kind kind with a real per-slot sidecar). Surfaced in
-    /// `IdMappings.fluid_sources` so clients can cite them on subsequent
-    /// wire ops that must pass `validate_wire_ops`.
-    pub fluid_source_generations: HashMap<PendingPassiveFluidSourceId, u16>,
+    /// Per-position results for queued `AddPassiveFluidSource` ops.
+    /// Second fluid-kind with a real per-slot generation sidecar (after
+    /// tanks). Surfaced in `IdMappings.fluid_sources` so clients can
+    /// cite them on subsequent wire ops that must pass `validate_wire_ops`.
+    pub added_fluid_sources: Vec<Option<(PassiveFluidSourceId, u16)>>,
     /// Passive fluid sources removed during this mutation. Each entry is
     /// `(source_id, rate)` — the rate is what `Universe::remove_passive_fluid_source`
     /// returns to direct-path callers.
@@ -1458,30 +1460,74 @@ pub struct CommitResult {
 }
 
 impl CommitResult {
-    /// Looks up the actual factory ID for a pending ID.
+    /// Looks up the allocated factory ID for a pending ID. Returns `None`
+    /// if the corresponding `AddFactory` failed.
     pub fn factory(&self, pending: PendingFactoryId) -> Option<FactoryId> {
-        self.factory_id_map.get(&pending).copied()
+        lookup_id(&self.added_factories, pending.0)
     }
 
-    /// Looks up the actual storage ID for a pending ID.
+    /// Looks up the allocated storage ID for a pending ID.
     pub fn storage(&self, pending: PendingStorageId) -> Option<StorageId> {
-        self.storage_id_map.get(&pending).copied()
+        lookup_id(&self.added_storages, pending.0)
     }
 
-    /// Looks up the actual router ID for a pending ID.
+    /// Looks up the allocated router ID for a pending ID.
     pub fn router(&self, pending: PendingRouterId) -> Option<RouterId> {
-        self.router_id_map.get(&pending).copied()
+        lookup_id(&self.added_routers, pending.0)
     }
 
-    /// Looks up the actual belt ID for a pending ID.
+    /// Looks up the allocated belt ID for a pending ID.
     pub fn belt(&self, pending: PendingBeltId) -> Option<BeltId> {
-        self.belt_id_map.get(&pending).copied()
+        lookup_id(&self.added_belts, pending.0)
     }
 
-    /// Looks up the actual station ID for a pending ID.
+    /// Looks up the allocated station ID for a pending ID.
     pub fn station(&self, pending: PendingStationId) -> Option<StationId> {
-        self.station_id_map.get(&pending).copied()
+        lookup_id(&self.added_stations, pending.0)
     }
+
+    /// Looks up the allocated fluid node ID for a pending ID.
+    pub fn fluid_node(&self, pending: PendingFluidNodeId) -> Option<FluidNodeId> {
+        lookup_id(&self.added_fluid_nodes, pending.0)
+    }
+
+    /// Looks up the allocated fluid tank ID for a pending ID.
+    pub fn fluid_tank(&self, pending: PendingFluidTankId) -> Option<FluidTankId> {
+        lookup_id(&self.added_fluid_tanks, pending.0)
+    }
+
+    /// Looks up the allocated passive fluid source ID for a pending ID.
+    pub fn fluid_source(
+        &self,
+        pending: PendingPassiveFluidSourceId,
+    ) -> Option<PassiveFluidSourceId> {
+        lookup_id(&self.added_fluid_sources, pending.0)
+    }
+}
+
+/// Number of successful adds in a position-indexed slot vec
+/// (`Some` entries — `None` slots are failed adds whose positions
+/// are preserved so downstream pending refs in the same batch see
+/// stable kind-positions).
+pub fn added_count<I>(slots: &[Option<I>]) -> usize {
+    slots.iter().filter(|s| s.is_some()).count()
+}
+
+fn lookup_id<I: Copy>(slots: &[Option<(I, u16)>], position: u16) -> Option<I> {
+    slots.get(position as usize)?.as_ref().map(|(id, _)| *id)
+}
+
+/// Writes `(id, generation)` into `slots[position]`, growing the vec
+/// with `None` placeholders if necessary. Used by every `Add*` apply
+/// helper to record results at a fixed kind-position so later pending
+/// refs in the same batch see consistent positions even when earlier
+/// adds fail.
+fn set_slot<T>(slots: &mut Vec<Option<T>>, position: u16, value: T) {
+    let idx = position as usize;
+    if slots.len() <= idx {
+        slots.resize_with(idx + 1, || None);
+    }
+    slots[idx] = Some(value);
 }
 
 // =============================================================================
@@ -3363,8 +3409,8 @@ impl<'a> SegmentMutation<'a> {
                 failed_fluid_tanks.insert(pending_id);
             } else {
                 debug_assert!(
-                    result.fluid_tank_id_map.contains_key(&pending_id),
-                    "apply_tank_add returned Ok(()) without populating fluid_tank_id_map; \
+                    result.fluid_tank(pending_id).is_some(),
+                    "apply_tank_add returned Ok(()) without populating added_fluid_tanks; \
                      a new silent-skip path needs failed_fluid_tanks tracking",
                 );
             }
@@ -3516,7 +3562,7 @@ impl<'a> SegmentMutation<'a> {
             }
             // Silently skip ops on factories that were removed earlier in
             // this same batch — the removal is the user's stated intent.
-            let Some(fid) = factory_ref.resolve(&result.factory_id_map) else {
+            let Some(fid) = factory_ref.resolve(&result.added_factories) else {
                 continue;
             };
             if !segment.factory_arrays().is_valid(fid) {
@@ -3551,7 +3597,7 @@ impl<'a> SegmentMutation<'a> {
                 continue;
             }
             // Silently skip ops on stations removed earlier in the same batch.
-            let Some(sid) = station_ref.resolve(&result.station_id_map) else {
+            let Some(sid) = station_ref.resolve(&result.added_stations) else {
                 continue;
             };
             if !segment.drone_state().station_arrays().is_valid(sid) {
@@ -3581,7 +3627,7 @@ impl<'a> SegmentMutation<'a> {
                 ));
                 continue;
             }
-            let Some(sid) = storage_ref.resolve(&result.storage_id_map) else {
+            let Some(sid) = storage_ref.resolve(&result.added_storages) else {
                 continue;
             };
             if !segment.storage_arrays().is_valid(sid) {
@@ -3612,7 +3658,7 @@ impl<'a> SegmentMutation<'a> {
                 ));
                 continue;
             }
-            let Some(sid) = station_ref.resolve(&result.station_id_map) else {
+            let Some(sid) = station_ref.resolve(&result.added_stations) else {
                 continue;
             };
             if !segment.drone_state().station_arrays().is_valid(sid) {
@@ -4297,8 +4343,11 @@ fn add_factory_to_segment(
         .factory_arrays()
         .generation(factory_id.idx())
         .expect("slot just allocated has a generation");
-    result.factory_id_map.insert(pending_id, factory_id);
-    result.factory_generations.insert(pending_id, generation);
+    set_slot(
+        &mut result.added_factories,
+        pending_id.0,
+        (factory_id, generation),
+    );
     Ok(())
 }
 
@@ -4329,8 +4378,11 @@ fn add_storage_to_segment(
         .storage_arrays()
         .generation(storage_id.idx())
         .expect("slot just allocated has a generation");
-    result.storage_id_map.insert(pending_id, storage_id);
-    result.storage_generations.insert(pending_id, generation);
+    set_slot(
+        &mut result.added_storages,
+        pending_id.0,
+        (storage_id, generation),
+    );
     Ok(())
 }
 
@@ -4352,8 +4404,11 @@ fn add_station_to_segment(
         .station_arrays()
         .generation(station_ref.local.idx())
         .expect("slot just allocated has a generation");
-    result.station_id_map.insert(pending_id, station_ref.local);
-    result.station_generations.insert(pending_id, generation);
+    set_slot(
+        &mut result.added_stations,
+        pending_id.0,
+        (station_ref.local, generation),
+    );
 }
 
 /// Adds a fluid node to the segment in its own singleton network.
@@ -4371,8 +4426,7 @@ fn add_fluid_node_to_segment(
     // still carries a generation for future use, but `validate_wire_ops`
     // currently accepts any claim. Emit 0 here until the per-node sidecar
     // lands; clients observe 0 and re-claim 0 on subsequent refs.
-    result.fluid_node_id_map.insert(pending_id, node_id);
-    result.fluid_node_generations.insert(pending_id, 0);
+    set_slot(&mut result.added_fluid_nodes, pending_id.0, (node_id, 0));
 }
 
 /// Applies a queued `RemoveFluidNode`. Resolves the ref, then delegates to
@@ -4385,7 +4439,7 @@ fn apply_fluid_node_removal(
     node_ref: BuilderFluidNodeRef,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(node_id) = node_ref.resolve(&result.fluid_node_id_map) else {
+    let Some(node_id) = node_ref.resolve(&result.added_fluid_nodes) else {
         // The add this ref depends on failed earlier in the batch or was
         // never submitted — treat as silent skip, matching factory/storage removal
         // semantics for unresolvable pending refs.
@@ -4409,8 +4463,8 @@ fn apply_fluid_node_connect(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (Some(a_id), Some(b_id)) = (
-        a.resolve(&result.fluid_node_id_map),
-        b.resolve(&result.fluid_node_id_map),
+        a.resolve(&result.added_fluid_nodes),
+        b.resolve(&result.added_fluid_nodes),
     ) else {
         return Ok(());
     };
@@ -4430,8 +4484,8 @@ fn apply_fluid_node_disconnect(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (Some(a_id), Some(b_id)) = (
-        a.resolve(&result.fluid_node_id_map),
-        b.resolve(&result.fluid_node_id_map),
+        a.resolve(&result.added_fluid_nodes),
+        b.resolve(&result.added_fluid_nodes),
     ) else {
         return Ok(());
     };
@@ -4453,14 +4507,17 @@ fn apply_tank_add(
     capacity: FluidVolume,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(node_id) = node.resolve(&result.fluid_node_id_map) else {
+    let Some(node_id) = node.resolve(&result.added_fluid_nodes) else {
         return Ok(());
     };
     let (tank_id, generation) =
         super::fluid_api::add_tank_to_segment(segment, node_id, capacity)
             .map_err(|source| MutationError::FluidNodeOperationFailed { source })?;
-    result.fluid_tank_id_map.insert(pending_id, tank_id);
-    result.fluid_tank_generations.insert(pending_id, generation);
+    set_slot(
+        &mut result.added_fluid_tanks,
+        pending_id.0,
+        (tank_id, generation),
+    );
     Ok(())
 }
 
@@ -4471,7 +4528,7 @@ fn apply_tank_removal(
     tank_ref: BuilderFluidTankRef,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(tank_id) = tank_ref.resolve(&result.fluid_tank_id_map) else {
+    let Some(tank_id) = tank_ref.resolve(&result.added_fluid_tanks) else {
         return Ok(());
     };
     let capacity = super::fluid_api::remove_tank_from_segment(segment, tank_id)
@@ -4493,10 +4550,11 @@ fn apply_passive_fluid_source_add(
 ) -> Result<(), MutationError> {
     let (source_id, generation) =
         super::fluid_api::add_passive_fluid_source_to_segment(segment, rate);
-    result.fluid_source_id_map.insert(pending_id, source_id);
-    result
-        .fluid_source_generations
-        .insert(pending_id, generation);
+    set_slot(
+        &mut result.added_fluid_sources,
+        pending_id.0,
+        (source_id, generation),
+    );
     Ok(())
 }
 
@@ -4508,7 +4566,7 @@ fn apply_passive_fluid_source_removal(
     source_ref: BuilderPassiveFluidSourceRef,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(source_id) = source_ref.resolve(&result.fluid_source_id_map) else {
+    let Some(source_id) = source_ref.resolve(&result.added_fluid_sources) else {
         return Ok(());
     };
     let rate = super::fluid_api::remove_passive_fluid_source_from_segment(segment, source_id)
@@ -4529,8 +4587,8 @@ fn apply_passive_fluid_source_attach(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (Some(source_id), Some(node_id)) = (
-        source_ref.resolve(&result.fluid_source_id_map),
-        node_ref.resolve(&result.fluid_node_id_map),
+        source_ref.resolve(&result.added_fluid_sources),
+        node_ref.resolve(&result.added_fluid_nodes),
     ) else {
         return Ok(());
     };
@@ -4548,7 +4606,7 @@ fn apply_passive_fluid_source_detach(
     source_ref: BuilderPassiveFluidSourceRef,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(source_id) = source_ref.resolve(&result.fluid_source_id_map) else {
+    let Some(source_id) = source_ref.resolve(&result.added_fluid_sources) else {
         return Ok(());
     };
     super::fluid_api::detach_passive_fluid_source_from_segment(segment, source_id)
@@ -4567,8 +4625,8 @@ fn apply_fluid_port_input_connect(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (Some(factory_id), Some(node_id)) = (
-        factory.resolve(&result.factory_id_map),
-        node.resolve(&result.fluid_node_id_map),
+        factory.resolve(&result.added_factories),
+        node.resolve(&result.added_fluid_nodes),
     ) else {
         return Ok(());
     };
@@ -4586,7 +4644,7 @@ fn apply_fluid_port_input_disconnect(
     port: u8,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(factory_id) = factory.resolve(&result.factory_id_map) else {
+    let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
     let removal = super::fluid_api::disconnect_fluid_input_from_segment(segment, factory_id, port)
@@ -4605,8 +4663,8 @@ fn apply_fluid_port_output_connect(
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let (Some(factory_id), Some(node_id)) = (
-        factory.resolve(&result.factory_id_map),
-        node.resolve(&result.fluid_node_id_map),
+        factory.resolve(&result.added_factories),
+        node.resolve(&result.added_fluid_nodes),
     ) else {
         return Ok(());
     };
@@ -4624,7 +4682,7 @@ fn apply_fluid_port_output_disconnect(
     port: u8,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let Some(factory_id) = factory.resolve(&result.factory_id_map) else {
+    let Some(factory_id) = factory.resolve(&result.added_factories) else {
         return Ok(());
     };
     let removal = super::fluid_api::disconnect_fluid_output_from_segment(segment, factory_id, port)
@@ -4671,10 +4729,11 @@ fn add_router_to_segment(
         .router_arrays()
         .generation(router_id.idx())
         .expect("slot just allocated has a generation");
-    result.router_id_map.insert(pending_id, router_id);
-    result
-        .router_generations
-        .insert(pending_id, router_generation);
+    set_slot(
+        &mut result.added_routers,
+        pending_id.0,
+        (router_id, router_generation),
+    );
 
     if spec.priority_input_count > 0
         || spec.rr_input_count > 0
@@ -4745,8 +4804,11 @@ fn add_edge_to_segment(
         .belt_sleep_arrays()
         .generation(belt_id.idx())
         .expect("slot just allocated has a generation");
-    result.belt_id_map.insert(pending_id, belt_id);
-    result.belt_generations.insert(pending_id, belt_generation);
+    set_slot(
+        &mut result.added_belts,
+        pending_id.0,
+        (belt_id, belt_generation),
+    );
     Ok(())
 }
 
@@ -4762,7 +4824,7 @@ fn apply_recipe_op(
     // to `Ok(())` here matches the existing "skip factories that were removed
     // in this same mutation batch" behavior and covers the case where a
     // `AddFactory` earlier in the batch failed.
-    let Some(id) = recipe_op.factory_ref().resolve(&result.factory_id_map) else {
+    let Some(id) = recipe_op.factory_ref().resolve(&result.added_factories) else {
         return Ok(());
     };
     match recipe_op {
@@ -5288,7 +5350,7 @@ fn apply_belt_modification(
     // Resolve the belt ref. A missing pending means the corresponding
     // `AddEdge` failed or was never emitted — treat as a skip
     // since there's nothing to extend/shrink.
-    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+    let Some(belt_id) = belt_ref.resolve(&result.added_belts) else {
         return Ok(());
     };
     // Validate belt exists
@@ -5368,7 +5430,7 @@ fn apply_belt_modification(
 fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
     match removal_op {
         RemovalOp::Factory(factory_ref, cascade) => {
-            let Some(id) = factory_ref.resolve(&result.factory_id_map) else {
+            let Some(id) = factory_ref.resolve(&result.added_factories) else {
                 return; // pending add failed — nothing to remove
             };
             if !segment.factory_arrays().is_valid(id) {
@@ -5591,7 +5653,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             result.removed_factories.push(id);
         }
         RemovalOp::Storage(storage_ref, cascade) => {
-            let Some(id) = storage_ref.resolve(&result.storage_id_map) else {
+            let Some(id) = storage_ref.resolve(&result.added_storages) else {
                 return;
             };
             if !segment.storage_arrays().is_valid(id) {
@@ -5678,7 +5740,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             result.removed_storages.push(id);
         }
         RemovalOp::Router(router_ref, cascade) => {
-            let Some(id) = router_ref.resolve(&result.router_id_map) else {
+            let Some(id) = router_ref.resolve(&result.added_routers) else {
                 return;
             };
             if !segment.router_arrays().is_valid(id) {
@@ -5762,7 +5824,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             result.removed_routers.push(id);
         }
         RemovalOp::Station(station_ref, cascade) => {
-            let Some(id) = station_ref.resolve(&result.station_id_map) else {
+            let Some(id) = station_ref.resolve(&result.added_stations) else {
                 return;
             };
             if !segment.drone_state.station_arrays().is_valid(id) {
@@ -5892,7 +5954,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             result.removed_stations.push(id);
         }
         RemovalOp::Belt(belt_ref) => {
-            let Some(id) = belt_ref.resolve(&result.belt_id_map) else {
+            let Some(id) = belt_ref.resolve(&result.added_belts) else {
                 return;
             };
             if !segment.belt_sleep_arrays().is_valid(id) {
@@ -5926,7 +5988,7 @@ fn resolve_reconnect(
     // A missing pending belt means the corresponding `AddEdge` failed
     // earlier in the batch — nothing to reconnect; emit `None` so callers
     // skip this entry rather than erroring.
-    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+    let Some(belt_id) = belt_ref.resolve(&result.added_belts) else {
         return Ok(None);
     };
     let edge_idx = *segment
@@ -6279,12 +6341,12 @@ fn station_ref_dep_failed(
 
 /// Returns `Some(error)` if the belt ref names a pending belt whose
 /// `AddEdge` op failed in the same batch. Failed belts are tracked via
-/// `result.belt_id_map`: a successful add inserts the mapping; a failed
-/// add does not. So a pending belt with no mapping is a dependency
-/// failure.
+/// `result.added_belts`: a successful add writes `Some((id, gen))` at
+/// the kind-position; a failed add leaves `None`. So a pending belt
+/// whose slot is `None` (or out of range) is a dependency failure.
 fn belt_ref_dep_failed(r: &BuilderBeltRef, result: &CommitResult) -> Option<MutationError> {
     match r {
-        BuilderBeltRef::Pending(p) if !result.belt_id_map.contains_key(p) => {
+        BuilderBeltRef::Pending(p) if result.belt(*p).is_none() => {
             // Use a sentinel belt id; the caller cares about the kind, not the id.
             Some(MutationError::BeltNotFound(BeltId::new(0)))
         }
@@ -6494,10 +6556,10 @@ fn apply_port_reassignment(
     result: &CommitResult,
     routers_to_wake: &mut Vec<RouterId>,
 ) -> Result<(), MutationError> {
-    let Some(router_id) = router_ref.resolve(&result.router_id_map) else {
+    let Some(router_id) = router_ref.resolve(&result.added_routers) else {
         return Ok(());
     };
-    let Some(belt_id) = belt_ref.resolve(&result.belt_id_map) else {
+    let Some(belt_id) = belt_ref.resolve(&result.added_belts) else {
         return Ok(());
     };
     // 1. Look up the graph edge for this belt.
@@ -6703,9 +6765,8 @@ fn resolve_buffered_node_ref(
             Ok(NodeId::StationSlot(station_id, slot_id))
         }
         BuilderBufferedNodeRef::PendingFactory(pending_id) => result
-            .factory_id_map
-            .get(&pending_id)
-            .map(|&id| NodeId::Factory(id))
+            .factory(pending_id)
+            .map(NodeId::Factory)
             .ok_or(MutationError::InvalidEdgeEndpoint {
                 endpoint: BuilderConnectionTarget::Buffered {
                     node: node_ref,
@@ -6713,9 +6774,8 @@ fn resolve_buffered_node_ref(
                 },
             }),
         BuilderBufferedNodeRef::PendingStorage(pending_id) => result
-            .storage_id_map
-            .get(&pending_id)
-            .map(|&id| NodeId::Storage(id))
+            .storage(pending_id)
+            .map(NodeId::Storage)
             .ok_or(MutationError::InvalidEdgeEndpoint {
                 endpoint: BuilderConnectionTarget::Buffered {
                     node: node_ref,
@@ -6723,14 +6783,15 @@ fn resolve_buffered_node_ref(
                 },
             }),
         BuilderBufferedNodeRef::PendingStationSlot(pending_id, slot_id) => {
-            let &local_id = result.station_id_map.get(&pending_id).ok_or(
-                MutationError::InvalidEdgeEndpoint {
-                    endpoint: BuilderConnectionTarget::Buffered {
-                        node: node_ref,
-                        index: 0,
-                    },
-                },
-            )?;
+            let local_id =
+                result
+                    .station(pending_id)
+                    .ok_or(MutationError::InvalidEdgeEndpoint {
+                        endpoint: BuilderConnectionTarget::Buffered {
+                            node: node_ref,
+                            index: 0,
+                        },
+                    })?;
             let slot_arrays = segment.drone_state().station_arrays().slot_states();
             let Some(station_slots) = slot_arrays.get(local_id.0 as usize) else {
                 return Err(MutationError::StationSlotNotFound {
@@ -6765,14 +6826,14 @@ fn resolve_router_ref(
             }
         }
         BuilderRouterRef::Pending(pending_id) => {
-            result.router_id_map.get(&pending_id).copied().ok_or(
-                MutationError::InvalidEdgeEndpoint {
+            result
+                .router(pending_id)
+                .ok_or(MutationError::InvalidEdgeEndpoint {
                     endpoint: BuilderConnectionTarget::Router {
                         router: router_ref,
                         slot,
                     },
-                },
-            )
+                })
         }
     }
 }
@@ -7220,7 +7281,7 @@ mod tests {
 
         let pending = PendingFactoryId(0);
         let actual = FactoryId::new(5);
-        result.factory_id_map.insert(pending, actual);
+        set_slot(&mut result.added_factories, pending.0, (actual, 0));
 
         assert_eq!(result.factory(pending), Some(actual));
         assert_eq!(result.factory(PendingFactoryId(1)), None);
@@ -7771,8 +7832,8 @@ mod tests {
         assert!(mutation.is_empty());
 
         let result = mutation.commit_default().unwrap();
-        assert!(result.factory_id_map.is_empty());
-        assert!(result.storage_id_map.is_empty());
+        assert!(result.added_factories.is_empty());
+        assert!(result.added_storages.is_empty());
     }
 
     // =========================================================================
