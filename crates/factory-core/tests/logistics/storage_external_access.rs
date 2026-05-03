@@ -34,6 +34,105 @@ fn pull_via_queue(
     }
 }
 
+/// Test helper: queue + commit a single `storage_set_slot`. Returns the
+/// displaced or merge-overflow stack from `OpResult::StorageSetSlot`.
+fn set_slot_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    index: u32,
+    stack: Stack,
+) -> Option<Stack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_set_slot(storage_ref.local, index, stack);
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_set_slot should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StorageSetSlot(displaced)) => displaced,
+        other => panic!("expected OpResult::StorageSetSlot, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `storage_take_slot`. Returns the
+/// taken stack (or `None`) from `OpResult::StorageTakeSlot`.
+fn take_slot_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    index: u32,
+) -> Option<Stack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_take_slot(storage_ref.local, index);
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_take_slot should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StorageTakeSlot(taken)) => taken,
+        other => panic!("expected OpResult::StorageTakeSlot, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `storage_move_stack`. Returns
+/// what remains at the source slot from `OpResult::StorageMoveStack`.
+fn move_stack_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    from: u32,
+    to: u32,
+) -> Option<Stack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_move_stack(storage_ref.local, from, to);
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_move_stack should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StorageMoveStack(remaining)) => remaining,
+        other => panic!("expected OpResult::StorageMoveStack, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `storage_split_stack`. Returns
+/// the merge-overflow stack from `OpResult::StorageSplitStack`.
+fn split_stack_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    from: u32,
+    count: u16,
+    to: u32,
+) -> Option<Stack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_split_stack(storage_ref.local, from, count, to);
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_split_stack should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StorageSplitStack(overflow)) => overflow,
+        other => panic!("expected OpResult::StorageSplitStack, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `storage_push_stacks`. Returns
+/// the leftover stacks from `OpResult::StoragePushStacks`.
+fn push_stacks_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    stacks: &[Stack],
+) -> Vec<Stack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_push_stacks(storage_ref.local, stacks.to_vec());
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_push_stacks should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StoragePushStacks(leftover)) => leftover,
+        other => panic!("expected OpResult::StoragePushStacks, got {other:?}"),
+    }
+}
+
 // =========================================================================
 // storage_info Tests
 // =========================================================================
@@ -51,12 +150,11 @@ fn storage_info_returns_raw_slots() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push items to populate
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 50), Stack::new(ITEM_B, 30)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 50), Stack::new(ITEM_B, 30)],
+    );
 
     let info = universe.storage_info(storage_ref).unwrap();
     assert_eq!(info.capacity, 100);
@@ -108,9 +206,7 @@ fn storage_info_includes_cursor_positions() {
     assert_eq!(info.next_fill, Some(0));
 
     // Push one item
-    universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 10)])
-        .unwrap();
+    push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 10)]);
 
     let info = universe.storage_info(storage_ref).unwrap();
     assert_eq!(info.next_drain, Some(0));
@@ -134,13 +230,9 @@ fn storage_set_slot_swap_different_type() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Pre-populate slot 0
-    universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
-        .unwrap();
+    push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 20)]);
 
-    let displaced = universe
-        .storage_set_slot(storage_ref, 0, Stack::new(ITEM_B, 10))
-        .unwrap();
+    let displaced = set_slot_via_queue(&mut universe, storage_ref, 0, Stack::new(ITEM_B, 10));
     assert_eq!(displaced, Some(Stack::new(ITEM_A, 20)));
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -158,14 +250,10 @@ fn storage_set_slot_merge_same_type() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 40)])
-        .unwrap();
+    push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 40)]);
 
     // Merge 30 into 40 with limit 64 → fills to 64, overflow 6
-    let overflow = universe
-        .storage_set_slot(storage_ref, 0, Stack::new(ITEM_A, 30))
-        .unwrap();
+    let overflow = set_slot_via_queue(&mut universe, storage_ref, 0, Stack::new(ITEM_A, 30));
     assert_eq!(overflow, Some(Stack::new(ITEM_A, 6)));
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -184,9 +272,7 @@ fn storage_set_slot_places_at_exact_index() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Set on empty storage at index 5 → places at index 5
-    let result = universe
-        .storage_set_slot(storage_ref, 5, Stack::new(ITEM_A, 15))
-        .unwrap();
+    let result = set_slot_via_queue(&mut universe, storage_ref, 5, Stack::new(ITEM_A, 15));
     assert_eq!(result, None);
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -210,14 +296,13 @@ fn storage_take_slot_removes_stack() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+    );
 
-    let taken = universe.storage_take_slot(storage_ref, 0).unwrap();
+    let taken = take_slot_via_queue(&mut universe, storage_ref, 0);
     assert_eq!(taken, Some(Stack::new(ITEM_A, 20)));
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -237,7 +322,7 @@ fn storage_take_slot_empty_returns_none() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    let taken = universe.storage_take_slot(storage_ref, 0).unwrap();
+    let taken = take_slot_via_queue(&mut universe, storage_ref, 0);
     assert_eq!(taken, None);
 }
 
@@ -256,12 +341,11 @@ fn storage_push_stacks_all_fit() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    let overflow = universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
-        )
-        .unwrap();
+    let overflow = push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+    );
     assert!(overflow.is_empty());
     assert_eq!(universe.storage_item_count(storage_ref).unwrap(), 50);
 }
@@ -277,16 +361,15 @@ fn storage_push_stacks_with_overflow() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    let overflow = universe
-        .storage_push_stacks(
-            storage_ref,
-            &[
-                Stack::new(ITEM_A, 20),
-                Stack::new(ITEM_B, 30),
-                Stack::new(3, 10),
-            ],
-        )
-        .unwrap();
+    let overflow = push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[
+            Stack::new(ITEM_A, 20),
+            Stack::new(ITEM_B, 30),
+            Stack::new(3, 10),
+        ],
+    );
     assert_eq!(overflow.len(), 1);
     assert_eq!(overflow[0], Stack::new(3, 10));
 }
@@ -329,11 +412,9 @@ fn storage_move_stack_to_empty_slot() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
-        .unwrap();
+    push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 20)]);
 
-    let result = universe.storage_move_stack(storage_ref, 0, 5).unwrap();
+    let result = move_stack_via_queue(&mut universe, storage_ref, 0, 5);
     assert_eq!(result, None);
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -353,14 +434,13 @@ fn storage_move_stack_swap_different_type() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+    );
 
-    let result = universe.storage_move_stack(storage_ref, 0, 1).unwrap();
+    let result = move_stack_via_queue(&mut universe, storage_ref, 0, 1);
     assert_eq!(result, Some(Stack::new(ITEM_B, 30)));
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -379,14 +459,13 @@ fn storage_move_stack_merge_same_type() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_A, 30)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 20), Stack::new(ITEM_A, 30)],
+    );
 
-    let result = universe.storage_move_stack(storage_ref, 0, 1).unwrap();
+    let result = move_stack_via_queue(&mut universe, storage_ref, 0, 1);
     assert_eq!(result, None); // Full merge
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -410,11 +489,9 @@ fn storage_split_stack_to_empty_slot() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 20)])
-        .unwrap();
+    push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 20)]);
 
-    let result = universe.storage_split_stack(storage_ref, 0, 8, 3).unwrap();
+    let result = split_stack_via_queue(&mut universe, storage_ref, 0, 8, 3);
     assert_eq!(result, None);
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -434,15 +511,14 @@ fn storage_split_stack_rejects_different_type_target() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 20), Stack::new(ITEM_B, 30)],
+    );
 
     // Split A into slot with B → rejected silently
-    let result = universe.storage_split_stack(storage_ref, 0, 5, 1).unwrap();
+    let result = split_stack_via_queue(&mut universe, storage_ref, 0, 5, 1);
     assert_eq!(result, None);
 
     // Nothing changed
@@ -478,9 +554,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
     assert_eq!(universe.storage_item_count(storage_ref).unwrap(), 0);
 
     // Push items externally
-    let overflow = universe
-        .storage_push_stacks(storage_ref, &[Stack::new(ITEM_A, 10)])
-        .unwrap();
+    let overflow = push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 10)]);
     assert!(overflow.is_empty());
 
     // Run ticks — downstream belt should wake and deliver items
@@ -556,22 +630,16 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     assert!(count_b > 0, "storage should have ITEM_B from source");
 
     // Manually fill slot 1 with a different type to make storage full (2/2)
-    universe
-        .storage_set_slot(storage_ref, 1, Stack::new(ITEM_A, 10))
-        .unwrap();
+    set_slot_via_queue(&mut universe, storage_ref, 1, Stack::new(ITEM_A, 10));
 
     let info = universe.storage_info(storage_ref).unwrap();
     assert_eq!(info.occupied_count, 2, "storage should be full (2/2 slots)");
 
     // Now take slot 1 (ITEM_A) and set both slots to ITEM_A so we can merge
-    universe.storage_take_slot(storage_ref, 0).unwrap();
-    universe.storage_take_slot(storage_ref, 1).unwrap();
-    universe
-        .storage_set_slot(storage_ref, 0, Stack::new(ITEM_A, 10))
-        .unwrap();
-    universe
-        .storage_set_slot(storage_ref, 1, Stack::new(ITEM_A, 10))
-        .unwrap();
+    take_slot_via_queue(&mut universe, storage_ref, 0);
+    take_slot_via_queue(&mut universe, storage_ref, 1);
+    set_slot_via_queue(&mut universe, storage_ref, 0, Stack::new(ITEM_A, 10));
+    set_slot_via_queue(&mut universe, storage_ref, 1, Stack::new(ITEM_A, 10));
 
     let info = universe.storage_info(storage_ref).unwrap();
     assert_eq!(info.occupied_count, 2, "storage should be full (2/2 slots)");
@@ -580,7 +648,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     universe.run();
 
     // Full-merge move: merge slot 1 into slot 0 (same type), freeing one slot
-    let result = universe.storage_move_stack(storage_ref, 1, 0).unwrap();
+    let result = move_stack_via_queue(&mut universe, storage_ref, 1, 0);
     assert_eq!(result, None, "same type should fully merge");
 
     let info = universe.storage_info(storage_ref).unwrap();
@@ -616,16 +684,15 @@ fn pull_fifo_returns_items_in_insertion_order() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[
-                Stack::new(ITEM_A, 10),
-                Stack::new(ITEM_B, 20),
-                Stack::new(ITEM_C, 30),
-            ],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[
+            Stack::new(ITEM_A, 10),
+            Stack::new(ITEM_B, 20),
+            Stack::new(ITEM_C, 30),
+        ],
+    );
 
     // FIFO is default — pull should return A first
     let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
@@ -661,16 +728,15 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[
-                Stack::new(ITEM_A, 10),
-                Stack::new(ITEM_B, 20),
-                Stack::new(ITEM_C, 30),
-            ],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[
+            Stack::new(ITEM_A, 10),
+            Stack::new(ITEM_B, 20),
+            Stack::new(ITEM_C, 30),
+        ],
+    );
 
     // Switch to LIFO mode
     universe
@@ -710,12 +776,11 @@ fn pull_lifo_partial_stacks_from_back() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[Stack::new(ITEM_A, 10), Stack::new(ITEM_B, 25)],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[Stack::new(ITEM_A, 10), Stack::new(ITEM_B, 25)],
+    );
 
     universe
         .set_storage_mode(storage_ref, StorageMode::Lifo)
@@ -754,16 +819,15 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[
-                Stack::new(ITEM_A, 10),
-                Stack::new(ITEM_B, 15),
-                Stack::new(ITEM_C, 8),
-            ],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[
+            Stack::new(ITEM_A, 10),
+            Stack::new(ITEM_B, 15),
+            Stack::new(ITEM_C, 8),
+        ],
+    );
 
     universe
         .set_storage_mode(storage_ref, StorageMode::Lifo)
@@ -840,16 +904,15 @@ fn switching_mode_mid_use_changes_extraction_direction() {
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push A, B, C
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[
-                Stack::new(ITEM_A, 10),
-                Stack::new(ITEM_B, 10),
-                Stack::new(ITEM_C, 10),
-            ],
-        )
-        .unwrap();
+    push_stacks_via_queue(
+        &mut universe,
+        storage_ref,
+        &[
+            Stack::new(ITEM_A, 10),
+            Stack::new(ITEM_B, 10),
+            Stack::new(ITEM_C, 10),
+        ],
+    );
 
     // FIFO pull → should get A
     let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);

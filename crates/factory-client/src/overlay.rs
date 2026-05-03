@@ -52,9 +52,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 
-use factory_core::logistics::{
-    MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack, StorageMode,
-};
+use factory_core::logistics::{MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack};
 use factory_protocol::ScheduledMutationHandle;
 use factory_types::StorageId;
 
@@ -89,35 +87,115 @@ pub enum DomainKey {
 
 /// Predicted return value for an overlayable op. Mirrors the
 /// `OpResult` variants emitted by the sim apply pipeline so apply-time
-/// comparison is a structural equality check.
+/// comparison is a structural equality check. Each variant wraps a
+/// per-op `Predicted*` enum that distinguishes the resolved value
+/// from `Unobserved` (cache miss — request still ships, prediction
+/// is just absent locally).
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpPrediction {
-    /// `MutationOp::StoragePull` — locally-computed
-    /// `Vec<MultiStack>` produced against the cache plus earlier
-    /// overlay entries.
     StoragePull(PredictedStoragePull),
+    StorageSetSlot(PredictedStorageSetSlot),
+    StorageTakeSlot(PredictedStorageTakeSlot),
+    StorageMoveStack(PredictedStorageMoveStack),
+    StorageSplitStack(PredictedStorageSplitStack),
+    StoragePushStacks(PredictedStoragePushStacks),
 }
 
-/// Per-op prediction result for a `StoragePull`. `Predicted` carries
-/// the locally-resolved stacks; `Unobserved` flags that the storage
-/// wasn't in the cache so we couldn't compute a prediction. The
-/// request still hits the wire; the authoritative result arrives via
-/// `AppliedMutation.op_results`.
 #[derive(Debug, Clone, PartialEq)]
 pub enum PredictedStoragePull {
     Predicted(Vec<MultiStack>),
     Unobserved,
 }
 
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStorageSetSlot {
+    Predicted(Option<Stack>),
+    Unobserved,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStorageTakeSlot {
+    Predicted(Option<Stack>),
+    Unobserved,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStorageMoveStack {
+    Predicted(Option<Stack>),
+    Unobserved,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStorageSplitStack {
+    Predicted(Option<Stack>),
+    Unobserved,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStoragePushStacks {
+    Predicted(Vec<Stack>),
+    Unobserved,
+}
+
+/// Resolved input parameters for a predicted op, carried alongside
+/// the `OpPrediction` so prior ops can be replayed deterministically
+/// against a temp Storage when computing later predictions on the
+/// same domain. `StorageId` is resolved at predict time (not
+/// `StorageIdRef`) because we already looked it up to compute the
+/// initial prediction; storing it resolved avoids a second lookup
+/// on replay.
+///
+/// Determinism contract: `op_inputs` is render-side only. It feeds
+/// stack-local temp Storage instances inside `predict_one()` and
+/// prior replay; mutations to those temps never escape into sim or
+/// caches.
+#[derive(Debug, Clone)]
+pub enum PendingOpInputs {
+    StoragePull {
+        storage_id: StorageId,
+        max_stacks: u32,
+        stack_size: u16,
+    },
+    StorageSetSlot {
+        storage_id: StorageId,
+        index: u32,
+        stack: Stack,
+    },
+    StorageTakeSlot {
+        storage_id: StorageId,
+        index: u32,
+    },
+    StorageMoveStack {
+        storage_id: StorageId,
+        from: u32,
+        to: u32,
+    },
+    StorageSplitStack {
+        storage_id: StorageId,
+        from: u32,
+        count: u16,
+        to: u32,
+    },
+    StoragePushStacks {
+        storage_id: StorageId,
+        stacks: Vec<Stack>,
+    },
+}
+
 /// State retained per in-flight predicted op. Lives in the overlay
 /// queue between submit and authoritative-apply (or reject / cancel).
-/// The `predicted` field is what we'll structurally compare against
-/// the authoritative `OpResult` at apply time.
+///
+/// - `predicted` is what we'll structurally compare against the
+///   authoritative `OpResult` at apply time.
+/// - `op_inputs` is the resolved input parameters used at submit
+///   time, retained so later predictions on the same domain can
+///   replay this op deterministically against a temp Storage.
 #[derive(Debug, Clone)]
 pub struct PendingOp {
     pub key: RequestKey,
     pub domain: DomainKey,
     pub predicted: OpPrediction,
+    pub op_inputs: PendingOpInputs,
 }
 
 /// Logical per-op queue + per-domain index for in-flight predicted
@@ -316,232 +394,170 @@ impl OverlayService {
 }
 
 // =============================================================================
-// Value resolvers
+// Value resolvers — temp Storage strategy (PR4)
+//
+// `predict_one_storage_op` is the single entry point. It:
+//   1. Constructs a temp `Storage` from the cached `ObservedStorageState`
+//      via `Storage::from_observed_state` (single source of truth for
+//      slot/cursor reconstruction).
+//   2. Replays every prior in-flight overlay entry on the same domain
+//      via `replay_into_temp_storage` — uses each prior's `op_inputs`
+//      to re-execute the matching `Storage::*` method against the temp.
+//   3. Runs the new op's `Storage::*` method against the post-replay
+//      temp, captures the result.
+//   4. Returns the result to the caller; the temp Storage is dropped.
+//
+// Storage methods (`Storage::pull`, `set_slot`, etc.) are the single
+// source of truth for arithmetic — overlay can never drift from sim
+// apply because they call the same code.
 // =============================================================================
 
-/// Predict the result of `MutationOp::StoragePull` against a cached
-/// `ObservedStorageState` plus any prior overlay entries touching the
-/// same storage. Returns the predicted multi-stacks; the caller wraps
-/// them in `PredictedStoragePull::Predicted`.
+use factory_core::logistics::Storage;
+
+/// Replay a prior in-flight pending op against a temp `Storage` so
+/// the next prediction sees the post-replay state. Match on
+/// `op_inputs` and call the corresponding `Storage::*` method;
+/// discard the return (the prior already captured it as `predicted`).
 ///
-/// **Duplicates** the FIFO/LIFO cursor walk in `Storage::pull`
-/// (`crates/factory-core/src/logistics/storage.rs:520+`). Per the
-/// "duplicate first, extract on third copy" policy in the design
-/// plan: extract a `pull_pure` helper into `factory-core` only when
-/// PR4 brings storage write ops as additional callers (see PR4
-/// decision point in `.tmp/plan_overlay_implementation.md`).
-///
-/// Operates on a `Vec<Option<Stack>>` clone of the cached slots so
-/// it doesn't mutate the cache. The resolver is total: an empty
-/// storage returns an empty result, mirroring `Storage::pull`'s
-/// behavior.
+/// `Unobserved` priors are skipped — we couldn't predict their
+/// effect at submit time, so we can't replay either; leave the temp
+/// unchanged. The mismatch handler will rebase at apply time if
+/// they did move things.
+fn replay_into_temp_storage(
+    temp: &mut Storage,
+    prior: &PendingOp,
+    registry: &SlotLimitConfigRegistry,
+) {
+    // Only replay priors that produced a real prediction. Unobserved
+    // priors leave the temp untouched.
+    let was_unobserved = matches!(
+        prior.predicted,
+        OpPrediction::StoragePull(PredictedStoragePull::Unobserved)
+            | OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Unobserved)
+            | OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Unobserved)
+            | OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Unobserved)
+            | OpPrediction::StorageSplitStack(PredictedStorageSplitStack::Unobserved)
+            | OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Unobserved)
+    );
+    if was_unobserved {
+        return;
+    }
+    let config = registry.get(temp.slot_limit_config_id());
+    match &prior.op_inputs {
+        PendingOpInputs::StoragePull {
+            max_stacks,
+            stack_size,
+            ..
+        } => {
+            let _ = temp.pull(*max_stacks, *stack_size);
+        }
+        PendingOpInputs::StorageSetSlot { index, stack, .. } => {
+            let _ = temp.set_slot(*index as usize, *stack, config);
+        }
+        PendingOpInputs::StorageTakeSlot { index, .. } => {
+            let _ = temp.take_slot(*index as usize);
+        }
+        PendingOpInputs::StorageMoveStack { from, to, .. } => {
+            let _ = temp.move_stack(*from as usize, *to as usize, config);
+        }
+        PendingOpInputs::StorageSplitStack {
+            from, count, to, ..
+        } => {
+            let _ = temp.split_stack(*from as usize, *count, *to as usize, config);
+        }
+        PendingOpInputs::StoragePushStacks { stacks, .. } => {
+            let _ = temp.push_stacks(stacks, config);
+        }
+    }
+}
+
+/// Build a temp `Storage` from the cached `ObservedStorageState`
+/// and replay every prior in-flight overlay entry that touches the
+/// same domain. Returns the post-replay temp ready for the new
+/// op's `Storage::*` method to run against.
+fn build_replayed_temp_storage(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    registry: &SlotLimitConfigRegistry,
+) -> Storage {
+    let mut temp = Storage::from_observed_state(cached);
+    for prior in priors {
+        replay_into_temp_storage(&mut temp, prior, registry);
+    }
+    temp
+}
+
+/// Predict `Storage::pull` against the cached state plus priors.
 pub fn predict_storage_pull(
     cached: &ObservedStorageState,
-    pending_before: &[&PendingOp],
+    priors: &[&PendingOp],
     max_stacks: u32,
     stack_size: u16,
     registry: &SlotLimitConfigRegistry,
 ) -> Vec<MultiStack> {
-    // Working slot set: start from the cache, then fold every prior
-    // predicted op against this storage so this prediction sees the
-    // latest predicted post-state.
-    let mut slots = cached.slots.clone();
-    let mut occupied_count = cached.occupied_count;
-    let mut drain_cursor: u32 = cached.next_drain.unwrap_or(0);
-    let mode = cached.mode;
-    let capacity = cached.capacity;
-    if capacity == 0 {
-        return Vec::new();
-    }
-
-    // Per-item-type stack-size override: storage ops without a custom
-    // stack-size config use the caller-supplied `stack_size` directly.
-    // The cache doesn't carry an explicit `StackSizeConfig` reference
-    // — `Storage::pull` is invoked with `None`, the default. Mirror
-    // that here: pass `None`, let the resolver use `stack_size`
-    // uniformly. The registry parameter is reserved for parity with
-    // `Storage::pull_with_config`'s shape; PR4's storage write ops
-    // need the slot-limit config and will exercise it.
-    let _ = registry;
-
-    // Apply prior predictions in submission order.
-    for prior in pending_before {
-        match &prior.predicted {
-            OpPrediction::StoragePull(PredictedStoragePull::Predicted(stacks)) => {
-                apply_pull_in_place(
-                    &mut slots,
-                    &mut occupied_count,
-                    &mut drain_cursor,
-                    capacity,
-                    mode,
-                    stacks,
-                );
-            }
-            OpPrediction::StoragePull(PredictedStoragePull::Unobserved) => {
-                // We couldn't predict; we can't predictively apply
-                // either. Fall through — the new prediction is
-                // computed against the unmodified prior state. The
-                // mismatch handler will rebase if the in-flight
-                // unobserved op turns out to have changed things.
-            }
-        }
-    }
-
-    // Now run the actual pull arithmetic against the post-prior
-    // working slots.
-    pull_pure(
-        &mut slots,
-        &mut occupied_count,
-        &mut drain_cursor,
-        capacity,
-        mode,
-        max_stacks,
-        stack_size,
-    )
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    temp.pull(max_stacks, stack_size)
 }
 
-/// Pure FIFO/LIFO pull against a working slot set. Mirrors the body
-/// of [`factory_core::logistics::Storage::pull_with_config`] called
-/// with `config = None` — the duplicated arithmetic the design plan
-/// flagged. See PR4 decision point for extraction.
-fn pull_pure(
-    slots: &mut [Option<Stack>],
-    occupied_count: &mut u32,
-    drain_cursor: &mut u32,
-    capacity: u32,
-    mode: StorageMode,
-    max_stacks: u32,
-    stack_size: u16,
-) -> Vec<MultiStack> {
-    if max_stacks == 0 || *occupied_count == 0 {
-        return Vec::new();
-    }
-    let mut result = Vec::new();
-    let mut stacks_remaining = max_stacks;
-
-    match mode {
-        StorageMode::Fifo => {
-            while stacks_remaining > 0 && *occupied_count > 0 {
-                let Some(idx) = find_next_occupied_from(slots, *drain_cursor, capacity) else {
-                    break;
-                };
-                let slot = slots[idx as usize]
-                    .as_mut()
-                    .expect("find_next_occupied lied");
-                let to_take = slot.item_count.min(stack_size);
-                let item_type = slot.item_type;
-                slot.item_count -= to_take;
-                result.push(MultiStack {
-                    item_type,
-                    item_count: to_take,
-                    multiplicity: 1,
-                });
-                stacks_remaining -= 1;
-                if slot.item_count == 0 {
-                    slots[idx as usize] = None;
-                    *occupied_count -= 1;
-                    *drain_cursor = (idx + 1) % capacity;
-                } else {
-                    *drain_cursor = idx;
-                }
-            }
-        }
-        StorageMode::Lifo => {
-            while stacks_remaining > 0 && *occupied_count > 0 {
-                let Some(idx) = find_highest_occupied(slots, capacity) else {
-                    break;
-                };
-                let slot = slots[idx as usize]
-                    .as_mut()
-                    .expect("find_highest_occupied lied");
-                let to_take = slot.item_count.min(stack_size);
-                let item_type = slot.item_type;
-                slot.item_count -= to_take;
-                result.push(MultiStack {
-                    item_type,
-                    item_count: to_take,
-                    multiplicity: 1,
-                });
-                stacks_remaining -= 1;
-                if slot.item_count == 0 {
-                    slots[idx as usize] = None;
-                    *occupied_count -= 1;
-                }
-            }
-        }
-    }
-    result
+/// Predict `Storage::set_slot` against the cached state plus priors.
+pub fn predict_storage_set_slot(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    index: u32,
+    stack: Stack,
+    registry: &SlotLimitConfigRegistry,
+) -> Option<Stack> {
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    let config = registry.get(temp.slot_limit_config_id());
+    temp.set_slot(index as usize, stack, config)
 }
 
-/// Replays a previously-predicted pull against the working slot set.
-/// Doesn't compute the result (it's already in `predicted`), just
-/// removes the items so the next pull's prediction sees the post
-/// state. Mirrors `pull_pure` but consumes `predicted` directly
-/// rather than re-deriving by stack-size — a future-proofing for
-/// storage write ops in PR4 that prefer "apply this exact predicted
-/// effect" semantics.
-fn apply_pull_in_place(
-    slots: &mut [Option<Stack>],
-    occupied_count: &mut u32,
-    drain_cursor: &mut u32,
-    capacity: u32,
-    mode: StorageMode,
-    predicted: &[MultiStack],
-) {
-    for ms in predicted {
-        // Pull `ms.item_count` of `ms.item_type` from the next
-        // available slot under `mode`. Mirrors the FIFO/LIFO scan in
-        // `pull_pure` but takes the count directly from the
-        // prediction rather than recomputing against `stack_size`.
-        let mut remaining = ms.item_count;
-        while remaining > 0 && *occupied_count > 0 {
-            let next = match mode {
-                StorageMode::Fifo => find_next_occupied_from(slots, *drain_cursor, capacity),
-                StorageMode::Lifo => find_highest_occupied(slots, capacity),
-            };
-            let Some(idx) = next else {
-                break;
-            };
-            let slot = slots[idx as usize].as_mut().expect("scan lied");
-            // Replay precondition: predicted item_type must match the
-            // slot we're pulling from. If it doesn't (cache drifted
-            // between the prior prediction and this one), bail —
-            // composition is best-effort, the mismatch will surface
-            // at apply time.
-            if slot.item_type != ms.item_type {
-                break;
-            }
-            let to_take = slot.item_count.min(remaining);
-            slot.item_count -= to_take;
-            remaining -= to_take;
-            if slot.item_count == 0 {
-                slots[idx as usize] = None;
-                *occupied_count -= 1;
-                if matches!(mode, StorageMode::Fifo) {
-                    *drain_cursor = (idx + 1) % capacity;
-                }
-            } else if matches!(mode, StorageMode::Fifo) {
-                *drain_cursor = idx;
-            }
-        }
-    }
+/// Predict `Storage::take_slot` against the cached state plus priors.
+pub fn predict_storage_take_slot(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    index: u32,
+    registry: &SlotLimitConfigRegistry,
+) -> Option<Stack> {
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    temp.take_slot(index as usize)
 }
 
-fn find_next_occupied_from(slots: &[Option<Stack>], start: u32, capacity: u32) -> Option<u32> {
-    if capacity == 0 {
-        return None;
-    }
-    for offset in 0..capacity {
-        let idx = (start + offset) % capacity;
-        if slots[idx as usize].is_some() {
-            return Some(idx);
-        }
-    }
-    None
+/// Predict `Storage::move_stack` against the cached state plus priors.
+pub fn predict_storage_move_stack(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    from: u32,
+    to: u32,
+    registry: &SlotLimitConfigRegistry,
+) -> Option<Stack> {
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    let config = registry.get(temp.slot_limit_config_id());
+    temp.move_stack(from as usize, to as usize, config)
 }
 
-fn find_highest_occupied(slots: &[Option<Stack>], capacity: u32) -> Option<u32> {
-    (0..capacity)
-        .rev()
-        .find(|&idx| slots[idx as usize].is_some())
+/// Predict `Storage::split_stack` against the cached state plus priors.
+pub fn predict_storage_split_stack(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    from: u32,
+    count: u16,
+    to: u32,
+    registry: &SlotLimitConfigRegistry,
+) -> Option<Stack> {
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    let config = registry.get(temp.slot_limit_config_id());
+    temp.split_stack(from as usize, count, to as usize, config)
+}
+
+/// Predict `Storage::push_stacks` against the cached state plus priors.
+pub fn predict_storage_push_stacks(
+    cached: &ObservedStorageState,
+    priors: &[&PendingOp],
+    stacks: &[Stack],
+    registry: &SlotLimitConfigRegistry,
+) -> Vec<Stack> {
+    let mut temp = build_replayed_temp_storage(cached, priors, registry);
+    let config = registry.get(temp.slot_limit_config_id());
+    temp.push_stacks(stacks, config)
 }

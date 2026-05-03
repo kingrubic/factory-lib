@@ -1331,103 +1331,11 @@ impl Universe {
             .storage_slot_limit_config_id(storage.local)
     }
 
-    /// Places a stack at a specific slot in a storage.
-    ///
-    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
-    /// Returns the displaced/overflow stack, or `None` if fully placed.
-    ///
-    /// Returns outer `None` if the segment or storage doesn't exist.
-    pub fn storage_set_slot(
-        &self,
-        storage: StorageRef,
-        index: usize,
-        stack: Stack,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_set_slot(storage.local, index, stack, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Removes and returns the stack at a specific slot in a storage.
-    ///
-    /// Returns outer `None` if the segment or storage doesn't exist.
-    /// Returns inner `None` if the slot index is empty.
-    pub fn storage_take_slot(
-        &self,
-        storage: StorageRef,
-        index: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_take_slot(storage.local, index)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Moves a stack from one slot to another within a storage.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_move_stack(
-        &self,
-        storage: StorageRef,
-        from: usize,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_move_stack(storage.local, from, to, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Splits items from one slot into another within a storage.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_split_stack(
-        &self,
-        storage: StorageRef,
-        from: usize,
-        count: u16,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_split_stack(storage.local, from, count, to, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Pushes multiple stacks into a storage. Returns any stacks that could not fit.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_push_stacks(
-        &self,
-        storage: StorageRef,
-        stacks: &[Stack],
-    ) -> Result<Vec<Stack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_push_stacks(storage.local, stacks, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
+    // The 5 storage write op shims (set_slot, take_slot, move_stack,
+    // split_stack, push_stacks) were removed in PR4 — callers route
+    // through `Universe::commit_segment_batch` with a
+    // `SegmentMutationBatch::storage_*(...)` builder. See PR4
+    // section in `.tmp/plan_overlay_implementation.md`.
 
     // -------------------------------------------------------------------------
     // Drone Logistics

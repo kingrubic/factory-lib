@@ -15,12 +15,15 @@ use factory_protocol::power_topology::{
     PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
 };
 use factory_protocol::{CancelScheduledMutation, ScheduledMutationHandle};
-use factory_types::{SegmentId, StorageRef, Ticks, WorldId};
+use factory_types::{SegmentId, Ticks, WorldId};
 
 use crate::ClientOutput;
 use crate::overlay::{
-    DomainKey, OpPrediction, OverlayService, PendingOp, PredictedStoragePull, RequestKey,
-    predict_storage_pull,
+    DomainKey, OpPrediction, OverlayService, PendingOp, PendingOpInputs, PredictedStorageMoveStack,
+    PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
+    PredictedStorageSplitStack, PredictedStorageTakeSlot, RequestKey, predict_storage_move_stack,
+    predict_storage_pull, predict_storage_push_stacks, predict_storage_set_slot,
+    predict_storage_split_stack, predict_storage_take_slot,
 };
 use crate::services::OverlayCacheView;
 
@@ -101,6 +104,55 @@ pub struct SubmissionAck {
     /// [`PredictedStoragePull::Unobserved`](crate::overlay::PredictedStoragePull::Unobserved)).
     /// Empty for non-segment submission paths.
     pub predictions: Vec<Option<OpPrediction>>,
+}
+
+/// Apply-order index that mirrors the server's
+/// `factory_core::world::mutation::categorize_operations` ordering for
+/// the storage op kinds the overlay tracks. Lower numbers apply
+/// first within a single batch. Non-overlay ops get a high sentinel
+/// (any value larger than the tracked kinds — they don't participate
+/// in prior replay so their relative position with respect to overlay
+/// ops doesn't matter for correctness).
+///
+/// **Must stay in sync with `categorize_operations` in
+/// `factory-core::world::mutation`.** The 6 storage item ops (pull
+/// plus 5 writes) all live in a single `StorageItemOp` bin
+/// server-side and apply in wire order within that bin — so they all
+/// return the same value here. Rust's `sort_by_key` is stable, so
+/// the overlay's pre-prediction sort preserves wire order within the
+/// bin to match. PR5/PR6 will extend this mapping for factory-buffer
+/// and station-slot ops, each likely getting their own sub-bin and
+/// their own constant.
+fn op_apply_order_kind(op: &MutationOp) -> u8 {
+    match op {
+        MutationOp::StoragePull { .. }
+        | MutationOp::StorageSetSlot { .. }
+        | MutationOp::StorageTakeSlot { .. }
+        | MutationOp::StorageMoveStack { .. }
+        | MutationOp::StorageSplitStack { .. }
+        | MutationOp::StoragePushStacks { .. } => 0,
+        // Non-overlay ops aren't replayed; sentinel keeps them out of
+        // the way of the tracked-op ordering.
+        _ => u8::MAX,
+    }
+}
+
+/// Collects every prior `PendingOp` for `domain` in submission order:
+/// first the entries already in the overlay queue, then any earlier
+/// in-batch entries staged during this `request_segment` call.
+/// Used by `predict_one()` to pass to the value-resolver functions.
+fn collect_priors<'a>(
+    overlay: &'a OverlayService,
+    staged_pending: &'a [PendingOp],
+    domain: DomainKey,
+) -> Vec<&'a PendingOp> {
+    let mut priors: Vec<&PendingOp> = overlay.pending_for_domain(domain).collect();
+    for staged in staged_pending {
+        if staged.domain == domain {
+            priors.push(staged);
+        }
+    }
+    priors
 }
 
 /// Errors produced by [`WorldMutationClient::cancel`] when the local
@@ -254,14 +306,27 @@ impl<'a> WorldMutationClient<'a> {
         // pushing into `self.overlay` directly so a queue-cap rejection
         // is fully transactional — nothing is observed on the overlay
         // if the request doesn't go through.
-        let mut predictions: Vec<Option<OpPrediction>> = Vec::with_capacity(operations.len());
+        //
+        // **Apply order matters for in-batch composition.** The server's
+        // `categorize_operations` applies ops in kind order (all pulls,
+        // then all set_slots, then all take_slots, ...) within a single
+        // batch — wire ordering of mixed kinds is NOT preserved. To keep
+        // predictions in lockstep with authoritative apply, we sort the
+        // op iteration here by the same kind ordering before computing
+        // priors. Predictions are still indexed by original wire
+        // op_index (so `predictions[i]` matches the caller's
+        // `operations[i]`); only the prior-replay sequence respects
+        // kind order.
+        let mut predictions: Vec<Option<OpPrediction>> = vec![None; operations.len()];
         let mut staged_pending: Vec<PendingOp> = Vec::new();
-        for (op_index, op) in operations.iter().enumerate() {
+        let mut indexed: Vec<(usize, &MutationOp)> = operations.iter().enumerate().collect();
+        indexed.sort_by_key(|(_, op)| op_apply_order_kind(op));
+        for (op_index, op) in indexed {
             let pred = self.predict_one(op, segment, request_id, op_index, &staged_pending);
             if let Some((pending, _)) = pred.as_ref() {
                 staged_pending.push(pending.clone());
             }
-            predictions.push(pred.map(|(_, p)| p));
+            predictions[op_index] = pred.map(|(_, p)| p);
         }
 
         // Cap check: would the staged entries push us past capacity?
@@ -305,7 +370,10 @@ impl<'a> WorldMutationClient<'a> {
     /// The two values are strictly mirrors: `PendingOp.predicted` ==
     /// `OpPrediction`. Returning the pair (rather than just the
     /// prediction) lets the caller stage without a redundant clone
-    /// of the op metadata.
+    /// of the op metadata. `PendingOp.op_inputs` carries the
+    /// resolved input parameters so later predictions on the same
+    /// domain can replay this op deterministically against a temp
+    /// `Storage`.
     fn predict_one(
         &self,
         op: &MutationOp,
@@ -314,94 +382,263 @@ impl<'a> WorldMutationClient<'a> {
         op_index: usize,
         staged_pending: &[PendingOp],
     ) -> Option<(PendingOp, OpPrediction)> {
+        // Resolve the storage id from a wire `StorageIdRef`. Returns
+        // `(Some(id), None)` when fully resolved against an existing
+        // entity; `(None, None)` for in-batch / cross-batch pending
+        // refs we can't predict against (the prediction will be
+        // recorded as `Unobserved`).
+        fn resolve_storage_id(
+            storage: &factory_core::world::StorageIdRef,
+        ) -> Option<factory_types::StorageId> {
+            match storage {
+                factory_core::world::StorageIdRef::External { id, .. } => Some(*id),
+                factory_core::world::StorageIdRef::Pending(_)
+                | factory_core::world::StorageIdRef::PendingInScheduled { .. } => None,
+            }
+        }
+        // Build a `PendingOp` from a (predicted, op_inputs, domain) triple.
+        let mk_op = |predicted: OpPrediction,
+                     op_inputs: PendingOpInputs,
+                     domain: DomainKey|
+         -> (PendingOp, OpPrediction) {
+            let pred_clone = predicted.clone();
+            (
+                PendingOp {
+                    key: RequestKey {
+                        request_id,
+                        op_index: op_index as u32,
+                    },
+                    domain,
+                    predicted,
+                    op_inputs,
+                },
+                pred_clone,
+            )
+        };
+
         match op {
             MutationOp::StoragePull {
                 storage,
                 max_stacks,
                 stack_size,
             } => {
-                // Wire-side `StorageIdRef` resolves to a real id via
-                // either External(id, gen) or PendingInScheduled. For
-                // cross-batch refs we can't predict — the entity may
-                // not exist locally yet. For external refs, look up
-                // the cached state.
-                let storage_id = match storage {
-                    factory_core::world::StorageIdRef::External { id, .. } => *id,
-                    factory_core::world::StorageIdRef::Pending(_)
-                    | factory_core::world::StorageIdRef::PendingInScheduled { .. } => {
-                        // In-batch pending or cross-batch ref. The
-                        // entity either doesn't exist yet locally
-                        // (PendingInScheduled) or was just created in
-                        // this batch with no contents to pull
-                        // (Pending). Either way we can't compute a
-                        // concrete prediction. Record an Unobserved
-                        // entry so apply-time bookkeeping still finds
-                        // it. PR3 doesn't ship same-batch pulls
-                        // against newly-added storages in practice;
-                        // recording the entry keeps the pipeline
-                        // uniform when later PRs do.
-                        let pred = OpPrediction::StoragePull(PredictedStoragePull::Unobserved);
-                        return Some((
-                            PendingOp {
-                                key: RequestKey {
-                                    request_id,
-                                    op_index: op_index as u32,
-                                },
-                                domain: DomainKey::Storage(factory_types::StorageId::NONE),
-                                predicted: pred.clone(),
-                            },
-                            pred,
-                        ));
-                    }
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StoragePull(PredictedStoragePull::Unobserved),
+                        PendingOpInputs::StoragePull {
+                            storage_id: factory_types::StorageId::NONE,
+                            max_stacks: *max_stacks,
+                            stack_size: *stack_size,
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
                 };
                 let domain = DomainKey::Storage(storage_id);
-                // Read cached observed state. If unobserved, predict
-                // `Unobserved` — the wire request still ships, the
-                // authoritative result arrives via AppliedMutation.
+                let priors = collect_priors(self.overlay, staged_pending, domain);
                 let predicted = match self.cache_view.observed_storage(segment, storage_id) {
                     None => PredictedStoragePull::Unobserved,
-                    Some(cached) => {
-                        // Compose against earlier overlay entries +
-                        // earlier-in-batch staged entries that touch
-                        // the same domain.
-                        let mut prior: Vec<&PendingOp> =
-                            self.overlay.pending_for_domain(domain).collect();
-                        for staged in staged_pending {
-                            if staged.domain == domain {
-                                prior.push(staged);
-                            }
-                        }
-                        let stacks = predict_storage_pull(
-                            cached,
-                            &prior,
-                            *max_stacks,
-                            *stack_size,
-                            self.universe.slot_limit_registry(),
-                        );
-                        // Bookkeeping: also mention the StorageRef so
-                        // future facets (e.g. cross-segment overlay
-                        // routing) have it. Today the segment is
-                        // implicit in the cache lookup.
-                        let _ = StorageRef::new(segment, storage_id);
-                        PredictedStoragePull::Predicted(stacks)
-                    }
+                    Some(cached) => PredictedStoragePull::Predicted(predict_storage_pull(
+                        cached,
+                        &priors,
+                        *max_stacks,
+                        *stack_size,
+                        self.universe.slot_limit_registry(),
+                    )),
                 };
-                let pred = OpPrediction::StoragePull(predicted);
-                Some((
-                    PendingOp {
-                        key: RequestKey {
-                            request_id,
-                            op_index: op_index as u32,
-                        },
-                        domain,
-                        predicted: pred.clone(),
+                Some(mk_op(
+                    OpPrediction::StoragePull(predicted),
+                    PendingOpInputs::StoragePull {
+                        storage_id,
+                        max_stacks: *max_stacks,
+                        stack_size: *stack_size,
                     },
-                    pred,
+                    domain,
                 ))
             }
-            // PR4-PR6 add arms here for storage write ops, factory
-            // buffer ops, station-slot item-count ops. Everything
-            // else is non-overlayable.
+            MutationOp::StorageSetSlot {
+                storage,
+                index,
+                stack,
+            } => {
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Unobserved),
+                        PendingOpInputs::StorageSetSlot {
+                            storage_id: factory_types::StorageId::NONE,
+                            index: *index,
+                            stack: *stack,
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
+                };
+                let domain = DomainKey::Storage(storage_id);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStorageSetSlot::Unobserved,
+                    Some(cached) => PredictedStorageSetSlot::Predicted(predict_storage_set_slot(
+                        cached,
+                        &priors,
+                        *index,
+                        *stack,
+                        self.universe.slot_limit_registry(),
+                    )),
+                };
+                Some(mk_op(
+                    OpPrediction::StorageSetSlot(predicted),
+                    PendingOpInputs::StorageSetSlot {
+                        storage_id,
+                        index: *index,
+                        stack: *stack,
+                    },
+                    domain,
+                ))
+            }
+            MutationOp::StorageTakeSlot { storage, index } => {
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Unobserved),
+                        PendingOpInputs::StorageTakeSlot {
+                            storage_id: factory_types::StorageId::NONE,
+                            index: *index,
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
+                };
+                let domain = DomainKey::Storage(storage_id);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStorageTakeSlot::Unobserved,
+                    Some(cached) => PredictedStorageTakeSlot::Predicted(predict_storage_take_slot(
+                        cached,
+                        &priors,
+                        *index,
+                        self.universe.slot_limit_registry(),
+                    )),
+                };
+                Some(mk_op(
+                    OpPrediction::StorageTakeSlot(predicted),
+                    PendingOpInputs::StorageTakeSlot {
+                        storage_id,
+                        index: *index,
+                    },
+                    domain,
+                ))
+            }
+            MutationOp::StorageMoveStack { storage, from, to } => {
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Unobserved),
+                        PendingOpInputs::StorageMoveStack {
+                            storage_id: factory_types::StorageId::NONE,
+                            from: *from,
+                            to: *to,
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
+                };
+                let domain = DomainKey::Storage(storage_id);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStorageMoveStack::Unobserved,
+                    Some(cached) => {
+                        PredictedStorageMoveStack::Predicted(predict_storage_move_stack(
+                            cached,
+                            &priors,
+                            *from,
+                            *to,
+                            self.universe.slot_limit_registry(),
+                        ))
+                    }
+                };
+                Some(mk_op(
+                    OpPrediction::StorageMoveStack(predicted),
+                    PendingOpInputs::StorageMoveStack {
+                        storage_id,
+                        from: *from,
+                        to: *to,
+                    },
+                    domain,
+                ))
+            }
+            MutationOp::StorageSplitStack {
+                storage,
+                from,
+                count,
+                to,
+            } => {
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StorageSplitStack(PredictedStorageSplitStack::Unobserved),
+                        PendingOpInputs::StorageSplitStack {
+                            storage_id: factory_types::StorageId::NONE,
+                            from: *from,
+                            count: *count,
+                            to: *to,
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
+                };
+                let domain = DomainKey::Storage(storage_id);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStorageSplitStack::Unobserved,
+                    Some(cached) => {
+                        PredictedStorageSplitStack::Predicted(predict_storage_split_stack(
+                            cached,
+                            &priors,
+                            *from,
+                            *count,
+                            *to,
+                            self.universe.slot_limit_registry(),
+                        ))
+                    }
+                };
+                Some(mk_op(
+                    OpPrediction::StorageSplitStack(predicted),
+                    PendingOpInputs::StorageSplitStack {
+                        storage_id,
+                        from: *from,
+                        count: *count,
+                        to: *to,
+                    },
+                    domain,
+                ))
+            }
+            MutationOp::StoragePushStacks { storage, stacks } => {
+                let Some(storage_id) = resolve_storage_id(storage) else {
+                    return Some(mk_op(
+                        OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Unobserved),
+                        PendingOpInputs::StoragePushStacks {
+                            storage_id: factory_types::StorageId::NONE,
+                            stacks: stacks.clone(),
+                        },
+                        DomainKey::Storage(factory_types::StorageId::NONE),
+                    ));
+                };
+                let domain = DomainKey::Storage(storage_id);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStoragePushStacks::Unobserved,
+                    Some(cached) => {
+                        PredictedStoragePushStacks::Predicted(predict_storage_push_stacks(
+                            cached,
+                            &priors,
+                            stacks,
+                            self.universe.slot_limit_registry(),
+                        ))
+                    }
+                };
+                Some(mk_op(
+                    OpPrediction::StoragePushStacks(predicted),
+                    PendingOpInputs::StoragePushStacks {
+                        storage_id,
+                        stacks: stacks.clone(),
+                    },
+                    domain,
+                ))
+            }
+            // PR5-PR6 add arms for factory buffer ops + station-slot
+            // item-count ops. Everything else is non-overlayable.
             _ => None,
         }
     }

@@ -1252,64 +1252,10 @@ impl<'a> WorldMut<'a> {
     // Storage mutations.
     // -------------------------------------------------------------------------
 
-    pub fn storage_set_slot(
-        &mut self,
-        storage: StorageRef,
-        index: usize,
-        stack: Stack,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_set_slot(storage, index, stack)
-    }
-
-    pub fn storage_take_slot(
-        &mut self,
-        storage: StorageRef,
-        index: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_take_slot(storage, index)
-    }
-
-    pub fn storage_move_stack(
-        &mut self,
-        storage: StorageRef,
-        from: usize,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_move_stack(storage, from, to)
-    }
-
-    pub fn storage_split_stack(
-        &mut self,
-        storage: StorageRef,
-        from: usize,
-        count: u16,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_split_stack(storage, from, count, to)
-    }
-
-    pub fn storage_push_stacks(
-        &mut self,
-        storage: StorageRef,
-        stacks: &[Stack],
-    ) -> Result<Vec<Stack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_push_stacks(storage, stacks)
-    }
+    // The 5 storage write op shims (set_slot, take_slot, move_stack,
+    // split_stack, push_stacks) were removed in PR4 — callers route
+    // through `WorldMut::commit_segment_batch` with a
+    // `SegmentMutationBatch::storage_*(...)` builder.
 
     pub fn set_storage_mode(
         &mut self,

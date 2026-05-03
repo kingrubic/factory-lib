@@ -2349,15 +2349,21 @@ mod overlay_pr3 {
     /// `items_in_chest` of `ITEM_X`. Bypasses `TestHarness::new`'s
     /// fixed empty-chest setup so prediction tests can exercise the
     /// non-empty pull path.
-    fn build_seeded_harness(num_clients: usize, items_in_chest: u16) -> TestHarness {
+    pub(super) fn build_seeded_harness(num_clients: usize, items_in_chest: u16) -> TestHarness {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-        // Pre-seed the chest via SegmentBuilder::storage_with_items.
-        let segment = SegmentBuilder::new()
-            .storage_with_items(cfg, ITEM_X, items_in_chest)
-            .build_for_world(&universe, world);
+        // Pre-seed the chest. `storage_with_items` writes
+        // `Stack::new(item, quantity)` even when quantity == 0,
+        // creating a pathological occupied-with-0-items slot. Use
+        // `.storage(...)` for the empty case.
+        let segment_builder = if items_in_chest == 0 {
+            SegmentBuilder::new().storage(100, cfg)
+        } else {
+            SegmentBuilder::new().storage_with_items(cfg, ITEM_X, items_in_chest)
+        };
+        let segment = segment_builder.build_for_world(&universe, world);
         let segment_id = universe.add_segment(world, segment).unwrap();
 
         let mut server = DedicatedServer::new(universe);
@@ -2379,9 +2385,12 @@ mod overlay_pr3 {
             // causes cross-client `request_id=0` broadcasts to bind
             // the wrong handle on this client's overlay.
             client.set_client_id(factory_protocol::ClientId(handle.0));
-            let client_segment = SegmentBuilder::new()
-                .storage_with_items(cfg, ITEM_X, items_in_chest)
-                .build_for_world(client.universe(), WORLD);
+            let client_seg_builder = if items_in_chest == 0 {
+                SegmentBuilder::new().storage(100, cfg)
+            } else {
+                SegmentBuilder::new().storage_with_items(cfg, ITEM_X, items_in_chest)
+            };
+            let client_segment = client_seg_builder.build_for_world(client.universe(), WORLD);
             client
                 .world_mut(WORLD)
                 .unwrap()
@@ -2403,7 +2412,7 @@ mod overlay_pr3 {
     /// client's render-overlay submission path, dispatch the
     /// resulting `SendMutationRequest` to the server, and return
     /// the assigned request_id alongside the predictions slice.
-    fn submit_predicted_pull(
+    pub(super) fn submit_predicted_pull(
         h: &mut TestHarness,
         client_index: usize,
         max_stacks: u32,
@@ -2442,7 +2451,7 @@ mod overlay_pr3 {
 
     /// Mark the harness's chest as observed on `client_index`. Required
     /// before the overlay can predict against the cached state.
-    fn observe_chest(h: &mut TestHarness, client_index: usize) {
+    pub(super) fn observe_chest(h: &mut TestHarness, client_index: usize) {
         let segment = h.segment_id;
         let (_, client) = &mut h.clients[client_index];
         client
@@ -2457,7 +2466,9 @@ mod overlay_pr3 {
     /// AppliedMutations from the same tick advance — running
     /// `force_tick` once per client would advance the server N
     /// times and deliver each apply only on its first tick).
-    fn tick_and_collect_all(h: &mut TestHarness) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
+    pub(super) fn tick_and_collect_all(
+        h: &mut TestHarness,
+    ) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
         let server_outputs = h.server.force_tick();
         let client_outputs = h.dispatch_server_outputs(&server_outputs);
         h.forward_client_acks(&client_outputs);
@@ -2465,7 +2476,7 @@ mod overlay_pr3 {
     }
 
     /// Convenience: filter `tick_and_collect_all` to one client.
-    fn outputs_for(
+    pub(super) fn outputs_for(
         all: &[(ClientHandle, Vec<ClientOutput>)],
         target: ClientHandle,
     ) -> Vec<ClientOutput> {
@@ -2838,6 +2849,523 @@ mod overlay_pr3 {
             h.clients[0].1.services().overlay().pending_count(),
             0,
             "snapshot resync must wipe overlay (predictions are stale against new universe)",
+        );
+    }
+}
+
+// =============================================================================
+// PR4: storage write ops overlay (set / take / move / split / push)
+//
+// Reuses PR3's harness via `super::overlay_pr3::*` (build_seeded_harness,
+// observe_chest, tick_and_collect_all, outputs_for). Each test exercises
+// one or more `MutationOp::Storage*` variants through the full overlay
+// pipeline and asserts predicted == authoritative + overlay drops.
+// =============================================================================
+
+mod overlay_pr4 {
+    use super::overlay_pr3::{
+        build_seeded_harness, observe_chest, outputs_for, tick_and_collect_all,
+    };
+    use super::*;
+    use factory_client::overlay::{
+        OpPrediction, PredictedStorageMoveStack, PredictedStoragePushStacks,
+        PredictedStorageSetSlot, PredictedStorageSplitStack, PredictedStorageTakeSlot,
+    };
+    use factory_core::logistics::Stack;
+    use factory_core::world::StorageIdRef;
+    use factory_types::{ItemType, WorldId};
+
+    const ITEM_X: ItemType = 7;
+    const ITEM_Y: ItemType = 8;
+    const WORLD: WorldId = WorldId(0);
+
+    /// Submit a single-op `request_segment` with `op` and dispatch
+    /// the resulting `SendMutationRequest` to the server. Returns
+    /// `(request_id, predictions)`.
+    fn submit_one_op(
+        h: &mut TestHarness,
+        client_index: usize,
+        op: MutationOp,
+    ) -> (u64, Vec<Option<OpPrediction>>) {
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[client_index];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(segment, vec![op])
+            .unwrap();
+        let request_id = ack.request_id;
+        let predictions = ack.predictions;
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        (request_id, predictions)
+    }
+
+    /// Helper: storage_id_ref for the harness's only chest.
+    fn chest_ref() -> StorageIdRef {
+        StorageIdRef::existing(StorageId::new(0), 0)
+    }
+
+    /// `set_slot` on an empty slot: predicted None, auth None, no
+    /// mismatch.
+    #[test]
+    fn set_slot_empty_target_round_trip() {
+        let mut h = build_seeded_harness(1, 0);
+        observe_chest(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSetSlot {
+                storage: chest_ref(),
+                index: 5,
+                stack: Stack::new(ITEM_X, 20),
+            },
+        );
+        assert!(matches!(
+            &predictions[0],
+            Some(OpPrediction::StorageSetSlot(
+                PredictedStorageSetSlot::Predicted(None)
+            )),
+        ));
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// `take_slot` on a populated slot: predicted Some(stack), auth
+    /// Some(stack), no mismatch.
+    #[test]
+    fn take_slot_populated_round_trip() {
+        let mut h = build_seeded_harness(1, 30);
+        observe_chest(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageTakeSlot {
+                storage: chest_ref(),
+                index: 0,
+            },
+        );
+        match &predictions[0] {
+            Some(OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Predicted(Some(s)))) => {
+                assert_eq!(s.item_type, ITEM_X);
+                assert_eq!(s.item_count, 30);
+            }
+            other => panic!("expected Predicted(Some(...)), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// `move_stack` swap of two different-typed slots: predicted
+    /// matches authoritative.
+    #[test]
+    fn move_stack_swap_round_trip() {
+        let mut h = build_seeded_harness(1, 40);
+        observe_chest(&mut h, 0);
+        // Pre-state: slot 0 = ITEM_X(40). Drop a different-type stack
+        // at slot 1 via the new queued path.
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSetSlot {
+                storage: chest_ref(),
+                index: 1,
+                stack: Stack::new(ITEM_Y, 10),
+            },
+        );
+        let _ = tick_and_collect_all(&mut h);
+        // Now move slot 0 → slot 1 — different-type swap.
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageMoveStack {
+                storage: chest_ref(),
+                from: 0,
+                to: 1,
+            },
+        );
+        // After swap: source (slot 0) holds the previously-at-target
+        // ITEM_Y(10).
+        match &predictions[0] {
+            Some(OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Predicted(Some(s)))) => {
+                assert_eq!(s.item_type, ITEM_Y);
+                assert_eq!(s.item_count, 10);
+            }
+            other => panic!("expected Predicted(Some(swap)), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// `split_stack` into an empty slot: no overflow.
+    #[test]
+    fn split_stack_to_empty_round_trip() {
+        let mut h = build_seeded_harness(1, 30);
+        observe_chest(&mut h, 0);
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSplitStack {
+                storage: chest_ref(),
+                from: 0,
+                count: 10,
+                to: 5,
+            },
+        );
+        assert!(matches!(
+            &predictions[0],
+            Some(OpPrediction::StorageSplitStack(
+                PredictedStorageSplitStack::Predicted(None)
+            )),
+        ));
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// `push_stacks` against an empty chest: no leftover.
+    #[test]
+    fn push_stacks_empty_target_round_trip() {
+        let mut h = build_seeded_harness(1, 0);
+        observe_chest(&mut h, 0);
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StoragePushStacks {
+                storage: chest_ref(),
+                stacks: vec![Stack::new(ITEM_X, 20), Stack::new(ITEM_Y, 30)],
+            },
+        );
+        match &predictions[0] {
+            Some(OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Predicted(left))) => {
+                assert!(left.is_empty(), "100-cap chest fits 20+30 easily");
+            }
+            other => panic!("expected Predicted(empty leftover), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// In-batch same-kind composition: a single `request_segment`
+    /// with two `set_slot` ops on the same slot. predictions[1]
+    /// sees the post-predictions[0] state (slot 0 holds ITEM_X
+    /// from op 0; op 1 swaps in ITEM_Y, so its displaced stack
+    /// is the ITEM_X put there by op 0). Wire order = apply order
+    /// for the consolidated storage_item_ops bin.
+    #[test]
+    fn in_batch_same_kind_composition_chains_correctly() {
+        let mut h = build_seeded_harness(1, 0);
+        observe_chest(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    // Op 0: place ITEM_X(20) at empty slot 0 → returns None.
+                    MutationOp::StorageSetSlot {
+                        storage: chest_ref(),
+                        index: 0,
+                        stack: Stack::new(ITEM_X, 20),
+                    },
+                    // Op 1: place ITEM_Y(15) at slot 0 (now holds ITEM_X)
+                    // → different-type swap → returns Some(ITEM_X(20)).
+                    MutationOp::StorageSetSlot {
+                        storage: chest_ref(),
+                        index: 0,
+                        stack: Stack::new(ITEM_Y, 15),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Validate predictions chain.
+        assert!(matches!(
+            &ack.predictions[0],
+            Some(OpPrediction::StorageSetSlot(
+                PredictedStorageSetSlot::Predicted(None)
+            )),
+        ));
+        match &ack.predictions[1] {
+            Some(OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Predicted(Some(s)))) => {
+                assert_eq!(s.item_type, ITEM_X);
+                assert_eq!(s.item_count, 20);
+            }
+            other => panic!("expected swap displacing ITEM_X(20), got {other:?}"),
+        }
+
+        // Forward to server, tick, ensure both ops match.
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        let mismatches: Vec<_> = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .collect();
+        if !mismatches.is_empty() {
+            eprintln!("mismatches: {:#?}", mismatches);
+        }
+        assert_eq!(
+            mismatches.len(),
+            0,
+            "both in-batch predictions should match authoritative",
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Mixed-kind in-batch ops apply in **wire order** within the
+    /// consolidated `storage_item_ops` bin (PR4 design). Submit
+    /// `[push, set_slot]` — server applies push first, then
+    /// set_slot. predictions[0] = empty leftover; predictions[1] =
+    /// the displaced ITEM_X(30) (different-type swap).
+    #[test]
+    fn in_batch_mixed_kinds_apply_in_wire_order() {
+        let mut h = build_seeded_harness(1, 0);
+        observe_chest(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    // Wire op 0: push 30 of ITEM_X.
+                    MutationOp::StoragePushStacks {
+                        storage: chest_ref(),
+                        stacks: vec![Stack::new(ITEM_X, 30)],
+                    },
+                    // Wire op 1: set slot 0 to ITEM_Y(5). After op 0,
+                    // slot 0 has ITEM_X(30) — different-type swap →
+                    // returns Some(ITEM_X(30)).
+                    MutationOp::StorageSetSlot {
+                        storage: chest_ref(),
+                        index: 0,
+                        stack: Stack::new(ITEM_Y, 5),
+                    },
+                ],
+            )
+            .unwrap();
+
+        // Predictions follow wire order via the consolidated
+        // `storage_item_ops` bin in `categorize_operations`.
+        assert!(matches!(
+            &ack.predictions[0],
+            Some(OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Predicted(left)))
+                if left.is_empty()
+        ));
+        match &ack.predictions[1] {
+            Some(OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Predicted(Some(s)))) => {
+                assert_eq!(s.item_type, ITEM_X);
+                assert_eq!(s.item_count, 30);
+            }
+            other => panic!("expected swap displacing ITEM_X(30), got {other:?}"),
+        }
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "wire-ordered predictions should match authoritative apply",
+        );
+    }
+
+    /// Two-client mismatch race: both clients predict a `take_slot`
+    /// from a chest with one stack. The first to apply gets the
+    /// stack; the second predicts wrong.
+    #[test]
+    fn two_clients_racing_take_slot_loser_emits_mismatch() {
+        let mut h = build_seeded_harness(2, 50);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        let (_, p_a) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageTakeSlot {
+                storage: chest_ref(),
+                index: 0,
+            },
+        );
+        let (_, p_b) = submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StorageTakeSlot {
+                storage: chest_ref(),
+                index: 0,
+            },
+        );
+        // Both predict Some(ITEM_X(50)).
+        for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
+            match pred {
+                Some(OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Predicted(Some(
+                    s,
+                )))) => {
+                    assert_eq!(s.item_count, 50, "client {label} should predict full take");
+                }
+                other => panic!("client {label}: expected Predicted(Some), got {other:?}"),
+            }
+        }
+
+        let handle_a = h.clients[0].0;
+        let handle_b = h.clients[1].0;
+        let all = tick_and_collect_all(&mut h);
+        let outputs_a = outputs_for(&all, handle_a);
+        let outputs_b = outputs_for(&all, handle_b);
+        let mismatches_a = outputs_a
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        let mismatches_b = outputs_b
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatches_a + mismatches_b,
+            1,
+            "exactly one client should see PendingResultMismatch (loser of apply-order race), got a={mismatches_a} b={mismatches_b}",
+        );
+    }
+
+    /// Determinism: a mixed workload of write ops + pulls across 2
+    /// clients leaves server + both clients with byte-identical
+    /// `state_hash`. PR3's overlay-active determinism test extended
+    /// to PR4's new ops.
+    #[test]
+    fn mixed_write_workload_state_hash_matches_across_participants() {
+        let mut h = build_seeded_harness(2, 60);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        // Client 0: set + push.
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSetSlot {
+                storage: chest_ref(),
+                index: 5,
+                stack: Stack::new(ITEM_Y, 12),
+            },
+        );
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StoragePushStacks {
+                storage: chest_ref(),
+                stacks: vec![Stack::new(ITEM_X, 10)],
+            },
+        );
+        // Client 1: take + move.
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StorageTakeSlot {
+                storage: chest_ref(),
+                index: 0,
+            },
+        );
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StorageMoveStack {
+                storage: chest_ref(),
+                from: 5,
+                to: 6,
+            },
+        );
+
+        for _ in 0..3 {
+            let server_outputs = h.server.force_tick();
+            let client_outputs = h.dispatch_server_outputs(&server_outputs);
+            h.forward_client_acks(&client_outputs);
+        }
+
+        let server_hash = h.server.universe().state_hash();
+        let a_hash = h.clients[0].1.universe().state_hash();
+        let b_hash = h.clients[1].1.universe().state_hash();
+        assert_eq!(
+            a_hash, server_hash,
+            "client A must hash identically to server (overlay must be sim-invisible)"
+        );
+        assert_eq!(
+            b_hash, server_hash,
+            "client B must hash identically to server"
         );
     }
 }

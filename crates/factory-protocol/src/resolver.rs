@@ -176,7 +176,12 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::DisconnectFluidOutput { factory, .. } => push_factory(factory, out),
             MutationOp::RemoveStorage { storage, .. }
             | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-            | MutationOp::StoragePull { storage, .. } => push_storage(storage, out),
+            | MutationOp::StoragePull { storage, .. }
+            | MutationOp::StorageSetSlot { storage, .. }
+            | MutationOp::StorageTakeSlot { storage, .. }
+            | MutationOp::StorageMoveStack { storage, .. }
+            | MutationOp::StorageSplitStack { storage, .. }
+            | MutationOp::StoragePushStacks { storage, .. } => push_storage(storage, out),
             MutationOp::RemoveRouter { router, .. } => push_router(router, out),
             MutationOp::RemoveStation { station, .. }
             | MutationOp::SetStationSlotItemType { station, .. }
@@ -276,7 +281,12 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::DisconnectFluidOutput { factory, .. } => is_cb_factory(factory),
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::StoragePull { storage, .. } => is_cb_storage(storage),
+        | MutationOp::StoragePull { storage, .. }
+        | MutationOp::StorageSetSlot { storage, .. }
+        | MutationOp::StorageTakeSlot { storage, .. }
+        | MutationOp::StorageMoveStack { storage, .. }
+        | MutationOp::StorageSplitStack { storage, .. }
+        | MutationOp::StoragePushStacks { storage, .. } => is_cb_storage(storage),
         MutationOp::RemoveRouter { router, .. } => is_cb_router(router),
         MutationOp::RemoveStation { station, .. }
         | MutationOp::SetStationSlotItemType { station, .. }
@@ -413,7 +423,12 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         }
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::StoragePull { storage, .. } => {
+        | MutationOp::StoragePull { storage, .. }
+        | MutationOp::StorageSetSlot { storage, .. }
+        | MutationOp::StorageTakeSlot { storage, .. }
+        | MutationOp::StorageMoveStack { storage, .. }
+        | MutationOp::StorageSplitStack { storage, .. }
+        | MutationOp::StoragePushStacks { storage, .. } => {
             rewrite_ref!(
                 storage,
                 WireRefKind::Storage,

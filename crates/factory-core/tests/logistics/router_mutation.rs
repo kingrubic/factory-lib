@@ -950,18 +950,19 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
         assert_eq!(total, 3, "all 3 items should have arrived");
     }
 
-    // Now refill source and reassign rr_dest_0's belt from RR → Priority
+    // Now refill source and reassign rr_dest_0's belt from RR → Priority.
+    // PR4 dropped the immediate storage_push_stacks; use the queued
+    // builder via Deref + commit_default (uses an unlimited slot-limit
+    // registry, fine for this test's defaults).
     {
-        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         let mut mutation = segment.begin_mutation();
         mutation.storage_push_stacks(
             factory_types::StorageId::new(0),
-            &[
+            vec![
                 Stack::new(ITEM_A, 1),
                 Stack::new(ITEM_B, 1),
                 Stack::new(ITEM_C, 1),
             ],
-            &registry,
         );
         mutation.commit_default().unwrap();
     }

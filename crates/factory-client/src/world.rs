@@ -551,59 +551,10 @@ impl<'a> ClientWorldMut<'a> {
     // Storage mutations.
     // -------------------------------------------------------------------------
 
-    pub fn storage_set_slot(
-        &mut self,
-        storage: StorageRef,
-        index: usize,
-        stack: Stack,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let result = self.core.storage_set_slot(storage, index, stack);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn storage_take_slot(
-        &mut self,
-        storage: StorageRef,
-        index: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let result = self.core.storage_take_slot(storage, index);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn storage_move_stack(
-        &mut self,
-        storage: StorageRef,
-        from: usize,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let result = self.core.storage_move_stack(storage, from, to);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn storage_split_stack(
-        &mut self,
-        storage: StorageRef,
-        from: usize,
-        count: u16,
-        to: usize,
-    ) -> Result<Option<Stack>, SegmentEntityError> {
-        let result = self.core.storage_split_stack(storage, from, count, to);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn storage_push_stacks(
-        &mut self,
-        storage: StorageRef,
-        stacks: &[Stack],
-    ) -> Result<Vec<Stack>, SegmentEntityError> {
-        let result = self.core.storage_push_stacks(storage, stacks);
-        self.flush_dirty(storage.segment);
-        result
-    }
+    // The 5 storage write op shims (set_slot, take_slot, move_stack,
+    // split_stack, push_stacks) were removed in PR4 — callers route
+    // through `request_segment` (overlay-tracked, with predictions)
+    // or `commit_segment_batch` (in-process, owned batch).
 
     pub fn set_storage_mode(
         &mut self,

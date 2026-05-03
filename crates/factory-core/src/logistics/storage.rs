@@ -30,6 +30,11 @@ pub struct ObservedStorageState {
     pub capacity: u32,
     pub mode: StorageMode,
     pub occupied_count: u32,
+    /// Sum of `item_count` across every occupied slot. Carried so
+    /// [`Storage::from_observed_state`] can reconstruct a Storage
+    /// without re-summing the slots — the overlay's prediction path
+    /// rebuilds Storage instances frequently.
+    pub total_item_count: u32,
     /// Full slot array indexed by position. Length equals capacity.
     pub slots: Vec<Option<Stack>>,
     /// Index of the next slot that would be drained (`None` if empty).
@@ -51,6 +56,7 @@ impl Default for ObservedStorageState {
             capacity: 0,
             mode: StorageMode::default(),
             occupied_count: 0,
+            total_item_count: 0,
             slots: Vec::new(),
             next_drain: None,
             next_fill: None,
@@ -318,10 +324,63 @@ impl Storage {
             capacity: self.capacity,
             mode: self.mode,
             occupied_count: self.occupied_count,
+            total_item_count: self.total_item_count,
             slots: self.slots.clone(),
             next_drain: self.next_drain_index(),
             next_fill: self.next_fill_index(),
             slot_limit_config_id: self.slot_limit_config_id,
+        }
+    }
+
+    /// Reconstruct a `Storage` from a snapshot taken via
+    /// [`Self::observe`]. Used by the render-overlay's prediction
+    /// path so all six storage ops (pull + the 5 write ops) share
+    /// one apply path: the overlay constructs a temp Storage, runs
+    /// the existing `Storage::*` method, captures the result, then
+    /// drops the temp. Storage methods stay the single source of
+    /// truth for arithmetic — overlay can never drift from sim
+    /// apply because they call the same code.
+    ///
+    /// **Defaults reflect overlay-side use, not a general-purpose
+    /// re-construction**: `output_stack_size_override` is `None`
+    /// (overlay never reads it; the cached observed state doesn't
+    /// carry it either) and `became_*` flags are `false` (sim-side
+    /// wake bookkeeping the overlay doesn't drive). A future
+    /// non-overlay caller that needs those would extend
+    /// [`ObservedStorageState`] and pass them through.
+    ///
+    /// **Cursor reconstruction**: `fill_cursor` and `drain_cursor`
+    /// are set from `next_fill` / `next_drain` (defaulting to 0
+    /// when the storage is full / empty). For FIFO mode, this is
+    /// functionally equivalent to the original raw cursor — the
+    /// next pull/push from a reconstructed Storage finds the same
+    /// slot as the original would have. For LIFO mode, cursors are
+    /// unused at apply time. The
+    /// `from_observed_state_round_trip_preserves_observation`
+    /// test below confirms `s.observe() ==
+    /// from_observed_state(&s.observe()).observe()` for a
+    /// sampling of states reachable by sim ops.
+    pub fn from_observed_state(observed: &ObservedStorageState) -> Self {
+        let cap = observed.capacity;
+        let drain_cursor = observed.next_drain.unwrap_or(0);
+        let fill_cursor = observed.next_fill.unwrap_or(0);
+        // The reconstructed slots vec must equal `capacity` in length;
+        // observed.slots is built that way by `observe`, but defend
+        // against a malformed input by clipping/padding.
+        let mut slots = observed.slots.clone();
+        slots.resize(cap as usize, None);
+        Self {
+            capacity: cap,
+            slots,
+            occupied_count: observed.occupied_count,
+            total_item_count: observed.total_item_count,
+            fill_cursor,
+            drain_cursor,
+            slot_limit_config_id: observed.slot_limit_config_id,
+            mode: observed.mode,
+            output_stack_size_override: None,
+            became_non_empty: false,
+            became_non_full: false,
         }
     }
 
@@ -1934,5 +1993,109 @@ mod tests {
         assert_eq!(leftover, 20);
         // Slot 0 was topped up to 100.
         assert_eq!(storage.total_item_count(), 80 + 20 + 100);
+    }
+
+    // =========================================================================
+    // from_observed_state round-trip
+    //
+    // Sample storages reachable by sequences of sim ops (push / pull /
+    // set_slot / move / split / take), then verify
+    // `s.observe() == Storage::from_observed_state(&s.observe()).observe()`.
+    // The load-bearing safety net for PR4's overlay strategy: temp-Storage
+    // construction in the value resolver MUST round-trip through observe
+    // or predicted state will diverge from authoritative apply.
+    // =========================================================================
+
+    /// Drive `storage` through a deterministic sequence of mixed ops
+    /// to produce a non-trivial state reachable from sim. Each op
+    /// uses `config_a` as the slot-limit config for the items
+    /// involved; the caller owns the post-driver Storage for the
+    /// round-trip assertion.
+    fn drive_storage_for_roundtrip(storage: &mut Storage, config_a: &SlotLimitConfig) {
+        // Push some items, pull some out, set a slot, move/split a stack.
+        storage.push(1, 30, config_a);
+        storage.push(2, 40, config_a);
+        storage.push(1, 25, config_a);
+        let _ = storage.pull(1, 20);
+        let _ = storage.set_slot(0, s(3, 15), config_a);
+        let _ = storage.move_stack(1, 5, config_a);
+        let _ = storage.split_stack(2, 10, 6, config_a);
+        let _ = storage.take_slot(3);
+    }
+
+    fn assert_observe_roundtrips(storage: &Storage) {
+        let storage_id = StorageId::new(7);
+        let observed = storage.observe(storage_id);
+        let reconstructed = Storage::from_observed_state(&observed);
+        let observed2 = reconstructed.observe(storage_id);
+        assert_eq!(
+            observed, observed2,
+            "Storage::from_observed_state(&s.observe()).observe() != s.observe(); \
+             cursor reconstruction or field plumbing broke"
+        );
+    }
+
+    #[test]
+    fn from_observed_state_roundtrips_empty_fifo() {
+        let cfg = cfg(64);
+        let storage = Storage::new(20, SlotLimitConfigId(0));
+        assert_observe_roundtrips(&storage);
+        let _ = cfg;
+    }
+
+    #[test]
+    fn from_observed_state_roundtrips_full_fifo() {
+        let cfg64 = cfg(64);
+        let mut storage = Storage::new(5, SlotLimitConfigId(0));
+        // Fill every slot.
+        for _ in 0..5 {
+            storage.push(1, 64, &cfg64);
+        }
+        assert_observe_roundtrips(&storage);
+    }
+
+    #[test]
+    fn from_observed_state_roundtrips_partial_fifo() {
+        let cfg64 = cfg(64);
+        let mut storage = Storage::new(20, SlotLimitConfigId(0));
+        drive_storage_for_roundtrip(&mut storage, &cfg64);
+        assert_observe_roundtrips(&storage);
+    }
+
+    #[test]
+    fn from_observed_state_roundtrips_lifo() {
+        let cfg64 = cfg(64);
+        let mut storage = Storage::new(20, SlotLimitConfigId(0));
+        storage.set_mode(StorageMode::Lifo);
+        drive_storage_for_roundtrip(&mut storage, &cfg64);
+        assert_observe_roundtrips(&storage);
+    }
+
+    /// After reconstruction, the same op sequence on the reconstructed
+    /// Storage must produce the same observed state as on the original.
+    /// Confirms not just one-shot round-trip but op-evolution
+    /// equivalence — the load-bearing property the overlay relies on.
+    #[test]
+    fn from_observed_state_op_evolution_equivalence() {
+        let cfg64 = cfg(64);
+        let mut original = Storage::new(20, SlotLimitConfigId(0));
+        drive_storage_for_roundtrip(&mut original, &cfg64);
+        let storage_id = StorageId::new(0);
+        let observed = original.observe(storage_id);
+        let mut reconstructed = Storage::from_observed_state(&observed);
+        // Run another sequence of ops on both.
+        let _ = original.pull(2, 30);
+        let _ = original.push(2, 50, &cfg64);
+        let _ = original.set_slot(7, s(1, 20), &cfg64);
+
+        let _ = reconstructed.pull(2, 30);
+        let _ = reconstructed.push(2, 50, &cfg64);
+        let _ = reconstructed.set_slot(7, s(1, 20), &cfg64);
+
+        assert_eq!(
+            original.observe(storage_id),
+            reconstructed.observe(storage_id),
+            "post-op observed state must match between original and reconstructed",
+        );
     }
 }

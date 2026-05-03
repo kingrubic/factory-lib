@@ -1398,8 +1398,7 @@ pub fn reconcile_overlay_with_applied(
     applied: &AppliedMutation,
     outputs: &mut Vec<ClientOutput>,
 ) {
-    use crate::overlay::{OpPrediction, RequestKey};
-    use factory_protocol::mutation::OpResult;
+    use crate::overlay::RequestKey;
 
     let request_id = applied.request_id;
     // Cross-client `request_id` collision guard: each client's
@@ -1455,33 +1454,6 @@ pub fn reconcile_overlay_with_applied(
         };
         let auth_slot = applied.op_results.get(op_index).cloned().flatten();
         match (predicted, auth_slot) {
-            (OpPrediction::StoragePull(pred), Some(OpResult::StoragePull(auth))) => {
-                let pred_match = match &pred {
-                    crate::overlay::PredictedStoragePull::Predicted(stacks) => stacks == &auth,
-                    crate::overlay::PredictedStoragePull::Unobserved => false,
-                };
-                if !pred_match {
-                    outputs.push(ClientOutput::PendingResultMismatch {
-                        request_id,
-                        op_index: op_index as u32,
-                        predicted: OpPrediction::StoragePull(pred),
-                        authoritative: OpResult::StoragePull(auth),
-                    });
-                }
-            }
-            (predicted, Some(authoritative)) => {
-                // Cross-variant pairing — overlay tracked one kind,
-                // authoritative is another. Means the wire op
-                // changed shape mid-flight (impossible without a
-                // bug); surface as a mismatch so the desync is
-                // visible.
-                outputs.push(ClientOutput::PendingResultMismatch {
-                    request_id,
-                    op_index: op_index as u32,
-                    predicted,
-                    authoritative,
-                });
-            }
             (predicted, None) => {
                 // Overlay tracked this op but the apply pipeline
                 // didn't emit an OpResult. The predicted variants
@@ -1494,7 +1466,65 @@ pub fn reconcile_overlay_with_applied(
                 );
                 let _ = predicted;
             }
+            (predicted, Some(authoritative)) => {
+                let pred_match = pair_matches(&predicted, &authoritative);
+                if !pred_match {
+                    outputs.push(ClientOutput::PendingResultMismatch {
+                        request_id,
+                        op_index: op_index as u32,
+                        predicted,
+                        authoritative,
+                    });
+                }
+            }
         }
+    }
+}
+
+/// Structural equality between an `OpPrediction` variant and the
+/// authoritative `OpResult`. `Unobserved` predictions never match
+/// (the request still ships, the prediction was just absent
+/// locally). Cross-variant pairings (overlay tracked SetSlot,
+/// authoritative is TakeSlot) are also treated as mismatch — that
+/// shape change shouldn't happen, but if it does we want it visible.
+fn pair_matches(
+    predicted: &crate::overlay::OpPrediction,
+    authoritative: &factory_protocol::mutation::OpResult,
+) -> bool {
+    use crate::overlay::{
+        OpPrediction, PredictedStorageMoveStack, PredictedStoragePull, PredictedStoragePushStacks,
+        PredictedStorageSetSlot, PredictedStorageSplitStack, PredictedStorageTakeSlot,
+    };
+    use factory_protocol::mutation::OpResult;
+    match (predicted, authoritative) {
+        (OpPrediction::StoragePull(p), OpResult::StoragePull(a)) => match p {
+            PredictedStoragePull::Predicted(s) => s == a,
+            PredictedStoragePull::Unobserved => false,
+        },
+        (OpPrediction::StorageSetSlot(p), OpResult::StorageSetSlot(a)) => match p {
+            PredictedStorageSetSlot::Predicted(s) => s == a,
+            PredictedStorageSetSlot::Unobserved => false,
+        },
+        (OpPrediction::StorageTakeSlot(p), OpResult::StorageTakeSlot(a)) => match p {
+            PredictedStorageTakeSlot::Predicted(s) => s == a,
+            PredictedStorageTakeSlot::Unobserved => false,
+        },
+        (OpPrediction::StorageMoveStack(p), OpResult::StorageMoveStack(a)) => match p {
+            PredictedStorageMoveStack::Predicted(s) => s == a,
+            PredictedStorageMoveStack::Unobserved => false,
+        },
+        (OpPrediction::StorageSplitStack(p), OpResult::StorageSplitStack(a)) => match p {
+            PredictedStorageSplitStack::Predicted(s) => s == a,
+            PredictedStorageSplitStack::Unobserved => false,
+        },
+        (OpPrediction::StoragePushStacks(p), OpResult::StoragePushStacks(a)) => match p {
+            PredictedStoragePushStacks::Predicted(s) => s == a,
+            PredictedStoragePushStacks::Unobserved => false,
+        },
+        // Cross-variant pairing: predicted one kind, authoritative
+        // is another. Treat as mismatch so the shape change is
+        // visible (this should be impossible without a bug).
+        _ => false,
     }
 }
 

@@ -12,7 +12,7 @@
 //! `ref_validation.rs`).
 
 use crate::drone::SlotMode;
-use crate::logistics::RouterPortSlot;
+use crate::logistics::{RouterPortSlot, Stack};
 use crate::production::Recipe;
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, DroneCountChange,
@@ -261,6 +261,49 @@ pub enum MutationOp {
         max_stacks: u32,
         stack_size: u16,
     },
+    /// Set a stack at a specific slot in a storage. Maps to
+    /// `SegmentMutationBatch::storage_set_slot`. Same-type merges,
+    /// different-type swaps, empty-slot fills. Returns the displaced
+    /// or merge-overflow stack via `OpResult::StorageSetSlot`.
+    StorageSetSlot {
+        storage: StorageIdRef,
+        index: u32,
+        stack: Stack,
+    },
+    /// Take the stack at a specific slot in a storage. Maps to
+    /// `SegmentMutationBatch::storage_take_slot`. Returns the taken
+    /// stack (or `None`) via `OpResult::StorageTakeSlot`.
+    StorageTakeSlot { storage: StorageIdRef, index: u32 },
+    /// Move the stack at one slot to another within a storage. Maps
+    /// to `SegmentMutationBatch::storage_move_stack`. Same-type
+    /// merges (overflow stays at source); different-type swaps;
+    /// empty target moves the stack. Returns whatever remains at the
+    /// source slot via `OpResult::StorageMoveStack`.
+    StorageMoveStack {
+        storage: StorageIdRef,
+        from: u32,
+        to: u32,
+    },
+    /// Split `count` items from one slot into another within a
+    /// storage. Maps to `SegmentMutationBatch::storage_split_stack`.
+    /// Empty target receives the split; same-type target merges
+    /// (with overflow); different-type target rejects (no-op).
+    /// Returns the merge-overflow stack via
+    /// `OpResult::StorageSplitStack`.
+    StorageSplitStack {
+        storage: StorageIdRef,
+        from: u32,
+        count: u16,
+        to: u32,
+    },
+    /// Push multiple stacks into a storage. Maps to
+    /// `SegmentMutationBatch::storage_push_stacks`. Returns the
+    /// leftover stacks that didn't fit via
+    /// `OpResult::StoragePushStacks`.
+    StoragePushStacks {
+        storage: StorageIdRef,
+        stacks: Vec<Stack>,
+    },
 }
 
 // =============================================================================
@@ -497,6 +540,30 @@ pub fn apply_ops_to_batch(
             } => {
                 m.storage_pull(*storage, *max_stacks, *stack_size);
             }
+            MutationOp::StorageSetSlot {
+                storage,
+                index,
+                stack,
+            } => {
+                m.storage_set_slot(*storage, *index, *stack);
+            }
+            MutationOp::StorageTakeSlot { storage, index } => {
+                m.storage_take_slot(*storage, *index);
+            }
+            MutationOp::StorageMoveStack { storage, from, to } => {
+                m.storage_move_stack(*storage, *from, *to);
+            }
+            MutationOp::StorageSplitStack {
+                storage,
+                from,
+                count,
+                to,
+            } => {
+                m.storage_split_stack(*storage, *from, *count, *to);
+            }
+            MutationOp::StoragePushStacks { storage, stacks } => {
+                m.storage_push_stacks(*storage, stacks.clone());
+            }
         }
     }
 }
@@ -721,7 +788,12 @@ fn validate_op_at_index(
         }
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::StoragePull { storage, .. } => {
+        | MutationOp::StoragePull { storage, .. }
+        | MutationOp::StorageSetSlot { storage, .. }
+        | MutationOp::StorageTakeSlot { storage, .. }
+        | MutationOp::StorageMoveStack { storage, .. }
+        | MutationOp::StorageSplitStack { storage, .. }
+        | MutationOp::StoragePushStacks { storage, .. } => {
             if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
                 universe.validate_storage_ref(r, *generation).map_err(|e| {
@@ -1098,7 +1170,12 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::SetStationSlotLimitConfigId { .. }
         | MutationOp::SetStorageSlotLimitConfigId { .. }
         | MutationOp::SetStationDroneCount { .. }
-        | MutationOp::StoragePull { .. } => Ok(()),
+        | MutationOp::StoragePull { .. }
+        | MutationOp::StorageSetSlot { .. }
+        | MutationOp::StorageTakeSlot { .. }
+        | MutationOp::StorageMoveStack { .. }
+        | MutationOp::StorageSplitStack { .. }
+        | MutationOp::StoragePushStacks { .. } => Ok(()),
     }
 }
 
@@ -1356,7 +1433,12 @@ mod cascade_remap_tests {
                 | MutationOp::SetStationSlotLimitConfigId { .. }
                 | MutationOp::SetStorageSlotLimitConfigId { .. }
                 | MutationOp::SetStationDroneCount { .. }
-                | MutationOp::StoragePull { .. } => "no-pending-belt-or-tank",
+                | MutationOp::StoragePull { .. }
+                | MutationOp::StorageSetSlot { .. }
+                | MutationOp::StorageTakeSlot { .. }
+                | MutationOp::StorageMoveStack { .. }
+                | MutationOp::StorageSplitStack { .. }
+                | MutationOp::StoragePushStacks { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -2073,14 +2155,17 @@ mod cascade_remap_tests {
             .unwrap()
             .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
-        // Seed with 50 of ITEM_X via a separate immediate push; we only
-        // queue the storage_pull through the wire path.
-        universe
-            .storage_push_stacks(
-                factory_types::StorageRef::new(seg_id, storage_id),
-                &[Stack::new(ITEM_X, 50)],
-            )
-            .unwrap();
+        // Seed with 50 of ITEM_X via a separate queued push; PR4
+        // dropped the immediate Universe::storage_push_stacks shim.
+        {
+            use crate::world::mutation::SegmentMutationBatch;
+            let mut seed = SegmentMutationBatch::new();
+            seed.storage_push_stacks(storage_id, vec![Stack::new(ITEM_X, 50)]);
+            universe
+                .commit_segment_batch(seg_id, seed)
+                .unwrap()
+                .unwrap();
+        }
 
         let ops = vec![MutationOp::StoragePull {
             storage: StorageIdRef::existing(storage_id, gen_),
@@ -2184,6 +2269,215 @@ mod cascade_remap_tests {
                 );
             }
             other => panic!("expected StaleRef, got {:?}", other),
+        }
+    }
+
+    /// All 5 PR4 storage write op variants round-trip through
+    /// `apply_ops_to_batch` to their queued builder methods, land
+    /// in `CommitResult.op_results` with the right `OpResult`
+    /// variant, and produce the right segment-state mutations.
+    /// Validates the executor + apply pipeline for SetSlot, TakeSlot,
+    /// MoveStack, SplitStack, PushStacks in one go (per-op surface
+    /// is otherwise covered by integration tests in
+    /// `client_server_integration.rs::overlay_pr4`).
+    #[test]
+    fn wire_storage_write_ops_round_trip_emit_op_results() {
+        use crate::logistics::{SlotLimitConfig, Stack};
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::mutation::OpResult;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        const ITEM_X: factory_types::ItemType = 7;
+        const ITEM_Y: factory_types::ItemType = 8;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+        let added = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(20, cfg));
+            })
+            .unwrap()
+            .unwrap();
+        let (storage_id, gen_) = added.added_storages[0].unwrap();
+        let storage_ref = StorageIdRef::existing(storage_id, gen_);
+
+        // PushStacks: seed with two same-type stacks. Predicted
+        // OpResult: empty leftover (capacity is 20 slots).
+        let push_ops = vec![MutationOp::StoragePushStacks {
+            storage: storage_ref,
+            stacks: vec![Stack::new(ITEM_X, 30), Stack::new(ITEM_Y, 20)],
+        }];
+        let push_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &push_ops))
+            .unwrap()
+            .unwrap();
+        match &push_commit.op_results[0] {
+            Some(OpResult::StoragePushStacks(leftover)) => {
+                assert!(leftover.is_empty(), "20 slots × ≥30 cap can fit 30+20");
+            }
+            other => panic!("expected StoragePushStacks, got {other:?}"),
+        }
+
+        // SetSlot: place a same-type stack at slot 0 — should overflow
+        // back since limit is unlimited (no overflow). Set a different
+        // type at slot 5 — should return None (empty slot).
+        let set_ops = vec![MutationOp::StorageSetSlot {
+            storage: storage_ref,
+            index: 5,
+            stack: Stack::new(ITEM_Y, 10),
+        }];
+        let set_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &set_ops))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            set_commit.op_results[0],
+            Some(OpResult::StorageSetSlot(None)),
+        ));
+
+        // TakeSlot: take what we just put at slot 5.
+        let take_ops = vec![MutationOp::StorageTakeSlot {
+            storage: storage_ref,
+            index: 5,
+        }];
+        let take_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &take_ops))
+            .unwrap()
+            .unwrap();
+        match &take_commit.op_results[0] {
+            Some(OpResult::StorageTakeSlot(Some(stack))) => {
+                assert_eq!(stack.item_type, ITEM_Y);
+                assert_eq!(stack.item_count, 10);
+            }
+            other => panic!("expected TakeSlot Some, got {other:?}"),
+        }
+
+        // MoveStack: slot 0 holds ITEM_X(30), slot 1 is empty (we
+        // just took slot 5; slot 1 was filled by the seed push). Move
+        // slot 0 → slot 1 — actually slot 1 is occupied by the
+        // seed push of ITEM_Y(20), so this is a different-type swap.
+        let move_ops = vec![MutationOp::StorageMoveStack {
+            storage: storage_ref,
+            from: 0,
+            to: 1,
+        }];
+        let move_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &move_ops))
+            .unwrap()
+            .unwrap();
+        match &move_commit.op_results[0] {
+            Some(OpResult::StorageMoveStack(Some(stack))) => {
+                // Swap: source ends up holding what was at to.
+                assert_eq!(stack.item_type, ITEM_Y);
+            }
+            other => panic!("expected MoveStack Some(swap), got {other:?}"),
+        }
+
+        // SplitStack: slot 1 now holds ITEM_X(30) (post-swap). Split
+        // 5 items into empty slot 7. Should succeed with no overflow.
+        let split_ops = vec![MutationOp::StorageSplitStack {
+            storage: storage_ref,
+            from: 1,
+            count: 5,
+            to: 7,
+        }];
+        let split_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &split_ops))
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            split_commit.op_results[0],
+            Some(OpResult::StorageSplitStack(None)),
+        ));
+    }
+
+    /// Stale `StorageIdRef::External` generation on each of the 5
+    /// PR4 storage write ops surfaces through `validate_op_at_index`
+    /// (proves the new variants are in the storage-ref validation
+    /// arm). One representative per variant; full apply-time error
+    /// matrix is covered by integration tests.
+    #[test]
+    fn wire_storage_write_ops_stale_ref_validates() {
+        use crate::logistics::{SlotLimitConfig, Stack};
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+        // Add → remove → re-add to bump the generation.
+        let storage_id = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(10, cfg));
+            })
+            .unwrap()
+            .unwrap()
+            .added_storages[0]
+            .unwrap()
+            .0;
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.remove_storage(storage_id);
+            })
+            .unwrap()
+            .unwrap();
+        let _reused = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(10, cfg));
+            })
+            .unwrap()
+            .unwrap();
+        let stale = StorageIdRef::existing(storage_id, 0);
+        let cases: Vec<MutationOp> = vec![
+            MutationOp::StorageSetSlot {
+                storage: stale,
+                index: 0,
+                stack: Stack::new(1, 1),
+            },
+            MutationOp::StorageTakeSlot {
+                storage: stale,
+                index: 0,
+            },
+            MutationOp::StorageMoveStack {
+                storage: stale,
+                from: 0,
+                to: 1,
+            },
+            MutationOp::StorageSplitStack {
+                storage: stale,
+                from: 0,
+                count: 1,
+                to: 1,
+            },
+            MutationOp::StoragePushStacks {
+                storage: stale,
+                stacks: vec![Stack::new(1, 1)],
+            },
+        ];
+        for op in &cases {
+            let failures =
+                universe.collect_wire_validation_failures(seg_id, std::slice::from_ref(op));
+            assert_eq!(
+                failures.len(),
+                1,
+                "stale storage gen on {op:?} must be caught",
+            );
+            match &failures[0] {
+                WireValidationError::StaleRef { kind, .. } => {
+                    assert_eq!(*kind, WireRefKind::Storage);
+                }
+                other => panic!("expected StaleRef, got {other:?}"),
+            }
         }
     }
 }

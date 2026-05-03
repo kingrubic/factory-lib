@@ -2155,6 +2155,50 @@ pub(crate) enum PendingOperation {
         max_stacks: u32,
         stack_size: u16,
     },
+    /// Set or merge a stack at a specific slot index in storage.
+    /// Returns the displaced stack (different-type swap) or
+    /// overflow stack (same-type merge past stack limit) via
+    /// `OpResult::StorageSetSlot`. PR4 — see PR3's `StoragePull`
+    /// for the queued + overlayed pattern.
+    StorageSetSlot {
+        storage: BuilderStorageRef,
+        index: u32,
+        stack: Stack,
+    },
+    /// Remove and return the stack at a specific slot index.
+    /// Returns the taken stack (or `None` if the slot was empty)
+    /// via `OpResult::StorageTakeSlot`.
+    StorageTakeSlot {
+        storage: BuilderStorageRef,
+        index: u32,
+    },
+    /// Move the stack from one slot to another within a storage.
+    /// Same-type merges with overflow staying at source;
+    /// different-type swaps; empty target is a plain move.
+    /// Returns `OpResult::StorageMoveStack` with the stack
+    /// remaining at the source slot post-operation.
+    StorageMoveStack {
+        storage: BuilderStorageRef,
+        from: u32,
+        to: u32,
+    },
+    /// Split `count` items from one slot into another. Empty
+    /// target receives the split; same-type target merges (with
+    /// overflow); different-type target rejects (no-op).
+    /// Returns `OpResult::StorageSplitStack` with the merge-overflow
+    /// stack (or `None` on success / no-op).
+    StorageSplitStack {
+        storage: BuilderStorageRef,
+        from: u32,
+        count: u16,
+        to: u32,
+    },
+    /// Push multiple stacks into storage. Returns the leftover
+    /// stacks that didn't fit via `OpResult::StoragePushStacks`.
+    StoragePushStacks {
+        storage: BuilderStorageRef,
+        stacks: Vec<Stack>,
+    },
 }
 
 /// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
@@ -2319,51 +2363,13 @@ impl<'a> SegmentMutation<'a> {
 
     // =========================================================================
     // Immediate Storage Operations (not queued — execute directly)
+    //
+    // The 5 storage write ops (set_slot, take_slot, move_stack, split_stack,
+    // push_stacks) were queued in PR4 and removed from this surface — wire
+    // and in-process callers route through `SegmentMutationBatch::storage_*`
+    // builders instead. Only `set_storage_mode` remains immediate (no
+    // overlay layer; PR4 didn't ship a queued variant for it).
     // =========================================================================
-
-    /// Places a stack at a specific slot index, returning any displaced or overflow stack.
-    ///
-    /// Same-type merges up to stack limit; different-type swaps; appends to empty slots.
-    /// Handles transition flags for wake propagation on the next tick.
-    pub fn storage_set_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-        stack: Stack,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let was_full = storage.is_full();
-        let result = storage.set_slot(index, stack, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Removes and returns the stack at a specific slot index.
-    ///
-    /// Handles transition flags for wake propagation on the next tick.
-    pub fn storage_take_slot(
-        &mut self,
-        storage_id: StorageId,
-        index: usize,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let was_full = storage.is_full();
-        let result = storage.take_slot(index);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
 
     /// Sets the extraction mode (FIFO or LIFO) for a storage.
     pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
@@ -2371,61 +2377,6 @@ impl<'a> SegmentMutation<'a> {
         storage.set_mode(mode);
         self.segment.mark_storage_dirty(storage_id);
         Some(())
-    }
-
-    /// Moves a stack from one slot to another within a storage.
-    ///
-    /// Same-type merges (overflow stays at source), different-type swaps, moves to empty.
-    pub fn storage_move_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_full = storage.is_full();
-        let result = storage.move_stack(from, to, config);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Splits items from one slot into another within a storage.
-    pub fn storage_split_stack(
-        &mut self,
-        storage_id: StorageId,
-        from: usize,
-        count: u16,
-        to: usize,
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Option<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let result = storage.split_stack(from, count, to, config);
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Pushes multiple stacks into storage. Returns any stacks that could not fit.
-    pub fn storage_push_stacks(
-        &mut self,
-        storage_id: StorageId,
-        stacks: &[Stack],
-        registry: &SlotLimitConfigRegistry,
-    ) -> Option<Vec<Stack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let config = registry.get(storage.slot_limit_config_id());
-        let was_empty = storage.is_empty();
-        let result = storage.push_stacks(stacks, config);
-        if was_empty && !storage.is_empty() {
-            storage.set_became_non_empty();
-        }
-        self.segment.mark_storage_dirty(storage_id);
-        Some(result)
     }
 
     // =========================================================================
@@ -3105,12 +3056,19 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // Storage pulls. Same dep_failed → resolve + is_valid silent-skip
-        // shape as the slot ops above. The pulled stacks land in
-        // `result.op_results[op_index]` so wire callers receive them via
-        // `AppliedMutation.op_results` after the protocol layer's re-key.
-        for (op_index, storage_ref, max_stacks, stack_size) in ops.storage_pulls {
-            if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
+        // Storage item ops (pull + 5 write ops, PR3+PR4). Apply in
+        // **wire order** within the bin — categorize_operations
+        // pushed them in op_index order, so the natural iteration
+        // preserves wire ordering. Unlike kind-grouped loops above
+        // this one bin handles all 6 op kinds, dispatching by
+        // `StorageItemOp` enum variant. The dep_failed → resolve →
+        // is_valid silent-skip shape mirrors the slot-config loops.
+        // See `StorageItemOp` doc for why these ops are wire-ordered
+        // rather than kind-ordered.
+        for (op_index, storage_op) in ops.storage_item_ops {
+            if let Some(dep_error) =
+                storage_ref_dep_failed(storage_op.storage_ref(), &failed_storages)
+            {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -3120,13 +3078,70 @@ impl SegmentMutationBatch {
                 ));
                 continue;
             }
-            let Some(sid) = storage_ref.resolve(&result.added_storages) else {
+            let Some(sid) = storage_op.storage_ref().resolve(&result.added_storages) else {
                 continue;
             };
             if !segment.storage_arrays().is_valid(sid) {
                 continue;
             }
-            apply_storage_pull(segment, sid, max_stacks, stack_size, op_index, &mut result);
+            match storage_op {
+                StorageItemOp::Pull {
+                    max_stacks,
+                    stack_size,
+                    ..
+                } => {
+                    apply_storage_pull(segment, sid, max_stacks, stack_size, op_index, &mut result);
+                }
+                StorageItemOp::SetSlot { index, stack, .. } => {
+                    apply_storage_set_slot(
+                        segment,
+                        sid,
+                        index,
+                        stack,
+                        registry,
+                        op_index,
+                        &mut result,
+                    );
+                }
+                StorageItemOp::TakeSlot { index, .. } => {
+                    apply_storage_take_slot(segment, sid, index, op_index, &mut result);
+                }
+                StorageItemOp::MoveStack { from, to, .. } => {
+                    apply_storage_move_stack(
+                        segment,
+                        sid,
+                        from,
+                        to,
+                        registry,
+                        op_index,
+                        &mut result,
+                    );
+                }
+                StorageItemOp::SplitStack {
+                    from, count, to, ..
+                } => {
+                    apply_storage_split_stack(
+                        segment,
+                        sid,
+                        from,
+                        count,
+                        to,
+                        registry,
+                        op_index,
+                        &mut result,
+                    );
+                }
+                StorageItemOp::PushStacks { stacks, .. } => {
+                    apply_storage_push_stacks(
+                        segment,
+                        sid,
+                        &stacks,
+                        registry,
+                        op_index,
+                        &mut result,
+                    );
+                }
+            }
         }
         for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
             if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
@@ -4171,6 +4186,84 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    /// Queues a `storage_set_slot`. Writes `OpResult::StorageSetSlot`
+    /// at apply time with the displaced or merge-overflow stack.
+    pub fn storage_set_slot(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        index: u32,
+        stack: Stack,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StorageSetSlot {
+            storage: storage.into(),
+            index,
+            stack,
+        });
+        self
+    }
+
+    /// Queues a `storage_take_slot`. Writes `OpResult::StorageTakeSlot`
+    /// with the taken stack (or `None`).
+    pub fn storage_take_slot(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        index: u32,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StorageTakeSlot {
+            storage: storage.into(),
+            index,
+        });
+        self
+    }
+
+    /// Queues a `storage_move_stack`. Writes `OpResult::StorageMoveStack`
+    /// with whatever remains at the source slot.
+    pub fn storage_move_stack(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        from: u32,
+        to: u32,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StorageMoveStack {
+            storage: storage.into(),
+            from,
+            to,
+        });
+        self
+    }
+
+    /// Queues a `storage_split_stack`. Writes `OpResult::StorageSplitStack`
+    /// with the merge-overflow stack (or `None` on success / no-op).
+    pub fn storage_split_stack(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        from: u32,
+        count: u16,
+        to: u32,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StorageSplitStack {
+            storage: storage.into(),
+            from,
+            count,
+            to,
+        });
+        self
+    }
+
+    /// Queues a `storage_push_stacks`. Writes
+    /// `OpResult::StoragePushStacks` with leftover stacks.
+    pub fn storage_push_stacks(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        stacks: Vec<Stack>,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StoragePushStacks {
+            storage: storage.into(),
+            stacks,
+        });
+        self
+    }
 }
 
 // =============================================================================
@@ -4298,7 +4391,10 @@ struct CategorizedOps {
     station_slot_ops: Vec<(usize, StationSlotOp)>,
     storage_slot_ops: Vec<(usize, BuilderStorageRef, SlotLimitConfigId)>,
     station_drone_ops: Vec<(usize, BuilderStationRef, TransportMode, DroneCountChange)>,
-    storage_pulls: Vec<(usize, BuilderStorageRef, u32, u16)>,
+    /// Consolidated bin for the 6 storage item ops (pull + 5 writes).
+    /// Filled in wire order; commit_inner iterates in that order.
+    /// See `StorageItemOp` doc for the rationale.
+    storage_item_ops: Vec<(usize, StorageItemOp)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -4341,7 +4437,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut station_slot_ops = Vec::new();
     let mut storage_slot_ops = Vec::new();
     let mut station_drone_ops = Vec::new();
-    let mut storage_pulls = Vec::new();
+    let mut storage_item_ops: Vec<(usize, StorageItemOp)> = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4525,7 +4621,53 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 max_stacks,
                 stack_size,
             } => {
-                storage_pulls.push((op_index, storage, max_stacks, stack_size));
+                storage_item_ops.push((
+                    op_index,
+                    StorageItemOp::Pull {
+                        storage,
+                        max_stacks,
+                        stack_size,
+                    },
+                ));
+            }
+            PendingOperation::StorageSetSlot {
+                storage,
+                index,
+                stack,
+            } => {
+                storage_item_ops.push((
+                    op_index,
+                    StorageItemOp::SetSlot {
+                        storage,
+                        index,
+                        stack,
+                    },
+                ));
+            }
+            PendingOperation::StorageTakeSlot { storage, index } => {
+                storage_item_ops.push((op_index, StorageItemOp::TakeSlot { storage, index }));
+            }
+            PendingOperation::StorageMoveStack { storage, from, to } => {
+                storage_item_ops.push((op_index, StorageItemOp::MoveStack { storage, from, to }));
+            }
+            PendingOperation::StorageSplitStack {
+                storage,
+                from,
+                count,
+                to,
+            } => {
+                storage_item_ops.push((
+                    op_index,
+                    StorageItemOp::SplitStack {
+                        storage,
+                        from,
+                        count,
+                        to,
+                    },
+                ));
+            }
+            PendingOperation::StoragePushStacks { storage, stacks } => {
+                storage_item_ops.push((op_index, StorageItemOp::PushStacks { storage, stacks }));
             }
         }
     }
@@ -4558,7 +4700,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         station_slot_ops,
         storage_slot_ops,
         station_drone_ops,
-        storage_pulls,
+        storage_item_ops,
     }
 }
 
@@ -5625,6 +5767,137 @@ fn apply_storage_pull(
         segment.mark_storage_dirty(sid);
     }
     result.op_results[op_index] = Some(OpResult::StoragePull(pulled));
+}
+
+/// Applies a queued [`PendingOperation::StorageSetSlot`] op:
+/// resolves the slot-limit config, calls `Storage::set_slot`,
+/// updates `became_*` flags + dirty mark, writes
+/// `OpResult::StorageSetSlot(displaced)` into
+/// `result.op_results[op_index]`. Mirrors the dropped immediate
+/// `SegmentMutation::storage_set_slot` body exactly.
+fn apply_storage_set_slot(
+    segment: &mut Segment,
+    sid: StorageId,
+    index: u32,
+    stack: Stack,
+    registry: &SlotLimitConfigRegistry,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_set_slots loop pre-validated sid via storage_arrays.is_valid");
+    let config = registry.get(storage.slot_limit_config_id());
+    let was_empty = storage.is_empty();
+    let was_full = storage.is_full();
+    let displaced = storage.set_slot(index as usize, stack, config);
+    if was_empty && !storage.is_empty() {
+        storage.set_became_non_empty();
+    }
+    if was_full && !storage.is_full() {
+        storage.set_became_non_full();
+    }
+    segment.mark_storage_dirty(sid);
+    result.op_results[op_index] = Some(OpResult::StorageSetSlot(displaced));
+}
+
+/// Applies a queued [`PendingOperation::StorageTakeSlot`] op.
+/// Mirrors the dropped immediate `SegmentMutation::storage_take_slot`
+/// body. Writes `OpResult::StorageTakeSlot(taken)`.
+fn apply_storage_take_slot(
+    segment: &mut Segment,
+    sid: StorageId,
+    index: u32,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_take_slots loop pre-validated sid via storage_arrays.is_valid");
+    let was_full = storage.is_full();
+    let taken = storage.take_slot(index as usize);
+    if was_full && !storage.is_full() {
+        storage.set_became_non_full();
+    }
+    segment.mark_storage_dirty(sid);
+    result.op_results[op_index] = Some(OpResult::StorageTakeSlot(taken));
+}
+
+/// Applies a queued [`PendingOperation::StorageMoveStack`] op.
+/// Mirrors the dropped immediate `SegmentMutation::storage_move_stack`
+/// body. Writes `OpResult::StorageMoveStack(remaining_at_source)`.
+fn apply_storage_move_stack(
+    segment: &mut Segment,
+    sid: StorageId,
+    from: u32,
+    to: u32,
+    registry: &SlotLimitConfigRegistry,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_move_stacks loop pre-validated sid via storage_arrays.is_valid");
+    let config = registry.get(storage.slot_limit_config_id());
+    let was_full = storage.is_full();
+    let remaining = storage.move_stack(from as usize, to as usize, config);
+    if was_full && !storage.is_full() {
+        storage.set_became_non_full();
+    }
+    segment.mark_storage_dirty(sid);
+    result.op_results[op_index] = Some(OpResult::StorageMoveStack(remaining));
+}
+
+/// Applies a queued [`PendingOperation::StorageSplitStack`] op.
+/// Mirrors the dropped immediate `SegmentMutation::storage_split_stack`
+/// body. Writes `OpResult::StorageSplitStack(overflow)`.
+#[allow(clippy::too_many_arguments)]
+fn apply_storage_split_stack(
+    segment: &mut Segment,
+    sid: StorageId,
+    from: u32,
+    count: u16,
+    to: u32,
+    registry: &SlotLimitConfigRegistry,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_split_stacks loop pre-validated sid via storage_arrays.is_valid");
+    let config = registry.get(storage.slot_limit_config_id());
+    let overflow = storage.split_stack(from as usize, count, to as usize, config);
+    segment.mark_storage_dirty(sid);
+    result.op_results[op_index] = Some(OpResult::StorageSplitStack(overflow));
+}
+
+/// Applies a queued [`PendingOperation::StoragePushStacks`] op.
+/// Mirrors the dropped immediate `SegmentMutation::storage_push_stacks`
+/// body. Writes `OpResult::StoragePushStacks(leftover)`.
+fn apply_storage_push_stacks(
+    segment: &mut Segment,
+    sid: StorageId,
+    stacks: &[Stack],
+    registry: &SlotLimitConfigRegistry,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_push_stacks loop pre-validated sid via storage_arrays.is_valid");
+    let config = registry.get(storage.slot_limit_config_id());
+    let was_empty = storage.is_empty();
+    let leftover = storage.push_stacks(stacks, config);
+    if was_empty && !storage.is_empty() {
+        storage.set_became_non_empty();
+    }
+    segment.mark_storage_dirty(sid);
+    result.op_results[op_index] = Some(OpResult::StoragePushStacks(leftover));
 }
 
 fn apply_storage_slot_limit_config_id(
@@ -7416,6 +7689,64 @@ impl RecipeOp {
 
 /// Internal enum for tracking station slot reconfiguration operations.
 /// All three variants share the same dispatch shape: validate the station
+/// One of the six storage item ops (pull + 5 write ops). Carried in
+/// the consolidated `CategorizedOps::storage_item_ops` bin so all six
+/// apply in **wire order** within a single batch — unlike the broader
+/// kind-based categorization, storage item ops have no Pending-ref or
+/// removal-cascade dependency that requires kind grouping. Wire order
+/// matches caller intuition for player-driven inventory flows ("push
+/// then take" actually pushes then takes).
+///
+/// PR4 design decision: see `.tmp/plan_overlay_implementation.md`
+/// "API shape decisions resolved" #8.
+#[derive(Debug, Clone)]
+enum StorageItemOp {
+    Pull {
+        storage: BuilderStorageRef,
+        max_stacks: u32,
+        stack_size: u16,
+    },
+    SetSlot {
+        storage: BuilderStorageRef,
+        index: u32,
+        stack: Stack,
+    },
+    TakeSlot {
+        storage: BuilderStorageRef,
+        index: u32,
+    },
+    MoveStack {
+        storage: BuilderStorageRef,
+        from: u32,
+        to: u32,
+    },
+    SplitStack {
+        storage: BuilderStorageRef,
+        from: u32,
+        count: u16,
+        to: u32,
+    },
+    PushStacks {
+        storage: BuilderStorageRef,
+        stacks: Vec<Stack>,
+    },
+}
+
+impl StorageItemOp {
+    /// Returns the `BuilderStorageRef` this op targets — used by the
+    /// commit pipeline's dep_failed → resolve → is_valid pre-pass.
+    fn storage_ref(&self) -> &BuilderStorageRef {
+        match self {
+            Self::Pull { storage, .. }
+            | Self::SetSlot { storage, .. }
+            | Self::TakeSlot { storage, .. }
+            | Self::MoveStack { storage, .. }
+            | Self::SplitStack { storage, .. }
+            | Self::PushStacks { storage, .. } => storage,
+        }
+    }
+}
+
 /// ref, then update station config + (when needed) every connected belt
 /// buffer's filter or stored config_id.
 #[derive(Debug, Clone)]

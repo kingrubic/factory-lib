@@ -487,14 +487,22 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
         .build_for_world(&universe, world);
     let segment_id = universe.add_segment(world, segment).unwrap();
 
-    // Pre-fill source storage with items
+    // Pre-fill source storage with items.
+    // PR4 dropped the immediate Universe::storage_push_stacks shim;
+    // queue via SegmentMutationBatch.
     let source_ref = StorageRef::new(segment_id, StorageId::new(0));
-    universe
-        .storage_push_stacks(
-            source_ref,
-            &[factory_core::logistics::Stack::new(ITEM_A, 50)],
-        )
-        .unwrap();
+    {
+        use factory_core::world::mutation::SegmentMutationBatch;
+        let mut batch = SegmentMutationBatch::new();
+        batch.storage_push_stacks(
+            source_ref.local,
+            vec![factory_core::logistics::Stack::new(ITEM_A, 50)],
+        );
+        universe
+            .commit_segment_batch(segment_id, batch)
+            .unwrap()
+            .unwrap();
+    }
 
     // Add demand station with small capacity, connected from source via belt
     let result = universe
@@ -764,14 +772,22 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
         .unwrap()
         .unwrap();
 
-    // Pre-fill storage with items (belt source)
+    // Pre-fill storage with items (belt source).
+    // PR4 dropped the immediate Universe::storage_push_stacks shim;
+    // queue via SegmentMutationBatch.
     let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0));
-    universe
-        .storage_push_stacks(
-            storage_ref,
-            &[factory_core::logistics::Stack::new(ITEM_A, 200)],
-        )
-        .unwrap();
+    {
+        use factory_core::world::mutation::SegmentMutationBatch;
+        let mut batch = SegmentMutationBatch::new();
+        batch.storage_push_stacks(
+            storage_ref.local,
+            vec![factory_core::logistics::Stack::new(ITEM_A, 200)],
+        );
+        universe
+            .commit_segment_batch(seg_b_id, batch)
+            .unwrap()
+            .unwrap();
+    }
 
     let demand_capacity: u16 = 100;
 

@@ -451,11 +451,14 @@ fn seed_demand_storage(
     item: ItemType,
     count: u16,
 ) {
+    // PR4 dropped the immediate Universe::storage_push_stacks shim;
+    // build a queued batch with the new SegmentMutationBatch builder.
+    use factory_core::world::mutation::SegmentMutationBatch;
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_push_stacks(storage_id, vec![Stack::new(item, count)]);
     universe
-        .storage_push_stacks(
-            StorageRef::new(seg_id, storage_id),
-            &[Stack::new(item, count)],
-        )
+        .commit_segment_batch(seg_id, batch)
+        .expect("segment exists")
         .expect("storage_push_stacks should succeed");
 }
 
