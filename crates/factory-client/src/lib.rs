@@ -100,6 +100,7 @@ mod factory_cache;
 mod fluid_buffer_cache;
 mod fluid_network_cache;
 mod mutation_pump;
+pub mod overlay;
 mod render_tick;
 mod render_view;
 mod router_cache;
@@ -337,6 +338,33 @@ pub enum ClientOutput {
     RequestResync {
         at_tick: Ticks,
         local_checksum: Option<u64>,
+    },
+    /// A render-overlay-tracked op's predicted result didn't match the
+    /// authoritative `OpResult` from `AppliedMutation.op_results`.
+    /// UI should rebase: drop the optimistic display, re-render
+    /// against the authoritative state. Emitted at most once per
+    /// in-flight `(request_id, op_index)` — the overlay entry is
+    /// dropped immediately so no further mismatch fires for the same
+    /// pair. The `predicted` and `authoritative` payloads are
+    /// included for UI correction (e.g. show "items returned" when
+    /// the local pull predicted more than was actually available).
+    PendingResultMismatch {
+        request_id: u64,
+        op_index: u32,
+        predicted: crate::overlay::OpPrediction,
+        authoritative: factory_protocol::mutation::OpResult,
+    },
+    /// A render-overlay-tracked op had a corresponding entry in
+    /// `AppliedMutation.operation_failures` — the op didn't apply,
+    /// so there's no `OpResult` to compare against and the
+    /// prediction is unconditionally invalid. UI should drop any
+    /// optimistic display; the `failure` payload mirrors the wire
+    /// failure record. Emitted at most once per `(request_id,
+    /// op_index)`; overlay entry is dropped immediately.
+    PendingOpFailedAtApply {
+        request_id: u64,
+        op_index: u32,
+        failure: factory_protocol::mutation::OperationFailureInfo,
     },
 }
 
@@ -968,11 +996,11 @@ impl NetworkedClient {
     // === Private Implementation ===
 
     fn handle_mutation_scheduled(&mut self, scheduled: MutationScheduled) -> Vec<ClientOutput> {
-        handle_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+        handle_mutation_scheduled_inner(&mut self.sim_state, self.services.overlay_mut(), scheduled)
     }
 
     fn handle_mutation_rejected(&mut self, rejected: MutationRejected) -> Vec<ClientOutput> {
-        handle_mutation_rejected_inner(&mut self.sim_state, rejected)
+        handle_mutation_rejected_inner(&mut self.sim_state, self.services.overlay_mut(), rejected)
     }
 
     fn handle_power_topology_scheduled(
@@ -983,7 +1011,7 @@ impl NetworkedClient {
     }
 
     fn handle_mutation_cancelled(&mut self, msg: MutationCancelled) -> Vec<ClientOutput> {
-        handle_mutation_cancelled_inner(&mut self.sim_state, msg)
+        handle_mutation_cancelled_inner(&mut self.sim_state, self.services.overlay_mut(), msg)
     }
 
     fn handle_power_topology_rejected(
@@ -1050,6 +1078,7 @@ impl NetworkedClient {
         outputs.extend(handle_tick_post_sync_phase_inner(
             &self.host,
             &mut self.sim_state,
+            self.services.overlay_mut(),
             mutations_applied,
             power_topology_applied,
             world_checksums,
@@ -1223,6 +1252,7 @@ pub fn handle_tick_sim_phase_inner(
 pub fn handle_tick_post_sync_phase_inner(
     host: &factory_core::SimHost,
     sim_state: &mut SimState,
+    overlay: &mut crate::overlay::OverlayService,
     mutations_applied: Vec<AppliedMutation>,
     power_topology_applied: Vec<AppliedPowerTopology>,
     world_checksums: Arc<[(WorldId, u64)]>,
@@ -1262,6 +1292,24 @@ pub fn handle_tick_post_sync_phase_inner(
             at_tick,
             local_checksum,
         });
+    }
+
+    // Reconcile render-overlay predictions against the authoritative
+    // `op_results` / `operation_failures` for each applied mutation.
+    // For every overlay entry whose `(request_id, op_index)` lands
+    // here:
+    //   - If the op_index appears in `operation_failures`: the op
+    //     didn't apply, so the prediction is unconditionally invalid.
+    //     Drop the entry and emit `PendingOpFailedAtApply`.
+    //   - Otherwise, consult `op_results[op_index]`. `Some(auth)`
+    //     compared against the predicted value: match → drop silently,
+    //     mismatch → drop and emit `PendingResultMismatch`. `None` for
+    //     a result-producing predicted op is a bug (the apply path
+    //     must always populate the slot for the ops we predict).
+    // Run before the `MutationApplied` emission so the UI sees overlay
+    // teardown signals first; render order is up to the embedder.
+    for applied in &mutations_applied {
+        reconcile_overlay_with_applied(overlay, applied, &mut outputs);
     }
 
     // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
@@ -1326,6 +1374,128 @@ pub fn handle_tick_post_sync_phase_inner(
     }
 
     outputs
+}
+
+/// Reconcile every overlay entry whose `(request_id, op_index)`
+/// appears in `applied`. Failures (op_index in `operation_failures`)
+/// drop the entry and emit `PendingOpFailedAtApply`. Successes
+/// (`op_results[op_index] = Some(auth)`) compare against the
+/// prediction: match → silent drop, mismatch → drop and emit
+/// `PendingResultMismatch`. Result-producing predicted ops with
+/// `op_results[op_index] = None` are a bug — debug_assert.
+///
+/// Walks `applied.operations.len()` regardless of overlay
+/// participation (typically O(small batch size)); the per-op
+/// overlay lookup is O(log n) via the `BTreeMap`. Tighter
+/// indexing is possible later if profiling shows it.
+///
+/// Public so `factory-host`'s listen-host symmetry hook can drive
+/// the same reconciliation against the embedded client's overlay
+/// after the in-process server applies a mutation. See
+/// [`ListenHost::tick`](../../factory_host/struct.ListenHost.html#method.tick).
+pub fn reconcile_overlay_with_applied(
+    overlay: &mut crate::overlay::OverlayService,
+    applied: &AppliedMutation,
+    outputs: &mut Vec<ClientOutput>,
+) {
+    use crate::overlay::{OpPrediction, RequestKey};
+    use factory_protocol::mutation::OpResult;
+
+    let request_id = applied.request_id;
+    // Cross-client `request_id` collision guard: each client's
+    // counter starts at 0, so the (request_id, op_index) key of a
+    // broadcast `AppliedMutation` may collide with our own pending
+    // overlay entry from a different submission. Only proceed if
+    // the overlay's bound handle for this request_id matches the
+    // server-allocated handle on the applied broadcast — that
+    // identifies the originator unambiguously (handles are
+    // globally unique, allocated by the server). Listen-host uses
+    // `dispatch_overlay_events` to rebind via `rebind_to_handle`
+    // before calling this reconciler, so the same filter holds for
+    // both deployment modes.
+    let bound = overlay.handle_for_request(request_id);
+    if bound != Some(applied.handle) {
+        return;
+    }
+    let op_count = applied.operations.len();
+    // Build a quick lookup: which op_indexes had failures.
+    let mut failure_for: std::collections::HashMap<
+        u32,
+        factory_protocol::mutation::OperationFailureInfo,
+    > = std::collections::HashMap::new();
+    for (op_idx, info) in &applied.operation_failures {
+        failure_for.insert(*op_idx, info.clone());
+    }
+
+    for op_index in 0..op_count {
+        let key = RequestKey {
+            request_id,
+            op_index: op_index as u32,
+        };
+        // Failure path: drop the entry (if any) and emit per-op
+        // failure. Whether the entry exists or not, the failure is
+        // surfaced — but per-op overlay teardown only needs to fire
+        // for tracked ops.
+        if let Some(failure) = failure_for.remove(&(op_index as u32)) {
+            if overlay.drop_entry(key).is_some() {
+                outputs.push(ClientOutput::PendingOpFailedAtApply {
+                    request_id,
+                    op_index: op_index as u32,
+                    failure,
+                });
+            }
+            continue;
+        }
+        // Success path: try to drop the overlay entry. If nothing
+        // was tracked at this index, fast-skip; the bulk of ops in a
+        // typical batch aren't overlay-tracked.
+        let predicted = match overlay.drop_entry(key) {
+            Some(entry) => entry.predicted,
+            None => continue,
+        };
+        let auth_slot = applied.op_results.get(op_index).cloned().flatten();
+        match (predicted, auth_slot) {
+            (OpPrediction::StoragePull(pred), Some(OpResult::StoragePull(auth))) => {
+                let pred_match = match &pred {
+                    crate::overlay::PredictedStoragePull::Predicted(stacks) => stacks == &auth,
+                    crate::overlay::PredictedStoragePull::Unobserved => false,
+                };
+                if !pred_match {
+                    outputs.push(ClientOutput::PendingResultMismatch {
+                        request_id,
+                        op_index: op_index as u32,
+                        predicted: OpPrediction::StoragePull(pred),
+                        authoritative: OpResult::StoragePull(auth),
+                    });
+                }
+            }
+            (predicted, Some(authoritative)) => {
+                // Cross-variant pairing — overlay tracked one kind,
+                // authoritative is another. Means the wire op
+                // changed shape mid-flight (impossible without a
+                // bug); surface as a mismatch so the desync is
+                // visible.
+                outputs.push(ClientOutput::PendingResultMismatch {
+                    request_id,
+                    op_index: op_index as u32,
+                    predicted,
+                    authoritative,
+                });
+            }
+            (predicted, None) => {
+                // Overlay tracked this op but the apply pipeline
+                // didn't emit an OpResult. The predicted variants
+                // listed in `OpPrediction` correspond exactly to
+                // op-emitting variants of `OpResult`, so a `None`
+                // here for a tracked op is a bug in the apply path.
+                debug_assert!(
+                    false,
+                    "overlay tracked op_index {op_index} of request {request_id} ({predicted:?}) but apply emitted no OpResult",
+                );
+                let _ = predicted;
+            }
+        }
+    }
 }
 
 /// Free-fn body of [`NetworkedClient::sync_render_caches`] operating on
@@ -1484,6 +1654,7 @@ pub fn handle_load_segment_inner(
 #[doc(hidden)]
 pub fn handle_mutation_scheduled_inner(
     sim_state: &mut SimState,
+    overlay: &mut crate::overlay::OverlayService,
     scheduled: MutationScheduled,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
@@ -1513,6 +1684,10 @@ pub fn handle_mutation_scheduled_inner(
             .requests
             .request_to_handle
             .insert(request_id, handle);
+        // Mirror the rebind on the overlay: it tracks predicted ops
+        // by `request_id` at submit time, then needs the handle for
+        // future cancel/handle-keyed flows.
+        overlay.rebind_to_handle(request_id, handle);
     }
 
     // Deduplicate by handle. Handles are unique across both
@@ -1547,6 +1722,7 @@ pub fn handle_mutation_scheduled_inner(
 #[doc(hidden)]
 pub fn handle_mutation_rejected_inner(
     sim_state: &mut SimState,
+    overlay: &mut crate::overlay::OverlayService,
     rejected: MutationRejected,
 ) -> Vec<ClientOutput> {
     let request_id = rejected.request_id;
@@ -1566,6 +1742,17 @@ pub fn handle_mutation_rejected_inner(
             .request_to_handle
             .remove(&request_id)
             .is_some();
+
+    // Drop overlay entries unconditionally — even if the client
+    // doesn't recognize the rejected request_id (impossible in
+    // practice given the bookkeeping above, but cheap to be
+    // defensive). The existing `MutationRejected` ClientOutput
+    // covers UI signaling for the whole request; per-op overlay
+    // teardown is silent here. PR4+ may want per-op signals if a
+    // rejection mid-batch leaves some ops applied and some not — out
+    // of scope today since the wire schedule-time reject takes the
+    // whole batch.
+    let _dropped = overlay.drop_request(request_id);
 
     if was_ours {
         vec![ClientOutput::MutationRejected {
@@ -1660,6 +1847,7 @@ pub fn handle_power_topology_rejected_inner(
 #[doc(hidden)]
 pub fn handle_mutation_cancelled_inner(
     sim_state: &mut SimState,
+    overlay: &mut crate::overlay::OverlayService,
     msg: MutationCancelled,
 ) -> Vec<ClientOutput> {
     let handle = msg.handle;
@@ -1672,6 +1860,11 @@ pub fn handle_mutation_cancelled_inner(
         .requests
         .request_to_handle
         .retain(|_, h| *h != handle);
+    // Drop the matching overlay entries (no-op if the cancelled
+    // request had no overlay-tracked ops). Existing
+    // `MutationCancelled` ClientOutput below conveys the cancel to
+    // the UI; per-op overlay teardown is silent.
+    let _dropped = overlay.drop_by_handle(handle);
 
     // Find the handle in the segment-scheduled queue and remove it.
     let mutation_tick = sim_state

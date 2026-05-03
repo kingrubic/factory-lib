@@ -2144,6 +2144,17 @@ pub(crate) enum PendingOperation {
         mode: TransportMode,
         change: DroneCountChange,
     },
+    /// Pull items from a storage as multi-stacks. The pulled stacks land
+    /// in [`CommitResult::op_results`] at the op's `op_index` as
+    /// `Some(OpResult::StoragePull(...))`. Routes through the queued
+    /// pipeline so wire callers and in-process callers share one apply
+    /// path and the render-overlay can predict the result before
+    /// authoritative apply (see `.tmp/plan_render_overlay_prediction.md`).
+    StoragePull {
+        storage: BuilderStorageRef,
+        max_stacks: u32,
+        stack_size: u16,
+    },
 }
 
 /// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
@@ -2414,26 +2425,6 @@ impl<'a> SegmentMutation<'a> {
             storage.set_became_non_empty();
         }
         self.segment.mark_storage_dirty(storage_id);
-        Some(result)
-    }
-
-    /// Pulls items from storage as stacks.
-    pub fn storage_pull(
-        &mut self,
-        storage_id: StorageId,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Option<Vec<MultiStack>> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        let was_full = storage.is_full();
-        let result = storage.pull(max_stacks, stack_size);
-        if was_full && !storage.is_full() {
-            storage.set_became_non_full();
-        }
-        // No-op fast-path: storage was empty / nothing pulled.
-        if !result.is_empty() {
-            self.segment.mark_storage_dirty(storage_id);
-        }
         Some(result)
     }
 
@@ -3113,6 +3104,29 @@ impl SegmentMutationBatch {
                     },
                 ));
             }
+        }
+        // Storage pulls. Same dep_failed → resolve + is_valid silent-skip
+        // shape as the slot ops above. The pulled stacks land in
+        // `result.op_results[op_index]` so wire callers receive them via
+        // `AppliedMutation.op_results` after the protocol layer's re-key.
+        for (op_index, storage_ref, max_stacks, stack_size) in ops.storage_pulls {
+            if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: dep_error,
+                        kind: FailureKind::DependencyFailed,
+                    },
+                ));
+                continue;
+            }
+            let Some(sid) = storage_ref.resolve(&result.added_storages) else {
+                continue;
+            };
+            if !segment.storage_arrays().is_valid(sid) {
+                continue;
+            }
+            apply_storage_pull(segment, sid, max_stacks, stack_size, op_index, &mut result);
         }
         for (op_index, belt_ref, end, amount, is_extend) in ops.belt_modifications {
             if let Some(dep_error) = belt_ref_dep_failed(&belt_ref, &result) {
@@ -4137,6 +4151,26 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    /// Queues a storage pull. The pulled stacks land in
+    /// [`CommitResult::op_results`] at this op's index as
+    /// `Some(OpResult::StoragePull(...))`. Consumers (in-process
+    /// callers, or remote clients reading `AppliedMutation.op_results`)
+    /// read the slot to retrieve the result — there is no synchronous
+    /// return.
+    pub fn storage_pull(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StoragePull {
+            storage: storage.into(),
+            max_stacks,
+            stack_size,
+        });
+        self
+    }
 }
 
 // =============================================================================
@@ -4264,6 +4298,7 @@ struct CategorizedOps {
     station_slot_ops: Vec<(usize, StationSlotOp)>,
     storage_slot_ops: Vec<(usize, BuilderStorageRef, SlotLimitConfigId)>,
     station_drone_ops: Vec<(usize, BuilderStationRef, TransportMode, DroneCountChange)>,
+    storage_pulls: Vec<(usize, BuilderStorageRef, u32, u16)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -4306,6 +4341,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut station_slot_ops = Vec::new();
     let mut storage_slot_ops = Vec::new();
     let mut station_drone_ops = Vec::new();
+    let mut storage_pulls = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4484,6 +4520,13 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             } => {
                 station_drone_ops.push((op_index, station, mode, change));
             }
+            PendingOperation::StoragePull {
+                storage,
+                max_stacks,
+                stack_size,
+            } => {
+                storage_pulls.push((op_index, storage, max_stacks, stack_size));
+            }
         }
     }
 
@@ -4515,6 +4558,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         station_slot_ops,
         storage_slot_ops,
         station_drone_ops,
+        storage_pulls,
     }
 }
 
@@ -5548,6 +5592,41 @@ fn rebuild_station_slot_filters(
 /// so unlike the station counterpart there are no per-buffer copies of
 /// the id to walk and update — the field write + dirty mark is the
 /// whole apply.
+/// Applies a queued [`PendingOperation::StoragePull`] op: pulls items
+/// from `sid`, updates the storage's `became_non_full` flag if the
+/// pull emptied a previously-full container, marks the storage dirty
+/// when something was actually pulled, and stores the resulting
+/// `Vec<MultiStack>` into `result.op_results[op_index]` as
+/// `Some(OpResult::StoragePull(...))`. Mirrors the dropped immediate
+/// `SegmentMutation::storage_pull` body — same wake-vs-dirty contract.
+///
+/// Always writes a result slot (empty vec when the pull yielded
+/// nothing) so consumers can distinguish "op applied with nothing to
+/// pull" from "op didn't apply" by consulting
+/// `AppliedMutation.operation_failures` instead of the slot.
+fn apply_storage_pull(
+    segment: &mut Segment,
+    sid: StorageId,
+    max_stacks: u32,
+    stack_size: u16,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .expect("storage_pulls loop pre-validated sid via storage_arrays.is_valid");
+    let was_full = storage.is_full();
+    let pulled = storage.pull(max_stacks, stack_size);
+    if was_full && !storage.is_full() {
+        storage.set_became_non_full();
+    }
+    if !pulled.is_empty() {
+        segment.mark_storage_dirty(sid);
+    }
+    result.op_results[op_index] = Some(OpResult::StoragePull(pulled));
+}
+
 fn apply_storage_slot_limit_config_id(
     segment: &mut Segment,
     sid: StorageId,

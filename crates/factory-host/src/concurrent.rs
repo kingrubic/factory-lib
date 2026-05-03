@@ -113,10 +113,18 @@ impl ConcurrentListenHost {
         sync_render_caches_inner(host, sim_state, &mut services);
     }
 
-    /// Convenience: [`Self::tick_sim`] then [`Self::sync_render_caches`].
-    /// The sim Mutex is released between the two phases.
+    /// Convenience: [`Self::tick_sim`] then overlay dispatch then
+    /// [`Self::sync_render_caches`]. Each step takes its own lock
+    /// guard. Lock order between phases: services-write briefly for
+    /// overlay dispatch, then sim-then-services for sync.
     pub fn tick(&self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        let outputs = self.tick_sim(inputs);
+        let mut outputs = self.tick_sim(inputs);
+        // Phase 1.5: overlay symmetry (mirrors `ListenHost::tick`).
+        // Brief services-write guard for overlay reconciliation.
+        {
+            let mut services = self.services.write();
+            crate::dispatch_overlay_events(services.overlay_mut(), &mut outputs);
+        }
         self.sync_render_caches();
         outputs
     }

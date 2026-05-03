@@ -21,7 +21,7 @@ use factory_core::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
-use factory_core::logistics::{MultiStack, Stack, StorageMode};
+use factory_core::logistics::{Stack, StorageMode};
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
 use factory_core::world::mutation::{
     CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
@@ -230,11 +230,20 @@ impl<'a> ClientWorldMut<'a> {
 
     /// World-scoped wire-submission sub-view for both segment mutations and
     /// power-topology requests. The returned facade holds reborrows of the
-    /// request-bookkeeping fields so `ClientWorldMut` remains usable between
+    /// request-bookkeeping fields, the render-overlay service, and a
+    /// read-only view of the caches the overlay's value resolvers need
+    /// at submit time, so `ClientWorldMut` remains usable between
     /// sub-view calls.
     pub fn mutations(&mut self) -> WorldMutationClient<'_> {
         let world_id = self.core.id();
-        WorldMutationClient::new(world_id, self.core.universe(), self.requests)
+        let (overlay, cache_view) = self.services.split_overlay_mut();
+        WorldMutationClient::new(
+            world_id,
+            self.core.universe(),
+            self.requests,
+            overlay,
+            cache_view,
+        )
     }
 
     // -------------------------------------------------------------------------
@@ -592,17 +601,6 @@ impl<'a> ClientWorldMut<'a> {
         stacks: &[Stack],
     ) -> Result<Vec<Stack>, SegmentEntityError> {
         let result = self.core.storage_push_stacks(storage, stacks);
-        self.flush_dirty(storage.segment);
-        result
-    }
-
-    pub fn storage_pull(
-        &mut self,
-        storage: StorageRef,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
-        let result = self.core.storage_pull(storage, max_stacks, stack_size);
         self.flush_dirty(storage.segment);
         result
     }

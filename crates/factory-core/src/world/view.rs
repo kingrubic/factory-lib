@@ -62,7 +62,7 @@ use crate::fluid::{
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
     PassiveFluidSourceError,
 };
-use crate::logistics::{MultiStack, ObservedStorageState, RouterInfo, Stack, StorageMode};
+use crate::logistics::{ObservedStorageState, RouterInfo, Stack, StorageMode};
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
     NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
@@ -1309,18 +1309,6 @@ impl<'a> WorldMut<'a> {
             return Err(self.segment_entity_err(storage.segment));
         }
         self.universe.storage_push_stacks(storage, stacks)
-    }
-
-    pub fn storage_pull(
-        &mut self,
-        storage: StorageRef,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.storage_pull(storage, max_stacks, stack_size)
     }
 
     pub fn set_storage_mode(

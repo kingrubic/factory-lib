@@ -194,6 +194,24 @@ pub enum LocalClientEvent {
         handle: ScheduledMutationHandle,
         reason: CancellationReason,
     },
+    /// A render-overlay-tracked op's predicted result didn't match
+    /// the authoritative `OpResult` from `AppliedMutation.op_results`.
+    /// Mirrors networked `ClientOutput::PendingResultMismatch`. UI
+    /// should rebase optimistic display.
+    PendingResultMismatch {
+        request_id: u64,
+        op_index: u32,
+        predicted: factory_client::overlay::OpPrediction,
+        authoritative: factory_protocol::mutation::OpResult,
+    },
+    /// A render-overlay-tracked op had a corresponding entry in
+    /// `AppliedMutation.operation_failures`. Mirrors networked
+    /// `ClientOutput::PendingOpFailedAtApply`.
+    PendingOpFailedAtApply {
+        request_id: u64,
+        op_index: u32,
+        failure: factory_protocol::mutation::OperationFailureInfo,
+    },
 }
 
 /// Top-level container for listen-host deployment: one process that runs both
@@ -469,7 +487,19 @@ impl ListenHost {
     /// universe. Tests that need to observe resync flow should use
     /// [`server_view`](Self::server_view) directly.
     pub fn tick(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        let outputs = self.tick_sim(inputs);
+        let mut outputs = self.tick_sim(inputs);
+        // Phase 1.5: overlay symmetry. The bare `tick_sim_inner` runs
+        // the in-process server and translates server outputs to
+        // `LocalClientEvent`s but does NOT re-enter the embedded
+        // client's `handle_mutation_*` lifecycle, so the overlay
+        // (which lives on `ClientServices`) never sees apply / reject
+        // / cancel transitions. Dispatch them here so listen-host
+        // overlay state stays in sync with networked overlay state.
+        // Same code path drives both: networked uses
+        // `factory_client::reconcile_overlay_with_applied` from
+        // `handle_tick_post_sync_phase_inner`; listen-host calls it
+        // here.
+        dispatch_overlay_events(self.client.services_mut().overlay_mut(), &mut outputs);
         self.sync_render_caches();
         outputs
     }
@@ -1175,6 +1205,112 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
         }
     }
     events
+}
+
+/// Run overlay reconciliation against the listen-host's translated
+/// `LocalClientEvent`s. Mutates `events` in-place to append any
+/// overlay-derived signals (`PendingResultMismatch`,
+/// `PendingOpFailedAtApply`) that fall out of comparing predictions
+/// against authoritative `op_results`.
+///
+/// The dispatch logic mirrors networked
+/// [`factory_client::handle_tick_post_sync_phase_inner`] +
+/// [`factory_client::handle_mutation_rejected_inner`] +
+/// [`factory_client::handle_mutation_cancelled_inner`] — same
+/// reconciliation, fed by the trimmed `LocalClientEvent` shape
+/// instead of the wire types. Note that `MutationAccepted` doesn't
+/// carry the server-allocated handle (the wire `MutationScheduled`
+/// does, but the listen-host translation drops it), so cancel-by-
+/// handle paths can't fire on listen-host today; PR7's pending-ghost
+/// contract may extend the translation if needed.
+///
+/// Public so test harnesses can drive it manually; production callers
+/// see it via [`ListenHost::tick`] / [`crate::ConcurrentListenHost::tick`].
+pub fn dispatch_overlay_events(
+    overlay: &mut factory_client::overlay::OverlayService,
+    events: &mut Vec<LocalClientEvent>,
+) {
+    use factory_client::ClientOutput;
+
+    // Walk a snapshot of the current event count; any overlay-derived
+    // events we push are appended after this index and excluded from
+    // the iteration so they don't recursively re-enter the dispatcher.
+    let original_len = events.len();
+    let mut overlay_outputs: Vec<ClientOutput> = Vec::new();
+    for event in events.iter().take(original_len) {
+        match event {
+            LocalClientEvent::MutationApplied(applied) => {
+                // Listen-host doesn't translate `BroadcastMutationScheduled`
+                // into a handle-carrying `LocalClientEvent::MutationAccepted`
+                // (the wire shape drops the handle), so the overlay never
+                // got a `rebind_to_handle` call in
+                // `handle_mutation_scheduled_inner`. The reconciler now
+                // requires a bound handle to filter cross-client
+                // `request_id` collisions on networked clients;
+                // single-client listen-host is unambiguous, so lazy-bind
+                // here using the applied's handle. After the bind the
+                // reconciler proceeds identically to the networked path.
+                overlay.rebind_to_handle(applied.request_id, applied.handle);
+                factory_client::reconcile_overlay_with_applied(
+                    overlay,
+                    applied,
+                    &mut overlay_outputs,
+                );
+            }
+            LocalClientEvent::MutationRejected { request_id, .. } => {
+                let _dropped = overlay.drop_request(*request_id);
+            }
+            LocalClientEvent::MutationCancelled { handle, .. } => {
+                let _dropped = overlay.drop_by_handle(*handle);
+            }
+            // Other events don't touch overlay state. `MutationAccepted`
+            // can't bind the handle (translation drops it) — see fn
+            // doc; that's a known PR3 limitation.
+            _ => {}
+        }
+    }
+
+    // Translate the ClientOutputs the reconciler emits into the
+    // listen-host's LocalClientEvent shape. Only overlay-related
+    // outputs are produced by the reconciler, so this match is
+    // exhaustive over what we'd see.
+    for out in overlay_outputs {
+        match out {
+            ClientOutput::PendingResultMismatch {
+                request_id,
+                op_index,
+                predicted,
+                authoritative,
+            } => {
+                events.push(LocalClientEvent::PendingResultMismatch {
+                    request_id,
+                    op_index,
+                    predicted,
+                    authoritative,
+                });
+            }
+            ClientOutput::PendingOpFailedAtApply {
+                request_id,
+                op_index,
+                failure,
+            } => {
+                events.push(LocalClientEvent::PendingOpFailedAtApply {
+                    request_id,
+                    op_index,
+                    failure,
+                });
+            }
+            // Reconciler shouldn't emit any other variant; debug-assert
+            // if it does so we notice if the reconciler grows new
+            // outputs without a matching translation here.
+            other => {
+                debug_assert!(
+                    false,
+                    "dispatch_overlay_events: unexpected ClientOutput from reconciler: {other:?}",
+                );
+            }
+        }
+    }
 }
 
 impl Default for ListenHost {

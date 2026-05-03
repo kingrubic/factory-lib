@@ -25,6 +25,7 @@ use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
+use crate::overlay::OverlayService;
 use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
@@ -107,12 +108,61 @@ pub struct ClientServices {
     /// contents and cursor positions are discrete state with no sub-tick
     /// interpolation — read directly from the entry's snapshot.
     storage_caches: HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
+    /// Render-overlay prediction queue for in-flight mutation requests.
+    ///
+    /// Holds per-op `PendingOp` entries between submit and authoritative
+    /// apply (or reject / cancel). Composes with the cache layer at
+    /// render time so the local client sees an optimistic result for
+    /// latency-sensitive ops without waiting for the server's apply tick.
+    /// Determinism contract: overlay state never feeds the deterministic
+    /// sim — it's render-only. See [`crate::overlay`] for the design.
+    overlay: OverlayService,
 }
 
 impl ClientServices {
     /// Creates new empty client services.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // === Overlay Operations ===
+
+    /// Returns the render-overlay service. Render-time read paths
+    /// (e.g. `ClientWorldRef::observed_storage`) consult this to
+    /// compose authoritative cache state with in-flight predicted
+    /// mutations.
+    pub fn overlay(&self) -> &OverlayService {
+        &self.overlay
+    }
+
+    /// Mutable accessor for the overlay service. Used by the
+    /// submission and lifecycle paths to push/drop pending entries
+    /// and by listen-host symmetry hooks that re-run the overlay's
+    /// apply/reject/cancel reconciliation against translated
+    /// `LocalClientEvent`s.
+    pub fn overlay_mut(&mut self) -> &mut OverlayService {
+        &mut self.overlay
+    }
+
+    /// Disjoint split: `(&mut OverlayService, & ClientServices)` for
+    /// callers that need to compute predictions against the cache
+    /// (immutable read) and then push the resulting `PendingOp` into
+    /// the overlay (mutable write) without satisfying the borrow
+    /// checker by sequencing the two calls. This pattern is used by
+    /// `request_segment` so the per-op prediction loop can read
+    /// `storage_caches` while also pushing to `overlay`.
+    pub(crate) fn split_overlay_mut(&mut self) -> (&mut OverlayService, OverlayCacheView<'_>) {
+        let Self {
+            overlay,
+            storage_caches,
+            ..
+        } = self;
+        (
+            overlay,
+            OverlayCacheView {
+                storage_caches: &*storage_caches,
+            },
+        )
     }
 
     // === Factory Cache Operations ===
@@ -1750,6 +1800,30 @@ impl ClientServices {
             return;
         }
         cache.sync_from_segment(&segment, slot_limit_registry, tick);
+    }
+}
+
+/// Read-only view over the caches the overlay's value resolvers
+/// need at submit time. Returned alongside `&mut OverlayService` from
+/// [`ClientServices::split_overlay_mut`] so the prediction pass and
+/// the queue-push pass can share one `&mut self.services` borrow.
+///
+/// Only the cache fields the overlay consumes are exposed; adding
+/// new domains in PR4-PR6 means adding fields here.
+pub(crate) struct OverlayCacheView<'a> {
+    pub(crate) storage_caches: &'a HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
+}
+
+impl<'a> OverlayCacheView<'a> {
+    /// Returns the cached `ObservedStorageState` for `(segment, storage)`,
+    /// or `None` if the storage isn't observed.
+    pub(crate) fn observed_storage(
+        &self,
+        segment: SegmentId,
+        storage: StorageId,
+    ) -> Option<&factory_core::logistics::ObservedStorageState> {
+        let cache = self.storage_caches.get(&segment)?;
+        cache.get(storage).map(|entry| entry.info())
     }
 }
 

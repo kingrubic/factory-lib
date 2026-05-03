@@ -249,6 +249,18 @@ pub enum MutationOp {
         mode: TransportMode,
         change: DroneCountChange,
     },
+    /// Pull items from a storage as multi-stacks. Maps to
+    /// `SegmentMutationBatch::storage_pull`. The pulled stacks land in
+    /// `CommitResult::op_results` at this op's index and are propagated
+    /// out to remote clients via `AppliedMutation.op_results` as
+    /// `Some(OpResult::StoragePull(...))`. The `factory-client`
+    /// render-overlay layer reads that result to confirm or rebase its
+    /// local prediction (see `.tmp/plan_render_overlay_prediction.md`).
+    StoragePull {
+        storage: StorageIdRef,
+        max_stacks: u32,
+        stack_size: u16,
+    },
 }
 
 // =============================================================================
@@ -478,6 +490,13 @@ pub fn apply_ops_to_batch(
             } => {
                 m.set_station_drone_count_change(*station, *mode, *change);
             }
+            MutationOp::StoragePull {
+                storage,
+                max_stacks,
+                stack_size,
+            } => {
+                m.storage_pull(*storage, *max_stacks, *stack_size);
+            }
         }
     }
 }
@@ -701,7 +720,8 @@ fn validate_op_at_index(
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
         MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => {
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::StoragePull { storage, .. } => {
             if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
                 universe.validate_storage_ref(r, *generation).map_err(|e| {
@@ -1077,7 +1097,8 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::SetStationSlotMode { .. }
         | MutationOp::SetStationSlotLimitConfigId { .. }
         | MutationOp::SetStorageSlotLimitConfigId { .. }
-        | MutationOp::SetStationDroneCount { .. } => Ok(()),
+        | MutationOp::SetStationDroneCount { .. }
+        | MutationOp::StoragePull { .. } => Ok(()),
     }
 }
 
@@ -1334,7 +1355,8 @@ mod cascade_remap_tests {
                 | MutationOp::SetStationSlotMode { .. }
                 | MutationOp::SetStationSlotLimitConfigId { .. }
                 | MutationOp::SetStorageSlotLimitConfigId { .. }
-                | MutationOp::SetStationDroneCount { .. } => "no-pending-belt-or-tank",
+                | MutationOp::SetStationDroneCount { .. }
+                | MutationOp::StoragePull { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -2004,6 +2026,147 @@ mod cascade_remap_tests {
         }];
         let failures = universe.collect_wire_validation_failures(seg_id, &ops);
         assert_eq!(failures.len(), 1, "stale storage gen must be caught");
+        match &failures[0] {
+            WireValidationError::StaleRef {
+                op_index,
+                kind,
+                error,
+            } => {
+                assert_eq!(*op_index, 0);
+                assert_eq!(*kind, WireRefKind::Storage);
+                assert_eq!(
+                    *error,
+                    WireStaleRefDetail::Mismatch {
+                        claimed_generation: 0,
+                        current_generation: 1,
+                    },
+                );
+            }
+            other => panic!("expected StaleRef, got {:?}", other),
+        }
+    }
+
+    /// `MutationOp::StoragePull` round-trips through `apply_ops_to_batch`
+    /// to the queued `storage_pull` builder; the apply helper writes
+    /// `Some(OpResult::StoragePull(...))` into `CommitResult.op_results`
+    /// at the op's index, and the storage's contents reflect the pull.
+    #[test]
+    fn wire_storage_pull_round_trip_emits_op_result() {
+        use crate::logistics::{SlotLimitConfig, Stack};
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::mutation::OpResult;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        const ITEM_X: factory_types::ItemType = 7;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+        let added = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, cfg));
+            })
+            .unwrap()
+            .unwrap();
+        let (storage_id, gen_) = added.added_storages[0].unwrap();
+        // Seed with 50 of ITEM_X via a separate immediate push; we only
+        // queue the storage_pull through the wire path.
+        universe
+            .storage_push_stacks(
+                factory_types::StorageRef::new(seg_id, storage_id),
+                &[Stack::new(ITEM_X, 50)],
+            )
+            .unwrap();
+
+        let ops = vec![MutationOp::StoragePull {
+            storage: StorageIdRef::existing(storage_id, gen_),
+            max_stacks: 2,
+            stack_size: 10,
+        }];
+        let commit = universe
+            .mutate_segment(seg_id, |m| {
+                apply_ops_to_mutation(m, &ops);
+            })
+            .unwrap()
+            .unwrap();
+
+        // op_results slot 0 carries the pulled stacks.
+        match &commit.op_results[0] {
+            Some(OpResult::StoragePull(stacks)) => {
+                assert_eq!(stacks.len(), 2, "max_stacks=2 should yield 2 multi-stacks");
+                assert_eq!(stacks[0].item_type, ITEM_X);
+                assert_eq!(stacks[0].item_count, 10);
+                assert_eq!(stacks[1].item_type, ITEM_X);
+                assert_eq!(stacks[1].item_count, 10);
+            }
+            other => panic!("expected OpResult::StoragePull, got {other:?}"),
+        }
+
+        // Storage contents reflect the pull.
+        assert_eq!(
+            universe
+                .storage_item_count(factory_types::StorageRef::new(seg_id, storage_id))
+                .unwrap(),
+            30,
+            "50 - 2*10 = 30 should remain",
+        );
+    }
+
+    /// Stale `StorageIdRef::External` generation on `StoragePull`
+    /// surfaces through `validate_op_at_index` (proves the new variant
+    /// is in the storage-ref validation arm).
+    #[test]
+    fn wire_storage_pull_stale_ref_validates() {
+        use crate::logistics::SlotLimitConfig;
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::{StorageIdRef, StorageSpec, Universe};
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_id = universe
+            .add_segment(
+                world,
+                SegmentBuilder::new().build_for_world(&universe, world),
+            )
+            .unwrap();
+
+        let storage_id = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, cfg));
+            })
+            .unwrap()
+            .unwrap()
+            .added_storages[0]
+            .unwrap()
+            .0;
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.remove_storage(storage_id);
+            })
+            .unwrap()
+            .unwrap();
+        let _reused = universe
+            .mutate_segment(seg_id, |m| {
+                let _ = m.add_storage(StorageSpec::new(100, cfg));
+            })
+            .unwrap()
+            .unwrap();
+
+        let ops = vec![MutationOp::StoragePull {
+            storage: StorageIdRef::existing(storage_id, 0), // stale gen
+            max_stacks: 1,
+            stack_size: 10,
+        }];
+        let failures = universe.collect_wire_validation_failures(seg_id, &ops);
+        assert_eq!(
+            failures.len(),
+            1,
+            "stale storage gen on StoragePull must be caught"
+        );
         match &failures[0] {
             WireValidationError::StaleRef {
                 op_index,

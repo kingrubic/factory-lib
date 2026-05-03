@@ -8,7 +8,7 @@ use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
-    MultiStack, ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
+    ObservedStorageState, RouterInfo, SlotLimitConfig, SlotLimitConfigRegistry, Stack,
     StackSizeConfig,
 };
 use crate::power::{NetworkStats, PowerNetwork, PowerNodeGraph};
@@ -1426,25 +1426,6 @@ impl Universe {
         let mut mutation = seg.begin_mutation();
         mutation
             .storage_push_stacks(storage.local, stacks, &self.slot_limit_registry)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
-    /// Pulls items from a storage as stacks.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn storage_pull(
-        &self,
-        storage: StorageRef,
-        max_stacks: u32,
-        stack_size: u16,
-    ) -> Result<Vec<MultiStack>, SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .storage_pull(storage.local, max_stacks, stack_size)
             .ok_or(SegmentEntityError::EntityNotFound)
     }
 

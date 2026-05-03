@@ -166,15 +166,23 @@ impl ConcurrentNetworkedClient {
                     sync_render_caches_inner(host, sim_state, &mut services);
                 }
 
-                // Post-sync wire bookkeeping (sim-only). Services
-                // already released; render reads can fire concurrently.
-                outputs.extend(handle_tick_post_sync_phase_inner(
-                    host,
-                    sim_state,
-                    mutations_applied,
-                    power_topology_applied,
-                    world_checksums,
-                ));
+                // Post-sync wire bookkeeping. Brief services-write
+                // window for overlay reconciliation (compares
+                // predictions against authoritative `op_results`,
+                // emits `PendingResultMismatch` etc.). The inner
+                // services.write() guard drops as soon as the call
+                // returns so subsequent render reads can fire.
+                {
+                    let mut services = self.services.write();
+                    outputs.extend(handle_tick_post_sync_phase_inner(
+                        host,
+                        sim_state,
+                        services.overlay_mut(),
+                        mutations_applied,
+                        power_topology_applied,
+                        world_checksums,
+                    ));
+                }
                 outputs
             }
             ClientInput::ReceiveUniverseSnapshot {
@@ -219,12 +227,20 @@ impl ConcurrentNetworkedClient {
                 handle_load_segment_inner(host, sim_state, segment_id, *segment)
             }
             ClientInput::ReceiveMutationScheduled(scheduled) => {
+                // Lock order: sim before services. Overlay lives on
+                // services; mutation lifecycle hooks need both.
                 let mut sim = self.sim.lock();
-                handle_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+                let mut services = self.services.write();
+                handle_mutation_scheduled_inner(
+                    &mut sim.sim_state,
+                    services.overlay_mut(),
+                    scheduled,
+                )
             }
             ClientInput::ReceiveMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
-                handle_mutation_rejected_inner(&mut sim.sim_state, rejected)
+                let mut services = self.services.write();
+                handle_mutation_rejected_inner(&mut sim.sim_state, services.overlay_mut(), rejected)
             }
             ClientInput::ReceivePowerTopologyScheduled(scheduled) => {
                 let mut sim = self.sim.lock();
@@ -236,7 +252,8 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveMutationCancelled(msg) => {
                 let mut sim = self.sim.lock();
-                handle_mutation_cancelled_inner(&mut sim.sim_state, msg)
+                let mut services = self.services.write();
+                handle_mutation_cancelled_inner(&mut sim.sim_state, services.overlay_mut(), msg)
             }
             ClientInput::Disconnected => {
                 let mut sim = self.sim.lock();

@@ -15,9 +15,14 @@ use factory_protocol::power_topology::{
     PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
 };
 use factory_protocol::{CancelScheduledMutation, ScheduledMutationHandle};
-use factory_types::{SegmentId, Ticks, WorldId};
+use factory_types::{SegmentId, StorageRef, Ticks, WorldId};
 
 use crate::ClientOutput;
+use crate::overlay::{
+    DomainKey, OpPrediction, OverlayService, PendingOp, PredictedStoragePull, RequestKey,
+    predict_storage_pull,
+};
+use crate::services::OverlayCacheView;
 
 /// Per-subsystem request tracking shared by every wire family.
 ///
@@ -69,7 +74,9 @@ pub(crate) struct ClientRequestBookkeeping {
 
 /// Ack for a submission that made it to the wire. Carries the
 /// client-local `request_id` (for matching future `AppliedMutation` /
-/// `MutationRejected`) and the outputs to dispatch on the transport.
+/// `MutationRejected`), the outputs to dispatch on the transport, and
+/// (for segment mutations) per-op render-overlay predictions parallel
+/// to the submitted ops vec.
 ///
 /// The server-allocated handle is not known at submit time — it arrives
 /// later via the [`MutationScheduled`] broadcast. Callers that need the
@@ -77,10 +84,23 @@ pub(crate) struct ClientRequestBookkeeping {
 /// [`factory_core::world::FactoryIdRef::PendingInScheduled`], or to
 /// cancel) observe the broadcast through the normal client-output
 /// stream. Cancel is by `request_id`; see [`WorldMutationClient::cancel`].
+///
+/// `predictions` is non-empty only for `request_segment` submissions:
+/// `predictions[i]` is `Some` when the overlay can predict op `i`
+/// locally (PR3: `MutationOp::StoragePull`; PR4-PR6 fill in more), and
+/// `None` for ops without a prediction layer (`MutationOp::AddFactory`,
+/// `MutationOp::SetFactoryRecipe`, etc.). For non-segment submissions
+/// (`request_power_topology`) the field is an empty vec.
 #[derive(Debug, Clone)]
 pub struct SubmissionAck {
     pub request_id: u64,
     pub outputs: Vec<ClientOutput>,
+    /// Per-op predicted result. `None` for non-predicted ops or when
+    /// the cache lacked the entity needed to predict (which surfaces
+    /// inside the variant as
+    /// [`PredictedStoragePull::Unobserved`](crate::overlay::PredictedStoragePull::Unobserved)).
+    /// Empty for non-segment submission paths.
+    pub predictions: Vec<Option<OpPrediction>>,
 }
 
 /// Errors produced by [`WorldMutationClient::cancel`] when the local
@@ -125,17 +145,36 @@ pub enum WorldMutationError {
         op_index: u32,
         kind: PowerTopologyErrorKind,
     },
+    /// The request would have pushed the render-overlay queue past
+    /// its cap. The whole submission is rejected — nothing hits the
+    /// wire — so the UI can surface a clear "couldn't submit" signal
+    /// without partial-application ambiguity. Caller can retry once
+    /// some in-flight ops complete (the cap drops on every
+    /// authoritative apply, reject, cancel, or resync).
+    OverlayQueueFull {
+        /// Pending ops in the overlay at the time of submission.
+        current: usize,
+        /// Configured cap on pending ops.
+        cap: usize,
+        /// Number of newly-predicted ops the failed submission
+        /// would have added.
+        attempted: usize,
+    },
 }
 
 /// World-scoped wire-submission facade.
 ///
-/// Holds a reborrow of the client's [`ClientRequestBookkeeping`] so the
-/// rest of the client stays usable. Reached via
+/// Holds a reborrow of the client's [`ClientRequestBookkeeping`], the
+/// render-overlay's `OverlayService` (mutable, for predicted-op
+/// queueing), and a cache view (immutable, for predicted-op
+/// computation) so the rest of the client stays usable. Reached via
 /// [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
 pub struct WorldMutationClient<'a> {
     world_id: WorldId,
     universe: &'a Universe,
     requests: &'a mut ClientRequestBookkeeping,
+    overlay: &'a mut OverlayService,
+    cache_view: OverlayCacheView<'a>,
 }
 
 impl<'a> WorldMutationClient<'a> {
@@ -143,11 +182,15 @@ impl<'a> WorldMutationClient<'a> {
         world_id: WorldId,
         universe: &'a Universe,
         requests: &'a mut ClientRequestBookkeeping,
+        overlay: &'a mut OverlayService,
+        cache_view: OverlayCacheView<'a>,
     ) -> Self {
         Self {
             world_id,
             universe,
             requests,
+            overlay,
+            cache_view,
         }
     }
 
@@ -161,8 +204,23 @@ impl<'a> WorldMutationClient<'a> {
     /// Validates `segment ∈ self.world_id` locally before enqueueing
     /// the wire request; a cross-world segment is rejected as
     /// [`WorldMutationError::CrossWorldSegment`] without hitting the wire.
-    /// Returns the assigned `request_id` + the outputs to send on the
-    /// transport.
+    ///
+    /// Walks `operations` in order: for each op the render-overlay can
+    /// predict (PR3: `MutationOp::StoragePull`; PR4-PR6 fill in
+    /// more), the value resolver runs against the cached state plus
+    /// any earlier in-batch predictions plus any earlier-batch
+    /// pending overlay entries, producing an
+    /// [`OpPrediction`](crate::overlay::OpPrediction) returned in
+    /// `predictions[i]` and stored as a [`PendingOp`](crate::overlay::PendingOp).
+    /// Ops without a predicted return value
+    /// (`MutationOp::AddFactory`, etc.) get `predictions[i] = None`.
+    ///
+    /// If pushing all newly-predicted entries would exceed the
+    /// overlay's [`capacity`](crate::overlay::OverlayService::capacity),
+    /// the **whole** submission is rejected with
+    /// [`WorldMutationError::OverlayQueueFull`] — nothing hits the
+    /// wire, and the overlay is left untouched. Caller can retry
+    /// once some pending ops complete.
     ///
     /// Commit semantics are best-effort: server applies every op that
     /// survives validation at apply time; per-op failures surface in
@@ -184,7 +242,44 @@ impl<'a> WorldMutationClient<'a> {
             Some(_) => {}
         }
 
+        // Reserve the request_id eagerly so it can key the in-batch
+        // overlay entries we're about to produce. Bump after we know
+        // the submission isn't going to be rejected by the overlay
+        // queue cap below.
         let request_id = self.requests.next_request_id;
+
+        // Pass 1: compute predictions against (cache + earlier-in-batch
+        // predicted entries + earlier-batch overlay entries). Stage
+        // pending overlay entries in `staged_pending` rather than
+        // pushing into `self.overlay` directly so a queue-cap rejection
+        // is fully transactional — nothing is observed on the overlay
+        // if the request doesn't go through.
+        let mut predictions: Vec<Option<OpPrediction>> = Vec::with_capacity(operations.len());
+        let mut staged_pending: Vec<PendingOp> = Vec::new();
+        for (op_index, op) in operations.iter().enumerate() {
+            let pred = self.predict_one(op, segment, request_id, op_index, &staged_pending);
+            if let Some((pending, _)) = pred.as_ref() {
+                staged_pending.push(pending.clone());
+            }
+            predictions.push(pred.map(|(_, p)| p));
+        }
+
+        // Cap check: would the staged entries push us past capacity?
+        // Reject the whole submission if so.
+        let attempted = staged_pending.len();
+        if attempted > 0 && self.overlay.pending_count() + attempted > self.overlay.capacity() {
+            return Err(WorldMutationError::OverlayQueueFull {
+                current: self.overlay.pending_count(),
+                cap: self.overlay.capacity(),
+                attempted,
+            });
+        }
+
+        // Past the cap check — commit overlay entries and bump the
+        // request id counter.
+        for pending in staged_pending {
+            self.overlay.push(pending);
+        }
         self.requests.next_request_id += 1;
         self.requests
             .pending
@@ -198,7 +293,117 @@ impl<'a> WorldMutationClient<'a> {
         Ok(SubmissionAck {
             request_id,
             outputs: vec![ClientOutput::SendMutationRequest(request)],
+            predictions,
         })
+    }
+
+    /// Predict one op against the current cache + staged in-batch
+    /// pending entries. Returns `Some((PendingOp, OpPrediction))` if
+    /// the op is overlayable (the caller stages the `PendingOp`),
+    /// `None` for non-overlayable ops.
+    ///
+    /// The two values are strictly mirrors: `PendingOp.predicted` ==
+    /// `OpPrediction`. Returning the pair (rather than just the
+    /// prediction) lets the caller stage without a redundant clone
+    /// of the op metadata.
+    fn predict_one(
+        &self,
+        op: &MutationOp,
+        segment: SegmentId,
+        request_id: u64,
+        op_index: usize,
+        staged_pending: &[PendingOp],
+    ) -> Option<(PendingOp, OpPrediction)> {
+        match op {
+            MutationOp::StoragePull {
+                storage,
+                max_stacks,
+                stack_size,
+            } => {
+                // Wire-side `StorageIdRef` resolves to a real id via
+                // either External(id, gen) or PendingInScheduled. For
+                // cross-batch refs we can't predict — the entity may
+                // not exist locally yet. For external refs, look up
+                // the cached state.
+                let storage_id = match storage {
+                    factory_core::world::StorageIdRef::External { id, .. } => *id,
+                    factory_core::world::StorageIdRef::Pending(_)
+                    | factory_core::world::StorageIdRef::PendingInScheduled { .. } => {
+                        // In-batch pending or cross-batch ref. The
+                        // entity either doesn't exist yet locally
+                        // (PendingInScheduled) or was just created in
+                        // this batch with no contents to pull
+                        // (Pending). Either way we can't compute a
+                        // concrete prediction. Record an Unobserved
+                        // entry so apply-time bookkeeping still finds
+                        // it. PR3 doesn't ship same-batch pulls
+                        // against newly-added storages in practice;
+                        // recording the entry keeps the pipeline
+                        // uniform when later PRs do.
+                        let pred = OpPrediction::StoragePull(PredictedStoragePull::Unobserved);
+                        return Some((
+                            PendingOp {
+                                key: RequestKey {
+                                    request_id,
+                                    op_index: op_index as u32,
+                                },
+                                domain: DomainKey::Storage(factory_types::StorageId::NONE),
+                                predicted: pred.clone(),
+                            },
+                            pred,
+                        ));
+                    }
+                };
+                let domain = DomainKey::Storage(storage_id);
+                // Read cached observed state. If unobserved, predict
+                // `Unobserved` — the wire request still ships, the
+                // authoritative result arrives via AppliedMutation.
+                let predicted = match self.cache_view.observed_storage(segment, storage_id) {
+                    None => PredictedStoragePull::Unobserved,
+                    Some(cached) => {
+                        // Compose against earlier overlay entries +
+                        // earlier-in-batch staged entries that touch
+                        // the same domain.
+                        let mut prior: Vec<&PendingOp> =
+                            self.overlay.pending_for_domain(domain).collect();
+                        for staged in staged_pending {
+                            if staged.domain == domain {
+                                prior.push(staged);
+                            }
+                        }
+                        let stacks = predict_storage_pull(
+                            cached,
+                            &prior,
+                            *max_stacks,
+                            *stack_size,
+                            self.universe.slot_limit_registry(),
+                        );
+                        // Bookkeeping: also mention the StorageRef so
+                        // future facets (e.g. cross-segment overlay
+                        // routing) have it. Today the segment is
+                        // implicit in the cache lookup.
+                        let _ = StorageRef::new(segment, storage_id);
+                        PredictedStoragePull::Predicted(stacks)
+                    }
+                };
+                let pred = OpPrediction::StoragePull(predicted);
+                Some((
+                    PendingOp {
+                        key: RequestKey {
+                            request_id,
+                            op_index: op_index as u32,
+                        },
+                        domain,
+                        predicted: pred.clone(),
+                    },
+                    pred,
+                ))
+            }
+            // PR4-PR6 add arms here for storage write ops, factory
+            // buffer ops, station-slot item-count ops. Everything
+            // else is non-overlayable.
+            _ => None,
+        }
     }
 
     /// Submits a world-scoped [`PowerTopologyRequest`] to the server.
@@ -241,6 +446,10 @@ impl<'a> WorldMutationClient<'a> {
         Ok(SubmissionAck {
             request_id,
             outputs: vec![ClientOutput::SendPowerTopologyRequest(request)],
+            // Power-topology ops have no overlay layer — caller
+            // observes the empty vec to know there's nothing to
+            // unwrap.
+            predictions: Vec::new(),
         })
     }
 

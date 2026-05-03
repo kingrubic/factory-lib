@@ -5,10 +5,34 @@
 
 use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network_in, run_checked, slot_cfg};
 use factory_core::logistics::config::SlotLimitConfig;
-use factory_core::logistics::{Stack, StorageMode};
+use factory_core::logistics::{MultiStack, Stack, StorageMode};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_types::{StorageId, StorageRef};
+
+/// Test helper: queue + commit a single `storage_pull` and unwrap the
+/// `OpResult::StoragePull` slot. The dropped immediate
+/// `Universe::storage_pull` previously returned `Vec<MultiStack>`
+/// directly; migrating every callsite to manually build/commit a batch
+/// would be noisy, so this helper preserves call-site readability.
+fn pull_via_queue(
+    universe: &mut Universe,
+    storage_ref: StorageRef,
+    max_stacks: u32,
+    stack_size: u16,
+) -> Vec<MultiStack> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.storage_pull(storage_ref.local, max_stacks, stack_size);
+    let commit = universe
+        .commit_segment_batch(storage_ref.segment, batch)
+        .expect("segment exists")
+        .expect("storage_pull should not fail");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StoragePull(stacks)) => stacks,
+        other => panic!("expected OpResult::StoragePull, got {other:?}"),
+    }
+}
 
 // =========================================================================
 // storage_info Tests
@@ -282,7 +306,7 @@ fn storage_pull_extracts_items() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
-    let pulled = universe.storage_pull(storage_ref, 2, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 2, 10);
     assert_eq!(pulled.len(), 2);
     assert_eq!(pulled[0].item_type, ITEM_A);
     assert_eq!(pulled[0].item_count, 10);
@@ -493,7 +517,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
     assert!(count_before > 0, "storage should have items");
 
     // Pull all items externally
-    universe.storage_pull(storage_ref, 10, 64).unwrap();
+    pull_via_queue(&mut universe, storage_ref, 10, 64);
     assert_eq!(universe.storage_item_count(storage_ref).unwrap(), 0);
 
     // Run more ticks — upstream belt should wake and deliver more items
@@ -604,19 +628,19 @@ fn pull_fifo_returns_items_in_insertion_order() {
         .unwrap();
 
     // FIFO is default — pull should return A first
-    let pulled = universe.storage_pull(storage_ref, 1, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_A);
     assert_eq!(pulled[0].item_count, 10);
 
     // Next pull should return B
-    let pulled = universe.storage_pull(storage_ref, 1, 20).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 20);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_B);
     assert_eq!(pulled[0].item_count, 20);
 
     // Final pull should return C
-    let pulled = universe.storage_pull(storage_ref, 1, 30).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 30);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_C);
     assert_eq!(pulled[0].item_count, 30);
@@ -654,19 +678,19 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
         .unwrap();
 
     // LIFO pull should return C (last pushed) first
-    let pulled = universe.storage_pull(storage_ref, 1, 30).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 30);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_C);
     assert_eq!(pulled[0].item_count, 30);
 
     // Next pull should return B
-    let pulled = universe.storage_pull(storage_ref, 1, 20).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 20);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_B);
     assert_eq!(pulled[0].item_count, 20);
 
     // Final pull should return A (first pushed)
-    let pulled = universe.storage_pull(storage_ref, 1, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_A);
     assert_eq!(pulled[0].item_count, 10);
@@ -698,7 +722,7 @@ fn pull_lifo_partial_stacks_from_back() {
         .unwrap();
 
     // Pull with stack_size=10 from LIFO — should take 10 from the back slot (B has 25)
-    let pulled = universe.storage_pull(storage_ref, 1, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
     assert_eq!(pulled.len(), 1);
     assert_eq!(pulled[0].item_type, ITEM_B);
     assert_eq!(pulled[0].item_count, 10);
@@ -749,7 +773,7 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
     // - Stack 1: 8 items of C (depletes C slot)
     // - Stack 2: 10 items of B (partial, B has 15)
     // - Stack 3: 5 items of B (depletes B slot)
-    let pulled = universe.storage_pull(storage_ref, 3, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 3, 10);
     assert_eq!(pulled.len(), 3);
 
     assert_eq!(pulled[0].item_type, ITEM_C);
@@ -828,7 +852,7 @@ fn switching_mode_mid_use_changes_extraction_direction() {
         .unwrap();
 
     // FIFO pull → should get A
-    let pulled = universe.storage_pull(storage_ref, 1, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
     assert_eq!(pulled[0].item_type, ITEM_A);
 
     // Switch to LIFO
@@ -837,7 +861,7 @@ fn switching_mode_mid_use_changes_extraction_direction() {
         .unwrap();
 
     // LIFO pull → should get C (back)
-    let pulled = universe.storage_pull(storage_ref, 1, 10).unwrap();
+    let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
     assert_eq!(pulled[0].item_type, ITEM_C);
 
     // Only B remains

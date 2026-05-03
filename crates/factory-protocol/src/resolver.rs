@@ -175,7 +175,8 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::DisconnectFluidInput { factory, .. }
             | MutationOp::DisconnectFluidOutput { factory, .. } => push_factory(factory, out),
             MutationOp::RemoveStorage { storage, .. }
-            | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => push_storage(storage, out),
+            | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+            | MutationOp::StoragePull { storage, .. } => push_storage(storage, out),
             MutationOp::RemoveRouter { router, .. } => push_router(router, out),
             MutationOp::RemoveStation { station, .. }
             | MutationOp::SetStationSlotItemType { station, .. }
@@ -274,7 +275,8 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::DisconnectFluidInput { factory, .. }
         | MutationOp::DisconnectFluidOutput { factory, .. } => is_cb_factory(factory),
         MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => is_cb_storage(storage),
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::StoragePull { storage, .. } => is_cb_storage(storage),
         MutationOp::RemoveRouter { router, .. } => is_cb_router(router),
         MutationOp::RemoveStation { station, .. }
         | MutationOp::SetStationSlotItemType { station, .. }
@@ -410,7 +412,8 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
             );
         }
         MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. } => {
+        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::StoragePull { storage, .. } => {
             rewrite_ref!(
                 storage,
                 WireRefKind::Storage,

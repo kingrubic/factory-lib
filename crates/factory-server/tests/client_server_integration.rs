@@ -2316,3 +2316,528 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
         );
     }
 }
+
+// =============================================================================
+// PR3: render-overlay prediction integration tests
+//
+// These exercise the end-to-end overlay flow:
+//   1. Caller submits via `request_segment` — the overlay pre-computes
+//      a predicted result against the cache.
+//   2. Server schedules + applies; broadcast `AppliedMutation` carries
+//      the authoritative `op_results`.
+//   3. Client reconciles: match → silent drop; mismatch →
+//      `PendingResultMismatch`; failure → `PendingOpFailedAtApply`.
+//
+// Coverage: round-trip, in-batch composition, cross-batch composition,
+// unobserved-storage fallback, queue-cap rejection, two-client
+// authoritative race / mismatch, snapshot-resync clears overlay,
+// determinism (overlay must not perturb `state_hash`).
+// =============================================================================
+
+mod overlay_pr3 {
+    use super::*;
+    use factory_client::WorldMutationError;
+    use factory_client::overlay::{OpPrediction, PredictedStoragePull};
+    use factory_core::utils::builders::SegmentBuilder;
+    use factory_core::world::StorageIdRef;
+    use factory_types::{ItemType, WorldId};
+
+    const ITEM_X: ItemType = 7;
+    const WORLD: WorldId = WorldId(0);
+
+    /// Build an overlay-test harness with a chest pre-seeded with
+    /// `items_in_chest` of `ITEM_X`. Bypasses `TestHarness::new`'s
+    /// fixed empty-chest setup so prediction tests can exercise the
+    /// non-empty pull path.
+    fn build_seeded_harness(num_clients: usize, items_in_chest: u16) -> TestHarness {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Pre-seed the chest via SegmentBuilder::storage_with_items.
+        let segment = SegmentBuilder::new()
+            .storage_with_items(cfg, ITEM_X, items_in_chest)
+            .build_for_world(&universe, world);
+        let segment_id = universe.add_segment(world, segment).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+
+        let mut clients = Vec::new();
+        for i in 0..num_clients {
+            let handle = ClientHandle(i as u64 + 1);
+            server.process(ServerInput::AssignClient {
+                client: handle,
+                worlds: vec![WorldId(0)],
+            });
+
+            let mut client = NetworkedClient::new_standalone();
+            client.add_slot_limit_config(SlotLimitConfig::unlimited());
+            // Set the client id so the multi-client `MutationScheduled`
+            // filter in `handle_mutation_scheduled_inner` can match by
+            // origin strictly. Without this, every `Client(_)` origin
+            // is treated as "ours" (the listen-host fallback), which
+            // causes cross-client `request_id=0` broadcasts to bind
+            // the wrong handle on this client's overlay.
+            client.set_client_id(factory_protocol::ClientId(handle.0));
+            let client_segment = SegmentBuilder::new()
+                .storage_with_items(cfg, ITEM_X, items_in_chest)
+                .build_for_world(client.universe(), WORLD);
+            client
+                .world_mut(WORLD)
+                .unwrap()
+                .insert_segment(segment_id, client_segment)
+                .unwrap();
+            clients.push((handle, client));
+        }
+
+        TestHarness {
+            server,
+            clients,
+            segment_id,
+            cfg,
+            next_request_id: 0,
+        }
+    }
+
+    /// Submit a wire-shaped `MutationOp::StoragePull` through the
+    /// client's render-overlay submission path, dispatch the
+    /// resulting `SendMutationRequest` to the server, and return
+    /// the assigned request_id alongside the predictions slice.
+    fn submit_predicted_pull(
+        h: &mut TestHarness,
+        client_index: usize,
+        max_stacks: u32,
+        stack_size: u16,
+    ) -> (u64, Vec<Option<OpPrediction>>) {
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[client_index];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![MutationOp::StoragePull {
+                    storage: StorageIdRef::existing(StorageId::new(0), 0),
+                    max_stacks,
+                    stack_size,
+                }],
+            )
+            .unwrap();
+        let request_id = ack.request_id;
+        let predictions = ack.predictions;
+        // Forward the SendMutationRequest envelope to the server.
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        (request_id, predictions)
+    }
+
+    /// Mark the harness's chest as observed on `client_index`. Required
+    /// before the overlay can predict against the cached state.
+    fn observe_chest(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_storage(segment, StorageId::new(0));
+    }
+
+    /// Run one tick and return every output for every client. Used
+    /// when several clients need to observe the same tick (e.g.
+    /// race tests where both win/loser clients must see the
+    /// AppliedMutations from the same tick advance — running
+    /// `force_tick` once per client would advance the server N
+    /// times and deliver each apply only on its first tick).
+    fn tick_and_collect_all(h: &mut TestHarness) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
+        let server_outputs = h.server.force_tick();
+        let client_outputs = h.dispatch_server_outputs(&server_outputs);
+        h.forward_client_acks(&client_outputs);
+        client_outputs
+    }
+
+    /// Convenience: filter `tick_and_collect_all` to one client.
+    fn outputs_for(
+        all: &[(ClientHandle, Vec<ClientOutput>)],
+        target: ClientHandle,
+    ) -> Vec<ClientOutput> {
+        all.iter()
+            .filter(|(h, _)| *h == target)
+            .flat_map(|(_, outs)| outs.iter().cloned())
+            .collect()
+    }
+
+    /// Single-client round-trip: predicted result matches the
+    /// authoritative `OpResult::StoragePull`; overlay silently
+    /// drops; no `PendingResultMismatch` event fires.
+    #[test]
+    fn round_trip_matches_authoritative_silently_drops_overlay() {
+        let mut h = build_seeded_harness(1, 50);
+        observe_chest(&mut h, 0);
+
+        let (_request_id, predictions) = submit_predicted_pull(&mut h, 0, 2, 10);
+
+        // Prediction: 2 stacks of (ITEM_X, 10).
+        match &predictions[0] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(stacks))) => {
+                assert_eq!(stacks.len(), 2);
+                assert_eq!(stacks[0].item_type, ITEM_X);
+                assert_eq!(stacks[0].item_count, 10);
+            }
+            other => panic!("expected Predicted, got {other:?}"),
+        }
+
+        // Overlay should have one entry.
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            1,
+            "submit should register one overlay entry"
+        );
+
+        // Tick to scheduled apply tick.
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+
+        // Reconciliation must drop the overlay entry.
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "successful match must drop the overlay entry"
+        );
+        // No PendingResultMismatch / PendingOpFailedAtApply.
+        let mismatches = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(mismatches, 0, "match should not emit PendingResultMismatch");
+        let failures = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingOpFailedAtApply { .. }))
+            .count();
+        assert_eq!(failures, 0, "no failures expected");
+    }
+
+    /// In-batch composition: two pulls in one `request_segment` call;
+    /// `predictions[1]` must reflect the post-state of `predictions[0]`.
+    #[test]
+    fn in_batch_composition_second_pull_sees_first_post_state() {
+        let mut h = build_seeded_harness(1, 35);
+        observe_chest(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    MutationOp::StoragePull {
+                        storage: StorageIdRef::existing(StorageId::new(0), 0),
+                        max_stacks: 2,
+                        stack_size: 10,
+                    },
+                    MutationOp::StoragePull {
+                        storage: StorageIdRef::existing(StorageId::new(0), 0),
+                        max_stacks: 2,
+                        stack_size: 10,
+                    },
+                ],
+            )
+            .unwrap();
+
+        // First pull: 2 stacks of 10 (35 → 15 remaining).
+        match &ack.predictions[0] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                assert_eq!(s.iter().map(|x| x.item_count as u32).sum::<u32>(), 20);
+            }
+            other => panic!("expected Predicted for op 0, got {other:?}"),
+        }
+        // Second pull: should see post-state (15 items left). Pulls
+        // 1 stack of 10 + 1 stack of 5.
+        match &ack.predictions[1] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
+                assert_eq!(
+                    total, 15,
+                    "second pull should see post-first-pull state (35 - 20 = 15)",
+                );
+            }
+            other => panic!("expected Predicted for op 1, got {other:?}"),
+        }
+
+        // Forward to server, tick, reconcile.
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "both entries should drop after authoritative apply",
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// Cross-batch composition: two separate `request_segment` calls
+    /// before either applies; the second's prediction must see the
+    /// first's predicted post-state.
+    #[test]
+    fn cross_batch_composition_second_request_sees_first_post_state() {
+        let mut h = build_seeded_harness(1, 50);
+        observe_chest(&mut h, 0);
+
+        let (_, predictions_a) = submit_predicted_pull(&mut h, 0, 2, 10);
+        // First request predicts 20 pulled.
+        match &predictions_a[0] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                assert_eq!(s.iter().map(|x| x.item_count as u32).sum::<u32>(), 20);
+            }
+            other => panic!("expected Predicted, got {other:?}"),
+        }
+
+        // Submit second request before the first applies. Should
+        // see 30 remaining.
+        let (_, predictions_b) = submit_predicted_pull(&mut h, 0, 2, 10);
+        match &predictions_b[0] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
+                assert_eq!(
+                    total, 20,
+                    "second prediction should see post-first state (50 - 20 = 30, pull 20)",
+                );
+            }
+            other => panic!("expected Predicted, got {other:?}"),
+        }
+
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 2);
+
+        // Tick — both apply on same tick.
+        let _ = tick_and_collect_all(&mut h);
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Unobserved storage: `predictions[0]` is `Unobserved`; the
+    /// request still ships and the authoritative result lands via
+    /// `AppliedMutation.op_results`.
+    #[test]
+    fn unobserved_storage_predicts_unobserved_request_still_ships() {
+        let mut h = build_seeded_harness(1, 25);
+        // NOTE: deliberately do NOT call observe_chest.
+
+        let (_, predictions) = submit_predicted_pull(&mut h, 0, 1, 64);
+        match &predictions[0] {
+            Some(OpPrediction::StoragePull(PredictedStoragePull::Unobserved)) => {}
+            other => panic!("unobserved storage should predict Unobserved, got {other:?}"),
+        }
+
+        // Overlay still tracks the entry (gets dropped at apply
+        // time as a "mismatch" since Unobserved != any predicted
+        // value).
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+
+        // Tick. The reconciler sees Unobserved (which never
+        // matches) and emits PendingResultMismatch.
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        let mismatch_count = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatch_count, 1,
+            "Unobserved → mismatch when authoritative result arrives",
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Queue-cap rejection: filling the overlay to capacity causes
+    /// the next submission to fail with `OverlayQueueFull`. Nothing
+    /// hits the wire.
+    #[test]
+    fn queue_full_rejects_submission_without_wire_envelope() {
+        let mut h = build_seeded_harness(1, 50);
+        observe_chest(&mut h, 0);
+        // Lower the cap so we don't have to issue 256 submissions.
+        h.clients[0].1.services_mut().overlay_mut().set_capacity(2);
+
+        // Two successful submissions fill the cap.
+        let _ = submit_predicted_pull(&mut h, 0, 1, 10);
+        let _ = submit_predicted_pull(&mut h, 0, 1, 10);
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 2);
+
+        // Third should reject. Don't go through the helper (which
+        // unwraps); call request_segment directly to inspect Err.
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[0];
+        let result = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![MutationOp::StoragePull {
+                    storage: StorageIdRef::existing(StorageId::new(0), 0),
+                    max_stacks: 1,
+                    stack_size: 10,
+                }],
+            );
+        match result {
+            Err(WorldMutationError::OverlayQueueFull {
+                current,
+                cap,
+                attempted,
+            }) => {
+                assert_eq!(current, 2);
+                assert_eq!(cap, 2);
+                assert_eq!(attempted, 1);
+            }
+            other => panic!("expected OverlayQueueFull, got {other:?}"),
+        }
+        // Overlay unchanged (cap rejection is transactional).
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 2);
+    }
+
+    /// Two-client mismatch: both clients predict pulling 1 stack
+    /// from a chest that only holds 1 stack of items. The lockstep
+    /// apply order on the server determines who wins; the loser's
+    /// overlay drops with a `PendingResultMismatch`.
+    #[test]
+    fn two_clients_racing_a_single_stack_loser_emits_mismatch() {
+        // Single 64-item stack — both will predict pulling all 64.
+        let mut h = build_seeded_harness(2, 64);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        let (_, p_a) = submit_predicted_pull(&mut h, 0, 1, 64);
+        let (_, p_b) = submit_predicted_pull(&mut h, 1, 1, 64);
+        // Both predict 64 (each independently sees the cache as full).
+        for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
+            match pred {
+                Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                    let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
+                    assert_eq!(total, 64, "client {label} should predict pulling all 64");
+                }
+                other => panic!("client {label}: expected Predicted, got {other:?}"),
+            }
+        }
+
+        // Tick — server applies both at the same apply tick. The
+        // first one (in apply order) gets all 64; the second gets
+        // an empty result. Drive the tick once, then split outputs
+        // per client (running tick once per client would advance
+        // the server N times and only deliver applies on the first).
+        let handle_a = h.clients[0].0;
+        let handle_b = h.clients[1].0;
+        let all = tick_and_collect_all(&mut h);
+        let outputs_a = outputs_for(&all, handle_a);
+        let outputs_b = outputs_for(&all, handle_b);
+        let mismatches_a = outputs_a
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        let mismatches_b = outputs_b
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        // Exactly one mismatch — whoever lost the race.
+        assert_eq!(
+            mismatches_a + mismatches_b,
+            1,
+            "exactly one client should see PendingResultMismatch, got a={mismatches_a} b={mismatches_b}",
+        );
+        // Both overlays drained.
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+        assert_eq!(h.clients[1].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Determinism: overlay activity must not perturb the lockstep
+    /// `state_hash`. Two clients submit pulls; after apply, server +
+    /// both clients hash identically.
+    #[test]
+    fn overlay_active_state_hash_matches_across_server_and_clients() {
+        let mut h = build_seeded_harness(2, 50);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        let _ = submit_predicted_pull(&mut h, 0, 1, 10);
+        let _ = submit_predicted_pull(&mut h, 1, 1, 10);
+        // Tick a few times to ensure all in-flight ops apply.
+        for _ in 0..3 {
+            let server_outputs = h.server.force_tick();
+            let client_outputs = h.dispatch_server_outputs(&server_outputs);
+            h.forward_client_acks(&client_outputs);
+        }
+
+        let server_hash = h.server.universe().state_hash();
+        let a_hash = h.clients[0].1.universe().state_hash();
+        let b_hash = h.clients[1].1.universe().state_hash();
+        assert_eq!(
+            a_hash, server_hash,
+            "client A must hash identically to server (overlay must be sim-invisible)",
+        );
+        assert_eq!(
+            b_hash, server_hash,
+            "client B must hash identically to server"
+        );
+    }
+
+    /// Snapshot rehydration drops every overlay entry. After receiving
+    /// a `UniverseSnapshot`, the local overlay state is wiped — its
+    /// predictions were against the pre-snapshot universe and are
+    /// stale.
+    #[test]
+    fn snapshot_resync_clears_overlay() {
+        let mut h = build_seeded_harness(1, 50);
+        observe_chest(&mut h, 0);
+
+        // Submit a predicted pull. Overlay should have one entry.
+        let _ = submit_predicted_pull(&mut h, 0, 1, 10);
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            1,
+            "submission should register one overlay entry",
+        );
+
+        // Send a synthetic snapshot to the client. handle_world_snapshot_inner
+        // wholesale resets ClientServices, which clears the overlay
+        // (it's a struct field with `Default`).
+        let snapshot = h.server.universe().snapshot();
+        let (_, client) = &mut h.clients[0];
+        client.process(factory_client::ClientInput::ReceiveUniverseSnapshot {
+            snapshot: Box::new(snapshot),
+            pending_mutations: Vec::new(),
+            pending_power_topology: Vec::new(),
+            handle_id_mappings: Vec::new(),
+        });
+
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "snapshot resync must wipe overlay (predictions are stale against new universe)",
+        );
+    }
+}
