@@ -300,9 +300,13 @@ fn station_slot_add_and_remove_items() {
     let slot = StationSlotId(0);
 
     // Add 10 items
-    let new_count = universe
-        .station_slot_add_items(station_ref, slot, 10)
-        .unwrap();
+    let new_count = super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        slot,
+        10,
+    )
+    .unwrap();
     assert_eq!(new_count, 10);
 
     // Verify via station_info
@@ -310,9 +314,13 @@ fn station_slot_add_and_remove_items() {
     assert_eq!(info.slots[0].item_count, 10);
 
     // Remove 3
-    let removed = universe
-        .station_slot_remove_items(station_ref, slot, 3)
-        .unwrap();
+    let removed = super::super::common::station_slot_remove_items_via_queue(
+        &mut universe,
+        station_ref,
+        slot,
+        3,
+    )
+    .unwrap();
     assert_eq!(removed, 3);
 
     // Verify count is now 7
@@ -340,12 +348,15 @@ fn station_slot_remove_items_clamps_to_available() {
     let slot = StationSlotId(0);
 
     // Add 5 items then try to remove 20
-    universe
-        .station_slot_add_items(station_ref, slot, 5)
+    super::super::common::station_slot_add_items_via_queue(&mut universe, station_ref, slot, 5)
         .unwrap();
-    let removed = universe
-        .station_slot_remove_items(station_ref, slot, 20)
-        .unwrap();
+    let removed = super::super::common::station_slot_remove_items_via_queue(
+        &mut universe,
+        station_ref,
+        slot,
+        20,
+    )
+    .unwrap();
     assert_eq!(removed, 5);
 
     // Slot should be empty
@@ -620,14 +631,22 @@ fn station_slot_ops_return_none_for_invalid_slot() {
 
     // Slot 5 doesn't exist (station has only slot 0)
     assert!(
-        universe
-            .station_slot_add_items(station_ref, StationSlotId(5), 1)
-            .is_none()
+        super::super::common::station_slot_add_items_via_queue(
+            &mut universe,
+            station_ref,
+            StationSlotId(5),
+            1,
+        )
+        .is_none()
     );
     assert!(
-        universe
-            .station_slot_remove_items(station_ref, StationSlotId(5), 1)
-            .is_none()
+        super::super::common::station_slot_remove_items_via_queue(
+            &mut universe,
+            station_ref,
+            StationSlotId(5),
+            1,
+        )
+        .is_none()
     );
 }
 
@@ -741,7 +760,12 @@ fn station_slot_to_belt_to_storage_transfers_items() {
     };
 
     // Pre-fill station slot with items.
-    universe.station_slot_add_items(station_ref, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        StationSlotId(0),
+        50,
+    );
 
     // Run enough ticks for the belt to carry items to storage.
     for _ in 0..200 {
@@ -819,7 +843,12 @@ fn manual_add_items_wakes_downstream_belt() {
     assert_eq!(items_before, 0, "No items should be in storage yet");
 
     // Manually add items — this should wake the downstream belt.
-    universe.station_slot_add_items(station_ref, StationSlotId(0), 30);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        StationSlotId(0),
+        30,
+    );
 
     // Run enough ticks for belt to carry items to storage.
     for _ in 0..200 {

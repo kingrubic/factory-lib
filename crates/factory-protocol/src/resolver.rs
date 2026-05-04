@@ -189,7 +189,9 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::SetStationSlotItemType { station, .. }
             | MutationOp::SetStationSlotMode { station, .. }
             | MutationOp::SetStationSlotLimitConfigId { station, .. }
-            | MutationOp::SetStationDroneCount { station, .. } => push_station(station, out),
+            | MutationOp::SetStationDroneCount { station, .. }
+            | MutationOp::StationSlotAddItems { station, .. }
+            | MutationOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
             MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
@@ -296,7 +298,9 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::SetStationSlotItemType { station, .. }
         | MutationOp::SetStationSlotMode { station, .. }
         | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. } => is_cb_station(station),
+        | MutationOp::SetStationDroneCount { station, .. }
+        | MutationOp::StationSlotAddItems { station, .. }
+        | MutationOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
         MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
@@ -464,7 +468,9 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | MutationOp::SetStationSlotItemType { station, .. }
         | MutationOp::SetStationSlotMode { station, .. }
         | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. } => {
+        | MutationOp::SetStationDroneCount { station, .. }
+        | MutationOp::StationSlotAddItems { station, .. }
+        | MutationOp::StationSlotRemoveItems { station, .. } => {
             rewrite_ref!(
                 station,
                 WireRefKind::Station,

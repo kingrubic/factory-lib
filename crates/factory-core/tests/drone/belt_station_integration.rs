@@ -193,7 +193,12 @@ fn drone_delivers_items_belt_carries_to_storage() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        50,
+    );
 
     // Segment B: demand station → belt → storage
     let segment_b = SegmentBuilder::new()
@@ -373,7 +378,12 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
     };
 
     // Pre-fill demand slot to capacity
-    universe.station_slot_add_items(station_ref, StationSlotId(0), 20);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        StationSlotId(0),
+        20,
+    );
 
     // Run a few ticks for demand evaluation
     for _ in 0..3 {
@@ -664,7 +674,12 @@ fn drone_delivery_wakes_sleeping_output_belt() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        50,
+    );
 
     // Segment B: demand station → belt → storage (belt initially sleeping, no items)
     let segment_b = SegmentBuilder::new()
@@ -748,7 +763,12 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        100,
+    );
 
     // Segment B: demand station (capacity=100) with belt input from storage.
     // The storage feeds items into the demand slot via belt, competing with drones.
@@ -857,7 +877,12 @@ fn concurrent_drone_deliveries_respect_capacity() {
             segment: seg_a_id,
             local: StationId(station_local),
         };
-        universe.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+        super::super::common::station_slot_add_items_via_queue(
+            &mut universe,
+            supply_ref,
+            StationSlotId(0),
+            100,
+        );
     }
 
     // Segment B: demand station (capacity=100) — no belt, drone-only input

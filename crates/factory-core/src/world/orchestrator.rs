@@ -21,8 +21,8 @@ use factory_types::{
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef,
     GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
+    TransportCostConfigId, TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -1447,34 +1447,6 @@ impl Universe {
             .lock()
             .unwrap()
             .station_drone_counts(station.local, mode)
-    }
-
-    /// Adds items to a station slot. Returns new item count.
-    /// Wakes the station so it can evaluate dispatch opportunities.
-    pub fn station_slot_add_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let seg = self.segment_arc(station.segment)?.clone();
-        let mut seg = seg.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.station_slot_add_items(station.local, slot, quantity)
-    }
-
-    /// Removes items from a station slot. Returns number actually removed.
-    /// Wakes the station so it can re-evaluate demand.
-    pub fn station_slot_remove_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let seg = self.segment_arc(station.segment)?.clone();
-        let mut seg = seg.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.station_slot_remove_items(station.local, slot, quantity)
     }
 
     /// Returns the current universe tick.

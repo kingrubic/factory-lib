@@ -2217,6 +2217,22 @@ pub(crate) enum PendingOperation {
         port: FactoryBufferPort,
         count: u16,
     },
+    /// Add items to a station slot. Wakes the station so it can
+    /// evaluate dispatch opportunities. Returns the new item count via
+    /// `OpResult::StationSlotAddItems`.
+    StationSlotAddItems {
+        station: BuilderStationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
+    /// Remove items from a station slot. Wakes the station so it can
+    /// re-evaluate demand. Returns the count actually removed via
+    /// `OpResult::StationSlotRemoveItems`.
+    StationSlotRemoveItems {
+        station: BuilderStationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
 }
 
 /// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
@@ -2408,43 +2424,6 @@ impl<'a> SegmentMutation<'a> {
             .station_arrays_mut()
             .set_coordinates(station_id, coords);
         self.segment.mark_station_dirty(station_id);
-    }
-
-    /// Adds items to a station slot. Returns the new item count, or None if invalid.
-    /// Wakes the station so it can evaluate dispatch opportunities.
-    pub fn station_slot_add_items(
-        &mut self,
-        id: StationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let sl = slot.0 as usize;
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        let count_before = arrays.station_slots(id)?.item_count(sl)?;
-        arrays.add_items(id, slot, quantity);
-        // wake folds in the cache dirty mark; `cache_tracking` is a
-        // disjoint field on Segment relative to `drone_state`, so we
-        // hand it to `arrays.wake` even while `arrays` itself was
-        // borrowed via `drone_state.station_arrays_mut()`.
-        arrays.wake(id, Some(&mut self.segment.cache_tracking));
-        Some(count_before + quantity)
-    }
-
-    /// Removes items from a station slot. Returns the number actually removed, or None if invalid.
-    /// Wakes the station so it can re-evaluate demand.
-    pub fn station_slot_remove_items(
-        &mut self,
-        id: StationId,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let sl = slot.0 as usize;
-        let arrays = self.segment.drone_state.station_arrays_mut();
-        let count = arrays.station_slots(id)?.item_count(sl)?;
-        let removed = quantity.min(count);
-        arrays.remove_items(id, slot, removed);
-        arrays.wake(id, Some(&mut self.segment.cache_tracking));
-        Some(removed)
     }
 
     // =========================================================================
@@ -3103,6 +3082,45 @@ impl SegmentMutationBatch {
                 }
                 FactoryBufferItemOp::Pull { port, count, .. } => {
                     apply_factory_buffer_pull(segment, fid, port, count, op_index, &mut result);
+                }
+            }
+        }
+        // Station-slot item ops (add + remove) — apply in **wire order**
+        // within the bin, same shape as the storage_item_ops and
+        // factory_buffer_item_ops loops above.
+        for (op_index, op) in ops.station_slot_item_ops {
+            let station_ref = *op.station_ref();
+            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
+                push_dep_failure(&mut failures, op_index, dep_error);
+                continue;
+            }
+            // Silently skip ops on stations removed earlier in the same batch.
+            let Some(sid) = station_ref.resolve(&result.added_stations) else {
+                continue;
+            };
+            if !segment.drone_state().station_arrays().is_valid(sid) {
+                continue;
+            }
+            match op {
+                StationSlotItemOp::Add { slot, quantity, .. } => {
+                    apply_station_slot_add_items(
+                        segment,
+                        sid,
+                        slot,
+                        quantity,
+                        op_index,
+                        &mut result,
+                    );
+                }
+                StationSlotItemOp::Remove { slot, quantity, .. } => {
+                    apply_station_slot_remove_items(
+                        segment,
+                        sid,
+                        slot,
+                        quantity,
+                        op_index,
+                        &mut result,
+                    );
                 }
             }
         }
@@ -4259,6 +4277,40 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    /// Queues a `station_slot_add_items`. Writes
+    /// `OpResult::StationSlotAddItems` with the new item count after
+    /// the add.
+    pub fn station_slot_add_items(
+        &mut self,
+        station: impl Into<BuilderStationRef>,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StationSlotAddItems {
+            station: station.into(),
+            slot,
+            quantity,
+        });
+        self
+    }
+
+    /// Queues a `station_slot_remove_items`. Writes
+    /// `OpResult::StationSlotRemoveItems` with the count actually
+    /// removed (clamped to the slot's current count).
+    pub fn station_slot_remove_items(
+        &mut self,
+        station: impl Into<BuilderStationRef>,
+        slot: StationSlotId,
+        quantity: u16,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::StationSlotRemoveItems {
+            station: station.into(),
+            slot,
+            quantity,
+        });
+        self
+    }
 }
 
 // =============================================================================
@@ -4394,6 +4446,10 @@ struct CategorizedOps {
     /// (push + pull). Filled in wire order; commit_inner iterates in
     /// that order. See `FactoryBufferItemOp` doc.
     factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)>,
+    /// Consolidated bin for the 2 station-slot item ops (add + remove).
+    /// Filled in wire order; commit_inner iterates in that order. See
+    /// `StationSlotItemOp` doc.
+    station_slot_item_ops: Vec<(usize, StationSlotItemOp)>,
 }
 
 /// Private error type for edge-add failures that carries the belt ID
@@ -4438,6 +4494,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut station_drone_ops = Vec::new();
     let mut storage_item_ops: Vec<(usize, StorageItemOp)> = Vec::new();
     let mut factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)> = Vec::new();
+    let mut station_slot_item_ops: Vec<(usize, StationSlotItemOp)> = Vec::new();
 
     for (op_index, op) in pending.into_iter().enumerate() {
         match op {
@@ -4697,6 +4754,34 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                     },
                 ));
             }
+            PendingOperation::StationSlotAddItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                station_slot_item_ops.push((
+                    op_index,
+                    StationSlotItemOp::Add {
+                        station,
+                        slot,
+                        quantity,
+                    },
+                ));
+            }
+            PendingOperation::StationSlotRemoveItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                station_slot_item_ops.push((
+                    op_index,
+                    StationSlotItemOp::Remove {
+                        station,
+                        slot,
+                        quantity,
+                    },
+                ));
+            }
         }
     }
 
@@ -4730,6 +4815,7 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         station_drone_ops,
         storage_item_ops,
         factory_buffer_item_ops,
+        station_slot_item_ops,
     }
 }
 
@@ -6023,6 +6109,60 @@ fn apply_factory_buffer_pull(
     segment
         .factory_arrays
         .wake(factory_id, next_tick, Some(&mut segment.cache_tracking));
+}
+
+/// Applies a queued [`PendingOperation::StationSlotAddItems`] op:
+/// looks up the slot's current count, adds `quantity`, wakes the
+/// station, and writes `OpResult::StationSlotAddItems(new_count)` into
+/// `result.op_results[op_index]`. Mirrors the dropped immediate
+/// `SegmentMutation::station_slot_add_items` body.
+fn apply_station_slot_add_items(
+    segment: &mut Segment,
+    station_id: StationId,
+    slot: StationSlotId,
+    quantity: u16,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let sl = slot.0 as usize;
+    let arrays = segment.drone_state.station_arrays_mut();
+    let Some(slots) = arrays.station_slots(station_id) else {
+        return;
+    };
+    let Some(count_before) = slots.item_count(sl) else {
+        return;
+    };
+    arrays.add_items(station_id, slot, quantity);
+    arrays.wake(station_id, Some(&mut segment.cache_tracking));
+    result.op_results[op_index] = Some(OpResult::StationSlotAddItems(count_before + quantity));
+}
+
+/// Applies a queued [`PendingOperation::StationSlotRemoveItems`] op:
+/// looks up the slot's current count, removes `min(quantity, count)`,
+/// wakes the station, and writes
+/// `OpResult::StationSlotRemoveItems(removed)` into
+/// `result.op_results[op_index]`. Mirrors the dropped immediate
+/// `SegmentMutation::station_slot_remove_items` body.
+fn apply_station_slot_remove_items(
+    segment: &mut Segment,
+    station_id: StationId,
+    slot: StationSlotId,
+    quantity: u16,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    let sl = slot.0 as usize;
+    let arrays = segment.drone_state.station_arrays_mut();
+    let Some(slots) = arrays.station_slots(station_id) else {
+        return;
+    };
+    let Some(count) = slots.item_count(sl) else {
+        return;
+    };
+    let removed = quantity.min(count);
+    arrays.remove_items(station_id, slot, removed);
+    arrays.wake(station_id, Some(&mut segment.cache_tracking));
+    result.op_results[op_index] = Some(OpResult::StationSlotRemoveItems(removed));
 }
 
 fn apply_storage_slot_limit_config_id(
@@ -7899,6 +8039,37 @@ impl FactoryBufferItemOp {
     fn factory_ref(&self) -> &BuilderFactoryRef {
         match self {
             Self::Push { factory, .. } | Self::Pull { factory, .. } => factory,
+        }
+    }
+}
+
+/// One of the two station-slot item-count ops (add + remove). Carried
+/// in the consolidated `CategorizedOps::station_slot_item_ops` bin so
+/// add and remove apply in **wire order** within a single batch — same
+/// shape as `StorageItemOp` and `FactoryBufferItemOp` (PR4 design
+/// decision #8 in `.tmp/plan_overlay_implementation.md`, generalized
+/// to all "item-count" op families). Wire order matches caller
+/// intuition for player-driven inventory flows.
+#[derive(Debug, Clone)]
+enum StationSlotItemOp {
+    Add {
+        station: BuilderStationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
+    Remove {
+        station: BuilderStationRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
+}
+
+impl StationSlotItemOp {
+    /// Returns the `BuilderStationRef` this op targets — used by the
+    /// commit pipeline's dep_failed → resolve → is_valid pre-pass.
+    fn station_ref(&self) -> &BuilderStationRef {
+        match self {
+            Self::Add { station, .. } | Self::Remove { station, .. } => station,
         }
     }
 }

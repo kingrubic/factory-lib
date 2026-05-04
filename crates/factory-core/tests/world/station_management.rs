@@ -170,7 +170,12 @@ fn coord_change_persists_through_simulation() {
     let demander = StationRef::new(segment_id, station_ids[1]);
 
     // Seed supplier with items
-    universe.station_slot_add_items(supplier, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supplier,
+        StationSlotId(0),
+        50,
+    );
 
     // Run some ticks
     for _ in 0..20 {

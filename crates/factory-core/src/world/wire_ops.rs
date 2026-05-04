@@ -323,6 +323,25 @@ pub enum MutationOp {
         port: FactoryBufferPort,
         count: u16,
     },
+    /// Add `quantity` items to a station slot. Maps to
+    /// `SegmentMutationBatch::station_slot_add_items`. Wakes the
+    /// station. Returns the new item count via
+    /// `OpResult::StationSlotAddItems`.
+    StationSlotAddItems {
+        station: StationIdRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
+    /// Remove up to `quantity` items from a station slot (clamped to
+    /// the slot's current count). Maps to
+    /// `SegmentMutationBatch::station_slot_remove_items`. Wakes the
+    /// station. Returns the count actually removed via
+    /// `OpResult::StationSlotRemoveItems`.
+    StationSlotRemoveItems {
+        station: StationIdRef,
+        slot: StationSlotId,
+        quantity: u16,
+    },
 }
 
 // =============================================================================
@@ -597,6 +616,20 @@ pub fn apply_ops_to_batch(
             } => {
                 m.factory_buffer_pull(*factory, *port, *count);
             }
+            MutationOp::StationSlotAddItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                m.station_slot_add_items(*station, *slot, *quantity);
+            }
+            MutationOp::StationSlotRemoveItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                m.station_slot_remove_items(*station, *slot, *quantity);
+            }
         }
     }
 }
@@ -856,7 +889,9 @@ fn validate_op_at_index(
         | MutationOp::SetStationSlotItemType { station, .. }
         | MutationOp::SetStationSlotMode { station, .. }
         | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. } => {
+        | MutationOp::SetStationDroneCount { station, .. }
+        | MutationOp::StationSlotAddItems { station, .. }
+        | MutationOp::StationSlotRemoveItems { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe.validate_station_ref(r, *generation).map_err(|e| {
@@ -1212,7 +1247,9 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::StorageSplitStack { .. }
         | MutationOp::StoragePushStacks { .. }
         | MutationOp::FactoryBufferPush { .. }
-        | MutationOp::FactoryBufferPull { .. } => Ok(()),
+        | MutationOp::FactoryBufferPull { .. }
+        | MutationOp::StationSlotAddItems { .. }
+        | MutationOp::StationSlotRemoveItems { .. } => Ok(()),
     }
 }
 
@@ -1477,7 +1514,9 @@ mod cascade_remap_tests {
                 | MutationOp::StorageSplitStack { .. }
                 | MutationOp::StoragePushStacks { .. }
                 | MutationOp::FactoryBufferPush { .. }
-                | MutationOp::FactoryBufferPull { .. } => "no-pending-belt-or-tank",
+                | MutationOp::FactoryBufferPull { .. }
+                | MutationOp::StationSlotAddItems { .. }
+                | MutationOp::StationSlotRemoveItems { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -2693,6 +2732,209 @@ mod cascade_remap_tests {
             match &failures[0] {
                 WireValidationError::StaleRef { kind, .. } => {
                     assert_eq!(*kind, WireRefKind::Factory);
+                }
+                other => panic!("expected StaleRef, got {other:?}"),
+            }
+        }
+    }
+
+    /// PR6 — wire round-trip for `StationSlotAddItems` +
+    /// `StationSlotRemoveItems` emit `OpResult::StationSlot{Add,Remove}Items`
+    /// slots. Combined into one test (mirroring PR5's
+    /// `wire_factory_buffer_ops_round_trip_emit_op_results`) because the
+    /// two ops naturally compose: add items, then remove them; both
+    /// observe the post-add state in wire order within a single batch.
+    #[test]
+    fn wire_station_slot_item_ops_round_trip_emit_op_results() {
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use crate::logistics::SlotLimitConfig;
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::mutation::{OpResult, StationSpec};
+        use crate::world::{StationIdRef, Universe};
+        use factory_types::{GlobalPosition, ItemType, PowerNodeRef, StationId, StationSlotId};
+        const ITEM_X: ItemType = 7;
+        const SLOT_CAP: u16 = 100;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let power_node =
+            PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
+        let _ = universe.network_for_node(power_node).unwrap();
+        let pg = universe
+            .world_mut(world)
+            .unwrap()
+            .add_passive_generator(10000);
+        universe
+            .world_mut(world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
+        let drone_net = universe.add_drone_network();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        let seg_id = universe.add_segment(world, segment).unwrap();
+        let power_net = universe.network_for_node(power_node).unwrap();
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.add_station(StationSpec {
+                    config: StationConfig::new(
+                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                        cfg,
+                    )
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    power_network_id: Some(power_net.local),
+                });
+            })
+            .unwrap()
+            .unwrap();
+        let station_id = StationId::new(0);
+        let station_ref = StationIdRef::existing(station_id, 0);
+
+        // Add 25 items to slot 0 — predicted new count = 25.
+        let add_ops = vec![MutationOp::StationSlotAddItems {
+            station: station_ref,
+            slot: StationSlotId(0),
+            quantity: 25,
+        }];
+        let add_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &add_ops))
+            .unwrap()
+            .unwrap();
+        match add_commit.op_results[0] {
+            Some(OpResult::StationSlotAddItems(new_count)) => assert_eq!(new_count, 25),
+            ref other => panic!("expected StationSlotAddItems(25), got {other:?}"),
+        }
+
+        // Remove 10 items — should return 10.
+        let remove_ops = vec![MutationOp::StationSlotRemoveItems {
+            station: station_ref,
+            slot: StationSlotId(0),
+            quantity: 10,
+        }];
+        let remove_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &remove_ops))
+            .unwrap()
+            .unwrap();
+        match remove_commit.op_results[0] {
+            Some(OpResult::StationSlotRemoveItems(removed)) => assert_eq!(removed, 10),
+            ref other => panic!("expected StationSlotRemoveItems(10), got {other:?}"),
+        }
+
+        // Remove-too-many: clamp to current count.
+        let drain_ops = vec![MutationOp::StationSlotRemoveItems {
+            station: station_ref,
+            slot: StationSlotId(0),
+            quantity: 999,
+        }];
+        let drain_commit = universe
+            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &drain_ops))
+            .unwrap()
+            .unwrap();
+        match drain_commit.op_results[0] {
+            Some(OpResult::StationSlotRemoveItems(removed)) => assert_eq!(removed, 15),
+            ref other => panic!("expected StationSlotRemoveItems(15), got {other:?}"),
+        }
+    }
+
+    /// PR6 — stale `StationIdRef::External` generation on
+    /// `StationSlotAddItems` / `StationSlotRemoveItems` surfaces through
+    /// `validate_op_at_index` (proves the new variants are folded into
+    /// the station-ref validation arm).
+    #[test]
+    fn wire_station_slot_item_ops_stale_ref_validates() {
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use crate::logistics::SlotLimitConfig;
+        use crate::utils::builders::SegmentBuilder;
+        use crate::world::mutation::StationSpec;
+        use crate::world::{StationIdRef, Universe};
+        use factory_types::{GlobalPosition, ItemType, PowerNodeRef, StationId, StationSlotId};
+        const ITEM_X: ItemType = 7;
+        const SLOT_CAP: u16 = 100;
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let power_node =
+            PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
+        let _ = universe.network_for_node(power_node).unwrap();
+        let pg = universe
+            .world_mut(world)
+            .unwrap()
+            .add_passive_generator(10000);
+        universe
+            .world_mut(world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
+        let drone_net = universe.add_drone_network();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        let seg_id = universe.add_segment(world, segment).unwrap();
+        let power_net = universe.network_for_node(power_node).unwrap();
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.add_station(StationSpec {
+                    config: StationConfig::new(
+                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                        cfg,
+                    )
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    power_network_id: Some(power_net.local),
+                });
+            })
+            .unwrap()
+            .unwrap();
+        let station_id = StationId::new(0);
+        // Remove and re-add the station to bump the generation.
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.remove_station(station_id);
+            })
+            .unwrap()
+            .unwrap();
+        universe
+            .mutate_segment(seg_id, |m| {
+                m.add_station(StationSpec {
+                    config: StationConfig::new(
+                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                        cfg,
+                    )
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    power_network_id: Some(power_net.local),
+                });
+            })
+            .unwrap()
+            .unwrap();
+        let stale = StationIdRef::existing(station_id, 0);
+        let cases: Vec<MutationOp> = vec![
+            MutationOp::StationSlotAddItems {
+                station: stale,
+                slot: StationSlotId(0),
+                quantity: 1,
+            },
+            MutationOp::StationSlotRemoveItems {
+                station: stale,
+                slot: StationSlotId(0),
+                quantity: 1,
+            },
+        ];
+        for op in &cases {
+            let failures =
+                universe.collect_wire_validation_failures(seg_id, std::slice::from_ref(op));
+            assert_eq!(
+                failures.len(),
+                1,
+                "stale station gen on {op:?} must be caught",
+            );
+            match &failures[0] {
+                WireValidationError::StaleRef { kind, .. } => {
+                    assert_eq!(*kind, WireRefKind::Station);
                 }
                 other => panic!("expected StaleRef, got {other:?}"),
             }

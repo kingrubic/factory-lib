@@ -55,7 +55,7 @@ use std::collections::{BTreeMap, HashMap};
 use factory_core::logistics::{MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack};
 use factory_core::production::FactoryBufferPort;
 use factory_protocol::ScheduledMutationHandle;
-use factory_types::{FactoryId, StorageId};
+use factory_types::{FactoryId, StationId, StationSlotId, StorageId};
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 
@@ -82,7 +82,9 @@ pub struct RequestKey {
 /// resolver enumerate prior overlay entries against the same view
 /// without walking the full queue. PR5 adds `FactoryItemBuffer`
 /// (per-port — two ops on the same factory but different ports touch
-/// disjoint state and don't compose). PR6 will add `StationSlot`.
+/// disjoint state and don't compose). PR6 adds `StationSlot` (per
+/// `(station, slot)` — slots on the same station hold disjoint
+/// item-count state).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
     Storage(StorageId),
@@ -90,6 +92,9 @@ pub enum DomainKey {
     /// `(factory, port)` chain; ops on different ports of the same
     /// factory don't.
     FactoryItemBuffer(FactoryId, FactoryBufferPort),
+    /// One station slot. Add and remove on the same `(station, slot)`
+    /// chain; ops on different slots of the same station don't.
+    StationSlot(StationId, StationSlotId),
 }
 
 /// Predicted return value for an overlayable op. Mirrors the
@@ -108,6 +113,8 @@ pub enum OpPrediction {
     StoragePushStacks(PredictedStoragePushStacks),
     FactoryBufferPush(PredictedFactoryBufferPush),
     FactoryBufferPull(PredictedFactoryBufferPull),
+    StationSlotAddItems(PredictedStationSlotAddItems),
+    StationSlotRemoveItems(PredictedStationSlotRemoveItems),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -159,6 +166,20 @@ pub enum PredictedFactoryBufferPush {
 #[derive(Debug, Clone, PartialEq)]
 pub enum PredictedFactoryBufferPull {
     Predicted(Option<Stack>),
+    Unobserved,
+}
+
+/// Predicted new item count for a `station_slot_add_items`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStationSlotAddItems {
+    Predicted(u16),
+    Unobserved,
+}
+
+/// Predicted count actually removed for a `station_slot_remove_items`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum PredictedStationSlotRemoveItems {
+    Predicted(u16),
     Unobserved,
 }
 
@@ -214,6 +235,16 @@ pub enum PendingOpInputs {
         factory_id: FactoryId,
         port: FactoryBufferPort,
         count: u16,
+    },
+    StationSlotAddItems {
+        station_id: StationId,
+        slot: StationSlotId,
+        quantity: u16,
+    },
+    StationSlotRemoveItems {
+        station_id: StationId,
+        slot: StationSlotId,
+        quantity: u16,
     },
 }
 
@@ -503,10 +534,13 @@ fn replay_into_temp_storage(
         PendingOpInputs::StoragePushStacks { stacks, .. } => {
             let _ = temp.push_stacks(stacks, config);
         }
-        // Non-storage priors (FactoryBuffer*) shouldn't appear on a
-        // Storage-keyed prior list — the per-domain index is the source
-        // of truth. Tolerate by leaving the temp untouched.
-        PendingOpInputs::FactoryBufferPush { .. } | PendingOpInputs::FactoryBufferPull { .. } => {}
+        // Non-storage priors shouldn't appear on a Storage-keyed prior
+        // list — the per-domain index is the source of truth. Tolerate
+        // by leaving the temp untouched.
+        PendingOpInputs::FactoryBufferPush { .. }
+        | PendingOpInputs::FactoryBufferPull { .. }
+        | PendingOpInputs::StationSlotAddItems { .. }
+        | PendingOpInputs::StationSlotRemoveItems { .. } => {}
     }
 }
 
@@ -716,4 +750,79 @@ pub(crate) fn buffer_slot_info_for(
         FactoryBufferPort::Input(idx) => cached.inputs().get(idx),
         FactoryBufferPort::Output(idx) => cached.outputs().get(idx),
     }
+}
+
+// =============================================================================
+// Station-slot item ops (add + remove)
+// =============================================================================
+//
+// PR6 — value-resolver follows the simplest variant of the overlay
+// pattern. The arithmetic is trivial:
+//
+// - add_items: `new_count = count + quantity` (sim path is unchecked
+//   add; capacity is not enforced at the apply helper).
+// - remove_items: `removed = quantity.min(count)`.
+//
+// `StationCacheEntry::slots()` exposes both `item_count` and
+// `capacity` directly via `StationSlotInfo`, so a `from_observed_*`
+// constructor would be ceremony — we duplicate the two-line
+// arithmetic per "API shape decisions resolved" #5 (Option B in
+// `.tmp/plan_overlay_implementation.md`'s PR6 start state).
+
+/// Walks priors that touch the same `(station, slot)` domain and
+/// computes the predicted item count after replaying them, starting
+/// from `cached_count`. Each prior either adds its quantity (Add) or
+/// subtracts what was actually removed (Remove, clamped against the
+/// running count). `Unobserved` priors are skipped — we couldn't
+/// predict their effect at submit time, so we can't replay either.
+fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 {
+    let mut count = cached_count;
+    for prior in priors {
+        let was_unobserved = matches!(
+            prior.predicted,
+            OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Unobserved)
+                | OpPrediction::StationSlotRemoveItems(PredictedStationSlotRemoveItems::Unobserved)
+        );
+        if was_unobserved {
+            continue;
+        }
+        match &prior.op_inputs {
+            PendingOpInputs::StationSlotAddItems { quantity, .. } => {
+                count = count.saturating_add(*quantity);
+            }
+            PendingOpInputs::StationSlotRemoveItems { quantity, .. } => {
+                count = count.saturating_sub(quantity.min(&count).to_owned());
+            }
+            // Other PendingOpInputs variants only touch storage / factory
+            // domains — they should never appear on a StationSlot-keyed
+            // prior list.
+            _ => {}
+        }
+    }
+    count
+}
+
+/// Predict `station_slot_add_items` against the cached slot count plus
+/// priors. Returns the new item count after the add. Mirrors the sim
+/// path's unchecked `count + quantity` (no capacity clamp at apply
+/// time).
+pub fn predict_station_slot_add_items(
+    cached_count: u16,
+    priors: &[&PendingOp],
+    quantity: u16,
+) -> u16 {
+    let count = replayed_station_slot_count(cached_count, priors);
+    count.saturating_add(quantity)
+}
+
+/// Predict `station_slot_remove_items` against the cached slot count
+/// plus priors. Returns the count actually removed (clamped to the
+/// running count, mirroring the sim path's `quantity.min(count)`).
+pub fn predict_station_slot_remove_items(
+    cached_count: u16,
+    priors: &[&PendingOp],
+    quantity: u16,
+) -> u16 {
+    let count = replayed_station_slot_count(cached_count, priors);
+    quantity.min(count)
 }

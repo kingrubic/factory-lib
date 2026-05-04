@@ -20,12 +20,13 @@ use factory_types::{SegmentId, Ticks, WorldId};
 use crate::ClientOutput;
 use crate::overlay::{
     DomainKey, OpPrediction, OverlayService, PendingOp, PendingOpInputs,
-    PredictedFactoryBufferPull, PredictedFactoryBufferPush, PredictedStorageMoveStack,
-    PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
-    PredictedStorageSplitStack, PredictedStorageTakeSlot, RequestKey, buffer_slot_info_for,
-    predict_factory_buffer_pull, predict_factory_buffer_push, predict_storage_move_stack,
-    predict_storage_pull, predict_storage_push_stacks, predict_storage_set_slot,
-    predict_storage_split_stack, predict_storage_take_slot,
+    PredictedFactoryBufferPull, PredictedFactoryBufferPush, PredictedStationSlotAddItems,
+    PredictedStationSlotRemoveItems, PredictedStorageMoveStack, PredictedStoragePull,
+    PredictedStoragePushStacks, PredictedStorageSetSlot, PredictedStorageSplitStack,
+    PredictedStorageTakeSlot, RequestKey, buffer_slot_info_for, predict_factory_buffer_pull,
+    predict_factory_buffer_push, predict_station_slot_add_items, predict_station_slot_remove_items,
+    predict_storage_move_stack, predict_storage_pull, predict_storage_push_stacks,
+    predict_storage_set_slot, predict_storage_split_stack, predict_storage_take_slot,
 };
 use crate::services::OverlayCacheView;
 
@@ -118,13 +119,12 @@ pub struct SubmissionAck {
 ///
 /// **Must stay in sync with `categorize_operations` in
 /// `factory-core::world::mutation`.** Storage item ops (PR4: 6
-/// variants) and factory connection-buffer item ops (PR5: 2 variants)
-/// each live in a single bin server-side and apply in wire order
-/// within their bin — so all variants in one bin share the same value
-/// here. Rust's `sort_by_key` is stable, so the overlay's
-/// pre-prediction sort preserves wire order within each bin to match
-/// the server's apply order. PR6 will add a third bin for station-slot
-/// ops with its own constant.
+/// variants), factory connection-buffer item ops (PR5: 2 variants),
+/// and station-slot item ops (PR6: 2 variants) each live in a single
+/// bin server-side and apply in wire order within their bin — so all
+/// variants in one bin share the same value here. Rust's `sort_by_key`
+/// is stable, so the overlay's pre-prediction sort preserves wire
+/// order within each bin to match the server's apply order.
 fn op_apply_order_kind(op: &MutationOp) -> u8 {
     match op {
         MutationOp::StoragePull { .. }
@@ -134,6 +134,7 @@ fn op_apply_order_kind(op: &MutationOp) -> u8 {
         | MutationOp::StorageSplitStack { .. }
         | MutationOp::StoragePushStacks { .. } => 0,
         MutationOp::FactoryBufferPush { .. } | MutationOp::FactoryBufferPull { .. } => 1,
+        MutationOp::StationSlotAddItems { .. } | MutationOp::StationSlotRemoveItems { .. } => 2,
         // Non-overlay ops aren't replayed; sentinel keeps them out of
         // the way of the tracked-op ordering.
         _ => u8::MAX,
@@ -411,6 +412,18 @@ impl<'a> WorldMutationClient<'a> {
                 factory_core::world::FactoryIdRef::External { id, .. } => Some(*id),
                 factory_core::world::FactoryIdRef::Pending(_)
                 | factory_core::world::FactoryIdRef::PendingInScheduled { .. } => None,
+            }
+        }
+        // Mirror of `resolve_storage_id` / `resolve_factory_id` for
+        // station refs. PR6: the `StationSlotAddItems` /
+        // `StationSlotRemoveItems` ops carry a `StationIdRef`.
+        fn resolve_station_id(
+            station: &factory_core::world::StationIdRef,
+        ) -> Option<factory_types::StationId> {
+            match station {
+                factory_core::world::StationIdRef::External { id, .. } => Some(*id),
+                factory_core::world::StationIdRef::Pending(_)
+                | factory_core::world::StationIdRef::PendingInScheduled { .. } => None,
             }
         }
         // Build a `PendingOp` from a (predicted, op_inputs, domain) triple.
@@ -742,8 +755,87 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            // PR6 will add arms for station-slot item-count ops. Everything
-            // else is non-overlayable.
+            MutationOp::StationSlotAddItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                let Some(station_id) = resolve_station_id(station) else {
+                    return Some(mk_op(
+                        OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Unobserved),
+                        PendingOpInputs::StationSlotAddItems {
+                            station_id: factory_types::StationId::NONE,
+                            slot: *slot,
+                            quantity: *quantity,
+                        },
+                        DomainKey::StationSlot(factory_types::StationId::NONE, *slot),
+                    ));
+                };
+                let domain = DomainKey::StationSlot(station_id, *slot);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let cached_count = self
+                    .cache_view
+                    .observed_station(segment, station_id)
+                    .and_then(|entry| entry.slots().get(slot.0 as usize))
+                    .map(|info| info.item_count);
+                let predicted = match cached_count {
+                    None => PredictedStationSlotAddItems::Unobserved,
+                    Some(count) => PredictedStationSlotAddItems::Predicted(
+                        predict_station_slot_add_items(count, &priors, *quantity),
+                    ),
+                };
+                Some(mk_op(
+                    OpPrediction::StationSlotAddItems(predicted),
+                    PendingOpInputs::StationSlotAddItems {
+                        station_id,
+                        slot: *slot,
+                        quantity: *quantity,
+                    },
+                    domain,
+                ))
+            }
+            MutationOp::StationSlotRemoveItems {
+                station,
+                slot,
+                quantity,
+            } => {
+                let Some(station_id) = resolve_station_id(station) else {
+                    return Some(mk_op(
+                        OpPrediction::StationSlotRemoveItems(
+                            PredictedStationSlotRemoveItems::Unobserved,
+                        ),
+                        PendingOpInputs::StationSlotRemoveItems {
+                            station_id: factory_types::StationId::NONE,
+                            slot: *slot,
+                            quantity: *quantity,
+                        },
+                        DomainKey::StationSlot(factory_types::StationId::NONE, *slot),
+                    ));
+                };
+                let domain = DomainKey::StationSlot(station_id, *slot);
+                let priors = collect_priors(self.overlay, staged_pending, domain);
+                let cached_count = self
+                    .cache_view
+                    .observed_station(segment, station_id)
+                    .and_then(|entry| entry.slots().get(slot.0 as usize))
+                    .map(|info| info.item_count);
+                let predicted = match cached_count {
+                    None => PredictedStationSlotRemoveItems::Unobserved,
+                    Some(count) => PredictedStationSlotRemoveItems::Predicted(
+                        predict_station_slot_remove_items(count, &priors, *quantity),
+                    ),
+                };
+                Some(mk_op(
+                    OpPrediction::StationSlotRemoveItems(predicted),
+                    PendingOpInputs::StationSlotRemoveItems {
+                        station_id,
+                        slot: *slot,
+                        quantity: *quantity,
+                    },
+                    domain,
+                ))
+            }
+            // Anything else is non-overlayable.
             _ => None,
         }
     }

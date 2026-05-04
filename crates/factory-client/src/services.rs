@@ -156,6 +156,7 @@ impl ClientServices {
             overlay,
             storage_caches,
             factory_buffer_state_caches,
+            station_caches,
             ..
         } = self;
         (
@@ -163,6 +164,7 @@ impl ClientServices {
             OverlayCacheView {
                 storage_caches: &*storage_caches,
                 factory_buffer_state_caches: &*factory_buffer_state_caches,
+                station_caches: &*station_caches,
             },
         )
     }
@@ -1841,6 +1843,7 @@ pub(crate) struct OverlayCacheView<'a> {
     pub(crate) storage_caches: &'a HashMap<SegmentId, EntityCache<StorageId, StorageCacheEntry>>,
     pub(crate) factory_buffer_state_caches:
         &'a HashMap<SegmentId, EntityCache<FactoryId, FactoryBufferStateCacheEntry>>,
+    pub(crate) station_caches: &'a HashMap<SegmentId, EntityCache<StationId, StationCacheEntry>>,
 }
 
 impl<'a> OverlayCacheView<'a> {
@@ -1867,6 +1870,19 @@ impl<'a> OverlayCacheView<'a> {
     ) -> Option<&FactoryBufferStateCacheEntry> {
         let cache = self.factory_buffer_state_caches.get(&segment)?;
         cache.get(factory)
+    }
+
+    /// Returns the cached [`StationCacheEntry`] for `(segment, station)`,
+    /// or `None` if the station isn't observed. PR6 — used by
+    /// `predict_station_slot_add_items` / `predict_station_slot_remove_items`
+    /// to look up the cached per-slot item count.
+    pub(crate) fn observed_station(
+        &self,
+        segment: SegmentId,
+        station: StationId,
+    ) -> Option<&StationCacheEntry> {
+        let cache = self.station_caches.get(&segment)?;
+        cache.get(station)
     }
 }
 

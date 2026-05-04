@@ -31,8 +31,8 @@ use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMu
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
-    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StationSlotId,
-    StorageId, StorageRef, WorldId,
+    PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StorageId,
+    StorageRef, WorldId,
 };
 
 use std::collections::HashMap;
@@ -575,33 +575,11 @@ impl<'a> ClientWorldMut<'a> {
         self.flush_dirty(station.segment);
     }
 
-    pub fn station_slot_add_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let result = self.core.station_slot_add_items(station, slot, quantity);
-        self.flush_dirty(station.segment);
-        result
-    }
-
-    pub fn station_slot_remove_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        let result = self.core.station_slot_remove_items(station, slot, quantity);
-        self.flush_dirty(station.segment);
-        result
-    }
-
     /// Flush sim-side dirty marks into render caches same-frame. Called by
     /// every direct-mutation method that bypasses the commit pipeline
-    /// (`storage_*`, `set_storage_mode`, `station_slot_*`,
-    /// `set_station_coords`, `factory_buffer_*`) so a UI reading the cache
-    /// after the call sees the new state without waiting for the next
+    /// (`storage_*`, `set_storage_mode`, `set_station_coords`) so a UI
+    /// reading the cache after the call sees the new state without
+    /// waiting for the next
     /// `tick()`.
     fn flush_dirty(&mut self, segment: SegmentId) {
         crate::mutation_pump::apply_dirty_segment_effects(

@@ -245,7 +245,12 @@ fn reserved_incoming_prevents_double_dispatch() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 200);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        200,
+    );
 
     // Segment B: demand station with capacity=50, min_batch=1
     let segment_b = SegmentBuilder::new()
@@ -336,7 +341,12 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     };
 
     // Pre-fill demand slot to capacity (100 items)
-    universe.station_slot_add_items(station_ref, StationSlotId(0), 100);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        StationSlotId(0),
+        100,
+    );
 
     // Run a few ticks — station full, no demand
     for _ in 0..3 {
@@ -414,7 +424,12 @@ fn cargo_delivery_clears_reservation() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        100,
+    );
 
     // Segment B: demand station (capacity=100, min_batch=1)
     let segment_b = SegmentBuilder::new()
@@ -501,7 +516,12 @@ fn items_never_exceed_capacity_stress() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 500);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        500,
+    );
 
     // Segment B: demand station with small capacity (20)
     let segment_b = SegmentBuilder::new()
@@ -561,7 +581,12 @@ fn stale_reservation_timeout_cleanup() {
         segment: seg_a_id,
         local: StationId::new(0),
     };
-    universe.station_slot_add_items(supply_ref, StationSlotId(0), 100);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supply_ref,
+        StationSlotId(0),
+        100,
+    );
 
     // Segment B: demand station
     let segment_b = SegmentBuilder::new()
@@ -639,7 +664,8 @@ fn multi_slot_station_independent_reservations() {
         })
         .unwrap()
         .unwrap();
-    universe.station_slot_add_items(
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
         StationRef {
             segment: seg_a_id,
             local: StationId::new(0),
@@ -659,7 +685,8 @@ fn multi_slot_station_independent_reservations() {
         })
         .unwrap()
         .unwrap();
-    universe.station_slot_add_items(
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
         StationRef {
             segment: seg_b_id,
             local: StationId::new(0),
@@ -679,7 +706,8 @@ fn multi_slot_station_independent_reservations() {
         })
         .unwrap()
         .unwrap();
-    universe.station_slot_add_items(
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
         StationRef {
             segment: seg_c_id,
             local: StationId::new(0),
@@ -758,7 +786,8 @@ fn full_to_not_full_resumes_demand() {
         })
         .unwrap()
         .unwrap();
-    universe.station_slot_add_items(
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
         StationRef {
             segment: seg_a_id,
             local: StationId::new(0),
@@ -799,7 +828,12 @@ fn full_to_not_full_resumes_demand() {
     };
 
     // Pre-fill demand slot to capacity
-    universe.station_slot_add_items(demand_ref, StationSlotId(0), 30);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        demand_ref,
+        StationSlotId(0),
+        30,
+    );
 
     // Run a few ticks — station should be asleep (demand fully satisfied)
     for _ in 0..5 {

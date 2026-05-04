@@ -1493,8 +1493,9 @@ fn pair_matches(
 ) -> bool {
     use crate::overlay::{
         OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
-        PredictedStorageMoveStack, PredictedStoragePull, PredictedStoragePushStacks,
-        PredictedStorageSetSlot, PredictedStorageSplitStack, PredictedStorageTakeSlot,
+        PredictedStationSlotAddItems, PredictedStationSlotRemoveItems, PredictedStorageMoveStack,
+        PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
+        PredictedStorageSplitStack, PredictedStorageTakeSlot,
     };
     use factory_protocol::mutation::OpResult;
     match (predicted, authoritative) {
@@ -1529,6 +1530,14 @@ fn pair_matches(
         (OpPrediction::FactoryBufferPull(p), OpResult::FactoryBufferPull(a)) => match p {
             PredictedFactoryBufferPull::Predicted(s) => s == a,
             PredictedFactoryBufferPull::Unobserved => false,
+        },
+        (OpPrediction::StationSlotAddItems(p), OpResult::StationSlotAddItems(a)) => match p {
+            PredictedStationSlotAddItems::Predicted(s) => s == a,
+            PredictedStationSlotAddItems::Unobserved => false,
+        },
+        (OpPrediction::StationSlotRemoveItems(p), OpResult::StationSlotRemoveItems(a)) => match p {
+            PredictedStationSlotRemoveItems::Predicted(s) => s == a,
+            PredictedStationSlotRemoveItems::Unobserved => false,
         },
         // Cross-variant pairing: predicted one kind, authoritative
         // is another. Treat as mismatch so the shape change is

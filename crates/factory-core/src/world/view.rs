@@ -49,8 +49,8 @@ use factory_types::{
     FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
     FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
-    PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef, TransportMode, WorldCoords, WorldId,
+    PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef,
+    TransportMode, WorldCoords, WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult, SegmentMutation};
@@ -1279,32 +1279,6 @@ impl<'a> WorldMut<'a> {
             return;
         }
         self.universe.set_station_coords(station, coords);
-    }
-
-    pub fn station_slot_add_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe
-            .station_slot_add_items(station, slot, quantity)
-    }
-
-    pub fn station_slot_remove_items(
-        &mut self,
-        station: StationRef,
-        slot: StationSlotId,
-        quantity: u16,
-    ) -> Option<u16> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe
-            .station_slot_remove_items(station, slot, quantity)
     }
 }
 

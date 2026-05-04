@@ -13,10 +13,11 @@ pub use belt_checker::*;
 pub use segments::*;
 
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
+use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::{Segment, Universe};
 use factory_types::{
     CompactPower, ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
-    SegmentId, SlotLimitConfigId, WorldId,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, WorldId,
 };
 
 // =============================================================================
@@ -184,4 +185,55 @@ pub fn empty_segment() -> Segment {
 /// Counts items of a specific type in a storage.
 pub fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
     storage.item_count(item_type)
+}
+
+// =============================================================================
+// Station Slot Item Helpers (queued migration of dropped immediates)
+// =============================================================================
+
+/// Test helper: queue + commit a single `station_slot_add_items`.
+/// Returns `Some(new_count)` from `OpResult::StationSlotAddItems`, or
+/// `None` if the op was silently skipped (invalid station / out-of-range
+/// slot). Mirrors the dropped immediate
+/// `Universe::station_slot_add_items`'s `Option<u16>` return.
+pub fn station_slot_add_items_via_queue(
+    universe: &mut Universe,
+    station: StationRef,
+    slot: StationSlotId,
+    quantity: u16,
+) -> Option<u16> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.station_slot_add_items(station.local, slot, quantity);
+    let commit = universe
+        .commit_segment_batch(station.segment, batch)
+        .expect("segment exists")
+        .expect("station_slot_add_items should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StationSlotAddItems(new_count)) => Some(new_count),
+        None => None,
+        other => panic!("expected OpResult::StationSlotAddItems, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `station_slot_remove_items`.
+/// Returns `Some(removed)` from `OpResult::StationSlotRemoveItems`, or
+/// `None` if the op was silently skipped. Mirrors the dropped immediate
+/// `Universe::station_slot_remove_items`'s `Option<u16>` return.
+pub fn station_slot_remove_items_via_queue(
+    universe: &mut Universe,
+    station: StationRef,
+    slot: StationSlotId,
+    quantity: u16,
+) -> Option<u16> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.station_slot_remove_items(station.local, slot, quantity);
+    let commit = universe
+        .commit_segment_batch(station.segment, batch)
+        .expect("segment exists")
+        .expect("station_slot_remove_items should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StationSlotRemoveItems(removed)) => Some(removed),
+        None => None,
+        other => panic!("expected OpResult::StationSlotRemoveItems, got {other:?}"),
+    }
 }

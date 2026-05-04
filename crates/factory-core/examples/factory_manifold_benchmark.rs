@@ -63,8 +63,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StationSpec};
 use factory_types::{
     BeltDistance, BeltSpeed, DroneNetworkId, GlobalPosition, ItemType, PowerNetworkRef,
-    PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId,
-    StorageRef,
+    PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId, StorageRef,
 };
 
 // =============================================================================
@@ -436,11 +435,15 @@ fn seed_supply_station(
     station_local: StationId,
     count: u16,
 ) {
-    let station_ref = StationRef {
-        segment: seg_id,
-        local: station_local,
-    };
-    universe.station_slot_add_items(station_ref, StationSlotId(0), count);
+    // PR6 dropped the immediate Universe::station_slot_add_items shim;
+    // build a queued batch with the new SegmentMutationBatch builder.
+    use factory_core::world::mutation::SegmentMutationBatch;
+    let mut batch = SegmentMutationBatch::new();
+    batch.station_slot_add_items(station_local, StationSlotId(0), count);
+    universe
+        .commit_segment_batch(seg_id, batch)
+        .expect("segment exists")
+        .expect("station_slot_add_items should succeed");
 }
 
 /// Pre-seeds a demand storage with items to bootstrap production without waiting for drones.

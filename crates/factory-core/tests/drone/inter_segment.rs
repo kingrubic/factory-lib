@@ -23,7 +23,7 @@ use factory_core::world::{StationSpec, Universe};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
     ItemType, LocalCoords, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId,
-    StationSlotId, StorageId, WorldCoords, WorldId,
+    StationRef, StationSlotId, StorageId, WorldCoords, WorldId,
 };
 
 // Item type constants
@@ -306,6 +306,7 @@ fn build_producer_segment_with_supplier(
     if initial_items > 0 {
         let mut mutation = segment.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
+        mutation.commit(&registry).unwrap();
     }
 
     segment
@@ -607,6 +608,7 @@ fn build_push_supplier_segment(
     if initial_items > 0 {
         let mut mutation = segment.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
+        mutation.commit_default().unwrap();
     }
 
     segment
@@ -916,6 +918,7 @@ fn bidirectional_transfers_between_segments() {
     {
         let mut mutation = segment_0.begin_mutation();
         mutation.station_slot_add_items(supplier_a_local, StationSlotId(0), 30);
+        mutation.commit_default().unwrap();
     }
 
     // Add demander station for ITEM_B
@@ -964,6 +967,7 @@ fn bidirectional_transfers_between_segments() {
     {
         let mut mutation = segment_1.begin_mutation();
         mutation.station_slot_add_items(supplier_b_local, StationSlotId(0), 30);
+        mutation.commit_default().unwrap();
     }
 
     // Add demander station for ITEM_A
@@ -1345,6 +1349,7 @@ fn energy_depletion_mid_operation() {
     {
         let mut mutation = segment_0.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 100);
+        mutation.commit_default().unwrap();
     }
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
@@ -1509,13 +1514,12 @@ fn min_batch_size_threshold() {
     // If not enforced on supplier side, some transfer may occur
 
     // Add more items to supplier and verify transfer starts
-    universe
-        .segment(seg_0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .begin_mutation()
-        .station_slot_add_items(StationId::new(0), StationSlotId(0), 20);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(seg_0_id, StationId::new(0)),
+        StationSlotId(0),
+        20,
+    );
 
     // Run more ticks
     for _ in 0..50 {
@@ -1577,6 +1581,7 @@ fn multi_slot_station_transfers() {
         let mut mutation = segment_0.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 30);
         mutation.station_slot_add_items(supplier_local, StationSlotId(1), 30);
+        mutation.commit_default().unwrap();
     }
     let seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
@@ -1716,17 +1721,12 @@ fn production_to_drone_to_consumption_chain() {
 
     // Now add items to supplier station (simulating belt transfer from storage)
     if storage_items > 0 {
-        universe
-            .segment(seg_0_id)
-            .unwrap()
-            .lock()
-            .unwrap()
-            .begin_mutation()
-            .station_slot_add_items(
-                StationId::new(0),
-                StationSlotId(0),
-                storage_items.min(20) as u16,
-            );
+        super::super::common::station_slot_add_items_via_queue(
+            &mut universe,
+            StationRef::new(seg_0_id, StationId::new(0)),
+            StationSlotId(0),
+            storage_items.min(20) as u16,
+        );
     }
 
     // Continue running for drone transfers
@@ -1802,6 +1802,7 @@ fn power_satisfaction_impact_on_drone_operations() {
     {
         let mut mutation = segment_0.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
+        mutation.commit_default().unwrap();
     }
     let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
@@ -1888,6 +1889,7 @@ fn build_global_supplier_segment(
     if initial_items > 0 {
         let mut mutation = segment.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
+        mutation.commit_default().unwrap();
     }
 
     segment
@@ -2199,6 +2201,7 @@ fn no_global_fallback_for_local_trips() {
     {
         let mut mutation = segment_0.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
+        mutation.commit_default().unwrap();
     }
     let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
 
@@ -2573,6 +2576,7 @@ fn build_global_push_supplier_segment(
     if initial_items > 0 {
         let mut mutation = segment.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
+        mutation.commit_default().unwrap();
     }
 
     segment

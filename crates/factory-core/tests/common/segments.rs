@@ -189,6 +189,9 @@ pub fn build_drone_supplier_segment(
     if initial_items > 0 {
         let mut mutation = segment.begin_mutation();
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
+        mutation
+            .commit(&registry)
+            .expect("station_slot_add_items should commit");
     }
 
     segment

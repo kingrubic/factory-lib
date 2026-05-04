@@ -3925,3 +3925,641 @@ mod overlay_pr5 {
         );
     }
 }
+
+mod overlay_pr6 {
+    use super::*;
+    use factory_client::FactoryBufferPort;
+    use factory_client::overlay::{
+        OpPrediction, PredictedFactoryBufferPush, PredictedStationSlotAddItems,
+        PredictedStationSlotRemoveItems, PredictedStorageSetSlot,
+    };
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::logistics::Stack;
+    use factory_core::world::mutation::StationSpec;
+    use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
+    use factory_types::{
+        DroneNetworkId, FactoryId, GlobalPosition, ItemType, PowerNetworkRef, PowerNodeRef,
+        StationId, StationSlotId, WorldId,
+    };
+
+    const ITEM_X: ItemType = 7;
+    const WORLD: WorldId = WorldId(0);
+    const SLOT_CAP: u16 = 100;
+
+    /// Build a harness with a single supplier drone station + chest +
+    /// factory. Both sides (server + each client) must build identical
+    /// segments — the lockstep contract requires byte-equal world state
+    /// across participants. The station is added via `mutate_segment`
+    /// after segment insertion (SegmentBuilder doesn't support stations).
+    fn build_harness_with_station(num_clients: usize) -> TestHarness {
+        let mut universe = Universe::new();
+        let world = universe.add_world(factory_types::WorldCoords::default());
+        let power_node = factory_types::PowerNodeRef::new(
+            world,
+            universe.world_mut(world).unwrap().add_power_node(),
+        );
+        let _power_net = universe.network_for_node(power_node).unwrap();
+        let pg = universe
+            .world_mut(world)
+            .unwrap()
+            .add_passive_generator(10000);
+        universe
+            .world_mut(power_node.world)
+            .unwrap()
+            .attach_passive_generator(pg, power_node)
+            .unwrap();
+        let drone_net = universe.add_drone_network();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
+
+        let segment = SegmentBuilder::new()
+            .factory(
+                FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
+                    .with_slot_limit_config(cfg),
+            )
+            .storage(SLOT_CAP as u32, cfg)
+            .build_for_world(&universe, world);
+        let segment_id = universe.add_segment(world, segment).unwrap();
+
+        // Add the station on the server universe so the lockstep state
+        // is identical across participants (clients add the same station
+        // below).
+        add_station(&mut universe, segment_id, drone_net, power_node, cfg);
+
+        let mut server = DedicatedServer::new(universe);
+
+        let mut clients = Vec::new();
+        for i in 0..num_clients {
+            let handle = ClientHandle(i as u64 + 1);
+            server.process(ServerInput::AssignClient {
+                client: handle,
+                worlds: vec![WorldId(0)],
+            });
+
+            let mut client = NetworkedClient::new_standalone();
+            client.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
+            client.set_client_id(factory_protocol::ClientId(handle.0));
+            let (client_drone_net, client_power_node) = {
+                let universe = client.host_mut().universe_mut();
+                // `new_standalone()` already pre-allocated WORLD.
+                let pn = factory_types::PowerNodeRef::new(
+                    WORLD,
+                    universe.world_mut(WORLD).unwrap().add_power_node(),
+                );
+                let _ = universe.network_for_node(pn).unwrap();
+                let pg = universe
+                    .world_mut(WORLD)
+                    .unwrap()
+                    .add_passive_generator(10000);
+                universe
+                    .world_mut(WORLD)
+                    .unwrap()
+                    .attach_passive_generator(pg, pn)
+                    .unwrap();
+                let drone_net = universe.add_drone_network();
+                (drone_net, pn)
+            };
+            let client_seg = SegmentBuilder::new()
+                .factory(
+                    FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
+                        .with_slot_limit_config(cfg),
+                )
+                .storage(SLOT_CAP as u32, cfg)
+                .build_for_world(client.universe(), WORLD);
+            client
+                .world_mut(WORLD)
+                .unwrap()
+                .insert_segment(segment_id, client_seg)
+                .unwrap();
+            add_station(
+                client.host_mut().universe_mut(),
+                segment_id,
+                client_drone_net,
+                client_power_node,
+                cfg,
+            );
+            clients.push((handle, client));
+        }
+
+        TestHarness {
+            server,
+            clients,
+            segment_id,
+            cfg,
+            next_request_id: 0,
+        }
+    }
+
+    fn add_station(
+        universe: &mut Universe,
+        segment: SegmentId,
+        drone_net: DroneNetworkId,
+        power_node: PowerNodeRef,
+        cfg: SlotLimitConfigId,
+    ) {
+        let power_net: PowerNetworkRef = universe.network_for_node(power_node).unwrap();
+        universe
+            .mutate_segment(segment, |m| {
+                m.add_station(StationSpec {
+                    config: StationConfig::new(
+                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                        cfg,
+                    )
+                    .with_drones(2)
+                    .with_energy_buffer_capacity(1000),
+                    coordinates: GlobalPosition::at_origin(0, 0),
+                    network_id: drone_net,
+                    power_network_id: Some(power_net.local),
+                });
+            })
+            .unwrap()
+            .unwrap();
+    }
+
+    fn station_ref_external() -> StationIdRef {
+        StationIdRef::existing(StationId::new(0), 0)
+    }
+
+    fn chest_ref() -> StorageIdRef {
+        StorageIdRef::existing(StorageId::new(0), 0)
+    }
+
+    fn factory_ref_external() -> FactoryIdRef {
+        FactoryIdRef::existing(FactoryId::new(0), 0)
+    }
+
+    fn observe_station(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_station(segment, StationId::new(0));
+    }
+
+    fn observe_chest(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_storage(segment, StorageId::new(0));
+    }
+
+    fn observe_factory(h: &mut TestHarness, client_index: usize) {
+        let segment = h.segment_id;
+        let (_, client) = &mut h.clients[client_index];
+        client
+            .observation_mut(WORLD)
+            .unwrap()
+            .observe_factory(segment, FactoryId::new(0));
+    }
+
+    fn submit_one_op(
+        h: &mut TestHarness,
+        client_index: usize,
+        op: MutationOp,
+    ) -> (u64, Vec<Option<OpPrediction>>) {
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[client_index];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(segment, vec![op])
+            .unwrap();
+        let request_id = ack.request_id;
+        let predictions = ack.predictions;
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        (request_id, predictions)
+    }
+
+    fn tick_and_collect_all(h: &mut TestHarness) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
+        let server_outputs = h.server.force_tick();
+        let client_outputs = h.dispatch_server_outputs(&server_outputs);
+        h.forward_client_acks(&client_outputs);
+        client_outputs
+    }
+
+    fn outputs_for(
+        all: &[(ClientHandle, Vec<ClientOutput>)],
+        target: ClientHandle,
+    ) -> Vec<ClientOutput> {
+        all.iter()
+            .filter(|(h, _)| *h == target)
+            .flat_map(|(_, outs)| outs.iter().cloned())
+            .collect()
+    }
+
+    /// `station_slot_add_items` round-trip: predicted new count matches
+    /// authoritative; overlay drops; no mismatch.
+    #[test]
+    fn station_slot_add_items_round_trip() {
+        let mut h = build_harness_with_station(1);
+        observe_station(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotAddItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 25,
+            },
+        );
+        match &predictions[0] {
+            Some(OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Predicted(
+                new_count,
+            ))) => assert_eq!(*new_count, 25),
+            other => panic!("expected Predicted(25), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "predicted match should not emit mismatch"
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// `station_slot_remove_items` round-trip on an empty slot:
+    /// predicted 0 (clamped), authoritative 0, no mismatch.
+    #[test]
+    fn station_slot_remove_items_empty_round_trip() {
+        let mut h = build_harness_with_station(1);
+        observe_station(&mut h, 0);
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotRemoveItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 5,
+            },
+        );
+        match &predictions[0] {
+            Some(OpPrediction::StationSlotRemoveItems(
+                PredictedStationSlotRemoveItems::Predicted(removed),
+            )) => assert_eq!(*removed, 0),
+            other => panic!("expected Predicted(0), got {other:?}"),
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+        );
+    }
+
+    /// In-batch composition: a single `request_segment` with `[add,
+    /// remove]` against the same `(station, slot)` domain. The remove's
+    /// prediction must see the post-add state.
+    #[test]
+    fn in_batch_add_then_remove_chains_correctly() {
+        let mut h = build_harness_with_station(1);
+        observe_station(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    MutationOp::StationSlotAddItems {
+                        station: station_ref_external(),
+                        slot: StationSlotId(0),
+                        quantity: 30,
+                    },
+                    MutationOp::StationSlotRemoveItems {
+                        station: station_ref_external(),
+                        slot: StationSlotId(0),
+                        quantity: 12,
+                    },
+                ],
+            )
+            .unwrap();
+
+        match &ack.predictions[0] {
+            Some(OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Predicted(c))) => {
+                assert_eq!(*c, 30);
+            }
+            other => panic!("expected Predicted(30), got {other:?}"),
+        }
+        match &ack.predictions[1] {
+            Some(OpPrediction::StationSlotRemoveItems(
+                PredictedStationSlotRemoveItems::Predicted(removed),
+            )) => assert_eq!(*removed, 12),
+            other => panic!("expected Predicted(12), got {other:?}"),
+        }
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "in-batch add-then-remove predictions must match authoritative"
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// In-batch mixed-kind across all three bins: storage_item_ops
+    /// (kind=0), factory_buffer_item_ops (kind=1), station_slot_item_ops
+    /// (kind=2). Disjoint domains; each prediction must independently
+    /// match its bin's apply.
+    #[test]
+    fn in_batch_mixed_three_kinds_match_authoritative() {
+        let mut h = build_harness_with_station(1);
+        observe_station(&mut h, 0);
+        observe_factory(&mut h, 0);
+        observe_chest(&mut h, 0);
+
+        let segment = h.segment_id;
+        let (handle, client) = &mut h.clients[0];
+        let handle = *handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    // Bin 0: storage_item_ops.
+                    MutationOp::StorageSetSlot {
+                        storage: chest_ref(),
+                        index: 0,
+                        stack: Stack::new(ITEM_X, 20),
+                    },
+                    // Bin 1: factory_buffer_item_ops.
+                    MutationOp::FactoryBufferPush {
+                        factory: factory_ref_external(),
+                        port: FactoryBufferPort::Input(0),
+                        stack: Stack::new(ITEM_X, 4),
+                    },
+                    // Bin 2: station_slot_item_ops.
+                    MutationOp::StationSlotAddItems {
+                        station: station_ref_external(),
+                        slot: StationSlotId(0),
+                        quantity: 7,
+                    },
+                ],
+            )
+            .unwrap();
+
+        assert!(matches!(
+            &ack.predictions[0],
+            Some(OpPrediction::StorageSetSlot(
+                PredictedStorageSetSlot::Predicted(None)
+            )),
+        ));
+        assert!(matches!(
+            &ack.predictions[1],
+            Some(OpPrediction::FactoryBufferPush(
+                PredictedFactoryBufferPush::Predicted(0)
+            )),
+        ));
+        assert!(matches!(
+            &ack.predictions[2],
+            Some(OpPrediction::StationSlotAddItems(
+                PredictedStationSlotAddItems::Predicted(7)
+            )),
+        ));
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+                .count(),
+            0,
+            "mixed-bin predictions must each match their bin's apply",
+        );
+    }
+
+    /// Unobserved station — prediction surfaces as `Unobserved`.
+    /// Reconciler treats `Unobserved` as "never matches" so a
+    /// `PendingResultMismatch` fires once on apply.
+    #[test]
+    fn unobserved_station_predicts_unobserved_request_still_ships() {
+        let mut h = build_harness_with_station(1);
+        // No observe_station call.
+
+        let (_, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotAddItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 7,
+            },
+        );
+        assert!(matches!(
+            &predictions[0],
+            Some(OpPrediction::StationSlotAddItems(
+                PredictedStationSlotAddItems::Unobserved
+            )),
+        ));
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+        let mismatch_count = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatch_count, 1,
+            "Unobserved → mismatch when authoritative result arrives",
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Two-client race on a slot with 1 item: both predict
+    /// `removed = 1` against the cached count of 1. Only the first
+    /// applied wins; the loser's prediction (1) diverges from
+    /// authoritative (0).
+    #[test]
+    fn two_clients_racing_remove_loser_emits_mismatch() {
+        let mut h = build_harness_with_station(2);
+        observe_station(&mut h, 0);
+        observe_station(&mut h, 1);
+
+        // Seed the slot with 1 item via a prior request from client 0,
+        // run a few ticks to land the change and propagate to caches.
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotAddItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 1,
+            },
+        );
+        for _ in 0..3 {
+            let server_outputs = h.server.force_tick();
+            let client_outputs = h.dispatch_server_outputs(&server_outputs);
+            h.forward_client_acks(&client_outputs);
+        }
+
+        let (_, p_a) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotRemoveItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 1,
+            },
+        );
+        let (_, p_b) = submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StationSlotRemoveItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 1,
+            },
+        );
+        for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
+            match pred {
+                Some(OpPrediction::StationSlotRemoveItems(
+                    PredictedStationSlotRemoveItems::Predicted(removed),
+                )) => {
+                    assert_eq!(*removed, 1, "client {label} predicts removing 1");
+                }
+                other => panic!("client {label}: expected Predicted(1), got {other:?}"),
+            }
+        }
+
+        let handle_a = h.clients[0].0;
+        let handle_b = h.clients[1].0;
+        let all = tick_and_collect_all(&mut h);
+        let outputs_a = outputs_for(&all, handle_a);
+        let outputs_b = outputs_for(&all, handle_b);
+        let mismatches_a = outputs_a
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        let mismatches_b = outputs_b
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        assert_eq!(
+            mismatches_a + mismatches_b,
+            1,
+            "exactly one client should see PendingResultMismatch (loser of the apply-order race), got a={mismatches_a} b={mismatches_b}",
+        );
+    }
+
+    /// Determinism: a mixed workload across all three op families
+    /// (storage / factory-buffer / station-slot) leaves server +
+    /// both clients with byte-identical `state_hash`. Guards against
+    /// wake/dirty state from station-slot apply leaking into overlay
+    /// state.
+    #[test]
+    fn mixed_three_kind_workload_state_hash_matches_across_participants() {
+        let mut h = build_harness_with_station(2);
+        observe_station(&mut h, 0);
+        observe_station(&mut h, 1);
+        observe_factory(&mut h, 0);
+        observe_factory(&mut h, 1);
+        observe_chest(&mut h, 0);
+        observe_chest(&mut h, 1);
+
+        // Client 0: add station + storage write.
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotAddItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 8,
+            },
+        );
+        submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StorageSetSlot {
+                storage: chest_ref(),
+                index: 1,
+                stack: Stack::new(ITEM_X, 12),
+            },
+        );
+        // Client 1: factory push + station remove.
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::FactoryBufferPush {
+                factory: factory_ref_external(),
+                port: FactoryBufferPort::Input(0),
+                stack: Stack::new(ITEM_X, 5),
+            },
+        );
+        submit_one_op(
+            &mut h,
+            1,
+            MutationOp::StationSlotRemoveItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 2,
+            },
+        );
+
+        for _ in 0..4 {
+            let server_outputs = h.server.force_tick();
+            let client_outputs = h.dispatch_server_outputs(&server_outputs);
+            h.forward_client_acks(&client_outputs);
+        }
+
+        let server_hash = h.server.universe().state_hash();
+        let a_hash = h.clients[0].1.universe().state_hash();
+        let b_hash = h.clients[1].1.universe().state_hash();
+        assert_eq!(
+            a_hash, server_hash,
+            "client A must hash identically to server (PR6 overlay must be sim-invisible)"
+        );
+        assert_eq!(
+            b_hash, server_hash,
+            "client B must hash identically to server"
+        );
+    }
+}

@@ -27,7 +27,7 @@ use factory_core::utils::builders::{
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_types::{
-    DroneNetworkId, GlobalPosition, ItemType, SegmentId, SlotLimitConfigId, StationId,
+    DroneNetworkId, GlobalPosition, ItemType, SegmentId, SlotLimitConfigId, StationId, StationRef,
     StationSlotId,
 };
 
@@ -165,13 +165,12 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 
     // Move items to supplier station
     let items_to_seed = storage_items.min(30) as u16;
-    universe
-        .segment(seg_0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .begin_mutation()
-        .station_slot_add_items(StationId::new(0), StationSlotId(0), items_to_seed);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(seg_0_id, StationId::new(0)),
+        StationSlotId(0),
+        items_to_seed,
+    );
 
     // Run to allow drone transfers
     for _ in 0..60 {
@@ -1668,13 +1667,12 @@ fn three_segment_drone_relay_chain() {
     assert!(produced > 0, "Seg0 factory should have produced items");
 
     let seed_count = produced.min(50) as u16;
-    universe
-        .segment(seg0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .begin_mutation()
-        .station_slot_add_items(StationId::new(0), StationSlotId(0), seed_count);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(seg0_id, StationId::new(0)),
+        StationSlotId(0),
+        seed_count,
+    );
 
     // Phase 2: Run drones for first hop (seg0 → seg1)
     for _ in 0..80 {
@@ -1698,15 +1696,18 @@ fn three_segment_drone_relay_chain() {
 
     // Transfer items from seg1 demander to seg1 supplier for second hop
     let relay_count = seg1_demander_items.min(30);
-    {
-        let seg_arc = universe.segment(seg1_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        // Remove from demander (station 0, slot 0)
-        mutation.station_slot_remove_items(StationId::new(0), StationSlotId(0), relay_count);
-        // Add to supplier (station 1, slot 0)
-        mutation.station_slot_add_items(StationId::new(1), StationSlotId(0), relay_count);
-    }
+    super::super::common::station_slot_remove_items_via_queue(
+        &mut universe,
+        StationRef::new(seg1_id, StationId::new(0)),
+        StationSlotId(0),
+        relay_count,
+    );
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(seg1_id, StationId::new(1)),
+        StationSlotId(0),
+        relay_count,
+    );
 
     // Phase 3: Run drones for second hop (seg1 → seg2)
     for _ in 0..80 {

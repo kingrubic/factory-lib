@@ -851,13 +851,12 @@ fn drone_logistics_end_to_end() {
     };
 
     // Add items to supplier
-    universe
-        .segment(segment)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .begin_mutation()
-        .station_slot_add_items(supplier_global_id.local, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supplier_global_id,
+        StationSlotId(0),
+        50,
+    );
 
     // Create demander station at (30, 40) - distance 50
     let demander_config = StationConfig::new(
@@ -997,13 +996,12 @@ fn segment_local_capacity_broadcasting() {
     };
 
     // Add some items to the supplier slot
-    universe
-        .segment(segment_0_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .begin_mutation()
-        .station_slot_add_items(supplier_global_id.local, StationSlotId(0), 50);
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supplier_global_id,
+        StationSlotId(0),
+        50,
+    );
 
     // Verify initial state: segment 1's cache should be empty
     assert!(
