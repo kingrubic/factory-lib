@@ -305,13 +305,14 @@ impl<'a> WorldMutationClient<'a> {
         // composition is a documented best-effort path; the safety net
         // is `PendingResultMismatch`.
         let mut predictions: Vec<Option<OpPrediction>> = vec![None; operations.len()];
-        let mut staged_pending: Vec<PendingOp> = Vec::new();
+        let mut staged_pending: Vec<PendingOp> = Vec::with_capacity(operations.len());
         for (op_index, op) in operations.iter().enumerate() {
-            let pred = self.predict_one(op, segment, request_id, op_index, &staged_pending);
-            if let Some((pending, _)) = pred.as_ref() {
-                staged_pending.push(pending.clone());
+            if let Some(pending) =
+                self.predict_one(op, segment, request_id, op_index, &staged_pending)
+            {
+                predictions[op_index] = Some(pending.predicted.clone());
+                staged_pending.push(pending);
             }
-            predictions[op_index] = pred.map(|(_, p)| p);
         }
 
         // Cap check: would the staged entries push us past capacity?
@@ -367,17 +368,11 @@ impl<'a> WorldMutationClient<'a> {
     }
 
     /// Predict one op against the current cache + staged in-batch
-    /// pending entries. Returns `Some((PendingOp, OpPrediction))` if
-    /// the op is overlayable (the caller stages the `PendingOp`),
-    /// `None` for non-overlayable ops.
-    ///
-    /// The two values are strictly mirrors: `PendingOp.predicted` ==
-    /// `OpPrediction`. Returning the pair (rather than just the
-    /// prediction) lets the caller stage without a redundant clone
-    /// of the op metadata. `PendingOp.op_inputs` carries the
-    /// resolved input parameters so later predictions on the same
-    /// domain can replay this op deterministically against a temp
-    /// `Storage`.
+    /// pending entries. Returns `Some(PendingOp)` if the op is
+    /// overlayable (caller stages it), `None` for non-overlayable ops.
+    /// Caller reads `pending.predicted.clone()` once for the
+    /// `predictions[op_index]` slot before moving the rest into
+    /// `staged_pending`.
     fn predict_one(
         &self,
         op: &MutationOp,
@@ -385,7 +380,7 @@ impl<'a> WorldMutationClient<'a> {
         request_id: u64,
         op_index: usize,
         staged_pending: &[PendingOp],
-    ) -> Option<(PendingOp, OpPrediction)> {
+    ) -> Option<PendingOp> {
         // Resolve the storage id from a wire `StorageIdRef`. Returns
         // `(Some(id), None)` when fully resolved against an existing
         // entity; `(None, None)` for in-batch / cross-batch pending
@@ -427,12 +422,13 @@ impl<'a> WorldMutationClient<'a> {
             }
         }
         // Build a `PendingOp` from a (predicted, op_inputs, domain) triple.
-        let mk_op = |predicted: OpPrediction,
-                     op_inputs: PendingOpInputs,
-                     domain: DomainKey|
-         -> (PendingOp, OpPrediction) {
-            let pred_clone = predicted.clone();
-            (
+        // Returns `PendingOp` only; caller derives the prediction slot
+        // for `predictions[op_index]` via a single `predicted.clone()`
+        // before moving the rest of the entry into `staged_pending`.
+        // Avoids the prior double-clone (one inside `mk_op`, one again
+        // when the caller cloned the whole `PendingOp` for staging).
+        let mk_op =
+            |predicted: OpPrediction, op_inputs: PendingOpInputs, domain: DomainKey| -> PendingOp {
                 PendingOp {
                     key: RequestKey {
                         request_id,
@@ -441,10 +437,8 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                     predicted,
                     op_inputs,
-                },
-                pred_clone,
-            )
-        };
+                }
+            };
 
         match op {
             MutationOp::StoragePull {
@@ -713,18 +707,15 @@ impl<'a> WorldMutationClient<'a> {
                     match self
                         .cache_view
                         .observed_factory_buffer(segment, factory_id)
-                        .and_then(|cached| {
-                            buffer_slot_info_for(cached, *port).map(|info| (cached, info.clone()))
-                        }) {
+                        .and_then(|cached| buffer_slot_info_for(cached, *port))
+                    {
                         None => OpPrediction::Unobserved,
-                        Some((_cached, info)) => {
-                            OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
-                                &info,
-                                &priors,
-                                *stack,
-                                self.universe.slot_limit_registry(),
-                            ))
-                        }
+                        Some(info) => OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
+                            info,
+                            &priors,
+                            *stack,
+                            self.universe.slot_limit_registry(),
+                        )),
                     }
                 };
                 Some(mk_op(
@@ -761,18 +752,15 @@ impl<'a> WorldMutationClient<'a> {
                     match self
                         .cache_view
                         .observed_factory_buffer(segment, factory_id)
-                        .and_then(|cached| {
-                            buffer_slot_info_for(cached, *port).map(|info| (cached, info.clone()))
-                        }) {
+                        .and_then(|cached| buffer_slot_info_for(cached, *port))
+                    {
                         None => OpPrediction::Unobserved,
-                        Some((_cached, info)) => {
-                            OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
-                                &info,
-                                &priors,
-                                *count,
-                                self.universe.slot_limit_registry(),
-                            ))
-                        }
+                        Some(info) => OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
+                            info,
+                            &priors,
+                            *count,
+                            self.universe.slot_limit_registry(),
+                        )),
                     }
                 };
                 Some(mk_op(

@@ -1393,7 +1393,7 @@ pub struct BeltModificationInfo {
 /// match the wire batch they broadcast.
 ///
 /// Variants are seeded for every op the render-overlay design plan
-/// (see `.tmp/plan_render_overlay_prediction.md`) calls out as
+/// (see `docs/claude/overlay.md`) calls out as
 /// "needs overlay first." Emission paths fill in per-op as the
 /// individual queueing PRs land — variants here without a writer arm
 /// today are a forward-looking commitment, not dead code.
@@ -2161,7 +2161,7 @@ pub(crate) enum PendingOperation {
     /// `Some(OpResult::StoragePull(...))`. Routes through the queued
     /// pipeline so wire callers and in-process callers share one apply
     /// path and the render-overlay can predict the result before
-    /// authoritative apply (see `.tmp/plan_render_overlay_prediction.md`).
+    /// authoritative apply (see `docs/claude/overlay.md`).
     StoragePull {
         storage: BuilderStorageRef,
         max_stacks: u32,
@@ -8091,7 +8091,7 @@ impl RecipeOp {
 /// matches caller intuition for player-driven inventory flows ("push
 /// then take" actually pushes then takes).
 ///
-/// PR4 design decision: see `.tmp/plan_overlay_implementation.md`
+/// PR4 design decision: see `docs/claude/overlay.md`
 /// "API shape decisions resolved" #8.
 #[derive(Debug, Clone)]
 enum StorageItemOp {
@@ -8145,7 +8145,7 @@ impl StorageItemOp {
 /// Carried in the consolidated `CategorizedOps::factory_buffer_item_ops`
 /// bin so push and pull apply in **wire order** within a single batch
 /// — same shape as `StorageItemOp` (PR4 design decision #8 in
-/// `.tmp/plan_overlay_implementation.md`). Wire order matches caller
+/// `docs/claude/overlay.md`). Wire order matches caller
 /// intuition for player-driven inventory flows ("push then pull"
 /// observes the post-push state).
 #[derive(Debug, Clone)]
@@ -8176,7 +8176,7 @@ impl FactoryBufferItemOp {
 /// in the consolidated `CategorizedOps::station_slot_item_ops` bin so
 /// add and remove apply in **wire order** within a single batch — same
 /// shape as `StorageItemOp` and `FactoryBufferItemOp` (PR4 design
-/// decision #8 in `.tmp/plan_overlay_implementation.md`, generalized
+/// decision #8 in `docs/claude/overlay.md`, generalized
 /// to all "item-count" op families). Wire order matches caller
 /// intuition for player-driven inventory flows.
 #[derive(Debug, Clone)]

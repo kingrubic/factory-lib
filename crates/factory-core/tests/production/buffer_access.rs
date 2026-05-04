@@ -4,7 +4,7 @@
 //! that allow players to manually feed items into factory input buffers
 //! and take completed items from output buffers. Routed through
 //! `SegmentMutationBatch` + `commit_segment_batch` per the queued
-//! mutation pipeline (see `.tmp/plan_overlay_implementation.md`).
+//! mutation pipeline (see `docs/claude/overlay.md`).
 
 use super::super::common::run_checked;
 use factory_core::logistics::{SlotLimitConfig, Stack};

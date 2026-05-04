@@ -255,7 +255,7 @@ pub enum MutationOp {
     /// out to remote clients via `AppliedMutation.op_results` as
     /// `Some(OpResult::StoragePull(...))`. The `factory-client`
     /// render-overlay layer reads that result to confirm or rebase its
-    /// local prediction (see `.tmp/plan_render_overlay_prediction.md`).
+    /// local prediction (see `docs/claude/overlay.md`).
     StoragePull {
         storage: StorageIdRef,
         max_stacks: u32,

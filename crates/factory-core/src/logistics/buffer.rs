@@ -68,7 +68,7 @@ pub struct BufferSlotInfo {
     /// The buffer's slot-limit config id. Resolves against
     /// `Universe::slot_limit_registry()` for per-item-type stack
     /// limits. Carried so render-overlay prediction (planned, see
-    /// `.tmp/plan_render_overlay_prediction.md`) can compute
+    /// `docs/claude/overlay.md`) can compute
     /// `factory_buffer_push` overflow against the cached buffer
     /// state without locking the segment.
     pub slot_limit_config_id: SlotLimitConfigId,

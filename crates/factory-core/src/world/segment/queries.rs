@@ -84,6 +84,24 @@ impl Segment {
             .buffer_info(factory_id, &self.connection_buffers, slot_limit_registry)
     }
 
+    /// Allocation-reusing variant of [`Self::factory_buffer_info`]
+    /// that refills `out` instead of allocating a new
+    /// `FactoryBufferInfo`. See
+    /// [`crate::production::FactoryArrays::buffer_info_into`].
+    pub fn factory_buffer_info_into(
+        &self,
+        factory_id: FactoryId,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        out: &mut FactoryBufferInfo,
+    ) -> bool {
+        self.factory_arrays.buffer_info_into(
+            factory_id,
+            &self.connection_buffers,
+            slot_limit_registry,
+            out,
+        )
+    }
+
     /// Returns [`BufferSlotInfo`] for a single connection buffer by its raw ID.
     ///
     /// Works for both input and output item buffers. Returns `None` for

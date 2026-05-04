@@ -4,7 +4,7 @@
 //! Mirrors the [`FactoryBufferInfo`](factory_core::production::FactoryBufferInfo)
 //! read surface exposed by `Segment::factory_buffer_info` so renderers
 //! and the planned overlay layer
-//! (`.tmp/plan_render_overlay_prediction.md`) can read per-port buffer
+//! (`docs/claude/overlay.md`) can read per-port buffer
 //! state through the client cache without holding `&Universe`.
 //!
 //! Sibling to [`crate::buffer_cache::SegmentBufferCache`] (which holds
@@ -31,11 +31,11 @@ use crate::entity_cache::SyncFromSegment;
 /// Cached per-port buffer state for a single factory.
 ///
 /// Wraps the canonical [`FactoryBufferInfo`] payload — every accessor
-/// delegates to `self.info`. Each sync overwrites `self.info` with a
-/// freshly-allocated [`FactoryBufferInfo`] from
-/// `Segment::factory_buffer_info`. An allocation-free `observe_into`
-/// shape is deferred (matches the rationale on
-/// [`crate::storage_cache::StorageCacheEntry`]).
+/// delegates to `self.info`. Each sync calls
+/// `Segment::factory_buffer_info_into` to refill the existing
+/// `inputs`/`outputs` Vecs in place; the backing allocations are
+/// reused across syncs, so a dirty-factory hit per tick costs only
+/// extending the existing Vec, not two heap allocations + drops.
 #[derive(Debug, Clone, Default)]
 pub struct FactoryBufferStateCacheEntry {
     info: FactoryBufferInfo,
@@ -77,10 +77,9 @@ impl SyncFromSegment for FactoryBufferStateCacheEntry {
         if !segment.factory_arrays().is_valid(id) {
             return false;
         }
-        let Some(info) = segment.factory_buffer_info(id, slot_limit_registry) else {
+        if !segment.factory_buffer_info_into(id, slot_limit_registry, &mut self.info) {
             return false;
-        };
-        self.info = info;
+        }
         self.sync_tick = tick;
         true
     }

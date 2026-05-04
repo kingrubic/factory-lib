@@ -1,9 +1,10 @@
 //! Render-overlay prediction for in-flight mutation requests.
 //!
-//! See `.tmp/plan_render_overlay_prediction.md` for the full design and
-//! `.tmp/plan_overlay_implementation.md` for the implementation roadmap
-//! (PR3 ships the scaffolding + `storage_pull`; PR4-PR6 fill in the rest
-//! of the predictable ops).
+//! See [`docs/claude/overlay.md`](../../docs/claude/overlay.md) for
+//! the full design and lifecycle. This module owns the pending-op
+//! queue + per-domain index + value resolvers; the per-call-site
+//! contracts (lifecycle hooks, mismatch detection, etc.) live in
+//! `factory-client/src/lib.rs` and `factory-host/src/lib.rs`.
 //!
 //! # Big picture
 //!
@@ -720,7 +721,7 @@ pub(crate) fn buffer_slot_info_for(
 // `capacity` directly via `StationSlotInfo`, so a `from_observed_*`
 // constructor would be ceremony — we duplicate the two-line
 // arithmetic per "API shape decisions resolved" #5 (Option B in
-// `.tmp/plan_overlay_implementation.md`'s PR6 start state).
+// `docs/claude/overlay.md`'s PR6 start state).
 
 /// Walks priors that touch the same `(station, slot)` domain and
 /// computes the predicted item count after replaying them, starting

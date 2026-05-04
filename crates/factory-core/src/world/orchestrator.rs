@@ -1287,7 +1287,7 @@ impl Universe {
     // split_stack, push_stacks) were removed in PR4 — callers route
     // through `Universe::commit_segment_batch` with a
     // `SegmentMutationBatch::storage_*(...)` builder. See PR4
-    // section in `.tmp/plan_overlay_implementation.md`.
+    // section in `docs/claude/overlay.md`.
 
     // -------------------------------------------------------------------------
     // Drone Logistics

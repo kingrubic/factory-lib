@@ -1398,8 +1398,37 @@ impl FactoryArrays {
         buffers: &ConnectionBufferArrays,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) -> Option<FactoryBufferInfo> {
+        let mut out = FactoryBufferInfo::default();
+        if self.buffer_info_into(id, buffers, slot_limit_registry, &mut out) {
+            Some(out)
+        } else {
+            None
+        }
+    }
+
+    /// Allocation-reusing variant of [`Self::buffer_info`]. Clears the
+    /// caller's `out.inputs` and `out.outputs` vecs (preserving their
+    /// backing allocations) and refills from the factory's current
+    /// buffer arrays. Used by the client-side per-tick dirty-cache
+    /// sync (`FactoryBufferStateCacheEntry::sync_from_segment`) to
+    /// avoid two `Vec<BufferSlotInfo>` heap allocations per dirty
+    /// factory per tick.
+    ///
+    /// Returns `true` on a successful refresh, `false` if `id` is
+    /// invalid (in which case `out`'s contents are left empty —
+    /// callers reading `out` after a `false` return get a clean
+    /// zero-length buffer info).
+    pub fn buffer_info_into(
+        &self,
+        id: FactoryId,
+        buffers: &ConnectionBufferArrays,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        out: &mut FactoryBufferInfo,
+    ) -> bool {
+        out.inputs.clear();
+        out.outputs.clear();
         if !self.is_valid(id) {
-            return None;
+            return false;
         }
 
         // Resolve per-buffer config from each buffer's own slot_limit_config_id.
@@ -1412,19 +1441,17 @@ impl FactoryArrays {
             buf.item_slot_info(config)
         };
 
-        let inputs = self
-            .input_buffer_ids(id)
-            .iter()
-            .filter_map(|&buf_id| item_info(buf_id))
-            .collect();
-
-        let outputs = self
-            .output_buffer_ids(id)
-            .iter()
-            .filter_map(|&buf_id| item_info(buf_id))
-            .collect();
-
-        Some(FactoryBufferInfo { inputs, outputs })
+        out.inputs.extend(
+            self.input_buffer_ids(id)
+                .iter()
+                .filter_map(|&b| item_info(b)),
+        );
+        out.outputs.extend(
+            self.output_buffer_ids(id)
+                .iter()
+                .filter_map(|&b| item_info(b)),
+        );
+        true
     }
 
     /// Returns per-buffer fluid information for a factory's fluid inputs and outputs.

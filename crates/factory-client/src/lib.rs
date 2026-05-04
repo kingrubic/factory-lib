@@ -1443,14 +1443,18 @@ pub fn reconcile_overlay_with_applied(
         return;
     }
     let op_count = applied.operations.len();
-    // Build a quick lookup: which op_indexes had failures.
-    let mut failure_for: std::collections::HashMap<
+    // Build a ref-only lookup so we don't pay a clone per failure
+    // unless we actually need to emit `PendingOpFailedAtApply`. Most
+    // failures aren't overlay-tracked, so skipping the clone there is
+    // a real saving on large batches.
+    let failure_for: std::collections::HashMap<
         u32,
-        factory_protocol::mutation::OperationFailureInfo,
-    > = std::collections::HashMap::new();
-    for (op_idx, info) in &applied.operation_failures {
-        failure_for.insert(*op_idx, info.clone());
-    }
+        &factory_protocol::mutation::OperationFailureInfo,
+    > = applied
+        .operation_failures
+        .iter()
+        .map(|(idx, info)| (*idx, info))
+        .collect();
 
     for op_index in 0..op_count {
         let key = RequestKey {
@@ -1461,12 +1465,12 @@ pub fn reconcile_overlay_with_applied(
         // failure. Whether the entry exists or not, the failure is
         // surfaced — but per-op overlay teardown only needs to fire
         // for tracked ops.
-        if let Some(failure) = failure_for.remove(&(op_index as u32)) {
+        if let Some(&failure_ref) = failure_for.get(&(op_index as u32)) {
             if overlay.drop_entry(key).is_some() {
                 outputs.push(ClientOutput::PendingOpFailedAtApply {
                     request_id,
                     op_index: op_index as u32,
-                    failure,
+                    failure: failure_ref.clone(),
                 });
             }
             continue;
