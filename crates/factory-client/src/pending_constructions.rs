@@ -29,6 +29,34 @@
 //!    own scheduled mutations, so a mid-construction reconnect still
 //!    renders correctly.
 //!
+//! # Detecting removals (edge-triggered notifications)
+//!
+//! The registry is poll-only: there is no event log emitted by the
+//! registry itself. Embedders that want to fire one-shot transitions
+//! ("ghost X was just torn down") consume the existing
+//! [`crate::ClientOutput`] stream, which is already edge-triggered
+//! at the **batch grain** that matches the registry's lifecycle:
+//!
+//! - [`crate::ClientOutput::MutationApplied(applied)`] →
+//!   drop every entry where `key.request_id == applied.request_id`.
+//! - [`crate::ClientOutput::MutationRejected { request_id, .. }`] →
+//!   same key.
+//! - [`crate::ClientOutput::MutationCancelled { handle, .. }`] →
+//!   drop every entry whose `handle` field matches.
+//! - [`crate::ClientOutput::Ready`] following a
+//!   [`crate::ClientOutput::RequestResync`] → wipe everything.
+//!
+//! Because each output addresses a *batch* (request_id / handle), per-
+//! frame work is `O(outputs) × O(matches per request_id)` — typically
+//! 1-5 ghosts per submission — not `O(N)` lookups across every tracked
+//! entry. So per-handle polling is unnecessary; consume the
+//! `ClientOutput` stream and apply removals to your render set there.
+//!
+//! A registry-side event log (`drain_events()` returning per-removal
+//! events) is intentionally **not** provided — it would duplicate the
+//! `ClientOutput` stream's information. Reconsider only if a concrete
+//! consumer reports the bookkeeping is awkward.
+//!
 //! # Why no real-id resolution
 //!
 //! Cross-batch entity references go on the wire as
@@ -47,6 +75,15 @@
 //! is render-only state, scoped to the originator's local client. The
 //! lockstep `state_hash` cross-check still must pass with this
 //! registry active.
+//!
+//! # Tracing
+//!
+//! Every state transition (push / rebind / drop / clear) emits a
+//! `tracing::trace!` event. Enable with
+//! `RUST_LOG=factory_client::pending_constructions=trace` to get the
+//! full lifecycle timeline for debugging stuck-ghost / missed-apply
+//! scenarios. Snapshot rehydration also emits a `tracing::debug!`
+//! summary noting how many entries were restored.
 
 use std::collections::BTreeMap;
 
@@ -192,6 +229,13 @@ impl PendingConstructions {
     /// practice (request_ids are monotonic per client, op_indexes
     /// are unique per request).
     pub fn push(&mut self, entry: PendingConstruction) {
+        tracing::trace!(
+            request_id = entry.key.request_id,
+            op_index = entry.key.op_index,
+            kind = ?entry.spec.kind(),
+            segment = ?entry.segment_id,
+            "PendingConstructions::push",
+        );
         self.entries.insert(entry.key, entry);
     }
 
@@ -206,8 +250,18 @@ impl PendingConstructions {
             request_id,
             op_index: u32::MAX,
         };
+        let mut bound = 0usize;
         for entry in self.entries.range_mut(lo..=hi) {
             entry.1.handle = Some(handle);
+            bound += 1;
+        }
+        if bound > 0 {
+            tracing::trace!(
+                request_id,
+                ?handle,
+                bound,
+                "PendingConstructions::rebind_to_handle",
+            );
         }
     }
 
@@ -224,9 +278,18 @@ impl PendingConstructions {
             op_index: u32::MAX,
         };
         let keys: Vec<RequestKey> = self.entries.range(lo..=hi).map(|(k, _)| *k).collect();
-        keys.into_iter()
+        let dropped: Vec<PendingConstruction> = keys
+            .into_iter()
             .filter_map(|k| self.entries.remove(&k))
-            .collect()
+            .collect();
+        if !dropped.is_empty() {
+            tracing::trace!(
+                request_id,
+                count = dropped.len(),
+                "PendingConstructions::drop_request",
+            );
+        }
+        dropped
     }
 
     /// Drop every entry whose handle matches `handle`. Used by the
@@ -239,14 +302,26 @@ impl PendingConstructions {
             .iter()
             .filter_map(|(k, v)| (v.handle == Some(handle)).then_some(*k))
             .collect();
-        keys.into_iter()
+        let dropped: Vec<PendingConstruction> = keys
+            .into_iter()
             .filter_map(|k| self.entries.remove(&k))
-            .collect()
+            .collect();
+        if !dropped.is_empty() {
+            tracing::trace!(
+                ?handle,
+                count = dropped.len(),
+                "PendingConstructions::drop_by_handle",
+            );
+        }
+        dropped
     }
 
     /// Drop every entry. Used by the snapshot rehydration path before
     /// repopulating from the snapshot's `pending_mutations`.
     pub fn clear(&mut self) {
+        if !self.entries.is_empty() {
+            tracing::trace!(count = self.entries.len(), "PendingConstructions::clear",);
+        }
         self.entries.clear();
     }
 }

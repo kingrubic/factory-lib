@@ -2126,6 +2126,7 @@ pub fn handle_world_snapshot_inner(
     // allocated handles, so the registry skips the `handle: None`
     // intermediate state.
     let pending_constructions = services.pending_constructions_mut();
+    let mut rehydrated_constructions = 0usize;
     for entries in sim_state.requests.scheduled_mutations.values() {
         for entry in entries {
             let is_ours = match (entry.origin, sim_state.my_client_id) {
@@ -2149,9 +2150,16 @@ pub fn handle_world_snapshot_inner(
                         spec,
                         handle: Some(entry.handle),
                     });
+                    rehydrated_constructions += 1;
                 }
             }
         }
+    }
+    if rehydrated_constructions > 0 {
+        tracing::debug!(
+            rehydrated_constructions,
+            "Snapshot rehydration restored pending-construction entries",
+        );
     }
 
     sim_state.pending_segments.clear();
