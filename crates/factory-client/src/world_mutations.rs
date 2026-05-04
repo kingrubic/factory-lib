@@ -28,6 +28,7 @@ use crate::overlay::{
     predict_storage_move_stack, predict_storage_pull, predict_storage_push_stacks,
     predict_storage_set_slot, predict_storage_split_stack, predict_storage_take_slot,
 };
+use crate::pending_constructions::{ConstructionSpec, PendingConstruction, PendingConstructions};
 use crate::services::OverlayCacheView;
 
 /// Per-subsystem request tracking shared by every wire family.
@@ -230,6 +231,7 @@ pub struct WorldMutationClient<'a> {
     universe: &'a Universe,
     requests: &'a mut ClientRequestBookkeeping,
     overlay: &'a mut OverlayService,
+    pending_constructions: &'a mut PendingConstructions,
     cache_view: OverlayCacheView<'a>,
 }
 
@@ -239,6 +241,7 @@ impl<'a> WorldMutationClient<'a> {
         universe: &'a Universe,
         requests: &'a mut ClientRequestBookkeeping,
         overlay: &'a mut OverlayService,
+        pending_constructions: &'a mut PendingConstructions,
         cache_view: OverlayCacheView<'a>,
     ) -> Self {
         Self {
@@ -246,6 +249,7 @@ impl<'a> WorldMutationClient<'a> {
             universe,
             requests,
             overlay,
+            pending_constructions,
             cache_view,
         }
     }
@@ -348,6 +352,25 @@ impl<'a> WorldMutationClient<'a> {
         // request id counter.
         for pending in staged_pending {
             self.overlay.push(pending);
+        }
+        // Capture every `Add*` op into the pending-construction
+        // registry so the embedder can render placeholders without
+        // waiting for the `MutationScheduled` broadcast roundtrip
+        // (~1 RTT). `handle` is `None` here; the broadcast handler
+        // calls `rebind_to_handle` once the server-allocated handle
+        // arrives.
+        for (op_index, op) in operations.iter().enumerate() {
+            if let Some(spec) = ConstructionSpec::from_op(op) {
+                self.pending_constructions.push(PendingConstruction {
+                    key: RequestKey {
+                        request_id,
+                        op_index: op_index as u32,
+                    },
+                    segment_id: segment,
+                    spec,
+                    handle: None,
+                });
+            }
         }
         self.requests.next_request_id += 1;
         self.requests

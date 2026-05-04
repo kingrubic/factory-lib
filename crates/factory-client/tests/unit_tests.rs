@@ -2056,3 +2056,287 @@ fn observed_storage_state_carries_slot_limit_config_id() {
         "Default ObservedStorageState uses SlotLimitConfigId::NONE sentinel",
     );
 }
+
+// =============================================================================
+// PendingConstructions registry — submit / schedule / apply / reject /
+// snapshot rehydration lifecycle.
+// =============================================================================
+
+#[test]
+fn pending_constructions_capture_at_submit() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![
+                MutationOp::AddStorage {
+                    spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+                },
+                MutationOp::AddFluidNode,
+            ],
+        )
+        .unwrap()
+        .request_id;
+
+    let registry = client.services().pending_constructions();
+    let entries: Vec<_> = registry.iter().collect();
+    assert_eq!(entries.len(), 2, "both Add* ops captured");
+    assert_eq!(entries[0].key.request_id, request_id);
+    assert_eq!(entries[0].key.op_index, 0);
+    assert_eq!(entries[0].handle, None, "no handle pre-broadcast");
+    assert_eq!(
+        entries[0].spec.kind(),
+        factory_client::pending_constructions::ConstructionKind::Storage,
+    );
+    assert_eq!(entries[1].key.op_index, 1);
+    assert_eq!(
+        entries[1].spec.kind(),
+        factory_client::pending_constructions::ConstructionKind::FluidNode,
+    );
+}
+
+#[test]
+fn pending_constructions_skip_non_add_ops() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![MutationOp::ClearFactoryRecipe {
+                factory: factory_client::factory_core::world::FactoryIdRef::External {
+                    id: FactoryId(0),
+                    generation: 0,
+                },
+            }],
+        )
+        .unwrap();
+
+    assert!(
+        client.services().pending_constructions().is_empty(),
+        "non-Add ops must not produce registry entries",
+    );
+}
+
+#[test]
+fn pending_constructions_handle_bound_on_scheduled_broadcast() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 7);
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
+        segment_id,
+        operations: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+    }));
+
+    let entries: Vec<_> = client.services().pending_constructions().iter().collect();
+    assert_eq!(entries.len(), 1);
+    assert_eq!(entries[0].handle, Some(handle));
+}
+
+#[test]
+fn pending_constructions_dropped_on_applied_mutation() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(client.services().pending_constructions().iter().count(), 1);
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 11);
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
+        segment_id,
+        operations: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+    }));
+
+    let applied = AppliedMutation {
+        request_id,
+        handle,
+        segment_id,
+        operations: vec![],
+        id_mappings: IdMappings::default(),
+        item_loss: factory_client::factory_core::world::ItemLossReport::default(),
+        operation_failures: vec![],
+        op_results: vec![],
+    };
+    client.process(ClientInput::ReceiveTick {
+        tick: 0,
+        incoming_flights: vec![],
+        mutations_applied: vec![applied],
+        power_topology_applied: vec![],
+        world_checksums: std::sync::Arc::from([]),
+    });
+
+    assert!(
+        client.services().pending_constructions().is_empty(),
+        "applied mutation drops the registry entry",
+    );
+}
+
+#[test]
+fn pending_constructions_dropped_on_mutation_rejected() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap()
+        .request_id;
+    assert_eq!(client.services().pending_constructions().iter().count(), 1);
+
+    client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
+        request_id,
+        error: MutationErrorKind::SegmentNotAssigned,
+    }));
+
+    assert!(
+        client.services().pending_constructions().is_empty(),
+        "rejected request drops the registry entry",
+    );
+}
+
+#[test]
+fn pending_constructions_dropped_on_mutation_cancelled() {
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+
+    let request_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![MutationOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap()
+        .request_id;
+
+    let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 13);
+    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
+        request_id,
+        handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
+        segment_id,
+        operations: vec![],
+        accepted_at_tick: 0,
+        apply_at_tick: 2,
+    }));
+
+    client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+        handle,
+        reason: CancellationReason::ClientRequested,
+    }));
+
+    assert!(
+        client.services().pending_constructions().is_empty(),
+        "cancelled mutation drops the registry entry",
+    );
+}
+
+#[test]
+fn pending_constructions_repopulate_from_snapshot_for_originator() {
+    use factory_client::factory_core::world::Universe;
+
+    let (mut client, segment_id) = setup_networked_client();
+    let my_id = factory_protocol::ClientId(42);
+    client.set_client_id(my_id);
+
+    let universe = Universe::new();
+    let snapshot = universe.snapshot();
+
+    let my_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 23);
+    let other_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 24);
+    let my_scheduled = MutationScheduled {
+        request_id: 100,
+        handle: my_handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(my_id),
+        segment_id,
+        operations: vec![MutationOp::AddStorage {
+            spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+        }],
+        accepted_at_tick: 0,
+        apply_at_tick: 5,
+    };
+    let other_scheduled = MutationScheduled {
+        request_id: 101,
+        handle: other_handle,
+        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
+        segment_id,
+        operations: vec![MutationOp::AddStorage {
+            spec: StorageSpec::new(300, SlotLimitConfigId::NONE),
+        }],
+        accepted_at_tick: 0,
+        apply_at_tick: 5,
+    };
+
+    client.process(ClientInput::ReceiveUniverseSnapshot {
+        snapshot: Box::new(snapshot),
+        pending_mutations: vec![my_scheduled, other_scheduled],
+        pending_power_topology: vec![],
+        handle_id_mappings: vec![],
+    });
+
+    let entries: Vec<_> = client.services().pending_constructions().iter().collect();
+    assert_eq!(
+        entries.len(),
+        1,
+        "only originator's pending constructions repopulate, not other clients'",
+    );
+    assert_eq!(entries[0].key.request_id, 100);
+    assert_eq!(
+        entries[0].handle,
+        Some(my_handle),
+        "snapshot rehydration binds the handle directly",
+    );
+}

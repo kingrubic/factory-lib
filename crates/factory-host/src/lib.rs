@@ -499,7 +499,9 @@ impl ListenHost {
         // `factory_client::reconcile_overlay_with_applied` from
         // `handle_tick_post_sync_phase_inner`; listen-host calls it
         // here.
-        dispatch_overlay_events(self.client.services_mut().overlay_mut(), &mut outputs);
+        let (overlay, pending_constructions) =
+            self.client.services_mut().split_overlay_and_pending_mut();
+        dispatch_overlay_events(overlay, pending_constructions, &mut outputs);
         self.sync_render_caches();
         outputs
     }
@@ -1192,6 +1194,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 /// see it via [`ListenHost::tick`] / [`crate::ConcurrentListenHost::tick`].
 pub fn dispatch_overlay_events(
     overlay: &mut factory_client::overlay::OverlayService,
+    pending_constructions: &mut factory_client::pending_constructions::PendingConstructions,
     events: &mut Vec<LocalClientEvent>,
 ) {
     use factory_client::ClientOutput;
@@ -1220,12 +1223,18 @@ pub fn dispatch_overlay_events(
                     applied,
                     &mut overlay_outputs,
                 );
+                // Pending-construction registry: drop the entries
+                // belonging to this batch — the construction lifecycle
+                // is over for every op (success or per-op failure).
+                let _dropped = pending_constructions.drop_request(applied.request_id);
             }
             LocalClientEvent::MutationRejected { request_id, .. } => {
                 let _dropped = overlay.drop_request(*request_id);
+                let _dropped_constructions = pending_constructions.drop_request(*request_id);
             }
             LocalClientEvent::MutationCancelled { handle, .. } => {
                 let _dropped = overlay.drop_by_handle(*handle);
+                let _dropped_constructions = pending_constructions.drop_by_handle(*handle);
             }
             // Other events don't touch overlay state. `MutationAccepted`
             // can't bind the handle (translation drops it) — see fn

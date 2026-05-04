@@ -123,7 +123,8 @@ impl ConcurrentListenHost {
         // Brief services-write guard for overlay reconciliation.
         {
             let mut services = self.services.write();
-            crate::dispatch_overlay_events(services.overlay_mut(), &mut outputs);
+            let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+            crate::dispatch_overlay_events(overlay, pending_constructions, &mut outputs);
         }
         self.sync_render_caches();
         outputs

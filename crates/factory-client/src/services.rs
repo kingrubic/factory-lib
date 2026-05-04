@@ -26,6 +26,7 @@ use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::overlay::OverlayService;
+use crate::pending_constructions::PendingConstructions;
 use crate::router_cache::RouterCacheEntry;
 use crate::station_cache::StationCacheEntry;
 use crate::storage_cache::StorageCacheEntry;
@@ -117,6 +118,13 @@ pub struct ClientServices {
     /// Determinism contract: overlay state never feeds the deterministic
     /// sim — it's render-only. See [`crate::overlay`] for the design.
     overlay: OverlayService,
+    /// In-flight construction-op registry — captures `MutationOp::Add*`
+    /// at submit time so the embedder can render placeholders without
+    /// maintaining a parallel "what did I just submit" cache. Pure
+    /// query interface; sibling lifecycle to the value-prediction
+    /// overlay but disjoint state. See
+    /// [`crate::pending_constructions`] for the design.
+    pending_constructions: PendingConstructions,
 }
 
 impl ClientServices {
@@ -144,16 +152,23 @@ impl ClientServices {
         &mut self.overlay
     }
 
-    /// Disjoint split: `(&mut OverlayService, & ClientServices)` for
-    /// callers that need to compute predictions against the cache
-    /// (immutable read) and then push the resulting `PendingOp` into
-    /// the overlay (mutable write) without satisfying the borrow
-    /// checker by sequencing the two calls. This pattern is used by
-    /// `request_segment` so the per-op prediction loop can read
-    /// `storage_caches` while also pushing to `overlay`.
-    pub(crate) fn split_overlay_mut(&mut self) -> (&mut OverlayService, OverlayCacheView<'_>) {
+    /// Disjoint split: `(&mut OverlayService, &mut PendingConstructions, & ClientServices)`
+    /// for callers that need to compute predictions against the cache
+    /// (immutable read), push the resulting `PendingOp` into the
+    /// overlay (mutable write), and capture `Add*` ops into the
+    /// pending-construction registry — all without satisfying the
+    /// borrow checker by sequencing the calls. Used by
+    /// `WorldMutationClient::request_segment`.
+    pub(crate) fn split_overlay_mut(
+        &mut self,
+    ) -> (
+        &mut OverlayService,
+        &mut PendingConstructions,
+        OverlayCacheView<'_>,
+    ) {
         let Self {
             overlay,
+            pending_constructions,
             storage_caches,
             factory_buffer_state_caches,
             station_caches,
@@ -161,12 +176,45 @@ impl ClientServices {
         } = self;
         (
             overlay,
+            pending_constructions,
             OverlayCacheView {
                 storage_caches: &*storage_caches,
                 factory_buffer_state_caches: &*factory_buffer_state_caches,
                 station_caches: &*station_caches,
             },
         )
+    }
+
+    // === Pending-Construction Operations ===
+
+    /// Returns the in-flight construction registry. Embedders read
+    /// this each frame to render placeholders for player-submitted
+    /// `Add*` ops that haven't yet been authoritatively applied.
+    pub fn pending_constructions(&self) -> &PendingConstructions {
+        &self.pending_constructions
+    }
+
+    /// Mutable accessor for the pending-construction registry. Used
+    /// by lifecycle hooks (apply / reject / cancel / snapshot
+    /// rehydration) and by listen-host symmetry dispatch.
+    pub fn pending_constructions_mut(&mut self) -> &mut PendingConstructions {
+        &mut self.pending_constructions
+    }
+
+    /// Disjoint split of the two render-overlay-adjacent registries
+    /// (`OverlayService` and `PendingConstructions`). Used by the
+    /// per-broadcast lifecycle hooks (apply / reject / cancel /
+    /// scheduled) which mirror state across both registries within
+    /// the same call.
+    pub fn split_overlay_and_pending_mut(
+        &mut self,
+    ) -> (&mut OverlayService, &mut PendingConstructions) {
+        let Self {
+            overlay,
+            pending_constructions,
+            ..
+        } = self;
+        (overlay, pending_constructions)
     }
 
     // === Factory Cache Operations ===

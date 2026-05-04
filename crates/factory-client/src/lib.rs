@@ -101,6 +101,7 @@ mod fluid_buffer_cache;
 mod fluid_network_cache;
 mod mutation_pump;
 pub mod overlay;
+pub mod pending_constructions;
 mod render_tick;
 mod render_view;
 mod router_cache;
@@ -996,11 +997,23 @@ impl NetworkedClient {
     // === Private Implementation ===
 
     fn handle_mutation_scheduled(&mut self, scheduled: MutationScheduled) -> Vec<ClientOutput> {
-        handle_mutation_scheduled_inner(&mut self.sim_state, self.services.overlay_mut(), scheduled)
+        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        handle_mutation_scheduled_inner(
+            &mut self.sim_state,
+            overlay,
+            pending_constructions,
+            scheduled,
+        )
     }
 
     fn handle_mutation_rejected(&mut self, rejected: MutationRejected) -> Vec<ClientOutput> {
-        handle_mutation_rejected_inner(&mut self.sim_state, self.services.overlay_mut(), rejected)
+        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        handle_mutation_rejected_inner(
+            &mut self.sim_state,
+            overlay,
+            pending_constructions,
+            rejected,
+        )
     }
 
     fn handle_power_topology_scheduled(
@@ -1011,7 +1024,8 @@ impl NetworkedClient {
     }
 
     fn handle_mutation_cancelled(&mut self, msg: MutationCancelled) -> Vec<ClientOutput> {
-        handle_mutation_cancelled_inner(&mut self.sim_state, self.services.overlay_mut(), msg)
+        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
+        handle_mutation_cancelled_inner(&mut self.sim_state, overlay, pending_constructions, msg)
     }
 
     fn handle_power_topology_rejected(
@@ -1075,10 +1089,12 @@ impl NetworkedClient {
         let mut outputs =
             handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, incoming_flights);
         sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
+        let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
             &self.host,
             &mut self.sim_state,
-            self.services.overlay_mut(),
+            overlay,
+            pending_constructions,
             mutations_applied,
             power_topology_applied,
             world_checksums,
@@ -1253,6 +1269,7 @@ pub fn handle_tick_post_sync_phase_inner(
     host: &factory_core::SimHost,
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
+    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     mutations_applied: Vec<AppliedMutation>,
     power_topology_applied: Vec<AppliedPowerTopology>,
     world_checksums: Arc<[(WorldId, u64)]>,
@@ -1310,6 +1327,15 @@ pub fn handle_tick_post_sync_phase_inner(
     // teardown signals first; render order is up to the embedder.
     for applied in &mutations_applied {
         reconcile_overlay_with_applied(overlay, applied, &mut outputs);
+        // Pending-construction entries don't need per-op
+        // reconciliation — apply (success or per-op failure)
+        // unconditionally ends the construction lifecycle. Drop the
+        // whole batch's entries; the embedder's render loop picks up
+        // the real entity from the cache on the next frame, or sees
+        // the entry just disappear on per-op failure (existing
+        // `PendingOpFailedAtApply` ClientOutput covers edge-triggered
+        // hooks).
+        let _dropped = pending_constructions.drop_request(applied.request_id);
     }
 
     // Emit MutationApplied outputs for each applied mutation (ID mapping confirmation)
@@ -1703,6 +1729,7 @@ pub fn handle_load_segment_inner(
 pub fn handle_mutation_scheduled_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
+    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     scheduled: MutationScheduled,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
@@ -1736,6 +1763,11 @@ pub fn handle_mutation_scheduled_inner(
         // by `request_id` at submit time, then needs the handle for
         // future cancel/handle-keyed flows.
         overlay.rebind_to_handle(request_id, handle);
+        // Same rebind for the pending-construction registry — its
+        // entries were pushed at submit time with `handle: None` and
+        // get the server-allocated handle here so cancel-by-handle
+        // teardown later can find them.
+        pending_constructions.rebind_to_handle(request_id, handle);
     }
 
     // Deduplicate by handle. Handles are unique across both
@@ -1771,6 +1803,7 @@ pub fn handle_mutation_scheduled_inner(
 pub fn handle_mutation_rejected_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
+    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     rejected: MutationRejected,
 ) -> Vec<ClientOutput> {
     let request_id = rejected.request_id;
@@ -1801,6 +1834,9 @@ pub fn handle_mutation_rejected_inner(
     // of scope today since the wire schedule-time reject takes the
     // whole batch.
     let _dropped = overlay.drop_request(request_id);
+    // Same teardown for the pending-construction registry — embedder
+    // sees the entry leave the query and stops drawing the placeholder.
+    let _dropped_constructions = pending_constructions.drop_request(request_id);
 
     if was_ours {
         vec![ClientOutput::MutationRejected {
@@ -1896,6 +1932,7 @@ pub fn handle_power_topology_rejected_inner(
 pub fn handle_mutation_cancelled_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
+    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     msg: MutationCancelled,
 ) -> Vec<ClientOutput> {
     let handle = msg.handle;
@@ -1913,6 +1950,9 @@ pub fn handle_mutation_cancelled_inner(
     // `MutationCancelled` ClientOutput below conveys the cancel to
     // the UI; per-op overlay teardown is silent.
     let _dropped = overlay.drop_by_handle(handle);
+    // Same teardown for the pending-construction registry — its
+    // entries are keyed by handle for cancel symmetry.
+    let _dropped_constructions = pending_constructions.drop_by_handle(handle);
 
     // Find the handle in the segment-scheduled queue and remove it.
     let mutation_tick = sim_state
@@ -2072,6 +2112,47 @@ pub fn handle_world_snapshot_inner(
 
     // Clear and rebuild render caches for the new universe state.
     *services = ClientServices::new();
+
+    // Repopulate the pending-construction registry from the
+    // rehydrated `scheduled_mutations`. Filters by `origin ==
+    // Client(my_client_id)` (or, when `my_client_id` is unset,
+    // accepts every `Client(_)` origin — listen-host fallback,
+    // mirroring the same convention as
+    // `handle_mutation_scheduled_inner`). Server-origin scheduled
+    // mutations don't get registry entries: those represent NPC /
+    // game-rule constructions, not the player's own in-flight
+    // requests. The handle is bound at this point because the
+    // snapshot's `pending_mutations` already carry the server-
+    // allocated handles, so the registry skips the `handle: None`
+    // intermediate state.
+    let pending_constructions = services.pending_constructions_mut();
+    for entries in sim_state.requests.scheduled_mutations.values() {
+        for entry in entries {
+            let is_ours = match (entry.origin, sim_state.my_client_id) {
+                (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                    sender == my_id
+                }
+                (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+                (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+            };
+            if !is_ours {
+                continue;
+            }
+            for (op_index, op) in entry.operations.iter().enumerate() {
+                if let Some(spec) = crate::pending_constructions::ConstructionSpec::from_op(op) {
+                    pending_constructions.push(crate::pending_constructions::PendingConstruction {
+                        key: crate::overlay::RequestKey {
+                            request_id: entry.request_id,
+                            op_index: op_index as u32,
+                        },
+                        segment_id: entry.segment_id,
+                        spec,
+                        handle: Some(entry.handle),
+                    });
+                }
+            }
+        }
+    }
 
     sim_state.pending_segments.clear();
 
