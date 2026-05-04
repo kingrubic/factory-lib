@@ -97,90 +97,32 @@ pub enum DomainKey {
     StationSlot(StationId, StationSlotId),
 }
 
-/// Predicted return value for an overlayable op. Mirrors the
-/// `OpResult` variants emitted by the sim apply pipeline so apply-time
-/// comparison is a structural equality check. Each variant wraps a
-/// per-op `Predicted*` enum that distinguishes the resolved value
-/// from `Unobserved` (cache miss — request still ships, prediction
-/// is just absent locally).
+/// Predicted return value for an overlayable op. Mirrors `OpResult`'s
+/// per-variant payloads so apply-time comparison is a structural
+/// equality check.
+///
+/// `Unobserved` is a single shared variant rather than a per-op flag.
+/// It means "overlay tracked this op but couldn't predict its result"
+/// — typically a cache miss (target entity not yet observed) or a
+/// pending ref (target hasn't been allocated by the server yet). The
+/// request still ships; the prediction slot is just absent locally.
+/// At apply time, an `Unobserved` prediction never matches an
+/// `OpResult` (see `pair_matches`); the reconciler also silently
+/// drops `(Unobserved, None)` pairs since the apply helpers may
+/// silently early-return on player-reachable port/slot OOB.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpPrediction {
-    StoragePull(PredictedStoragePull),
-    StorageSetSlot(PredictedStorageSetSlot),
-    StorageTakeSlot(PredictedStorageTakeSlot),
-    StorageMoveStack(PredictedStorageMoveStack),
-    StorageSplitStack(PredictedStorageSplitStack),
-    StoragePushStacks(PredictedStoragePushStacks),
-    FactoryBufferPush(PredictedFactoryBufferPush),
-    FactoryBufferPull(PredictedFactoryBufferPull),
-    StationSlotAddItems(PredictedStationSlotAddItems),
-    StationSlotRemoveItems(PredictedStationSlotRemoveItems),
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStoragePull {
-    Predicted(Vec<MultiStack>),
     Unobserved,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStorageSetSlot {
-    Predicted(Option<Stack>),
-    Unobserved,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStorageTakeSlot {
-    Predicted(Option<Stack>),
-    Unobserved,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStorageMoveStack {
-    Predicted(Option<Stack>),
-    Unobserved,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStorageSplitStack {
-    Predicted(Option<Stack>),
-    Unobserved,
-}
-
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStoragePushStacks {
-    Predicted(Vec<Stack>),
-    Unobserved,
-}
-
-/// Predicted leftover (un-accepted) item count for a
-/// `factory_buffer_push`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedFactoryBufferPush {
-    Predicted(u16),
-    Unobserved,
-}
-
-/// Predicted pulled stack for a `factory_buffer_pull` (or `None` for
-/// an empty buffer).
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedFactoryBufferPull {
-    Predicted(Option<Stack>),
-    Unobserved,
-}
-
-/// Predicted new item count for a `station_slot_add_items`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStationSlotAddItems {
-    Predicted(u16),
-    Unobserved,
-}
-
-/// Predicted count actually removed for a `station_slot_remove_items`.
-#[derive(Debug, Clone, PartialEq)]
-pub enum PredictedStationSlotRemoveItems {
-    Predicted(u16),
-    Unobserved,
+    StoragePull(Vec<MultiStack>),
+    StorageSetSlot(Option<Stack>),
+    StorageTakeSlot(Option<Stack>),
+    StorageMoveStack(Option<Stack>),
+    StorageSplitStack(Option<Stack>),
+    StoragePushStacks(Vec<Stack>),
+    FactoryBufferPush(u16),
+    FactoryBufferPull(Option<Stack>),
+    StationSlotAddItems(u16),
+    StationSlotRemoveItems(u16),
 }
 
 /// Resolved input parameters for a predicted op, carried alongside
@@ -496,16 +438,7 @@ fn replay_into_temp_storage(
 ) {
     // Only replay priors that produced a real prediction. Unobserved
     // priors leave the temp untouched.
-    let was_unobserved = matches!(
-        prior.predicted,
-        OpPrediction::StoragePull(PredictedStoragePull::Unobserved)
-            | OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Unobserved)
-            | OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Unobserved)
-            | OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Unobserved)
-            | OpPrediction::StorageSplitStack(PredictedStorageSplitStack::Unobserved)
-            | OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Unobserved)
-    );
-    if was_unobserved {
+    if matches!(prior.predicted, OpPrediction::Unobserved) {
         return;
     }
     let config = registry.get(temp.slot_limit_config_id());
@@ -665,12 +598,7 @@ fn replay_into_temp_factory_buffer(
     prior: &PendingOp,
     registry: &SlotLimitConfigRegistry,
 ) {
-    let was_unobserved = matches!(
-        prior.predicted,
-        OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Unobserved)
-            | OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Unobserved)
-    );
-    if was_unobserved {
+    if matches!(prior.predicted, OpPrediction::Unobserved) {
         return;
     }
     let config = registry.get(temp.slot_limit_config_id());
@@ -778,12 +706,7 @@ pub(crate) fn buffer_slot_info_for(
 fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 {
     let mut count = cached_count;
     for prior in priors {
-        let was_unobserved = matches!(
-            prior.predicted,
-            OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Unobserved)
-                | OpPrediction::StationSlotRemoveItems(PredictedStationSlotRemoveItems::Unobserved)
-        );
-        if was_unobserved {
+        if matches!(prior.predicted, OpPrediction::Unobserved) {
             continue;
         }
         match &prior.op_inputs {
@@ -791,7 +714,7 @@ fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 
                 count = count.saturating_add(*quantity);
             }
             PendingOpInputs::StationSlotRemoveItems { quantity, .. } => {
-                count = count.saturating_sub(quantity.min(&count).to_owned());
+                count = count.saturating_sub((*quantity).min(count));
             }
             // Other PendingOpInputs variants only touch storage / factory
             // domains — they should never appear on a StationSlot-keyed

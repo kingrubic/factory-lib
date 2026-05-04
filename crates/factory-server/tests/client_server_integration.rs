@@ -2337,7 +2337,7 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
 mod overlay_pr3 {
     use super::*;
     use factory_client::WorldMutationError;
-    use factory_client::overlay::{OpPrediction, PredictedStoragePull};
+    use factory_client::overlay::OpPrediction;
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::StorageIdRef;
     use factory_types::{ItemType, WorldId};
@@ -2498,7 +2498,7 @@ mod overlay_pr3 {
 
         // Prediction: 2 stacks of (ITEM_X, 10).
         match &predictions[0] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(stacks))) => {
+            Some(OpPrediction::StoragePull(stacks)) => {
                 assert_eq!(stacks.len(), 2);
                 assert_eq!(stacks[0].item_type, ITEM_X);
                 assert_eq!(stacks[0].item_count, 10);
@@ -2569,7 +2569,7 @@ mod overlay_pr3 {
 
         // First pull: 2 stacks of 10 (35 → 15 remaining).
         match &ack.predictions[0] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+            Some(OpPrediction::StoragePull(s)) => {
                 assert_eq!(s.iter().map(|x| x.item_count as u32).sum::<u32>(), 20);
             }
             other => panic!("expected Predicted for op 0, got {other:?}"),
@@ -2577,7 +2577,7 @@ mod overlay_pr3 {
         // Second pull: should see post-state (15 items left). Pulls
         // 1 stack of 10 + 1 stack of 5.
         match &ack.predictions[1] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+            Some(OpPrediction::StoragePull(s)) => {
                 let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
                 assert_eq!(
                     total, 15,
@@ -2624,7 +2624,7 @@ mod overlay_pr3 {
         let (_, predictions_a) = submit_predicted_pull(&mut h, 0, 2, 10);
         // First request predicts 20 pulled.
         match &predictions_a[0] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+            Some(OpPrediction::StoragePull(s)) => {
                 assert_eq!(s.iter().map(|x| x.item_count as u32).sum::<u32>(), 20);
             }
             other => panic!("expected Predicted, got {other:?}"),
@@ -2634,7 +2634,7 @@ mod overlay_pr3 {
         // see 30 remaining.
         let (_, predictions_b) = submit_predicted_pull(&mut h, 0, 2, 10);
         match &predictions_b[0] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+            Some(OpPrediction::StoragePull(s)) => {
                 let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
                 assert_eq!(
                     total, 20,
@@ -2661,7 +2661,7 @@ mod overlay_pr3 {
 
         let (_, predictions) = submit_predicted_pull(&mut h, 0, 1, 64);
         match &predictions[0] {
-            Some(OpPrediction::StoragePull(PredictedStoragePull::Unobserved)) => {}
+            Some(OpPrediction::Unobserved) => {}
             other => panic!("unobserved storage should predict Unobserved, got {other:?}"),
         }
 
@@ -2748,7 +2748,7 @@ mod overlay_pr3 {
         // Both predict 64 (each independently sees the cache as full).
         for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
             match pred {
-                Some(OpPrediction::StoragePull(PredictedStoragePull::Predicted(s))) => {
+                Some(OpPrediction::StoragePull(s)) => {
                     let total: u32 = s.iter().map(|x| x.item_count as u32).sum();
                     assert_eq!(total, 64, "client {label} should predict pulling all 64");
                 }
@@ -2867,10 +2867,7 @@ mod overlay_pr4 {
         build_seeded_harness, observe_chest, outputs_for, tick_and_collect_all,
     };
     use super::*;
-    use factory_client::overlay::{
-        OpPrediction, PredictedStorageMoveStack, PredictedStoragePushStacks,
-        PredictedStorageSetSlot, PredictedStorageSplitStack, PredictedStorageTakeSlot,
-    };
+    use factory_client::overlay::OpPrediction;
     use factory_core::logistics::Stack;
     use factory_core::world::StorageIdRef;
     use factory_types::{ItemType, WorldId};
@@ -2933,9 +2930,7 @@ mod overlay_pr4 {
         );
         assert!(matches!(
             &predictions[0],
-            Some(OpPrediction::StorageSetSlot(
-                PredictedStorageSetSlot::Predicted(None)
-            )),
+            Some(OpPrediction::StorageSetSlot(None)),
         ));
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
@@ -2965,7 +2960,7 @@ mod overlay_pr4 {
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Predicted(Some(s)))) => {
+            Some(OpPrediction::StorageTakeSlot(Some(s))) => {
                 assert_eq!(s.item_type, ITEM_X);
                 assert_eq!(s.item_count, 30);
             }
@@ -3014,7 +3009,7 @@ mod overlay_pr4 {
         // After swap: source (slot 0) holds the previously-at-target
         // ITEM_Y(10).
         match &predictions[0] {
-            Some(OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Predicted(Some(s)))) => {
+            Some(OpPrediction::StorageMoveStack(Some(s))) => {
                 assert_eq!(s.item_type, ITEM_Y);
                 assert_eq!(s.item_count, 10);
             }
@@ -3048,9 +3043,7 @@ mod overlay_pr4 {
         );
         assert!(matches!(
             &predictions[0],
-            Some(OpPrediction::StorageSplitStack(
-                PredictedStorageSplitStack::Predicted(None)
-            )),
+            Some(OpPrediction::StorageSplitStack(None)),
         ));
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
@@ -3077,7 +3070,7 @@ mod overlay_pr4 {
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Predicted(left))) => {
+            Some(OpPrediction::StoragePushStacks(left)) => {
                 assert!(left.is_empty(), "100-cap chest fits 20+30 easily");
             }
             other => panic!("expected Predicted(empty leftover), got {other:?}"),
@@ -3134,12 +3127,10 @@ mod overlay_pr4 {
         // Validate predictions chain.
         assert!(matches!(
             &ack.predictions[0],
-            Some(OpPrediction::StorageSetSlot(
-                PredictedStorageSetSlot::Predicted(None)
-            )),
+            Some(OpPrediction::StorageSetSlot(None)),
         ));
         match &ack.predictions[1] {
-            Some(OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Predicted(Some(s)))) => {
+            Some(OpPrediction::StorageSetSlot(Some(s))) => {
                 assert_eq!(s.item_type, ITEM_X);
                 assert_eq!(s.item_count, 20);
             }
@@ -3214,11 +3205,11 @@ mod overlay_pr4 {
         // `storage_item_ops` bin in `categorize_operations`.
         assert!(matches!(
             &ack.predictions[0],
-            Some(OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Predicted(left)))
+            Some(OpPrediction::StoragePushStacks(left))
                 if left.is_empty()
         ));
         match &ack.predictions[1] {
-            Some(OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Predicted(Some(s)))) => {
+            Some(OpPrediction::StorageSetSlot(Some(s))) => {
                 assert_eq!(s.item_type, ITEM_X);
                 assert_eq!(s.item_count, 30);
             }
@@ -3274,9 +3265,7 @@ mod overlay_pr4 {
         // Both predict Some(ITEM_X(50)).
         for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
             match pred {
-                Some(OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Predicted(Some(
-                    s,
-                )))) => {
+                Some(OpPrediction::StorageTakeSlot(Some(s))) => {
                     assert_eq!(s.item_count, 50, "client {label} should predict full take");
                 }
                 other => panic!("client {label}: expected Predicted(Some), got {other:?}"),
@@ -3382,10 +3371,7 @@ mod overlay_pr4 {
 mod overlay_pr5 {
     use super::*;
     use factory_client::FactoryBufferPort;
-    use factory_client::overlay::{
-        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
-        PredictedStorageSetSlot,
-    };
+    use factory_client::overlay::OpPrediction;
     use factory_core::logistics::Stack;
     use factory_core::world::{FactoryIdRef, StorageIdRef};
     use factory_types::{FactoryId, ItemType, WorldId};
@@ -3552,9 +3538,7 @@ mod overlay_pr5 {
         );
         // Predicted leftover = 0 (4 fits in a 100-cap input buffer).
         match &predictions[0] {
-            Some(OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Predicted(
-                leftover,
-            ))) => assert_eq!(*leftover, 0),
+            Some(OpPrediction::FactoryBufferPush(leftover)) => assert_eq!(*leftover, 0),
             other => panic!("expected Predicted(0), got {other:?}"),
         }
         let all = tick_and_collect_all(&mut h);
@@ -3588,9 +3572,7 @@ mod overlay_pr5 {
         );
         assert!(matches!(
             &predictions[0],
-            Some(OpPrediction::FactoryBufferPull(
-                PredictedFactoryBufferPull::Predicted(None)
-            )),
+            Some(OpPrediction::FactoryBufferPull(None)),
         ));
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
@@ -3641,14 +3623,10 @@ mod overlay_pr5 {
         // pulls 4 of ITEM_X.
         assert!(matches!(
             &ack.predictions[0],
-            Some(OpPrediction::FactoryBufferPush(
-                PredictedFactoryBufferPush::Predicted(0)
-            )),
+            Some(OpPrediction::FactoryBufferPush(0)),
         ));
         match &ack.predictions[1] {
-            Some(OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Predicted(Some(
-                s,
-            )))) => {
+            Some(OpPrediction::FactoryBufferPull(Some(s))) => {
                 assert_eq!(s.item_type, ITEM_X);
                 assert_eq!(s.item_count, 4);
             }
@@ -3719,15 +3697,11 @@ mod overlay_pr5 {
 
         assert!(matches!(
             &ack.predictions[0],
-            Some(OpPrediction::StorageSetSlot(
-                PredictedStorageSetSlot::Predicted(None)
-            )),
+            Some(OpPrediction::StorageSetSlot(None)),
         ));
         assert!(matches!(
             &ack.predictions[1],
-            Some(OpPrediction::FactoryBufferPush(
-                PredictedFactoryBufferPush::Predicted(0)
-            )),
+            Some(OpPrediction::FactoryBufferPush(0)),
         ));
 
         for output in ack.outputs {
@@ -3770,12 +3744,7 @@ mod overlay_pr5 {
                 stack: Stack::new(ITEM_X, 4),
             },
         );
-        assert!(matches!(
-            &predictions[0],
-            Some(OpPrediction::FactoryBufferPush(
-                PredictedFactoryBufferPush::Unobserved
-            )),
-        ));
+        assert!(matches!(&predictions[0], Some(OpPrediction::Unobserved),));
         // Overlay still tracks the entry; reconciler drops it at
         // apply time as a "mismatch" since Unobserved != any value.
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
@@ -3825,9 +3794,7 @@ mod overlay_pr5 {
         // Both clients predict leftover = 0 against the empty cache.
         for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
             match pred {
-                Some(OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Predicted(
-                    leftover,
-                ))) => {
+                Some(OpPrediction::FactoryBufferPush(leftover)) => {
                     assert_eq!(*leftover, 0, "client {label} predicts no overflow");
                 }
                 other => panic!("client {label}: expected Predicted(0), got {other:?}"),
@@ -3929,10 +3896,7 @@ mod overlay_pr5 {
 mod overlay_pr6 {
     use super::*;
     use factory_client::FactoryBufferPort;
-    use factory_client::overlay::{
-        OpPrediction, PredictedFactoryBufferPush, PredictedStationSlotAddItems,
-        PredictedStationSlotRemoveItems, PredictedStorageSetSlot,
-    };
+    use factory_client::overlay::OpPrediction;
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::logistics::Stack;
     use factory_core::world::mutation::StationSpec;
@@ -4176,9 +4140,7 @@ mod overlay_pr6 {
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Predicted(
-                new_count,
-            ))) => assert_eq!(*new_count, 25),
+            Some(OpPrediction::StationSlotAddItems(new_count)) => assert_eq!(*new_count, 25),
             other => panic!("expected Predicted(25), got {other:?}"),
         }
         let all = tick_and_collect_all(&mut h);
@@ -4211,9 +4173,7 @@ mod overlay_pr6 {
             },
         );
         match &predictions[0] {
-            Some(OpPrediction::StationSlotRemoveItems(
-                PredictedStationSlotRemoveItems::Predicted(removed),
-            )) => assert_eq!(*removed, 0),
+            Some(OpPrediction::StationSlotRemoveItems(removed)) => assert_eq!(*removed, 0),
             other => panic!("expected Predicted(0), got {other:?}"),
         }
         let all = tick_and_collect_all(&mut h);
@@ -4260,15 +4220,13 @@ mod overlay_pr6 {
             .unwrap();
 
         match &ack.predictions[0] {
-            Some(OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Predicted(c))) => {
+            Some(OpPrediction::StationSlotAddItems(c)) => {
                 assert_eq!(*c, 30);
             }
             other => panic!("expected Predicted(30), got {other:?}"),
         }
         match &ack.predictions[1] {
-            Some(OpPrediction::StationSlotRemoveItems(
-                PredictedStationSlotRemoveItems::Predicted(removed),
-            )) => assert_eq!(*removed, 12),
+            Some(OpPrediction::StationSlotRemoveItems(removed)) => assert_eq!(*removed, 12),
             other => panic!("expected Predicted(12), got {other:?}"),
         }
 
@@ -4339,21 +4297,15 @@ mod overlay_pr6 {
 
         assert!(matches!(
             &ack.predictions[0],
-            Some(OpPrediction::StorageSetSlot(
-                PredictedStorageSetSlot::Predicted(None)
-            )),
+            Some(OpPrediction::StorageSetSlot(None)),
         ));
         assert!(matches!(
             &ack.predictions[1],
-            Some(OpPrediction::FactoryBufferPush(
-                PredictedFactoryBufferPush::Predicted(0)
-            )),
+            Some(OpPrediction::FactoryBufferPush(0)),
         ));
         assert!(matches!(
             &ack.predictions[2],
-            Some(OpPrediction::StationSlotAddItems(
-                PredictedStationSlotAddItems::Predicted(7)
-            )),
+            Some(OpPrediction::StationSlotAddItems(7)),
         ));
 
         for output in ack.outputs {
@@ -4394,12 +4346,7 @@ mod overlay_pr6 {
                 quantity: 7,
             },
         );
-        assert!(matches!(
-            &predictions[0],
-            Some(OpPrediction::StationSlotAddItems(
-                PredictedStationSlotAddItems::Unobserved
-            )),
-        ));
+        assert!(matches!(&predictions[0], Some(OpPrediction::Unobserved),));
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
@@ -4461,9 +4408,7 @@ mod overlay_pr6 {
         );
         for (label, pred) in [("a", &p_a[0]), ("b", &p_b[0])] {
             match pred {
-                Some(OpPrediction::StationSlotRemoveItems(
-                    PredictedStationSlotRemoveItems::Predicted(removed),
-                )) => {
+                Some(OpPrediction::StationSlotRemoveItems(removed)) => {
                     assert_eq!(*removed, 1, "client {label} predicts removing 1");
                 }
                 other => panic!("client {label}: expected Predicted(1), got {other:?}"),

@@ -1517,31 +1517,12 @@ pub fn reconcile_overlay_with_applied(
     }
 }
 
-/// True when the prediction is the `Unobserved` arm of any of the
-/// per-op `Predicted*` enums. Used by [`reconcile_overlay_with_applied`]
-/// to silently drop entries that had no real prediction (cache miss
-/// or pending-ref) when the apply pipeline silently early-returned
-/// (player-reachable port/slot OOB cases).
+/// True when the prediction is `Unobserved` (cache miss / pending ref).
+/// Used by [`reconcile_overlay_with_applied`] to silently drop entries
+/// that had no real prediction when the apply pipeline silently early-
+/// returned (player-reachable port/slot OOB cases).
 fn prediction_is_unobserved(predicted: &crate::overlay::OpPrediction) -> bool {
-    use crate::overlay::{
-        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
-        PredictedStationSlotAddItems, PredictedStationSlotRemoveItems, PredictedStorageMoveStack,
-        PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
-        PredictedStorageSplitStack, PredictedStorageTakeSlot,
-    };
-    matches!(
-        predicted,
-        OpPrediction::StoragePull(PredictedStoragePull::Unobserved)
-            | OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Unobserved)
-            | OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Unobserved)
-            | OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Unobserved)
-            | OpPrediction::StorageSplitStack(PredictedStorageSplitStack::Unobserved)
-            | OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Unobserved)
-            | OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Unobserved)
-            | OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Unobserved)
-            | OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Unobserved)
-            | OpPrediction::StationSlotRemoveItems(PredictedStationSlotRemoveItems::Unobserved)
-    )
+    matches!(predicted, crate::overlay::OpPrediction::Unobserved)
 }
 
 /// Structural equality between an `OpPrediction` variant and the
@@ -1554,54 +1535,20 @@ fn pair_matches(
     predicted: &crate::overlay::OpPrediction,
     authoritative: &factory_protocol::mutation::OpResult,
 ) -> bool {
-    use crate::overlay::{
-        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
-        PredictedStationSlotAddItems, PredictedStationSlotRemoveItems, PredictedStorageMoveStack,
-        PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
-        PredictedStorageSplitStack, PredictedStorageTakeSlot,
-    };
+    use crate::overlay::OpPrediction;
     use factory_protocol::mutation::OpResult;
     match (predicted, authoritative) {
-        (OpPrediction::StoragePull(p), OpResult::StoragePull(a)) => match p {
-            PredictedStoragePull::Predicted(s) => s == a,
-            PredictedStoragePull::Unobserved => false,
-        },
-        (OpPrediction::StorageSetSlot(p), OpResult::StorageSetSlot(a)) => match p {
-            PredictedStorageSetSlot::Predicted(s) => s == a,
-            PredictedStorageSetSlot::Unobserved => false,
-        },
-        (OpPrediction::StorageTakeSlot(p), OpResult::StorageTakeSlot(a)) => match p {
-            PredictedStorageTakeSlot::Predicted(s) => s == a,
-            PredictedStorageTakeSlot::Unobserved => false,
-        },
-        (OpPrediction::StorageMoveStack(p), OpResult::StorageMoveStack(a)) => match p {
-            PredictedStorageMoveStack::Predicted(s) => s == a,
-            PredictedStorageMoveStack::Unobserved => false,
-        },
-        (OpPrediction::StorageSplitStack(p), OpResult::StorageSplitStack(a)) => match p {
-            PredictedStorageSplitStack::Predicted(s) => s == a,
-            PredictedStorageSplitStack::Unobserved => false,
-        },
-        (OpPrediction::StoragePushStacks(p), OpResult::StoragePushStacks(a)) => match p {
-            PredictedStoragePushStacks::Predicted(s) => s == a,
-            PredictedStoragePushStacks::Unobserved => false,
-        },
-        (OpPrediction::FactoryBufferPush(p), OpResult::FactoryBufferPush(a)) => match p {
-            PredictedFactoryBufferPush::Predicted(s) => s == a,
-            PredictedFactoryBufferPush::Unobserved => false,
-        },
-        (OpPrediction::FactoryBufferPull(p), OpResult::FactoryBufferPull(a)) => match p {
-            PredictedFactoryBufferPull::Predicted(s) => s == a,
-            PredictedFactoryBufferPull::Unobserved => false,
-        },
-        (OpPrediction::StationSlotAddItems(p), OpResult::StationSlotAddItems(a)) => match p {
-            PredictedStationSlotAddItems::Predicted(s) => s == a,
-            PredictedStationSlotAddItems::Unobserved => false,
-        },
-        (OpPrediction::StationSlotRemoveItems(p), OpResult::StationSlotRemoveItems(a)) => match p {
-            PredictedStationSlotRemoveItems::Predicted(s) => s == a,
-            PredictedStationSlotRemoveItems::Unobserved => false,
-        },
+        (OpPrediction::Unobserved, _) => false,
+        (OpPrediction::StoragePull(p), OpResult::StoragePull(a)) => p == a,
+        (OpPrediction::StorageSetSlot(p), OpResult::StorageSetSlot(a)) => p == a,
+        (OpPrediction::StorageTakeSlot(p), OpResult::StorageTakeSlot(a)) => p == a,
+        (OpPrediction::StorageMoveStack(p), OpResult::StorageMoveStack(a)) => p == a,
+        (OpPrediction::StorageSplitStack(p), OpResult::StorageSplitStack(a)) => p == a,
+        (OpPrediction::StoragePushStacks(p), OpResult::StoragePushStacks(a)) => p == a,
+        (OpPrediction::FactoryBufferPush(p), OpResult::FactoryBufferPush(a)) => p == a,
+        (OpPrediction::FactoryBufferPull(p), OpResult::FactoryBufferPull(a)) => p == a,
+        (OpPrediction::StationSlotAddItems(p), OpResult::StationSlotAddItems(a)) => p == a,
+        (OpPrediction::StationSlotRemoveItems(p), OpResult::StationSlotRemoveItems(a)) => p == a,
         // Cross-variant pairing: predicted one kind, authoritative
         // is another. Treat as mismatch so the shape change is
         // visible (this should be impossible without a bug).
