@@ -97,6 +97,21 @@ pub enum DomainKey {
     StationSlot(StationId, StationSlotId),
 }
 
+impl DomainKey {
+    /// `true` when the domain payload is the sentinel `NONE` id used
+    /// by the pending-ref fallback in `predict_one`. Such entries are
+    /// always `Unobserved` and would alias unrelated unresolvable
+    /// refs into the same bucket; the overlay skips them when
+    /// indexing into `per_domain`.
+    fn is_unresolved_fallback(self) -> bool {
+        match self {
+            DomainKey::Storage(id) => id.is_none(),
+            DomainKey::FactoryItemBuffer(id, _) => id.is_none(),
+            DomainKey::StationSlot(id, _) => id.is_none(),
+        }
+    }
+}
+
 /// Predicted return value for an overlayable op. Mirrors `OpResult`'s
 /// per-variant payloads so apply-time comparison is a structural
 /// equality check.
@@ -265,21 +280,31 @@ impl OverlayService {
         self.pending.len()
     }
 
-    /// `true` if the queue is at capacity. Callers consult this
-    /// before submission to decide whether to reject.
-    pub fn is_at_capacity(&self) -> bool {
-        self.pending.len() >= self.capacity
-    }
-
-    /// Push a new pending entry into the queue + per-domain index.
-    /// Caller is responsible for the cap check (see
-    /// [`Self::is_at_capacity`]) — returns silently here so the
-    /// `request_segment` path can batch-validate before mutating.
+    /// Push a new pending entry into the queue.
+    ///
+    /// Entries whose domain points at a `*::NONE` sentinel (the
+    /// pending-ref fallback in `predict_one`) skip the `per_domain`
+    /// index — multiple unresolvable refs in flight would otherwise
+    /// alias into one `Storage(NONE)` / `FactoryItemBuffer(NONE)` /
+    /// `StationSlot(NONE)` bucket. `Unobserved` entries with a real
+    /// domain (cache-miss on a known id) DO get indexed so subsequent
+    /// same-domain ops can detect the missing prior and poison their
+    /// own prediction (see `priors_chain_is_poisoned` in
+    /// `world_mutations`). Either way the entry stays in `pending` so
+    /// apply / cancel / reject lifecycle hooks find it.
+    ///
+    /// Caller is responsible for the cap check (compare
+    /// [`Self::pending_count`] + new-entry count against
+    /// [`Self::capacity`] before pushing) — returns silently here so
+    /// the `request_segment` path can batch-validate before mutating.
     pub fn push(&mut self, op: PendingOp) {
         let key = op.key;
         let domain = op.domain;
+        let track_in_domain = !domain.is_unresolved_fallback();
         self.pending.insert(key, op);
-        self.per_domain.entry(domain).or_default().push(key);
+        if track_in_domain {
+            self.per_domain.entry(domain).or_default().push(key);
+        }
     }
 
     /// Drop a single pending entry by key. No-op if the entry is

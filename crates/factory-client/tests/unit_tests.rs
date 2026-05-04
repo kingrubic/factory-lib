@@ -2089,15 +2089,15 @@ fn pending_constructions_capture_at_submit() {
     assert_eq!(entries[0].key.request_id, request_id);
     assert_eq!(entries[0].key.op_index, 0);
     assert_eq!(entries[0].handle, None, "no handle pre-broadcast");
-    assert_eq!(
-        entries[0].spec.kind(),
-        factory_client::pending_constructions::ConstructionKind::Storage,
-    );
+    assert!(matches!(
+        entries[0].spec,
+        factory_client::pending_constructions::ConstructionSpec::Storage(_),
+    ));
     assert_eq!(entries[1].key.op_index, 1);
-    assert_eq!(
-        entries[1].spec.kind(),
-        factory_client::pending_constructions::ConstructionKind::FluidNode,
-    );
+    assert!(matches!(
+        entries[1].spec,
+        factory_client::pending_constructions::ConstructionSpec::FluidNode,
+    ));
 }
 
 #[test]

@@ -117,18 +117,20 @@ pub enum ConstructionSpec {
 }
 
 impl ConstructionSpec {
-    /// Bare kind tag — useful for embedders that key rendering on kind
-    /// without unpacking the full spec.
-    pub fn kind(&self) -> ConstructionKind {
+    /// Static name of the variant — used by tracing without pulling
+    /// the full payload into the log line. Match-on-spec is the
+    /// preferred way to dispatch on kind in production code; this is
+    /// for diagnostics.
+    fn variant_name(&self) -> &'static str {
         match self {
-            Self::Factory(_) => ConstructionKind::Factory,
-            Self::Storage(_) => ConstructionKind::Storage,
-            Self::Router(_) => ConstructionKind::Router,
-            Self::Station(_) => ConstructionKind::Station,
-            Self::Belt(_) => ConstructionKind::Belt,
-            Self::Tank { .. } => ConstructionKind::Tank,
-            Self::FluidNode => ConstructionKind::FluidNode,
-            Self::PassiveFluidSource { .. } => ConstructionKind::PassiveFluidSource,
+            Self::Factory(_) => "Factory",
+            Self::Storage(_) => "Storage",
+            Self::Router(_) => "Router",
+            Self::Station(_) => "Station",
+            Self::Belt(_) => "Belt",
+            Self::Tank { .. } => "Tank",
+            Self::FluidNode => "FluidNode",
+            Self::PassiveFluidSource { .. } => "PassiveFluidSource",
         }
     }
 
@@ -152,20 +154,6 @@ impl ConstructionSpec {
             _ => None,
         }
     }
-}
-
-/// Tag for the kind of construction a [`PendingConstruction`] entry
-/// represents. Matches the cardinality of [`ConstructionSpec`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum ConstructionKind {
-    Factory,
-    Storage,
-    Router,
-    Station,
-    Belt,
-    Tank,
-    FluidNode,
-    PassiveFluidSource,
 }
 
 /// A single in-flight construction op, queryable via
@@ -232,7 +220,7 @@ impl PendingConstructions {
         tracing::trace!(
             request_id = entry.key.request_id,
             op_index = entry.key.op_index,
-            kind = ?entry.spec.kind(),
+            kind = entry.spec.variant_name(),
             segment = ?entry.segment_id,
             "PendingConstructions::push",
         );

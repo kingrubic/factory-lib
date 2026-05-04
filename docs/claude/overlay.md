@@ -87,19 +87,13 @@ For value resolvers, default to **mirroring the sim's apply path via a `from_obs
 
 ## In-batch composition and apply order
 
-`request_segment` walks the submitted `Vec<MutationOp>` and stages each overlayable op against the cache + earlier-batch overlay entries + earlier-in-batch staged entries. Predictions are still indexed by original wire `op_index` (so `predictions[i]` matches `operations[i]`); only the **prior-replay sequence** within the batch respects apply order.
+`request_segment` walks the submitted `Vec<MutationOp>` in **wire order** and stages each overlayable op against the cache + earlier-batch overlay entries + earlier-in-batch staged entries. Predictions are indexed by original wire `op_index` (so `predictions[i]` matches `operations[i]`).
 
-The server's `categorize_operations` puts ops into kind-bucketed bins and applies bins in a fixed order (construction-style ordering: `Pending`-ref-dependency cascades, "adds first, removals last"). For ops on existing entities — storage item ops, factory connection-buffer item ops, station-slot item ops — kind ordering produces surprising semantics for in-batch mixed-kind callers (e.g. `[push, set_slot]` would apply `set_slot` first — kind 1 — then push — kind 5 — violating wire-order intuition).
+The server's `categorize_operations` puts ops into kind-bucketed bins and applies bins in a fixed order (factory_adds, edge_adds, …, recipe_ops, station_slot_ops, …, storage_item_ops, factory_buffer_item_ops, station_slot_item_ops, …). The three consolidated item-op bins each apply in op-index order (`categorize_operations` enumerates `pending` once and pushes in traversal order), so wire order = apply order **within** an item-op bin.
 
-**Resolution**: each consolidated bin applies in **wire order**. The overlay's pre-prediction sort (`op_apply_order_kind` in `factory-client::world_mutations`) returns the same value for every op in a single bin, so Rust's stable `sort_by_key` preserves wire order within the bin to match the server's apply.
+**Cross-bin same-batch composition** (e.g. `[SetStorageSlotLimitConfigId, StoragePushStacks]` on the same storage) is the only place the overlay can drift from server semantics. The server applies the config bin first; the overlay reads cached pre-batch state for the push prediction. If the new config affects push semantics, the prediction differs from the server's apply result and `pair_matches` fires `PendingResultMismatch` at apply time. This is documented best-effort: same-source-of-truth (`categorize_operations`) lives on the server only; the overlay does not mirror it. Mismatch detection is the safety net for both cross-bin same-batch divergence and the more common cross-batch case (another client's mutation lands between submit and apply).
 
-| Bin | Variants | `op_apply_order_kind` |
-|---|---|---|
-| `storage_item_ops` | pull / set_slot / take_slot / move_stack / split_stack / push_stacks | 0 |
-| `factory_buffer_item_ops` | push / pull | 1 |
-| `station_slot_item_ops` | add_items / remove_items | 2 |
-
-Construction-style ops (`Add*` / `Remove*` / `Connect*` / `Disconnect*`) keep kind ordering — they have real `Pending`-ref dependency reasons that the consolidated bins don't.
+A `priors_chain_is_poisoned` check makes the chain stable on missing observations: once an `OpPrediction::Unobserved` enters the prior list for a domain, every subsequent op on that domain also predicts `Unobserved`. Without this, a later op would predict against a state that doesn't reflect the missing prior, producing a guaranteed mismatch.
 
 ## Per-op queue cap
 
