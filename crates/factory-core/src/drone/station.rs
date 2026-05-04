@@ -240,11 +240,14 @@ impl StationSlots {
     // Mutations (checked)
     // -------------------------------------------------------------------------
 
-    /// Adds items to a slot.
+    /// Adds items to a slot. Saturates at `u16::MAX` so a malformed wire
+    /// op can't trigger a debug-mode arithmetic panic / release-mode wrap.
+    /// Mirrors the overlay predictor's `saturating_add` (see
+    /// `factory-client::overlay::predict_station_slot_add_items`).
     #[inline]
     pub fn add_items(&mut self, slot_idx: usize, quantity: u16) {
         if let Some(slot) = self.item_counts.get_mut(slot_idx) {
-            *slot += quantity;
+            *slot = slot.saturating_add(quantity);
         }
     }
 

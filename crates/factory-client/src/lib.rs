@@ -1480,15 +1480,25 @@ pub fn reconcile_overlay_with_applied(
         };
         let auth_slot = applied.op_results.get(op_index).cloned().flatten();
         match (predicted, auth_slot) {
+            (predicted, None) if prediction_is_unobserved(&predicted) => {
+                // Overlay tracked the op but couldn't predict it (cache
+                // miss, or pending ref). Apply helpers silently early-
+                // return for player-reachable OOB cases (port doesn't
+                // resolve, slot index out of range), leaving the
+                // op_results slot `None`. There's no prediction to
+                // verify, so silently drop.
+                let _ = predicted;
+            }
             (predicted, None) => {
-                // Overlay tracked this op but the apply pipeline
-                // didn't emit an OpResult. The predicted variants
-                // listed in `OpPrediction` correspond exactly to
-                // op-emitting variants of `OpResult`, so a `None`
-                // here for a tracked op is a bug in the apply path.
+                // Overlay tracked this op with a real prediction but the
+                // apply pipeline emitted no OpResult. The predicted
+                // variants listed in `OpPrediction` correspond exactly
+                // to op-emitting variants of `OpResult`, so a `None`
+                // here for a `Predicted(...)` tracked op is a bug in
+                // the apply path.
                 debug_assert!(
                     false,
-                    "overlay tracked op_index {op_index} of request {request_id} ({predicted:?}) but apply emitted no OpResult",
+                    "overlay tracked op_index {op_index} of request {request_id} ({predicted:?}) with a real prediction but apply emitted no OpResult",
                 );
                 let _ = predicted;
             }
@@ -1505,6 +1515,33 @@ pub fn reconcile_overlay_with_applied(
             }
         }
     }
+}
+
+/// True when the prediction is the `Unobserved` arm of any of the
+/// per-op `Predicted*` enums. Used by [`reconcile_overlay_with_applied`]
+/// to silently drop entries that had no real prediction (cache miss
+/// or pending-ref) when the apply pipeline silently early-returned
+/// (player-reachable port/slot OOB cases).
+fn prediction_is_unobserved(predicted: &crate::overlay::OpPrediction) -> bool {
+    use crate::overlay::{
+        OpPrediction, PredictedFactoryBufferPull, PredictedFactoryBufferPush,
+        PredictedStationSlotAddItems, PredictedStationSlotRemoveItems, PredictedStorageMoveStack,
+        PredictedStoragePull, PredictedStoragePushStacks, PredictedStorageSetSlot,
+        PredictedStorageSplitStack, PredictedStorageTakeSlot,
+    };
+    matches!(
+        predicted,
+        OpPrediction::StoragePull(PredictedStoragePull::Unobserved)
+            | OpPrediction::StorageSetSlot(PredictedStorageSetSlot::Unobserved)
+            | OpPrediction::StorageTakeSlot(PredictedStorageTakeSlot::Unobserved)
+            | OpPrediction::StorageMoveStack(PredictedStorageMoveStack::Unobserved)
+            | OpPrediction::StorageSplitStack(PredictedStorageSplitStack::Unobserved)
+            | OpPrediction::StoragePushStacks(PredictedStoragePushStacks::Unobserved)
+            | OpPrediction::FactoryBufferPush(PredictedFactoryBufferPush::Unobserved)
+            | OpPrediction::FactoryBufferPull(PredictedFactoryBufferPull::Unobserved)
+            | OpPrediction::StationSlotAddItems(PredictedStationSlotAddItems::Unobserved)
+            | OpPrediction::StationSlotRemoveItems(PredictedStationSlotRemoveItems::Unobserved)
+    )
 }
 
 /// Structural equality between an `OpPrediction` variant and the

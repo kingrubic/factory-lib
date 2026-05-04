@@ -1977,6 +1977,18 @@ pub(crate) enum PendingOperation {
         recipe: Recipe,
         ticks_per_cycle: u16,
     },
+    /// Atomic "resize item + fluid buffers, then set recipe" — single
+    /// op_index in the queued pending vec, single `op_results` slot. The
+    /// wire-form `MutationOp::SetFactoryRecipeWithBuffers` maps to this.
+    /// Apply expansion (3 sub-steps, fail-fast) lives in
+    /// `RecipeOp::SetWithBuffers`.
+    SetFactoryRecipeWithBuffers {
+        factory: BuilderFactoryRef,
+        recipe: Recipe,
+        ticks_per_cycle: u16,
+        consumer_capacity: CompactFluidVolume,
+        producer_capacity: CompactFluidVolume,
+    },
     /// Clear a factory's recipe (returns it to idle state, preserves buffers).
     ClearFactoryRecipe { factory: BuilderFactoryRef },
     /// Extend a belt from the specified end.
@@ -3999,10 +4011,19 @@ impl SegmentMutationBatch {
         self
     }
 
-    /// Convenience: resizes item and fluid buffers to match recipe, then sets recipe.
+    /// Atomic "resize item + fluid buffers to match recipe, then set
+    /// recipe" — pushes a single [`PendingOperation::SetFactoryRecipeWithBuffers`]
+    /// queued op. Apply expansion (3 sub-steps, fail-fast) lives in
+    /// `commit_inner` via `RecipeOp::SetWithBuffers`.
     ///
-    /// Equivalent to calling `resize_factory_buffers`, `resize_fluid_buffers`,
-    /// then `set_factory_recipe`.
+    /// Atomic single-op-index semantics matter for the wire layer: the
+    /// wire variant `MutationOp::SetFactoryRecipeWithBuffers` maps 1:1
+    /// to this builder method, so `commit_result.op_results.len()`
+    /// stays equal to `effective_ops.len()` and the `op_results` /
+    /// `builder_failures` re-keying in `apply_wire_segment_batch`
+    /// holds. The earlier multi-push form (resize_factory_buffers +
+    /// resize_fluid_buffers + set_factory_recipe) panicked the wire
+    /// re-keying when SFRWB was followed by any overlay-tracked op.
     pub fn set_factory_recipe_with_buffers(
         &mut self,
         factory: impl Into<BuilderFactoryRef>,
@@ -4011,20 +4032,15 @@ impl SegmentMutationBatch {
         consumer_capacity: CompactFluidVolume,
         producer_capacity: CompactFluidVolume,
     ) -> &mut Self {
-        let factory: BuilderFactoryRef = factory.into();
-        let num_inputs = recipe.input_requirements.len();
-        let num_outputs = recipe.output_products.len();
-        let num_fluid_in = recipe.fluid_inputs.len();
-        let num_fluid_out = recipe.fluid_outputs.len();
-        self.resize_factory_buffers(factory, num_inputs, num_outputs);
-        self.resize_fluid_buffers(
-            factory,
-            num_fluid_in,
-            num_fluid_out,
-            consumer_capacity,
-            producer_capacity,
-        );
-        self.set_factory_recipe(factory, recipe, ticks_per_cycle)
+        self.pending
+            .push(PendingOperation::SetFactoryRecipeWithBuffers {
+                factory: factory.into(),
+                recipe,
+                ticks_per_cycle,
+                consumer_capacity,
+                producer_capacity,
+            });
+        self
     }
 
     // =========================================================================
@@ -4566,6 +4582,24 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 ticks_per_cycle,
             } => {
                 recipe_ops.push((op_index, RecipeOp::Set(factory, recipe, ticks_per_cycle)));
+            }
+            PendingOperation::SetFactoryRecipeWithBuffers {
+                factory,
+                recipe,
+                ticks_per_cycle,
+                consumer_capacity,
+                producer_capacity,
+            } => {
+                recipe_ops.push((
+                    op_index,
+                    RecipeOp::SetWithBuffers(
+                        factory,
+                        recipe,
+                        ticks_per_cycle,
+                        consumer_capacity,
+                        producer_capacity,
+                    ),
+                ));
             }
             PendingOperation::ClearFactoryRecipe { factory } => {
                 recipe_ops.push((op_index, RecipeOp::Clear(factory)));
@@ -5407,101 +5441,7 @@ fn apply_recipe_op(
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
             }
-            let r = segment
-                .resize_factory_buffers(id, target_inputs, target_outputs, BufferParams::default())
-                .map_err(|source| MutationError::RecipeOperationFailed {
-                    factory: id,
-                    source,
-                })?;
-
-            // Disconnect graph edges that reference removed buffers.
-            // Without this, belts would hold stale BufferRef::Buffer(id)
-            // references to deallocated connection buffer slots.
-            let removed_buffer_refs: Vec<BufferRef> = r
-                .removed_inputs
-                .iter()
-                .chain(r.removed_outputs.iter())
-                .map(|&buf_id| BufferRef::Buffer(buf_id))
-                .collect();
-
-            if !removed_buffer_refs.is_empty() {
-                let next_tick = segment.current_tick + 1;
-                let affected_belts: Vec<BeltId> = segment
-                    .graph_edges()
-                    .iter()
-                    .filter(|e| {
-                        e.from_buffer()
-                            .as_ref()
-                            .is_some_and(|b| removed_buffer_refs.contains(b))
-                            || e.to_buffer()
-                                .as_ref()
-                                .is_some_and(|b| removed_buffer_refs.contains(b))
-                    })
-                    .map(|e| e.belt)
-                    .collect();
-
-                for belt_id in affected_belts {
-                    if let Some(edge) = segment.graph_edge_mut(belt_id) {
-                        if edge
-                            .from_buffer()
-                            .as_ref()
-                            .is_some_and(|b| removed_buffer_refs.contains(b))
-                        {
-                            edge.disconnect_source();
-                        }
-                        if edge
-                            .to_buffer()
-                            .as_ref()
-                            .is_some_and(|b| removed_buffer_refs.contains(b))
-                        {
-                            edge.disconnect_sink();
-                        }
-                    }
-                    // wake folds in the dirty mark — endpoint disconnect
-                    // is exactly the kind of topology change the belt cache
-                    // needs to observe.
-                    segment.belt_sleep_arrays.wake(
-                        belt_id,
-                        next_tick,
-                        Some(&mut segment.cache_tracking),
-                    );
-                }
-            }
-
-            // Add displaced items to loss report
-            for ds in &r.displaced_inputs {
-                result.item_loss.factory_buffers.push((
-                    id,
-                    vec![Stack {
-                        item_type: ds.item_type,
-                        item_count: ds.count,
-                    }],
-                ));
-            }
-            for ds in &r.displaced_outputs {
-                result.item_loss.factory_buffers.push((
-                    id,
-                    vec![Stack {
-                        item_type: ds.item_type,
-                        item_count: ds.count,
-                    }],
-                ));
-            }
-            result.recipe_changes.push(RecipeChangeInfo::BufferResize {
-                factory: id,
-                new_input_buffers: r.new_input_buffers,
-                new_output_buffers: r.new_output_buffers,
-                removed_input_buffers: r.removed_inputs,
-                removed_output_buffers: r.removed_outputs,
-                displaced_inputs: r.displaced_inputs,
-                displaced_outputs: r.displaced_outputs,
-            });
-            segment.mark_factory_dirty(id);
-            // Buffer IDs only change on resize (not push/pull, set/clear).
-            // Drives the client cache's buffer-ID invalidation directly,
-            // letting `apply_dirty_caches` skip a per-dirty-factory
-            // slice-compare on the hot push/pull path.
-            segment.mark_factory_buffer_ids_changed(id);
+            apply_resize_factory_buffers_inner(segment, id, target_inputs, target_outputs, result)
         }
         RecipeOp::ResizeFluid(
             _,
@@ -5510,145 +5450,311 @@ fn apply_recipe_op(
             consumer_capacity,
             producer_capacity,
         ) => {
-            // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
             }
-
-            // NOTE: No offline reporting here. Resize doesn't change config
-            // or online state, matching RecipeOp::Resize (item buffers).
-            // If resize causes the factory to stall (buffer count < config
-            // entries), batch_exec will naturally transition it offline and
-            // report the old rates. RecipeOp::Set handles offline reporting
-            // when the config actually changes.
-
-            let r = segment
-                .resize_fluid_buffers(
-                    id,
-                    target_consumers,
-                    target_producers,
-                    consumer_capacity,
-                    producer_capacity,
-                )
-                .map_err(|source| MutationError::RecipeOperationFailed {
-                    factory: id,
-                    source,
-                })?;
-
-            // Remove tombstoned buffers from network membership lists
-            for (cid, nid) in &r.removed_consumer_networks {
-                if let Some(network) = segment.fluid_networks.get_mut(*nid) {
-                    network.remove_consumer(*cid);
-                }
-            }
-            for (pid, nid) in &r.removed_producer_networks {
-                if let Some(network) = segment.fluid_networks.get_mut(*nid) {
-                    network.remove_producer(*pid);
-                }
-            }
-
-            result
-                .recipe_changes
-                .push(RecipeChangeInfo::FluidBufferResize {
-                    factory: id,
-                    new_consumers: r.new_consumers,
-                    new_producers: r.new_producers,
-                    removed_consumers: r.removed_consumers,
-                    removed_producers: r.removed_producers,
-                    displaced_consumers: r.displaced_consumers,
-                    displaced_producers: r.displaced_producers,
-                });
-            // Mark the factory dirty so the cache + fluid-buffer cache pick
-            // up the resize via the dirty-bitmap path. Replaces the bespoke
-            // RecipeChangeInfo::FluidBufferResize walk in
-            // factory-client::mutation_pump::apply_commit_cache_effects_impl.
-            segment.mark_factory_dirty(id);
-            // Fluid-buffer IDs change on resize — drives client buffer-ID
-            // invalidation through the same dedicated bitmap as item
-            // buffer resize.
-            segment.mark_factory_buffer_ids_changed(id);
+            apply_resize_fluid_buffers_inner(
+                segment,
+                id,
+                target_consumers,
+                target_producers,
+                consumer_capacity,
+                producer_capacity,
+                result,
+            )
         }
         RecipeOp::Set(_, recipe, ticks_per_cycle) => {
-            // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
             }
-
-            // Collect power and fluid offline reports BEFORE mutation if factory is online
-            collect_power_offline_reports(segment, id, result);
-            collect_fluid_offline_reports(segment, id, result);
-            let r = segment
-                .set_factory_recipe(id, recipe, ticks_per_cycle)
-                .map_err(|source| MutationError::RecipeOperationFailed {
-                    factory: id,
-                    source,
-                })?;
-
-            // Add displaced items to loss report
-            for ds in &r.displaced_inputs {
-                result.item_loss.factory_buffers.push((
-                    id,
-                    vec![Stack {
-                        item_type: ds.item_type,
-                        item_count: ds.count,
-                    }],
-                ));
+            apply_set_factory_recipe_inner(segment, id, recipe, ticks_per_cycle, result)
+        }
+        RecipeOp::SetWithBuffers(
+            _,
+            recipe,
+            ticks_per_cycle,
+            consumer_capacity,
+            producer_capacity,
+        ) => {
+            // Atomic "resize buffers + set recipe" — single op_index, single
+            // op_results slot. Replaces the prior multi-push expansion that
+            // broke wire-side `op_results` re-keying when the wire batch
+            // mixed `SetFactoryRecipeWithBuffers` with overlay-tracked ops.
+            // Fail-fast: if any sub-step errors, the later steps don't run
+            // and the failure surfaces against this single op_index.
+            if !segment.factory_arrays().is_valid(id) {
+                return Ok(());
             }
-            for ds in &r.displaced_outputs {
-                result.item_loss.factory_buffers.push((
-                    id,
-                    vec![Stack {
-                        item_type: ds.item_type,
-                        item_count: ds.count,
-                    }],
-                ));
-            }
-            result.recipe_changes.push(RecipeChangeInfo::Set {
-                factory: id,
-                displaced_inputs: r.displaced_inputs,
-                displaced_outputs: r.displaced_outputs,
-                displaced_fluid_inputs: r.displaced_fluid_inputs,
-                displaced_fluid_outputs: r.displaced_fluid_outputs,
-            });
-            segment.mark_factory_dirty(id);
+            let num_inputs = recipe.input_requirements.len();
+            let num_outputs = recipe.output_products.len();
+            let num_fluid_in = recipe.fluid_inputs.len();
+            let num_fluid_out = recipe.fluid_outputs.len();
+            apply_resize_factory_buffers_inner(segment, id, num_inputs, num_outputs, result)?;
+            apply_resize_fluid_buffers_inner(
+                segment,
+                id,
+                num_fluid_in,
+                num_fluid_out,
+                consumer_capacity,
+                producer_capacity,
+                result,
+            )?;
+            apply_set_factory_recipe_inner(segment, id, recipe, ticks_per_cycle, result)
         }
         RecipeOp::Clear(_) => {
-            // Skip factories that were removed in this same mutation batch
             if !segment.factory_arrays().is_valid(id) {
                 return Ok(());
             }
-
-            // Collect power and fluid offline reports BEFORE mutation if factory is online
-            collect_power_offline_reports(segment, id, result);
-            collect_fluid_offline_reports(segment, id, result);
-
-            let displaced = segment.clear_factory_recipe(id).map_err(|source| {
-                MutationError::RecipeOperationFailed {
-                    factory: id,
-                    source,
-                }
-            })?;
-
-            // Add displaced items to loss report
-            for ds in &displaced {
-                result.item_loss.factory_buffers.push((
-                    id,
-                    vec![Stack {
-                        item_type: ds.item_type,
-                        item_count: ds.count,
-                    }],
-                ));
-            }
-
-            result.recipe_changes.push(RecipeChangeInfo::Clear {
-                factory: id,
-                displaced,
-            });
-            // No `mark_factory_dirty(id)` here — `clear_factory_recipe`
-            // already woke the factory via `factory_arrays.wake`, which
-            // folds the dirty mark into the schedule transition.
+            apply_clear_factory_recipe_inner(segment, id, result)
         }
     }
+}
+
+/// Body of the `RecipeOp::Resize` apply path, factored out so
+/// `RecipeOp::SetWithBuffers` can chain it with `_fluid` and `_set`
+/// without duplicating ~80 lines of buffer-displacement / dangling-belt
+/// cleanup. Caller has already validated that `id` is a live factory.
+fn apply_resize_factory_buffers_inner(
+    segment: &mut Segment,
+    id: FactoryId,
+    target_inputs: usize,
+    target_outputs: usize,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let r = segment
+        .resize_factory_buffers(id, target_inputs, target_outputs, BufferParams::default())
+        .map_err(|source| MutationError::RecipeOperationFailed {
+            factory: id,
+            source,
+        })?;
+
+    // Disconnect graph edges that reference removed buffers.
+    // Without this, belts would hold stale BufferRef::Buffer(id)
+    // references to deallocated connection buffer slots.
+    let removed_buffer_refs: Vec<BufferRef> = r
+        .removed_inputs
+        .iter()
+        .chain(r.removed_outputs.iter())
+        .map(|&buf_id| BufferRef::Buffer(buf_id))
+        .collect();
+
+    if !removed_buffer_refs.is_empty() {
+        let next_tick = segment.current_tick + 1;
+        let affected_belts: Vec<BeltId> = segment
+            .graph_edges()
+            .iter()
+            .filter(|e| {
+                e.from_buffer()
+                    .as_ref()
+                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                    || e.to_buffer()
+                        .as_ref()
+                        .is_some_and(|b| removed_buffer_refs.contains(b))
+            })
+            .map(|e| e.belt)
+            .collect();
+
+        for belt_id in affected_belts {
+            if let Some(edge) = segment.graph_edge_mut(belt_id) {
+                if edge
+                    .from_buffer()
+                    .as_ref()
+                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                {
+                    edge.disconnect_source();
+                }
+                if edge
+                    .to_buffer()
+                    .as_ref()
+                    .is_some_and(|b| removed_buffer_refs.contains(b))
+                {
+                    edge.disconnect_sink();
+                }
+            }
+            // wake folds in the dirty mark — endpoint disconnect is
+            // exactly the kind of topology change the belt cache
+            // needs to observe.
+            segment
+                .belt_sleep_arrays
+                .wake(belt_id, next_tick, Some(&mut segment.cache_tracking));
+        }
+    }
+
+    for ds in &r.displaced_inputs {
+        result.item_loss.factory_buffers.push((
+            id,
+            vec![Stack {
+                item_type: ds.item_type,
+                item_count: ds.count,
+            }],
+        ));
+    }
+    for ds in &r.displaced_outputs {
+        result.item_loss.factory_buffers.push((
+            id,
+            vec![Stack {
+                item_type: ds.item_type,
+                item_count: ds.count,
+            }],
+        ));
+    }
+    result.recipe_changes.push(RecipeChangeInfo::BufferResize {
+        factory: id,
+        new_input_buffers: r.new_input_buffers,
+        new_output_buffers: r.new_output_buffers,
+        removed_input_buffers: r.removed_inputs,
+        removed_output_buffers: r.removed_outputs,
+        displaced_inputs: r.displaced_inputs,
+        displaced_outputs: r.displaced_outputs,
+    });
+    segment.mark_factory_dirty(id);
+    // Buffer IDs only change on resize (not push/pull, set/clear).
+    // Drives the client cache's buffer-ID invalidation directly,
+    // letting `apply_dirty_caches` skip a per-dirty-factory
+    // slice-compare on the hot push/pull path.
+    segment.mark_factory_buffer_ids_changed(id);
+    Ok(())
+}
+
+/// Body of the `RecipeOp::ResizeFluid` apply path. Symmetric extraction
+/// to [`apply_resize_factory_buffers_inner`]; chained from
+/// `RecipeOp::SetWithBuffers` to keep the atomic SFRWB single-op_index
+/// contract intact. Caller has validated `id` is live.
+///
+/// No offline reporting here — resize alone doesn't change config or
+/// online state. If resize causes the factory to stall, `batch_exec`
+/// transitions it offline and reports the old rates.
+fn apply_resize_fluid_buffers_inner(
+    segment: &mut Segment,
+    id: FactoryId,
+    target_consumers: usize,
+    target_producers: usize,
+    consumer_capacity: CompactFluidVolume,
+    producer_capacity: CompactFluidVolume,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    let r = segment
+        .resize_fluid_buffers(
+            id,
+            target_consumers,
+            target_producers,
+            consumer_capacity,
+            producer_capacity,
+        )
+        .map_err(|source| MutationError::RecipeOperationFailed {
+            factory: id,
+            source,
+        })?;
+
+    for (cid, nid) in &r.removed_consumer_networks {
+        if let Some(network) = segment.fluid_networks.get_mut(*nid) {
+            network.remove_consumer(*cid);
+        }
+    }
+    for (pid, nid) in &r.removed_producer_networks {
+        if let Some(network) = segment.fluid_networks.get_mut(*nid) {
+            network.remove_producer(*pid);
+        }
+    }
+
+    result
+        .recipe_changes
+        .push(RecipeChangeInfo::FluidBufferResize {
+            factory: id,
+            new_consumers: r.new_consumers,
+            new_producers: r.new_producers,
+            removed_consumers: r.removed_consumers,
+            removed_producers: r.removed_producers,
+            displaced_consumers: r.displaced_consumers,
+            displaced_producers: r.displaced_producers,
+        });
+    segment.mark_factory_dirty(id);
+    segment.mark_factory_buffer_ids_changed(id);
+    Ok(())
+}
+
+/// Body of the `RecipeOp::Set` apply path, factored out for chaining
+/// from `RecipeOp::SetWithBuffers`. Caller has validated `id` is live.
+fn apply_set_factory_recipe_inner(
+    segment: &mut Segment,
+    id: FactoryId,
+    recipe: Recipe,
+    ticks_per_cycle: u16,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    collect_power_offline_reports(segment, id, result);
+    collect_fluid_offline_reports(segment, id, result);
+    let r = segment
+        .set_factory_recipe(id, recipe, ticks_per_cycle)
+        .map_err(|source| MutationError::RecipeOperationFailed {
+            factory: id,
+            source,
+        })?;
+
+    for ds in &r.displaced_inputs {
+        result.item_loss.factory_buffers.push((
+            id,
+            vec![Stack {
+                item_type: ds.item_type,
+                item_count: ds.count,
+            }],
+        ));
+    }
+    for ds in &r.displaced_outputs {
+        result.item_loss.factory_buffers.push((
+            id,
+            vec![Stack {
+                item_type: ds.item_type,
+                item_count: ds.count,
+            }],
+        ));
+    }
+    result.recipe_changes.push(RecipeChangeInfo::Set {
+        factory: id,
+        displaced_inputs: r.displaced_inputs,
+        displaced_outputs: r.displaced_outputs,
+        displaced_fluid_inputs: r.displaced_fluid_inputs,
+        displaced_fluid_outputs: r.displaced_fluid_outputs,
+    });
+    segment.mark_factory_dirty(id);
+    Ok(())
+}
+
+/// Body of the `RecipeOp::Clear` apply path. Caller has validated
+/// `id` is live.
+///
+/// No `mark_factory_dirty(id)` — `clear_factory_recipe` wakes the
+/// factory via `factory_arrays.wake`, which folds the dirty mark into
+/// the schedule transition.
+fn apply_clear_factory_recipe_inner(
+    segment: &mut Segment,
+    id: FactoryId,
+    result: &mut CommitResult,
+) -> Result<(), MutationError> {
+    collect_power_offline_reports(segment, id, result);
+    collect_fluid_offline_reports(segment, id, result);
+
+    let displaced = segment.clear_factory_recipe(id).map_err(|source| {
+        MutationError::RecipeOperationFailed {
+            factory: id,
+            source,
+        }
+    })?;
+
+    for ds in &displaced {
+        result.item_loss.factory_buffers.push((
+            id,
+            vec![Stack {
+                item_type: ds.item_type,
+                item_count: ds.count,
+            }],
+        ));
+    }
+
+    result.recipe_changes.push(RecipeChangeInfo::Clear {
+        factory: id,
+        displaced,
+    });
     Ok(())
 }
 
@@ -6134,7 +6240,11 @@ fn apply_station_slot_add_items(
     };
     arrays.add_items(station_id, slot, quantity);
     arrays.wake(station_id, Some(&mut segment.cache_tracking));
-    result.op_results[op_index] = Some(OpResult::StationSlotAddItems(count_before + quantity));
+    // Saturating mirrors `StationSlots::add_items` and the overlay
+    // predictor; defense-in-depth against u16 overflow on wire input.
+    result.op_results[op_index] = Some(OpResult::StationSlotAddItems(
+        count_before.saturating_add(quantity),
+    ));
 }
 
 /// Applies a queued [`PendingOperation::StationSlotRemoveItems`] op:
@@ -7926,6 +8036,14 @@ enum RemovalOp {
 }
 
 /// Internal enum for tracking recipe modification operations.
+///
+/// `SetWithBuffers` is an atomic "resize buffers, resize fluid buffers,
+/// and set recipe" op routed through a single op_index. It exists so
+/// the wire variant `MutationOp::SetFactoryRecipeWithBuffers` maps 1:1
+/// to one pending entry — without that, the wire-side re-keying of
+/// `op_results` and `builder_failures` assumed
+/// `pending.len() == effective_ops.len()` and panicked when SFRWB was
+/// followed by an overlay-tracked op.
 #[derive(Debug, Clone)]
 enum RecipeOp {
     Resize(BuilderFactoryRef, usize, usize),
@@ -7937,6 +8055,16 @@ enum RecipeOp {
         CompactFluidVolume,
     ),
     Set(BuilderFactoryRef, Recipe, u16),
+    /// Atomic SFRWB. Apply chains `apply_resize_factory_buffers_inner`
+    /// → `apply_resize_fluid_buffers_inner` → `apply_set_factory_recipe_inner`
+    /// fail-fast.
+    SetWithBuffers(
+        BuilderFactoryRef,
+        Recipe,
+        u16,
+        CompactFluidVolume,
+        CompactFluidVolume,
+    ),
     Clear(BuilderFactoryRef),
 }
 
@@ -7947,6 +8075,7 @@ impl RecipeOp {
             RecipeOp::Resize(r, _, _)
             | RecipeOp::ResizeFluid(r, _, _, _, _)
             | RecipeOp::Set(r, _, _)
+            | RecipeOp::SetWithBuffers(r, _, _, _, _)
             | RecipeOp::Clear(r) => *r,
         }
     }

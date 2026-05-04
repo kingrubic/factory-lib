@@ -329,6 +329,50 @@ fn station_slot_add_and_remove_items() {
 }
 
 #[test]
+fn station_slot_add_items_saturates_at_u16_max() {
+    // Regression for the unchecked-add path that diverged from the
+    // overlay predictor's saturating semantics. Two adds whose sum
+    // overflows u16 (debug panic / release wrap) must now saturate.
+    let (mut universe, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = universe.add_segment(world, segment).unwrap();
+
+    universe
+        .mutate_segment(segment_id, |m| {
+            m.add_station(supply_station_spec(ITEM_A));
+        })
+        .unwrap()
+        .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+    let slot = StationSlotId(0);
+
+    let first = super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        slot,
+        60_000,
+    )
+    .unwrap();
+    assert_eq!(first, 60_000);
+
+    let second = super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        station_ref,
+        slot,
+        60_000,
+    )
+    .unwrap();
+    assert_eq!(second, u16::MAX, "second add must saturate, not panic/wrap");
+
+    let info = universe.station_info(station_ref).unwrap();
+    assert_eq!(info.slots[0].item_count, u16::MAX);
+}
+
+#[test]
 fn station_slot_remove_items_clamps_to_available() {
     let (mut universe, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
