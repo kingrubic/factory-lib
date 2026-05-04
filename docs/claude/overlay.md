@@ -174,11 +174,14 @@ Pre-broadcast entries have `handle: None`. The broadcast handler calls `rebind_t
 
 ## Listen-host symmetry
 
-Listen-host (`factory-host::ListenHost`) runs the in-process server then translates its outputs to `LocalClientEvent`s — but the loopback path doesn't re-enter the embedded client's `handle_mutation_*` lifecycle, so neither registry sees apply / reject / cancel transitions through that path. `dispatch_overlay_events` ([`factory-host/src/lib.rs`](../../crates/factory-host/src/lib.rs)) bridges this:
+Listen-host (`factory-host::ListenHost`) runs the in-process server then translates its outputs to `LocalClientEvent`s — but the loopback path doesn't re-enter the embedded client's `handle_mutation_*` lifecycle, so neither registry sees accept / apply / reject / cancel transitions through that path. `dispatch_overlay_events` ([`factory-host/src/lib.rs`](../../crates/factory-host/src/lib.rs)) bridges this:
 
 ```
+LocalClientEvent::MutationAccepted { request_id, handle, .. } →
+  overlay.rebind_to_handle(request_id, handle) +
+  pending_constructions.rebind_to_handle(request_id, handle)
+
 LocalClientEvent::MutationApplied(applied) →
-  overlay.rebind_to_handle(applied.request_id, applied.handle) +
   reconcile_overlay_with_applied(...) +
   pending_constructions.drop_request(applied.request_id)
 
@@ -189,7 +192,7 @@ LocalClientEvent::MutationCancelled { handle, .. } →
   overlay.drop_by_handle(handle) + pending_constructions.drop_by_handle(handle)
 ```
 
-The `rebind_to_handle` call on apply is a listen-host-specific detail: the loopback's translation drops the handle from `BroadcastMutationScheduled` (it would be redundant for the in-process client), so the overlay never had a `MutationScheduled`-driven rebind. The reconciler requires a bound handle to filter cross-client `request_id` collisions on networked clients; on listen-host the lazy rebind here covers the gap.
+**Handle binding contract**: every `*Accepted` event carries the server-allocated handle. Both networked (`handle_mutation_scheduled_inner`) and listen-host (`dispatch_overlay_events`) bind at accept time — same shape, same point in the lifecycle. This is what makes `MutationCancelled` (which keys by handle) work for cancel-before-apply requests on listen-host: the binding is in place before the cancel arrives. The earlier "lazy bind on apply" workaround left a window where cancel-before-apply leaked overlay and pending-construction entries on listen-host; closed by carrying `handle` through `LocalClientEvent::MutationAccepted` and `LocalClientEvent::PowerTopologyAccepted` (the latter for symmetry — overlay doesn't track power-topology ops today, but the binding hook is wired for future-proofing).
 
 ## Tracing
 

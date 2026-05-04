@@ -154,9 +154,13 @@ pub enum LocalClientEvent {
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::Mutation`] and scheduled it for
     /// `apply_at_tick`. Matches networked `ClientOutput::MutationAccepted`.
+    /// Carries the server-allocated `handle` so the embedded client's
+    /// overlay can bind it on accept (closes the listen-host
+    /// cancel-before-apply gap that the prior thinner shape opened).
     MutationAccepted {
         request_id: u64,
         apply_at_tick: Ticks,
+        handle: ScheduledMutationHandle,
     },
     /// The server rejected a previously-submitted
     /// [`LocalClientRequest::Mutation`].
@@ -172,10 +176,14 @@ pub enum LocalClientEvent {
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::PowerTopology`] and scheduled it for
     /// `apply_at_tick`. Mirrors `MutationAccepted` for the power-topology
-    /// wire family.
+    /// wire family. Carries the server-allocated `handle` for symmetry
+    /// (the overlay does not currently track power-topology ops, but
+    /// future-proofing the surface keeps the two `*Accepted` shapes
+    /// aligned).
     PowerTopologyAccepted {
         request_id: u64,
         apply_at_tick: Ticks,
+        handle: ScheduledMutationHandle,
     },
     /// The server rejected a previously-submitted
     /// [`LocalClientRequest::PowerTopology`].
@@ -1111,6 +1119,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     events.push(LocalClientEvent::MutationAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
+                        handle: scheduled.handle,
                     });
                 }
             }
@@ -1122,6 +1131,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     events.push(LocalClientEvent::PowerTopologyAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
+                        handle: scheduled.handle,
                     });
                 }
             }
@@ -1179,16 +1189,20 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 /// `PendingOpFailedAtApply`) that fall out of comparing predictions
 /// against authoritative `op_results`.
 ///
+/// Lifecycle binding: `LocalClientEvent::MutationAccepted` carries the
+/// server-allocated `handle`, so the overlay and pending-construction
+/// registries are bound at accept time — the same shape as networked
+/// `handle_mutation_scheduled_inner`. Cancel-by-handle on listen-host
+/// works for cancel-before-apply requests because the binding happens
+/// at accept, not at apply.
+///
 /// The dispatch logic mirrors networked
 /// [`factory_client::handle_tick_post_sync_phase_inner`] +
+/// [`factory_client::handle_mutation_scheduled_inner`] +
 /// [`factory_client::handle_mutation_rejected_inner`] +
 /// [`factory_client::handle_mutation_cancelled_inner`] — same
 /// reconciliation, fed by the trimmed `LocalClientEvent` shape
-/// instead of the wire types. Note that `MutationAccepted` doesn't
-/// carry the server-allocated handle (the wire `MutationScheduled`
-/// does, but the listen-host translation drops it), so cancel-by-
-/// handle paths can't fire on listen-host today; PR7's pending-ghost
-/// contract may extend the translation if needed.
+/// instead of the wire types.
 ///
 /// Public so test harnesses can drive it manually; production callers
 /// see it via [`ListenHost::tick`] / [`crate::ConcurrentListenHost::tick`].
@@ -1206,18 +1220,16 @@ pub fn dispatch_overlay_events(
     let mut overlay_outputs: Vec<ClientOutput> = Vec::new();
     for event in events.iter().take(original_len) {
         match event {
+            LocalClientEvent::MutationAccepted {
+                request_id, handle, ..
+            } => {
+                // Bind handle at accept time so cancel-before-apply
+                // and apply-time reconciliation both find it. Mirrors
+                // networked `handle_mutation_scheduled_inner`.
+                overlay.rebind_to_handle(*request_id, *handle);
+                pending_constructions.rebind_to_handle(*request_id, *handle);
+            }
             LocalClientEvent::MutationApplied(applied) => {
-                // Listen-host doesn't translate `BroadcastMutationScheduled`
-                // into a handle-carrying `LocalClientEvent::MutationAccepted`
-                // (the wire shape drops the handle), so the overlay never
-                // got a `rebind_to_handle` call in
-                // `handle_mutation_scheduled_inner`. The reconciler now
-                // requires a bound handle to filter cross-client
-                // `request_id` collisions on networked clients;
-                // single-client listen-host is unambiguous, so lazy-bind
-                // here using the applied's handle. After the bind the
-                // reconciler proceeds identically to the networked path.
-                overlay.rebind_to_handle(applied.request_id, applied.handle);
                 factory_client::reconcile_overlay_with_applied(
                     overlay,
                     applied,
@@ -1236,9 +1248,9 @@ pub fn dispatch_overlay_events(
                 let _dropped = overlay.drop_by_handle(*handle);
                 let _dropped_constructions = pending_constructions.drop_by_handle(*handle);
             }
-            // Other events don't touch overlay state. `MutationAccepted`
-            // can't bind the handle (translation drops it) — see fn
-            // doc; that's a known PR3 limitation.
+            // PowerTopologyAccepted carries a handle for symmetry, but
+            // overlay doesn't track power-topology ops today, so no
+            // rebind. Other events don't touch overlay state.
             _ => {}
         }
     }
