@@ -1244,20 +1244,6 @@ impl<'a> WorldMut<'a> {
     // split_stack, push_stacks) were removed in PR4 — callers route
     // through `WorldMut::commit_segment_batch` with a
     // `SegmentMutationBatch::storage_*(...)` builder.
-
-    // -------------------------------------------------------------------------
-    // Station mutations.
-    // -------------------------------------------------------------------------
-
-    /// Sets station coordinates. Silently no-ops when the segment is not in
-    /// this world (matches `Universe::set_station_coords`'s no-op-on-missing
-    /// segment behavior).
-    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
-        if !self.contains_segment(station.segment) {
-            return;
-        }
-        self.universe.set_station_coords(station, coords);
-    }
 }
 
 // =============================================================================

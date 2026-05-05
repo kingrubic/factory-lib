@@ -1370,17 +1370,6 @@ impl Universe {
 
     // === Station GlobalPosition ===
 
-    /// Sets the coordinates for a drone station.
-    ///
-    /// This is a convenience wrapper that delegates to the segment containing the station.
-    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
-        if let Some(segment) = self.segment_arc(station.segment) {
-            let mut seg = segment.lock().unwrap();
-            let mut mutation = seg.begin_mutation();
-            mutation.set_station_coords(station.local, coords);
-        }
-    }
-
     /// Gets the coordinates of a drone station.
     ///
     /// Returns None if the segment or station doesn't exist.

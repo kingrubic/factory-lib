@@ -51,12 +51,9 @@ pub(crate) fn apply_commit_cache_effects_impl(
 /// Same-frame coherency: lock `segment_id` and walk the segment's full
 /// bitmap suite, syncing the corresponding factory / fluid-buffer /
 /// router / storage / station / belt cache entries plus pruning any
-/// tombstoned observations. Used by:
-/// - [`apply_commit_cache_effects_impl`] (after every commit), and
-/// - direct-mutation paths in `world.rs` (`factory_buffer_push`,
-///   `storage_*`, `set_storage_*`, `set_station_*`, `station_slot_*`,
-///   `*_station_drones`, `set_station_coords`) that bypass the commit
-///   pipeline.
+/// tombstoned observations. Used by [`apply_commit_cache_effects_impl`]
+/// (after every commit). All public mutation paths now route through
+/// the commit pipeline, so this is the single same-frame sync hook.
 ///
 /// Bits are intentionally NOT cleared here. `sync_entities` (running later
 /// via `post_tick_sync`) reads the bitmaps and clears them via

@@ -2415,19 +2415,6 @@ impl<'a> SegmentMutation<'a> {
     }
 
     // =========================================================================
-    // Immediate Station Operations (not queued — execute directly)
-    // =========================================================================
-
-    /// Sets the coordinates for a station in this segment.
-    pub fn set_station_coords(&mut self, station_id: StationId, coords: GlobalPosition) {
-        self.segment
-            .drone_state
-            .station_arrays_mut()
-            .set_coordinates(station_id, coords);
-        self.segment.mark_station_dirty(station_id);
-    }
-
-    // =========================================================================
     // Test Support Methods (direct buffer/array access for test setup)
     // =========================================================================
 

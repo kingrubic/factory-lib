@@ -29,7 +29,7 @@ use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
-    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
+    FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume,
     PassiveFluidSourceId, RouterId, RouterRef, SegmentId, StationId, StationRef, StorageId,
     StorageRef, WorldId,
 };
@@ -555,29 +555,6 @@ impl<'a> ClientWorldMut<'a> {
     // split_stack, push_stacks) were removed in PR4 — callers route
     // through `request_segment` (overlay-tracked, with predictions)
     // or `commit_segment_batch` (in-process, owned batch).
-
-    // -------------------------------------------------------------------------
-    // Station mutations.
-    // -------------------------------------------------------------------------
-
-    pub fn set_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
-        self.core.set_station_coords(station, coords);
-        self.flush_dirty(station.segment);
-    }
-
-    /// Flush sim-side dirty marks into render caches same-frame. Called by
-    /// every direct-mutation method that bypasses the commit pipeline
-    /// (`storage_*`, `set_storage_mode`, `set_station_coords`) so a UI
-    /// reading the cache after the call sees the new state without
-    /// waiting for the next
-    /// `tick()`.
-    fn flush_dirty(&mut self, segment: SegmentId) {
-        crate::mutation_pump::apply_dirty_segment_effects(
-            self.core.universe_mut(),
-            self.services,
-            segment,
-        );
-    }
 }
 
 // Reads on `ClientWorldMut` are reached via `as_ref()` which yields a
