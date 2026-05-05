@@ -3762,6 +3762,106 @@ mod overlay_pr5 {
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
 
+    /// Cross-bin same-batch where the config bin invalidates the port
+    /// the item-bin op was about to push to. Server applies
+    /// `ResizeFactoryBuffers` first (config bin runs before
+    /// `factory_buffer_item_ops`), shrinking the input buffers to
+    /// zero. The follow-up `FactoryBufferPush` lands on a port that
+    /// no longer resolves, so the apply helper silently early-returns
+    /// without writing an `OpResult`. The reconciler then sees
+    /// `(predicted = Some(FactoryBufferPush(_)), auth_slot = None)`
+    /// and takes the warn+drop arm — no `PendingResultMismatch`,
+    /// no `PendingOpFailedAtApply`, overlay queue empty post-tick.
+    /// Locks down PR6's downgrade of the prior `debug_assert!` on
+    /// this case (review-handoff Gap 1).
+    #[test]
+    fn factory_buffer_push_against_resized_away_port_warn_drops_no_per_op_event() {
+        let mut h = build_harness_with_factory(1);
+        observe_factory(&mut h, 0);
+
+        // One submission, two ops in wire order: config first, item
+        // second. Server applies in the same order across bins (config
+        // bin precedes factory_buffer_item_ops).
+        let segment = h.segment_id;
+        let (server_handle, client) = &mut h.clients[0];
+        let server_handle = *server_handle;
+        let ack = client
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .request_segment(
+                segment,
+                vec![
+                    MutationOp::ResizeFactoryBuffers {
+                        factory: factory_ref_external(),
+                        target_inputs: 0,
+                        target_outputs: 0,
+                    },
+                    MutationOp::FactoryBufferPush {
+                        factory: factory_ref_external(),
+                        port: FactoryBufferPort::Input(0),
+                        stack: Stack::new(ITEM_X, 4),
+                    },
+                ],
+            )
+            .unwrap();
+        let predictions = ack.predictions;
+
+        // Op 0 (resize) is non-overlayable → None.
+        assert!(
+            predictions[0].is_none(),
+            "resize is non-overlayable, got {:?}",
+            predictions[0],
+        );
+        // Op 1 (push) sees the cached factory pre-resize → real prediction.
+        assert!(
+            matches!(predictions[1], Some(OpPrediction::FactoryBufferPush(_))),
+            "push should have a real prediction against cached pre-resize state, got {:?}",
+            predictions[1],
+        );
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            1,
+            "only the push goes into the overlay queue",
+        );
+
+        for output in ack.outputs {
+            if let ClientOutput::SendMutationRequest(request) = output {
+                let server_outputs = h.server.process(ServerInput::ClientMutation {
+                    client: server_handle,
+                    request,
+                });
+                h.dispatch_server_outputs(&server_outputs);
+            }
+        }
+
+        let all = tick_and_collect_all(&mut h);
+        let outputs = outputs_for(&all, h.clients[0].0);
+
+        let mismatch_count = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
+            .count();
+        let failure_count = outputs
+            .iter()
+            .filter(|o| matches!(o, ClientOutput::PendingOpFailedAtApply { .. }))
+            .count();
+        assert_eq!(
+            mismatch_count, 0,
+            "(Predicted, None) takes the warn+drop arm, not PendingResultMismatch",
+        );
+        assert_eq!(
+            failure_count, 0,
+            "apply silently early-returned (no failure pushed to operation_failures), \
+             so no PendingOpFailedAtApply either",
+        );
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "warn+drop still tears down the entry",
+        );
+    }
+
     /// Two-client race on a near-full output buffer: client A pushes
     /// 50 items, client B pushes 60 items. Both predict `leftover = 0`
     /// against the cached empty buffer. Capacity is 100, so the
@@ -4363,6 +4463,67 @@ mod overlay_pr6 {
             mismatch_count, 0,
             "unobserved → no overlay entry → no per-op mismatch event",
         );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
+    }
+
+    /// Cancel-by-`request_id` on a batch that's overlay-tracked op kinds
+    /// only but targets an unobserved entity: with PR6's full-abort,
+    /// the batch produces zero overlay entries (`predictions[0]` is
+    /// `None`), so `OverlayService::rebind_to_handle` no-ops on the
+    /// `MutationAccepted` broadcast. Cancel still works because
+    /// `sim_state.requests.request_to_handle` is populated
+    /// independently — `mutations().cancel(request_id)` returns Ok
+    /// with the `SendCancelScheduledMutation` envelope. Verifies the
+    /// cancel pipeline doesn't panic on an empty overlay state
+    /// (review-handoff Gap 2).
+    #[test]
+    fn cancel_unpredictable_only_batch_succeeds_with_empty_overlay() {
+        let mut h = build_harness_with_station(1);
+        // No observe_station call — predict_one returns None for
+        // every op; no overlay entries staged.
+
+        let (request_id, predictions) = submit_one_op(
+            &mut h,
+            0,
+            MutationOp::StationSlotAddItems {
+                station: station_ref_external(),
+                slot: StationSlotId(0),
+                quantity: 7,
+            },
+        );
+        assert!(predictions[0].is_none());
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "unpredictable op produces no overlay entry",
+        );
+
+        // The MutationAccepted broadcast lands as part of the prior
+        // dispatch. The client's request_to_handle map is now
+        // populated; overlay's request_to_handle stays empty (no
+        // entries to bind). Both invariants matter for cancel.
+
+        let cancel_outputs = h.clients[0]
+            .1
+            .world_mut(WORLD)
+            .unwrap()
+            .mutations()
+            .cancel(request_id)
+            .expect(
+                "cancel must succeed on an unpredictable-only batch — \
+                 the request_to_handle binding is independent of overlay tracking",
+            );
+        assert_eq!(cancel_outputs.len(), 1);
+        assert!(
+            matches!(
+                &cancel_outputs[0],
+                ClientOutput::SendCancelScheduledMutation(_)
+            ),
+            "expected SendCancelScheduledMutation, got {:?}",
+            cancel_outputs[0],
+        );
+
+        // Overlay queue stays empty across cancel.
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
 
