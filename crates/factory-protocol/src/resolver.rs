@@ -178,6 +178,7 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
             | MutationOp::FactoryBufferPull { factory, .. } => push_factory(factory, out),
             MutationOp::RemoveStorage { storage, .. }
             | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+            | MutationOp::SetStorageMode { storage, .. }
             | MutationOp::StoragePull { storage, .. }
             | MutationOp::StorageSetSlot { storage, .. }
             | MutationOp::StorageTakeSlot { storage, .. }
@@ -287,6 +288,7 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         | MutationOp::FactoryBufferPull { factory, .. } => is_cb_factory(factory),
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::SetStorageMode { storage, .. }
         | MutationOp::StoragePull { storage, .. }
         | MutationOp::StorageSetSlot { storage, .. }
         | MutationOp::StorageTakeSlot { storage, .. }
@@ -433,6 +435,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         }
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::SetStorageMode { storage, .. }
         | MutationOp::StoragePull { storage, .. }
         | MutationOp::StorageSetSlot { storage, .. }
         | MutationOp::StorageTakeSlot { storage, .. }

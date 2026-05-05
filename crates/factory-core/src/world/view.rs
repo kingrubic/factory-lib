@@ -54,7 +54,7 @@ use factory_types::{
 };
 
 use super::mutation::{CommitFailures, CommitResult, SegmentMutation};
-use super::orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
+use super::orchestrator::{AddSegmentError, InsertError, Universe, World};
 use super::segment::Segment;
 use crate::drone::StationInfo;
 use crate::fluid::{
@@ -62,7 +62,7 @@ use crate::fluid::{
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
     PassiveFluidSourceError,
 };
-use crate::logistics::{ObservedStorageState, RouterInfo, StorageMode};
+use crate::logistics::{ObservedStorageState, RouterInfo};
 use crate::power::{
     ActivePowerBufferError, ActivePowerBufferInfo, EnergyBufferError, EnergyBufferInfo,
     NetworkStats, PassiveConsumerError, PassiveConsumerInfo, PassiveGeneratorError,
@@ -671,17 +671,6 @@ impl<'a> WorldMut<'a> {
         }
     }
 
-    fn segment_entity_err(&self, segment: SegmentId) -> SegmentEntityError {
-        if self.universe.world_for_segment(segment).is_some() {
-            SegmentEntityError::CrossWorld {
-                segment,
-                facade_world: self.world_id,
-            }
-        } else {
-            SegmentEntityError::SegmentNotFound(segment)
-        }
-    }
-
     /// Validates `node` belongs to this world, returning the local
     /// [`PowerNodeId`] for delegation to `World`-level methods.
     fn check_node(&self, node: PowerNodeRef) -> Result<PowerNodeId, PowerNodeError> {
@@ -1255,17 +1244,6 @@ impl<'a> WorldMut<'a> {
     // split_stack, push_stacks) were removed in PR4 — callers route
     // through `WorldMut::commit_segment_batch` with a
     // `SegmentMutationBatch::storage_*(...)` builder.
-
-    pub fn set_storage_mode(
-        &mut self,
-        storage: StorageRef,
-        mode: StorageMode,
-    ) -> Result<(), SegmentEntityError> {
-        if !self.contains_segment(storage.segment) {
-            return Err(self.segment_entity_err(storage.segment));
-        }
-        self.universe.set_storage_mode(storage, mode)
-    }
 
     // -------------------------------------------------------------------------
     // Station mutations.

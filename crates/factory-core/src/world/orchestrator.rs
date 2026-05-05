@@ -1257,24 +1257,6 @@ impl Universe {
         )
     }
 
-    /// Sets the extraction mode (FIFO or LIFO) for a storage.
-    ///
-    /// Returns `None` if the segment or storage doesn't exist.
-    pub fn set_storage_mode(
-        &self,
-        storage: StorageRef,
-        mode: crate::logistics::StorageMode,
-    ) -> Result<(), SegmentEntityError> {
-        let seg = self
-            .segment(storage.segment)
-            .ok_or(SegmentEntityError::SegmentNotFound(storage.segment))?;
-        let mut seg = seg.lock().expect("segment lock poisoned");
-        let mut mutation = seg.begin_mutation();
-        mutation
-            .set_storage_mode(storage.local, mode)
-            .ok_or(SegmentEntityError::EntityNotFound)
-    }
-
     /// Returns the slot limit config ID for a storage.
     pub fn storage_slot_limit_config_id(&self, storage: StorageRef) -> Option<SlotLimitConfigId> {
         self.segment(storage.segment)?

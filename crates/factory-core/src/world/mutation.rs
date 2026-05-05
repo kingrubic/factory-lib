@@ -2143,6 +2143,13 @@ pub(crate) enum PendingOperation {
         storage: BuilderStorageRef,
         config_id: SlotLimitConfigId,
     },
+    /// Set a storage container's extraction mode (FIFO/LIFO). Pure
+    /// local field write; silently skipped if the storage is missing
+    /// or tombstoned at apply time.
+    SetStorageMode {
+        storage: BuilderStorageRef,
+        mode: StorageMode,
+    },
     /// Change a station's drone count for a given [`TransportMode`]. The
     /// `change` selects between absolute set, additive add, and
     /// available-only remove — the apply helper resolves the new total
@@ -2405,24 +2412,6 @@ impl<'a> SegmentMutation<'a> {
         batch: SegmentMutationBatch,
     ) -> Self {
         Self { segment, batch }
-    }
-
-    // =========================================================================
-    // Immediate Storage Operations (not queued — execute directly)
-    //
-    // The 5 storage write ops (set_slot, take_slot, move_stack, split_stack,
-    // push_stacks) were queued in PR4 and removed from this surface — wire
-    // and in-process callers route through `SegmentMutationBatch::storage_*`
-    // builders instead. Only `set_storage_mode` remains immediate (no
-    // overlay layer; PR4 didn't ship a queued variant for it).
-    // =========================================================================
-
-    /// Sets the extraction mode (FIFO or LIFO) for a storage.
-    pub fn set_storage_mode(&mut self, storage_id: StorageId, mode: StorageMode) -> Option<()> {
-        let storage = self.segment.storages.get_mut(storage_id)?;
-        storage.set_mode(mode);
-        self.segment.mark_storage_dirty(storage_id);
-        Some(())
     }
 
     // =========================================================================
@@ -2914,10 +2903,11 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // Storage slot reconfiguration (slot_limit_config_id). Same
-        // dep_failed → resolve+is_valid silent-skip → apply shape as the
-        // station counterpart above.
-        for (op_index, storage_ref, config_id) in ops.storage_slot_ops {
+        // Storage slot reconfiguration (slot_limit_config_id, mode).
+        // Same dep_failed → resolve+is_valid silent-skip → apply shape
+        // as the station counterpart above.
+        for (op_index, storage_op) in ops.storage_slot_ops {
+            let storage_ref = storage_op.storage_ref();
             if let Some(dep_error) = storage_ref_dep_failed(&storage_ref, &failed_storages) {
                 failures.push((
                     op_index,
@@ -2934,7 +2924,13 @@ impl SegmentMutationBatch {
             if !segment.storage_arrays().is_valid(sid) {
                 continue;
             }
-            if let Err(e) = apply_storage_slot_limit_config_id(segment, sid, config_id, registry) {
+            let apply_result = match storage_op {
+                StorageSlotOp::SetLimitConfig(_, config_id) => {
+                    apply_storage_slot_limit_config_id(segment, sid, config_id, registry)
+                }
+                StorageSlotOp::SetMode(_, mode) => apply_storage_mode(segment, sid, mode),
+            };
+            if let Err(e) = apply_result {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -3842,6 +3838,21 @@ impl SegmentMutationBatch {
         self
     }
 
+    /// Queues a change to a storage container's extraction `mode`
+    /// (FIFO/LIFO). Pure local field write at apply time; silently
+    /// skipped if the storage is missing or tombstoned.
+    pub fn set_storage_mode(
+        &mut self,
+        storage: impl Into<BuilderStorageRef>,
+        mode: StorageMode,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::SetStorageMode {
+            storage: storage.into(),
+            mode,
+        });
+        self
+    }
+
     // =========================================================================
     // Edge Reconnection
     // =========================================================================
@@ -4452,7 +4463,7 @@ struct CategorizedOps {
     fluid_port_output_connects: Vec<(usize, BuilderFactoryRef, u8, BuilderFluidNodeRef)>,
     fluid_port_output_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
     station_slot_ops: Vec<(usize, StationSlotOp)>,
-    storage_slot_ops: Vec<(usize, BuilderStorageRef, SlotLimitConfigId)>,
+    storage_slot_ops: Vec<(usize, StorageSlotOp)>,
     station_drone_ops: Vec<(usize, BuilderStationRef, TransportMode, DroneCountChange)>,
     /// Consolidated bin for the 6 storage item ops (pull + 5 writes).
     /// Filled in wire order; commit_inner iterates in that order.
@@ -4698,7 +4709,11 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                 ));
             }
             PendingOperation::SetStorageSlotLimitConfigId { storage, config_id } => {
-                storage_slot_ops.push((op_index, storage, config_id));
+                storage_slot_ops
+                    .push((op_index, StorageSlotOp::SetLimitConfig(storage, config_id)));
+            }
+            PendingOperation::SetStorageMode { storage, mode } => {
+                storage_slot_ops.push((op_index, StorageSlotOp::SetMode(storage, mode)));
             }
             PendingOperation::SetStationDroneCount {
                 station,
@@ -6291,6 +6306,24 @@ fn apply_storage_slot_limit_config_id(
         .get_mut(sid)
         .ok_or(MutationError::StorageNotFound(sid))?;
     storage.set_slot_limit_config_id(new_config_id);
+    segment.mark_storage_dirty(sid);
+    Ok(())
+}
+
+/// Applies a queued [`PendingOperation::SetStorageMode`] op: flips
+/// the FIFO/LIFO extraction mode and dirties the cache for sync. The
+/// caller has already validated the storage id via `is_valid` so a
+/// missing get is an invariant break here.
+fn apply_storage_mode(
+    segment: &mut Segment,
+    sid: StorageId,
+    new_mode: StorageMode,
+) -> Result<(), MutationError> {
+    let storage = segment
+        .storages
+        .get_mut(sid)
+        .ok_or(MutationError::StorageNotFound(sid))?;
+    storage.set_mode(new_mode);
     segment.mark_storage_dirty(sid);
     Ok(())
 }
@@ -8223,6 +8256,24 @@ impl StationSlotOp {
             StationSlotOp::SetItemType(s, _, _)
             | StationSlotOp::SetMode(s, _, _)
             | StationSlotOp::SetSlotLimitConfigId(s, _) => *s,
+        }
+    }
+}
+
+/// Storage-side reconfiguration ops that share the dep-fail / resolve /
+/// is-valid silent-skip pipeline. Currently `slot_limit_config_id` and
+/// extraction `mode`.
+#[derive(Debug, Clone)]
+#[allow(clippy::enum_variant_names)] // all "Set*" because these are setters
+enum StorageSlotOp {
+    SetLimitConfig(BuilderStorageRef, SlotLimitConfigId),
+    SetMode(BuilderStorageRef, StorageMode),
+}
+
+impl StorageSlotOp {
+    fn storage_ref(&self) -> BuilderStorageRef {
+        match self {
+            StorageSlotOp::SetLimitConfig(s, _) | StorageSlotOp::SetMode(s, _) => *s,
         }
     }
 }

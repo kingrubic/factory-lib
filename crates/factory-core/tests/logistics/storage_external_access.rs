@@ -3,7 +3,9 @@
 //! These test the ability to edit and query storage contents through the
 //! Universe API, verifying wake propagation for downstream/upstream belts.
 
-use super::super::common::{ITEM_A, ITEM_B, ITEM_C, add_power_network_in, run_checked, slot_cfg};
+use super::super::common::{
+    ITEM_A, ITEM_B, ITEM_C, add_power_network_in, run_checked, set_storage_mode_via_queue, slot_cfg,
+};
 use factory_core::logistics::config::SlotLimitConfig;
 use factory_core::logistics::{MultiStack, Stack, StorageMode};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -739,9 +741,7 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
     );
 
     // Switch to LIFO mode
-    universe
-        .set_storage_mode(storage_ref, StorageMode::Lifo)
-        .unwrap();
+    set_storage_mode_via_queue(&mut universe, storage_ref, StorageMode::Lifo);
 
     // LIFO pull should return C (last pushed) first
     let pulled = pull_via_queue(&mut universe, storage_ref, 1, 30);
@@ -782,9 +782,7 @@ fn pull_lifo_partial_stacks_from_back() {
         &[Stack::new(ITEM_A, 10), Stack::new(ITEM_B, 25)],
     );
 
-    universe
-        .set_storage_mode(storage_ref, StorageMode::Lifo)
-        .unwrap();
+    set_storage_mode_via_queue(&mut universe, storage_ref, StorageMode::Lifo);
 
     // Pull with stack_size=10 from LIFO — should take 10 from the back slot (B has 25)
     let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);
@@ -829,9 +827,7 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
         ],
     );
 
-    universe
-        .set_storage_mode(storage_ref, StorageMode::Lifo)
-        .unwrap();
+    set_storage_mode_via_queue(&mut universe, storage_ref, StorageMode::Lifo);
 
     // Pull 3 stacks of size 10 in LIFO mode:
     // - Stack 1: 8 items of C (depletes C slot)
@@ -856,38 +852,6 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
             .storage_item_count_by_type(storage_ref, ITEM_A)
             .unwrap(),
         10
-    );
-}
-
-#[test]
-fn set_storage_mode_nonexistent_returns_none() {
-    let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
-    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-    let segment = SegmentBuilder::new()
-        .storage(10, cfg)
-        .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
-
-    // Valid storage exists
-    assert!(
-        universe
-            .set_storage_mode(
-                StorageRef::new(segment_id, StorageId::new(0)),
-                StorageMode::Lifo,
-            )
-            .is_ok()
-    );
-
-    // Nonexistent storage
-    assert!(
-        universe
-            .set_storage_mode(
-                StorageRef::new(segment_id, StorageId::new(99)),
-                StorageMode::Lifo,
-            )
-            .is_err()
     );
 }
 
@@ -919,9 +883,7 @@ fn switching_mode_mid_use_changes_extraction_direction() {
     assert_eq!(pulled[0].item_type, ITEM_A);
 
     // Switch to LIFO
-    universe
-        .set_storage_mode(storage_ref, StorageMode::Lifo)
-        .unwrap();
+    set_storage_mode_via_queue(&mut universe, storage_ref, StorageMode::Lifo);
 
     // LIFO pull → should get C (back)
     let pulled = pull_via_queue(&mut universe, storage_ref, 1, 10);

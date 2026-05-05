@@ -12,12 +12,12 @@ mod segments;
 pub use belt_checker::*;
 pub use segments::*;
 
-use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage};
+use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Storage, StorageMode};
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::{Segment, Universe};
 use factory_types::{
     CompactPower, ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef,
-    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, WorldId,
+    SegmentId, SlotLimitConfigId, StationRef, StationSlotId, StorageRef, WorldId,
 };
 
 // =============================================================================
@@ -236,4 +236,18 @@ pub fn station_slot_remove_items_via_queue(
         None => None,
         other => panic!("expected OpResult::StationSlotRemoveItems, got {other:?}"),
     }
+}
+
+/// Test helper: queue + commit a single `set_storage_mode`. Mirrors the
+/// dropped immediate path's behavior — silent skip on missing or
+/// tombstoned storage. Returns `Ok(())` on a successful commit (any
+/// silent skip still yields `Ok(())` since the op produces no
+/// `OpResult`).
+pub fn set_storage_mode_via_queue(universe: &mut Universe, storage: StorageRef, mode: StorageMode) {
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_storage_mode(storage.local, mode);
+    universe
+        .commit_segment_batch(storage.segment, batch)
+        .expect("segment exists")
+        .expect("set_storage_mode should not fail at commit level");
 }

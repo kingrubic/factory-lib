@@ -12,7 +12,7 @@
 //! `ref_validation.rs`).
 
 use crate::drone::SlotMode;
-use crate::logistics::{RouterPortSlot, Stack};
+use crate::logistics::{RouterPortSlot, Stack, StorageMode};
 use crate::production::{FactoryBufferPort, Recipe};
 use crate::world::mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, DroneCountChange,
@@ -236,6 +236,15 @@ pub enum MutationOp {
     SetStorageSlotLimitConfigId {
         storage: StorageIdRef,
         config_id: SlotLimitConfigId,
+    },
+    /// Set a storage's extraction mode (FIFO/LIFO). Maps to
+    /// `SegmentMutationBatch::set_storage_mode`. Pure local field
+    /// write; silently skipped if the storage is missing or
+    /// tombstoned at apply time (mirrors the dropped immediate
+    /// path's `Option<()>` return).
+    SetStorageMode {
+        storage: StorageIdRef,
+        mode: StorageMode,
     },
     /// Change a station's drone count for one [`TransportMode`]. Maps
     /// to `SegmentMutation::{set_station_drone_count, add_station_drones,
@@ -564,6 +573,9 @@ pub fn apply_ops_to_batch(
             MutationOp::SetStorageSlotLimitConfigId { storage, config_id } => {
                 m.set_storage_slot_limit_config_id(*storage, *config_id);
             }
+            MutationOp::SetStorageMode { storage, mode } => {
+                m.set_storage_mode(*storage, *mode);
+            }
             MutationOp::SetStationDroneCount {
                 station,
                 mode,
@@ -856,6 +868,7 @@ fn validate_op_at_index(
         }
         MutationOp::RemoveStorage { storage, .. }
         | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
+        | MutationOp::SetStorageMode { storage, .. }
         | MutationOp::StoragePull { storage, .. }
         | MutationOp::StorageSetSlot { storage, .. }
         | MutationOp::StorageTakeSlot { storage, .. }
@@ -1239,6 +1252,7 @@ pub fn remap_pending_refs_in_op(
         | MutationOp::SetStationSlotMode { .. }
         | MutationOp::SetStationSlotLimitConfigId { .. }
         | MutationOp::SetStorageSlotLimitConfigId { .. }
+        | MutationOp::SetStorageMode { .. }
         | MutationOp::SetStationDroneCount { .. }
         | MutationOp::StoragePull { .. }
         | MutationOp::StorageSetSlot { .. }
@@ -1506,6 +1520,7 @@ mod cascade_remap_tests {
                 | MutationOp::SetStationSlotMode { .. }
                 | MutationOp::SetStationSlotLimitConfigId { .. }
                 | MutationOp::SetStorageSlotLimitConfigId { .. }
+                | MutationOp::SetStorageMode { .. }
                 | MutationOp::SetStationDroneCount { .. }
                 | MutationOp::StoragePull { .. }
                 | MutationOp::StorageSetSlot { .. }

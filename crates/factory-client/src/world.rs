@@ -21,13 +21,12 @@ use factory_core::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
-use factory_core::logistics::StorageMode;
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
 use factory_core::world::mutation::{
     CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
 };
 use factory_core::world::segment::Segment;
-use factory_core::world::{AddSegmentError, SegmentEntityError, Universe, WorldMut, WorldRef};
+use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
     ActivePowerBufferId, BeltId, BeltRef, FactoryFluidPort, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition,
@@ -556,16 +555,6 @@ impl<'a> ClientWorldMut<'a> {
     // split_stack, push_stacks) were removed in PR4 — callers route
     // through `request_segment` (overlay-tracked, with predictions)
     // or `commit_segment_batch` (in-process, owned batch).
-
-    pub fn set_storage_mode(
-        &mut self,
-        storage: StorageRef,
-        mode: StorageMode,
-    ) -> Result<(), SegmentEntityError> {
-        let result = self.core.set_storage_mode(storage, mode);
-        self.flush_dirty(storage.segment);
-        result
-    }
 
     // -------------------------------------------------------------------------
     // Station mutations.
