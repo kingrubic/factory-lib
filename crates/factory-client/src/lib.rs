@@ -1320,9 +1320,13 @@ pub fn handle_tick_post_sync_phase_inner(
     //     Drop the entry and emit `PendingOpFailedAtApply`.
     //   - Otherwise, consult `op_results[op_index]`. `Some(auth)`
     //     compared against the predicted value: match → drop silently,
-    //     mismatch → drop and emit `PendingResultMismatch`. `None` for
-    //     a result-producing predicted op is a bug (the apply path
-    //     must always populate the slot for the ops we predict).
+    //     mismatch → drop and emit `PendingResultMismatch`. `None`
+    //     for a tracked op is reachable from cache-vs-sim drift
+    //     (factory port rebound, station slot count shrunk, buffer
+    //     tombstoned — apply silently early-returns); log
+    //     `tracing::warn!` and drop. Storage item ops always write
+    //     a result on the in-bounds apply path, so this case is
+    //     restricted to factory-buffer / station-slot ops.
     // Run before the `MutationApplied` emission so the UI sees overlay
     // teardown signals first; render order is up to the embedder.
     for applied in &mutations_applied {

@@ -70,7 +70,7 @@ At apply time, every overlay entry whose `(request_id, op_index)` lands in an `A
 1. Walk `applied.operation_failures` first. If `op_index` appears there: drop the entry, emit `PendingOpFailedAtApply`. The op didn't apply — prediction is unconditionally invalid.
 2. Otherwise consult `applied.op_results[op_index]`:
    - `Some(authoritative)`: structural compare against the stored prediction. Match → silent drop. Mismatch → drop + `PendingResultMismatch`.
-   - `None` for an op the overlay tracked: this is a bug in the apply path (every overlay-tracked op kind emits an `OpResult` on success). `debug_assert!`.
+   - `None` for an op the overlay tracked: reachable from cache-vs-sim drift (factory port rebound between submit and apply, station slot count shrunk, buffer tombstoned, etc. — apply silently early-returns without writing an `OpResult`). Log `tracing::warn!` and drop the entry; the next-tick cache resync brings the embedder's render set back in line. This is *not* unambiguously a bug, so no `debug_assert!`. Storage item ops never reach this case (their apply helpers always write a `Some(OpResult::*)` on the in-bounds path).
 
 Cross-client `request_id` collisions are filtered: each client's counter starts at 0, so an `AppliedMutation` broadcast from another originator may share our pending entry's `request_id`. The reconciler checks `overlay.handle_for_request(request_id) == Some(applied.handle)` before proceeding — handles are globally unique (server-allocated), so this disambiguates.
 
