@@ -2651,27 +2651,28 @@ mod overlay_pr3 {
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
 
-    /// Unobserved storage: `predictions[0]` is `Unobserved`; the
-    /// request still ships and the authoritative result lands via
-    /// `AppliedMutation.op_results`.
+    /// Unobserved storage: cache miss → no overlay entry, no
+    /// per-op event. `predictions[0]` is `None` (treated identically
+    /// to a non-overlayable op). The request still ships and the
+    /// authoritative result lands via `AppliedMutation.op_results`;
+    /// embedder picks up the new state through the cache resync.
     #[test]
-    fn unobserved_storage_predicts_unobserved_request_still_ships() {
+    fn unobserved_storage_skips_overlay_request_still_ships() {
         let mut h = build_seeded_harness(1, 25);
         // NOTE: deliberately do NOT call observe_chest.
 
         let (_, predictions) = submit_predicted_pull(&mut h, 0, 1, 64);
-        match &predictions[0] {
-            Some(OpPrediction::Unobserved) => {}
-            other => panic!("unobserved storage should predict Unobserved, got {other:?}"),
-        }
+        assert!(
+            predictions[0].is_none(),
+            "unobserved storage should skip overlay tracking, got {:?}",
+            predictions[0],
+        );
 
-        // Overlay still tracks the entry (gets dropped at apply
-        // time as a "mismatch" since Unobserved != any predicted
-        // value).
-        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+        // No overlay entry means the queue stays empty even before tick.
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
 
-        // Tick. The reconciler sees Unobserved (which never
-        // matches) and emits PendingResultMismatch.
+        // Tick. No PendingResultMismatch fires — there was no entry
+        // to reconcile.
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         let mismatch_count = outputs
@@ -2679,8 +2680,8 @@ mod overlay_pr3 {
             .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
             .count();
         assert_eq!(
-            mismatch_count, 1,
-            "Unobserved → mismatch when authoritative result arrives",
+            mismatch_count, 0,
+            "unobserved → no overlay entry → no per-op mismatch event",
         );
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
@@ -3725,13 +3726,11 @@ mod overlay_pr5 {
         );
     }
 
-    /// Unobserved factory — request still ships, but the prediction
-    /// surfaces as `Unobserved`. Authoritative apply lands and the
-    /// reconciler treats `Unobserved` as "never matches" (mirrors
-    /// PR3's `unobserved_storage_predicts_unobserved_request_still_ships`),
-    /// so a `PendingResultMismatch` fires once.
+    /// Unobserved factory — cache miss → no overlay entry, no per-op
+    /// event. Request still ships normally; mirrors the storage
+    /// version (`unobserved_storage_skips_overlay_request_still_ships`).
     #[test]
-    fn unobserved_factory_predicts_unobserved_request_still_ships() {
+    fn unobserved_factory_skips_overlay_request_still_ships() {
         let mut h = build_harness_with_factory(1);
         // No observe_factory call.
 
@@ -3744,10 +3743,12 @@ mod overlay_pr5 {
                 stack: Stack::new(ITEM_X, 4),
             },
         );
-        assert!(matches!(&predictions[0], Some(OpPrediction::Unobserved),));
-        // Overlay still tracks the entry; reconciler drops it at
-        // apply time as a "mismatch" since Unobserved != any value.
-        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+        assert!(
+            predictions[0].is_none(),
+            "unobserved factory should skip overlay, got {:?}",
+            predictions[0],
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         let mismatch_count = outputs
@@ -3755,8 +3756,8 @@ mod overlay_pr5 {
             .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
             .count();
         assert_eq!(
-            mismatch_count, 1,
-            "Unobserved → mismatch when authoritative result arrives",
+            mismatch_count, 0,
+            "unobserved → no overlay entry → no per-op mismatch event",
         );
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
@@ -4329,11 +4330,11 @@ mod overlay_pr6 {
         );
     }
 
-    /// Unobserved station — prediction surfaces as `Unobserved`.
-    /// Reconciler treats `Unobserved` as "never matches" so a
-    /// `PendingResultMismatch` fires once on apply.
+    /// Unobserved station — cache miss → no overlay entry, no per-op
+    /// event. Request still ships; mirrors the storage / factory
+    /// versions.
     #[test]
-    fn unobserved_station_predicts_unobserved_request_still_ships() {
+    fn unobserved_station_skips_overlay_request_still_ships() {
         let mut h = build_harness_with_station(1);
         // No observe_station call.
 
@@ -4346,8 +4347,12 @@ mod overlay_pr6 {
                 quantity: 7,
             },
         );
-        assert!(matches!(&predictions[0], Some(OpPrediction::Unobserved),));
-        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 1);
+        assert!(
+            predictions[0].is_none(),
+            "unobserved station should skip overlay, got {:?}",
+            predictions[0],
+        );
+        assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         let mismatch_count = outputs
@@ -4355,8 +4360,8 @@ mod overlay_pr6 {
             .filter(|o| matches!(o, ClientOutput::PendingResultMismatch { .. }))
             .count();
         assert_eq!(
-            mismatch_count, 1,
-            "Unobserved → mismatch when authoritative result arrives",
+            mismatch_count, 0,
+            "unobserved → no overlay entry → no per-op mismatch event",
         );
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }

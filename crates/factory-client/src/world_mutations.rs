@@ -99,10 +99,12 @@ pub(crate) struct ClientRequestBookkeeping {
 pub struct SubmissionAck {
     pub request_id: u64,
     pub outputs: Vec<ClientOutput>,
-    /// Per-op predicted result. `None` for non-predicted ops; the
-    /// cache-miss / pending-ref case surfaces as
-    /// [`OpPrediction::Unobserved`](crate::overlay::OpPrediction::Unobserved).
-    /// Empty for non-segment submission paths.
+    /// Per-op predicted result. `None` covers both "non-overlayable
+    /// op kind" (e.g. `AddFactory`) and "couldn't predict" (cache
+    /// miss / pending ref / target slot OOB) — the embedder treats
+    /// the two cases identically; the per-tick cache resync surfaces
+    /// the authoritative result. Empty for non-segment submission
+    /// paths.
     pub predictions: Vec<Option<OpPrediction>>,
 }
 
@@ -122,21 +124,6 @@ fn collect_priors<'a>(
         }
     }
     priors
-}
-
-/// True if any prior on the same domain produced no real prediction
-/// (cache miss / pending ref). Used by [`WorldMutationClient::predict_one`]
-/// to poison the chain: once an `Unobserved` enters the prior list for
-/// a domain, every subsequent op on that domain must also be
-/// `Unobserved`. The replay paths skip `Unobserved` priors, so a later
-/// op would otherwise predict against a state that doesn't reflect the
-/// missing prior — producing a guaranteed `PendingResultMismatch` at
-/// apply time. Marking the chain `Unobserved` from first miss onward
-/// avoids the spurious mismatch.
-fn priors_chain_is_poisoned(priors: &[&PendingOp]) -> bool {
-    priors
-        .iter()
-        .any(|p| matches!(p.predicted, OpPrediction::Unobserved))
 }
 
 /// Errors produced by [`WorldMutationClient::cancel`] when the local
@@ -381,11 +368,11 @@ impl<'a> WorldMutationClient<'a> {
         op_index: usize,
         staged_pending: &[PendingOp],
     ) -> Option<PendingOp> {
-        // Resolve the storage id from a wire `StorageIdRef`. Returns
-        // `(Some(id), None)` when fully resolved against an existing
-        // entity; `(None, None)` for in-batch / cross-batch pending
-        // refs we can't predict against (the prediction will be
-        // recorded as `Unobserved`).
+        // Resolve the storage id from a wire `StorageIdRef`. `None`
+        // for in-batch / cross-batch pending refs — caller short-
+        // circuits with `?` and the op gets no overlay entry
+        // (predictions[op_index] stays `None`, embedder treats as
+        // non-overlayable, no per-op events fire at apply / cancel).
         fn resolve_storage_id(
             storage: &factory_core::world::StorageIdRef,
         ) -> Option<factory_types::StorageId> {
@@ -395,11 +382,6 @@ impl<'a> WorldMutationClient<'a> {
                 | factory_core::world::StorageIdRef::PendingInScheduled { .. } => None,
             }
         }
-        // Mirror of `resolve_storage_id` for factory refs. PR5: the
-        // `FactoryBufferPush` / `FactoryBufferPull` ops carry a
-        // `FactoryIdRef`, which the overlay can predict against only
-        // when it resolves to an existing entity (not Pending /
-        // PendingInScheduled refs).
         fn resolve_factory_id(
             factory: &factory_core::world::FactoryIdRef,
         ) -> Option<factory_types::FactoryId> {
@@ -409,9 +391,6 @@ impl<'a> WorldMutationClient<'a> {
                 | factory_core::world::FactoryIdRef::PendingInScheduled { .. } => None,
             }
         }
-        // Mirror of `resolve_storage_id` / `resolve_factory_id` for
-        // station refs. PR6: the `StationSlotAddItems` /
-        // `StationSlotRemoveItems` ops carry a `StationIdRef`.
         fn resolve_station_id(
             station: &factory_core::world::StationIdRef,
         ) -> Option<factory_types::StationId> {
@@ -425,8 +404,6 @@ impl<'a> WorldMutationClient<'a> {
         // Returns `PendingOp` only; caller derives the prediction slot
         // for `predictions[op_index]` via a single `predicted.clone()`
         // before moving the rest of the entry into `staged_pending`.
-        // Avoids the prior double-clone (one inside `mk_op`, one again
-        // when the caller cloned the whole `PendingOp` for staging).
         let mk_op =
             |predicted: OpPrediction, op_inputs: PendingOpInputs, domain: DomainKey| -> PendingOp {
                 PendingOp {
@@ -446,33 +423,17 @@ impl<'a> WorldMutationClient<'a> {
                 max_stacks,
                 stack_size,
             } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StoragePull {
-                            storage_id: factory_types::StorageId::NONE,
-                            max_stacks: *max_stacks,
-                            stack_size: *stack_size,
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => OpPrediction::StoragePull(predict_storage_pull(
-                            cached,
-                            &priors,
-                            *max_stacks,
-                            *stack_size,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StoragePull(predict_storage_pull(
+                    cached,
+                    &priors,
+                    *max_stacks,
+                    *stack_size,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StoragePull {
@@ -488,33 +449,17 @@ impl<'a> WorldMutationClient<'a> {
                 index,
                 stack,
             } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StorageSetSlot {
-                            storage_id: factory_types::StorageId::NONE,
-                            index: *index,
-                            stack: *stack,
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => OpPrediction::StorageSetSlot(predict_storage_set_slot(
-                            cached,
-                            &priors,
-                            *index,
-                            *stack,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StorageSetSlot(predict_storage_set_slot(
+                    cached,
+                    &priors,
+                    *index,
+                    *stack,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StorageSetSlot {
@@ -526,31 +471,16 @@ impl<'a> WorldMutationClient<'a> {
                 ))
             }
             MutationOp::StorageTakeSlot { storage, index } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StorageTakeSlot {
-                            storage_id: factory_types::StorageId::NONE,
-                            index: *index,
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => OpPrediction::StorageTakeSlot(predict_storage_take_slot(
-                            cached,
-                            &priors,
-                            *index,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StorageTakeSlot(predict_storage_take_slot(
+                    cached,
+                    &priors,
+                    *index,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StorageTakeSlot {
@@ -561,33 +491,17 @@ impl<'a> WorldMutationClient<'a> {
                 ))
             }
             MutationOp::StorageMoveStack { storage, from, to } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StorageMoveStack {
-                            storage_id: factory_types::StorageId::NONE,
-                            from: *from,
-                            to: *to,
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => OpPrediction::StorageMoveStack(predict_storage_move_stack(
-                            cached,
-                            &priors,
-                            *from,
-                            *to,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StorageMoveStack(predict_storage_move_stack(
+                    cached,
+                    &priors,
+                    *from,
+                    *to,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StorageMoveStack {
@@ -604,37 +518,18 @@ impl<'a> WorldMutationClient<'a> {
                 count,
                 to,
             } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StorageSplitStack {
-                            storage_id: factory_types::StorageId::NONE,
-                            from: *from,
-                            count: *count,
-                            to: *to,
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => {
-                            OpPrediction::StorageSplitStack(predict_storage_split_stack(
-                                cached,
-                                &priors,
-                                *from,
-                                *count,
-                                *to,
-                                self.universe.slot_limit_registry(),
-                            ))
-                        }
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StorageSplitStack(predict_storage_split_stack(
+                    cached,
+                    &priors,
+                    *from,
+                    *count,
+                    *to,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StorageSplitStack {
@@ -647,33 +542,16 @@ impl<'a> WorldMutationClient<'a> {
                 ))
             }
             MutationOp::StoragePushStacks { storage, stacks } => {
-                let Some(storage_id) = resolve_storage_id(storage) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StoragePushStacks {
-                            storage_id: factory_types::StorageId::NONE,
-                            stacks: stacks.clone(),
-                        },
-                        DomainKey::Storage(factory_types::StorageId::NONE),
-                    ));
-                };
+                let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self.cache_view.observed_storage(segment, storage_id) {
-                        None => OpPrediction::Unobserved,
-                        Some(cached) => {
-                            OpPrediction::StoragePushStacks(predict_storage_push_stacks(
-                                cached,
-                                &priors,
-                                stacks,
-                                self.universe.slot_limit_registry(),
-                            ))
-                        }
-                    }
-                };
+                let cached = self.cache_view.observed_storage(segment, storage_id)?;
+                let predicted = OpPrediction::StoragePushStacks(predict_storage_push_stacks(
+                    cached,
+                    &priors,
+                    stacks,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StoragePushStacks {
@@ -688,36 +566,19 @@ impl<'a> WorldMutationClient<'a> {
                 port,
                 stack,
             } => {
-                let Some(factory_id) = resolve_factory_id(factory) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::FactoryBufferPush {
-                            factory_id: factory_types::FactoryId::NONE,
-                            port: *port,
-                            stack: *stack,
-                        },
-                        DomainKey::FactoryItemBuffer(factory_types::FactoryId::NONE, *port),
-                    ));
-                };
+                let factory_id = resolve_factory_id(factory)?;
                 let domain = DomainKey::FactoryItemBuffer(factory_id, *port);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self
-                        .cache_view
-                        .observed_factory_buffer(segment, factory_id)
-                        .and_then(|cached| buffer_slot_info_for(cached, *port))
-                    {
-                        None => OpPrediction::Unobserved,
-                        Some(info) => OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
-                            info,
-                            &priors,
-                            *stack,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let info = self
+                    .cache_view
+                    .observed_factory_buffer(segment, factory_id)
+                    .and_then(|cached| buffer_slot_info_for(cached, *port))?;
+                let predicted = OpPrediction::FactoryBufferPush(predict_factory_buffer_push(
+                    info,
+                    &priors,
+                    *stack,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::FactoryBufferPush {
@@ -733,36 +594,19 @@ impl<'a> WorldMutationClient<'a> {
                 port,
                 count,
             } => {
-                let Some(factory_id) = resolve_factory_id(factory) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::FactoryBufferPull {
-                            factory_id: factory_types::FactoryId::NONE,
-                            port: *port,
-                            count: *count,
-                        },
-                        DomainKey::FactoryItemBuffer(factory_types::FactoryId::NONE, *port),
-                    ));
-                };
+                let factory_id = resolve_factory_id(factory)?;
                 let domain = DomainKey::FactoryItemBuffer(factory_id, *port);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    match self
-                        .cache_view
-                        .observed_factory_buffer(segment, factory_id)
-                        .and_then(|cached| buffer_slot_info_for(cached, *port))
-                    {
-                        None => OpPrediction::Unobserved,
-                        Some(info) => OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
-                            info,
-                            &priors,
-                            *count,
-                            self.universe.slot_limit_registry(),
-                        )),
-                    }
-                };
+                let info = self
+                    .cache_view
+                    .observed_factory_buffer(segment, factory_id)
+                    .and_then(|cached| buffer_slot_info_for(cached, *port))?;
+                let predicted = OpPrediction::FactoryBufferPull(predict_factory_buffer_pull(
+                    info,
+                    &priors,
+                    *count,
+                    self.universe.slot_limit_registry(),
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::FactoryBufferPull {
@@ -778,34 +622,17 @@ impl<'a> WorldMutationClient<'a> {
                 slot,
                 quantity,
             } => {
-                let Some(station_id) = resolve_station_id(station) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StationSlotAddItems {
-                            station_id: factory_types::StationId::NONE,
-                            slot: *slot,
-                            quantity: *quantity,
-                        },
-                        DomainKey::StationSlot(factory_types::StationId::NONE, *slot),
-                    ));
-                };
+                let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    let cached_count = self
-                        .cache_view
-                        .observed_station(segment, station_id)
-                        .and_then(|entry| entry.slots().get(slot.0 as usize))
-                        .map(|info| info.item_count);
-                    match cached_count {
-                        None => OpPrediction::Unobserved,
-                        Some(count) => OpPrediction::StationSlotAddItems(
-                            predict_station_slot_add_items(count, &priors, *quantity),
-                        ),
-                    }
-                };
+                let count = self
+                    .cache_view
+                    .observed_station(segment, station_id)
+                    .and_then(|entry| entry.slots().get(slot.0 as usize))
+                    .map(|info| info.item_count)?;
+                let predicted = OpPrediction::StationSlotAddItems(predict_station_slot_add_items(
+                    count, &priors, *quantity,
+                ));
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StationSlotAddItems {
@@ -821,34 +648,17 @@ impl<'a> WorldMutationClient<'a> {
                 slot,
                 quantity,
             } => {
-                let Some(station_id) = resolve_station_id(station) else {
-                    return Some(mk_op(
-                        OpPrediction::Unobserved,
-                        PendingOpInputs::StationSlotRemoveItems {
-                            station_id: factory_types::StationId::NONE,
-                            slot: *slot,
-                            quantity: *quantity,
-                        },
-                        DomainKey::StationSlot(factory_types::StationId::NONE, *slot),
-                    ));
-                };
+                let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let predicted = if priors_chain_is_poisoned(&priors) {
-                    OpPrediction::Unobserved
-                } else {
-                    let cached_count = self
-                        .cache_view
-                        .observed_station(segment, station_id)
-                        .and_then(|entry| entry.slots().get(slot.0 as usize))
-                        .map(|info| info.item_count);
-                    match cached_count {
-                        None => OpPrediction::Unobserved,
-                        Some(count) => OpPrediction::StationSlotRemoveItems(
-                            predict_station_slot_remove_items(count, &priors, *quantity),
-                        ),
-                    }
-                };
+                let count = self
+                    .cache_view
+                    .observed_station(segment, station_id)
+                    .and_then(|entry| entry.slots().get(slot.0 as usize))
+                    .map(|info| info.item_count)?;
+                let predicted = OpPrediction::StationSlotRemoveItems(
+                    predict_station_slot_remove_items(count, &priors, *quantity),
+                );
                 Some(mk_op(
                     predicted,
                     PendingOpInputs::StationSlotRemoveItems {

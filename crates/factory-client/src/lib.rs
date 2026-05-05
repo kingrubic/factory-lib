@@ -1484,25 +1484,23 @@ pub fn reconcile_overlay_with_applied(
         };
         let auth_slot = applied.op_results.get(op_index).cloned().flatten();
         match (predicted, auth_slot) {
-            (predicted, None) if prediction_is_unobserved(&predicted) => {
-                // Overlay tracked the op but couldn't predict it (cache
-                // miss, or pending ref). Apply helpers silently early-
-                // return for player-reachable OOB cases (port doesn't
-                // resolve, slot index out of range), leaving the
-                // op_results slot `None`. There's no prediction to
-                // verify, so silently drop.
-                let _ = predicted;
-            }
             (predicted, None) => {
-                // Overlay tracked this op with a real prediction but the
-                // apply pipeline emitted no OpResult. The predicted
-                // variants listed in `OpPrediction` correspond exactly
-                // to op-emitting variants of `OpResult`, so a `None`
-                // here for a `Predicted(...)` tracked op is a bug in
-                // the apply path.
-                debug_assert!(
-                    false,
-                    "overlay tracked op_index {op_index} of request {request_id} ({predicted:?}) with a real prediction but apply emitted no OpResult",
+                // Overlay had a real prediction but the apply pipeline
+                // emitted no `OpResult`. Two reachable causes: (a)
+                // cache-vs-sim drift between submit and apply (cache
+                // staleness during recipe / config / topology
+                // transitions); (b) an apply-pipeline regression where
+                // a value-emitting op kind forgot to write
+                // `result.op_results[op_index]`. Distinguishing the two
+                // from this side isn't possible — log a warn and drop
+                // the entry. Cache resync next tick brings the
+                // embedder's render set back in line.
+                tracing::warn!(
+                    request_id,
+                    op_index,
+                    ?predicted,
+                    "reconcile_overlay_with_applied: predicted entry but apply emitted no OpResult; \
+                     likely cache staleness or apply-helper regression — dropping silently",
                 );
                 let _ = predicted;
             }
@@ -1521,20 +1519,11 @@ pub fn reconcile_overlay_with_applied(
     }
 }
 
-/// True when the prediction is `Unobserved` (cache miss / pending ref).
-/// Used by [`reconcile_overlay_with_applied`] to silently drop entries
-/// that had no real prediction when the apply pipeline silently early-
-/// returned (player-reachable port/slot OOB cases).
-fn prediction_is_unobserved(predicted: &crate::overlay::OpPrediction) -> bool {
-    matches!(predicted, crate::overlay::OpPrediction::Unobserved)
-}
-
 /// Structural equality between an `OpPrediction` variant and the
-/// authoritative `OpResult`. `Unobserved` predictions never match
-/// (the request still ships, the prediction was just absent
-/// locally). Cross-variant pairings (overlay tracked SetSlot,
-/// authoritative is TakeSlot) are also treated as mismatch — that
-/// shape change shouldn't happen, but if it does we want it visible.
+/// authoritative `OpResult`. Cross-variant pairings (overlay tracked
+/// SetSlot, authoritative is TakeSlot) are treated as mismatch —
+/// that shape change shouldn't happen, but if it does we want it
+/// visible.
 fn pair_matches(
     predicted: &crate::overlay::OpPrediction,
     authoritative: &factory_protocol::mutation::OpResult,
@@ -1542,7 +1531,6 @@ fn pair_matches(
     use crate::overlay::OpPrediction;
     use factory_protocol::mutation::OpResult;
     match (predicted, authoritative) {
-        (OpPrediction::Unobserved, _) => false,
         (OpPrediction::StoragePull(p), OpResult::StoragePull(a)) => p == a,
         (OpPrediction::StorageSetSlot(p), OpResult::StorageSetSlot(a)) => p == a,
         (OpPrediction::StorageTakeSlot(p), OpResult::StorageTakeSlot(a)) => p == a,

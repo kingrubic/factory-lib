@@ -98,37 +98,19 @@ pub enum DomainKey {
     StationSlot(StationId, StationSlotId),
 }
 
-impl DomainKey {
-    /// `true` when the domain payload is the sentinel `NONE` id used
-    /// by the pending-ref fallback in `predict_one`. Such entries are
-    /// always `Unobserved` and would alias unrelated unresolvable
-    /// refs into the same bucket; the overlay skips them when
-    /// indexing into `per_domain`.
-    fn is_unresolved_fallback(self) -> bool {
-        match self {
-            DomainKey::Storage(id) => id.is_none(),
-            DomainKey::FactoryItemBuffer(id, _) => id.is_none(),
-            DomainKey::StationSlot(id, _) => id.is_none(),
-        }
-    }
-}
-
 /// Predicted return value for an overlayable op. Mirrors `OpResult`'s
 /// per-variant payloads so apply-time comparison is a structural
 /// equality check.
 ///
-/// `Unobserved` is a single shared variant rather than a per-op flag.
-/// It means "overlay tracked this op but couldn't predict its result"
-/// — typically a cache miss (target entity not yet observed) or a
-/// pending ref (target hasn't been allocated by the server yet). The
-/// request still ships; the prediction slot is just absent locally.
-/// At apply time, an `Unobserved` prediction never matches an
-/// `OpResult` (see `pair_matches`); the reconciler also silently
-/// drops `(Unobserved, None)` pairs since the apply helpers may
-/// silently early-return on player-reachable port/slot OOB.
+/// Every variant carries a real prediction. Ops we couldn't predict
+/// (cache miss, pending ref, target slot/port OOB) get no overlay
+/// entry at all — the caller of `predict_one` sees `None` in the
+/// `predictions` vec, treating the op identically to a non-overlayable
+/// op. This keeps the rule for per-op overlay events crisp:
+/// `PendingResultMismatch` and `PendingOpFailedAtApply` fire iff
+/// there was a real prediction to compare against.
 #[derive(Debug, Clone, PartialEq)]
 pub enum OpPrediction {
-    Unobserved,
     StoragePull(Vec<MultiStack>),
     StorageSetSlot(Option<Stack>),
     StorageTakeSlot(Option<Stack>),
@@ -281,19 +263,7 @@ impl OverlayService {
         self.pending.len()
     }
 
-    /// Push a new pending entry into the queue.
-    ///
-    /// Entries whose domain points at a `*::NONE` sentinel (the
-    /// pending-ref fallback in `predict_one`) skip the `per_domain`
-    /// index — multiple unresolvable refs in flight would otherwise
-    /// alias into one `Storage(NONE)` / `FactoryItemBuffer(NONE)` /
-    /// `StationSlot(NONE)` bucket. `Unobserved` entries with a real
-    /// domain (cache-miss on a known id) DO get indexed so subsequent
-    /// same-domain ops can detect the missing prior and poison their
-    /// own prediction (see `priors_chain_is_poisoned` in
-    /// `world_mutations`). Either way the entry stays in `pending` so
-    /// apply / cancel / reject lifecycle hooks find it.
-    ///
+    /// Push a new pending entry into the queue + per-domain index.
     /// Caller is responsible for the cap check (compare
     /// [`Self::pending_count`] + new-entry count against
     /// [`Self::capacity`] before pushing) — returns silently here so
@@ -301,11 +271,8 @@ impl OverlayService {
     pub fn push(&mut self, op: PendingOp) {
         let key = op.key;
         let domain = op.domain;
-        let track_in_domain = !domain.is_unresolved_fallback();
         self.pending.insert(key, op);
-        if track_in_domain {
-            self.per_domain.entry(domain).or_default().push(key);
-        }
+        self.per_domain.entry(domain).or_default().push(key);
     }
 
     /// Drop a single pending entry by key. No-op if the entry is
@@ -453,20 +420,14 @@ use factory_core::logistics::Storage;
 /// `op_inputs` and call the corresponding `Storage::*` method;
 /// discard the return (the prior already captured it as `predicted`).
 ///
-/// `Unobserved` priors are skipped — we couldn't predict their
-/// effect at submit time, so we can't replay either; leave the temp
-/// unchanged. The mismatch handler will rebase at apply time if
-/// they did move things.
+/// All priors carry real predictions — `predict_one` returns `None`
+/// (no overlay entry) when it can't predict, so the queue never
+/// holds an unpredictable entry to replay against.
 fn replay_into_temp_storage(
     temp: &mut Storage,
     prior: &PendingOp,
     registry: &SlotLimitConfigRegistry,
 ) {
-    // Only replay priors that produced a real prediction. Unobserved
-    // priors leave the temp untouched.
-    if matches!(prior.predicted, OpPrediction::Unobserved) {
-        return;
-    }
     let config = registry.get(temp.slot_limit_config_id());
     match &prior.op_inputs {
         PendingOpInputs::StoragePull {
@@ -615,18 +576,11 @@ use factory_core::logistics::buffer::{BufferSlotInfo, InputItemBuffer};
 /// Match on `op_inputs` and call the corresponding `inc_item_count` /
 /// `dec_item_count`; discard the return (the prior already captured it
 /// as `predicted`).
-///
-/// `Unobserved` priors are skipped — same reasoning as the storage
-/// resolver: we couldn't predict their effect at submit time, so we
-/// can't replay either.
 fn replay_into_temp_factory_buffer(
     temp: &mut InputItemBuffer,
     prior: &PendingOp,
     registry: &SlotLimitConfigRegistry,
 ) {
-    if matches!(prior.predicted, OpPrediction::Unobserved) {
-        return;
-    }
     let config = registry.get(temp.slot_limit_config_id());
     match &prior.op_inputs {
         PendingOpInputs::FactoryBufferPush { stack, .. } => {
@@ -727,14 +681,10 @@ pub(crate) fn buffer_slot_info_for(
 /// computes the predicted item count after replaying them, starting
 /// from `cached_count`. Each prior either adds its quantity (Add) or
 /// subtracts what was actually removed (Remove, clamped against the
-/// running count). `Unobserved` priors are skipped — we couldn't
-/// predict their effect at submit time, so we can't replay either.
+/// running count).
 fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 {
     let mut count = cached_count;
     for prior in priors {
-        if matches!(prior.predicted, OpPrediction::Unobserved) {
-            continue;
-        }
         match &prior.op_inputs {
             PendingOpInputs::StationSlotAddItems { quantity, .. } => {
                 count = count.saturating_add(*quantity);
