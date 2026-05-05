@@ -2419,22 +2419,20 @@ impl<'a> SegmentMutation<'a> {
     //
     // These bypass the queued mutation pipeline to seed connection-buffer
     // contents and force wake-tick scheduling. Production callers go
-    // through queued ops; these stay reachable cross-crate so existing
-    // dirty-tracking integration tests (factory-client / factory-host)
-    // can exercise the wake/dirty primitives directly without rebuilding
-    // a parallel synthesis path.
-    //
-    // Marked `#[doc(hidden)]` so they don't appear in the published
-    // rustdoc surface — the documented public mutation API consists of
-    // queued ops only.
+    // through queued ops; these are gated on `#[cfg(test)]` so they're
+    // physically absent from non-test builds (no dead-code warning) but
+    // still reach inline `#[cfg(test)]` modules and `src/tests/<domain>/`
+    // integration tests. External `tests/` crates can't reach these (use
+    // the queued-op API or relocate to `src/tests/` per
+    // `docs/claude/test-organization.md`).
     // =========================================================================
 
     /// Pushes items into a connection buffer by raw buffer ID.
     ///
     /// Returns the number of items that could not fit (0 = fully accepted).
     /// Intended for test setup where buffer IDs are known.
-    #[doc(hidden)]
-    pub fn buffer_inc_item_count(
+    #[cfg(test)]
+    pub(crate) fn buffer_inc_item_count(
         &mut self,
         buffer_id: ConnectionBufferId,
         item_type: factory_types::ItemType,
@@ -2459,8 +2457,8 @@ impl<'a> SegmentMutation<'a> {
     /// Places a stack into a stack buffer by raw buffer ID.
     ///
     /// Returns true if successful. Intended for test setup.
-    #[doc(hidden)]
-    pub fn buffer_stack_put(&mut self, buffer_id: ConnectionBufferId, stack: Stack) -> bool {
+    #[cfg(test)]
+    pub(crate) fn buffer_stack_put(&mut self, buffer_id: ConnectionBufferId, stack: Stack) -> bool {
         self.segment
             .connection_buffers
             .stack_buffer_put(buffer_id, stack)
@@ -2468,8 +2466,8 @@ impl<'a> SegmentMutation<'a> {
 
     /// Wakes a belt so it executes on the given tick. The arena `wake`
     /// folds in the cache dirty mark, matching `wake_router`'s contract.
-    #[doc(hidden)]
-    pub fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
+    #[cfg(test)]
+    pub(crate) fn wake_belt(&mut self, belt_id: BeltId, tick: factory_types::Ticks) {
         self.segment
             .belt_sleep_arrays
             .wake(belt_id, tick, Some(&mut self.segment.cache_tracking));
@@ -2477,8 +2475,8 @@ impl<'a> SegmentMutation<'a> {
 
     /// Wakes a router so it executes on the given tick. The arena `wake`
     /// folds in the cache dirty mark.
-    #[doc(hidden)]
-    pub fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
+    #[cfg(test)]
+    pub(crate) fn wake_router(&mut self, router_id: RouterId, tick: factory_types::Ticks) {
         self.segment
             .router_arrays
             .wake(router_id, tick, Some(&mut self.segment.cache_tracking));

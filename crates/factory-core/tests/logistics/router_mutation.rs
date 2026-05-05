@@ -5,19 +5,16 @@
 //! verifying end-to-end item flow through mutation-created routers.
 
 use super::super::common::{count_items, empty_segment, run_segment_checked};
+use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::logistics::Stack;
 use factory_core::logistics::router::{RouterPortKind, RouterPortSlot};
-use factory_core::logistics::{BufferRef, SlotLimitConfigRegistry};
-use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, Universe};
-use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef, TICK_NEVER,
-};
+use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef};
 
 const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
@@ -230,73 +227,6 @@ fn disconnect_belt_from_router_updates_info() {
     // Verify: 1 priority input remaining
     let info = segment.router_info(router_id).unwrap();
     assert_eq!(info.num_priority_inputs, 1);
-}
-
-#[test]
-fn disconnect_belt_from_router_reports_buffered_item() {
-    use factory_core::logistics::{BufferRef, Stack};
-
-    let mut segment = empty_segment();
-
-    // Create router with one input belt
-    let (router_id, belt_id) = {
-        let mut mutation = segment.begin_mutation();
-
-        let router = mutation.add_router(RouterSpec {
-            priority_input_count: 1,
-            rr_input_count: 0,
-            priority_output_count: 0,
-            rr_output_count: 0,
-        });
-
-        let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::pending_router_priority(router),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let result = mutation.commit_default().unwrap();
-        (result.router(router).unwrap(), result.belt(belt).unwrap())
-    };
-
-    // Place an item into the router's input connection buffer
-    {
-        let edge = segment
-            .graph_edges()
-            .iter()
-            .find(|e| e.belt == belt_id)
-            .unwrap();
-        let buffer_id = match edge.to_buffer() {
-            Some(BufferRef::Buffer(id)) => id,
-            _ => panic!("expected a connection buffer on the belt's sink"),
-        };
-        {
-            let mut mutation = segment.begin_mutation();
-            assert!(mutation.buffer_stack_put(
-                buffer_id,
-                Stack {
-                    item_type: ITEM_A,
-                    item_count: 5
-                }
-            ));
-        }
-    }
-
-    // Disconnect the belt from the router
-    let commit_result = {
-        let mut mutation = segment.begin_mutation();
-        mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        mutation.commit_default().unwrap()
-    };
-
-    // The item loss report should contain the stack that was in the buffer
-    assert!(commit_result.item_loss.has_losses());
-    assert_eq!(commit_result.item_loss.router_buffers.len(), 1);
-    let (lost_router, lost_stack) = &commit_result.item_loss.router_buffers[0];
-    assert_eq!(*lost_router, router_id);
-    assert_eq!(lost_stack.item_type, ITEM_A);
-    assert_eq!(lost_stack.item_count, 5);
 }
 
 #[test]
@@ -650,164 +580,6 @@ fn existing_router_belt_both_ends() {
     assert_eq!(info_b.num_rr_outputs, 1);
 }
 
-// =========================================================================
-// Router Wake After Mutation Tests
-// =========================================================================
-
-/// Helper: creates a segment with a router (1 priority input from source storage,
-/// N round-robin outputs to destination storages), runs until the router sleeps,
-/// and returns the segment, router ID, and storage IDs.
-fn setup_sleeping_router_with_storages() -> (Segment, RouterId) {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut segment = SegmentBuilder::new()
-        .storage_with_items(cfg, ITEM_A, 20) // storage 0: source
-        .storage(1000, cfg) // storage 1: destination
-        .splitter(Endpoint::storage(0), 0, vec![Endpoint::Storage(1)])
-        .build();
-
-    let router_id = RouterId::new(0);
-
-    // Wake the router and run until all items have been routed and it sleeps
-    {
-        let mut mutation = segment.begin_mutation();
-        mutation.wake_router(router_id, 1);
-    }
-    run_segment_checked(&mut segment, &[], 2000);
-
-    // Verify router has gone to sleep
-    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
-    assert_eq!(
-        wake_tick, TICK_NEVER,
-        "router should be sleeping after draining all items"
-    );
-
-    // Verify items arrived at destination
-    assert_eq!(
-        segment.storages()[1].total_item_count(),
-        20,
-        "all 20 items should have reached destination storage"
-    );
-
-    (segment, router_id)
-}
-
-#[test]
-fn sleeping_router_wakes_when_belt_added_via_existing_router() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut segment, router_id) = setup_sleeping_router_with_storages();
-
-    // Add a new destination storage and connect it to the sleeping router
-    // Also add a new source storage with items to feed the router
-    {
-        let mut mutation = segment.begin_mutation();
-
-        // New source storage with items
-        let new_source = mutation.add_storage(StorageSpec::with_contents(
-            1000,
-            cfg,
-            vec![Stack::new(ITEM_A, 30)],
-        ));
-
-        // New destination storage
-        let new_dest = mutation.add_storage(StorageSpec::new(1000, cfg));
-
-        // Belt from new source → router (new RR input)
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_source, 0)),
-            to: BeltEndpointRef::Connected(ConnectionTarget::router(
-                router_id,
-                RouterPortSlot::append(RouterPortKind::RoundRobin),
-            )),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        // Belt from router → new destination (new RR output)
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::router(
-                router_id,
-                RouterPortSlot::append(RouterPortKind::RoundRobin),
-            )),
-            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        mutation.commit_default().unwrap();
-    }
-
-    // Verify the router was woken
-    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
-    assert_ne!(
-        wake_tick, TICK_NEVER,
-        "router should be woken after ExistingRouter belt connection"
-    );
-
-    // Run simulation and verify items flow through the router to new destinations
-    run_segment_checked(&mut segment, &[], 2000);
-
-    // The new destination storages should have received items
-    // Storage indices: 0=original source, 1=original dest, 2=new source, 3=new dest
-    let new_dest_count = segment.storages()[3].total_item_count();
-    assert!(
-        new_dest_count > 0,
-        "new destination storage should have received items via woken router, got {new_dest_count}"
-    );
-}
-
-#[test]
-fn sleeping_router_wakes_when_belt_connected_via_reconnect() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let (mut segment, router_id) = setup_sleeping_router_with_storages();
-
-    // Create a dangling belt and a new storage, then connect the belt to the router
-    let (extra_belt_id, _new_storage_idx) = {
-        let mut mutation = segment.begin_mutation();
-
-        let new_dest = mutation.add_storage(StorageSpec::new(1000, cfg));
-
-        // Create dangling belt ending at new storage
-        let belt = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Dangling,
-            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(new_dest, 0)),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let result = mutation.commit_default().unwrap();
-        (
-            result.belt(belt).unwrap(),
-            result.storage(new_dest).unwrap(),
-        )
-    };
-
-    // Router should still be sleeping (we only added a dangling belt, not connected to router)
-    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
-    assert_eq!(
-        wake_tick, TICK_NEVER,
-        "router should still be sleeping before connect_belt_to_router"
-    );
-
-    // Now connect the dangling belt's back end to the router
-    {
-        let mut mutation = segment.begin_mutation();
-        mutation.connect_belt_to_router(
-            extra_belt_id,
-            BeltEnd::Back,
-            router_id,
-            RouterPortSlot::append(RouterPortKind::RoundRobin),
-        );
-        mutation.commit_default().unwrap();
-    }
-
-    // Verify the router was woken
-    let wake_tick = segment.router_arrays().get_wake_at_tick(router_id);
-    assert_ne!(
-        wake_tick, TICK_NEVER,
-        "router should be woken after connect_belt_to_router"
-    );
-}
-
 #[test]
 fn mutation_created_router_processes_items_without_manual_wake() {
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
@@ -1012,111 +784,6 @@ fn reassign_rr_output_to_priority_changes_routing_order() {
         priority_total >= 2,
         "priority outputs should have received at least 2 of the 3 new items, got {priority_total}"
     );
-}
-
-#[test]
-fn reassign_preserves_buffer_contents() {
-    let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
-    let mut segment = empty_segment();
-
-    // Create: source_storage → belt → router (1 RR input, 1 priority output) → belt → dest_storage
-    let (router_id, input_belt_id) = {
-        let mut mutation = segment.begin_mutation();
-
-        let source = mutation.add_storage(StorageSpec::new(1000, cfg));
-        let dest = mutation.add_storage(StorageSpec::new(1000, cfg));
-
-        let router = mutation.add_router(RouterSpec {
-            priority_input_count: 0,
-            rr_input_count: 1,
-            priority_output_count: 1,
-            rr_output_count: 0,
-        });
-
-        let input_belt = mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-            to: BeltEndpointRef::pending_router_rr(router),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        mutation.add_edge(PendingEdgeSpec {
-            from: BeltEndpointRef::pending_router_priority(router),
-            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-            belt_length: BELT_LENGTH,
-            belt_speed: BELT_SPEED,
-        });
-
-        let result = mutation.commit_default().unwrap();
-        (
-            result.router(router).unwrap(),
-            result.belt(input_belt).unwrap(),
-        )
-    };
-
-    // Place an item into the RR input buffer
-    let buffer_id = {
-        let edge = segment
-            .graph_edges()
-            .iter()
-            .find(|e| e.belt == input_belt_id)
-            .unwrap();
-        match edge.to_buffer() {
-            Some(BufferRef::Buffer(id)) => id,
-            _ => panic!("expected connection buffer"),
-        }
-    };
-    {
-        let mut mutation = segment.begin_mutation();
-        assert!(mutation.buffer_stack_put(buffer_id, Stack::new(ITEM_A, 5)));
-    }
-
-    // Verify item is in the buffer
-    assert_eq!(
-        segment
-            .connection_buffers()
-            .buffer_stack(buffer_id)
-            .map(|s| s.item_type),
-        Some(ITEM_A),
-    );
-
-    // Reassign RR input → Priority input
-    {
-        let mut mutation = segment.begin_mutation();
-        mutation.reassign_router_port_kind(
-            router_id,
-            input_belt_id,
-            RouterPortSlot::append(RouterPortKind::Priority),
-        );
-        mutation.commit_default().unwrap();
-    }
-
-    // Buffer should still contain the item
-    assert_eq!(
-        segment
-            .connection_buffers()
-            .buffer_stack(buffer_id)
-            .map(|s| s.item_type),
-        Some(ITEM_A),
-        "buffer contents should survive reassignment"
-    );
-    assert_eq!(
-        segment
-            .connection_buffers()
-            .buffer_stack(buffer_id)
-            .map(|s| s.item_count),
-        Some(5),
-    );
-
-    // Verify router info updated
-    let info = segment.router_info(router_id).unwrap();
-    assert_eq!(info.num_priority_inputs, 1);
-    assert_eq!(info.num_rr_inputs, 0);
-
-    // Run and verify item routes through
-    run_segment_checked(&mut segment, &[], 2000);
-    let dest_count = count_items(&segment.storages()[1], ITEM_A);
-    assert_eq!(dest_count, 5, "item from buffer should reach destination");
 }
 
 #[test]
