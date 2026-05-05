@@ -10,6 +10,7 @@ use factory_core::logistics::router::{RouterPortKind, RouterPortSlot};
 use factory_core::logistics::{BufferRef, SlotLimitConfigRegistry};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{Endpoint, FactoryBuilder, SegmentBuilder};
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
@@ -388,29 +389,31 @@ fn world_mutate_segment_creates_router() {
     let segment = SegmentBuilder::new().build();
     let segment_id = universe.add_segment(world, segment).unwrap();
 
-    // Add a router via Universe::mutate_segment
-    universe.mutate_segment(segment_id, |mutation| {
-        let router = mutation.add_router(RouterSpec {
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let router = batch.add_router(RouterSpec {
             priority_input_count: 1,
             rr_input_count: 0,
             priority_output_count: 1,
             rr_output_count: 0,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
+        batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::Dangling,
             to: BeltEndpointRef::pending_router_priority(router),
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
 
-        mutation.add_edge(PendingEdgeSpec {
+        batch.add_edge(PendingEdgeSpec {
             from: BeltEndpointRef::pending_router_priority(router),
             to: BeltEndpointRef::Dangling,
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-    });
+        // Add a router via Universe::mutate_segment
+        universe.commit_segment_batch(segment_id, batch)
+    };
 
     // Verify router exists and has correct info
     let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));

@@ -8,7 +8,7 @@ use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_core::world::{StorageSpec, Universe};
+use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
 use factory_protocol::mutation::{MutationOp, MutationRequest};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
@@ -4122,20 +4122,20 @@ mod overlay_pr6 {
         cfg: SlotLimitConfigId,
     ) {
         let power_net: PowerNetworkRef = universe.network_for_node(power_node).unwrap();
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                cfg,
+            )
+            .with_drones(2)
+            .with_energy_buffer_capacity(1000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: Some(power_net.local),
+        });
         universe
-            .mutate_segment(segment, |m| {
-                m.add_station(StationSpec {
-                    config: StationConfig::new(
-                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                        cfg,
-                    )
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                    coordinates: GlobalPosition::at_origin(0, 0),
-                    network_id: drone_net,
-                    power_network_id: Some(power_net.local),
-                });
-            })
+            .commit_segment_batch(segment, batch)
             .unwrap()
             .unwrap();
     }

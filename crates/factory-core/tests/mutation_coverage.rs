@@ -16,7 +16,8 @@ use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry, Stack, S
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::mutation::{
     BuilderBeltEndpointRef, BuilderBufferedNodeRef, BuilderConnectionTarget,
-    BuilderPendingEdgeSpec, FactorySpec, FailureKind, MutationError, RouterSpec, StorageSpec,
+    BuilderPendingEdgeSpec, FactorySpec, FailureKind, MutationError, RouterSpec,
+    SegmentMutationBatch, StorageSpec,
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
 
@@ -1066,30 +1067,31 @@ fn dangling_belt_from_factory_receives_items() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add a source factory with an output belt that has no sink
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let factory = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![factory_types::ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1, // 1 tick per cycle
-                0,
-                1,
-                cfg,
-            ));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
-                    factory, 0,
-                )),
-                to: BuilderBeltEndpointRef::Dangling,
-                belt_length: ITEM_SIZE as BeltDistance * 8,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let factory = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![factory_types::ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1, // 1 tick per cycle
+            0,
+            1,
+            cfg,
+        ));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                factory, 0,
+            )),
+            to: BuilderBeltEndpointRef::Dangling,
+            belt_length: ITEM_SIZE as BeltDistance * 8,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -1119,33 +1121,34 @@ fn dangling_belt_to_factory_delivers_items() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add a consumer factory with an input belt that has no source
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let factory = mutation.add_factory(FactorySpec::simple(
-                vec![factory_types::ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                vec![factory_types::ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                60, // long cycle so we can observe input consumption
-                1,
-                1,
-                cfg,
-            ));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::Dangling,
-                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
-                    factory, 0,
-                )),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let factory = batch.add_factory(FactorySpec::simple(
+            vec![factory_types::ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![factory_types::ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            60, // long cycle so we can observe input consumption
+            1,
+            1,
+            cfg,
+        ));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::Dangling,
+            to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::pending_factory(
+                factory, 0,
+            )),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -1470,13 +1473,14 @@ fn remove_factory_cascade_then_continue_execution() {
     let items_before = universe.storage_item_count(storage_ref).unwrap();
     assert!(items_before > 0, "both factories should be producing");
 
-    // Remove factory 0 (cascade removes its belt too)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(FactoryId::new(0));
+        // Remove factory 0 (cascade removes its belt too)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Continue running — should not panic, factory 1 keeps producing
     checker.reset_from_world(&universe);
@@ -1540,13 +1544,14 @@ fn remove_storage_cascade_then_continue_execution() {
     let items_b_before = universe.storage_item_count(storage_b).unwrap();
     assert!(items_b_before > 0, "storage B should have items");
 
-    // Remove storage A (cascade removes its belt)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_storage(StorageId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_storage(StorageId::new(0));
+        // Remove storage A (cascade removes its belt)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Continue running — should not panic
     checker.reset_from_world(&universe);
@@ -1617,13 +1622,14 @@ fn remove_router_cascade_then_continue_execution() {
         "both storages should have items"
     );
 
-    // Remove router (cascade removes all connected belts)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_router(RouterId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_router(RouterId::new(0));
+        // Remove router (cascade removes all connected belts)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Continue running — no panic
     checker.reset_from_world(&universe);
@@ -1677,29 +1683,30 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     let segment = empty_segment();
     let segment_id = universe.add_segment(world, segment).unwrap();
 
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                cfg,
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_factory(source, 0),
-                to: BuilderBeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, cfg));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(source, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let storage_id = commit.added_storages[0]
         .as_ref()
@@ -1716,31 +1723,30 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     let items_at_100 = universe.storage_item_count(storage_ref).unwrap();
     assert!(items_at_100 > 0, "first source should produce");
 
-    // Add a second source feeding the same storage
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            let source2 = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                cfg,
-            ));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_factory(source2, 0),
-                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(
-                    storage_id, 0,
-                )),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let source2 = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        ));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(source2, 0),
+            to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(storage_id, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        // Add a second source feeding the same storage
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 100 more ticks
     checker.reset_from_world(&universe);
@@ -1792,30 +1798,31 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Source → Belt → Storage A; Storage B exists unconnected
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                cfg,
-            ));
-            let storage_a = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_factory(source, 0),
-                to: BuilderBeltEndpointRef::pending_storage(storage_a),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        ));
+        let storage_a = batch.add_storage(StorageSpec::new(10_000, cfg));
+        let _storage_b = batch.add_storage(StorageSpec::new(10_000, cfg));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(source, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage_a),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
     let storage_a_id = commit.added_storages[0]
@@ -1843,24 +1850,26 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
         "storage B should be empty"
     );
 
-    // Disconnect front (storage A end), then connect to storage B
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_id, BeltEnd::Front);
+        // Disconnect front (storage A end), then connect to storage B
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.connect_dangling_end(
-                belt_id,
-                BeltEnd::Front,
-                BuilderConnectionTarget::storage(storage_b_id, 0),
-            );
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_dangling_end(
+            belt_id,
+            BeltEnd::Front,
+            BuilderConnectionTarget::storage(storage_b_id, 0),
+        );
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 200 ticks — items should now flow to storage B
     checker.reset_from_world(&universe);
@@ -1939,13 +1948,14 @@ fn remove_one_router_output_branch_other_continues() {
         "both storages should have items"
     );
 
-    // Remove belt to storage A (belt index 1 in the segment)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_belt(BeltId::new(1));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_belt(BeltId::new(1));
+        // Remove belt to storage A (belt index 1 in the segment)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 200 more ticks
     checker.reset_from_world(&universe);
@@ -2001,29 +2011,30 @@ fn lifecycle_add_run_remove_run() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Phase 1: Add source → storage
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                cfg,
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, cfg));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_factory(source, 0),
-                to: BuilderBeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, cfg));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(source, 0),
+            to: BuilderBeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -2044,13 +2055,14 @@ fn lifecycle_add_run_remove_run() {
     let items_phase1 = universe.storage_item_count(storage_ref).unwrap();
     assert!(items_phase1 > 0, "source should produce items");
 
-    // Phase 2: Remove factory (cascade)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(factory_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(factory_id);
+        // Phase 2: Remove factory (cascade)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 100 more ticks — no panic, no new items
     checker.reset_from_world(&universe);
@@ -2064,31 +2076,30 @@ fn lifecycle_add_run_remove_run() {
         "no new items after factory removal"
     );
 
-    // Phase 3: Add a new source → same storage
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            let source2 = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                cfg,
-            ));
-            mutation.add_edge(BuilderPendingEdgeSpec {
-                from: BuilderBeltEndpointRef::pending_factory(source2, 0),
-                to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(
-                    storage_id, 0,
-                )),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let source2 = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        ));
+        batch.add_edge(BuilderPendingEdgeSpec {
+            from: BuilderBeltEndpointRef::pending_factory(source2, 0),
+            to: BuilderBeltEndpointRef::Connected(BuilderConnectionTarget::storage(storage_id, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        // Phase 3: Add a new source → same storage
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 100 more ticks
     checker.reset_from_world(&universe);
@@ -3197,13 +3208,14 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .map(|id| factory_types::FactoryRef::new(seg_id, id))
@@ -3306,13 +3318,14 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_id = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .expect("factory added");
@@ -3367,13 +3380,14 @@ fn test_same_batch_fluid_port_move_succeeds() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_id = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .expect("factory added");
@@ -3384,15 +3398,16 @@ fn test_same_batch_fluid_port_move_succeeds() {
     // Initial connection to old_node.
     universe.connect_fluid_input(factory, 0, old_node).unwrap();
 
-    // Port move in one batch: disconnect then reconnect. With connects
-    // ordered before disconnects this would fail AlreadyAttached.
-    universe
-        .mutate_segment(seg_id, |m| {
-            m.disconnect_fluid_input(factory_id, 0);
-            m.connect_fluid_input(factory_id, 0, new_node.local);
-        })
-        .unwrap()
-        .expect("port move atomic commit should succeed");
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_input(factory_id, 0);
+        batch.connect_fluid_input(factory_id, 0, new_node.local);
+        // Port move in one batch: disconnect then reconnect. With connects
+        // ordered before disconnects this would fail AlreadyAttached.
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .expect("port move atomic commit should succeed");
 
     // Factory input now attached via new_node's network.
     let input_entity_node = universe.fluid_input_node(factory, 0);
@@ -3438,13 +3453,14 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_id = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .expect("factory added");
@@ -3452,15 +3468,16 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
     universe.connect_fluid_input(factory, 0, node).unwrap();
 
-    // Pair disconnect + remove in one atomic batch. Succeeds iff
-    // disconnect runs before `removals` — the commit-ordering invariant.
-    universe
-        .mutate_segment(seg_id, |m| {
-            m.disconnect_fluid_input(factory_id, 0);
-            m.remove_factory(factory_id);
-        })
-        .unwrap()
-        .expect("disconnect+remove same-batch must succeed");
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_input(factory_id, 0);
+        batch.remove_factory(factory_id);
+        // Pair disconnect + remove in one atomic batch. Succeeds iff
+        // disconnect runs before `removals` — the commit-ordering invariant.
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .expect("disconnect+remove same-batch must succeed");
 
     // Factory is gone.
     let segment = universe.segment(seg_id).unwrap();
@@ -3498,13 +3515,14 @@ fn test_disconnect_only_batch_succeeds() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory_id = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_id = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .expect("factory added");
@@ -3512,12 +3530,13 @@ fn test_disconnect_only_batch_succeeds() {
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
     universe.connect_fluid_input(factory, 0, node).unwrap();
 
-    let commit = universe
-        .mutate_segment(seg_id, |m| {
-            m.disconnect_fluid_input(factory_id, 0);
-        })
-        .unwrap()
-        .expect("disconnect-only batch must succeed");
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_input(factory_id, 0);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .expect("disconnect-only batch must succeed");
     assert_eq!(commit.fluid_port_disconnections.len(), 1);
 
     // Port is now disconnected.
@@ -3554,24 +3573,26 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
             SegmentBuilder::new().build_for_world(&universe, world),
         )
         .unwrap();
-    let factory_a = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec.clone());
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_a = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec.clone());
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .map(|id| FactoryRef::new(seg_id, id))
         .expect("factory A added");
-    let factory_b = universe
-        .mutate_segment(seg_id, |m| {
-            let _ = m.add_factory(spec);
-        })
-        .unwrap()
-        .unwrap()
-        .added_factories[0]
+    let factory_b = {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_factory(spec);
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .unwrap()
+    .added_factories[0]
         .as_ref()
         .map(|(id, _)| *id)
         .map(|id| FactoryRef::new(seg_id, id))
@@ -3582,14 +3603,15 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
     // Factory A starts connected; factory B starts disconnected.
     universe.connect_fluid_input(factory_a, 0, node).unwrap();
 
-    // Batch: disconnect A + connect B. Both must succeed.
-    universe
-        .mutate_segment(seg_id, |m| {
-            m.disconnect_fluid_input(factory_a.local, 0);
-            m.connect_fluid_input(factory_b.local, 0, node_for_b.local);
-        })
-        .unwrap()
-        .expect("mixed-factory batch must succeed");
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_input(factory_a.local, 0);
+        batch.connect_fluid_input(factory_b.local, 0, node_for_b.local);
+        // Batch: disconnect A + connect B. Both must succeed.
+        universe.commit_segment_batch(seg_id, batch)
+    }
+    .unwrap()
+    .expect("mixed-factory batch must succeed");
 
     assert!(
         universe.fluid_input_node(factory_a, 0).is_none(),

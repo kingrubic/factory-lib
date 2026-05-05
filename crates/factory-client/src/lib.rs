@@ -1116,26 +1116,8 @@ impl<'a> ClientView<'a> {
         Self { universe, services }
     }
 
-    /// Mutates a segment and synchronizes render caches in a single step.
-    #[allow(clippy::result_large_err)]
-    pub fn mutate_segment<F>(
-        &mut self,
-        segment_id: SegmentId,
-        f: F,
-    ) -> Option<Result<CommitResult, CommitFailures>>
-    where
-        F: FnOnce(&mut SegmentMutation<'_>),
-    {
-        let result = self.universe.mutate_segment(segment_id, f);
-        self.pump_cache_for_commit(segment_id, &result);
-        result
-    }
-
-    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
-    /// and synchronizes render caches same-frame. Mirrors
-    /// [`Universe::commit_segment_batch`] with the post-commit cache
-    /// pump layered on top — same as [`Self::mutate_segment`] does for
-    /// the closure form.
+    /// Applies an owned [`SegmentMutationBatch`] and synchronizes
+    /// render caches same-frame.
     ///
     /// Even when `batch.is_empty()`, the cache pump still runs: prior
     /// immediate-op edits in the same frame may have set dirty bits on
@@ -1143,7 +1125,6 @@ impl<'a> ClientView<'a> {
     /// render. Don't skip the pump on empty batches.
     ///
     /// [`SegmentMutationBatch`]: factory_core::world::mutation::SegmentMutationBatch
-    /// [`Universe::commit_segment_batch`]: factory_core::world::Universe::commit_segment_batch
     #[allow(clippy::result_large_err)]
     pub fn commit_segment_batch(
         &mut self,
@@ -1155,10 +1136,10 @@ impl<'a> ClientView<'a> {
         result
     }
 
-    /// Shared post-commit cache pump for both [`Self::mutate_segment`]
-    /// and [`Self::commit_segment_batch`]. Walks the segment's
-    /// `CacheTracking` bitmaps so any dirty / removed / buffer-IDs-changed
-    /// signals from the just-applied commit propagate same-frame.
+    /// Post-commit cache pump for [`Self::commit_segment_batch`]. Walks
+    /// the segment's `CacheTracking` bitmaps so any dirty / removed /
+    /// buffer-IDs-changed signals from the just-applied commit propagate
+    /// same-frame.
     fn pump_cache_for_commit(
         &mut self,
         segment_id: SegmentId,

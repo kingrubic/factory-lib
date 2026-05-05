@@ -16,7 +16,8 @@ use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{EdgeSpec, FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, SegmentMutationBatch,
+    StorageSpec,
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, TICK_NEVER};
 
@@ -49,39 +50,40 @@ fn belt_sleeps_on_full_storage_wakes_on_drain() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            // Source storage with many items
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 20)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        // Source storage with many items
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 20)],
+        ));
 
-            // Middle storage with small capacity (bottleneck)
-            let middle = mutation.add_storage(StorageSpec::new(3, cfg1));
+        // Middle storage with small capacity (bottleneck)
+        let middle = batch.add_storage(StorageSpec::new(3, cfg1));
 
-            // Destination storage with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
+        // Destination storage with large capacity
+        let dest = batch.add_storage(StorageSpec::new(100, cfg1));
 
-            // Belt 0: source → middle
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
+        // Belt 0: source → middle
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
 
-            // Belt 1: middle → dest
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt 1: middle → dest
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -205,24 +207,25 @@ fn belt_back_adds_until_full_from_storage_against_rejecting_front() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     let sink_id = FactoryId::new(0);
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            // Pre-loaded storage with plenty of items.
-            let storage = mutation.add_storage(StorageSpec::with_contents(
-                500,
-                cfg,
-                vec![Stack::new(ITEM_A, 200)],
-            ));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::factory(sink_id, 0)),
-                belt_length,
-                belt_speed,
-            });
-            mutation.clear_factory_recipe(sink_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        // Pre-loaded storage with plenty of items.
+        let storage = batch.add_storage(StorageSpec::with_contents(
+            500,
+            cfg,
+            vec![Stack::new(ITEM_A, 200)],
+        ));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::factory(sink_id, 0)),
+            belt_length,
+            belt_speed,
+        });
+        batch.clear_factory_recipe(sink_id);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = factory_types::BeltId::new(0);
     let belt_capacity = (belt_length / ITEM_SIZE as BeltDistance) as u16;
@@ -283,39 +286,40 @@ fn storage_empty_to_non_empty_wakes_downstream() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            // Source storage with items to push through
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 10)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        // Source storage with items to push through
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 10)],
+        ));
 
-            // Middle storage starts empty
-            let middle = mutation.add_storage(StorageSpec::new(100, cfg1));
+        // Middle storage starts empty
+        let middle = batch.add_storage(StorageSpec::new(100, cfg1));
 
-            // Destination storage (large)
-            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
+        // Destination storage (large)
+        let dest = batch.add_storage(StorageSpec::new(100, cfg1));
 
-            // Belt 0: source → middle
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
+        // Belt 0: source → middle
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
 
-            // Belt 1: middle → dest
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt 1: middle → dest
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(middle, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
     let _belt_1 = commit.added_belts[1].as_ref().map(|(id, _)| *id).unwrap();
@@ -391,39 +395,40 @@ fn storage_full_to_non_full_wakes_upstream() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            // Source with plenty of items
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 50)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        // Source with plenty of items
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 50)],
+        ));
 
-            // Bottleneck storage (small capacity)
-            let bottleneck = mutation.add_storage(StorageSpec::new(3, cfg1));
+        // Bottleneck storage (small capacity)
+        let bottleneck = batch.add_storage(StorageSpec::new(3, cfg1));
 
-            // Destination with large capacity
-            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
+        // Destination with large capacity
+        let dest = batch.add_storage(StorageSpec::new(100, cfg1));
 
-            // Belt 0: source → bottleneck
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
+        // Belt 0: source → bottleneck
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
 
-            // Belt 1: bottleneck → dest
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt 1: bottleneck → dest
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(bottleneck, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -790,24 +795,25 @@ fn factory_consumes_wakes_upstream_belt() {
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage with items and connect via belt to factory input
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 50)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 50)],
+        ));
 
-            // Belt from source storage to factory input 0
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt from source storage to factory input 0
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -863,42 +869,43 @@ fn router_consumes_wakes_upstream_belt() {
     let segment_id = universe.add_segment(world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 30)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 30)],
+        ));
 
-            let dest = mutation.add_storage(StorageSpec::new(100, cfg1));
+        let dest = batch.add_storage(StorageSpec::new(100, cfg1));
 
-            // Router: 1 priority input, 1 priority output
-            let router = mutation.add_router(RouterSpec {
-                priority_input_count: 1,
-                rr_input_count: 0,
-                priority_output_count: 1,
-                rr_output_count: 0,
-            });
+        // Router: 1 priority input, 1 priority output
+        let router = batch.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
 
-            // Belt 0: source → router input
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::pending_router_priority(router),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
+        // Belt 0: source → router input
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::pending_router_priority(router),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
 
-            // Belt 1: router output → dest
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_router_priority(router),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt 1: router output → dest
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_router_priority(router),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(dest, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let _belt_0 = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -955,23 +962,24 @@ fn belt_sleeps_on_full_factory_buffer() {
     let cfg1 = slot_cfg(&mut universe, 1);
 
     // Add source storage and connect to factory input
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg1,
-                vec![Stack::new(ITEM_A, 50)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg1,
+            vec![Stack::new(ITEM_A, 50)],
+        ));
 
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let _belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 

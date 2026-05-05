@@ -8,6 +8,7 @@ use super::super::common::{ITEM_A, ITEM_B, ITEM_C, run_checked, setup_powered_wo
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StorageSpec};
 use factory_types::{
     BeltDistance, BeltSpeed, FactoryId, ITEM_SIZE, SegmentId, StorageId, StorageRef,
@@ -117,21 +118,22 @@ fn factory_resumes_after_mutation_attaches_belt() {
         universe.run();
     }
 
-    // Now mutate: add a storage and connect it to the factory's output.
-    // The closure doesn't return — mutate_segment calls commit automatically.
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            let storage = mutation.add_storage(StorageSpec::new(1000, cfg));
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let storage = batch.add_storage(StorageSpec::new(1000, cfg));
 
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::factory(FactoryId::new(0), 0),
-                to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 16,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::factory(FactoryId::new(0), 0),
+            to: BeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 16,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        // Now mutate: add a storage and connect it to the factory's output.
+        // The closure doesn't return — mutate_segment calls commit automatically.
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run more ticks — factory should wake and resume production
     run_checked(&mut universe, segment_id, 500);
@@ -559,19 +561,19 @@ fn late_belt_connection_drains_gradually_not_burst() {
     // Now mutate: add a long belt (16 slots) + storage.
     // Belt speed = ITEM_SIZE means 1 item-slot of movement per tick.
     // With 16 slots, the first item needs ~14 ticks to travel from back to front.
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            let storage = mutation.add_storage(StorageSpec::new(1000, cfg));
-
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::factory(FactoryId::new(0), 0),
-                to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 16,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let storage = batch.add_storage(StorageSpec::new(1000, cfg));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::factory(FactoryId::new(0), 0),
+            to: BeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 16,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run exactly 10 ticks. With correct behavior (elapsed=1 on first belt run):
     //   - Tick 1: belt pulls 2 items (empty-belt rule), placed at back

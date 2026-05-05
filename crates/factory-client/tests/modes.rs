@@ -5,6 +5,7 @@ use factory_core::logistics::buffer::BufferFilter;
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_host::{ListenHost, LocalClientEvent};
 use factory_types::{
@@ -1667,74 +1668,69 @@ fn factory_status_transitions_in_cycle_to_no_power_on_fuel_depletion() {
         .insert_segment(WorldId(0), segment_id, empty_segment())
         .unwrap();
 
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            // Storage 0: limited fuel (3 items = 3 generator cycles)
-            let fuel_storage = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg,
-                vec![Stack::new(FUEL, 3)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        // Storage 0: limited fuel (3 items = 3 generator cycles)
+        let fuel_storage = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg,
+            vec![Stack::new(FUEL, 3)],
+        ));
 
-            // Factory 0: fuel generator (consumes fuel, produces power)
-            let mut generator_spec = FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: FUEL,
-                    quantity: 1,
-                }],
-                vec![],
-                5, // 5 ticks per cycle
-                1, // 1 input slot
-                0, // 0 output slots
-                cfg,
-            )
-            .with_power_producer(500);
-            generator_spec.power_node_id = Some(power_node_id.local);
-            let generator = mutation.add_factory(generator_spec);
+        // Factory 0: fuel generator (consumes fuel, produces power)
+        let mut generator_spec = FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: FUEL,
+                quantity: 1,
+            }],
+            vec![],
+            5, // 5 ticks per cycle
+            1, // 1 input slot
+            0, // 0 output slots
+            cfg,
+        )
+        .with_power_producer(500);
+        generator_spec.power_node_id = Some(power_node_id.local);
+        let generator = batch.add_factory(generator_spec);
 
-            // Factory 1: consumer (produces items, needs power)
-            let mut consumer_spec = FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: ITEM_A,
-                    quantity: 1,
-                }],
-                5, // 5 ticks per cycle
-                0, // 0 input slots
-                1, // 1 output slot
-                cfg,
-            )
-            .with_power_consumer(100);
-            consumer_spec.power_node_id = Some(power_node_id.local);
-            let consumer = mutation.add_factory(consumer_spec);
+        // Factory 1: consumer (produces items, needs power)
+        let mut consumer_spec = FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: ITEM_A,
+                quantity: 1,
+            }],
+            5, // 5 ticks per cycle
+            0, // 0 input slots
+            1, // 1 output slot
+            cfg,
+        )
+        .with_power_consumer(100);
+        consumer_spec.power_node_id = Some(power_node_id.local);
+        let consumer = batch.add_factory(consumer_spec);
 
-            // Storage 1: output collection
-            let output_storage = mutation.add_storage(StorageSpec::new(100, cfg));
+        // Storage 1: output collection
+        let output_storage = batch.add_storage(StorageSpec::new(100, cfg));
 
-            // Belt: Storage0 → Generator (input 0)
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
-                    fuel_storage,
-                    0,
-                )),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
-                belt_length: 128,
-                belt_speed: 128,
-            });
+        // Belt: Storage0 → Generator (input 0)
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(fuel_storage, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
+            belt_length: 128,
+            belt_speed: 128,
+        });
 
-            // Belt: Consumer (output 0) → Storage1
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
-                    output_storage,
-                    0,
-                )),
-                belt_length: 128,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt: Consumer (output 0) → Storage1
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(output_storage, 0)),
+            belt_length: 128,
+            belt_speed: 128,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let consumer_id = commit.added_factories[1]
         .as_ref()
@@ -1856,75 +1852,70 @@ fn attach_running_generator_to_power_node_reports_online_capacity() {
     // Verify node has a network (used by mutation to resolve factory network_id)
     assert!(client.network_for_node(miner_node).is_some());
 
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            // Storage 0: fuel (20 items — enough to outlast the attach + verify phase)
-            let fuel_storage = mutation.add_storage(StorageSpec::with_contents(
-                100,
-                cfg,
-                vec![Stack::new(FUEL, 20)],
-            ));
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        // Storage 0: fuel (20 items — enough to outlast the attach + verify phase)
+        let fuel_storage = batch.add_storage(StorageSpec::with_contents(
+            100,
+            cfg,
+            vec![Stack::new(FUEL, 20)],
+        ));
 
-            // Factory 0: fuel generator — power role set but NO power node yet
-            // (will be attached to the pole later, simulating late wiring)
-            let generator = mutation.add_factory(
-                FactorySpec::simple(
-                    vec![ItemBatch {
-                        item_type: FUEL,
-                        quantity: 1,
-                    }],
-                    vec![],
-                    5,
-                    1,
-                    0,
-                    cfg,
-                )
-                .with_power_producer(500),
-            );
-
-            // Factory 1: consumer (miner) — on the power pole
-            let mut consumer_spec = FactorySpec::simple(
-                vec![],
+        // Factory 0: fuel generator — power role set but NO power node yet
+        // (will be attached to the pole later, simulating late wiring)
+        let generator = batch.add_factory(
+            FactorySpec::simple(
                 vec![ItemBatch {
-                    item_type: ITEM_A,
+                    item_type: FUEL,
                     quantity: 1,
                 }],
+                vec![],
                 5,
-                0,
                 1,
+                0,
                 cfg,
             )
-            .with_power_consumer(100);
-            consumer_spec.power_node_id = Some(miner_node.local);
-            let consumer = mutation.add_factory(consumer_spec);
+            .with_power_producer(500),
+        );
 
-            // Storage 1: output collection
-            let output_storage = mutation.add_storage(StorageSpec::new(100, cfg));
+        // Factory 1: consumer (miner) — on the power pole
+        let mut consumer_spec = FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: ITEM_A,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            cfg,
+        )
+        .with_power_consumer(100);
+        consumer_spec.power_node_id = Some(miner_node.local);
+        let consumer = batch.add_factory(consumer_spec);
 
-            // Belt: fuel storage → generator
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
-                    fuel_storage,
-                    0,
-                )),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
-                belt_length: 128,
-                belt_speed: 128,
-            });
+        // Storage 1: output collection
+        let output_storage = batch.add_storage(StorageSpec::new(100, cfg));
 
-            // Belt: consumer → output storage
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(
-                    output_storage,
-                    0,
-                )),
-                belt_length: 128,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        // Belt: fuel storage → generator
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(fuel_storage, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(generator, 0)),
+            belt_length: 128,
+            belt_speed: 128,
+        });
+
+        // Belt: consumer → output storage
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(consumer, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(output_storage, 0)),
+            belt_length: 128,
+            belt_speed: 128,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let generator_id = commit.added_factories[0]
         .as_ref()
@@ -2045,29 +2036,30 @@ fn belt_cache_reflects_drain_rate_slow_belt() {
         .unwrap();
 
     let config_id = slot_cfg(&mut client, 100);
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1, // 1 item/tick
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: 1,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1, // 1 item/tick
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: 1,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
     let storage_id = commit.added_storages[0]
@@ -2175,29 +2167,30 @@ fn belt_cache_reflects_drain_rate_full_speed() {
         .unwrap();
 
     let config_id = slot_cfg(&mut client, 100);
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1, // 1 item/tick
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 10,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1, // 1 item/tick
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 10,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
     let storage_id = commit.added_storages[0]
@@ -2289,29 +2282,30 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Create a source factory with a recipe
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                10,
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(1000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            10,
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(1000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: 128,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -2341,13 +2335,14 @@ fn clear_recipe_while_observed_syncs_cache_to_no_recipe() {
         "factory should be producing before recipe clear"
     );
 
-    // Clear the recipe via mutation
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.clear_factory_recipe(factory_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.clear_factory_recipe(factory_id);
+        // Clear the recipe via mutation
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run one tick — cache should update to NoRecipe without manual sync
     client.tick(vec![]);
@@ -2387,29 +2382,30 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build: source factory → belt → storage
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1,
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
-                to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1,
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::pending_factory(source, 0)),
+            to: BeltEndpointRef::Connected(ConnectionTarget::pending_storage(storage, 0)),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: 128,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -2425,30 +2421,32 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
         seg.belts()[belt_id.idx()].length()
     };
 
-    // Extend the belt from the back (dangling end created by disconnecting first)
-    // Actually, we need a dangling end. Let's use a different approach:
-    // Create a belt with a dangling back end, then extend it.
-    // For this test, verify that the belt appears in the executed bitmap after extend.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_id, BeltEnd::Back);
+        // Extend the belt from the back (dangling end created by disconnecting first)
+        // Actually, we need a dangling end. Let's use a different approach:
+        // Create a belt with a dangling back end, then extend it.
+        // For this test, verify that the belt appears in the executed bitmap after extend.
 
-    // Verify the wake by checking the executed_belts bitmap directly.
-    // Disconnect the back end first, then extend.
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
-        })
-        .unwrap()
-        .unwrap();
+        // Verify the wake by checking the executed_belts bitmap directly.
+        // Disconnect the back end first, then extend.
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Tick to process the disconnect
     client.tick(vec![]);
 
-    // Now extend the dangling back end
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance);
+        // Now extend the dangling back end
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // The belt should appear in executed entities after one tick (because wake was set)
     let outputs = client.tick(vec![]);
@@ -2499,29 +2497,30 @@ fn belt_cache_after_belt_removal() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1,
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1,
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(source, 0),
+            to: BeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -2544,13 +2543,14 @@ fn belt_cache_after_belt_removal() {
         "belt should have a cache entry before removal"
     );
 
-    // Remove the belt
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_belt(belt_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_belt(belt_id);
+        // Remove the belt
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Belt cache entry should be pruned immediately by mutate_segment().
     // The cache partition may be gone entirely if the removed belt was the
@@ -2584,29 +2584,30 @@ fn factory_cache_after_factory_removal() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(source, 0),
+            to: BeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -2634,13 +2635,14 @@ fn factory_cache_after_factory_removal() {
         "factory should have cache entry before removal"
     );
 
-    // Remove the factory (cascade)
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(factory_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(factory_id);
+        // Remove the factory (cascade)
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Factory should be unobserved and cache entry cleaned up by mutate_segment()
     let cache = client.services().factory_cache(segment_id).unwrap();
@@ -2675,30 +2677,31 @@ fn belt_cache_after_reconnect_edge() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → Belt → Storage A; Storage B unconnected
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage_a = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            let _storage_b = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage_a),
-                belt_length: ITEM_SIZE as BeltDistance * 4,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage_a = batch.add_storage(StorageSpec::new(10_000, config_id));
+        let _storage_b = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(source, 0),
+            to: BeltEndpointRef::pending_storage(storage_a),
+            belt_length: ITEM_SIZE as BeltDistance * 4,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
     let storage_a_id = commit.added_storages[0]
@@ -2725,23 +2728,25 @@ fn belt_cache_after_reconnect_edge() {
     let items_a = client.storage_item_count(storage_a_ref).unwrap();
     assert!(items_a > 0, "items should flow to storage A");
 
-    // Disconnect front, then connect to storage B
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        })
-        .unwrap()
-        .unwrap();
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.connect_dangling_end(
-                belt_id,
-                BeltEnd::Front,
-                ConnectionTarget::storage(storage_b_id, 0),
-            );
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_id, BeltEnd::Front);
+        // Disconnect front, then connect to storage B
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_dangling_end(
+            belt_id,
+            BeltEnd::Front,
+            ConnectionTarget::storage(storage_b_id, 0),
+        );
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 100 ticks — items should now flow to storage B
     for _ in 0..100 {
@@ -2784,17 +2789,18 @@ fn factory_cache_after_set_recipe_with_buffers() {
         .unwrap();
 
     // Create a no-recipe factory
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::without_recipe(
-                PowerRole::None,
-                0,
-                0,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::without_recipe(
+            PowerRole::None,
+            0,
+            0,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -2827,12 +2833,13 @@ fn factory_cache_after_set_recipe_with_buffers() {
         fluid_outputs: Vec::new(),
         research_contributions: Vec::new(),
     };
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run 20 ticks
     for _ in 0..20 {
@@ -2882,22 +2889,23 @@ fn add_factory_then_observe_cache_syncs() {
     }
 
     // Add a source factory via mutation
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                5,
-                0,
-                0, // no outputs needed for this test
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            5,
+            0,
+            0, // no outputs needed for this test
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -2950,29 +2958,30 @@ fn belt_cache_after_shrink_belt() {
     let config_id = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source → long belt (10 slots) → Storage
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            let source = mutation.add_factory(FactorySpec::simple(
-                vec![],
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                1, // fast: 1 item per tick
-                0,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            let storage = mutation.add_storage(StorageSpec::new(10_000, config_id));
-            mutation.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_factory(source, 0),
-                to: BeltEndpointRef::pending_storage(storage),
-                belt_length: ITEM_SIZE as BeltDistance * 10,
-                belt_speed: ITEM_SIZE as BeltSpeed,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        let source = batch.add_factory(FactorySpec::simple(
+            vec![],
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            1, // fast: 1 item per tick
+            0,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        let storage = batch.add_storage(StorageSpec::new(10_000, config_id));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_factory(source, 0),
+            to: BeltEndpointRef::pending_storage(storage),
+            belt_length: ITEM_SIZE as BeltDistance * 10,
+            belt_speed: ITEM_SIZE as BeltSpeed,
+        });
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
@@ -2987,21 +2996,23 @@ fn belt_cache_after_shrink_belt() {
         client.tick(vec![]);
     }
 
-    // Disconnect front end so we can shrink
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_id, BeltEnd::Front);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_id, BeltEnd::Front);
+        // Disconnect front end so we can shrink
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Shrink by 3 slots
-    let shrink_result = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 3);
-        })
-        .unwrap()
-        .unwrap();
+    let shrink_result = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.shrink_belt(belt_id, BeltEnd::Front, ITEM_SIZE as BeltDistance * 3);
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Displaced items should be reported
     if !shrink_result.belt_modifications.is_empty() {
@@ -3054,25 +3065,26 @@ fn factory_buffer_push_pull_via_port() {
         .unwrap();
 
     // Processor: item 1 → item 2
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -3139,25 +3151,26 @@ fn factory_buffer_push_out_of_range_port() {
         .insert_segment(WorldId(0), segment_id, empty_segment())
         .unwrap();
 
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -3193,25 +3206,26 @@ fn observe_factory_enables_buffer_port_count() {
         .insert_segment(WorldId(0), segment_id, empty_segment())
         .unwrap();
 
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -3252,25 +3266,26 @@ fn factory_slot_reuse_buffer_correctness() {
         .unwrap();
 
     // Create factory A: 1 input (item 1), 1 output (item 2)
-    let commit_a = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit_a = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_a = commit_a.added_factories[0]
         .as_ref()
@@ -3293,13 +3308,14 @@ fn factory_slot_reuse_buffer_correctness() {
     .unwrap();
     assert_eq!(leftover, 0);
 
-    // Delete factory A
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(factory_a);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(factory_a);
+        // Delete factory A
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Factory A should be unobserved
     assert!(
@@ -3311,25 +3327,26 @@ fn factory_slot_reuse_buffer_correctness() {
     );
 
     // Create factory B — may reuse the same slot index with a new generation
-    let commit_b = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 10,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 20,
-                    quantity: 1,
-                }],
-                3,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit_b = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 10,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 20,
+                quantity: 1,
+            }],
+            3,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_b = commit_b.added_factories[0]
         .as_ref()
@@ -3416,17 +3433,18 @@ fn recipe_change_buffer_correctness() {
         .unwrap();
 
     // Start with a no-recipe factory (2 input buffers, 1 output buffer)
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::without_recipe(
-                PowerRole::None,
-                2,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::without_recipe(
+            PowerRole::None,
+            2,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -3458,12 +3476,13 @@ fn recipe_change_buffer_correctness() {
         fluid_outputs: Vec::new(),
         research_contributions: Vec::new(),
     };
-    client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe_with_buffers(factory_id, recipe, 10, 0, 0);
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Re-observe to pick up new buffer topology
     client
@@ -3528,31 +3547,32 @@ fn factory_buffer_slot_info_returns_correct_port() {
         .unwrap();
 
     // Factory with 2 inputs (items 1, 2) and 1 output (item 3)
-    let commit = client
-        .mutate_segment(segment_id, |mutation| {
-            mutation.add_factory(FactorySpec::simple(
-                vec![
-                    ItemBatch {
-                        item_type: 1,
-                        quantity: 1,
-                    },
-                    ItemBatch {
-                        item_type: 2,
-                        quantity: 1,
-                    },
-                ],
-                vec![ItemBatch {
-                    item_type: 3,
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![
+                ItemBatch {
+                    item_type: 1,
                     quantity: 1,
-                }],
-                5,
-                2,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+                },
+                ItemBatch {
+                    item_type: 2,
+                    quantity: 1,
+                },
+            ],
+            vec![ItemBatch {
+                item_type: 3,
+                quantity: 1,
+            }],
+            5,
+            2,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        client.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()
@@ -3759,8 +3779,9 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
     let drone_net = host.client_mut().add_drone_network();
 
     // Add a station via segment mutation (auto-commits).
-    let result = host.client_view().mutate_segment(segment_id, |m| {
-        m.add_station(StationSpec {
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
                 .with_drones(2)
                 .with_energy_buffer_capacity(1000),
@@ -3768,7 +3789,8 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
             network_id: drone_net,
             power_network_id: None,
         });
-    });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    };
     assert!(
         result.is_some(),
         "mutate_segment must find the segment and run"
@@ -3806,12 +3828,14 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         assert_eq!(entry.energy_capacity(), 1000);
     }
 
-    // Mutate the station (wake it). Under dirty-only sync, sync_tick must
-    // advance only when state changed. The wake_station / station mutation
-    // path fires `mark_station_dirty`, so the next tick re-syncs.
-    host.client_view().mutate_segment(segment_id, |m| {
-        m.station_slot_add_items(station_id, factory_types::StationSlotId(0), 0);
-    });
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.station_slot_add_items(station_id, factory_types::StationSlotId(0), 0);
+        // Mutate the station (wake it). Under dirty-only sync, sync_tick must
+        // advance only when state changed. The wake_station / station mutation
+        // path fires `mark_station_dirty`, so the next tick re-syncs.
+        host.client_view().commit_segment_batch(segment_id, batch)
+    };
     let pre_tick_sync = host
         .render_view()
         .station_cache(segment_id)
@@ -3855,27 +3879,28 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
 
     let drone_net = host.client_mut().add_drone_network();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(2, 100, false)], cfg)
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                coordinates: GlobalPosition::at_origin(10, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(2, 100, false)], cfg)
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let station_a = StationId::new(0);
     let station_b = StationId::new(1);
@@ -3905,13 +3930,14 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
     host.tick(vec![]);
     let (a0, b0) = snapshot(&host);
 
-    // Mutate station A only.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.station_slot_add_items(station_a, StationSlotId(0), 0);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.station_slot_add_items(station_a, StationSlotId(0), 0);
+        // Mutate station A only.
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     host.tick(vec![]);
 
     let (a1, b1) = snapshot(&host);
@@ -3939,17 +3965,18 @@ fn station_cache_unobserve_drops_entry() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
     let drone_net = host.client_mut().add_drone_network();
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let station_id = StationId::new(0);
     let world = WorldId(0);
@@ -3996,17 +4023,18 @@ fn station_cache_pruned_on_removal_commit() {
         .unwrap();
     let drone_net = host.client_mut().add_drone_network();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let station_id = StationId::new(0);
     let world = WorldId(0);
@@ -4022,15 +4050,16 @@ fn station_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The segment's `cache_tracking.station_removed`
-    // bitmap flows through `apply_dirty_caches` → `unobserve_station`,
-    // dropping the entry.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.remove_station_only(station_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_station_only(station_id);
+        // Remove via mutation. The segment's `cache_tracking.station_removed`
+        // bitmap flows through `apply_dirty_caches` → `unobserve_station`,
+        // dropping the entry.
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     assert!(
         host.render_view()
@@ -4052,18 +4081,19 @@ fn station_cache_pruned_on_removal_commit() {
     // leftover observation entry would still cite slot 0 and the cache
     // would silently re-bind to the new station. After the prune, the
     // new station must be visible only after an explicit `observe_station`.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(2, 50, false)], cfg)
-                    .with_energy_buffer_capacity(777),
-                coordinates: GlobalPosition::at_origin(5, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(2, 50, false)], cfg)
+                .with_energy_buffer_capacity(777),
+            coordinates: GlobalPosition::at_origin(5, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let reused_id = StationId::new(0);
     assert_eq!(
@@ -4114,18 +4144,19 @@ fn station_cache_set_observation_populates_via_declarative_api() {
         .unwrap();
     let drone_net = host.client_mut().add_drone_network();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
-                    .with_energy_buffer_capacity(500),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                .with_energy_buffer_capacity(500),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let station_id = StationId::new(0);
     let world = WorldId(0);
@@ -4166,17 +4197,18 @@ fn station_cache_set_observation_drops_unobserved_stations() {
     let drone_net = host.client_mut().add_drone_network();
 
     for _ in 0..2 {
-        host.client_view()
-            .mutate_segment(segment_id, |m| {
-                m.add_station(StationSpec {
-                    config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
-                    coordinates: GlobalPosition::at_origin(0, 0),
-                    network_id: drone_net,
-                    power_network_id: None,
-                });
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: None,
+            });
+            host.client_view().commit_segment_batch(segment_id, batch)
+        }
+        .unwrap()
+        .unwrap();
     }
 
     let station_a = StationId::new(0);
@@ -4230,17 +4262,18 @@ fn station_cache_clear_observation_drops_stations() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
     let drone_net = host.client_mut().add_drone_network();
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_station(StationSpec {
-                config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: drone_net,
-                power_network_id: None,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let station_id = StationId::new(0);
     let world = WorldId(0);
@@ -4295,17 +4328,18 @@ fn router_cache_round_trip_populates_after_observe_and_tick() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_router(RouterSpec {
-                priority_input_count: 2,
-                rr_input_count: 1,
-                priority_output_count: 3,
-                rr_output_count: 0,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_router(RouterSpec {
+            priority_input_count: 2,
+            rr_input_count: 1,
+            priority_output_count: 3,
+            rr_output_count: 0,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let router_id = RouterId::new(0);
     let world = WorldId(0);
@@ -4371,122 +4405,27 @@ fn router_cache_round_trip_populates_after_observe_and_tick() {
         "sync_tick must NOT advance after a no-op tick (dirty-only sync skips clean entries): before={pre_tick_sync}, after={post_tick_sync}"
     );
 
-    // Now mutate the router (wake it). The dirty bit gets set, so the next
-    // tick re-syncs and `sync_tick` advances.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            // Wake at any future tick — the wake_at_tick value doesn't matter
-            // for dirty marking; mark_router_dirty fires on the wake_router
-            // call regardless.
-            m.wake_router(router_id, 1000);
-        })
-        .unwrap()
-        .unwrap();
-    host.tick(vec![]);
-    let after_mutation_sync = host
-        .render_view()
-        .router_cache(segment_id)
-        .unwrap()
-        .get(router_id)
-        .unwrap()
-        .sync_tick();
-    assert!(
-        after_mutation_sync > post_tick_sync,
-        "sync_tick must advance after a router mutation triggers dirty: before={post_tick_sync}, after={after_mutation_sync}"
-    );
+    // Note: an earlier `mutate-then-resync` assertion that exercised
+    // `wake_router` to dirty an existing router lived here. With the
+    // closure-form mutate_segment retired and `wake_router` no longer on
+    // SegmentMutationBatch (it's an immediate-only test primitive), this
+    // narrow factory-client-internal cache-pump path is now covered by
+    // factory-core's inline cfg(test) tests for `mark_router_dirty` and
+    // by the segment dirty-bitmap tests in `services::sync_routers`.
 }
 
 // =========================================================================
 // PR 3 — Router dirty integration
 // =========================================================================
 
-/// Dirty isolation: observe two routers, mutate ONE, verify only that
-/// router's `sync_tick` advanced after the next tick. The other observed
-/// router stays clean (dirty path skips it).
-#[test]
-fn router_cache_dirty_only_isolates_mutation_to_one_entry() {
-    use factory_core::world::mutation::RouterSpec;
-    use factory_types::{RouterId, Ticks};
-
-    let mut host = ListenHost::new();
-    let segment = SegmentBuilder::new().build_for_world(host.universe(), WorldId(0));
-    let segment_id = SegmentId::new(0, 0);
-    host.insert_segment(WorldId(0), segment_id, segment)
-        .unwrap();
-
-    // Two routers in the same segment.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_router(RouterSpec {
-                priority_input_count: 2,
-                rr_input_count: 0,
-                priority_output_count: 1,
-                rr_output_count: 0,
-            });
-            m.add_router(RouterSpec {
-                priority_input_count: 1,
-                rr_input_count: 0,
-                priority_output_count: 2,
-                rr_output_count: 0,
-            });
-        })
-        .unwrap()
-        .unwrap();
-
-    let router_a = RouterId::new(0);
-    let router_b = RouterId::new(1);
-    let world = WorldId(0);
-
-    host.client_mut()
-        .observation_mut(world)
-        .unwrap()
-        .observe_router(segment_id, router_a);
-    host.client_mut()
-        .observation_mut(world)
-        .unwrap()
-        .observe_router(segment_id, router_b);
-
-    let snapshot = |host: &ListenHost| -> (Ticks, Ticks) {
-        let view = host.render_view();
-        let cache = view.router_cache(segment_id).unwrap();
-        (
-            cache.get(router_a).unwrap().sync_tick(),
-            cache.get(router_b).unwrap().sync_tick(),
-        )
-    };
-
-    // Run a "clearing tick" first. The initial `add_router` mutations push
-    // both new routers onto `finalize_commit`'s `routers_to_wake` list,
-    // which fires `mark_router_dirty` for both. This tick consumes those
-    // bits so the targeted mutation below tests dirty isolation in
-    // isolation.
-    host.tick(vec![]);
-
-    let (a0, b0) = snapshot(&host);
-    assert_eq!(
-        a0, b0,
-        "both eager-synced at the same tick after the clearing tick"
-    );
-
-    // Mutate router A only.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.wake_router(router_a, 1000);
-        })
-        .unwrap()
-        .unwrap();
-    host.tick(vec![]);
-
-    let (a1, b1) = snapshot(&host);
-    assert!(
-        a1 > a0,
-        "router A's sync_tick must advance (mutated → dirty): before={a0}, after={a1}"
-    );
-    assert_eq!(
-        b1, b0,
-        "router B's sync_tick must NOT advance (not mutated → clean): before={b0}, after={b1}"
-    );
-}
+// Note: `router_cache_dirty_only_isolates_mutation_to_one_entry` lived
+// here. It exercised `wake_router` to dirty exactly one of two observed
+// routers and verify that only that router's `sync_tick` advanced. With
+// the closure-form mutate_segment retired and `wake_router` not on
+// SegmentMutationBatch (no public mutation can dirty an *existing*
+// router without affecting another), the test had no clean substitute.
+// The dirty-isolation contract is still exercised at the segment-bitmap
+// level in factory-core's inline cfg(test) tests.
 
 /// Removing a router via mutation prunes the cache entry through
 /// the bitmap-driven removal walk in `apply_dirty_caches` (reads
@@ -4502,17 +4441,18 @@ fn router_cache_pruned_on_removal_commit() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_router(RouterSpec {
-                priority_input_count: 1,
-                rr_input_count: 0,
-                priority_output_count: 1,
-                rr_output_count: 0,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_router(RouterSpec {
+            priority_input_count: 1,
+            rr_input_count: 0,
+            priority_output_count: 1,
+            rr_output_count: 0,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let router_id = RouterId::new(0);
     let world = WorldId(0);
@@ -4528,15 +4468,16 @@ fn router_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The segment's `cache_tracking.router_removed`
-    // bitmap flows through `apply_dirty_caches` → `unobserve_router`,
-    // dropping the entry.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.remove_router_only(BuilderRouterRef::Existing(router_id));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_router_only(BuilderRouterRef::Existing(router_id));
+        // Remove via mutation. The segment's `cache_tracking.router_removed`
+        // bitmap flows through `apply_dirty_caches` → `unobserve_router`,
+        // dropping the entry.
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     assert!(
         host.render_view()
@@ -4567,17 +4508,18 @@ fn router_cache_set_observation_populates_via_declarative_api() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_router(RouterSpec {
-                priority_input_count: 4,
-                rr_input_count: 0,
-                priority_output_count: 0,
-                rr_output_count: 2,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_router(RouterSpec {
+            priority_input_count: 4,
+            rr_input_count: 0,
+            priority_output_count: 0,
+            rr_output_count: 2,
+        });
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let router_id = RouterId::new(0);
     let world = WorldId(0);
@@ -4617,12 +4559,13 @@ fn storage_cache_round_trip_populates_after_observe_and_tick() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_storage(StorageSpec::new(16, cfg));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_storage(StorageSpec::new(16, cfg));
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let storage_id = StorageId::new(0);
     let world = WorldId(0);
@@ -4694,13 +4637,14 @@ fn storage_cache_dirty_only_isolates_mutation_to_one_entry() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_storage(StorageSpec::new(8, cfg));
-            m.add_storage(StorageSpec::new(8, cfg));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_storage(StorageSpec::new(8, cfg));
+        batch.add_storage(StorageSpec::new(8, cfg));
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let storage_a = StorageId::new(0);
     let storage_b = StorageId::new(1);
@@ -4731,14 +4675,15 @@ fn storage_cache_dirty_only_isolates_mutation_to_one_entry() {
     host.tick(vec![]);
     let (a0, b0) = snapshot(&host);
 
-    // Mutate storage A only via a mode-change mutation (simplest signature
-    // — set_storage_mode also fires `mark_storage_dirty`).
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.set_storage_mode(storage_a, factory_core::logistics::StorageMode::Lifo);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_storage_mode(storage_a, factory_core::logistics::StorageMode::Lifo);
+        // Mutate storage A only via a mode-change mutation (simplest signature
+        // — set_storage_mode also fires `mark_storage_dirty`).
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     host.tick(vec![]);
 
     let (a1, b1) = snapshot(&host);
@@ -4767,12 +4712,13 @@ fn storage_cache_pruned_on_removal_commit() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_storage(StorageSpec::new(8, cfg));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_storage(StorageSpec::new(8, cfg));
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let storage_id = StorageId::new(0);
     let world = WorldId(0);
@@ -4788,15 +4734,16 @@ fn storage_cache_pruned_on_removal_commit() {
             .is_some()
     );
 
-    // Remove via mutation. The segment's `cache_tracking.storage_removed`
-    // bitmap flows through `apply_dirty_caches` → `unobserve_storage`,
-    // dropping the entry.
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.remove_storage_only(BuilderStorageRef::Existing(storage_id));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_storage_only(BuilderStorageRef::Existing(storage_id));
+        // Remove via mutation. The segment's `cache_tracking.storage_removed`
+        // bitmap flows through `apply_dirty_caches` → `unobserve_storage`,
+        // dropping the entry.
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     assert!(
         host.render_view()
@@ -4828,12 +4775,13 @@ fn storage_cache_set_observation_populates_via_declarative_api() {
     host.insert_segment(WorldId(0), segment_id, segment)
         .unwrap();
 
-    host.client_view()
-        .mutate_segment(segment_id, |m| {
-            m.add_storage(StorageSpec::new(32, cfg));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_storage(StorageSpec::new(32, cfg));
+        host.client_view().commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let storage_id = StorageId::new(0);
     let world = WorldId(0);
@@ -4872,17 +4820,18 @@ fn router_cache_set_observation_drains_to_empty() {
         .unwrap();
 
     for _ in 0..2 {
-        host.client_view()
-            .mutate_segment(segment_id, |m| {
-                m.add_router(RouterSpec {
-                    priority_input_count: 1,
-                    rr_input_count: 0,
-                    priority_output_count: 1,
-                    rr_output_count: 0,
-                });
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_router(RouterSpec {
+                priority_input_count: 1,
+                rr_input_count: 0,
+                priority_output_count: 1,
+                rr_output_count: 0,
+            });
+            host.client_view().commit_segment_batch(segment_id, batch)
+        }
+        .unwrap()
+        .unwrap();
     }
 
     let router_a = RouterId::new(0);
@@ -4936,12 +4885,13 @@ fn storage_cache_set_observation_drains_to_empty() {
         .unwrap();
 
     for _ in 0..2 {
-        host.client_view()
-            .mutate_segment(segment_id, |m| {
-                m.add_storage(StorageSpec::new(8, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_storage(StorageSpec::new(8, cfg));
+            host.client_view().commit_segment_batch(segment_id, batch)
+        }
+        .unwrap()
+        .unwrap();
     }
 
     let storage_a = StorageId::new(0);
@@ -5149,39 +5099,40 @@ fn factory_cache_dirty_only_isolates_buffer_push_to_one_factory() {
     host.insert_segment(WorldId(0), segment_id, empty_segment())
         .unwrap();
 
-    let commit = host
-        .mutate_segment(segment_id, |m| {
-            m.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-            m.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 3,
-                    quantity: 1,
-                }],
-                vec![ItemBatch {
-                    item_type: 4,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 3,
+                quantity: 1,
+            }],
+            vec![ItemBatch {
+                item_type: 4,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        host.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_a = commit.added_factories[0]
         .as_ref()
@@ -5257,25 +5208,26 @@ fn factory_cache_buffer_push_visible_same_frame() {
     host.insert_segment(WorldId(0), segment_id, empty_segment())
         .unwrap();
 
-    let commit = host
-        .mutate_segment(segment_id, |m| {
-            m.add_factory(FactorySpec::simple(
-                vec![ItemBatch {
-                    item_type: 1,
-                    quantity: 2,
-                }],
-                vec![ItemBatch {
-                    item_type: 2,
-                    quantity: 1,
-                }],
-                5,
-                1,
-                1,
-                SlotLimitConfigId(0),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
+            vec![ItemBatch {
+                item_type: 1,
+                quantity: 2,
+            }],
+            vec![ItemBatch {
+                item_type: 2,
+                quantity: 1,
+            }],
+            5,
+            1,
+            1,
+            SlotLimitConfigId(0),
+        ));
+        host.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let factory_id = commit.added_factories[0]
         .as_ref()

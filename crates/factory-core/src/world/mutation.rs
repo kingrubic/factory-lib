@@ -9639,17 +9639,18 @@ mod tests {
             "storage should be empty while belt is dangling"
         );
 
-        // Now connect the belt to storage
-        universe
-            .mutate_segment(segment_id, |mutation| {
-                mutation.connect_dangling_end(
-                    belt_id,
-                    BeltEnd::Front,
-                    BuilderConnectionTarget::storage(storage_id, 0),
-                );
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.connect_dangling_end(
+                belt_id,
+                BeltEnd::Front,
+                BuilderConnectionTarget::storage(storage_id, 0),
+            );
+            // Now connect the belt to storage
+            universe.commit_segment_batch(segment_id, batch)
+        }
+        .unwrap()
+        .unwrap();
 
         // Run for longer - items should now flow through
         for _ in 0..200 {

@@ -53,7 +53,7 @@ use factory_types::{
     TransportMode, WorldCoords, WorldId,
 };
 
-use super::mutation::{CommitFailures, CommitResult, SegmentMutation};
+use super::mutation::{CommitFailures, CommitResult};
 use super::orchestrator::{AddSegmentError, InsertError, Universe, World};
 use super::segment::Segment;
 use crate::drone::StationInfo;
@@ -709,25 +709,8 @@ impl<'a> WorldMut<'a> {
         self.universe.remove_segment(segment)
     }
 
-    #[allow(clippy::result_large_err)]
-    pub fn mutate_segment<F>(
-        &mut self,
-        segment: SegmentId,
-        f: F,
-    ) -> Option<Result<CommitResult, CommitFailures>>
-    where
-        F: FnOnce(&mut SegmentMutation<'_>),
-    {
-        if !self.contains_segment(segment) {
-            return None;
-        }
-        self.universe.mutate_segment(segment, f)
-    }
-
-    /// Imperative-form sibling of [`Self::mutate_segment`]: applies an
-    /// owned [`SegmentMutationBatch`] built outside any segment lock.
-    /// Returns `None` if the segment is not in this world (same
-    /// cross-world guard as `mutate_segment`).
+    /// Applies an owned [`SegmentMutationBatch`] built outside any
+    /// segment lock. Returns `None` if the segment is not in this world.
     ///
     /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
     #[allow(clippy::result_large_err)]

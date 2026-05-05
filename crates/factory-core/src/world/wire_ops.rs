@@ -1379,6 +1379,7 @@ mod cascade_remap_tests {
     use super::*;
     use crate::world::mutation::{
         BeltEnd, BeltEndpointRef, BeltIdRef, FluidTankIdRef, PendingBeltId, PendingFluidTankId,
+        SegmentMutationBatch,
     };
     use factory_types::FluidVolume;
 
@@ -2033,29 +2034,32 @@ mod cascade_remap_tests {
             .unwrap();
 
         // Add, remove, re-add the factory so the slot generation bumps 0 → 1.
-        let factory_id = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_factory(fluid_spec.clone());
-            })
-            .unwrap()
-            .unwrap()
-            .added_factories[0]
+        let factory_id = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_factory(fluid_spec.clone());
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap()
+        .added_factories[0]
             .as_ref()
             .map(|(id, _)| *id)
             .expect("first add populated added_factories");
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_factory(factory_id);
-            })
-            .unwrap()
-            .unwrap();
-        let reused_id = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_factory(fluid_spec.clone());
-            })
-            .unwrap()
-            .unwrap()
-            .added_factories[0]
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_factory(factory_id);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
+        let reused_id = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_factory(fluid_spec.clone());
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap()
+        .added_factories[0]
             .as_ref()
             .map(|(id, _)| *id)
             .expect("reused slot populated added_factories");
@@ -2129,24 +2133,26 @@ mod cascade_remap_tests {
             )
             .unwrap();
 
-        let added = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, initial));
-            })
-            .unwrap()
-            .unwrap();
+        let added = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, initial));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
 
         let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
             storage: StorageIdRef::existing(storage_id, gen_),
             config_id: upgraded,
         }];
-        universe
-            .mutate_segment(seg_id, |m| {
-                apply_ops_to_mutation(m, &ops);
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         assert_eq!(
             universe
                 .storage_slot_limit_config_id(factory_types::StorageRef::new(seg_id, storage_id)),
@@ -2173,27 +2179,30 @@ mod cascade_remap_tests {
             )
             .unwrap();
 
-        let storage_id = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, cfg));
-            })
-            .unwrap()
-            .unwrap()
-            .added_storages[0]
+        let storage_id = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap()
+        .added_storages[0]
             .unwrap()
             .0;
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_storage(storage_id);
-            })
-            .unwrap()
-            .unwrap();
-        let _reused = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_storage(storage_id);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
+        let _reused = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
 
         let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
             storage: StorageIdRef::existing(storage_id, 0), // stale gen
@@ -2241,12 +2250,13 @@ mod cascade_remap_tests {
                 SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
-        let added = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        let added = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
         // Seed with 50 of ITEM_X via a separate queued push; PR4
         // dropped the immediate Universe::storage_push_stacks shim.
@@ -2265,12 +2275,13 @@ mod cascade_remap_tests {
             max_stacks: 2,
             stack_size: 10,
         }];
-        let commit = universe
-            .mutate_segment(seg_id, |m| {
-                apply_ops_to_mutation(m, &ops);
-            })
-            .unwrap()
-            .unwrap();
+        let commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
 
         // op_results slot 0 carries the pulled stacks.
         match &commit.op_results[0] {
@@ -2312,27 +2323,30 @@ mod cascade_remap_tests {
             )
             .unwrap();
 
-        let storage_id = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, cfg));
-            })
-            .unwrap()
-            .unwrap()
-            .added_storages[0]
+        let storage_id = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap()
+        .added_storages[0]
             .unwrap()
             .0;
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_storage(storage_id);
-            })
-            .unwrap()
-            .unwrap();
-        let _reused = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(100, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_storage(storage_id);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
+        let _reused = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(100, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
 
         let ops = vec![MutationOp::StoragePull {
             storage: StorageIdRef::existing(storage_id, 0), // stale gen
@@ -2390,12 +2404,13 @@ mod cascade_remap_tests {
                 SegmentBuilder::new().build_for_world(&universe, world),
             )
             .unwrap();
-        let added = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(20, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        let added = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(20, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
         let storage_ref = StorageIdRef::existing(storage_id, gen_);
 
@@ -2405,10 +2420,13 @@ mod cascade_remap_tests {
             storage: storage_ref,
             stacks: vec![Stack::new(ITEM_X, 30), Stack::new(ITEM_Y, 20)],
         }];
-        let push_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &push_ops))
-            .unwrap()
-            .unwrap();
+        let push_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &push_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match &push_commit.op_results[0] {
             Some(OpResult::StoragePushStacks(leftover)) => {
                 assert!(leftover.is_empty(), "20 slots × ≥30 cap can fit 30+20");
@@ -2424,10 +2442,13 @@ mod cascade_remap_tests {
             index: 5,
             stack: Stack::new(ITEM_Y, 10),
         }];
-        let set_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &set_ops))
-            .unwrap()
-            .unwrap();
+        let set_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &set_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         assert!(matches!(
             set_commit.op_results[0],
             Some(OpResult::StorageSetSlot(None)),
@@ -2438,10 +2459,13 @@ mod cascade_remap_tests {
             storage: storage_ref,
             index: 5,
         }];
-        let take_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &take_ops))
-            .unwrap()
-            .unwrap();
+        let take_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &take_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match &take_commit.op_results[0] {
             Some(OpResult::StorageTakeSlot(Some(stack))) => {
                 assert_eq!(stack.item_type, ITEM_Y);
@@ -2459,10 +2483,13 @@ mod cascade_remap_tests {
             from: 0,
             to: 1,
         }];
-        let move_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &move_ops))
-            .unwrap()
-            .unwrap();
+        let move_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &move_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match &move_commit.op_results[0] {
             Some(OpResult::StorageMoveStack(Some(stack))) => {
                 // Swap: source ends up holding what was at to.
@@ -2479,10 +2506,13 @@ mod cascade_remap_tests {
             count: 5,
             to: 7,
         }];
-        let split_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &split_ops))
-            .unwrap()
-            .unwrap();
+        let split_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &split_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         assert!(matches!(
             split_commit.op_results[0],
             Some(OpResult::StorageSplitStack(None)),
@@ -2509,27 +2539,30 @@ mod cascade_remap_tests {
             )
             .unwrap();
         // Add → remove → re-add to bump the generation.
-        let storage_id = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(10, cfg));
-            })
-            .unwrap()
-            .unwrap()
-            .added_storages[0]
+        let storage_id = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(10, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap()
+        .added_storages[0]
             .unwrap()
             .0;
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_storage(storage_id);
-            })
-            .unwrap()
-            .unwrap();
-        let _reused = universe
-            .mutate_segment(seg_id, |m| {
-                let _ = m.add_storage(StorageSpec::new(10, cfg));
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_storage(storage_id);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
+        let _reused = {
+            let mut batch = SegmentMutationBatch::new();
+            let _ = batch.add_storage(StorageSpec::new(10, cfg));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let stale = StorageIdRef::existing(storage_id, 0);
         let cases: Vec<MutationOp> = vec![
             MutationOp::StorageSetSlot {
@@ -2614,10 +2647,13 @@ mod cascade_remap_tests {
             port: FactoryBufferPort::Input(0),
             stack: Stack::new(ITEM_X, 4),
         }];
-        let push_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &push_ops))
-            .unwrap()
-            .unwrap();
+        let push_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &push_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match push_commit.op_results[0] {
             Some(OpResult::FactoryBufferPush(leftover)) => {
                 assert_eq!(leftover, 0, "all 4 items should fit");
@@ -2631,10 +2667,13 @@ mod cascade_remap_tests {
             port: FactoryBufferPort::Input(0),
             count: 2,
         }];
-        let pull_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &pull_ops))
-            .unwrap()
-            .unwrap();
+        let pull_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &pull_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match &pull_commit.op_results[0] {
             Some(OpResult::FactoryBufferPull(Some(stack))) => {
                 assert_eq!(stack.item_type, ITEM_X);
@@ -2658,10 +2697,13 @@ mod cascade_remap_tests {
                 count: 1,
             },
         ];
-        let drain_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &drain_ops))
-            .unwrap()
-            .unwrap();
+        let drain_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &drain_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         // First pull drains the last 2; second pull sees empty.
         assert!(matches!(
             drain_commit.op_results[0],
@@ -2696,33 +2738,35 @@ mod cascade_remap_tests {
         let seg_id = universe.add_segment(world, segment).unwrap();
         // Add → remove → re-add to bump the generation.
         let factory_id = FactoryId::new(0);
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_factory(factory_id);
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_factory(factory_id);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         // Re-add via the segment mutation surface; we don't care about the new
         // factory's generation, just that the original generation 0 is stale.
-        let _reused = universe
-            .mutate_segment(seg_id, |m| {
-                m.add_factory(crate::world::mutation::FactorySpec::simple(
-                    vec![factory_types::ItemBatch {
-                        item_type: ITEM_X,
-                        quantity: 1,
-                    }],
-                    vec![factory_types::ItemBatch {
-                        item_type: ITEM_X,
-                        quantity: 1,
-                    }],
-                    5,
-                    1,
-                    1,
-                    cfg,
-                ));
-            })
-            .unwrap()
-            .unwrap();
+        let _reused = {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_factory(crate::world::mutation::FactorySpec::simple(
+                vec![factory_types::ItemBatch {
+                    item_type: ITEM_X,
+                    quantity: 1,
+                }],
+                vec![factory_types::ItemBatch {
+                    item_type: ITEM_X,
+                    quantity: 1,
+                }],
+                5,
+                1,
+                1,
+                cfg,
+            ));
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let stale = FactoryIdRef::existing(factory_id, 0);
         let cases: Vec<MutationOp> = vec![
             MutationOp::FactoryBufferPush {
@@ -2788,22 +2832,23 @@ mod cascade_remap_tests {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         let seg_id = universe.add_segment(world, segment).unwrap();
         let power_net = universe.network_for_node(power_node).unwrap();
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.add_station(StationSpec {
-                    config: StationConfig::new(
-                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                        cfg,
-                    )
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                    coordinates: GlobalPosition::at_origin(0, 0),
-                    network_id: drone_net,
-                    power_network_id: Some(power_net.local),
-                });
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                    cfg,
+                )
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: Some(power_net.local),
+            });
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let station_id = StationId::new(0);
         let station_ref = StationIdRef::existing(station_id, 0);
 
@@ -2813,10 +2858,13 @@ mod cascade_remap_tests {
             slot: StationSlotId(0),
             quantity: 25,
         }];
-        let add_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &add_ops))
-            .unwrap()
-            .unwrap();
+        let add_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &add_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match add_commit.op_results[0] {
             Some(OpResult::StationSlotAddItems(new_count)) => assert_eq!(new_count, 25),
             ref other => panic!("expected StationSlotAddItems(25), got {other:?}"),
@@ -2828,10 +2876,13 @@ mod cascade_remap_tests {
             slot: StationSlotId(0),
             quantity: 10,
         }];
-        let remove_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &remove_ops))
-            .unwrap()
-            .unwrap();
+        let remove_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &remove_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match remove_commit.op_results[0] {
             Some(OpResult::StationSlotRemoveItems(removed)) => assert_eq!(removed, 10),
             ref other => panic!("expected StationSlotRemoveItems(10), got {other:?}"),
@@ -2843,10 +2894,13 @@ mod cascade_remap_tests {
             slot: StationSlotId(0),
             quantity: 999,
         }];
-        let drain_commit = universe
-            .mutate_segment(seg_id, |m| apply_ops_to_mutation(m, &drain_ops))
-            .unwrap()
-            .unwrap();
+        let drain_commit = {
+            let mut batch = SegmentMutationBatch::new();
+            apply_ops_to_batch(&mut batch, &drain_ops);
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         match drain_commit.op_results[0] {
             Some(OpResult::StationSlotRemoveItems(removed)) => assert_eq!(removed, 15),
             ref other => panic!("expected StationSlotRemoveItems(15), got {other:?}"),
@@ -2886,46 +2940,49 @@ mod cascade_remap_tests {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
         let seg_id = universe.add_segment(world, segment).unwrap();
         let power_net = universe.network_for_node(power_node).unwrap();
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.add_station(StationSpec {
-                    config: StationConfig::new(
-                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                        cfg,
-                    )
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                    coordinates: GlobalPosition::at_origin(0, 0),
-                    network_id: drone_net,
-                    power_network_id: Some(power_net.local),
-                });
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                    cfg,
+                )
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: Some(power_net.local),
+            });
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let station_id = StationId::new(0);
-        // Remove and re-add the station to bump the generation.
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.remove_station(station_id);
-            })
-            .unwrap()
-            .unwrap();
-        universe
-            .mutate_segment(seg_id, |m| {
-                m.add_station(StationSpec {
-                    config: StationConfig::new(
-                        vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
-                        cfg,
-                    )
-                    .with_drones(2)
-                    .with_energy_buffer_capacity(1000),
-                    coordinates: GlobalPosition::at_origin(0, 0),
-                    network_id: drone_net,
-                    power_network_id: Some(power_net.local),
-                });
-            })
-            .unwrap()
-            .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_station(station_id);
+            // Remove and re-add the station to bump the generation.
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                    cfg,
+                )
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: drone_net,
+                power_network_id: Some(power_net.local),
+            });
+            universe.commit_segment_batch(seg_id, batch)
+        }
+        .unwrap()
+        .unwrap();
         let stale = StationIdRef::existing(station_id, 0);
         let cases: Vec<MutationOp> = vec![
             MutationOp::StationSlotAddItems {

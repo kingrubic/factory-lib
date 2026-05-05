@@ -381,10 +381,10 @@ fn remove_handfed_factory_returns_unconsumed_items() {
     assert_eq!(leftover, 0);
 
     // Don't run any ticks — factory hasn't started a cycle, all items are unconsumed
+    let mut batch = SegmentMutationBatch::new();
+    batch.remove_factory(FactoryId::new(0));
     let result = universe
-        .mutate_segment(segment_id, |m| {
-            m.remove_factory(FactoryId::new(0));
-        })
+        .commit_segment_batch(segment_id, batch)
         .unwrap()
         .unwrap();
 
@@ -424,10 +424,10 @@ fn remove_handfed_factory_mid_production_returns_remaining_items() {
     );
 
     // Destroy the factory
+    let mut batch = SegmentMutationBatch::new();
+    batch.remove_factory(FactoryId::new(0));
     let result = universe
-        .mutate_segment(segment_id, |m| {
-            m.remove_factory(FactoryId::new(0));
-        })
+        .commit_segment_batch(segment_id, batch)
         .unwrap()
         .unwrap();
 

@@ -29,6 +29,7 @@
 
 use factory_client::factory_core::power::PowerNodeError;
 use factory_client::factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_client::factory_core::world::mutation::SegmentMutationBatch;
 use factory_client::{NetworkedClient, ObservationMut, ObservationSet};
 use factory_types::{
     FactoryId, FactoryRef, FluidNetworkId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
@@ -182,10 +183,14 @@ fn segment_keyed_reads_reject_cross_world_segment() {
 #[test]
 fn mutate_segment_cross_world_returns_none() {
     let (mut client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
-    let result = client
-        .world_mut(world_b)
-        .unwrap()
-        .mutate_segment(seg_a, |_| {});
+    let result = {
+        let batch = SegmentMutationBatch::new();
+
+        client
+            .world_mut(world_b)
+            .unwrap()
+            .commit_segment_batch(seg_a, batch)
+    };
     assert!(
         result.is_none(),
         "cross-world mutate_segment must return None"
@@ -255,10 +260,14 @@ fn standalone_world_facade_roundtrip() {
         .unwrap();
 
     // mutate_segment with a no-op closure exercises the facade's commit path.
-    let result = client
-        .world_mut(world)
-        .unwrap()
-        .mutate_segment(seg_id, |_| {});
+    let result = {
+        let batch = SegmentMutationBatch::new();
+
+        client
+            .world_mut(world)
+            .unwrap()
+            .commit_segment_batch(seg_id, batch)
+    };
     assert!(
         matches!(result, Some(Ok(_))),
         "no-op mutation should commit"
@@ -770,20 +779,20 @@ fn set_observation_skips_cross_world_refs() {
 /// no cache slot was materialized at all.)
 #[test]
 fn set_observation_skips_cross_world_router_refs() {
-    use factory_client::factory_core::world::mutation::RouterSpec;
+    use factory_client::factory_core::world::mutation::{RouterSpec, SegmentMutationBatch};
     let (mut client, world_a, world_b, seg_a, _seg_b) = two_world_client();
 
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_router(RouterSpec {
+        priority_input_count: 1,
+        rr_input_count: 0,
+        priority_output_count: 1,
+        rr_output_count: 0,
+    });
     client
         .world_mut(world_a)
         .unwrap()
-        .mutate_segment(seg_a, |m| {
-            m.add_router(RouterSpec {
-                priority_input_count: 1,
-                rr_input_count: 0,
-                priority_output_count: 1,
-                rr_output_count: 0,
-            });
-        })
+        .commit_segment_batch(seg_a, batch)
         .unwrap()
         .unwrap();
 
@@ -809,16 +818,16 @@ fn set_observation_skips_cross_world_router_refs() {
 #[test]
 fn set_observation_skips_cross_world_storage_refs() {
     use factory_client::SlotLimitConfig;
-    use factory_client::factory_core::world::mutation::StorageSpec;
+    use factory_client::factory_core::world::mutation::{SegmentMutationBatch, StorageSpec};
     let (mut client, world_a, world_b, seg_a, _seg_b) = two_world_client();
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
 
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_storage(StorageSpec::new(8, cfg));
     client
         .world_mut(world_a)
         .unwrap()
-        .mutate_segment(seg_a, |m| {
-            m.add_storage(StorageSpec::new(8, cfg));
-        })
+        .commit_segment_batch(seg_a, batch)
         .unwrap()
         .unwrap();
 
@@ -1593,6 +1602,7 @@ fn clear_observation_drops_fluid_tanks() {
 fn removed_belt_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
     use factory_client::SlotLimitConfig;
     use factory_client::factory_core::utils::builders::EdgeSpec;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE};
 
     let mut client = NetworkedClient::new_standalone();
@@ -1621,8 +1631,10 @@ fn removed_belt_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
     client
         .world_mut(world)
         .unwrap()
-        .mutate_segment(seg_id, |m| {
-            m.remove_belt(belt_id);
+        .commit_segment_batch(seg_id, {
+            let mut batch = SegmentMutationBatch::new();
+            batch.remove_belt(belt_id);
+            batch
         })
         .unwrap()
         .unwrap();

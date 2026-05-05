@@ -250,6 +250,7 @@ fn factory_wakes_when_power_becomes_available() {
 
 #[test]
 fn mutate_segment_adds_factory() {
+    use factory_core::world::mutation::SegmentMutationBatch;
     let mut universe = Universe::new();
     let world = universe.add_world(factory_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build();
@@ -269,8 +270,9 @@ fn mutate_segment_adds_factory() {
 
     // Add a factory via mutation API (source factory: no inputs, produces
     // item_type 1, quantity 2, ticks_per_cycle = 7).
-    let result = universe.mutate_segment(segment, |mutation| {
-        mutation.add_factory(FactorySpec::simple(
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_factory(FactorySpec::simple(
             vec![],
             vec![ItemBatch {
                 item_type: 1,
@@ -281,7 +283,8 @@ fn mutate_segment_adds_factory() {
             1,
             SlotLimitConfigId(0),
         ));
-    });
+        universe.commit_segment_batch(segment, batch)
+    };
 
     let commit = result
         .expect("segment ID should resolve")
@@ -326,10 +329,15 @@ fn mutate_segment_adds_factory() {
 
 #[test]
 fn mutate_segment_invalid_id_returns_none() {
+    use factory_core::world::mutation::SegmentMutationBatch;
     let mut universe = Universe::new();
     let _world = universe.add_world(factory_types::WorldCoords::default());
     // Try to mutate a non-existent segment
-    let result = universe.mutate_segment(SegmentId::new(999, 0), |_mutation| {});
+    let result = {
+        let batch = SegmentMutationBatch::new();
+
+        universe.commit_segment_batch(SegmentId::new(999, 0), batch)
+    };
 
     assert!(result.is_none());
 }

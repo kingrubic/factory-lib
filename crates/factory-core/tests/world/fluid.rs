@@ -15,6 +15,7 @@ use factory_core::fluid::FluidNetworkError;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::{Recipe, RecipeChangeError};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{MutationError, RecipeChangeInfo, Universe};
 use factory_types::{FactoryId, FactoryRef, FluidBatch, FluidType, ItemBatch, ItemType, SegmentId};
@@ -370,13 +371,14 @@ fn remove_online_fluid_factory_decrements_rates() {
         "Should have consumption from 2 factories"
     );
 
-    // Remove factory 0.
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(FactoryId::new(0));
+        // Remove factory 0.
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run a tick to process the offline report.
     universe.run();
@@ -1805,12 +1807,13 @@ fn recipe_change_swaps_fluid_type() {
         research_contributions: vec![],
     };
 
-    let result = universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, new_recipe, tpc, 500, 0);
-        })
-        .unwrap()
-        .unwrap();
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe_with_buffers(factory_id, new_recipe, tpc, 500, 0);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Check that recipe change info contains displaced fluid (if any was in buffer).
     let has_set_info = result
@@ -1904,19 +1907,21 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         research_contributions: vec![],
     };
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe_with_buffers(factory_id, recipe_with_fluid, 10, 500, 0);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe_with_buffers(factory_id, recipe_with_fluid, 10, 500, 0);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Now try to shrink fluid consumers to 0 while the active recipe requires 1.
-    let result = universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.resize_fluid_buffers(factory_id, 0, 0, 0, 0);
-        })
-        .unwrap();
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.resize_fluid_buffers(factory_id, 0, 0, 0, 0);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap();
 
     let cf = result.expect_err("expected resize to fail with RecipeOperationFailed");
     assert!(
@@ -2360,13 +2365,14 @@ fn factory_removal_with_active_fluid_threshold() {
         universe.run();
     }
 
-    // Remove the factory while it likely has an active threshold.
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(FactoryId::new(0));
+        // Remove the factory while it likely has an active threshold.
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run many more ticks — should not panic from stale threshold wakes.
     // The main assertion is that no panic occurs during these ticks.

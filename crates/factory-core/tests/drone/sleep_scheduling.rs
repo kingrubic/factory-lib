@@ -6,7 +6,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, StationSpec,
+    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_types::{
     DroneNetworkId, FactoryId, GlobalPosition, ItemType, PowerNetworkRef, PowerNodeRef,
@@ -234,12 +234,13 @@ fn reserved_incoming_prevents_double_dispatch() {
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
 
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -258,12 +259,13 @@ fn reserved_incoming_prevents_double_dispatch() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            m.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_b)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_b)));
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run ticks and check invariants at each step
     for tick in 0..200 {
@@ -304,30 +306,31 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add demand station (capacity=100, min_batch=50) → belt → storage
-    let result = universe
-        .mutate_segment(segment_id, |m| {
-            let station = m.add_station(StationSpec {
-                config: StationConfig::new(
-                    vec![StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
-                    SlotLimitConfigId(0),
-                )
-                .with_drones(2)
-                .with_energy_buffer_capacity(10_000)
-                .with_charge_rate(1000),
-                coordinates: GlobalPosition::at_origin(0, 0),
-                network_id: DroneNetworkId(0),
-                power_network_id: None,
-            });
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(2)
+            .with_energy_buffer_capacity(10_000)
+            .with_charge_rate(1000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: None,
+        });
 
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0)),
-                belt_length: 1280,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::storage(StorageId::new(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let local_id = result
         .added_stations
@@ -413,12 +416,13 @@ fn cargo_delivery_clears_reservation() {
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
 
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -437,12 +441,13 @@ fn cargo_delivery_clears_reservation() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            m.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run until a reservation is set
     let mut reservation_was_set = false;
@@ -505,12 +510,13 @@ fn items_never_exceed_capacity_stress() {
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
 
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 500, 4, Some(power_net_a)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 500, 4, Some(power_net_a)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -529,12 +535,13 @@ fn items_never_exceed_capacity_stress() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            m.add_station(demand_station_spec(ITEM_A, 20, 1, 4, Some(power_net_b)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(demand_station_spec(ITEM_A, 20, 1, 4, Some(power_net_b)));
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     for tick in 0..500 {
         universe.run();
@@ -570,12 +577,13 @@ fn stale_reservation_timeout_cleanup() {
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
 
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let supply_ref = StationRef {
         segment: seg_a_id,
@@ -594,12 +602,13 @@ fn stale_reservation_timeout_cleanup() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            m.add_station(demand_station_spec(ITEM_A, 50, 1, 2, Some(power_net_b)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(demand_station_spec(ITEM_A, 50, 1, 2, Some(power_net_b)));
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run until a reservation is set
     let mut reservation_seen = false;
@@ -658,12 +667,13 @@ fn multi_slot_station_independent_reservations() {
         .storage(1000, cfg)
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     super::super::common::station_slot_add_items_via_queue(
         &mut universe,
         StationRef {
@@ -679,12 +689,13 @@ fn multi_slot_station_independent_reservations() {
         .storage(1000, cfg)
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            m.add_station(supply_station_spec(ITEM_B, 200, 4, Some(power_net_b)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_B, 200, 4, Some(power_net_b)));
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     super::super::common::station_slot_add_items_via_queue(
         &mut universe,
         StationRef {
@@ -700,12 +711,13 @@ fn multi_slot_station_independent_reservations() {
         .storage(1000, cfg)
         .build_for_world(&universe, world);
     let seg_c_id = universe.add_segment(world, segment_c).unwrap();
-    universe
-        .mutate_segment(seg_c_id, |m| {
-            m.add_station(supply_station_spec(ITEM_C, 200, 4, Some(power_net_c)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_C, 200, 4, Some(power_net_c)));
+        universe.commit_segment_batch(seg_c_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     super::super::common::station_slot_add_items_via_queue(
         &mut universe,
         StationRef {
@@ -722,16 +734,17 @@ fn multi_slot_station_independent_reservations() {
         .storage(1000, cfg)
         .build_for_world(&universe, world);
     let seg_d_id = universe.add_segment(world, segment_d).unwrap();
-    universe
-        .mutate_segment(seg_d_id, |m| {
-            m.add_station(multi_slot_demand_station_spec(
-                vec![(ITEM_A, 30, 1), (ITEM_B, 30, 1), (ITEM_C, 30, 1)],
-                4,
-                Some(power_net_d),
-            ));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(multi_slot_demand_station_spec(
+            vec![(ITEM_A, 30, 1), (ITEM_B, 30, 1), (ITEM_C, 30, 1)],
+            4,
+            Some(power_net_d),
+        ));
+        universe.commit_segment_batch(seg_d_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run and verify each slot's invariants independently
     for tick in 0..300 {
@@ -780,12 +793,13 @@ fn full_to_not_full_resumes_demand() {
         .storage(1000, cfg)
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            m.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net)));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net)));
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
     super::super::common::station_slot_add_items_via_queue(
         &mut universe,
         StationRef {
@@ -802,19 +816,20 @@ fn full_to_not_full_resumes_demand() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    let result = universe
-        .mutate_segment(seg_b_id, |m| {
-            let station = m.add_station(demand_station_spec(ITEM_A, 30, 1, 4, Some(power_net_b)));
+    let result = {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(demand_station_spec(ITEM_A, 30, 1, 4, Some(power_net_b)));
 
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0)),
-                belt_length: 1280,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::storage(StorageId::new(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     let demand_local_id = result
         .added_stations
@@ -900,18 +915,19 @@ fn high_throughput_sustained_flow() {
         .build_for_world(&universe, world);
     let seg_a_id = universe.add_segment(world, segment_a).unwrap();
 
-    universe
-        .mutate_segment(seg_a_id, |m| {
-            let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_a)));
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                belt_length: 1280,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_a)));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
+            to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        universe.commit_segment_batch(seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Segment B: second source factory → belt → supply station
     let segment_b = SegmentBuilder::new()
@@ -919,18 +935,19 @@ fn high_throughput_sustained_flow() {
         .build_for_world(&universe, world);
     let seg_b_id = universe.add_segment(world, segment_b).unwrap();
 
-    universe
-        .mutate_segment(seg_b_id, |m| {
-            let station = m.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_b)));
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
-                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                belt_length: 1280,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(supply_station_spec(ITEM_A, 100, 4, Some(power_net_b)));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::Connected(ConnectionTarget::factory(FactoryId::new(0), 0)),
+            to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        universe.commit_segment_batch(seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Segment C: demand station → belt → storage (acts as a sink)
     let segment_c = SegmentBuilder::new()
@@ -938,18 +955,19 @@ fn high_throughput_sustained_flow() {
         .build_for_world(&universe, world);
     let seg_c_id = universe.add_segment(world, segment_c).unwrap();
 
-    universe
-        .mutate_segment(seg_c_id, |m| {
-            let station = m.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_c)));
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(StorageId::new(0)),
-                belt_length: 1280,
-                belt_speed: 128,
-            });
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_c)));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::storage(StorageId::new(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        universe.commit_segment_batch(seg_c_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run for 300+ ticks
     for tick in 0..400 {

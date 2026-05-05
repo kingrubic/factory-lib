@@ -22,9 +22,7 @@ use factory_core::fluid::{
     FluidNetworkError, FluidNodeError, FluidNodeRemovalResult, PassiveFluidSourceError,
 };
 use factory_core::production::{BufferSlotInfo, FactoryBufferPort};
-use factory_core::world::mutation::{
-    CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
-};
+use factory_core::world::mutation::{CommitFailures, CommitResult, SegmentMutationBatch};
 use factory_core::world::segment::Segment;
 use factory_core::world::{AddSegmentError, Universe, WorldMut, WorldRef};
 use factory_types::{
@@ -273,30 +271,11 @@ impl<'a> ClientWorldMut<'a> {
         removed
     }
 
-    /// Applies `f` inside a segment mutation, then applies the resulting
-    /// commit's cache-invalidation effects.
-    ///
-    /// Returns `None` if the segment does not belong to this world.
-    #[allow(clippy::result_large_err)]
-    pub fn mutate_segment<F>(
-        &mut self,
-        segment: SegmentId,
-        f: F,
-    ) -> Option<Result<CommitResult, CommitFailures>>
-    where
-        F: FnOnce(&mut SegmentMutation<'_>),
-    {
-        let result = self.core.mutate_segment(segment, f);
-        self.pump_cache_for_commit(segment, &result);
-        result
-    }
-
-    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
-    /// built outside any segment lock, then runs the same post-commit
-    /// cache-invalidation pump as [`Self::mutate_segment`]. Mirrors
-    /// [`ClientView::commit_segment_batch`] with an extra cross-world
-    /// guard against passing a segment that doesn't belong to this
-    /// world.
+    /// Applies an owned [`SegmentMutationBatch`] built outside any
+    /// segment lock, then runs the post-commit cache-invalidation pump.
+    /// Mirrors [`ClientView::commit_segment_batch`] with an extra
+    /// cross-world guard against passing a segment that doesn't
+    /// belong to this world.
     ///
     /// Returns `None` if the segment does not belong to this world.
     ///
@@ -313,10 +292,9 @@ impl<'a> ClientWorldMut<'a> {
         result
     }
 
-    /// Cache-pump shared by [`Self::mutate_segment`] and
-    /// [`Self::commit_segment_batch`]. Even on `None`/empty results it
-    /// is safe to call (no-op short-circuit); the pump only runs when
-    /// the universe-side commit produced a `CommitResult`.
+    /// Cache-pump for [`Self::commit_segment_batch`]. Even on `None`/empty
+    /// results it is safe to call (no-op short-circuit); the pump only
+    /// runs when the universe-side commit produced a `CommitResult`.
     fn pump_cache_for_commit(
         &mut self,
         segment: SegmentId,

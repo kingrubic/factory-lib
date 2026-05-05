@@ -24,6 +24,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
 };
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_types::{
@@ -1311,25 +1312,27 @@ fn router_reconnect_mid_flow_preserves_items() {
     let belt_to_disconnect = BeltId::new(2);
     let storage_2_id = StorageId::new(2);
 
-    // Disconnect the front end (Storage 1 side)
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_to_disconnect, BeltEnd::Front);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_to_disconnect, BeltEnd::Front);
+        // Disconnect the front end (Storage 1 side)
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
-    // Reconnect to Storage 2
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.connect_dangling_end(
-                belt_to_disconnect,
-                BeltEnd::Front,
-                ConnectionTarget::storage(storage_2_id, 0),
-            );
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_dangling_end(
+            belt_to_disconnect,
+            BeltEnd::Front,
+            ConnectionTarget::storage(storage_2_id, 0),
+        );
+        // Reconnect to Storage 2
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Phase 3: Continue running — items should now flow to S0 and S2
     for _ in 0..100 {

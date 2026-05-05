@@ -82,7 +82,7 @@ use factory_client::factory_core::power::{
 };
 use factory_client::factory_core::production::{FactoryBufferInfo, FactoryBufferPort};
 use factory_client::factory_core::world::mutation::{
-    CommitFailures, CommitResult, SegmentMutation, SegmentMutationBatch,
+    CommitFailures, CommitResult, SegmentMutationBatch,
 };
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe};
@@ -676,28 +676,10 @@ impl ListenHost {
         true
     }
 
-    /// Mutates a segment via a closure. Direct client-side path; see the
-    /// module docs — prefer `server_view().process(ClientMutation { .. })`
+    /// Applies an owned [`SegmentMutationBatch`] to a segment by
+    /// inferring its world. Direct client-side path; see the module
+    /// docs — prefer `server_view().process(ClientMutation { .. })`
     /// for gameplay mutations.
-    #[allow(clippy::result_large_err)]
-    pub fn mutate_segment<F>(
-        &mut self,
-        segment_id: SegmentId,
-        f: F,
-    ) -> Option<Result<CommitResult, CommitFailures>>
-    where
-        F: FnOnce(&mut SegmentMutation<'_>),
-    {
-        let world_id = self.client.universe().world_for_segment(segment_id)?;
-        self.world_mut_unchecked(world_id)
-            .mutate_segment(segment_id, f)
-    }
-
-    /// Imperative-form sibling of [`Self::mutate_segment`]: applies an
-    /// owned [`SegmentMutationBatch`] to a segment by inferring its
-    /// world. Same direct client-side path; prefer
-    /// `server_view().process(ClientMutation { .. })` for gameplay
-    /// mutations.
     #[allow(clippy::result_large_err)]
     pub fn commit_segment_batch(
         &mut self,

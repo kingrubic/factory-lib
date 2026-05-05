@@ -1591,45 +1591,6 @@ impl Universe {
     // Segment Mutation
     // -------------------------------------------------------------------------
 
-    /// Mutates a segment using a closure that receives a mutable SegmentMutation handle.
-    ///
-    /// This is the primary way to modify segment topology at runtime. The closure
-    /// receives a SegmentMutation handle that can be used to add or remove entities.
-    ///
-    /// # Returns
-    /// - `Some(Ok(CommitResult))` if every op applied cleanly.
-    /// - `Some(Err(CommitFailures))` if any op failed. The segment reflects
-    ///   whatever ops did succeed; [`CommitFailures::partial_result`] carries
-    ///   the `CommitResult` for those, and `failures` lists the rest.
-    /// - `None` if the segment ID is invalid.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let result = universe.mutate_segment(segment, |mutation| {
-    ///     let factory = mutation.add_factory(FactorySpec::simple(...));
-    ///     let storage = mutation.add_storage(StorageSpec::new(100, config_id));
-    ///     mutation.add_edge(PendingEdgeSpec { ... });
-    /// });
-    /// ```
-    // `CommitFailures` carries a full `CommitResult`, so the Err variant is
-    // wide — but the Ok `CommitResult` is the same size, so boxing would
-    // save nothing meaningful. See `SegmentMutation::commit`.
-    #[allow(clippy::result_large_err)]
-    pub fn mutate_segment<F>(
-        &mut self,
-        segment: SegmentId,
-        f: F,
-    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>>
-    where
-        F: FnOnce(&mut super::mutation::SegmentMutation<'_>),
-    {
-        self.commit_segment_locked(segment, |seg, registry| {
-            let mut mutation = seg.begin_mutation();
-            f(&mut mutation);
-            mutation.commit(registry)
-        })
-    }
-
     /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
     /// built outside the segment lock. Mirrors [`mutate_segment`]'s
     /// commit + side-effect pipeline exactly — both go through

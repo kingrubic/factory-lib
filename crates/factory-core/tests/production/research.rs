@@ -7,6 +7,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::Recipe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_types::{ItemBatch, ItemType, ResearchContribution, ResearchTypeId};
 
 const ITEM_A: ItemType = 1;
@@ -905,12 +906,13 @@ fn set_recipe_with_research_generates_points() {
         amount: 10,
     }]);
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run enough ticks for cycles to complete
     for _ in 0..30 {
@@ -941,12 +943,13 @@ fn change_recipe_changes_research_type() {
         amount: 10,
     }]);
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe(factory_id, recipe_red, CYCLE_TICKS);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe(factory_id, recipe_red, CYCLE_TICKS);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -971,12 +974,13 @@ fn change_recipe_changes_research_type() {
         amount: 25,
     }]);
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe(factory_id, recipe_blue, CYCLE_TICKS);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe(factory_id, recipe_blue, CYCLE_TICKS);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -1011,12 +1015,13 @@ fn clear_recipe_stops_research() {
         amount: 10,
     }]);
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_factory_recipe(factory_id, recipe, CYCLE_TICKS);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     for _ in 0..30 {
         universe.run();
@@ -1027,12 +1032,13 @@ fn clear_recipe_stops_research() {
 
     // Drain and clear recipe
     universe.drain_research();
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.clear_factory_recipe(factory_id);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.clear_factory_recipe(factory_id);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     for _ in 0..30 {
         universe.run();

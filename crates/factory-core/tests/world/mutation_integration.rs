@@ -9,6 +9,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::BeltEnd;
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, FactoryRef, FluidType, ITEM_SIZE, StorageRef,
 };
@@ -58,31 +59,34 @@ fn extend_belt_mid_simulation_preserves_flow() {
     let items_before = universe.storage_item_count(storage).unwrap();
     assert!(items_before > 0, "items should flow to storage");
 
-    // Disconnect back end (factory side), extend, then reconnect
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.disconnect_belt_end(belt_id, BeltEnd::Back);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_belt_end(belt_id, BeltEnd::Back);
+        // Disconnect back end (factory side), extend, then reconnect
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.extend_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.connect_dangling_end(
-                belt_id,
-                BeltEnd::Back,
-                ConnectionTarget::factory(FactoryId::new(0), 0),
-            );
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_dangling_end(
+            belt_id,
+            BeltEnd::Back,
+            ConnectionTarget::factory(FactoryId::new(0), 0),
+        );
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Verify belt is longer
     let new_length = with_segment(&universe, segment_id, |seg| {
@@ -146,12 +150,13 @@ fn shrink_belt_mid_simulation_resumes_flow() {
     assert!(items_before > 0, "items should flow to storage");
 
     // Shrink the belt from the back by 2 item slots
-    let commit = universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
-        })
-        .unwrap()
-        .unwrap();
+    let commit = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.shrink_belt(belt_id, BeltEnd::Back, ITEM_SIZE as BeltDistance * 2);
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Verify belt is shorter
     let new_length = with_segment(&universe, segment_id, |seg| {
@@ -266,13 +271,14 @@ fn remove_factory_cleans_up_power_and_fluid() {
         "factories should have produced items"
     );
 
-    // Remove factory 0
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(FactoryId::new(0));
+        // Remove factory 0
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     // Run a tick to process side effects
     universe.run();
@@ -349,13 +355,14 @@ fn remove_fuel_generator_reports_offline() {
         "fuel generator should contribute production"
     );
 
-    // Remove the fuel generator
-    universe
-        .mutate_segment(segment_id, |mutation| {
-            mutation.remove_factory(FactoryId::new(0));
-        })
-        .unwrap()
-        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_factory(FactoryId::new(0));
+        // Remove the fuel generator
+        universe.commit_segment_batch(segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
 
     universe.run();
 

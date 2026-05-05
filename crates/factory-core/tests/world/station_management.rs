@@ -9,7 +9,7 @@
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
-use factory_core::world::mutation::StationSpec;
+use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_types::{
     DroneNetworkId, GlobalPosition, ItemType, SlotLimitConfigId, StationRef, WorldId,
 };
@@ -78,14 +78,14 @@ fn station_coords_returns_construction_position() {
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Add station at (10, 20)
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(supply_station(
+        ITEM_A,
+        GlobalPosition::at_origin(10, 20),
+        Some(power_net),
+    ));
     let result = universe
-        .mutate_segment(segment_id, |m| {
-            m.add_station(supply_station(
-                ITEM_A,
-                GlobalPosition::at_origin(10, 20),
-                Some(power_net),
-            ));
-        })
+        .commit_segment_batch(segment_id, batch)
         .unwrap()
         .unwrap();
 
