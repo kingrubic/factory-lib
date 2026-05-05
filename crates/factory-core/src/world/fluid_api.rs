@@ -26,7 +26,9 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use super::Universe;
-use super::mutation::{PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId};
+use super::mutation::{
+    PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId, SegmentMutationBatch,
+};
 use super::orchestrator::InsertError;
 use super::ref_validation::StaleRefError;
 use super::segment::Segment;
@@ -1886,10 +1888,10 @@ impl Universe {
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
         let pending = PendingFluidNodeId::from_position(0);
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_fluid_node();
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                let _ = m.add_fluid_node();
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .unwrap_or_else(|e| panic!("fluid-node add failed inside mutation: {:?}", e));
         let node_id = commit
@@ -1920,10 +1922,10 @@ impl Universe {
         &mut self,
         node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_fluid_node(node.local);
         let commit = self
-            .mutate_segment(node.segment, |m| {
-                m.remove_fluid_node(node.local);
-            })
+            .commit_segment_batch(node.segment, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "remove_fluid_node"))?;
         // Direct-path calls pass a concrete `FluidNodeId` (never a pending
@@ -1966,10 +1968,10 @@ impl Universe {
             });
         }
         let segment_id = a.segment;
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_fluid_nodes(a.local, b.local);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                m.connect_fluid_nodes(a.local, b.local);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "connect_fluid_nodes"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
@@ -2002,10 +2004,10 @@ impl Universe {
             });
         }
         let segment_id = a.segment;
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_nodes(a.local, b.local);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                m.disconnect_fluid_nodes(a.local, b.local);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_nodes"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
@@ -2085,10 +2087,10 @@ impl Universe {
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
         let segment_id = node.segment;
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_tank(node.local, capacity);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                let _ = m.add_tank(node.local, capacity);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "add_tank"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
@@ -2109,10 +2111,10 @@ impl Universe {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_tank(tank_id);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                m.remove_tank(tank_id);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "remove_tank"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
@@ -2171,10 +2173,10 @@ impl Universe {
         segment_id: SegmentId,
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        let mut batch = SegmentMutationBatch::new();
+        let _ = batch.add_passive_fluid_source(rate);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                let _ = m.add_passive_fluid_source(rate);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "add_passive_fluid_source"))?;
         // The apply helper for AddPassiveFluidSource has no silent-skip path
@@ -2196,10 +2198,10 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_passive_fluid_source(source_id);
         let commit = self
-            .mutate_segment(segment_id, |m| {
-                m.remove_passive_fluid_source(source_id);
-            })
+            .commit_segment_batch(segment_id, batch)
             .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
             .map_err(|e| expect_passive_fluid_source_error(e, "remove_passive_fluid_source"))?;
         // See `remove_fluid_node` for the `ShimInvariantBroken` rationale.
@@ -2223,11 +2225,11 @@ impl Universe {
         source_id: PassiveFluidSourceId,
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
-        self.mutate_segment(segment_id, |m| {
-            m.attach_passive_fluid_source(source_id, node);
-        })
-        .ok_or(FluidNodeError::SegmentNotFound)?
-        .map_err(|e| expect_fluid_node_error(e, "attach_passive_fluid_source"))?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.attach_passive_fluid_source(source_id, node);
+        self.commit_segment_batch(segment_id, batch)
+            .ok_or(FluidNodeError::SegmentNotFound)?
+            .map_err(|e| expect_fluid_node_error(e, "attach_passive_fluid_source"))?;
         Ok(())
     }
 
@@ -2239,11 +2241,11 @@ impl Universe {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
-        self.mutate_segment(segment_id, |m| {
-            m.detach_passive_fluid_source(source_id);
-        })
-        .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
-        .map_err(|e| expect_passive_fluid_source_error(e, "detach_passive_fluid_source"))?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.detach_passive_fluid_source(source_id);
+        self.commit_segment_batch(segment_id, batch)
+            .ok_or(PassiveFluidSourceError::SourceNotFound(source_id))?
+            .map_err(|e| expect_passive_fluid_source_error(e, "detach_passive_fluid_source"))?;
         Ok(())
     }
 
@@ -2303,10 +2305,10 @@ impl Universe {
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let port = validate_fluid_port_index(input_index)?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_fluid_input(factory.local, port, junction.local);
         let commit = self
-            .mutate_segment(factory.segment, |m| {
-                m.connect_fluid_input(factory.local, port, junction.local);
-            })
+            .commit_segment_batch(factory.segment, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "connect_fluid_input"))?;
         // Direct-path calls pass concrete refs, so the apply helper's
@@ -2330,10 +2332,10 @@ impl Universe {
         input_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let port = validate_fluid_port_index(input_index)?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_input(factory.local, port);
         let commit = self
-            .mutate_segment(factory.segment, |m| {
-                m.disconnect_fluid_input(factory.local, port);
-            })
+            .commit_segment_batch(factory.segment, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_input"))?;
         commit
@@ -2357,10 +2359,10 @@ impl Universe {
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
         let port = validate_fluid_port_index(output_index)?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.connect_fluid_output(factory.local, port, junction.local);
         let commit = self
-            .mutate_segment(factory.segment, |m| {
-                m.connect_fluid_output(factory.local, port, junction.local);
-            })
+            .commit_segment_batch(factory.segment, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "connect_fluid_output"))?;
         commit
@@ -2380,10 +2382,10 @@ impl Universe {
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
         let port = validate_fluid_port_index(output_index)?;
+        let mut batch = SegmentMutationBatch::new();
+        batch.disconnect_fluid_output(factory.local, port);
         let commit = self
-            .mutate_segment(factory.segment, |m| {
-                m.disconnect_fluid_output(factory.local, port);
-            })
+            .commit_segment_batch(factory.segment, batch)
             .ok_or(FluidNodeError::SegmentNotFound)?
             .map_err(|e| expect_fluid_node_error(e, "disconnect_fluid_output"))?;
         commit

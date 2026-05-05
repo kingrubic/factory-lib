@@ -60,7 +60,9 @@ use factory_core::utils::builders::{
 };
 use factory_core::utils::print_batch_metrics;
 use factory_core::world::Universe;
-use factory_core::world::mutation::{BeltEndpointRef, PendingEdgeSpec, StationSpec};
+use factory_core::world::mutation::{
+    BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+};
 use factory_types::{
     BeltDistance, BeltSpeed, DroneNetworkId, GlobalPosition, ItemType, PowerNetworkRef,
     PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId, StorageId, StorageRef,
@@ -346,30 +348,28 @@ fn add_supply_station(
     coords: GlobalPosition,
 ) -> StationId {
     let power_local = power_net.map(|r| r.local);
+    let mut batch = SegmentMutationBatch::new();
+    let station = batch.add_station(StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::supply(item, STATION_CAPACITY, true)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(STATION_DRONES)
+        .with_energy_buffer_capacity(STATION_ENERGY)
+        .with_charge_rate(STATION_CHARGE),
+        coordinates: coords,
+        network_id: drone_net,
+        power_network_id: power_local,
+    });
+    batch.add_edge(PendingEdgeSpec {
+        from: BeltEndpointRef::storage(collection_storage_id),
+        to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+        belt_length: SUPPLY_BELT_LEN,
+        belt_speed: BELT_SPEED,
+    });
     let result = universe
-        .mutate_segment(seg_id, |m| {
-            let station = m.add_station(StationSpec {
-                config: StationConfig::new(
-                    vec![StationSlotConfig::supply(item, STATION_CAPACITY, true)],
-                    SlotLimitConfigId(0),
-                )
-                .with_drones(STATION_DRONES)
-                .with_energy_buffer_capacity(STATION_ENERGY)
-                .with_charge_rate(STATION_CHARGE),
-                coordinates: coords,
-                network_id: drone_net,
-                power_network_id: power_local,
-            });
-
-            // Belt: collection_storage → supply station slot
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::storage(collection_storage_id),
-                to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                belt_length: SUPPLY_BELT_LEN,
-                belt_speed: BELT_SPEED,
-            });
-        })
-        .expect("mutate_segment should succeed")
+        .commit_segment_batch(seg_id, batch)
+        .expect("commit_segment_batch should succeed")
         .expect("mutation should commit");
 
     result
@@ -394,30 +394,28 @@ fn add_demand_station(
     coords: GlobalPosition,
 ) -> StationId {
     let power_local = power_net.map(|r| r.local);
+    let mut batch = SegmentMutationBatch::new();
+    let station = batch.add_station(StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::demand(item, STATION_CAPACITY)],
+            SlotLimitConfigId(0),
+        )
+        .with_drones(STATION_DRONES)
+        .with_energy_buffer_capacity(STATION_ENERGY)
+        .with_charge_rate(STATION_CHARGE),
+        coordinates: coords,
+        network_id: drone_net,
+        power_network_id: power_local,
+    });
+    batch.add_edge(PendingEdgeSpec {
+        from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+        to: BeltEndpointRef::storage(demand_storage_id),
+        belt_length: SUPPLY_BELT_LEN,
+        belt_speed: BELT_SPEED,
+    });
     let result = universe
-        .mutate_segment(seg_id, |m| {
-            let station = m.add_station(StationSpec {
-                config: StationConfig::new(
-                    vec![StationSlotConfig::demand(item, STATION_CAPACITY)],
-                    SlotLimitConfigId(0),
-                )
-                .with_drones(STATION_DRONES)
-                .with_energy_buffer_capacity(STATION_ENERGY)
-                .with_charge_rate(STATION_CHARGE),
-                coordinates: coords,
-                network_id: drone_net,
-                power_network_id: power_local,
-            });
-
-            // Belt: demand station slot → demand_storage
-            m.add_edge(PendingEdgeSpec {
-                from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
-                to: BeltEndpointRef::storage(demand_storage_id),
-                belt_length: SUPPLY_BELT_LEN,
-                belt_speed: BELT_SPEED,
-            });
-        })
-        .expect("mutate_segment should succeed")
+        .commit_segment_batch(seg_id, batch)
+        .expect("commit_segment_batch should succeed")
         .expect("mutation should commit");
 
     result
@@ -437,7 +435,6 @@ fn seed_supply_station(
 ) {
     // PR6 dropped the immediate Universe::station_slot_add_items shim;
     // build a queued batch with the new SegmentMutationBatch builder.
-    use factory_core::world::mutation::SegmentMutationBatch;
     let mut batch = SegmentMutationBatch::new();
     batch.station_slot_add_items(station_local, StationSlotId(0), count);
     universe
@@ -456,7 +453,6 @@ fn seed_demand_storage(
 ) {
     // PR4 dropped the immediate Universe::storage_push_stacks shim;
     // build a queued batch with the new SegmentMutationBatch builder.
-    use factory_core::world::mutation::SegmentMutationBatch;
     let mut batch = SegmentMutationBatch::new();
     batch.storage_push_stacks(storage_id, vec![Stack::new(item, count)]);
     universe

@@ -13,7 +13,7 @@
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
 use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
-use factory_core::world::ItemLossReport;
+use factory_core::world::{ItemLossReport, SegmentMutationBatch};
 use factory_types::{
     BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, SegmentId,
     StationId, StorageId, Ticks,
@@ -252,10 +252,13 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
         }
     }
 
-    // 4. Apply via the segment builder.
-    let result = universe.mutate_segment(segment_id, |m| {
-        apply_ops_to_mutation(m, &effective_ops);
-    });
+    // 4. Apply via the segment builder. Build the batch outside the
+    // segment lock — wire ops carry no immediate-op variants, so the
+    // owned-batch path is sufficient and minimises the lock-holding
+    // window to commit only.
+    let mut batch = SegmentMutationBatch::new();
+    apply_ops_to_batch(&mut batch, &effective_ops);
+    let result = universe.commit_segment_batch(segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
         Some(Err(cf)) => (cf.partial_result, cf.failures),
