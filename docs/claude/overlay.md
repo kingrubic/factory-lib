@@ -217,5 +217,3 @@ This doc is the canonical design reference for the overlay subsystems. Update wh
 - The "out of scope" decisions reverse — replace the row with a link to the implementation.
 
 The crate-level docs in `crates/factory-client/src/overlay.rs` and `crates/factory-client/src/pending_constructions.rs` carry the per-call-site contracts and tracing details. Keep this doc focused on architecture; defer per-method specifics to the source.
-
-History: shipped over 7 PRs (2026-04-30 to 2026-05-04). The original `.tmp/plan_render_overlay_prediction.md` design doc + `.tmp/plan_overlay_implementation.md` PR sequence were absorbed into this doc and deleted.

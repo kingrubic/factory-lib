@@ -25,11 +25,10 @@ use crate::entity_cache::SyncFromSegment;
 /// `self.info` with a freshly-allocated [`ObservedStorageState`] from
 /// `Segment::storage_info`, so the `slots` Vec is reallocated every sync
 /// rather than reused. An allocation-free `observe_into(&mut self.info)`
-/// shape is deferred to the dirty-tracking follow-up (see
-/// `.tmp/followup-dirty-tracking.md`) — combined with dirty-only sync,
-/// the per-tick observed-storage count drops to the dirty set size, so
-/// the wasted reallocation only matters for entries that are actually
-/// changing.
+/// shape is deferred to the dirty-tracking follow-up — combined with
+/// dirty-only sync, the per-tick observed-storage count drops to the dirty
+/// set size, so the wasted reallocation only matters for entries that are
+/// actually changing.
 #[derive(Debug, Clone, Default)]
 pub struct StorageCacheEntry {
     info: ObservedStorageState,
