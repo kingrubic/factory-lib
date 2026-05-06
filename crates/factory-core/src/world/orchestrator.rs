@@ -4,6 +4,7 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
+use crate::drone::messages::CargoDelivery;
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -655,6 +656,29 @@ impl Universe {
     /// Returns the total number of segments across all worlds.
     pub fn segment_count(&self) -> usize {
         self.worlds.iter().map(|(_, w)| w.segments.len()).sum()
+    }
+
+    /// Pushes a cargo delivery into the destination segment's drone queue.
+    ///
+    /// Mirror of the server-side `sync_drone_queues` push that runs after
+    /// `advance_flights` produces a delivery. Used by networked clients to
+    /// ingest the cargo arrival of a flight that originated in a segment they
+    /// don't own — the authoritative flight state lives on the server's
+    /// universe (and on the originating client's universe), but the
+    /// destination side needs the cargo materialized on its local universe at
+    /// the same tick or its segment tick observes a missed delivery.
+    ///
+    /// Returns `true` if the segment exists and the cargo was queued; `false`
+    /// otherwise. The caller is responsible for sequencing this before the
+    /// destination segment's tick (typically inside `handle_tick_sim_phase_inner`
+    /// before `Universe::run`).
+    pub fn ingest_incoming_cargo(&self, segment_id: SegmentId, cargo: CargoDelivery) -> bool {
+        let Some(arc) = self.segment_arc(segment_id) else {
+            return false;
+        };
+        let mut seg = arc.lock().expect("segment lock poisoned");
+        seg.drone_state_mut().drone_queues_mut().push_cargo(cargo);
+        true
     }
 
     /// Returns a reference to the segment arc (without cloning). Internal use.

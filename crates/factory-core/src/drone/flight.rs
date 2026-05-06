@@ -126,8 +126,10 @@ pub struct CompletedFlight {
 #[derive(Debug, Clone, Copy)]
 pub struct GlobalOutboundFlight {
     pub flight_id: FlightId,
+    pub request_id: RequestId,
     pub from_station: StationRef,
     pub to_station: StationRef,
+    pub dest_slot: StationSlotId,
     pub item_type: ItemType,
     pub quantity: u16,
     pub arrival_tick: Ticks,
@@ -426,8 +428,10 @@ impl FlightArrays {
             }
             Some(GlobalOutboundFlight {
                 flight_id: FlightId(i as u32),
+                request_id: self.request_ids[i],
                 from_station: self.from_stations[i],
                 to_station: self.to_stations[i],
+                dest_slot: self.dest_slots[i],
                 item_type: self.item_types[i],
                 quantity: self.quantities[i],
                 arrival_tick: self.arrival_ticks[i],

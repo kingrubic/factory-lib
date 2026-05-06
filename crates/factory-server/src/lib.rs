@@ -2300,8 +2300,10 @@ fn collect_incoming_flights(
             let departure_tick = f.arrival_tick.saturating_sub(f.travel_ticks);
             out.push(DroneFlightSchedule {
                 flight_id: f.flight_id,
+                request_id: f.request_id,
                 origin_station: f.from_station,
                 destination_station: f.to_station,
+                dest_slot: f.dest_slot,
                 cargo_item: f.item_type,
                 cargo_count: f.quantity,
                 arrival_tick: f.arrival_tick,

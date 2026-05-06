@@ -177,9 +177,10 @@ use factory_protocol::{
     ScheduledMutationHandle,
 };
 use factory_types::{
-    ActivePowerBufferId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId, Ticks,
+    ActivePowerBufferId, DroneNetworkId, FactoryRef, FlightId, SegmentId, SlotLimitConfigId, Ticks,
     TransportCostConfigId, WorldId,
 };
+use std::collections::BTreeMap;
 use tracing::{info, warn};
 
 /// Current state of the client subsystem.
@@ -409,6 +410,18 @@ pub struct SimState {
     /// in the universe. Multi-tenant servers use the welcome echo to tell
     /// each client which subset they own.
     pub(crate) assigned_worlds: Vec<WorldId>,
+    /// Buffer of in-transit drone flights destined for this client's segments.
+    ///
+    /// Populated by every `ServerTick.incoming_drone_flights` payload (insert
+    /// is idempotent on `flight_id` — repeated emissions of the same flight
+    /// overwrite the entry rather than duplicating). Drained inside
+    /// `handle_tick_sim_phase_inner` before the local `Universe::run`: any
+    /// entry whose `arrival_tick` matches the about-to-run tick has its cargo
+    /// pushed into the destination segment's drone queue via
+    /// [`Universe::ingest_incoming_cargo`], mirroring the server-side
+    /// `process_outbound_arrivals` path. `BTreeMap` (not `HashMap`) for
+    /// deterministic iteration when multiple flights drain on the same tick.
+    pub(crate) incoming_flight_buffer: BTreeMap<FlightId, DroneFlightSchedule>,
 }
 
 /// Owns a [`SimHost`](factory_core::SimHost) + [`SimState`] + [`ClientServices`]
@@ -448,6 +461,7 @@ impl NetworkedClient {
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
                 assigned_worlds: Vec::new(),
+                incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -480,6 +494,7 @@ impl NetworkedClient {
                 // same accessor a networked client would use after
                 // welcome.
                 assigned_worlds: vec![world],
+                incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -1228,18 +1243,91 @@ pub fn tick_sim_inner(
 /// phase's borrows so the concurrent wrapper can hold the sim mutex
 /// here and re-borrow for the post-sync phase without contention.
 ///
-/// `incoming_flights` is currently consumed but not wired into the
-/// universe — see TODO(netcode) inside.
+/// Buffers `incoming_flights` (cross-segment drone arrivals) by
+/// `flight_id`, then drains entries whose `arrival_tick` matches the
+/// about-to-run tick into the destination segment's drone queue. This
+/// mirrors the server-side `process_outbound_arrivals` →
+/// `sync_drone_queues` push that the client's local `Universe` cannot
+/// produce on its own (the in-flight drone state lives on the
+/// originating client's segment, not this one). Stale entries
+/// (`arrival_tick < current_tick`, i.e. an arrival we somehow missed —
+/// indicates a determinism gap) are purged with a warning so the
+/// buffer can't grow without bound.
 #[doc(hidden)]
 pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
     incoming_flights: Vec<DroneFlightSchedule>,
 ) -> Vec<ClientOutput> {
-    // TODO(netcode): apply incoming_flights to the local universe
-    // before running the tick. Carried through today but not wired.
-    let _ = incoming_flights;
+    apply_incoming_flights(host, sim_state, incoming_flights);
     tick_sim_inner(host, sim_state)
+}
+
+/// Buffer + drain step for cross-segment drone arrivals. Extracted so
+/// the listen-host wrapper can share the logic if/when its current
+/// drop-on-the-floor behavior changes.
+fn apply_incoming_flights(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+    incoming_flights: Vec<DroneFlightSchedule>,
+) {
+    use factory_core::drone::messages::CargoDelivery;
+
+    // Idempotent insert keyed on flight_id. Repeated emissions for the
+    // same flight (the server includes every still-in-transit flight in
+    // every tick) overwrite rather than duplicate.
+    for schedule in incoming_flights {
+        sim_state
+            .incoming_flight_buffer
+            .insert(schedule.flight_id, schedule);
+    }
+
+    let next_tick = host.universe().current_tick();
+    if sim_state.incoming_flight_buffer.is_empty() {
+        return;
+    }
+
+    let mut due: Vec<FlightId> = Vec::new();
+    let mut stale: Vec<FlightId> = Vec::new();
+    for (&flight_id, schedule) in &sim_state.incoming_flight_buffer {
+        if schedule.arrival_tick == next_tick {
+            due.push(flight_id);
+        } else if schedule.arrival_tick < next_tick {
+            stale.push(flight_id);
+        }
+    }
+
+    let universe = host.universe_mut();
+    for flight_id in due {
+        let schedule = sim_state
+            .incoming_flight_buffer
+            .remove(&flight_id)
+            .expect("flight_id sourced from same buffer in same borrow");
+        let cargo = CargoDelivery {
+            request_id: schedule.request_id,
+            dest_station: schedule.destination_station,
+            dest_slot: schedule.dest_slot,
+            item_type: schedule.cargo_item,
+            quantity: schedule.cargo_count,
+        };
+        let dest_segment = schedule.destination_station.segment;
+        if !universe.ingest_incoming_cargo(dest_segment, cargo) {
+            warn!(
+                "Dropping incoming drone cargo: destination segment {:?} not in local universe (flight_id={:?})",
+                dest_segment, flight_id
+            );
+        }
+    }
+    for flight_id in stale {
+        let schedule = sim_state
+            .incoming_flight_buffer
+            .remove(&flight_id)
+            .expect("flight_id sourced from same buffer in same borrow");
+        warn!(
+            "Purging stale buffered drone arrival: arrival_tick={} < current_tick={} (flight_id={:?}, dest_segment={:?})",
+            schedule.arrival_tick, next_tick, flight_id, schedule.destination_station.segment
+        );
+    }
 }
 
 /// Post-sync wire bookkeeping phase of [`NetworkedClient::handle_tick`].
@@ -2090,6 +2178,13 @@ pub fn handle_world_snapshot_inner(
     // universe is now authoritative and the next checksum comparison
     // starts from a clean slate.
     sim_state.awaiting_resync = false;
+
+    // Drop any buffered incoming-drone-flights — `flight_id` values are not
+    // generation-stable across snapshot rebuilds, and the snapshot's tick
+    // may have rewound past entries we'd been carrying forward. The next
+    // `ServerTick` will re-emit any still-in-transit flights against the
+    // rebuilt `FlightArrays` indices, so the buffer self-heals.
+    sim_state.incoming_flight_buffer.clear();
 
     // Clear and rebuild render caches for the new universe state.
     *services = ClientServices::new();

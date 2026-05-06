@@ -2380,3 +2380,221 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
         "snapshot rehydration binds the handle directly",
     );
 }
+
+// =============================================================================
+// Cross-segment drone arrival tests
+// =============================================================================
+//
+// `factory-server` ships in-flight `Global` drones to the destination client
+// via `ServerTick.incoming_drone_flights`. The client buffers each schedule
+// by `flight_id` and ingests the cargo into the destination segment's drone
+// queue at the tick matching `arrival_tick`. These tests pin down the
+// buffer + drain + cargo-arrival path end-to-end.
+
+#[test]
+fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::world::StationSpec;
+    use factory_protocol::DroneFlightSchedule;
+    use factory_types::{
+        FlightId, GlobalPosition, ItemType, LocalCoords, RequestId, StationId, StationRef,
+        StationSlotId, WorldCoords, WorldId,
+    };
+
+    const ITEM_X: ItemType = 1;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world_id = WorldId(0);
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+
+    let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
+    let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
+
+    let mut dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let mut mutation = dest_seg.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_cfg,
+        coordinates: coords,
+        network_id: drone_net,
+        power_network_id: None,
+    });
+    mutation.commit_default().unwrap();
+    let dest_seg_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(dest_seg)
+        .unwrap();
+
+    let dest_station = StationRef::new(dest_seg_id, StationId(0));
+
+    // Synthesize a flight from a phantom remote segment (the client doesn't
+    // model the source side — only the destination needs the cargo to
+    // materialize). `request_id` and `dest_slot` are the new wire fields
+    // that let the client construct a `CargoDelivery` matching what the
+    // server-side `outbound_arrival_data` produces.
+    let phantom_source = SegmentId::new(99, 0);
+    let arrival_tick = 5u32;
+    let schedule = DroneFlightSchedule {
+        flight_id: FlightId(42),
+        request_id: RequestId::from_segment(phantom_source, 1),
+        origin_station: StationRef::new(phantom_source, StationId(0)),
+        destination_station: dest_station,
+        dest_slot: StationSlotId(0),
+        cargo_item: ITEM_X,
+        cargo_count: 7,
+        arrival_tick,
+        departure_tick: 0,
+    };
+
+    // Tick 1: ship the schedule. Buffer holds it; drain check `arrival==pre_run_current_tick`
+    // doesn't fire (5 != 0).
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 1,
+        incoming_flights: vec![schedule.clone()],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
+        world_checksums: std::sync::Arc::from([]),
+    });
+    assert_eq!(client.current_tick(), 1);
+
+    // Ticks 2..=5: empty schedule (server filter excludes the flight as it
+    // approaches arrival; client retains it via the dedup buffer).
+    for t in 2u32..=5 {
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick: t,
+            incoming_flights: vec![],
+            segment_mutations_applied: vec![],
+            world_mutations_applied: vec![],
+            world_checksums: std::sync::Arc::from([]),
+        });
+    }
+    assert_eq!(client.current_tick(), 5);
+
+    // Tick 6: pre-run current_tick=5 == arrival_tick=5. Drain fires; cargo
+    // pushed into the segment's drone-queue write buffer. `Universe::run`'s
+    // phase-3 swap moves it into the read buffer for the next tick.
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 6,
+        incoming_flights: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
+        world_checksums: std::sync::Arc::from([]),
+    });
+    assert_eq!(client.current_tick(), 6);
+
+    // Tick 7: pre-run=6. Segment.run during this tick drains the read
+    // buffer and adds the cargo to the destination station's slot.
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 7,
+        incoming_flights: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
+        world_checksums: std::sync::Arc::from([]),
+    });
+    assert_eq!(client.current_tick(), 7);
+
+    let segment_arc = client
+        .universe()
+        .segment(dest_seg_id)
+        .expect("destination segment must still be in the universe");
+    let segment = segment_arc.lock().unwrap();
+    let slot_count = segment
+        .drone_state()
+        .station_arrays()
+        .station_slots(StationId(0))
+        .expect("station 0 must exist in destination segment")
+        .item_count(0);
+    assert_eq!(
+        slot_count,
+        Some(7),
+        "destination station slot must hold the delivered cargo (7 items)",
+    );
+}
+
+#[test]
+fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::world::StationSpec;
+    use factory_protocol::DroneFlightSchedule;
+    use factory_types::{
+        FlightId, GlobalPosition, ItemType, LocalCoords, RequestId, StationId, StationRef,
+        StationSlotId, WorldCoords, WorldId,
+    };
+
+    const ITEM_X: ItemType = 1;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world_id = WorldId(0);
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+    let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
+    let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
+
+    let mut dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let mut mutation = dest_seg.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_cfg,
+        coordinates: coords,
+        network_id: drone_net,
+        power_network_id: None,
+    });
+    mutation.commit_default().unwrap();
+    let dest_seg_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(dest_seg)
+        .unwrap();
+
+    let phantom_source = SegmentId::new(99, 0);
+    let dest_station = StationRef::new(dest_seg_id, StationId(0));
+    let schedule = DroneFlightSchedule {
+        flight_id: FlightId(7),
+        request_id: RequestId::from_segment(phantom_source, 1),
+        origin_station: StationRef::new(phantom_source, StationId(0)),
+        destination_station: dest_station,
+        dest_slot: StationSlotId(0),
+        cargo_item: ITEM_X,
+        cargo_count: 3,
+        arrival_tick: 4,
+        departure_tick: 0,
+    };
+
+    // Same schedule shipped on every tick before arrival — server emits the
+    // full active-outbound list each tick and the client must dedup on
+    // `flight_id` rather than treating every emission as a fresh delivery.
+    for t in 1u32..=4 {
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick: t,
+            incoming_flights: vec![schedule.clone()],
+            segment_mutations_applied: vec![],
+            world_mutations_applied: vec![],
+            world_checksums: std::sync::Arc::from([]),
+        });
+    }
+    // Two more empty ticks to push past arrival + swap + segment drain.
+    for t in 5u32..=6 {
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick: t,
+            incoming_flights: vec![],
+            segment_mutations_applied: vec![],
+            world_mutations_applied: vec![],
+            world_checksums: std::sync::Arc::from([]),
+        });
+    }
+
+    let segment_arc = client.universe().segment(dest_seg_id).unwrap();
+    let segment = segment_arc.lock().unwrap();
+    let slot_count = segment
+        .drone_state()
+        .station_arrays()
+        .station_slots(StationId(0))
+        .unwrap()
+        .item_count(0);
+    assert_eq!(
+        slot_count,
+        Some(3),
+        "repeated emissions of the same flight must deliver exactly once (got {:?})",
+        slot_count,
+    );
+}

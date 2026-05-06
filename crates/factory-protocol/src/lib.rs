@@ -74,7 +74,9 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 }
 
 use factory_core::world::WorldIdMappings;
-use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks, WorldId};
+use factory_types::{
+    FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId,
+};
 use mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled, UniverseIdMappings,
 };
@@ -154,21 +156,38 @@ pub struct ServerTick {
 
 /// Schedule for a drone flight crossing segment boundaries.
 ///
-/// Sent when a drone from another client's segment will deliver to or pick up
-/// from this client's segment. The client simulates the flight locally.
+/// Sent when a drone from another client's segment will deliver into this
+/// client's segment. The client buffers each schedule by `flight_id` (idempotent
+/// dedup against repeated emissions) and ingests the cargo into the destination
+/// segment's drone queue at the tick matching `arrival_tick`, mirroring the
+/// authoritative server-side `process_outbound_arrivals` path.
+///
+/// `request_id` and `dest_slot` are required to construct the
+/// `CargoDelivery` the destination segment expects — these are the same
+/// fields the server-side `outbound_arrival_data` projection surfaces.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct DroneFlightSchedule {
-    /// Unique flight identifier for tracking.
+    /// Unique flight identifier for tracking. Used by the client as the buffer
+    /// dedup key — repeated schedule emissions for the same flight overwrite
+    /// the buffer entry rather than duplicating it.
     pub flight_id: FlightId,
+    /// Request ID that initiated this flight. Travels with the cargo so the
+    /// destination segment can match the delivery to its pending demand.
+    pub request_id: RequestId,
     /// Origin station (in another client's segment graph).
     pub origin_station: StationRef,
     /// Destination station (in this client's segment graph).
     pub destination_station: StationRef,
+    /// Destination slot inside `destination_station` that receives the cargo.
+    pub dest_slot: StationSlotId,
     /// Item type being transported.
     pub cargo_item: ItemType,
     /// Quantity of items being transported.
     pub cargo_count: u16,
-    /// Tick when the drone arrives at destination.
+    /// Tick when the drone arrives at destination. The client drains and
+    /// delivers the cargo when its local `Universe::current_tick()` matches
+    /// this value (the same `current_tick` the destination segment's
+    /// `process_outbound_arrivals` would match against).
     pub arrival_tick: Ticks,
     /// Tick when the drone departs (after pickup/delivery).
     pub departure_tick: Ticks,
@@ -227,7 +246,7 @@ pub struct ClientTickAck {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 2;
+pub const PROTOCOL_VERSION: u32 = 3;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
