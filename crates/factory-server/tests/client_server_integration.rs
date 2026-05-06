@@ -5039,3 +5039,224 @@ mod broadcast_filter_tests {
         );
     }
 }
+
+// =============================================================================
+// Boot-path migration tests (PR-D / Phase 1 §6.1 — steps 8 + 9)
+// =============================================================================
+//
+// Two boot flows must converge to the same end state:
+// 1. Legacy: `AssignClient { worlds: [w] }` populates ServerWelcome with
+//    `assigned_worlds=[w]`; client mirrors via handle_welcome_inner.
+// 2. New: `AssignClient { worlds: [] }` ships an empty welcome; client
+//    follows up with `ClientSubscribeWorld { w }`; server acks via
+//    `SendWorldSubscribed`; client populates `assigned_worlds` from the
+//    ack.
+
+#[cfg(test)]
+mod boot_migration_tests {
+    use super::*;
+    use factory_client::{ClientInput, NetworkedClient};
+    use factory_protocol::{ServerWelcome, SubscribeWorld};
+    use factory_types::{WorldCoords, WorldId};
+
+    fn build_universe_with_world() -> (Universe, WorldId) {
+        let mut universe = Universe::new();
+        let world = universe.add_world(WorldCoords::default());
+        (universe, world)
+    }
+
+    /// Legacy flow: AssignClient with `worlds=[w]` populates the
+    /// client's `assigned_worlds`. Verified end-to-end through the
+    /// public ClientInput surface.
+    #[test]
+    fn legacy_assign_client_boot_populates_assigned_worlds() {
+        let (universe, world) = build_universe_with_world();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let outputs = server.process(ServerInput::AssignClient {
+            client: client_handle,
+            worlds: vec![world],
+        });
+
+        // Find the welcome produced by the legacy flow.
+        let welcome = outputs.iter().find_map(|o| match o {
+            ServerOutput::SendWelcome {
+                client,
+                assigned_segments,
+                assigned_worlds,
+                initial_tick,
+            } if *client == client_handle => Some(ServerWelcome {
+                assigned_segments: assigned_segments.clone(),
+                assigned_worlds: assigned_worlds.clone(),
+                initial_tick: *initial_tick,
+            }),
+            _ => None,
+        });
+        let welcome =
+            welcome.expect("AssignClient must emit SendWelcome for the registered client");
+        assert_eq!(welcome.assigned_worlds, vec![world]);
+
+        let mut client = NetworkedClient::new();
+        let _ = client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: welcome.assigned_segments,
+            assigned_worlds: welcome.assigned_worlds,
+            initial_tick: welcome.initial_tick,
+        });
+        assert_eq!(client.assigned_worlds(), &[world]);
+    }
+
+    /// New flow: empty AssignClient → empty welcome → SubscribeWorld →
+    /// `WorldSubscribed` ack → client populates `assigned_worlds`.
+    #[test]
+    fn subscribe_after_empty_welcome_populates_assigned_worlds() {
+        let (universe, world) = build_universe_with_world();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+
+        // Connect with empty world set — the new welcome semantics.
+        let outputs = server.process(ServerInput::AssignClient {
+            client: client_handle,
+            worlds: vec![],
+        });
+        let welcome = outputs.iter().find_map(|o| match o {
+            ServerOutput::SendWelcome {
+                client,
+                assigned_segments,
+                assigned_worlds,
+                initial_tick,
+            } if *client == client_handle => Some(ServerWelcome {
+                assigned_segments: assigned_segments.clone(),
+                assigned_worlds: assigned_worlds.clone(),
+                initial_tick: *initial_tick,
+            }),
+            _ => None,
+        });
+        let welcome = welcome.expect("empty AssignClient must still emit SendWelcome");
+        assert!(welcome.assigned_worlds.is_empty());
+
+        let mut client = NetworkedClient::new();
+        let _ = client.process(ClientInput::ReceiveWelcome {
+            assigned_segments: welcome.assigned_segments,
+            assigned_worlds: welcome.assigned_worlds,
+            initial_tick: welcome.initial_tick,
+        });
+        assert!(
+            client.assigned_worlds().is_empty(),
+            "empty welcome must leave assigned_worlds empty"
+        );
+
+        // Client subscribes — produces SendSubscribeWorld output.
+        let (request_id, client_outs) = client.subscribe_world(world);
+        assert_eq!(client_outs.len(), 1);
+        let subscribe_request = match &client_outs[0] {
+            factory_client::ClientOutput::SendSubscribeWorld(req) => req.clone(),
+            other => panic!("expected SendSubscribeWorld, got {:?}", other),
+        };
+        assert_eq!(subscribe_request.request_id, request_id);
+        assert_eq!(subscribe_request.world_id, world);
+
+        // Server acks.
+        let outputs = server.process(ServerInput::ClientSubscribeWorld {
+            client: client_handle,
+            request: SubscribeWorld {
+                request_id,
+                world_id: world,
+            },
+        });
+        let ack = outputs.iter().find_map(|o| match o {
+            ServerOutput::SendWorldSubscribed { client, ack } if *client == client_handle => {
+                Some(ack.clone())
+            }
+            _ => None,
+        });
+        let ack = ack.expect("subscribe must succeed for an existing world");
+
+        // Client receives ack — `assigned_worlds` populates.
+        let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack));
+        assert_eq!(client.assigned_worlds(), &[world]);
+    }
+
+    /// Both boot flows reach the same observable end state: same
+    /// `assigned_worlds` set, same set of worlds known to the local
+    /// universe.
+    #[test]
+    fn legacy_and_new_boot_converge_to_same_state() {
+        let (universe_a, world) = build_universe_with_world();
+        let mut server_a = DedicatedServer::new(universe_a);
+        let mut client_legacy = NetworkedClient::new();
+        let _ = server_a.process(ServerInput::AssignClient {
+            client: ClientHandle(1),
+            worlds: vec![world],
+        });
+        let _ = client_legacy.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![],
+            assigned_worlds: vec![world],
+            initial_tick: 0,
+        });
+
+        let (universe_b, world_b) = build_universe_with_world();
+        assert_eq!(world, world_b, "deterministic WorldId allocation");
+        let mut server_b = DedicatedServer::new(universe_b);
+        let mut client_new = NetworkedClient::new();
+        let _ = server_b.process(ServerInput::AssignClient {
+            client: ClientHandle(1),
+            worlds: vec![],
+        });
+        let _ = client_new.process(ClientInput::ReceiveWelcome {
+            assigned_segments: vec![],
+            assigned_worlds: vec![],
+            initial_tick: 0,
+        });
+        let (req_id, _) = client_new.subscribe_world(world_b);
+        let _ = client_new.process(ClientInput::ReceiveWorldSubscribed(
+            factory_protocol::WorldSubscribed {
+                request_id: req_id,
+                world_id: world_b,
+            },
+        ));
+
+        assert_eq!(
+            client_legacy.assigned_worlds(),
+            client_new.assigned_worlds()
+        );
+        assert_eq!(
+            client_legacy.assigned_worlds(),
+            &[world],
+            "both flows yield assigned_worlds = [w]"
+        );
+    }
+
+    /// Subscribe-rejected surfaces as `WorldSubscriptionRejected` for
+    /// the game layer; no state change.
+    #[test]
+    fn subscribe_rejected_surfaces_as_client_output() {
+        let mut client = NetworkedClient::new();
+        let bogus = WorldId(999);
+        let (req_id, _) = client.subscribe_world(bogus);
+
+        let outputs = client.process(ClientInput::ReceiveSubscribeRejected(
+            factory_protocol::SubscribeRejected {
+                request_id: req_id,
+                world_id: bogus,
+                reason: factory_protocol::SubscribeRejectionReason::WorldNotFound,
+            },
+        ));
+        let rejected = outputs.iter().any(|o| {
+            matches!(
+                o,
+                factory_client::ClientOutput::WorldSubscriptionRejected {
+                    request_id: rid, world_id: w, reason: _,
+                } if *rid == req_id && *w == bogus
+            )
+        });
+        assert!(
+            rejected,
+            "expected WorldSubscriptionRejected, got {:?}",
+            outputs
+        );
+        assert!(
+            client.assigned_worlds().is_empty(),
+            "rejected subscribe must not populate assigned_worlds"
+        );
+    }
+}

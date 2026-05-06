@@ -49,9 +49,11 @@ use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
     handle_cancelled_inner, handle_disconnected_inner, handle_load_segment_inner,
     handle_segment_mutation_rejected_inner, handle_segment_mutation_scheduled_inner,
-    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_welcome_inner,
-    handle_world_mutation_rejected_inner, handle_world_mutation_scheduled_inner,
-    handle_world_snapshot_inner, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
+    handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
+    handle_tick_sim_phase_inner, handle_welcome_inner, handle_world_mutation_rejected_inner,
+    handle_world_mutation_scheduled_inner, handle_world_snapshot_inner,
+    handle_world_subscribed_inner, handle_world_unsubscribed_inner, sync_render_caches_inner,
+    tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -265,6 +267,19 @@ impl ConcurrentNetworkedClient {
                 let mut services = self.services.write();
                 let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
                 handle_cancelled_inner(&mut sim.sim_state, overlay, pending_constructions, msg)
+            }
+            ClientInput::ReceiveWorldSubscribed(ack) => {
+                let mut sim = self.sim.lock();
+                let SimSlot { host, sim_state } = &mut *sim;
+                handle_world_subscribed_inner(host.universe_mut(), sim_state, ack)
+            }
+            ClientInput::ReceiveSubscribeRejected(rejection) => {
+                let mut sim = self.sim.lock();
+                handle_subscribe_rejected_inner(&mut sim.sim_state, rejection)
+            }
+            ClientInput::ReceiveWorldUnsubscribed(ack) => {
+                let mut sim = self.sim.lock();
+                handle_world_unsubscribed_inner(&mut sim.sim_state, ack)
             }
             ClientInput::Disconnected => {
                 let mut sim = self.sim.lock();

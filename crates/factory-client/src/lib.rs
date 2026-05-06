@@ -174,11 +174,12 @@ use factory_protocol::power_topology::{
 };
 use factory_protocol::{
     AppliedMappings, CancelScheduledMutation, CancellationReason, Cancelled, DroneFlightSchedule,
-    ScheduledMutationHandle,
+    ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
+    UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{
-    ActivePowerBufferId, DroneNetworkId, FactoryRef, FlightId, SegmentId, SlotLimitConfigId, Ticks,
-    TransportCostConfigId, WorldId,
+    ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, FlightId, SegmentId,
+    SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
 };
 use std::collections::BTreeMap;
 use tracing::{info, warn};
@@ -268,6 +269,21 @@ pub enum ClientInput {
         /// rehydration.
         handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
     },
+    /// Server confirmed a world subscription. Client mirrors the world
+    /// into its local universe (with placeholder coords; the next
+    /// `ReceiveUniverseSnapshot` overwrites with real state) and adds it
+    /// to `assigned_worlds` so subsequent broadcasts for this world are
+    /// applied to the local sim.
+    ReceiveWorldSubscribed(WorldSubscribed),
+    /// Server rejected a world subscription. Surfaces to the game layer
+    /// as [`ClientOutput::WorldSubscriptionRejected`] so the UI can show
+    /// a "world doesn't exist" message; no state change otherwise.
+    ReceiveSubscribeRejected(SubscribeRejected),
+    /// Server confirmed a world unsubscribe. Client drops the world
+    /// from `assigned_worlds`. The client may keep the world in its
+    /// local universe to avoid surprise data loss; subsequent
+    /// resubscribe-and-resync rebuilds it cleanly.
+    ReceiveWorldUnsubscribed(WorldUnsubscribed),
     /// Server disconnected.
     Disconnected,
 }
@@ -368,6 +384,23 @@ pub enum ClientOutput {
         op_index: u32,
         failure: factory_protocol::mutation::OperationFailureInfo,
     },
+    /// Send a world-subscribe request to the server. Emitted by
+    /// [`NetworkedClient::subscribe_world`]; the embedder forwards
+    /// the wire message to the server and routes the resulting
+    /// [`ClientInput::ReceiveWorldSubscribed`] (or
+    /// [`ClientInput::ReceiveSubscribeRejected`]) back into the client.
+    SendSubscribeWorld(SubscribeWorld),
+    /// Send a world-unsubscribe request to the server.
+    SendUnsubscribeWorld(UnsubscribeWorld),
+    /// A world subscription was rejected by the server. UI surface for
+    /// "world doesn't exist". The matching `ClientRequestId` lets the
+    /// game layer correlate with the original
+    /// [`Self::SendSubscribeWorld`] it dispatched.
+    WorldSubscriptionRejected {
+        request_id: ClientRequestId,
+        world_id: WorldId,
+        reason: SubscribeRejectionReason,
+    },
 }
 
 /// Sim-only state carried alongside the `Universe` inside
@@ -410,6 +443,15 @@ pub struct SimState {
     /// in the universe. Multi-tenant servers use the welcome echo to tell
     /// each client which subset they own.
     pub(crate) assigned_worlds: Vec<WorldId>,
+    /// Monotonic counter for [`ClientRequestId`] allocation on
+    /// connection-scoped RPCs (subscribe / unsubscribe). Each call to
+    /// [`NetworkedClient::subscribe_world`] /
+    /// [`NetworkedClient::unsubscribe_world`] picks the next value and
+    /// echoes it on the wire so the matching ack/reject can be
+    /// correlated. Distinct from the segment-scoped `next_request_id`
+    /// inside `requests` (which sits on a different lifetime — segment
+    /// generation rolls invalidate it).
+    pub(crate) next_client_request_id: u64,
     /// Buffer of in-transit drone flights destined for this client's segments.
     ///
     /// Populated by every `ServerTick.incoming_drone_flights` payload (insert
@@ -461,6 +503,7 @@ impl NetworkedClient {
                 my_client_id: None,
                 world_sync_scratch: Vec::new(),
                 assigned_worlds: Vec::new(),
+                next_client_request_id: 0,
                 incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
@@ -494,6 +537,7 @@ impl NetworkedClient {
                 // same accessor a networked client would use after
                 // welcome.
                 assigned_worlds: vec![world],
+                next_client_request_id: 0,
                 incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
@@ -900,6 +944,15 @@ impl NetworkedClient {
                 pending_world_mutations,
                 handle_id_mappings,
             ),
+            ClientInput::ReceiveWorldSubscribed(ack) => {
+                handle_world_subscribed_inner(self.host.universe_mut(), &mut self.sim_state, ack)
+            }
+            ClientInput::ReceiveSubscribeRejected(rej) => {
+                handle_subscribe_rejected_inner(&mut self.sim_state, rej)
+            }
+            ClientInput::ReceiveWorldUnsubscribed(ack) => {
+                handle_world_unsubscribed_inner(&mut self.sim_state, ack)
+            }
             ClientInput::Disconnected => handle_disconnected_inner(&mut self.sim_state),
         }
     }
@@ -1084,6 +1137,40 @@ impl NetworkedClient {
             &mut self.sim_state,
             assigned_segments,
             assigned_worlds,
+        )
+    }
+
+    /// Submits a world-subscribe request to the server. Allocates a
+    /// fresh [`ClientRequestId`] and emits the wire payload as
+    /// [`ClientOutput::SendSubscribeWorld`]; returns the request id so
+    /// the caller can correlate with the eventual
+    /// [`ClientInput::ReceiveWorldSubscribed`] /
+    /// [`ClientInput::ReceiveSubscribeRejected`].
+    pub fn subscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
+        let request_id = ClientRequestId(self.sim_state.next_client_request_id);
+        self.sim_state.next_client_request_id =
+            self.sim_state.next_client_request_id.wrapping_add(1);
+        let request = SubscribeWorld {
+            request_id,
+            world_id,
+        };
+        (request_id, vec![ClientOutput::SendSubscribeWorld(request)])
+    }
+
+    /// Sibling of [`Self::subscribe_world`] for unsubscribing. Returns
+    /// the [`ClientRequestId`] for correlation with the eventual
+    /// [`ClientInput::ReceiveWorldUnsubscribed`].
+    pub fn unsubscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
+        let request_id = ClientRequestId(self.sim_state.next_client_request_id);
+        self.sim_state.next_client_request_id =
+            self.sim_state.next_client_request_id.wrapping_add(1);
+        let request = UnsubscribeWorld {
+            request_id,
+            world_id,
+        };
+        (
+            request_id,
+            vec![ClientOutput::SendUnsubscribeWorld(request)],
         )
     }
 
@@ -1739,6 +1826,69 @@ pub fn handle_welcome_inner(
         sim_state.state = ClientState::Running;
         vec![ClientOutput::Ready]
     }
+}
+
+/// Free-fn body for [`ClientInput::ReceiveWorldSubscribed`]. Adds the
+/// new world to the local universe (with placeholder coords; a
+/// follow-up `ReceiveUniverseSnapshot` overwrites with real state) and
+/// extends `sim_state.assigned_worlds`. Idempotent: re-subscribing to
+/// a world the client already tracks is a no-op (sorted insert with
+/// dedup). Emits no outputs — the game layer correlates the matching
+/// `ClientRequestId` against its dispatched
+/// [`ClientOutput::SendSubscribeWorld`] without an explicit "confirmed"
+/// signal, matching the existing `SegmentMutationAccepted` pattern.
+#[doc(hidden)]
+pub fn handle_world_subscribed_inner(
+    universe: &mut Universe,
+    sim_state: &mut SimState,
+    ack: WorldSubscribed,
+) -> Vec<ClientOutput> {
+    universe.ensure_world(ack.world_id, factory_types::WorldCoords::default());
+    if !sim_state.assigned_worlds.contains(&ack.world_id) {
+        sim_state.assigned_worlds.push(ack.world_id);
+        sim_state.assigned_worlds.sort();
+    }
+    info!(
+        "Client subscribed to world {:?} (request_id={:?})",
+        ack.world_id, ack.request_id
+    );
+    vec![]
+}
+
+/// Free-fn body for [`ClientInput::ReceiveSubscribeRejected`]. Surfaces
+/// the rejection as [`ClientOutput::WorldSubscriptionRejected`] for the
+/// game layer; no local state mutation.
+#[doc(hidden)]
+pub fn handle_subscribe_rejected_inner(
+    _sim_state: &mut SimState,
+    rejection: SubscribeRejected,
+) -> Vec<ClientOutput> {
+    warn!(
+        "Subscribe rejected for world {:?}: {:?} (request_id={:?})",
+        rejection.world_id, rejection.reason, rejection.request_id
+    );
+    vec![ClientOutput::WorldSubscriptionRejected {
+        request_id: rejection.request_id,
+        world_id: rejection.world_id,
+        reason: rejection.reason,
+    }]
+}
+
+/// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`]. Drops the
+/// world from `sim_state.assigned_worlds`. The world stays in the local
+/// universe (re-subscribing later would resync via snapshot), but no
+/// further broadcasts for that world are observed.
+#[doc(hidden)]
+pub fn handle_world_unsubscribed_inner(
+    sim_state: &mut SimState,
+    ack: WorldUnsubscribed,
+) -> Vec<ClientOutput> {
+    sim_state.assigned_worlds.retain(|w| *w != ack.world_id);
+    info!(
+        "Client unsubscribed from world {:?} (request_id={:?})",
+        ack.world_id, ack.request_id
+    );
+    vec![]
 }
 
 /// Free-fn body of [`NetworkedClient::handle_load_segment`]. Touches

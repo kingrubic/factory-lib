@@ -275,7 +275,30 @@ impl ListenHost {
         // strictly match origin when a `SegmentMutationScheduled` echoes back
         // (see `NetworkedClient::set_client_id`).
         client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
-        Self { client, server }
+        // Subscribe the local client to every world the standalone
+        // constructor auto-allocated (today: only `WorldId(0)`). Boots
+        // the per-world subscription set so segment-add via the §6.2
+        // broadcast filter picks the local client up. Worlds added
+        // *after* construction still flow through `add_segment` /
+        // `insert_segment`, which extend the subscription via
+        // `append_client_segment`. Loopback observers (the local client)
+        // are also wildcard-included by the filter helpers as a
+        // belt-and-suspenders, so this subscribe is for protocol
+        // hygiene rather than load-bearing for filtering.
+        let mut listen = Self { client, server };
+        let initial_worlds: Vec<WorldId> = listen.client.universe().worlds().collect();
+        for world_id in initial_worlds {
+            let _ = listen
+                .server_view()
+                .process(ServerInput::ClientSubscribeWorld {
+                    client: LISTEN_HOST_LOCAL_CLIENT,
+                    request: factory_protocol::SubscribeWorld {
+                        request_id: factory_types::ClientRequestId(0),
+                        world_id,
+                    },
+                });
+        }
+        listen
     }
 
     // -----------------------------------------------------------------------
