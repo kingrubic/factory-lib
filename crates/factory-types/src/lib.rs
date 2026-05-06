@@ -1168,6 +1168,51 @@ impl RequestId {
     }
 }
 
+/// Client-scoped request identifier for connection-level RPCs.
+///
+/// Distinct from [`RequestId`] (which is segment-scoped and lives inside the
+/// drone-flight / mutation request flow). `ClientRequestId` identifies a
+/// request whose scope is the *client connection itself* — e.g. world
+/// subscribe / unsubscribe — where the segment-scoped tuple
+/// `(segment_index, segment_generation, sequence)` doesn't apply because the
+/// request crosses worlds (or refers to none yet).
+///
+/// Allocated by the client via a per-connection monotonic counter; the server
+/// echoes it in the matching reply. Stable wire shape across all
+/// connection-level RPC families.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+pub struct ClientRequestId(pub u64);
+
+impl ClientRequestId {
+    #[inline]
+    pub const fn new(value: u64) -> Self {
+        Self(value)
+    }
+}
+
+impl From<u64> for ClientRequestId {
+    #[inline]
+    fn from(value: u64) -> Self {
+        Self(value)
+    }
+}
+
 define_simple_id!(DroneNetworkId, u32);
 
 impl DroneNetworkId {

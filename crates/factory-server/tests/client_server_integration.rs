@@ -145,8 +145,19 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+                ServerOutput::BroadcastSegmentMutationScheduled {
+                    recipients,
+                    scheduled,
+                } => {
+                    // Only deliver to recipients in the broadcast filter
+                    // — the post-PR-C wire shape pre-filters per-client
+                    // by world ownership; embedders honor the list
+                    // verbatim (the `recipients` slice is the §6.2
+                    // consistency invariant in action).
                     for (handle, client) in &mut self.clients {
+                        if !recipients.contains(handle) {
+                            continue;
+                        }
                         let co = client.process(ClientInput::ReceiveSegmentMutationScheduled(
                             scheduled.clone(),
                         ));
@@ -584,7 +595,7 @@ fn snapshot_includes_pending_mutations() {
     });
     // Dispatch broadcast to client A
     for output in &outputs {
-        if let ServerOutput::BroadcastSegmentMutationScheduled(scheduled) = output {
+        if let ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } = output {
             client_a.process(ClientInput::ReceiveSegmentMutationScheduled(
                 scheduled.clone(),
             ));
@@ -677,7 +688,7 @@ fn snapshot_includes_pending_power_topology() {
         request,
     });
     for output in &outputs {
-        if let ServerOutput::BroadcastWorldMutationScheduled(scheduled) = output {
+        if let ServerOutput::BroadcastWorldMutationScheduled { scheduled, .. } = output {
             client_a.process(ClientInput::ReceiveWorldMutationScheduled(
                 scheduled.clone(),
             ));
@@ -988,7 +999,7 @@ fn snapshot_sync_after_mutations_applied() {
             request,
         });
         for output in &outputs {
-            if let ServerOutput::BroadcastSegmentMutationScheduled(scheduled) = output {
+            if let ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } = output {
                 client_a.process(ClientInput::ReceiveSegmentMutationScheduled(
                     scheduled.clone(),
                 ));
@@ -1045,7 +1056,7 @@ fn dispatch_to_client_no_ack(
                     world_checksums: world_checksums.clone(),
                 });
             }
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 client.process(ClientInput::ReceiveSegmentMutationScheduled(
                     scheduled.clone(),
                 ));
@@ -1102,7 +1113,7 @@ fn dispatch_to_client(
                     }
                 }
             }
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 client.process(ClientInput::ReceiveSegmentMutationScheduled(
                     scheduled.clone(),
                 ));
@@ -1864,7 +1875,9 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     let batch1_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 100 => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: s, .. }
+                if s.request_id == 100 =>
+            {
                 Some(s.handle)
             }
             _ => None,
@@ -2150,7 +2163,9 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     let real_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 50 => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: s, .. }
+                if s.request_id == 50 =>
+            {
                 Some(s.handle)
             }
             _ => None,
@@ -2276,7 +2291,9 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     let batch1_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 10 => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: s, .. }
+                if s.request_id == 10 =>
+            {
                 Some(s.handle)
             }
             _ => None,
@@ -4694,6 +4711,331 @@ mod overlay_pr6 {
         assert_eq!(
             b_hash, server_hash,
             "client B must hash identically to server"
+        );
+    }
+}
+
+// =============================================================================
+// Subscribe protocol + broadcast filtering tests (PR-C / Phase 1 §6.1, §6.2)
+// =============================================================================
+//
+// These tests exercise the post-PR-C wire surface directly via
+// `DedicatedServer::process` / `force_tick` rather than going through the
+// `TestHarness` (which pre-assigns every client to every world via
+// `AssignClient`). The subscribe protocol path needs to start from an
+// unsubscribed client to prove the messages do their job.
+
+#[cfg(test)]
+mod subscribe_protocol_tests {
+    use super::*;
+    use factory_protocol::{SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld};
+    use factory_types::{ClientRequestId, WorldCoords, WorldId};
+
+    fn build_two_world_universe() -> (Universe, WorldId, WorldId, SegmentId, SegmentId) {
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+        let seg_b = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_b);
+        let seg_b_id = universe.add_segment(world_b, seg_b).unwrap();
+        (universe, world_a, world_b, seg_a_id, seg_b_id)
+    }
+
+    #[test]
+    fn subscribe_world_round_trip_acks() {
+        let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client = ClientHandle(1);
+        // Bare AssignClient (no worlds) so the client exists but observes nothing.
+        let _ = server.process(ServerInput::AssignClient {
+            client,
+            worlds: vec![],
+        });
+
+        let outputs = server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(7),
+                world_id: world_a,
+            },
+        });
+        let acked = outputs.iter().any(|o| matches!(
+            o,
+            ServerOutput::SendWorldSubscribed { client: c, ack }
+                if *c == client && ack.world_id == world_a && ack.request_id == ClientRequestId(7)
+        ));
+        assert!(
+            acked,
+            "expected SendWorldSubscribed for world_a, got {:?}",
+            outputs
+        );
+    }
+
+    #[test]
+    fn subscribe_unknown_world_rejects() {
+        let (universe, _world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client = ClientHandle(1);
+        let _ = server.process(ServerInput::AssignClient {
+            client,
+            worlds: vec![],
+        });
+
+        let bogus = WorldId(999);
+        let outputs = server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(11),
+                world_id: bogus,
+            },
+        });
+        let rejected = outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::SendSubscribeRejected { client: c, rejection }
+                    if *c == client
+                        && rejection.world_id == bogus
+                        && rejection.reason == SubscribeRejectionReason::WorldNotFound
+            )
+        });
+        assert!(
+            rejected,
+            "expected SendSubscribeRejected, got {:?}",
+            outputs
+        );
+    }
+
+    #[test]
+    fn unsubscribe_world_acks_and_drops_subscription() {
+        let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client = ClientHandle(1);
+        let _ = server.process(ServerInput::AssignClient {
+            client,
+            worlds: vec![world_a],
+        });
+
+        let outputs = server.process(ServerInput::ClientUnsubscribeWorld {
+            client,
+            request: UnsubscribeWorld {
+                request_id: ClientRequestId(42),
+                world_id: world_a,
+            },
+        });
+        let acked = outputs.iter().any(|o| matches!(
+            o,
+            ServerOutput::SendWorldUnsubscribed { client: c, ack }
+                if *c == client && ack.world_id == world_a && ack.request_id == ClientRequestId(42)
+        ));
+        assert!(acked, "expected SendWorldUnsubscribed, got {:?}", outputs);
+    }
+
+    #[test]
+    fn subscribe_is_idempotent() {
+        let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client = ClientHandle(1);
+        let _ = server.process(ServerInput::AssignClient {
+            client,
+            worlds: vec![world_a],
+        });
+
+        // Subscribing again to the same world acks again — no error surface
+        // for already-subscribed (the client may have lost track of its
+        // subscription state across reconnects).
+        let outputs = server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(2),
+                world_id: world_a,
+            },
+        });
+        let acked = outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::SendWorldSubscribed { client: c, ack }
+                    if *c == client && ack.world_id == world_a
+            )
+        });
+        assert!(acked, "subscribing again must ack, not error");
+    }
+}
+
+#[cfg(test)]
+mod broadcast_filter_tests {
+    use super::*;
+    use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
+    use factory_types::{StorageRef, WorldCoords};
+
+    /// Two clients, each subscribed to their own disjoint world.
+    /// Mutations submitted by client A on world A's segment must NOT
+    /// land in client B's broadcast list (and vice-versa) — every
+    /// fan-out point honors the §6.2 filter consistently.
+    #[test]
+    fn two_clients_disjoint_worlds_dont_see_each_others_mutations() {
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+        let seg_b = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_b);
+        let seg_b_id = universe.add_segment(world_b, seg_b).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+        let client_a = ClientHandle(1);
+        let client_b = ClientHandle(2);
+        let _ = server.process(ServerInput::AssignClient {
+            client: client_a,
+            worlds: vec![world_a],
+        });
+        let _ = server.process(ServerInput::AssignClient {
+            client: client_b,
+            worlds: vec![world_b],
+        });
+
+        // Client A submits a mutation on world A's segment.
+        let outputs = server.process(ServerInput::ClientMutation {
+            client: client_a,
+            request: SegmentMutationRequest {
+                request_id: 100,
+                segment_id: seg_a_id,
+                operations: vec![SegmentOp::AddStorage {
+                    spec: factory_core::world::StorageSpec::new(50, cfg),
+                }],
+            },
+        });
+
+        // Schedule-time filter: only client_a should be in the recipients
+        // (the world is exclusive to client_a's subscription).
+        let scheduled = outputs.iter().find_map(|o| match o {
+            ServerOutput::BroadcastSegmentMutationScheduled {
+                recipients,
+                scheduled,
+            } if scheduled.request_id == 100 => Some(recipients.clone()),
+            _ => None,
+        });
+        let scheduled =
+            scheduled.expect("expected BroadcastSegmentMutationScheduled for request_id=100");
+        assert!(
+            scheduled.contains(&client_a),
+            "scheduling client must be a recipient, got {:?}",
+            scheduled
+        );
+        assert!(
+            !scheduled.contains(&client_b),
+            "client_b must NOT be a recipient (subscribed to world_b only), got {:?}",
+            scheduled
+        );
+
+        // Apply-time filter: tick once. SendTick to client_b must have
+        // an empty `segment_mutations_applied` list (the world A
+        // mutation does not concern world B); SendTick to client_a
+        // must include it.
+        let outputs = server.force_tick();
+        let mut a_count = 0;
+        let mut b_count = 0;
+        for o in &outputs {
+            if let ServerOutput::SendTick {
+                client,
+                segment_mutations_applied,
+                ..
+            } = o
+            {
+                if *client == client_a {
+                    a_count = segment_mutations_applied.len();
+                } else if *client == client_b {
+                    b_count = segment_mutations_applied.len();
+                }
+            }
+        }
+        assert_eq!(
+            a_count, 1,
+            "client_a must see the world A mutation in SendTick"
+        );
+        assert_eq!(
+            b_count, 0,
+            "client_b must NOT see world A mutations in SendTick (subscribed to world_b only)"
+        );
+
+        // Belt-and-suspenders: starting state confirms the segments live
+        // on the right worlds. (No assert on seg_b_id usage — just keep
+        // the binding alive so an over-eager reformat doesn't drop the
+        // setup symbol.)
+        let _ = StorageRef::new(seg_b_id, factory_types::StorageId(0));
+    }
+
+    /// Cancel-time filter: cancellation broadcast for a handle scoped
+    /// to world A's segment must reach client_a only.
+    #[test]
+    fn cancel_filter_targets_only_subscribers_of_owning_world() {
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+        let seg_b = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_b);
+        let _ = universe.add_segment(world_b, seg_b).unwrap();
+
+        let mut server = DedicatedServer::new(universe);
+        let client_a = ClientHandle(1);
+        let client_b = ClientHandle(2);
+        let _ = server.process(ServerInput::AssignClient {
+            client: client_a,
+            worlds: vec![world_a],
+        });
+        let _ = server.process(ServerInput::AssignClient {
+            client: client_b,
+            worlds: vec![world_b],
+        });
+
+        // Schedule a server-origin mutation on world A; cancel before apply.
+        let (handle, _outs) = server
+            .schedule_server_mutation(
+                world_a,
+                seg_a_id,
+                vec![SegmentOp::AddStorage {
+                    spec: factory_core::world::StorageSpec::new(50, cfg),
+                }],
+                10, // far-future apply tick
+            )
+            .expect("schedule must succeed");
+
+        let outputs = server
+            .cancel_scheduled(handle)
+            .expect("cancel must succeed");
+        let cancelled = outputs.iter().find_map(|o| match o {
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } if cancelled.handle == handle => Some(recipients.clone()),
+            _ => None,
+        });
+        let cancelled = cancelled.expect("expected BroadcastCancelled for the handle");
+        assert!(
+            cancelled.contains(&client_a),
+            "world_a subscriber must receive the cancel, got {:?}",
+            cancelled
+        );
+        assert!(
+            !cancelled.contains(&client_b),
+            "world_b subscriber must NOT receive the world_a cancel, got {:?}",
+            cancelled
         );
     }
 }

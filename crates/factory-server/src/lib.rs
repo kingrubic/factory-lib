@@ -56,7 +56,8 @@ use factory_protocol::power_topology::{
 use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
     CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneFlightSchedule,
-    SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
+    SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
+    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -124,6 +125,23 @@ pub enum ServerInput {
         at_tick: Ticks,
         local_checksum: Option<u64>,
     },
+    /// Client requests to start observing a world. On success the server
+    /// extends `ClientState::assigned_worlds` (and recomputes
+    /// `assigned_segments` from the world's segment set), then emits
+    /// [`ServerOutput::SendWorldSubscribed`]. On failure (world not in
+    /// the universe) it emits [`ServerOutput::SendSubscribeRejected`].
+    ClientSubscribeWorld {
+        client: ClientHandle,
+        request: SubscribeWorld,
+    },
+    /// Client requests to stop observing a world. Removes `world_id`
+    /// from `assigned_worlds`, recomputes `assigned_segments`, and emits
+    /// [`ServerOutput::SendWorldUnsubscribed`]. Idempotent: unsubscribing
+    /// from a world the client wasn't subscribed to still acks.
+    ClientUnsubscribeWorld {
+        client: ClientHandle,
+        request: UnsubscribeWorld,
+    },
 }
 
 /// Output events produced by the factory subsystem.
@@ -155,14 +173,47 @@ pub enum ServerOutput {
         assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
     },
-    /// Broadcast a scheduled mutation to all clients.
-    BroadcastSegmentMutationScheduled(SegmentMutationScheduled),
-    /// Broadcast a scheduled power-topology request to all clients.
-    BroadcastWorldMutationScheduled(WorldMutationScheduled),
-    /// Broadcast a cancellation of a scheduled entry (segment or power-
-    /// topology family — handles are unique across both). Clients search
+    /// Broadcast a scheduled mutation. The `recipients` field is the
+    /// pre-filtered list of clients whose `assigned_worlds` includes the
+    /// owning world of the broadcast's segment; embedders deliver the
+    /// payload to exactly those clients. Empty `recipients` means no
+    /// connected client observes the affected world (the broadcast may
+    /// still be emitted for completeness — embedders simply ignore it).
+    BroadcastSegmentMutationScheduled {
+        recipients: Vec<ClientHandle>,
+        scheduled: SegmentMutationScheduled,
+    },
+    /// Broadcast a scheduled power-topology request. `recipients` is
+    /// pre-filtered by the request's `world_id` against each client's
+    /// `assigned_worlds`.
+    BroadcastWorldMutationScheduled {
+        recipients: Vec<ClientHandle>,
+        scheduled: WorldMutationScheduled,
+    },
+    /// Broadcast a cancellation of a scheduled entry. Clients search
     /// their scheduled queues by handle and drop the matching entry.
-    BroadcastCancelled(Cancelled),
+    /// `recipients` is pre-filtered by the cancelled handle's owning
+    /// scope (resolved via the server's handle index against each
+    /// client's `assigned_worlds`).
+    BroadcastCancelled {
+        recipients: Vec<ClientHandle>,
+        cancelled: Cancelled,
+    },
+    /// Acknowledge a [`ServerInput::ClientSubscribeWorld`] success.
+    SendWorldSubscribed {
+        client: ClientHandle,
+        ack: WorldSubscribed,
+    },
+    /// Reject a [`ServerInput::ClientSubscribeWorld`] (e.g. unknown world).
+    SendSubscribeRejected {
+        client: ClientHandle,
+        rejection: SubscribeRejected,
+    },
+    /// Acknowledge a [`ServerInput::ClientUnsubscribeWorld`].
+    SendWorldUnsubscribed {
+        client: ClientHandle,
+        ack: WorldUnsubscribed,
+    },
     /// Send a full universe snapshot to a client (initial sync or resync).
     SendUniverseSnapshot {
         client: ClientHandle,
@@ -685,8 +736,11 @@ impl DedicatedServer {
         &mut self,
         handle: ScheduledMutationHandle,
     ) -> Result<Vec<ServerOutput>, CancelError> {
-        self.server
-            .cancel_scheduled(handle, CancellationReason::ServerRequested)
+        self.server.cancel_scheduled(
+            self.host.universe(),
+            handle,
+            CancellationReason::ServerRequested,
+        )
     }
 }
 
@@ -846,9 +900,13 @@ impl ServerSubsystem {
             handle, apply_at_tick, effective_delay
         );
 
+        let recipients = recipients_for_segment(universe, self, segment);
         Ok((
             handle,
-            vec![ServerOutput::BroadcastSegmentMutationScheduled(broadcast)],
+            vec![ServerOutput::BroadcastSegmentMutationScheduled {
+                recipients,
+                scheduled: broadcast,
+            }],
         ))
     }
 
@@ -910,9 +968,13 @@ impl ServerSubsystem {
             handle, apply_at_tick, world_id, effective_delay
         );
 
+        let recipients = recipients_for_world(self, world_id);
         Ok((
             handle,
-            vec![ServerOutput::BroadcastWorldMutationScheduled(broadcast)],
+            vec![ServerOutput::BroadcastWorldMutationScheduled {
+                recipients,
+                scheduled: broadcast,
+            }],
         ))
     }
 
@@ -1074,7 +1136,11 @@ impl ServerSubsystem {
     /// bookkeeping. Worse, apply-time failures for those entries routed
     /// `RejectMutation` at a stale client handle instead of broadcasting
     /// a terminal cancel.
-    fn cancel_client_handles(&mut self, client: ClientHandle) -> Vec<ServerOutput> {
+    fn cancel_client_handles(
+        &mut self,
+        universe: &Universe,
+        client: ClientHandle,
+    ) -> Vec<ServerOutput> {
         // Collect scheduled handles first so we aren't mutating
         // handle_index during the iteration that sources them.
         let scheduled_handles: Vec<ScheduledMutationHandle> = self
@@ -1091,7 +1157,7 @@ impl ServerSubsystem {
         for handle in scheduled_handles {
             // Disconnect is the authoritative cancel reason: this is a
             // server-driven teardown for a client that went away.
-            match self.cancel_scheduled(handle, CancellationReason::ServerRequested) {
+            match self.cancel_scheduled(universe, handle, CancellationReason::ServerRequested) {
                 Ok(mut o) => outputs.append(&mut o),
                 Err(_) => {
                     // Handle transitioned between the iteration snapshot
@@ -1134,6 +1200,7 @@ impl ServerSubsystem {
     /// (bounded by the effective floor window × typical submission rate).
     pub fn cancel_scheduled(
         &mut self,
+        universe: &Universe,
         handle: ScheduledMutationHandle,
         reason: CancellationReason,
     ) -> Result<Vec<ServerOutput>, CancelError> {
@@ -1153,6 +1220,10 @@ impl ServerSubsystem {
                 return Err(CancelError::NotFound { handle });
             }
         };
+        // Compute recipients before mutating the queues / index. The
+        // helper reads the wire payload to find the owning scope, so it
+        // must run while the entry is still indexed.
+        let recipients = recipients_for_scheduled_handle(universe, self, handle);
         match family {
             HandleFamily::Segment => {
                 let queue = self
@@ -1180,10 +1251,10 @@ impl ServerSubsystem {
             "Cancelled scheduled entry handle={:?} family={:?} tick={} (reason={:?})",
             handle, family, tick, reason
         );
-        Ok(vec![ServerOutput::BroadcastCancelled(Cancelled {
-            handle,
-            reason,
-        })])
+        Ok(vec![ServerOutput::BroadcastCancelled {
+            recipients,
+            cancelled: Cancelled { handle, reason },
+        }])
     }
 
     /// Returns whether all clients have acknowledged the current tick.
@@ -1264,14 +1335,27 @@ impl ServerSubsystem {
     }
 
     /// Appends `segment` to a client's assigned-segment list if not
-    /// already present. Used by `factory_host::ListenHost::add_segment`
-    /// to keep the local client's ownership in sync with the shared
-    /// universe. No-op for unknown clients.
-    pub fn append_client_segment(&mut self, client: ClientHandle, segment: SegmentId) {
-        if let Some(state) = self.clients.get_mut(&client)
-            && !state.assigned_segments.contains(&segment)
-        {
+    /// already present, and ensures `world_id` is in the client's
+    /// `assigned_worlds`. Used by `factory_host::ListenHost::add_segment`
+    /// to keep the local client's subscription set in sync with the
+    /// shared universe — both fields move together so broadcast
+    /// filtering (which keys on `assigned_worlds`) sees the segment as
+    /// owned. No-op for unknown clients.
+    pub fn append_client_segment(
+        &mut self,
+        client: ClientHandle,
+        world_id: WorldId,
+        segment: SegmentId,
+    ) {
+        let Some(state) = self.clients.get_mut(&client) else {
+            return;
+        };
+        if !state.assigned_segments.contains(&segment) {
             state.assigned_segments.push(segment);
+        }
+        if !state.assigned_worlds.contains(&world_id) {
+            state.assigned_worlds.push(world_id);
+            state.assigned_worlds.sort();
         }
     }
 
@@ -1364,7 +1448,7 @@ impl<'a> ServerView<'a> {
             }
             ServerInput::ClientDisconnected { client } => {
                 self.server.clients.remove(&client);
-                let outputs = self.server.cancel_client_handles(client);
+                let outputs = self.server.cancel_client_handles(self.universe, client);
                 info!("Client {:?} disconnected", client);
                 outputs
             }
@@ -1378,7 +1462,7 @@ impl<'a> ServerView<'a> {
                 handle_client_power_topology_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientCancelScheduledMutation { client, cancel } => {
-                handle_client_cancel_scheduled_impl(self.server, client, cancel)
+                handle_client_cancel_scheduled_impl(self.universe, self.server, client, cancel)
             }
             ServerInput::ClientRequestResync {
                 client,
@@ -1391,6 +1475,12 @@ impl<'a> ServerView<'a> {
                 at_tick,
                 local_checksum,
             ),
+            ServerInput::ClientSubscribeWorld { client, request } => {
+                handle_client_subscribe_world_impl(self.universe, self.server, client, request)
+            }
+            ServerInput::ClientUnsubscribeWorld { client, request } => {
+                handle_client_unsubscribe_world_impl(self.universe, self.server, client, request)
+            }
         }
     }
 
@@ -1550,6 +1640,112 @@ fn handle_assign_client_impl(
             handle_id_mappings: bundle.handle_id_mappings,
         },
     ]
+}
+
+/// Recomputes a client's `assigned_segments` cache from the union of
+/// segments owned by every world in `assigned_worlds`. Called on every
+/// subscribe / unsubscribe to keep the segment cache in lockstep with
+/// the world subscription set — broadcast filtering and mutation
+/// validation both consult the cached segment list.
+fn recompute_assigned_segments(universe: &Universe, worlds: &[WorldId]) -> Vec<SegmentId> {
+    worlds
+        .iter()
+        .flat_map(|&world_id| {
+            universe
+                .world(world_id)
+                .map(|w| w.segments().collect::<Vec<_>>())
+                .unwrap_or_default()
+        })
+        .collect()
+}
+
+/// Handles a [`ServerInput::ClientSubscribeWorld`]. On success extends
+/// the client's `assigned_worlds` (deduped) and refreshes `assigned_segments`,
+/// then acks via [`ServerOutput::SendWorldSubscribed`]. Unknown world →
+/// [`ServerOutput::SendSubscribeRejected`] with [`SubscribeRejectionReason::WorldNotFound`].
+fn handle_client_subscribe_world_impl(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    request: SubscribeWorld,
+) -> Vec<ServerOutput> {
+    if !server.clients.contains_key(&client) {
+        warn!(
+            "Subscribe from unknown client {:?}, world={:?}",
+            client, request.world_id
+        );
+        return vec![];
+    }
+    if universe.world(request.world_id).is_none() {
+        return vec![ServerOutput::SendSubscribeRejected {
+            client,
+            rejection: SubscribeRejected {
+                request_id: request.request_id,
+                world_id: request.world_id,
+                reason: SubscribeRejectionReason::WorldNotFound,
+            },
+        }];
+    }
+    let state = server
+        .clients
+        .get_mut(&client)
+        .expect("contains_key check above guarantees presence");
+    if !state.assigned_worlds.contains(&request.world_id) {
+        state.assigned_worlds.push(request.world_id);
+        state.assigned_worlds.sort();
+        state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
+    }
+    debug!(
+        "Client {:?} subscribed to world {:?} (request_id={:?})",
+        client, request.world_id, request.request_id
+    );
+    vec![ServerOutput::SendWorldSubscribed {
+        client,
+        ack: WorldSubscribed {
+            request_id: request.request_id,
+            world_id: request.world_id,
+        },
+    }]
+}
+
+/// Handles a [`ServerInput::ClientUnsubscribeWorld`]. Removes the world
+/// from `assigned_worlds`, refreshes `assigned_segments`, and acks via
+/// [`ServerOutput::SendWorldUnsubscribed`]. Idempotent — unsubscribing
+/// from a world the client wasn't subscribed to still acks (no error
+/// surface for the harmless case).
+fn handle_client_unsubscribe_world_impl(
+    universe: &Universe,
+    server: &mut ServerSubsystem,
+    client: ClientHandle,
+    request: UnsubscribeWorld,
+) -> Vec<ServerOutput> {
+    if !server.clients.contains_key(&client) {
+        warn!(
+            "Unsubscribe from unknown client {:?}, world={:?}",
+            client, request.world_id
+        );
+        return vec![];
+    }
+    let state = server
+        .clients
+        .get_mut(&client)
+        .expect("contains_key check above guarantees presence");
+    let prior_len = state.assigned_worlds.len();
+    state.assigned_worlds.retain(|w| *w != request.world_id);
+    if state.assigned_worlds.len() != prior_len {
+        state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
+    }
+    debug!(
+        "Client {:?} unsubscribed from world {:?} (request_id={:?})",
+        client, request.world_id, request.request_id
+    );
+    vec![ServerOutput::SendWorldUnsubscribed {
+        client,
+        ack: WorldUnsubscribed {
+            request_id: request.request_id,
+            world_id: request.world_id,
+        },
+    }]
 }
 
 /// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
@@ -1727,7 +1923,11 @@ fn handle_client_mutation_impl(
         broadcast.request_id, handle, client, apply_at_tick, delay
     );
 
-    vec![ServerOutput::BroadcastSegmentMutationScheduled(broadcast)]
+    let recipients = recipients_for_segment(universe, server, broadcast.segment_id);
+    vec![ServerOutput::BroadcastSegmentMutationScheduled {
+        recipients,
+        scheduled: broadcast,
+    }]
 }
 
 /// Free-function helper: validate and schedule a client power-topology request.
@@ -1800,7 +2000,11 @@ fn handle_client_power_topology_impl(
         broadcast.request_id, handle, client, apply_at_tick, broadcast.world_id,
     );
 
-    vec![ServerOutput::BroadcastWorldMutationScheduled(broadcast)]
+    let recipients = recipients_for_world(server, broadcast.world_id);
+    vec![ServerOutput::BroadcastWorldMutationScheduled {
+        recipients,
+        scheduled: broadcast,
+    }]
 }
 
 /// Free-function helper: validate and process a client cancel request.
@@ -1821,6 +2025,7 @@ fn handle_client_power_topology_impl(
 ///   already drained past `apply_at_tick`; storage cannot distinguish.
 ///   Logged at `debug!` (cancel is best-effort, not-found is normal).
 fn handle_client_cancel_scheduled_impl(
+    universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
     cancel: CancelScheduledMutation,
@@ -1863,7 +2068,11 @@ fn handle_client_cancel_scheduled_impl(
             // calls run on the same `&mut ServerSubsystem` with no
             // intervening tick — but treat it the same as the not-found
             // branch above for safety.
-            match server.cancel_scheduled(cancel.handle, CancellationReason::ClientRequested) {
+            match server.cancel_scheduled(
+                universe,
+                cancel.handle,
+                CancellationReason::ClientRequested,
+            ) {
                 Ok(outputs) => outputs,
                 Err(CancelError::NotFound { handle }) => {
                     debug!(
@@ -1926,10 +2135,14 @@ fn apply_pending_power_topology_impl(
             );
             server.index_transition_failed(handle, apply_tick);
             if req.originator.is_none() {
-                rejections.push(ServerOutput::BroadcastCancelled(Cancelled {
-                    handle,
-                    reason: CancellationReason::ApplyFailed,
-                }));
+                let recipients = recipients_for_world(server, req.wire.world_id);
+                rejections.push(ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled: Cancelled {
+                        handle,
+                        reason: CancellationReason::ApplyFailed,
+                    },
+                });
             }
             continue;
         }
@@ -2017,7 +2230,12 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         BTreeMap::new()
     };
 
-    // SendTick for each client
+    // SendTick for each client. The applied-mutation lists are filtered
+    // per-client by world ownership: a client only sees mutations whose
+    // owning world is in their `assigned_worlds`. The same predicate
+    // gates `BroadcastSegmentMutationScheduled` / `BroadcastCancelled` /
+    // `BroadcastWorldMutationScheduled` recipients, so every fan-out
+    // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
         let incoming_flights = collect_incoming_flights(universe, &state.assigned_segments);
 
@@ -2032,12 +2250,30 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
                 .into()
         };
 
+        let local = is_local_client(client);
+        let segment_mutations_for_client: Vec<AppliedSegmentMutation> = applied
+            .iter()
+            .filter(|m| {
+                local
+                    || universe
+                        .world_for_segment(m.segment_id)
+                        .is_some_and(|w| state.assigned_worlds.contains(&w))
+            })
+            .cloned()
+            .collect();
+
+        let world_mutations_for_client: Vec<AppliedWorldMutation> = world_mutations_applied
+            .iter()
+            .filter(|m| local || state.assigned_worlds.contains(&m.world_id))
+            .cloned()
+            .collect();
+
         outputs.push(ServerOutput::SendTick {
             client,
             tick: current,
             incoming_flights,
-            segment_mutations_applied: applied.clone(),
-            world_mutations_applied: world_mutations_applied.clone(),
+            segment_mutations_applied: segment_mutations_for_client,
+            world_mutations_applied: world_mutations_for_client,
             world_checksums,
         });
     }
@@ -2162,10 +2398,14 @@ fn apply_pending_mutations_impl(
                         });
                     }
                     None => {
-                        rejections.push(ServerOutput::BroadcastCancelled(Cancelled {
-                            handle,
-                            reason: CancellationReason::ApplyFailed,
-                        }));
+                        let recipients = recipients_for_segment(universe, server, segment_id);
+                        rejections.push(ServerOutput::BroadcastCancelled {
+                            recipients,
+                            cancelled: Cancelled {
+                                handle,
+                                reason: CancellationReason::ApplyFailed,
+                            },
+                        });
                     }
                 }
             }
@@ -2266,6 +2506,92 @@ fn apply_single_mutation(
     })
 }
 
+/// Returns `true` if the listen-host local client is the recipient: it
+/// always observes every world because it shares the universe with the
+/// server (loopback, no wire serialization). Bypasses the
+/// `assigned_worlds` filter so single-player listen-host sessions don't
+/// have to subscribe explicitly to every world they create.
+fn is_local_client(handle: ClientHandle) -> bool {
+    handle == LISTEN_HOST_LOCAL_CLIENT
+}
+
+/// Returns the recipient list for a segment-scoped broadcast: every client
+/// whose `assigned_worlds` contains the segment's owning world, plus the
+/// listen-host local client (which always observes everything; see
+/// [`is_local_client`]). Iterates `server.clients` in stored order
+/// (a `BTreeMap`) so the emitted recipient list is deterministic
+/// across runs.
+///
+/// Returns the unfiltered listen-host-local client list if the segment
+/// has no owning world (orphaned segment — should not happen in normal
+/// operation).
+fn recipients_for_segment(
+    universe: &Universe,
+    server: &ServerSubsystem,
+    segment_id: SegmentId,
+) -> Vec<ClientHandle> {
+    let world_id = universe.world_for_segment(segment_id);
+    server
+        .clients
+        .iter()
+        .filter(|(handle, state)| {
+            is_local_client(**handle)
+                || world_id.is_some_and(|w| state.assigned_worlds.contains(&w))
+        })
+        .map(|(handle, _)| *handle)
+        .collect()
+}
+
+/// Returns the recipient list for a world-scoped broadcast: every client
+/// whose `assigned_worlds` contains the named world, plus the listen-host
+/// local client.
+fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<ClientHandle> {
+    server
+        .clients
+        .iter()
+        .filter(|(handle, state)| {
+            is_local_client(**handle) || state.assigned_worlds.contains(&world_id)
+        })
+        .map(|(handle, _)| *handle)
+        .collect()
+}
+
+/// Returns the recipient list for a `Cancelled` broadcast of a still-
+/// `Scheduled` handle (pre-apply cancel path). Reads the wire payload
+/// directly from the pending queue to find the owning segment/world,
+/// then defers to [`recipients_for_segment`] / [`recipients_for_world`].
+/// Falls back to every connected client when the queue scan fails to
+/// locate the entry (e.g. an inconsistent index — should not happen).
+fn recipients_for_scheduled_handle(
+    universe: &Universe,
+    server: &ServerSubsystem,
+    handle: ScheduledMutationHandle,
+) -> Vec<ClientHandle> {
+    let fallback = || -> Vec<ClientHandle> { server.clients.keys().copied().collect() };
+    let Some(HandleIndexEntry::Scheduled {
+        family,
+        apply_at_tick,
+        ..
+    }) = server.handle_index.get(&handle)
+    else {
+        return fallback();
+    };
+    match *family {
+        HandleFamily::Segment => server
+            .pending_segment_mutations
+            .get(apply_at_tick)
+            .and_then(|queue| queue.iter().find(|e| e.wire.handle == handle))
+            .map(|e| recipients_for_segment(universe, server, e.wire.segment_id))
+            .unwrap_or_else(fallback),
+        HandleFamily::PowerTopology => server
+            .pending_world_mutations
+            .get(apply_at_tick)
+            .and_then(|queue| queue.iter().find(|e| e.wire.handle == handle))
+            .map(|e| recipients_for_world(server, e.wire.world_id))
+            .unwrap_or_else(fallback),
+    }
+}
+
 /// Projects active outbound `TransportMode::Global` drone flights destined for
 /// `assigned_segments` into wire-format [`DroneFlightSchedule`] records.
 ///
@@ -2323,7 +2649,7 @@ fn collect_incoming_flights(
 /// check. No speculative resync — resync is strictly client-initiated
 /// via [`ServerInput::ClientRequestResync`].
 fn check_client_drift_impl(
-    _universe: &Universe,
+    universe: &Universe,
     server: &mut ServerSubsystem,
     current: Ticks,
 ) -> Vec<ServerOutput> {
@@ -2363,7 +2689,7 @@ fn check_client_drift_impl(
         .collect();
     for client in timed_out_clients {
         server.clients.remove(&client);
-        outputs.extend(server.cancel_client_handles(client));
+        outputs.extend(server.cancel_client_handles(universe, client));
     }
 
     outputs
@@ -2794,7 +3120,7 @@ mod tests {
 
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 assert_eq!(scheduled.request_id, 42);
                 assert_eq!(scheduled.segment_id, segment_id);
                 assert_eq!(scheduled.operations.len(), 1);
@@ -2827,7 +3153,7 @@ mod tests {
             },
         });
         match &mutation_outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 4);
             }
             other => panic!(
@@ -2845,7 +3171,7 @@ mod tests {
             },
         });
         match &power_outputs[0] {
-            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastWorldMutationScheduled { scheduled, .. } => {
                 assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 4);
             }
             other => panic!("expected BroadcastWorldMutationScheduled, got {:?}", other),
@@ -2870,7 +3196,7 @@ mod tests {
 
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 assert_eq!(scheduled.handle, handle);
                 assert!(matches!(scheduled.origin, ScheduledMutationOrigin::Server));
                 assert_eq!(scheduled.request_id, 0);
@@ -2895,7 +3221,7 @@ mod tests {
 
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastWorldMutationScheduled { scheduled, .. } => {
                 assert_eq!(scheduled.handle, handle);
                 assert!(matches!(scheduled.origin, ScheduledMutationOrigin::Server));
                 assert_eq!(scheduled.request_id, 0);
@@ -2923,7 +3249,7 @@ mod tests {
             .unwrap();
 
         match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 // Clamped up to the floor, not the caller's 1.
                 assert_eq!(scheduled.apply_at_tick, current + 5);
             }
@@ -2978,7 +3304,7 @@ mod tests {
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastCancelled(msg) => {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ServerRequested));
             }
@@ -3029,7 +3355,7 @@ mod tests {
             .unwrap();
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         match &outputs[0] {
-            ServerOutput::BroadcastCancelled(msg) => {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
             }
             other => panic!("expected BroadcastCancelled, got {:?}", other),
@@ -3070,10 +3396,13 @@ mod tests {
         assert!(
             outputs.iter().any(|o| matches!(
                 o,
-                ServerOutput::BroadcastCancelled(Cancelled {
-                    handle: h,
-                    reason: CancellationReason::ApplyFailed,
-                }) if *h == handle
+                ServerOutput::BroadcastCancelled {
+                    cancelled: Cancelled {
+                        handle: h,
+                        reason: CancellationReason::ApplyFailed,
+                    },
+                    ..
+                } if *h == handle
             )),
             "expected BroadcastCancelled(ApplyFailed) for handle {:?}, got {:?}",
             handle,
@@ -3103,7 +3432,7 @@ mod tests {
             },
         });
         let handle = match &scheduled_outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => scheduled.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => scheduled.handle,
             other => panic!(
                 "expected BroadcastSegmentMutationScheduled, got {:?}",
                 other
@@ -3116,7 +3445,7 @@ mod tests {
         });
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastCancelled(msg) => {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ClientRequested));
             }
@@ -3150,7 +3479,7 @@ mod tests {
             },
         });
         let handle = match &scheduled_outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => scheduled.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => scheduled.handle,
             other => panic!(
                 "expected BroadcastSegmentMutationScheduled, got {:?}",
                 other
@@ -3219,7 +3548,7 @@ mod tests {
         let in_process = subsystem.cancel_scheduled(handle).unwrap();
         assert_eq!(in_process.len(), 1);
         match &in_process[0] {
-            ServerOutput::BroadcastCancelled(msg) => {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ServerRequested));
             }
@@ -3253,7 +3582,7 @@ mod tests {
             },
         });
         let handle = match &scheduled_outputs[0] {
-            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => scheduled.handle,
+            ServerOutput::BroadcastWorldMutationScheduled { scheduled, .. } => scheduled.handle,
             other => panic!("expected BroadcastWorldMutationScheduled, got {:?}", other),
         };
         assert_eq!(subsystem.pending_world_mutations_count(), 1);
@@ -3293,7 +3622,7 @@ mod tests {
             },
         });
         let handle = match &scheduled_outputs[0] {
-            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => scheduled.handle,
+            ServerOutput::BroadcastWorldMutationScheduled { scheduled, .. } => scheduled.handle,
             other => panic!("expected BroadcastWorldMutationScheduled, got {:?}", other),
         };
         assert_eq!(subsystem.pending_world_mutations_count(), 1);
@@ -3304,7 +3633,7 @@ mod tests {
         });
         assert_eq!(outputs.len(), 1);
         match &outputs[0] {
-            ServerOutput::BroadcastCancelled(msg) => {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ClientRequested));
             }
@@ -3527,7 +3856,7 @@ mod tests {
             },
         });
         let handle = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
         // Right after schedule: index reflects Scheduled state.
@@ -3558,7 +3887,7 @@ mod tests {
             },
         });
         let handle = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
 
@@ -3586,7 +3915,7 @@ mod tests {
             },
         });
         let handle = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
 
@@ -3638,7 +3967,9 @@ mod tests {
                     operations: vec![],
                 },
             });
-            if let ServerOutput::BroadcastSegmentMutationScheduled(m) = &outputs[0] {
+            if let ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } =
+                &outputs[0]
+            {
                 handles.push(m.handle);
             } else {
                 panic!("expected schedule");
@@ -3659,7 +3990,7 @@ mod tests {
         let cancel_broadcasts: Vec<_> = outputs
             .iter()
             .filter_map(|o| match o {
-                ServerOutput::BroadcastCancelled(m) => Some(m),
+                ServerOutput::BroadcastCancelled { cancelled: m, .. } => Some(m),
                 _ => None,
             })
             .collect();
@@ -3711,7 +4042,7 @@ mod tests {
             },
         });
         let batch1_handle = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
         let _ = subsystem.force_tick();
@@ -3832,7 +4163,7 @@ mod tests {
             },
         });
         let batch1 = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
         let _ = subsystem.force_tick();
@@ -3892,7 +4223,7 @@ mod tests {
             },
         });
         let batch1 = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             _ => panic!(),
         };
         let _ = subsystem.force_tick();
@@ -3953,7 +4284,7 @@ mod tests {
             },
         });
         let batch1 = match &outputs[0] {
-            ServerOutput::BroadcastSegmentMutationScheduled(m) => m.handle,
+            ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             _ => panic!(),
         };
         let _ = subsystem.cancel_scheduled(batch1).expect("cancel");

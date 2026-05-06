@@ -75,7 +75,8 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 
 use factory_core::world::WorldIdMappings;
 use factory_types::{
-    FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId,
+    ClientRequestId, FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
+    WorldId,
 };
 use mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled, UniverseIdMappings,
@@ -210,6 +211,37 @@ pub struct ServerWelcome {
     pub initial_tick: Ticks,
 }
 
+/// Acknowledgment that a [`SubscribeWorld`] request landed: the client now
+/// observes the named world's mutations and tick payloads.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorldSubscribed {
+    pub request_id: ClientRequestId,
+    pub world_id: WorldId,
+}
+
+/// Reasons a [`SubscribeWorld`] request can be rejected.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SubscribeRejectionReason {
+    /// The world ID does not exist in the server's universe.
+    WorldNotFound,
+}
+
+/// Negative acknowledgment for a [`SubscribeWorld`] request.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct SubscribeRejected {
+    pub request_id: ClientRequestId,
+    pub world_id: WorldId,
+    pub reason: SubscribeRejectionReason,
+}
+
+/// Acknowledgment that an [`UnsubscribeWorld`] request landed: the client
+/// no longer observes the named world.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct WorldUnsubscribed {
+    pub request_id: ClientRequestId,
+    pub world_id: WorldId,
+}
+
 // =============================================================================
 // Client -> Server Messages
 // =============================================================================
@@ -234,6 +266,32 @@ pub struct ClientTickAck {
     pub tick: Ticks,
 }
 
+/// Client request to start observing a world.
+///
+/// On success the server appends `world_id` to the client's `assigned_worlds`
+/// (and recomputes `assigned_segments` from the world's segment set), then
+/// emits [`WorldSubscribed`]. On failure (world doesn't exist) it emits
+/// [`SubscribeRejected`]. Subsequent broadcast filtering at every fan-out
+/// point includes this client when the broadcast's owning world matches.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct SubscribeWorld {
+    pub request_id: ClientRequestId,
+    pub world_id: WorldId,
+}
+
+/// Client request to stop observing a world.
+///
+/// On success the server removes `world_id` from `assigned_worlds`,
+/// recomputes `assigned_segments`, and emits [`WorldUnsubscribed`]. The
+/// client stops receiving broadcasts for that world starting on the next
+/// tick. Unsubscribing from a world the client wasn't subscribed to is a
+/// no-op (still acked).
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+pub struct UnsubscribeWorld {
+    pub request_id: ClientRequestId,
+    pub world_id: WorldId,
+}
+
 // =============================================================================
 // Protocol Constants
 // =============================================================================
@@ -246,7 +304,7 @@ pub struct ClientTickAck {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

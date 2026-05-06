@@ -447,9 +447,11 @@ impl ListenHost {
         &mut self,
         handle: factory_protocol::ScheduledMutationHandle,
     ) -> Result<Vec<LocalClientEvent>, CancelError> {
-        let outputs = self
-            .server
-            .cancel_scheduled(handle, CancellationReason::ServerRequested)?;
+        let outputs = self.server.cancel_scheduled(
+            self.client.universe(),
+            handle,
+            CancellationReason::ServerRequested,
+        )?;
         Ok(translate_server_outputs(outputs))
     }
 
@@ -636,7 +638,7 @@ impl ListenHost {
     ) -> Result<SegmentId, AddSegmentError> {
         let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
         self.server
-            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
+            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, world_id, id);
         Ok(id)
     }
 
@@ -652,7 +654,7 @@ impl ListenHost {
         self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
         self.server
-            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, id);
+            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, world_id, id);
         Ok(())
     }
 
@@ -1088,16 +1090,22 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     events.push(LocalClientEvent::WorldMutationApplied(Box::new(applied)));
                 }
             }
-            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled {
+                recipients,
+                scheduled,
+            } => {
                 // Server-origin mutations have no client originator — the
                 // upper layer called `schedule_server_mutation` and already
                 // has the handle. Emitting a `SegmentMutationAccepted` event
                 // (whose semantics is "your submission was accepted")
-                // would be misleading.
-                if matches!(
-                    scheduled.origin,
-                    factory_protocol::ScheduledMutationOrigin::Client(_)
-                ) {
+                // would be misleading. The listen-host's local client only
+                // observes broadcasts whose recipient list includes it.
+                if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
+                    && matches!(
+                        scheduled.origin,
+                        factory_protocol::ScheduledMutationOrigin::Client(_)
+                    )
+                {
                     events.push(LocalClientEvent::SegmentMutationAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
@@ -1105,11 +1113,16 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     });
                 }
             }
-            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => {
-                if matches!(
-                    scheduled.origin,
-                    factory_protocol::ScheduledMutationOrigin::Client(_)
-                ) {
+            ServerOutput::BroadcastWorldMutationScheduled {
+                recipients,
+                scheduled,
+            } => {
+                if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
+                    && matches!(
+                        scheduled.origin,
+                        factory_protocol::ScheduledMutationOrigin::Client(_)
+                    )
+                {
                     events.push(LocalClientEvent::WorldMutationAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
@@ -1117,11 +1130,16 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     });
                 }
             }
-            ServerOutput::BroadcastCancelled(msg) => {
-                events.push(LocalClientEvent::Cancelled {
-                    handle: msg.handle,
-                    reason: msg.reason,
-                });
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } => {
+                if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT) {
+                    events.push(LocalClientEvent::Cancelled {
+                        handle: cancelled.handle,
+                        reason: cancelled.reason,
+                    });
+                }
             }
             ServerOutput::RejectMutation { client, rejection }
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
@@ -1159,7 +1177,10 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::SendUniverseSnapshot { .. }
             | ServerOutput::RejectMutation { .. }
             | ServerOutput::RejectPowerTopology { .. }
-            | ServerOutput::TickCompleted { .. } => {}
+            | ServerOutput::TickCompleted { .. }
+            | ServerOutput::SendWorldSubscribed { .. }
+            | ServerOutput::SendSubscribeRejected { .. }
+            | ServerOutput::SendWorldUnsubscribed { .. } => {}
         }
     }
     events
