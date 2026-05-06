@@ -514,7 +514,7 @@ impl LocalBeltCache {
     ///
     /// `observed` must be sorted; binary-searched for each executed belt id. Use
     /// this when the caller wants to bound cache growth to belts the renderer
-    /// is actually watching — the unconditional [`sync_executed_bitmap`] caches
+    /// is actually watching — the unconditional [`Self::sync_executed_bitmap`] caches
     /// every executed belt regardless of whether anything will read it.
     pub fn sync_executed_bitmap_observed(
         &mut self,

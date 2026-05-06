@@ -90,7 +90,7 @@ macro_rules! define_node_graph {
         ///
         /// Uses `BTreeMap`/`BTreeSet` (not hash-based containers) so that the
         /// archived form is bytewise deterministic across independently-built
-        /// instances — required by [`Universe::state_hash`] (gh #67).
+        /// instances — required by [`Universe::state_hash`](crate::world::Universe::state_hash) (gh #67).
         #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
         pub struct $GraphName {
             /// Storage for all nodes.

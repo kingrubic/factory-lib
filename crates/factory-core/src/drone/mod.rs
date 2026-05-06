@@ -6,12 +6,12 @@
 //!
 //! # Key Components
 //!
-//! - [`SegmentStationArrays`](station::SegmentStationArrays) - Segment-local station storage
-//! - [`FlightArrays`](flight::FlightArrays) - In-flight drone tracking and cargo management
-//! - [`DroneNetwork`](network::DroneNetwork) - Network-scoped supply/demand matching
-//! - [`Messages`](messages) - IPC message types for queue-based communication
-//! - [`SupplierCache`](cache::SupplierCache) - Network-level supplier capacity cache
-//! - [`DroneQueues`](queues::DroneQueues) - Double-buffered IPC between segments and networks
+//! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
+//! - [`FlightArrays`](crate::drone::flight::FlightArrays) - In-flight drone tracking and cargo management
+//! - [`DroneNetwork`](crate::drone::network::DroneNetwork) - Network-scoped supply/demand matching
+//! - [`Messages`](crate::drone::messages) - IPC message types for queue-based communication
+//! - [`SupplierCache`](crate::drone::cache::SupplierCache) - Network-level supplier capacity cache
+//! - [`DroneQueues`](crate::drone::queues::DroneQueues) - Double-buffered IPC between segments and networks
 //!
 //! # Design
 //!
@@ -66,7 +66,7 @@
 //!
 //! ## Queue Buffer Swapping
 //!
-//! [`DroneQueues`] uses double-buffered queues for lock-free parallel execution:
+//! [`DroneQueues`](crate::drone::queues::DroneQueues) uses double-buffered queues for lock-free parallel execution:
 //!
 //! - **Outgoing buffers**: Segments write to `outgoing_*` during Phase 2
 //! - **Pending buffers**: Networks read from `pending_*` during Phase 1
@@ -80,14 +80,14 @@
 //!
 //! ## Stale Data Tolerance
 //!
-//! The network's [`SupplierCache`] is intentionally stale (updated at sync barriers).
+//! The network's [`SupplierCache`](crate::drone::cache::SupplierCache) is intentionally stale (updated at sync barriers).
 //! This enables parallel execution but means:
 //!
 //! - Scheduling decisions use cached capacities (up to one tick behind)
 //! - Multiple demands may target the same supplier in one tick
 //! - Dispatch failures are expected and handled via re-scheduling
 //!
-//! The [`DroneNetwork::handle_dispatch_failures`](network::DroneNetwork::handle_dispatch_failures)
+//! The [`DroneNetwork::handle_dispatch_failures`](crate::drone::network::DroneNetwork::handle_dispatch_failures)
 //! method moves failed demands back to pending for the next scheduling cycle.
 
 pub mod cache;

@@ -187,7 +187,7 @@ pub enum WorldMutationError {
 
 /// World-scoped wire-submission facade.
 ///
-/// Holds a reborrow of the client's [`ClientRequestBookkeeping`], the
+/// Holds a reborrow of the client's request-bookkeeping table, the
 /// render-overlay's `OverlayService` (mutable, for predicted-op
 /// queueing), and a cache view (immutable, for predicted-op
 /// computation) so the rest of the client stays usable. Reached via

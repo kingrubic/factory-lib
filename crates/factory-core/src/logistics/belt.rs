@@ -2177,7 +2177,8 @@ impl Belt {
 /// The format is: `F<[ _ _ _ _ _ _ _ _ ]` where:
 /// - `F<` indicates the front (output) direction
 /// - `_` represents an empty slot
-/// - Item types are shown using characters from [`Belt::ITEM_CHARS`]
+/// - Item types are shown using characters from a fixed character pool
+///   (item type 0 → 'a', item type 1 → 'b', etc.)
 ///
 /// # Examples
 ///

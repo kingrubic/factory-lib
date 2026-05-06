@@ -727,7 +727,7 @@ impl World {
     ///
     /// Callers that only need to invoke atomic `&self` methods
     /// (`report_*_online/offline`, `mark_dirty`) should prefer
-    /// [`power_network`]; `power_network_mut` is for the rare sites that
+    /// [`Self::power_network`]; `power_network_mut` is for the rare sites that
     /// must call `&mut self` methods (e.g. priming `update()` in tests).
     pub fn power_network_mut(&mut self, id: PowerNetworkId) -> Option<&mut PowerNetwork> {
         self.power_networks.get_mut(id)
@@ -1878,7 +1878,7 @@ impl World {
 
     /// Creates a new passive generator with the given output rate.
     ///
-    /// Starts unattached. Attach to a power node via [`attach_passive_generator`].
+    /// Starts unattached. Attach to a power node via [`Self::attach_passive_generator`].
     pub fn add_passive_generator(&mut self, output_per_tick: CompactPower) -> PassiveGeneratorId {
         self.passive_generator_arrays.add(output_per_tick)
     }
@@ -2224,7 +2224,7 @@ impl World {
 
     /// Creates a new passive consumer with the given drain rate.
     ///
-    /// Starts unattached. Attach to a power node via [`attach_passive_consumer`].
+    /// Starts unattached. Attach to a power node via [`Self::attach_passive_consumer`].
     pub fn add_passive_consumer(&mut self, power: CompactPower) -> PassiveConsumerId {
         self.passive_consumer_arrays.add(power)
     }

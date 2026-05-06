@@ -169,7 +169,7 @@ impl PowerNetwork {
 
     /// Adds a cyclic generator to the network.
     ///
-    /// Cyclic generators produce power modulated by a [`PowerCycle`](super::cycle::PowerCycle).
+    /// Cyclic generators produce power modulated by a [`PowerCycle`].
     /// Their peak output is registered here; effective output each tick is
     /// `peak_power × cycle_intensity / POWER_SCALE`.
     pub fn add_cyclic_generator(&mut self, cycle_id: PowerCycleId, peak_power: Power) {

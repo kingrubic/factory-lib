@@ -50,10 +50,10 @@
 //!
 //! The mutation API supports three recipe operations:
 //!
-//! - [`SegmentMutation::resize_factory_buffers`] - Resize factory buffers independently
-//! - [`SegmentMutation::set_factory_recipe`] - Set or change recipe (requires sufficient buffers)
-//! - [`SegmentMutation::clear_factory_recipe`] - Clear recipe, returning factory to idle
-//! - [`SegmentMutation::set_factory_recipe_with_buffers`] - Convenience: resize + set recipe
+//! - [`SegmentMutationBatch::resize_factory_buffers`] - Resize factory buffers independently
+//! - [`SegmentMutationBatch::set_factory_recipe`] - Set or change recipe (requires sufficient buffers)
+//! - [`SegmentMutationBatch::clear_factory_recipe`] - Clear recipe, returning factory to idle
+//! - [`SegmentMutationBatch::set_factory_recipe_with_buffers`] - Convenience: resize + set recipe
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
@@ -1127,7 +1127,7 @@ pub enum MutationError {
     /// Carries a dedicated variant rather than reusing one of the older
     /// dep-failed shapes (`factory_ref_dep_failed` synthesizes
     /// [`Self::InvalidEdgeEndpoint`]; `belt_ref_dep_failed` returns
-    /// [`Self::BeltNotFound(0)`] with a sentinel id) — those reuse a
+    /// [`Self::BeltNotFound`] with a sentinel id) — those reuse a
     /// generic error and rely on context to convey the cascade. New code
     /// is preferring this clearer shape.
     FluidTankDependencyFailed { pending: PendingFluidTankId },
@@ -2254,8 +2254,8 @@ pub(crate) enum PendingOperation {
     },
 }
 
-/// How a queued [`PendingOperation::SetStationDroneCount`] mutates the
-/// station's drone count for one [`TransportMode`].
+/// How a queued `SetStationDroneCount` mutates the station's drone count
+/// for one [`TransportMode`].
 ///
 /// Public + rkyv-derivable so the wire `MutationOp::SetStationDroneCount`
 /// variant can carry the same enum across the network.
@@ -2291,7 +2291,7 @@ pub enum DroneCountChange {
 /// apply.
 ///
 /// `SegmentMutation` is the internal facade that combines a batch with a
-/// `&mut Segment`; it [`Deref`]s to `SegmentMutationBatch` so internal
+/// `&mut Segment`; it [`Deref`](std::ops::Deref)s to `SegmentMutationBatch` so internal
 /// callers (e.g. `factory-core` tests reaching it via
 /// `Segment::begin_mutation()`) can invoke queued-op methods through the
 /// `&mut SegmentMutation<'_>` handle. Immediate operations
@@ -2320,10 +2320,11 @@ impl Default for SegmentMutationBatch {
 /// Supports two kinds of operations:
 ///
 /// - **Queued operations** (add, remove, reconnect, recipe changes, belt
-///   extend/shrink) are buffered and applied atomically on [`commit()`].
-///   If dropped without committing, queued changes are discarded. These
-///   live on [`SegmentMutationBatch`]; `SegmentMutation` reaches them via
-///   [`Deref`], so callers continue to write `m.add_factory(...)` etc.
+///   extend/shrink) are buffered and applied atomically on
+///   [`commit`](Self::commit). If dropped without committing, queued changes
+///   are discarded. These live on [`SegmentMutationBatch`]; `SegmentMutation`
+///   reaches them via [`Deref`](std::ops::Deref), so callers continue to write
+///   `m.add_factory(...)` etc.
 /// - **Immediate operations** (storage slot manipulation, factory buffer
 ///   push/pull, station item changes, coordinate updates) execute
 ///   directly on the segment and are **not** reversible on drop.
@@ -2496,7 +2497,7 @@ impl<'a> SegmentMutation<'a> {
     ///
     /// Suitable for tests and examples that only use `SlotLimitConfigId(0)`.
     /// Panics under `--features sanity-check` if the segment contains entities
-    /// with other config IDs. Prefer [`commit`] with the real registry in
+    /// with other config IDs. Prefer [`Self::commit`] with the real registry in
     /// production code and tests that register custom configs.
     // Result is wide: `CommitResult` on the Ok side already carries ~30
     // Vec fields, so shrinking Err doesn't help the Result's stack
@@ -3431,7 +3432,7 @@ impl SegmentMutationBatch {
     }
 
     /// Queues a fluid node to be added. The node is created in its own
-    /// singleton network; subsequent [`SegmentMutation::connect_fluid_nodes`]
+    /// singleton network; subsequent [`SegmentMutationBatch::connect_fluid_nodes`]
     /// calls merge networks together.
     ///
     /// Returns a [`PendingFluidNodeId`] that later ops in the same batch can
@@ -3525,7 +3526,7 @@ impl SegmentMutationBatch {
 
     /// Queues a passive fluid source to be added with the given production
     /// `rate`. Sources start unattached — use
-    /// [`SegmentMutation::attach_passive_fluid_source`] to bind the returned
+    /// [`SegmentMutationBatch::attach_passive_fluid_source`] to bind the returned
     /// pending id to a node.
     pub fn add_passive_fluid_source(&mut self, rate: FluidRate) -> PendingPassiveFluidSourceId {
         let id = PendingPassiveFluidSourceId::from_position(Self::alloc_pending(
@@ -3615,7 +3616,7 @@ impl SegmentMutationBatch {
     }
 
     /// Queues a connect of a factory's fluid output port to a fluid node.
-    /// Mirror of [`SegmentMutation::connect_fluid_input`] for producer
+    /// Mirror of [`SegmentMutationBatch::connect_fluid_input`] for producer
     /// buffers.
     pub fn connect_fluid_output(
         &mut self,
@@ -3632,7 +3633,7 @@ impl SegmentMutationBatch {
     }
 
     /// Queues a disconnect of a factory's fluid output port. Mirror of
-    /// [`SegmentMutation::disconnect_fluid_input`] for producer buffers.
+    /// [`SegmentMutationBatch::disconnect_fluid_input`] for producer buffers.
     pub fn disconnect_fluid_output(
         &mut self,
         factory: impl Into<BuilderFactoryRef>,
@@ -3652,7 +3653,7 @@ impl SegmentMutationBatch {
     /// Queues a factory for removal with cascade (removes connected edges).
     ///
     /// Accepts either a real [`FactoryId`] or a [`PendingFactoryId`] returned
-    /// by an earlier [`SegmentMutation::add_factory`] call in the same batch.
+    /// by an earlier [`SegmentMutationBatch::add_factory`] call in the same batch.
     pub fn remove_factory(&mut self, factory: impl Into<BuilderFactoryRef>) -> &mut Self {
         self.pending.push(PendingOperation::RemoveFactory {
             factory: factory.into(),
@@ -4024,9 +4025,9 @@ impl SegmentMutationBatch {
     }
 
     /// Atomic "resize item + fluid buffers to match recipe, then set
-    /// recipe" — pushes a single [`PendingOperation::SetFactoryRecipeWithBuffers`]
-    /// queued op. Apply expansion (3 sub-steps, fail-fast) lives in
-    /// `commit_inner` via `RecipeOp::SetWithBuffers`.
+    /// recipe" — pushes a single `SetFactoryRecipeWithBuffers` queued op.
+    /// Apply expansion (3 sub-steps, fail-fast) lives in `commit_inner` via
+    /// `RecipeOp::SetWithBuffers`.
     ///
     /// Atomic single-op-index semantics matter for the wire layer: the
     /// wire variant `MutationOp::SetFactoryRecipeWithBuffers` maps 1:1

@@ -23,3 +23,5 @@ factory-server = { workspace = true }
 # matching note in factory-client/Cargo.toml.
 parking_lot = { workspace = true }
 
+[lints]
+workspace = true

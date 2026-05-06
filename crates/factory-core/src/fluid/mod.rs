@@ -6,9 +6,9 @@
 //!
 //! # Architecture
 //!
-//! - [`FluidNetwork`]: Core network with pool, satisfaction ratios, and lazy eval.
-//! - [`FluidBuffers`]: Segment-local SoA buffers for factory fluid I/O.
-//! - [`FluidNodeGraph`]: Abstract topology graph for fluid pipe networks.
+//! - [`FluidNetwork`](crate::fluid::network::FluidNetwork): Core network with pool, satisfaction ratios, and lazy eval.
+//! - [`FluidBuffers`](crate::fluid::buffers::FluidBuffers): Segment-local SoA buffers for factory fluid I/O.
+//! - [`FluidNodeGraph`](crate::fluid::node_graph::FluidNodeGraph): Abstract topology graph for fluid pipe networks.
 
 pub mod buffers;
 pub mod network;

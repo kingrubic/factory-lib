@@ -4,8 +4,8 @@
 //! Holds the sim-side pieces (host + sim_state + server) under a
 //! [`parking_lot::Mutex`] and the render caches
 //! ([`factory_client::ClientServices`]) under a [`parking_lot::RwLock`].
-//! A sim thread runs [`Self::tick`] (or the explicit
-//! [`Self::tick_sim`] + [`Self::sync_render_caches`] split) without
+//! A sim thread runs [`ConcurrentListenHost::tick`] (or the explicit
+//! [`ConcurrentListenHost::tick_sim`] + [`ConcurrentListenHost::sync_render_caches`] split) without
 //! blocking render threads holding read guards on the services lock,
 //! except for the brief services-write window during sync.
 //!
@@ -18,12 +18,12 @@
 //!
 //! Build the bare [`crate::ListenHost`] with all setup-time state
 //! (initial segments, observation set, power topology, fluid networks,
-//! etc.) using its existing single-threaded API, then [`Self::from_inner`]
+//! etc.) using its existing single-threaded API, then [`ConcurrentListenHost::from_inner`]
 //! to wrap and share via `Arc<…>`. Mid-run direct-universe mutation is
 //! not supported on the wrapper — gameplay mutations go through
-//! [`Self::tick`] as `LocalClientRequest::Mutation` entries. Tests that
-//! need to mutate the universe between ticks round-trip via
-//! [`Self::into_inner`] + [`Self::from_inner`].
+//! [`ConcurrentListenHost::tick`] as `LocalClientRequest::Mutation` entries.
+//! Tests that need to mutate the universe between ticks round-trip via
+//! [`ConcurrentListenHost::into_inner`] + [`ConcurrentListenHost::from_inner`].
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -38,7 +38,7 @@ use factory_types::WorldId;
 use crate::{ListenHost, LocalClientEvent, LocalClientRequest, tick_sim_inner};
 
 /// Sim-side state held under one Mutex. Carved out of `ListenHost` so
-/// the long-phase [`tick_sim_inner`] can hold one lock guard while
+/// the long-phase `tick_sim_inner` can hold one lock guard while
 /// render threads take read guards on the disjoint services lock.
 pub struct SimSlot {
     pub(crate) host: SimHost,

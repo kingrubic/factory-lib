@@ -904,7 +904,7 @@ impl SegmentBuilder {
     /// Builds the Segment using the mutation API for all entities.
     ///
     /// Uses an internal unlimited registry for commit validation. If you need
-    /// a specific registry (e.g., from a `Universe`), use [`build_with_registry`].
+    /// a specific registry (e.g., from a `Universe`), use [`Self::build_with_registry`].
     pub fn build(self) -> Segment {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         self.build_with_registry(&registry)

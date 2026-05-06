@@ -460,7 +460,7 @@ impl NetworkedClient {
     /// fixtures can immediately mint segments. This is a **test-only**
     /// shim for exercising client-sidecar behavior without a server; it
     /// does NOT route mutations through the server tick path, so it is
-    /// NOT appropriate for gameplay. Use [`factory_host::ListenHost`] for
+    /// NOT appropriate for gameplay. Use `factory_host::ListenHost` for
     /// single-player, which wraps a standalone client plus an
     /// authoritative `ServerSubsystem` against one shared `Universe`.
     pub fn new_standalone() -> Self {

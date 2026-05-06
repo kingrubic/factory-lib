@@ -2163,7 +2163,7 @@ impl Universe {
 
     /// Creates a new passive fluid source with the given production rate on a segment.
     ///
-    /// Starts unattached. Attach to a fluid node via [`attach_passive_fluid_source`].
+    /// Starts unattached. Attach to a fluid node via [`Self::attach_passive_fluid_source`].
     ///
     /// Delegates through `SegmentMutation::add_passive_fluid_source` so the
     /// wire-op and in-process paths share identical semantics; the returned
@@ -2637,7 +2637,7 @@ impl Universe {
 
     /// Adds passive production rate directly to a network (bypasses entity tracking).
     ///
-    /// Prefer [`add_passive_fluid_source`] + [`attach_passive_fluid_source`] for
+    /// Prefer [`Self::add_passive_fluid_source`] + [`Self::attach_passive_fluid_source`] for
     /// entity-tracked sources. This lower-level API is for internal use.
     pub fn add_passive_production_to_network(
         &mut self,
@@ -2658,7 +2658,7 @@ impl Universe {
 
     /// Removes passive production rate directly from a network (bypasses entity tracking).
     ///
-    /// Prefer [`remove_passive_fluid_source`] for entity-tracked sources.
+    /// Prefer [`Self::remove_passive_fluid_source`] for entity-tracked sources.
     pub fn remove_passive_production_from_network(
         &mut self,
         network: FluidNetworkRef,

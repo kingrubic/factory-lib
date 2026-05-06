@@ -1,6 +1,6 @@
 //! Universe state snapshot for serialization.
 //!
-//! [`UniverseSnapshot`] captures the full state of a [`Universe`] in a form that
+//! [`UniverseSnapshot`] captures the full state of a [`Universe`](crate::world::Universe) in a form that
 //! can be serialized with rkyv. The snapshot extracts data from `Arc<Mutex<T>>`
 //! and `Arc<RwLock<T>>` wrappers into owned values.
 //!
@@ -8,12 +8,12 @@
 //!
 //! There are two public layers:
 //!
-//! 1. **In-memory snapshot** via [`Universe::snapshot`] /
-//!    [`Universe::from_snapshot`] — produces a plain [`UniverseSnapshot`] value.
+//! 1. **In-memory snapshot** via [`Universe::snapshot`](crate::world::Universe::snapshot) /
+//!    [`Universe::from_snapshot`](crate::world::Universe::from_snapshot) — produces a plain [`UniverseSnapshot`] value.
 //!    Useful when the caller only needs round-tripping within the process
 //!    (e.g. `state_hash`, client sync, test fixtures).
-//! 2. **Versioned save blob** via [`Universe::to_save_bytes`] /
-//!    [`Universe::from_save_bytes`] — wraps the snapshot in a header + gzip
+//! 2. **Versioned save blob** via [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) /
+//!    [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes) — wraps the snapshot in a header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
 //!    `Vec<u8>` / `&[u8]` blobs and leaves durability concerns (atomic
@@ -49,14 +49,16 @@
 //! of a serialized type (including transitively reachable types like
 //! `Segment`) breaks the archived format. Per the project's "breaking
 //! changes are acceptable" policy, we do not implement a migration layer:
-//! bump [`SAVE_VERSION`] on any breaking change, and [`Universe::from_save_bytes`]
+//! bump [`SAVE_VERSION`] on any breaking change, and [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes)
 //! returns [`SaveError::VersionMismatch`] on mismatched blobs.
 //!
 //! # Thread pool
 //!
-//! The worker thread pool is not persisted. [`Universe::from_snapshot`] and
-//! [`Universe::from_save_bytes`] produce a sequential (single-worker) `Universe`;
-//! call [`Universe::set_thread_count`] afterwards to restore parallelism.
+//! The worker thread pool is not persisted. [`Universe::from_snapshot`](crate::world::Universe::from_snapshot) and
+//! [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes) produce a sequential (single-worker) `Universe`;
+//! reconstruct via [`Universe::new_with_threads`](crate::world::Universe::new_with_threads)
+//! or [`Universe::new_with_pool`](crate::world::Universe::new_with_pool) afterwards to
+//! restore parallelism.
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
@@ -129,7 +131,7 @@ pub struct WorldSnapshot {
 /// A serializable snapshot of the entire Universe state.
 ///
 /// All `Arc<Mutex<T>>` / `Arc<RwLock<T>>` wrappers are flattened to owned values.
-/// After deserialization, call [`Universe::from_snapshot`] to reconstruct the
+/// After deserialization, call [`Universe::from_snapshot`](crate::world::Universe::from_snapshot) to reconstruct the
 /// `Universe` with fresh `Arc` wrappers and rebuilt derived state.
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct UniverseSnapshot {
@@ -202,10 +204,10 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   consumers depended on the running counter.
 pub const SAVE_VERSION: u32 = 0;
 
-/// Error returned by [`Universe::to_save_bytes`] / [`Universe::from_save_bytes`].
+/// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///
-/// [`Universe::to_save_bytes`]: super::orchestrator::Universe::to_save_bytes
-/// [`Universe::from_save_bytes`]: super::orchestrator::Universe::from_save_bytes
+/// [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes): super::orchestrator::Universe::to_save_bytes
+/// [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes): super::orchestrator::Universe::from_save_bytes
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an

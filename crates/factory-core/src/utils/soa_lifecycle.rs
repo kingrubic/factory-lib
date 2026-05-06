@@ -177,8 +177,8 @@ pub trait TombstonedArrays {
     fn id_to_width(id: Self::Id) -> Self::Width;
 
     /// Truncates every parallel SoA column owned by this container to
-    /// `new_len`, dropping the tail. Called by [`compact_tail`] after it has
-    /// determined how many trailing slots are dead. Implementors must NOT
+    /// `new_len`, dropping the tail. Called by [`Self::compact_tail`] after it
+    /// has determined how many trailing slots are dead. Implementors must NOT
     /// touch `is_alive`, `generations`, `free_list`, or `dead_count` — the
     /// default `compact_tail` handles those.
     ///

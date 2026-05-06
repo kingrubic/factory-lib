@@ -91,7 +91,7 @@ pub enum ServerInput {
     },
     /// Client requests cancellation of a previously submitted scheduled
     /// mutation or power-topology request. The wire-cancel gate in
-    /// [`handle_client_cancel_scheduled_impl`] enforces originator
+    /// `handle_client_cancel_scheduled_impl` enforces originator
     /// ownership — non-originator / server-origin / unknown handles all
     /// silently drop (see the branch docstrings there for details).
     ClientCancelScheduledMutation {
@@ -105,7 +105,7 @@ pub enum ServerInput {
     /// and marks the client [`ClientSyncState::AwaitingResync`] until
     /// the next ack arrives. Snapshot delivery also resets
     /// `acked_tick` to the current tick so the client gets a fresh
-    /// [`LIVENESS_TIMEOUT_TICKS`] window to process the snapshot
+    /// `LIVENESS_TIMEOUT_TICKS` window to process the snapshot
     /// before the unified drift check fires.
     ///
     /// `at_tick` is the client's local tick at the time it noticed the
@@ -215,14 +215,14 @@ pub enum ServerOutput {
 /// Resync is client-initiated via [`ServerInput::ClientRequestResync`]:
 /// the server does not speculate about when a client should resync, it
 /// only responds when asked. Liveness enforcement is a single hard
-/// timeout ([`LIVENESS_TIMEOUT_TICKS`]) on the last observed ack.
+/// timeout (`LIVENESS_TIMEOUT_TICKS`) on the last observed ack.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ClientSyncState {
     /// Client is in normal operation. No resync in flight.
     Healthy,
     /// Client requested a resync and the server has shipped a snapshot.
     /// Stays in this state until the client acks any tick post-snapshot;
-    /// if the client fails to ack within [`LIVENESS_TIMEOUT_TICKS`] of
+    /// if the client fails to ack within `LIVENESS_TIMEOUT_TICKS` of
     /// the snapshot send, the unified drift check (which the snapshot
     /// send reset the grace window for via `acked_tick = current`)
     /// disconnects it.
@@ -1294,18 +1294,16 @@ impl ServerSubsystem {
     /// without going through the full `ClientTickAck` input path.
     /// Intended for `factory_host::ListenHost::tick`, which has no real
     /// network peers and needs its in-process local client to count as
-    /// "live" for the liveness timeout ([`LIVENESS_TIMEOUT_TICKS`]).
+    /// "live" for the liveness timeout (`LIVENESS_TIMEOUT_TICKS`).
     ///
-    /// Unlike [`handle_tick_ack`], this is a silent monotonic write:
-    /// ticks older than the current stamp are absorbed without warning,
-    /// and future ticks are capped by the caller. No state transition
-    /// side effects.
+    /// Unlike the regular `handle_tick_ack` input path, this is a silent
+    /// monotonic write: ticks older than the current stamp are absorbed
+    /// without warning, and future ticks are capped by the caller. No
+    /// state transition side effects.
     ///
     /// Must only be called on clients synthesized in a single-process
     /// listen-host: faking acks for a real remote client would silence
     /// its real liveness signal.
-    ///
-    /// [`handle_tick_ack`]: Self::handle_tick_ack
     pub fn ack_client_for_listen_host(&mut self, client: ClientHandle, tick: Ticks) {
         let advanced = if let Some(state) = self.clients.get_mut(&client)
             && tick > state.acked_tick

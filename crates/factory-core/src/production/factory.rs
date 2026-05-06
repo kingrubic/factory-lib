@@ -782,8 +782,8 @@ pub enum FactoryBufferPort {
 /// current contents, and capacity for each buffer slot.
 ///
 /// Buffer ordering matches recipe slot ordering: `inputs[0]` corresponds to
-/// recipe input requirement 0, etc. Use [`FactoryBufferPort::Input(0)`] or
-/// [`FactoryBufferPort::Output(0)`] to address specific slots.
+/// recipe input requirement 0, etc. Use [`FactoryBufferPort::Input`] or
+/// [`FactoryBufferPort::Output`] to address specific slots.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct FactoryBufferInfo {
     /// Per-slot info for each input buffer (ordered by recipe slot index).

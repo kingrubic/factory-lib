@@ -61,7 +61,7 @@ pub trait SimulationPool: Send + Sync {
     /// Because this method blocks until all workers finish, `f` may borrow
     /// non-`'static` data — borrows only need to outlive the call, not the
     /// pool. Same contract as [`std::thread::scope`] and
-    /// [`rayon::ThreadPool::broadcast`]. This eliminates the need for
+    /// `rayon::ThreadPool::broadcast`. This eliminates the need for
     /// `Arc` / `Arc<Mutex<_>>` plumbing when sharing state with workers.
     ///
     /// # Worker–thread mapping

@@ -8,6 +8,11 @@ edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/richkcho/factory-lib"
 
+[workspace.lints.rustdoc]
+broken_intra_doc_links = "deny"
+private_intra_doc_links = "deny"
+redundant_explicit_links = "deny"
+
 [workspace.dependencies]
 factory-types = { path = "crates/factory-types" }
 factory-core = { path = "crates/factory-core" }

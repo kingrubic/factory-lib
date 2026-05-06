@@ -227,7 +227,8 @@ pub enum CancellationReason {
     ClientRequested,
     /// The server's deterministic apply of this scheduled entry returned
     /// `Err`. Emitted for server-origin entries only — client-origin
-    /// apply failures route to the originator via [`MutationRejected`].
+    /// apply failures route to the originator via
+    /// [`MutationRejected`](crate::mutation::MutationRejected).
     ///
     /// Under lockstep determinism the client's own local apply should
     /// fail the same way deterministically; this broadcast is therefore

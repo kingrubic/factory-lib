@@ -82,7 +82,7 @@ pub struct BufferSlotInfo {
 ///
 /// Currently only implemented by `InputStackBuffer` (for router inputs).
 /// For factory input buffers and storage, use
-/// [`SinkEndpoint`](crate::logistics::SinkEndpoint) which handles
+/// [`SinkEndpoint`](crate::logistics::belt_endpoints::SinkEndpoint) which handles
 /// per-item-type limit resolution automatically.
 pub trait BeltSink {
     /// Tries to accept a single stack into the sink.
@@ -670,12 +670,11 @@ impl InputItemBuffer {
     /// number of items that could not be removed (because the buffer
     /// was empty or held fewer items).
     ///
-    /// Mirror of [`OutputItemBuffer::dec_item_count`] (in spirit: the
-    /// state-side `dec_item_count` is shared); exposed as a public
-    /// `pub` method here so render-overlay prediction in
-    /// `factory-client` can compute `factory_buffer_pull` results
-    /// against a temp [`InputItemBuffer`] built from cached
-    /// [`BufferSlotInfo`].
+    /// Mirrors the `pub(crate) fn dec_item_count` on `ItemBufferState`
+    /// (shared between input and output buffers); exposed as a public
+    /// method here so render-overlay prediction in `factory-client` can
+    /// compute `factory_buffer_pull` results against a temp
+    /// [`InputItemBuffer`] built from cached [`BufferSlotInfo`].
     pub fn dec_item_count(&mut self, item_count: u16) -> u16 {
         self.state.dec_item_count(item_count)
     }

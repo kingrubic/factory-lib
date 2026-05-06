@@ -149,8 +149,8 @@ impl Segment {
     /// Called by Universe during the power phase before segment execution.
     ///
     /// `flags` is a per-network bit slice indexed by `network_id.0`:
-    /// - [`POWER_WAKE_BIT`] — satisfaction increased; wake (consumer or producer)
-    /// - [`POWER_CHANGED_BIT`] — satisfaction changed; mark consumers dirty
+    /// - `POWER_WAKE_BIT` — satisfaction increased; wake (consumer or producer)
+    /// - `POWER_CHANGED_BIT` — satisfaction changed; mark consumers dirty
     pub fn wake_and_collect_power_changed(&mut self, flags: &[u8]) {
         let next_tick = self.current_tick + 1;
 

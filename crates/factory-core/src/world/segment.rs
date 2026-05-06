@@ -1271,17 +1271,17 @@ impl Segment {
     ///
     /// **Sync bitmaps are additive** — `run()` only sets bits on the
     /// `sync_executed_*` and `sync_satisfaction_changed` bitmaps.
-    /// Callers must call [`prepare_sync_bitmaps()`] before `run()`: it
+    /// Callers must call [`Self::prepare_sync_bitmaps`] before `run()`: it
     /// clears-and-resizes the executed/satisfaction bitmaps and
     /// resize-preserves the four `sync_dirty_*` bitmaps so mutation-time
     /// bits set before `run()` survive into `sync_entities`.
     /// `Universe::run()` does this automatically.
     ///
     /// After `run()` returns, per-tick sync bitmaps are available for consumers:
-    /// - [`executed_factories_bitmap()`] — factories that ran this tick
-    /// - [`executed_belts_bitmap()`] — belts that ran this tick
-    /// - [`executed_routers_bitmap()`] — routers that ran this tick
-    /// - [`satisfaction_changed_bitmap()`] — factories with power or fluid satisfaction changes
+    /// - [`Self::executed_factories_bitmap`] — factories that ran this tick
+    /// - [`Self::executed_belts_bitmap`] — belts that ran this tick
+    /// - [`Self::executed_routers_bitmap`] — routers that ran this tick
+    /// - [`Self::satisfaction_changed_bitmap`] — factories with power or fluid satisfaction changes
     pub fn run(
         &mut self,
         networks: &[&PowerNetwork],

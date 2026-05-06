@@ -9,3 +9,6 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-core = { workspace = true }
 rkyv = { workspace = true }
+
+[lints]
+workspace = true

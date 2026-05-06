@@ -251,11 +251,10 @@ impl World {
     /// world. Locks each `Arc<Mutex<Segment>>` in [`World::segments`]
     /// to clone+serialize.
     ///
-    /// MVP implementation: serializes a [`WorldHashRepr`] (this world's
-    /// [`WorldSnapshot`] + segment payload) via rkyv and hashes the
-    /// resulting bytes with xxh3. Correct by construction — anything
-    /// excluded from `WorldSnapshot` *and* from `Segment`'s rkyv
-    /// derives is excluded from the hash. Universe-level state (drone
+    /// MVP implementation: serializes the world's [`WorldSnapshot`] +
+    /// segment payload via rkyv and hashes the resulting bytes with xxh3.
+    /// Correct by construction — anything excluded from `WorldSnapshot`
+    /// *and* from `Segment`'s rkyv derives is excluded from the hash. Universe-level state (drone
     /// networks, research, registries, `current_tick`) is intentionally
     /// not covered here; callers that need a universe-wide checksum
     /// should use [`Universe::state_hash`].
@@ -267,13 +266,12 @@ impl World {
     /// and may return nondeterministic values.
     ///
     /// Intended for per-world lockstep desync detection and
-    /// [`ServerTick::world_checksums`]. *Canonical-but-slow*: allocates
-    /// the full per-world + per-segment serialized buffer on every
-    /// call. The incremental cached-hash follow-up is tracked in gh
-    /// #67.
+    /// `factory_protocol::ServerTick::world_checksums`. *Canonical-but-slow*:
+    /// allocates the full per-world + per-segment serialized buffer on
+    /// every call. The incremental cached-hash follow-up is tracked in
+    /// gh #67.
     ///
     /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
-    /// [`ServerTick::world_checksums`]: factory_protocol::ServerTick::world_checksums
     pub fn state_hash(&self) -> u64 {
         // BTreeMap iteration is sorted by key, so segment order is
         // deterministic across runs / threads / hosts.
@@ -1593,9 +1591,9 @@ impl Universe {
 
     /// Applies an owned [`SegmentMutationBatch`] built outside the
     /// segment lock. Single entry point for queued segment mutations;
-    /// runs through [`commit_segment_locked`] so post-commit
-    /// side-effects (power-graph membership, fluid cleanup, render
-    /// caches) cannot diverge.
+    /// runs through the private `commit_segment_locked` helper so
+    /// post-commit side-effects (power-graph membership, fluid cleanup,
+    /// render caches) cannot diverge.
     ///
     /// Lets callers compose mutations imperatively with `?` propagation
     /// and helper-function reuse, then submit the whole batch as one
@@ -1616,7 +1614,6 @@ impl Universe {
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
     ///
-    /// [`commit_segment_locked`]: Universe::commit_segment_locked
     /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
     #[allow(clippy::result_large_err)]
     pub fn commit_segment_batch(
@@ -2369,8 +2366,9 @@ impl Universe {
     /// to reconstruct scratch/cache fields that were skipped during
     /// serialization.
     ///
-    /// Uses sequential execution (single-threaded). Call
-    /// [`Universe::set_thread_count`] afterwards if parallel execution is needed.
+    /// Uses sequential execution (single-threaded). Reconstruct via
+    /// [`Universe::new_with_threads`] or [`Universe::new_with_pool`]
+    /// afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
         let mut worlds: DenseMap<WorldId, World> = DenseMap::new();
 
@@ -2488,8 +2486,9 @@ impl Universe {
     /// [`Universe::to_save_bytes`].
     ///
     /// Rejects blobs with the wrong magic or a version that does not match
-    /// [`SAVE_VERSION`]. The returned universe uses a single-worker thread pool;
-    /// call [`Universe::set_thread_count`] to restore parallelism.
+    /// [`SAVE_VERSION`]. The returned universe uses a single-worker thread
+    /// pool; reconstruct via [`Universe::new_with_threads`] or
+    /// [`Universe::new_with_pool`] to restore parallelism.
     ///
     /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
     pub fn from_save_bytes(bytes: &[u8]) -> Result<Self, super::snapshot::SaveError> {

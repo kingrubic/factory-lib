@@ -376,7 +376,7 @@ impl ClientServices {
     // === Factory Item-Buffer State Cache Operations ===
 
     /// Returns a reference to the factory item-buffer state cache for
-    /// a segment. Holds per-port [`BufferSlotInfo`] for observed
+    /// a segment. Holds per-port [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo) for observed
     /// factories — render-overlay prediction reads here for
     /// `factory_buffer_push` / `factory_buffer_pull` overflow
     /// computation.
@@ -540,9 +540,9 @@ impl ClientServices {
     ///
     /// Use this when invalidating a cache entry (e.g. after removing an APB)
     /// where the cache may legitimately not exist yet — using
-    /// [`active_power_buffer_cache_mut`] would materialize an empty partition
+    /// [`Self::active_power_buffer_cache_mut`] would materialize an empty partition
     /// and defeat the lazy-creation contract on
-    /// [`active_power_buffer_cache`].
+    /// [`Self::active_power_buffer_cache`].
     pub fn active_power_buffer_cache_opt_mut(
         &mut self,
         world_id: WorldId,
@@ -606,7 +606,7 @@ impl ClientServices {
     ///
     /// Used after drain/detach operations to reset the interpolation baseline.
     /// No-op if the APB isn't observed in this world or the world has no cache.
-    /// Mirrors [`sync_active_power_buffers`]' unresolved-id pruning for
+    /// Mirrors [`Self::sync_active_power_buffers`]' unresolved-id pruning for
     /// defensive symmetry: if `info` is `None`, the id is dropped from both
     /// `entries` and `observed`.
     pub fn sync_single_active_power_buffer(
@@ -1488,7 +1488,7 @@ impl ClientServices {
     /// segment state. Used after `observe_station` so newly-observed stations
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
     /// if the station is gone from the segment the just-created default
     /// entry is dropped from both `entries` and `observed` so renderers
     /// never see a phantom zero entry.
@@ -1658,7 +1658,7 @@ impl ClientServices {
     /// segment state. Used after `observe_router` so newly-observed routers
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
     /// if the router is gone from the segment (stale id, race against
     /// removal) the just-created default entry is dropped from both
     /// `entries` and `observed` so renderers never see a phantom zero entry.
@@ -1828,7 +1828,7 @@ impl ClientServices {
     /// segment state. Used after `observe_storage` so newly-observed storages
     /// get populated entries before the next tick.
     ///
-    /// Mirrors [`sync_single_active_power_buffer`]'s prune-on-`false` shape:
+    /// Mirrors [`Self::sync_single_active_power_buffer`]'s prune-on-`false` shape:
     /// if the storage is gone from the segment the just-created default
     /// entry is dropped from both `entries` and `observed` so renderers
     /// never see a phantom zero entry.

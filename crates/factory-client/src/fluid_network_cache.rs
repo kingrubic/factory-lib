@@ -105,7 +105,7 @@ impl FluidNetworkPoolCacheEntry {
 /// Per-world pool cache: observed tanks (stored verbatim for topology
 /// robustness) plus network-keyed cache entries.
 ///
-/// Keyed on [`FluidNetworkRef`] rather than [`FluidNetworkId`] so
+/// Keyed on [`FluidNetworkRef`] rather than [`FluidNetworkId`](factory_types::FluidNetworkId) so
 /// cross-segment networks (which share no ID space) coexist safely. Tank
 /// observation uses [`FluidTankRef`] so pipe mutations that reassign a
 /// tank's network don't strand the observation on a stale network.

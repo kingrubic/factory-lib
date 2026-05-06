@@ -108,7 +108,7 @@ impl<'a> ClientWorldRef<'a> {
 
     /// Returns the factory item-buffer state cache for `segment`, or
     /// `None` if no cache exists or the segment doesn't belong to this
-    /// world. Holds per-port [`BufferSlotInfo`](factory_core::logistics::BufferSlotInfo)
+    /// world. Holds per-port [`BufferSlotInfo`]
     /// for observed factories — render-overlay prediction reads here
     /// for `factory_buffer_push` / `factory_buffer_pull` overflow
     /// computation against cached state alone (no segment lock needed).
@@ -144,7 +144,7 @@ impl<'a> ClientWorldRef<'a> {
     /// Resolves a [`FactoryBufferPort`] to raw buffer info for a single port.
     ///
     /// Uses the cached buffer-id mapping when populated, resolving only the
-    /// requested buffer instead of building the full [`FactoryBufferInfo`].
+    /// requested buffer instead of building the full [`FactoryBufferInfo`](factory_core::production::FactoryBufferInfo).
     /// Returns `None` if the factory doesn't exist, the port index is out of
     /// range, or the factory's segment doesn't belong to this world.
     pub fn factory_buffer_slot_info(
@@ -1271,7 +1271,7 @@ impl<'a> ObservationMut<'a> {
     /// APBs observed-in-this-world are replaced by the new list. Cache entries
     /// are synced immediately. Cross-world refs are silently skipped.
     ///
-    /// Equivalent to [`clear_observation`] when `set.is_empty()`.
+    /// Equivalent to [`Self::clear_observation`] when `set.is_empty()`.
     pub fn set_observation(&mut self, set: &ObservationSet) {
         // Group incoming factories by segment, skipping cross-world.
         let mut by_segment: HashMap<SegmentId, Vec<FactoryId>> = HashMap::new();

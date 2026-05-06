@@ -387,7 +387,7 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
     apply_ops_to_batch(m, ops)
 }
 
-/// Replays a list of wire [`MutationOp`]s into a [`SegmentMutationBatch`]
+/// Replays a list of wire [`MutationOp`]s into a [`SegmentMutationBatch`](crate::world::mutation::SegmentMutationBatch)
 /// — same body as [`apply_ops_to_mutation`] but operating directly on the
 /// owned batch. Used by callers building a wire-IR-driven batch outside
 /// any segment lock.
@@ -651,7 +651,7 @@ pub fn apply_ops_to_batch(
 /// What went wrong during [`validate_wire_ops`]: which op, which ref kind,
 /// and the underlying stale-ref classification.
 ///
-/// Wire handlers surface this as [`MutationErrorKind::StaleReference`] (or
+/// Wire handlers surface this as `MutationErrorKind::StaleReference` (or
 /// `NodeNotFound` for `StaleRefError::NotFound`) after attaching request
 /// context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -1190,11 +1190,16 @@ impl std::error::Error for WireCascadeReason {}
 ///   kind-position (what the builder counter will assign during `commit`).
 ///   The ref is rewritten from `Pending(i)` to `Pending(M)`.
 /// - `None` — the i-th `Add*` was dropped by the wire-layer filter. Returns
-///   [`WireCascadeReason::DroppedAdd*`] so the caller drops the referencing
-///   op with `is_dependency_failure: true`.
+///   one of the `WireCascadeReason::DroppedAdd*` variants
+///   ([`DroppedAddEdge`](WireCascadeReason::DroppedAddEdge),
+///   [`DroppedAddTank`](WireCascadeReason::DroppedAddTank)) so the caller
+///   drops the referencing op with `is_dependency_failure: true`.
 ///
 /// Refs whose claimed position is outside the table return
-/// [`WireCascadeReason::OutOfRange*`] (malformed wire payload).
+/// `WireCascadeReason::OutOfRange*`
+/// ([`OutOfRangeBelt`](WireCascadeReason::OutOfRangeBelt),
+/// [`OutOfRangeTank`](WireCascadeReason::OutOfRangeTank)) — malformed wire
+/// payload.
 ///
 /// Only `BeltIdRef::Pending` and `FluidTankIdRef::Pending` need remap:
 /// `AddEdge` and `AddTank` are the only `Add*` variants the wire-layer

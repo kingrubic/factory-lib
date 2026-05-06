@@ -3,9 +3,10 @@
 //! [`ConcurrentNetworkedClient`] holds the sim-side pieces (host +
 //! sim_state) under a [`parking_lot::Mutex`] and the render caches
 //! ([`crate::ClientServices`]) under a [`parking_lot::RwLock`]. This lets
-//! a sim thread run [`Self::tick_sim`] (long phase, holds only the sim
-//! Mutex) without blocking a render thread holding read guards on the
-//! services lock. The brief [`Self::sync_render_caches`] window
+//! a sim thread run [`ConcurrentNetworkedClient::tick_sim`] (long phase,
+//! holds only the sim Mutex) without blocking a render thread holding read
+//! guards on the services lock. The brief
+//! [`ConcurrentNetworkedClient::sync_render_caches`] window
 //! acquires both locks (sim then services) and writes the dirty/removed
 //! deltas into the caches — render reads block only for that brief
 //! window, not for the entire tick.
@@ -19,7 +20,7 @@
 //!
 //! ## Wire-driven entry point
 //!
-//! [`Self::process`] dispatches a [`crate::ClientInput`] under the right
+//! [`ConcurrentNetworkedClient::process`] dispatches a [`crate::ClientInput`] under the right
 //! lock cadence per variant. `ReceiveTick` runs the sim phase under
 //! sim-only, opens a brief services-write window for the cache sync,
 //! then closes it before running the post-sync wire bookkeeping —
@@ -32,11 +33,11 @@
 //!
 //! Build the bare [`crate::NetworkedClient`] with all setup-time state
 //! (segments, observation set, etc.) using its existing single-threaded
-//! API, then [`Self::from_inner`] to wrap and share via `Arc<…>`.
+//! API, then [`ConcurrentNetworkedClient::from_inner`] to wrap and share via `Arc<…>`.
 //! Mid-run direct-universe mutation is not supported on the wrapper —
 //! gameplay mutations go through the wire. Tests that need to mutate
-//! the universe between ticks round-trip via [`Self::into_inner`] +
-//! [`Self::from_inner`].
+//! the universe between ticks round-trip via [`ConcurrentNetworkedClient::into_inner`] +
+//! [`ConcurrentNetworkedClient::from_inner`].
 
 use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
@@ -54,9 +55,8 @@ use crate::{
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
-/// so the long-phase [`tick_sim_inner`] can hold one lock guard while
-/// render threads take read guards on the disjoint
-/// [`ConcurrentNetworkedClient::services`] lock.
+/// so the long-phase `tick_sim_inner` can hold one lock guard while
+/// render threads take read guards on the disjoint services `RwLock`.
 pub struct SimSlot {
     pub(crate) host: SimHost,
     pub(crate) sim_state: SimState,

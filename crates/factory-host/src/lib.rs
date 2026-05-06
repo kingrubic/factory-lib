@@ -1185,7 +1185,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 /// instead of the wire types.
 ///
 /// Public so test harnesses can drive it manually; production callers
-/// see it via [`ListenHost::tick`] / [`crate::ConcurrentListenHost::tick`].
+/// see it via [`ListenHost::tick`] / [`crate::concurrent::ConcurrentListenHost::tick`].
 pub fn dispatch_overlay_events(
     overlay: &mut factory_client::overlay::OverlayService,
     pending_constructions: &mut factory_client::pending_constructions::PendingConstructions,

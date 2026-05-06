@@ -37,7 +37,7 @@
 //! [`crate::ClientOutput`] stream, which is already edge-triggered
 //! at the **batch grain** that matches the registry's lifecycle:
 //!
-//! - [`crate::ClientOutput::MutationApplied(applied)`] →
+//! - [`crate::ClientOutput::MutationApplied`] →
 //!   drop every entry where `key.request_id == applied.request_id`.
 //! - [`crate::ClientOutput::MutationRejected { request_id, .. }`] →
 //!   same key.

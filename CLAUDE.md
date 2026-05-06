@@ -80,9 +80,10 @@ cargo clippy --all-targets --no-default-features -- -D warnings
 The repository has a pre-commit hook that:
 1. Runs `cargo fmt --all` and stages changes
 2. Runs `cargo clippy` with no features and with all features (`-D warnings`, treats warnings as errors)
-3. Runs `cargo nextest run --features sanity-check`
+3. Runs `cargo doc --no-deps --all-features` (the workspace `[lints.rustdoc]` config denies broken / private / redundant intra-doc links — `cargo clippy` does not run rustdoc, so this step is what actually enforces them)
+4. Runs `cargo nextest run --features sanity-check`
 
-All three must pass before commits succeed.
+All four must pass before commits succeed.
 
 ## Workspace Structure
 

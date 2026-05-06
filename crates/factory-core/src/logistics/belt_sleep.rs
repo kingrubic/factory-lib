@@ -117,7 +117,7 @@ impl BeltSleepArrays {
 
     /// Drains belt IDs that are due to run at the current tick.
     ///
-    /// Shadows [`WakeableArrays::drain_due`]. Uses [`DRAIN_CLEARED`](Self::DRAIN_CLEARED)
+    /// Companion to [`WakeableArrays::drain_due_into`]. Uses `DRAIN_CLEARED`
     /// instead of `TICK_NEVER` so that event wakes arriving between drain_due
     /// and the belt's post-execution reschedule don't trigger lct resets.
     pub fn drain_due(&mut self, current_tick: Ticks) -> Vec<BeltId> {
@@ -141,9 +141,9 @@ impl BeltSleepArrays {
     /// `tick - 1` ensures the first `run_lazy` after wake gets `elapsed = 1`
     /// instead of the entire sleep duration.
     ///
-    /// Belts at [`DRAIN_CLEARED`](Self::DRAIN_CLEARED) (set by drain_due
-    /// earlier this tick) are woken without lct reset — they're about to run
-    /// and will have `mark_computed` called shortly.
+    /// Belts at `DRAIN_CLEARED` (set by drain_due earlier this tick) are woken
+    /// without lct reset — they're about to run and will have `mark_computed`
+    /// called shortly.
     ///
     /// `tracking` (if `Some`) gets the belt's dirty bit set — every wake
     /// implies the belt's observable state changed (item arrived, topology
@@ -351,8 +351,8 @@ impl WakeableArrays for BeltSleepArrays {
         (&self.is_alive, &mut self.wake_at_tick)
     }
 
-    /// Overrides the default `drain_due_into` to use [`DRAIN_CLEARED`](BeltSleepArrays::DRAIN_CLEARED)
-    /// instead of `TICK_NEVER`.
+    /// Overrides the default `drain_due_into` to use `DRAIN_CLEARED` instead
+    /// of `TICK_NEVER`.
     ///
     /// This matches the inherent [`drain_due`](BeltSleepArrays::drain_due) semantics:
     /// wakes arriving between drain and post-execution reschedule don't trigger
