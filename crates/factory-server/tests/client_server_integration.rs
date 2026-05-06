@@ -9,9 +9,38 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
+use factory_protocol::SubscribeWorld;
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
-use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
+use factory_types::{
+    ClientRequestId, SegmentId, SlotLimitConfigId, StorageId, StorageRef, WorldId,
+};
+
+/// Test sugar: post-PR-E, registering a client + subscribing it to
+/// worlds is two ServerInput inputs (`ClientConnected`, then per-world
+/// `ClientSubscribeWorld`). This helper bundles them and returns the
+/// concatenated outputs so callers that previously consumed
+/// `AssignClient`'s side-effect stream (`SendWelcome` +
+/// `SendUniverseSnapshot`) can still iterate over them — the new
+/// flow's `SendWelcome` is empty (no `assigned_worlds`), and snapshot
+/// delivery is on-demand via `ClientRequestResync`.
+fn register_client(
+    server: &mut DedicatedServer,
+    client: ClientHandle,
+    worlds: &[WorldId],
+) -> Vec<ServerOutput> {
+    let mut all = server.process(ServerInput::ClientConnected { client });
+    for &world_id in worlds {
+        all.extend(server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(0),
+                world_id,
+            },
+        }));
+    }
+    all
+}
 
 /// A test harness that runs a server and multiple clients in-process.
 #[allow(dead_code)]
@@ -56,10 +85,7 @@ impl TestHarness {
             let handle = ClientHandle(i as u64 + 1);
 
             // Assign client on server side
-            server.process(ServerInput::AssignClient {
-                client: handle,
-                worlds: vec![factory_types::WorldId(0)],
-            });
+            register_client(&mut server, handle, &[factory_types::WorldId(0)]);
 
             // Set up client with matching initial state (manually driven,
             // bypassing the welcome handshake — this is NOT a listen-host,
@@ -442,14 +468,29 @@ fn join_client_via_snapshot(
     client_handle: ClientHandle,
     _segment_id: SegmentId,
 ) -> NetworkedClient {
-    let outputs = server.process(ServerInput::AssignClient {
+    let mut outputs = register_client(server, client_handle, &[factory_types::WorldId(0)]);
+    // Snapshot ship is on-demand post-PR-E. Trigger it explicitly so
+    // this helper still hands the client a fully-rehydrated universe.
+    outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: client_handle,
-        worlds: vec![factory_types::WorldId(0)],
+        at_tick: 0,
+        local_checksum: None,
+    }));
+    // The resync put the client into AwaitingResync. Ack the
+    // current tick so subsequent test expectations of a Healthy
+    // client (e.g. `client_request_resync_emits_snapshot` itself)
+    // start from the same state the legacy AssignClient flow used
+    // to leave us in (welcome + snapshot delivered eagerly = no
+    // AwaitingResync intermediate).
+    let current = server.current_tick();
+    let _ = server.process(ServerInput::ClientTickAck {
+        client: client_handle,
+        tick: current,
     });
 
     let mut client = NetworkedClient::new();
 
-    // Process all server outputs (welcome + snapshot)
+    // Process all server outputs (welcome + per-world ack + snapshot)
     for output in &outputs {
         match output {
             ServerOutput::SendWelcome {
@@ -463,6 +504,9 @@ fn join_client_via_snapshot(
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
+            }
+            ServerOutput::SendWorldSubscribed { ack, .. } => {
+                client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
@@ -765,63 +809,64 @@ fn snapshot_includes_pending_power_topology() {
 }
 
 #[test]
-fn snapshot_replaces_load_segment_flow() {
+fn snapshot_rehydrates_subscribed_world() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 
     // Client joins in networked mode
     let mut client = NetworkedClient::new();
     assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
 
-    let outputs = server.process(ServerInput::AssignClient {
+    // Connect + subscribe + on-demand resync. Post-PR-E the welcome
+    // is empty (no LoadingSegments intermediate state) and the
+    // snapshot is shipped only in response to ClientRequestResync.
+    let mut outputs = register_client(&mut server, ClientHandle(1), &[factory_types::WorldId(0)]);
+    outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: ClientHandle(1),
-        worlds: vec![factory_types::WorldId(0)],
-    });
+        at_tick: 0,
+        local_checksum: None,
+    }));
 
-    // Process welcome first
     for output in &outputs {
-        if let ServerOutput::SendWelcome {
-            assigned_segments,
-            assigned_worlds,
-            initial_tick,
-            ..
-        } = output
-        {
-            client.process(ClientInput::ReceiveWelcome {
-                assigned_segments: assigned_segments.clone(),
-                assigned_worlds: assigned_worlds.clone(),
-                initial_tick: *initial_tick,
-            });
-        }
-    }
-
-    // Client should be in LoadingSegments state
-    assert!(matches!(
-        client.state(),
-        factory_client::ClientState::LoadingSegments { .. }
-    ));
-
-    // Process the universe snapshot — should transition directly to Running
-    for output in &outputs {
-        if let ServerOutput::SendUniverseSnapshot {
-            snapshot,
-            pending_segment_mutations,
-            pending_world_mutations,
-            handle_id_mappings,
-            ..
-        } = output
-        {
-            client.process(ClientInput::ReceiveUniverseSnapshot {
-                snapshot: snapshot.clone(),
-                pending_segment_mutations: pending_segment_mutations.clone(),
-                pending_world_mutations: pending_world_mutations.clone(),
-                handle_id_mappings: handle_id_mappings.clone(),
-            });
+        match output {
+            ServerOutput::SendWelcome {
+                assigned_segments,
+                assigned_worlds,
+                initial_tick,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveWelcome {
+                    assigned_segments: assigned_segments.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
+                    initial_tick: *initial_tick,
+                });
+                // Empty welcome transitions straight to Running.
+                assert_eq!(client.state(), factory_client::ClientState::Running);
+            }
+            ServerOutput::SendWorldSubscribed { ack, .. } => {
+                client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
+            }
+            ServerOutput::SendUniverseSnapshot {
+                snapshot,
+                pending_segment_mutations,
+                pending_world_mutations,
+                handle_id_mappings,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveUniverseSnapshot {
+                    snapshot: snapshot.clone(),
+                    pending_segment_mutations: pending_segment_mutations.clone(),
+                    pending_world_mutations: pending_world_mutations.clone(),
+                    handle_id_mappings: handle_id_mappings.clone(),
+                });
+            }
+            _ => {}
         }
     }
 
     assert_eq!(client.state(), factory_client::ClientState::Running);
 
-    // Client should have the segment
+    // Client should have the segment after the resync delivered the
+    // universe snapshot.
     assert!(
         client
             .world(factory_types::WorldId(0))
@@ -878,9 +923,17 @@ fn multiple_segments_snapshot_sync() {
 
     // Late-join client with both segments
     let handle = ClientHandle(1);
-    let outputs = server.process(ServerInput::AssignClient {
+    let mut outputs = register_client(&mut server, handle, &[factory_types::WorldId(0)]);
+    // Snapshot is on-demand post-PR-E.
+    outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: handle,
-        worlds: vec![factory_types::WorldId(0)],
+        at_tick: 0,
+        local_checksum: None,
+    }));
+    let current = server.current_tick();
+    let _ = server.process(ServerInput::ClientTickAck {
+        client: handle,
+        tick: current,
     });
 
     let mut client = NetworkedClient::new();
@@ -897,6 +950,9 @@ fn multiple_segments_snapshot_sync() {
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
+            }
+            ServerOutput::SendWorldSubscribed { ack, .. } => {
+                client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
@@ -2411,10 +2467,7 @@ mod overlay_pr3 {
         let mut clients = Vec::new();
         for i in 0..num_clients {
             let handle = ClientHandle(i as u64 + 1);
-            server.process(ServerInput::AssignClient {
-                client: handle,
-                worlds: vec![WorldId(0)],
-            });
+            register_client(&mut server, handle, &[WorldId(0)]);
 
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -3443,10 +3496,7 @@ mod overlay_pr5 {
         let mut clients = Vec::new();
         for i in 0..num_clients {
             let handle = ClientHandle(i as u64 + 1);
-            server.process(ServerInput::AssignClient {
-                client: handle,
-                worlds: vec![WorldId(0)],
-            });
+            register_client(&mut server, handle, &[WorldId(0)]);
 
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::new(100));
@@ -4095,10 +4145,7 @@ mod overlay_pr6 {
         let mut clients = Vec::new();
         for i in 0..num_clients {
             let handle = ClientHandle(i as u64 + 1);
-            server.process(ServerInput::AssignClient {
-                client: handle,
-                worlds: vec![WorldId(0)],
-            });
+            register_client(&mut server, handle, &[WorldId(0)]);
 
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
@@ -4753,10 +4800,7 @@ mod subscribe_protocol_tests {
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
         // Bare AssignClient (no worlds) so the client exists but observes nothing.
-        let _ = server.process(ServerInput::AssignClient {
-            client,
-            worlds: vec![],
-        });
+        let _ = server.process(ServerInput::ClientConnected { client });
 
         let outputs = server.process(ServerInput::ClientSubscribeWorld {
             client,
@@ -4782,10 +4826,7 @@ mod subscribe_protocol_tests {
         let (universe, _world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
-        let _ = server.process(ServerInput::AssignClient {
-            client,
-            worlds: vec![],
-        });
+        let _ = server.process(ServerInput::ClientConnected { client });
 
         let bogus = WorldId(999);
         let outputs = server.process(ServerInput::ClientSubscribeWorld {
@@ -4816,10 +4857,7 @@ mod subscribe_protocol_tests {
         let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
-        let _ = server.process(ServerInput::AssignClient {
-            client,
-            worlds: vec![world_a],
-        });
+        let _ = register_client(&mut server, client, &[world_a]);
 
         let outputs = server.process(ServerInput::ClientUnsubscribeWorld {
             client,
@@ -4841,10 +4879,7 @@ mod subscribe_protocol_tests {
         let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
-        let _ = server.process(ServerInput::AssignClient {
-            client,
-            worlds: vec![world_a],
-        });
+        let _ = register_client(&mut server, client, &[world_a]);
 
         // Subscribing again to the same world acks again — no error surface
         // for already-subscribed (the client may have lost track of its
@@ -4895,14 +4930,8 @@ mod broadcast_filter_tests {
         let mut server = DedicatedServer::new(universe);
         let client_a = ClientHandle(1);
         let client_b = ClientHandle(2);
-        let _ = server.process(ServerInput::AssignClient {
-            client: client_a,
-            worlds: vec![world_a],
-        });
-        let _ = server.process(ServerInput::AssignClient {
-            client: client_b,
-            worlds: vec![world_b],
-        });
+        let _ = register_client(&mut server, client_a, &[world_a]);
+        let _ = register_client(&mut server, client_b, &[world_b]);
 
         // Client A submits a mutation on world A's segment.
         let outputs = server.process(ServerInput::ClientMutation {
@@ -4995,14 +5024,8 @@ mod broadcast_filter_tests {
         let mut server = DedicatedServer::new(universe);
         let client_a = ClientHandle(1);
         let client_b = ClientHandle(2);
-        let _ = server.process(ServerInput::AssignClient {
-            client: client_a,
-            worlds: vec![world_a],
-        });
-        let _ = server.process(ServerInput::AssignClient {
-            client: client_b,
-            worlds: vec![world_b],
-        });
+        let _ = register_client(&mut server, client_a, &[world_a]);
+        let _ = register_client(&mut server, client_b, &[world_b]);
 
         // Schedule a server-origin mutation on world A; cancel before apply.
         let (handle, _outs) = server
@@ -5041,16 +5064,20 @@ mod broadcast_filter_tests {
 }
 
 // =============================================================================
-// Boot-path migration tests (PR-D / Phase 1 §6.1 — steps 8 + 9)
+// Boot-path tests (PR-E / Phase 1 §6.1 — final boot flow)
 // =============================================================================
 //
-// Two boot flows must converge to the same end state:
-// 1. Legacy: `AssignClient { worlds: [w] }` populates ServerWelcome with
-//    `assigned_worlds=[w]`; client mirrors via handle_welcome_inner.
-// 2. New: `AssignClient { worlds: [] }` ships an empty welcome; client
-//    follows up with `ClientSubscribeWorld { w }`; server acks via
-//    `SendWorldSubscribed`; client populates `assigned_worlds` from the
-//    ack.
+// After PR-E removes `AssignClient`, the boot flow is:
+// 1. `ClientConnected` registers the client with empty subscriptions
+//    and emits a `SendWelcome` with empty `assigned_worlds`.
+// 2. `ClientSubscribeWorld` populates the client's subscription set
+//    one world at a time.
+// 3. `SendWorldSubscribed` ack — client mirrors into its
+//    `assigned_worlds` via the [`ClientInput::ReceiveWorldSubscribed`]
+//    handler.
+//
+// Snapshot delivery is on-demand via `ClientRequestResync` — no
+// connect-time snapshot ship.
 
 #[cfg(test)]
 mod boot_migration_tests {
@@ -5065,20 +5092,17 @@ mod boot_migration_tests {
         (universe, world)
     }
 
-    /// Legacy flow: AssignClient with `worlds=[w]` populates the
-    /// client's `assigned_worlds`. Verified end-to-end through the
-    /// public ClientInput surface.
+    /// `ClientConnected` registers the client and emits an empty
+    /// `SendWelcome`. No snapshot, no per-world state — those arrive
+    /// via subsequent `ClientSubscribeWorld` and `ClientRequestResync`.
     #[test]
-    fn legacy_assign_client_boot_populates_assigned_worlds() {
-        let (universe, world) = build_universe_with_world();
+    fn client_connected_emits_empty_welcome() {
+        let (universe, _world) = build_universe_with_world();
         let mut server = DedicatedServer::new(universe);
         let client_handle = ClientHandle(1);
-        let outputs = server.process(ServerInput::AssignClient {
+        let outputs = server.process(ServerInput::ClientConnected {
             client: client_handle,
-            worlds: vec![world],
         });
-
-        // Find the welcome produced by the legacy flow.
         let welcome = outputs.iter().find_map(|o| match o {
             ServerOutput::SendWelcome {
                 client,
@@ -5092,20 +5116,20 @@ mod boot_migration_tests {
             }),
             _ => None,
         });
-        let welcome =
-            welcome.expect("AssignClient must emit SendWelcome for the registered client");
-        assert_eq!(welcome.assigned_worlds, vec![world]);
-
-        let mut client = NetworkedClient::new();
-        let _ = client.process(ClientInput::ReceiveWelcome {
-            assigned_segments: welcome.assigned_segments,
-            assigned_worlds: welcome.assigned_worlds,
-            initial_tick: welcome.initial_tick,
-        });
-        assert_eq!(client.assigned_worlds(), &[world]);
+        let welcome = welcome.expect("ClientConnected must emit SendWelcome");
+        assert!(welcome.assigned_worlds.is_empty());
+        assert!(welcome.assigned_segments.is_empty());
+        let snapshot_emitted = outputs
+            .iter()
+            .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
+        assert!(
+            !snapshot_emitted,
+            "ClientConnected must NOT emit a snapshot \
+             (snapshot delivery is on-demand via ClientRequestResync)"
+        );
     }
 
-    /// New flow: empty AssignClient → empty welcome → SubscribeWorld →
+    /// Full boot: ClientConnected → empty welcome → SubscribeWorld →
     /// `WorldSubscribed` ack → client populates `assigned_worlds`.
     #[test]
     fn subscribe_after_empty_welcome_populates_assigned_worlds() {
@@ -5114,9 +5138,8 @@ mod boot_migration_tests {
         let client_handle = ClientHandle(1);
 
         // Connect with empty world set — the new welcome semantics.
-        let outputs = server.process(ServerInput::AssignClient {
+        let outputs = server.process(ServerInput::ClientConnected {
             client: client_handle,
-            worlds: vec![],
         });
         let welcome = outputs.iter().find_map(|o| match o {
             ServerOutput::SendWelcome {
@@ -5174,56 +5197,6 @@ mod boot_migration_tests {
         // Client receives ack — `assigned_worlds` populates.
         let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack));
         assert_eq!(client.assigned_worlds(), &[world]);
-    }
-
-    /// Both boot flows reach the same observable end state: same
-    /// `assigned_worlds` set, same set of worlds known to the local
-    /// universe.
-    #[test]
-    fn legacy_and_new_boot_converge_to_same_state() {
-        let (universe_a, world) = build_universe_with_world();
-        let mut server_a = DedicatedServer::new(universe_a);
-        let mut client_legacy = NetworkedClient::new();
-        let _ = server_a.process(ServerInput::AssignClient {
-            client: ClientHandle(1),
-            worlds: vec![world],
-        });
-        let _ = client_legacy.process(ClientInput::ReceiveWelcome {
-            assigned_segments: vec![],
-            assigned_worlds: vec![world],
-            initial_tick: 0,
-        });
-
-        let (universe_b, world_b) = build_universe_with_world();
-        assert_eq!(world, world_b, "deterministic WorldId allocation");
-        let mut server_b = DedicatedServer::new(universe_b);
-        let mut client_new = NetworkedClient::new();
-        let _ = server_b.process(ServerInput::AssignClient {
-            client: ClientHandle(1),
-            worlds: vec![],
-        });
-        let _ = client_new.process(ClientInput::ReceiveWelcome {
-            assigned_segments: vec![],
-            assigned_worlds: vec![],
-            initial_tick: 0,
-        });
-        let (req_id, _) = client_new.subscribe_world(world_b);
-        let _ = client_new.process(ClientInput::ReceiveWorldSubscribed(
-            factory_protocol::WorldSubscribed {
-                request_id: req_id,
-                world_id: world_b,
-            },
-        ));
-
-        assert_eq!(
-            client_legacy.assigned_worlds(),
-            client_new.assigned_worlds()
-        );
-        assert_eq!(
-            client_legacy.assigned_worlds(),
-            &[world],
-            "both flows yield assigned_worlds = [w]"
-        );
     }
 
     /// Subscribe-rejected surfaces as `WorldSubscriptionRejected` for

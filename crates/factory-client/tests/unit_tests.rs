@@ -1773,13 +1773,22 @@ fn scheduled_mutation_applied_at_correct_tick() {
 
     assert_eq!(client.storage_count(segment_id), Some(1));
 
-    // Assign a synthetic client so the server accepts mutations on this
-    // segment (mutation gating requires client ownership).
+    // Connect + subscribe a synthetic client so the server accepts
+    // mutations on this segment (mutation gating requires client
+    // ownership of the world that owns the segment).
     let handle = ClientHandle(1);
-    client.server_view().process(ServerInput::AssignClient {
-        client: handle,
-        worlds: vec![factory_types::WorldId(0)],
-    });
+    let _ = client
+        .server_view()
+        .process(ServerInput::ClientConnected { client: handle });
+    let _ = client
+        .server_view()
+        .process(ServerInput::ClientSubscribeWorld {
+            client: handle,
+            request: factory_protocol::SubscribeWorld {
+                request_id: factory_types::ClientRequestId(0),
+                world_id: factory_types::WorldId(0),
+            },
+        });
 
     // Submit a mutation via the server path. With min_apply_latency = 2
     // it will be scheduled for apply_at_tick = current + 2.

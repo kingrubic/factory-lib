@@ -4,8 +4,26 @@ use factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_core::production::FactoryArrays;
 use factory_core::world::Universe;
 use factory_core::world::segment::Segment;
+use factory_protocol::SubscribeWorld;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
-use factory_types::SegmentId;
+use factory_types::{ClientRequestId, SegmentId, WorldId};
+
+/// Test sugar: post-PR-E, registering a client + subscribing it to
+/// worlds is two ServerInput inputs (`ClientConnected` then one
+/// `ClientSubscribeWorld` per world). This helper bundles them so
+/// existing tests don't have to scatter boilerplate.
+fn register_client(server: &mut DedicatedServer, client: ClientHandle, worlds: &[WorldId]) {
+    let _ = server.process(ServerInput::ClientConnected { client });
+    for &world_id in worlds {
+        let _ = server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(0),
+                world_id,
+            },
+        });
+    }
+}
 
 /// Creates an empty segment for testing.
 fn empty_segment() -> Segment {
@@ -55,11 +73,12 @@ fn subsystem_empty_creates_new_world() {
 fn subsystem_tick_produces_outputs() {
     let mut subsystem = DedicatedServer::new(test_world());
 
-    // Assign a client
-    subsystem.process(ServerInput::AssignClient {
-        client: ClientHandle(1),
-        worlds: vec![factory_types::WorldId(0)],
-    });
+    // Connect and subscribe a client to the test world.
+    register_client(
+        &mut subsystem,
+        ClientHandle(1),
+        &[factory_types::WorldId(0)],
+    );
 
     // Run a tick
     let outputs = subsystem.try_tick();
@@ -83,15 +102,17 @@ fn subsystem_tick_produces_outputs() {
 fn lockstep_waits_for_all_clients() {
     let mut subsystem = DedicatedServer::new(test_world());
 
-    // Add two clients
-    subsystem.process(ServerInput::AssignClient {
-        client: ClientHandle(1),
-        worlds: vec![factory_types::WorldId(0)],
-    });
-    subsystem.process(ServerInput::AssignClient {
-        client: ClientHandle(2),
-        worlds: vec![factory_types::WorldId(0)],
-    });
+    // Add two clients.
+    register_client(
+        &mut subsystem,
+        ClientHandle(1),
+        &[factory_types::WorldId(0)],
+    );
+    register_client(
+        &mut subsystem,
+        ClientHandle(2),
+        &[factory_types::WorldId(0)],
+    );
 
     // First tick (clients start acked)
     subsystem.try_tick();
@@ -122,11 +143,12 @@ fn lockstep_waits_for_all_clients() {
 fn force_tick_ignores_ack_requirement() {
     let mut subsystem = DedicatedServer::new(test_world());
 
-    // Add a client that won't ack
-    subsystem.process(ServerInput::AssignClient {
-        client: ClientHandle(1),
-        worlds: vec![factory_types::WorldId(0)],
-    });
+    // Add a client that won't ack.
+    register_client(
+        &mut subsystem,
+        ClientHandle(1),
+        &[factory_types::WorldId(0)],
+    );
 
     // First tick
     subsystem.force_tick();

@@ -11,14 +11,29 @@ use std::sync::Arc;
 use factory_core::drone::{FlightRequest, StationConfig, StationSlotConfig};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::{StationSpec, Universe};
-use factory_protocol::{ClientId, DroneFlightSchedule};
+use factory_protocol::{ClientId, DroneFlightSchedule, SubscribeWorld};
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{
-    DroneNetworkId, RequestId, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
-    TransportMode, WorldCoords, WorldId,
+    ClientRequestId, DroneNetworkId, RequestId, SegmentId, SlotLimitConfigId, StationRef,
+    StationSlotId, TransportMode, WorldCoords, WorldId,
 };
 
 const ITEM_X: factory_types::ItemType = 1;
+
+/// Test sugar mirroring the helper in `tests/modes.rs`. Post-PR-E
+/// boot is `ClientConnected` + per-world `ClientSubscribeWorld`.
+fn register_client(server: &mut DedicatedServer, client: ClientHandle, worlds: &[WorldId]) {
+    let _ = server.process(ServerInput::ClientConnected { client });
+    for &world_id in worlds {
+        let _ = server.process(ServerInput::ClientSubscribeWorld {
+            client,
+            request: SubscribeWorld {
+                request_id: ClientRequestId(0),
+                world_id,
+            },
+        });
+    }
+}
 
 /// Build a 2-world universe with one segment + station per world, plus a single
 /// universe-scoped drone network. Synthesizes one in-air `TransportMode::Global`
@@ -141,16 +156,11 @@ fn dest_client_sees_cross_world_flight_source_does_not() {
     let client_a = ClientHandle(1);
     let client_b = ClientHandle(2);
 
-    // Process AssignClient (drains welcome / snapshot side effects we don't
-    // care about for this test).
-    let _ = server.process(ServerInput::AssignClient {
-        client: client_a,
-        worlds: vec![world_a],
-    });
-    let _ = server.process(ServerInput::AssignClient {
-        client: client_b,
-        worlds: vec![world_b],
-    });
+    // Connect + subscribe each client to its world (welcome side
+    // effects are immaterial for the projection logic this test
+    // exercises).
+    register_client(&mut server, client_a, &[world_a]);
+    register_client(&mut server, client_b, &[world_b]);
 
     let outputs = server.force_tick();
 
@@ -192,14 +202,8 @@ fn empty_when_no_drone_networks() {
     universe.add_segment(world_b, seg_b).unwrap();
 
     let mut server = DedicatedServer::new(universe);
-    let _ = server.process(ServerInput::AssignClient {
-        client: ClientHandle(1),
-        worlds: vec![world_a],
-    });
-    let _ = server.process(ServerInput::AssignClient {
-        client: ClientHandle(2),
-        worlds: vec![world_b],
-    });
+    register_client(&mut server, ClientHandle(1), &[world_a]);
+    register_client(&mut server, ClientHandle(2), &[world_b]);
 
     let outputs = server.force_tick();
 
