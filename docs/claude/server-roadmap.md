@@ -178,7 +178,7 @@ Phase 1 deliverable: the audit *issue* (the actual op variants land per-issue in
 
 **Default origin: server-only.** Universe-level mutations like "global research unlock raises slot limits" originate in game logic and are injected via the server-origin scheduling path so they land at all clients on the same agreed tick.
 
-Impl detail (audit table with file:line citations of current mutators, per-slice issue template): [`.tmp/server-impl/phase-1-impl-notes.md`](../../.tmp/server-impl/phase-1-impl-notes.md).
+Audit table with file:line citations of current mutators, per-slice issue template: [`universe-mutation-audit.md`](universe-mutation-audit.md).
 
 ### 6.5 (Phase 2) Per-world snapshot
 
