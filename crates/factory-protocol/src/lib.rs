@@ -11,6 +11,19 @@ pub mod mutation;
 pub mod power_topology;
 pub mod resolver;
 
+pub use factory_core::world::{PowerTopologyOp, WorldOp};
+
+/// Build a `Vec<WorldOp>` from a comma-separated list of
+/// [`PowerTopologyOp`] expressions. Wraps each in
+/// [`WorldOp::PowerTopology`].
+#[macro_export]
+macro_rules! world_ops {
+    () => { ::std::vec::Vec::<$crate::WorldOp>::new() };
+    ( $( $op:expr ),+ $(,)? ) => {
+        ::std::vec![ $( $crate::WorldOp::PowerTopology($op) ),+ ]
+    };
+}
+
 /// Liveness / drift threshold: ticks of silence (no `ClientTickAck`)
 /// after which the server unilaterally disconnects a client, and the
 /// bound the client uses to garbage-collect its local
@@ -60,10 +73,45 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
     current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
 }
 
+use factory_core::world::WorldIdMappings;
 use factory_types::{FlightId, ItemType, SegmentId, StationRef, Ticks, WorldId};
-use mutation::{AppliedMutation, MutationScheduled};
-use power_topology::{AppliedPowerTopology, PowerTopologyScheduled};
+use mutation::{
+    AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled, UniverseIdMappings,
+};
+use power_topology::{AppliedWorldMutation, WorldMutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
+
+// =============================================================================
+// Per-handle terminal mappings (scope-typed)
+// =============================================================================
+
+/// Per-handle terminal mapping payload, tagged with the wire family that
+/// allocated the handle. The B3 cross-batch resolver reads
+/// `Segment.segment_id` directly to enforce same-segment refs (§6.3);
+/// `World` and `Universe` arms exist so universe-tier ops can land later
+/// without further wire breaks.
+///
+/// `World.mappings` is empty today (world-tier `PowerTopologyOp` carries
+/// only `PendingInBatch` refs, never `PendingInScheduled`). The arm is
+/// kept structurally so a future world-scoped `PendingInScheduled` lands
+/// without a second wire break.
+///
+/// `Universe.mappings` is empty today (no universe-scoped wire ops
+/// exist). Reserved for §6.4.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub enum AppliedMappings {
+    Segment {
+        segment_id: SegmentId,
+        mappings: SegmentIdMappings,
+    },
+    World {
+        world_id: WorldId,
+        mappings: WorldIdMappings,
+    },
+    Universe {
+        mappings: UniverseIdMappings,
+    },
+}
 
 // =============================================================================
 // Server -> Client Messages
@@ -84,16 +132,16 @@ pub struct ServerTick {
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
     /// Mutations that completed (were applied) at this tick.
     /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
-    pub mutations_applied: Vec<AppliedMutation>,
+    pub segment_mutations_applied: Vec<AppliedSegmentMutation>,
     /// Mutations newly accepted by the server this tick, scheduled for a future `apply_at_tick`.
     /// Broadcast to all clients so they can queue them for deterministic application.
-    pub mutations_scheduled: Vec<MutationScheduled>,
+    pub segment_mutations_scheduled: Vec<SegmentMutationScheduled>,
     /// Power-topology requests that completed (were applied) at this tick.
-    /// Parallel to [`Self::mutations_applied`] for the power-topology wire family.
-    pub power_topology_applied: Vec<AppliedPowerTopology>,
+    /// Parallel to [`Self::segment_mutations_applied`] for the power-topology wire family.
+    pub world_mutations_applied: Vec<AppliedWorldMutation>,
     /// Power-topology requests newly accepted by the server this tick.
-    /// Parallel to [`Self::mutations_scheduled`] for the power-topology wire family.
-    pub power_topology_scheduled: Vec<PowerTopologyScheduled>,
+    /// Parallel to [`Self::segment_mutations_scheduled`] for the power-topology wire family.
+    pub world_mutations_scheduled: Vec<WorldMutationScheduled>,
     /// Per-World authoritative checksums, emitted every
     /// `CHECKSUM_INTERVAL_TICKS` ticks (empty on off-cadence ticks).
     /// Each entry is `(WorldId, hash)` for the client's subscribed
@@ -179,7 +227,7 @@ pub struct ClientTickAck {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 1;
+pub const PROTOCOL_VERSION: u32 = 2;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -228,7 +276,7 @@ pub enum CancellationReason {
     /// The server's deterministic apply of this scheduled entry returned
     /// `Err`. Emitted for server-origin entries only — client-origin
     /// apply failures route to the originator via
-    /// [`MutationRejected`](crate::mutation::MutationRejected).
+    /// [`SegmentMutationRejected`](crate::mutation::SegmentMutationRejected).
     ///
     /// Under lockstep determinism the client's own local apply should
     /// fail the same way deterministically; this broadcast is therefore
@@ -241,7 +289,7 @@ pub enum CancellationReason {
     ///   it.
     /// - **Debug breadcrumbs**: the game layer gets a named event
     ///   rather than inferring a failure from a missing
-    ///   [`crate::mutation::AppliedMutation`].
+    ///   [`crate::mutation::AppliedSegmentMutation`].
     ApplyFailed,
 }
 
@@ -252,7 +300,7 @@ pub enum CancellationReason {
 /// belongs to the submitting client; non-originator and server-origin
 /// cancels are silently dropped). On success the server removes the
 /// entry and broadcasts
-/// [`MutationCancelled`] to all clients; on failure the server drops the
+/// [`Cancelled`] to all clients; on failure the server drops the
 /// message (no ack — cancel is best-effort).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct CancelScheduledMutation {
@@ -266,7 +314,7 @@ pub struct CancelScheduledMutation {
 /// Unified across families (segment + power-topology) because handles are
 /// unique across both.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct MutationCancelled {
+pub struct Cancelled {
     pub handle: ScheduledMutationHandle,
     pub reason: CancellationReason,
 }
@@ -280,10 +328,10 @@ mod tests {
         let tick = ServerTick {
             tick: 100,
             incoming_drone_flights: vec![],
-            mutations_applied: vec![],
-            mutations_scheduled: vec![],
-            power_topology_applied: vec![],
-            power_topology_scheduled: vec![],
+            segment_mutations_applied: vec![],
+            segment_mutations_scheduled: vec![],
+            world_mutations_applied: vec![],
+            world_mutations_scheduled: vec![],
             world_checksums: vec![],
         };
 
@@ -296,21 +344,21 @@ mod tests {
 
     #[test]
     fn mutation_cancelled_roundtrip() {
-        let msg = MutationCancelled {
+        let msg = Cancelled {
             handle: ScheduledMutationHandle(42),
             reason: CancellationReason::ClientRequested,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&msg).unwrap();
-        let rt = rkyv::from_bytes::<MutationCancelled, rkyv::rancor::Error>(&bytes).unwrap();
+        let rt = rkyv::from_bytes::<Cancelled, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.handle.0, 42);
         assert!(matches!(rt.reason, CancellationReason::ClientRequested));
 
-        let msg2 = MutationCancelled {
+        let msg2 = Cancelled {
             handle: ScheduledMutationHandle(7),
             reason: CancellationReason::ServerRequested,
         };
         let bytes2 = rkyv::to_bytes::<rkyv::rancor::Error>(&msg2).unwrap();
-        let rt2 = rkyv::from_bytes::<MutationCancelled, rkyv::rancor::Error>(&bytes2).unwrap();
+        let rt2 = rkyv::from_bytes::<Cancelled, rkyv::rancor::Error>(&bytes2).unwrap();
         assert!(matches!(rt2.reason, CancellationReason::ServerRequested));
     }
 
@@ -338,6 +386,67 @@ mod tests {
             ScheduledMutationOrigin::Client(ClientId(n)) => assert_eq!(n, 123),
             _ => panic!("expected Client"),
         }
+    }
+
+    #[test]
+    fn applied_mappings_roundtrip_preserves_scope() {
+        use factory_core::world::WorldIdMappings;
+        use factory_types::{FactoryId, PowerNodeId};
+        use mutation::{SegmentIdMappings, UniverseIdMappings};
+
+        let segment = AppliedMappings::Segment {
+            segment_id: SegmentId::new(7, 1),
+            mappings: SegmentIdMappings {
+                factories: vec![(0, FactoryId(11), 3)],
+                ..Default::default()
+            },
+        };
+        let world = AppliedMappings::World {
+            world_id: WorldId(2),
+            mappings: WorldIdMappings {
+                power_nodes: vec![(0, PowerNodeId(13), 5)],
+                ..Default::default()
+            },
+        };
+        let universe = AppliedMappings::Universe {
+            mappings: UniverseIdMappings::default(),
+        };
+
+        let payload: Vec<(ScheduledMutationHandle, AppliedMappings)> = vec![
+            (ScheduledMutationHandle(1), segment),
+            (ScheduledMutationHandle(2), world),
+            (ScheduledMutationHandle(3), universe),
+        ];
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&payload).unwrap();
+        let rt = rkyv::from_bytes::<
+            Vec<(ScheduledMutationHandle, AppliedMappings)>,
+            rkyv::rancor::Error,
+        >(&bytes)
+        .unwrap();
+        assert_eq!(rt.len(), 3);
+
+        match &rt[0].1 {
+            AppliedMappings::Segment {
+                segment_id,
+                mappings,
+            } => {
+                assert_eq!(*segment_id, SegmentId::new(7, 1));
+                assert_eq!(mappings.factories.len(), 1);
+                assert_eq!(mappings.factories[0].1, FactoryId(11));
+                assert_eq!(mappings.factories[0].2, 3);
+            }
+            other => panic!("expected Segment, got {other:?}"),
+        }
+        match &rt[1].1 {
+            AppliedMappings::World { world_id, mappings } => {
+                assert_eq!(*world_id, WorldId(2));
+                assert_eq!(mappings.power_nodes.len(), 1);
+                assert_eq!(mappings.power_nodes[0].1, PowerNodeId(13));
+            }
+            other => panic!("expected World, got {other:?}"),
+        }
+        assert!(matches!(rt[2].1, AppliedMappings::Universe { .. }));
     }
 
     #[test]

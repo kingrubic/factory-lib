@@ -19,7 +19,7 @@ SimState (factory-client)  ← Game engine integration, rendering caches
 
 ## Layer Selection Guide
 
-**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. Use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations — both keep render caches in sync. World-scoped operations route through `client.world(w)` / `client.world_mut(w)` (a `ClientWorldRef` / `ClientWorldMut`); observation lives on its own facade reached via `client.observation(w)` / `client.observation_mut(w)`; wire mutation submission goes through `client.world_mut(w)?.mutations()` (a `WorldMutationClient` covering both segment and power-topology families — see [`client-facades.md`](client-facades.md) for the full facade map). Use `client.universe()` only for read-only queries that don't have a per-world facade method.
+**Game clients should only depend on `factory-client`.** It re-exports `factory_core` and `factory_types` so game crates never need those as direct dependencies. Use `NetworkedClient` (or its single-process wrapper `ListenHost`) for all mutations — both keep render caches in sync. World-scoped operations route through `client.world(w)` / `client.world_mut(w)` (a `ClientWorldRef` / `ClientWorldMut`); observation lives on its own facade reached via `client.observation(w)` / `client.observation_mut(w)`; wire mutation submission goes through `client.world_mut(w)?.mutations()` (a `WorldMutator` covering both segment and power-topology families — see [`client-facades.md`](client-facades.md) for the full facade map). Use `client.universe()` only for read-only queries that don't have a per-world facade method.
 
 | Goal | Use This Layer | Example Method |
 |------|----------------|----------------|
@@ -93,25 +93,25 @@ loop {
 
     for event in events {
         match event {
-            LocalClientEvent::MutationAccepted { request_id, apply_at_tick } => {
+            LocalClientEvent::SegmentMutationAccepted { request_id, apply_at_tick } => {
                 // Optionally show a pending-placement ghost until apply_at_tick.
             }
-            LocalClientEvent::MutationApplied(applied) => {
+            LocalClientEvent::SegmentMutationApplied(applied) => {
                 // Rebind any pending IDs from `applied.id_mappings`.
             }
-            LocalClientEvent::MutationRejected { request_id, error } => {
+            LocalClientEvent::SegmentMutationRejected { request_id, error } => {
                 // Show placement failure feedback.
             }
-            LocalClientEvent::MutationCancelled { handle, reason } => {
+            LocalClientEvent::Cancelled { handle, reason } => {
                 // A scheduled mutation was withdrawn before its apply tick
                 // (server-side `cancel_scheduled` for an upper-layer game
                 // event, or a `CancellationReason::ApplyFailed` desync
                 // breadcrumb). Tear down any pre-apply animation tied to
                 // `handle`.
             }
-            LocalClientEvent::PowerTopologyAccepted { .. }
-            | LocalClientEvent::PowerTopologyApplied(_)
-            | LocalClientEvent::PowerTopologyRejected { .. } => {
+            LocalClientEvent::WorldMutationAccepted { .. }
+            | LocalClientEvent::WorldMutationApplied(_)
+            | LocalClientEvent::WorldMutationRejected { .. } => {
                 // Power-topology family mirrors the segment-mutation flow.
             }
             LocalClientEvent::TickCompleted { tick } => {
@@ -138,7 +138,7 @@ loop {
 `ListenHost` exposes two families of mutators, and the distinction matters:
 
 - **Setup-time direct forwarders** (`add_segment`, `add_slot_limit_config`, `add_power_node`, `add_passive_generator`, `add_fluid_node`, …): mutate the shared `Universe` directly. Use these when building the initial universe before gameplay starts.
-- **Gameplay mutations** via `LocalClientRequest::Mutation(MutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `MutationAccepted` / `MutationApplied` / `MutationRejected` / `MutationCancelled` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
+- **Gameplay mutations** via `LocalClientRequest::Mutation(SegmentMutationRequest { ... })` through `tick`: route through the authoritative server pipeline under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, produce `SegmentMutationAccepted` / `SegmentMutationApplied` / `SegmentMutationRejected` / `Cancelled` events, and exercise the exact code path a networked client would. Use this for anything the player does during play.
 - **Server-origin scheduled mutations** via `ListenHost::schedule_server_mutation(world_id, segment, ops, delay)` (and the power-topology / cancel siblings): inject a scheduled mutation that no client requested — useful when an upper-layer game rule (construction-drone arrival, NPC action, timed unlock) needs to apply a sim mutation at a chosen future tick. Returns a `ScheduledMutationHandle` so the caller can cancel before the apply tick fires.
 
 Mixing the two is allowed but intentional: setup-time mutators are for "build the starting universe," not for "the player placed a factory."
@@ -323,7 +323,7 @@ let satisfaction = universe.world(world).unwrap()
 
 ## Segment Mutation (Runtime Changes)
 
-**Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(MutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `MutationAccepted`/`MutationApplied`/`MutationRejected`/`MutationCancelled` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
+**Preferred for gameplay mutations (listen-host):** submit a `LocalClientRequest::Mutation(SegmentMutationRequest { ... })` through `ListenHost::tick`. Routes the mutation through the authoritative server pipeline, produces `SegmentMutationAccepted`/`SegmentMutationApplied`/`SegmentMutationRejected`/`Cancelled` events at the local-client boundary, and exercises the same code path networked clients use. See [networking.md](networking.md) for the full listen-host loopback semantics.
 
 **Preferred for setup-time fixture construction:** build a `SegmentMutationBatch` outside the segment lock and submit it via `ListenHost::commit_segment_batch(segment, batch)` (host-side, infers world) or `NetworkedClient::world_mut(world).unwrap().commit_segment_batch(segment, batch)` (raw client-side). Both forms mutate the shared universe directly and prune render caches for removed entities. Appropriate for building the initial universe before gameplay starts or for tests that need a specific starting state. Using `Universe::commit_segment_batch()` directly (via a raw `&mut Universe`) bypasses cache invalidation and should only appear in factory-core internals.
 
@@ -406,7 +406,7 @@ if result.item_loss.has_losses() {
 
 `?` propagates `CommitFailures` directly; `.unwrap()` panics with a `Display`-formatted summary of every direct failure. Tests that want the root cause can use `cf.expect_direct() -> &MutationError`, which panics if the batch had only dependency cascades (shouldn't happen in well-formed test fixtures).
 
-The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (see [Speculative / pre-submit validation](#speculative--pre-submit-validation) below) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
+The **wire protocol** layer (server `apply_single_mutation`) wraps the result into `AppliedSegmentMutation::operation_failures`, also typed with `FailureKind::Direct` vs `FailureKind::DependencyFailed`. Clients that want all-or-nothing submission pre-validate locally (see [Speculative / pre-submit validation](#speculative--pre-submit-validation) below) and treat any non-empty `operation_failures` on the response as a full-batch failure themselves.
 
 ```rust
 let mut mutation = segment.begin_mutation();
@@ -441,11 +441,11 @@ Consumers that want to check whether a batch *would* apply — e.g. to gate ghos
 |---|---|---|
 | Segment mutations | `Universe::validate_wire_ops(segment, &ops)` | `Result<(), WireValidationError>` (first failure) |
 | Segment mutations, all failures | `Universe::collect_wire_validation_failures(segment, &ops)` | `Vec<WireValidationError>` |
-| Power topology | `validate_power_topology_ops(&world_ref, &ops)` | `Result<(), (op_index, PowerTopologyErrorKind)>` |
+| Power topology | `validate_power_topology_ops(&world_ref, &ops)` | `Result<(), (op_index, WorldMutationErrorKind)>` |
 
 Reach them from a `ClientWorldRef` via `client.world(id)?.universe().validate_wire_ops(...)` or the free `validate_power_topology_ops(&world_ref, ...)`. Both are read-only, allocation-free in the happy path, and share their checks with the server's ingress — whatever they accept on the client's mirror of `Universe` will also pass server ingress, modulo races.
 
-**`WorldMutationClient::request_power_topology` already runs `validate_power_topology_ops` for you** and returns `WorldMutationError::InvalidPowerTopology` on failure — you only need to call the validator manually for pre-submit / ghost-time checks. `request_segment` does **not** pre-validate the mutation-family ops today (other than the cross-world segment check); ghost-time callers must invoke `Universe::validate_wire_ops` explicitly.
+**`WorldMutator::request_power_topology` already runs `validate_power_topology_ops` for you** and returns `WorldMutationError::InvalidPowerTopology` on failure — you only need to call the validator manually for pre-submit / ghost-time checks. `request_segment` does **not** pre-validate the mutation-family ops today (other than the cross-world segment check); ghost-time callers must invoke `Universe::validate_wire_ops` explicitly.
 
 **What they catch:**
 - Stale `*IdRef::External { id, generation }` (ABA via per-array generation sidecars).
@@ -456,23 +456,23 @@ Reach them from a `ClientWorldRef` via `client.world(id)?.universe().validate_wi
 
 **What they do NOT catch:**
 - `PendingInScheduled { handle, op_index }` cross-batch refs. Both validators deliberately skip these the same way they skip intra-batch `Pending(N)` — ref validity is a resolver concern, not an ingress concern. Cross-batch unresolvability surfaces at apply time (see *Cross-batch refs* below).
-- Apply-time cascade failures (a dependency op fails, so its dependent op reports `DependencyFailed`). These surface at apply time in `AppliedMutation::operation_failures`, not at validation.
-- Races from concurrently-applied batches that invalidate a ref between your validator call and server ingress. The server re-runs the same validators pre-schedule and pre-apply, so these surface as a `MutationRejected` or as per-op `operation_failures`.
+- Apply-time cascade failures (a dependency op fails, so its dependent op reports `DependencyFailed`). These surface at apply time in `AppliedSegmentMutation::operation_failures`, not at validation.
+- Races from concurrently-applied batches that invalidate a ref between your validator call and server ingress. The server re-runs the same validators pre-schedule and pre-apply, so these surface as a `SegmentMutationRejected` or as per-op `operation_failures`.
 - Anything positional, spatial, or visual. The library has no factory positions; collision, road-clearance, blueprint-footprint etc. are consumer-layer concerns.
 
 #### Cross-batch refs: wait for the server ack
 
 Two separate timing constraints kick in as soon as batch 2 references entities allocated by batch 1 via `PendingInScheduled { handle, op_index }`:
 
-1. **Construction.** The client does not pick the handle — the server does, at batch 1's ingress. The client learns the value only when the `MutationScheduled` broadcast for batch 1 arrives as `ClientOutput::MutationScheduled { handle: h, .. }` matched by `request_id`. Batch 2 literally cannot be built until that event lands.
-2. **Local resolution.** The handle-to-`IdMappings` lookup used to rewrite `PendingInScheduled` → `Existing { id, generation }` lives in the client's `handle_mappings` mirror, which is only populated when batch 1 *applies locally* (at its `apply_at_tick`), not when it's scheduled. `validate_wire_ops` / `validate_power_topology_ops` skip `PendingInScheduled` refs, so they will not error even if `h` is still unknown — but a consumer that wants full pre-submit coverage can run the resolver itself via `factory_protocol::resolver::resolve_cross_batch_refs(&mut ops_copy, &handle_mappings)` against the mirror; that pass returns `UnresolvedHandle` failures for refs whose handle isn't known yet.
+1. **Construction.** The client does not pick the handle — the server does, at batch 1's ingress. The client learns the value only when the `SegmentMutationScheduled` broadcast for batch 1 arrives as `ClientOutput::SegmentMutationScheduled { handle: h, .. }` matched by `request_id`. Batch 2 literally cannot be built until that event lands.
+2. **Local resolution.** The handle-to-`AppliedMappings` lookup used to rewrite `PendingInScheduled` → `Existing { id, generation }` lives in the client's `handle_mappings` mirror, which is only populated when batch 1 *applies locally* (at its `apply_at_tick`), not when it's scheduled. `validate_wire_ops` / `validate_world_ops` skip `PendingInScheduled` refs, so they will not error even if `h` is still unknown — but a consumer that wants full pre-submit coverage can run the resolver itself via `factory_protocol::resolver::resolve_cross_batch_refs(&mut ops_copy, &handle_mappings, segment_id)` against the mirror; that pass returns `UnresolvedHandle` failures for refs whose handle isn't known yet, plus `CrossSegmentRef` / `CrossScopeRef` for refs that resolve into a different segment or non-segment scope (§6.3).
 
 Correct ordering for a two-batch submission:
 
-1. Client submits batch 1 via `WorldMutationClient::request_segment` (or `request_power_topology`).
-2. Client waits for `ClientOutput::MutationScheduled { handle: h, .. }` for batch 1's `request_id`. This is the earliest point at which batch 2's `PendingInScheduled { handle: h, .. }` ref can be constructed.
+1. Client submits batch 1 via `WorldMutator::request_segment` (or `request_power_topology`).
+2. Client waits for `ClientOutput::SegmentMutationScheduled { handle: h, .. }` for batch 1's `request_id`. This is the earliest point at which batch 2's `PendingInScheduled { handle: h, .. }` ref can be constructed.
 3. Client constructs and submits batch 2 referencing `h`. Submission is safe now — `validate_wire_ops` passes (skips the ref), and the server's own resolver + `handle_index` will resolve `h` at batch 2's apply tick regardless of whether batch 1 has applied on the client yet.
-4. If the client wants *local* pre-submit confirmation that `h` is resolvable, it additionally waits for `ClientOutput::MutationApplied` for batch 1 before running `resolve_cross_batch_refs` against its mirror. This is an extra RTT vs. step 3 and is only worthwhile for rare workloads that want to avoid a post-apply `UnresolvedHandle` surface.
+4. If the client wants *local* pre-submit confirmation that `h` is resolvable, it additionally waits for `ClientOutput::SegmentMutationApplied` for batch 1 before running `resolve_cross_batch_refs` against its mirror. This is an extra RTT vs. step 3 and is only worthwhile for rare workloads that want to avoid a post-apply `UnresolvedHandle` surface.
 
 Intra-batch refs (`PendingInBatch(N)`) have no such constraint — they resolve against the batch itself, so a single submission can freely self-reference without waiting for anything.
 

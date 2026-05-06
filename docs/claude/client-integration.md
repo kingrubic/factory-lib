@@ -63,7 +63,7 @@ Game engines already provide separate scheduling for these two cadences:
 
 You plug `host.tick(requests)` (or the equivalent on a `NetworkedClient`) into the fixed-rate callback and your render code into the per-frame callback. The engine decides when each runs — the fixed callback fires zero, one, or several times between renders depending on real-time elapsed; the renderer fires every frame.
 
-Inside one `tick()` call the order is **schedule new requests → drain & apply mutations whose `apply_at_tick` matches → run the simulation**, so this tick's sim sees the new universe. Mutations are applied *before* the sim runs, not after. The `apply_at_tick` label on `MutationAccepted` is the tick number a mutation is attributed to so every client agrees on it; it is not "applies after tick N+1's sim runs."
+Inside one `tick()` call the order is **schedule new requests → drain & apply mutations whose `apply_at_tick` matches → run the simulation**, so this tick's sim sees the new universe. Mutations are applied *before* the sim runs, not after. The `apply_at_tick` label on `SegmentMutationAccepted` is the tick number a mutation is attributed to so every client agrees on it; it is not "applies after tick N+1's sim runs."
 
 Render frames consume a `RenderTick` that pairs the most recently applied sim tick with a fraction of a tick of "real time elapsed since that sim tick landed":
 
@@ -117,7 +117,7 @@ Both `NetworkedClient` and `ListenHost` expose the same per-world facades for re
 NetworkedClient (or ListenHost wrapping one)
 ├── .world(WorldId)           → ClientWorldRef        (read-only world queries)
 ├── .world_mut(WorldId)       → ClientWorldMut        (mutations + setup-time ops)
-│   └── .mutations()          → WorldMutationClient   (wire submission: request_segment / request_power_topology / cancel)
+│   └── .mutations()          → WorldMutator   (wire submission: request_segment / request_power_topology / cancel)
 ├── .observation(WorldId)     → ObservationRef        (read observation state)
 ├── .observation_mut(WorldId) → ObservationMut        (set observed factories / belts / APBs / fluid tanks)
 ├── .render_view()            → RenderView            (Phase 3 read-only render-cache facade — &self)
@@ -152,9 +152,9 @@ LoadingSegments { loaded, total }
       └── otherwise     → state → LoadingSegments { loaded: loaded+1, total }
 
 Running
-  └── ClientInput::ReceiveTick { tick, incoming_flights, mutations_applied, power_topology_applied, world_checksums }
+  └── ClientInput::ReceiveTick { tick, incoming_flights, segment_mutations_applied, world_mutations_applied, world_checksums }
       ├── emits ClientOutput::SendTickAck { tick }
-      ├── emits ClientOutput::MutationApplied(applied) for each applied entry
+      ├── emits ClientOutput::SegmentMutationApplied(applied) for each applied entry
       ├── emits ClientOutput::RequestResync { .. } if checksum diverged
       └── emits ClientOutput::TickCompleted { tick }
 
@@ -165,12 +165,12 @@ Additional `Running`-state transitions driven by broadcasts (all produce matchin
 
 | `ClientInput` | Typical `ClientOutput` |
 |---|---|
-| `ReceiveMutationScheduled(m)` | `MutationAccepted { request_id, apply_at_tick }` (originator only) |
-| `ReceiveMutationRejected(r)` | `MutationRejected { request_id, error }` |
-| `ReceivePowerTopologyScheduled(m)` | `PowerTopologyAccepted { .. }` |
-| `ReceivePowerTopologyRejected(r)` | `PowerTopologyRejected { .. }` |
-| `ReceiveMutationCancelled(m)` | `MutationCancelled { handle, reason }` |
-| `ReceiveUniverseSnapshot { snapshot, pending_mutations, pending_power_topology, handle_id_mappings }` | none directly; rehydrates the local universe and re-queues pending entries |
+| `ReceiveSegmentMutationScheduled(m)` | `SegmentMutationAccepted { request_id, apply_at_tick }` (originator only) |
+| `ReceiveSegmentMutationRejected(r)` | `SegmentMutationRejected { request_id, error }` |
+| `ReceiveWorldMutationScheduled(m)` | `WorldMutationAccepted { .. }` |
+| `ReceiveWorldMutationRejected(r)` | `WorldMutationRejected { .. }` |
+| `ReceiveCancelled(m)` | `Cancelled { handle, reason }` |
+| `ReceiveUniverseSnapshot { snapshot, pending_segment_mutations, pending_world_mutations, handle_id_mappings }` | none directly; rehydrates the local universe and re-queues pending entries |
 
 ### End-to-end flow
 
@@ -222,7 +222,7 @@ fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
 
     // Inbound: ReceiveTick / ReceiveMutation*/ ReceiveUniverseSnapshot land
     // here. `process(...)` returns events the game layer routes back to
-    // the wire (SendTickAck, …) or surfaces (MutationApplied, …).
+    // the wire (SendTickAck, …) or surfaces (SegmentMutationApplied, …).
     for input in transport.drain_inbound() {
         for output in client.process(input) {
             route_client_output(output, transport);
@@ -255,7 +255,7 @@ The engine wires these into its scheduler. `route_client_output` is where event 
 
 ### Submitting mutations
 
-Two wire families, reached through the same `WorldMutationClient` facade:
+Two wire families, reached through the same `WorldMutator` facade:
 
 ```rust
 let w = client.assigned_worlds()[0];
@@ -264,8 +264,8 @@ let mut submit = mutations.mutations();
 
 // Segment-scoped (build / destroy / recipe changes / belt edges).
 let ack = submit.request_segment(segment_id, vec![
-    MutationOp::AddFactory { spec },
-    MutationOp::AddEdge { spec: edge_spec },
+    SegmentOp::AddFactory { spec },
+    SegmentOp::AddEdge { spec: edge_spec },
 ])?;
 
 // World-scoped (power topology: nodes, generators, energy buffers, attach/detach).
@@ -279,14 +279,14 @@ let ack = submit.request_power_topology(vec![
 ])?;
 ```
 
-Both return a `SubmissionAck { request_id, outputs }`. Dispatch every output to the transport — they contain the `SendMutationRequest` / `SendPowerTopologyRequest` envelope plus any bookkeeping events.
+Both return a `SubmissionAck { request_id, outputs }`. Dispatch every output to the transport — they contain the `SendSegmentMutationRequest` / `SendWorldMutationRequest` envelope plus any bookkeeping events.
 
 Key behaviors:
 
 - **`request_power_topology` pre-validates locally** (via `validate_power_topology_ops`) and fails fast with `WorldMutationError::InvalidPowerTopology` before the wire. `request_segment` does NOT pre-validate mutation-family ops beyond the cross-world segment check — if you want ghost-time validity checks, call `Universe::validate_wire_ops(segment, &ops)` yourself. See [`api-guide.md` § Speculative / pre-submit validation](api-guide.md#speculative--pre-submit-validation).
-- **Commit semantics are best-effort.** The server applies every op that passes validation; per-op failures surface in `AppliedMutation::operation_failures`. If you want all-or-nothing, run the validators pre-submit and treat any non-empty `operation_failures` on the apply broadcast as a full rollback.
-- **Pending IDs inside a batch** use `PendingInBatch(N)` refs. Resolution is automatic at the server and mirrored locally on apply — you get the final IDs via `AppliedMutation::id_mappings` in the `MutationApplied` output.
-- **Cross-batch refs** (batch 2 referencing a pending ID allocated by batch 1) use `PendingInScheduled { handle, op_index }` — but the client does not learn `handle` until `MutationScheduled` arrives for batch 1. Build batch 2 only after that. Full rules in [`api-guide.md` § Cross-batch refs](api-guide.md#cross-batch-refs-wait-for-the-server-ack).
+- **Commit semantics are best-effort.** The server applies every op that passes validation; per-op failures surface in `AppliedSegmentMutation::operation_failures`. If you want all-or-nothing, run the validators pre-submit and treat any non-empty `operation_failures` on the apply broadcast as a full rollback.
+- **Pending IDs inside a batch** use `PendingInBatch(N)` refs. Resolution is automatic at the server and mirrored locally on apply — you get the final IDs via `AppliedSegmentMutation::id_mappings` in the `SegmentMutationApplied` output.
+- **Cross-batch refs** (batch 2 referencing a pending ID allocated by batch 1) use `PendingInScheduled { handle, op_index }` — but the client does not learn `handle` until `SegmentMutationScheduled` arrives for batch 1. Build batch 2 only after that. Full rules in [`api-guide.md` § Cross-batch refs](api-guide.md#cross-batch-refs-wait-for-the-server-ack).
 
 ### Cancelling a submitted mutation
 
@@ -294,13 +294,13 @@ Key behaviors:
 let outputs = client
     .world_mut(w).unwrap()
     .mutations()
-    .cancel(request_id)?;   // Err(CancelError::NotYetScheduled) if the MutationScheduled broadcast hasn't arrived yet
+    .cancel(request_id)?;   // Err(CancelError::NotYetScheduled) if the SegmentMutationScheduled broadcast hasn't arrived yet
 for output in outputs {
     route_client_output(output, &mut transport);
 }
 ```
 
-Cancellation is best-effort. The server silently drops the cancel if the handle already applied. You'll hear back via `MutationCancelled { handle, reason }` if it succeeded.
+Cancellation is best-effort. The server silently drops the cancel if the handle already applied. You'll hear back via `Cancelled { handle, reason }` if it succeeded.
 
 ### Checksum resync
 
@@ -347,21 +347,21 @@ fn fixed_step(host: &mut ListenHost) {
     let requests: Vec<LocalClientRequest> = drain_player_actions();
     for event in host.tick(requests) {
         match event {
-            LocalClientEvent::MutationAccepted { request_id, apply_at_tick } => {
+            LocalClientEvent::SegmentMutationAccepted { request_id, apply_at_tick } => {
                 // Start drawing a pending-placement ghost until apply_at_tick.
             }
-            LocalClientEvent::MutationApplied(applied) => {
+            LocalClientEvent::SegmentMutationApplied(applied) => {
                 // Rebind any local handles from `applied.id_mappings`.
             }
-            LocalClientEvent::MutationRejected { request_id, error } => {
+            LocalClientEvent::SegmentMutationRejected { request_id, error } => {
                 show_placement_failure(request_id, error);
             }
-            LocalClientEvent::MutationCancelled { handle, reason } => {
+            LocalClientEvent::Cancelled { handle, reason } => {
                 tear_down_ghost(handle, reason);
             }
-            LocalClientEvent::PowerTopologyAccepted { .. }
-            | LocalClientEvent::PowerTopologyApplied(_)
-            | LocalClientEvent::PowerTopologyRejected { .. } => { /* mirror */ }
+            LocalClientEvent::WorldMutationAccepted { .. }
+            | LocalClientEvent::WorldMutationApplied(_)
+            | LocalClientEvent::WorldMutationRejected { .. } => { /* mirror */ }
             LocalClientEvent::TickCompleted { tick } => { /* per-tick hook */ }
         }
     }
@@ -426,15 +426,15 @@ Cache sync is automatic during `process(ReceiveTick)` / `tick()`. Queries never 
 
 | Event | Meaning | Game-side action |
 |---|---|---|
-| `MutationAccepted { request_id, apply_at_tick }` / `PowerTopologyAccepted` | Server scheduled your request. `apply_at_tick` is when it goes live. | Show a pending-placement ghost if you have one. |
-| `MutationApplied(applied)` / `PowerTopologyApplied(applied)` | Server-confirmed apply. Contains final `id_mappings` for this batch. | Rebind any pending IDs in your game state to the real IDs; tear down the ghost. |
-| `MutationRejected { request_id, error }` / `PowerTopologyRejected` | Request failed (ingress or apply-time validation). Unicast to the originator only. | Roll back any optimistic UI; surface `error` to the player. |
-| `MutationCancelled { handle, reason }` | Scheduled entry withdrawn before `apply_at_tick`. Broadcast to everyone. `reason` distinguishes `ServerRequested` / `ClientRequested` / `ApplyFailed`. | Tear down ghosts / pre-apply animations keyed by `handle`. |
+| `SegmentMutationAccepted { request_id, apply_at_tick }` / `WorldMutationAccepted` | Server scheduled your request. `apply_at_tick` is when it goes live. | Show a pending-placement ghost if you have one. |
+| `SegmentMutationApplied(applied)` / `WorldMutationApplied(applied)` | Server-confirmed apply. Contains final `id_mappings` for this batch. | Rebind any pending IDs in your game state to the real IDs; tear down the ghost. |
+| `SegmentMutationRejected { request_id, error }` / `WorldMutationRejected` | Request failed (ingress or apply-time validation). Unicast to the originator only. | Roll back any optimistic UI; surface `error` to the player. |
+| `Cancelled { handle, reason }` | Scheduled entry withdrawn before `apply_at_tick`. Broadcast to everyone. `reason` distinguishes `ServerRequested` / `ClientRequested` / `ApplyFailed`. | Tear down ghosts / pre-apply animations keyed by `handle`. |
 | `TickCompleted { tick }` | Local tick advanced. | Hook for per-tick audio, camera updates, cache reads. |
 | `RequestResync { at_tick, local_checksum }` (`NetworkedClient` only) | Determinism divergence detected. | Forward to the server; when the `UniverseSnapshot` arrives, deliver it as `ReceiveUniverseSnapshot`. |
-| `SendTickAck` / `SendMutationRequest` / `SendPowerTopologyRequest` / `SendCancelScheduledMutation` / `NeedSegment` / `Ready` (`NetworkedClient` only) | Transport traffic. | Route to the wire. |
+| `SendTickAck` / `SendSegmentMutationRequest` / `SendWorldMutationRequest` / `SendCancelScheduledMutation` / `NeedSegment` / `Ready` (`NetworkedClient` only) | Transport traffic. | Route to the wire. |
 
-There is **no client-side prediction layer**. Ghost placement, rollback on rejection, and UI animation between `MutationAccepted` and `MutationApplied` are game-engine concerns — the library supplies the events but not the rendering (see [`multiplayer.md` § Prediction as overlay, not simulation](multiplayer.md)).
+There is **no client-side prediction layer**. Ghost placement, rollback on rejection, and UI animation between `SegmentMutationAccepted` and `SegmentMutationApplied` are game-engine concerns — the library supplies the events but not the rendering (see [`multiplayer.md` § Prediction as overlay, not simulation](multiplayer.md)).
 
 ## Multi-threaded sim/render
 
@@ -532,7 +532,7 @@ These are intentional gaps. See [`scope-boundaries.md`](scope-boundaries.md) for
 | Belt cache is empty even though belts exist | Forgot to call `observe_belt(seg, id)` or `observe_segment_belts(seg)` — belts are opt-in. |
 | Factory progress bar frozen | Factory not in `set_observed_factories(seg, &ids)`. |
 | `request_segment` returns `CrossWorldSegment` | `segment_id` belongs to a different `WorldId` than the facade you used. |
-| `CancelError::NotYetScheduled` | The `MutationScheduled` broadcast hasn't arrived yet; retry after one transport RTT. |
-| `MutationApplied` never arrives | Check the ack — was it `MutationRejected` instead? Or are you still in `LoadingSegments`? |
-| Checksum mismatch every tick | A server-side mutation isn't being applied on the client mirror — usually a missed `ReceiveMutationCancelled` or a snapshot that's missing `handle_id_mappings` for pre-snapshot cross-batch refs. |
-| `UnresolvedHandle` on apply | Batch 2 referenced a handle from batch 1 via `PendingInScheduled`, but batch 1 hasn't applied locally yet. Either wait for `MutationApplied` on batch 1, or let the server's resolver do the work (it will — the local `UnresolvedHandle` surface is cosmetic). |
+| `CancelError::NotYetScheduled` | The `SegmentMutationScheduled` broadcast hasn't arrived yet; retry after one transport RTT. |
+| `SegmentMutationApplied` never arrives | Check the ack — was it `SegmentMutationRejected` instead? Or are you still in `LoadingSegments`? |
+| Checksum mismatch every tick | A server-side mutation isn't being applied on the client mirror — usually a missed `ReceiveCancelled` or a snapshot that's missing `handle_id_mappings` for pre-snapshot cross-batch refs. |
+| `UnresolvedHandle` on apply | Batch 2 referenced a handle from batch 1 via `PendingInScheduled`, but batch 1 hasn't applied locally yet. Either wait for `SegmentMutationApplied` on batch 1, or let the server's resolver do the work (it will — the local `UnresolvedHandle` surface is cosmetic). |

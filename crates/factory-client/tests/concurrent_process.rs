@@ -21,7 +21,7 @@ use factory_client::factory_types::WorldId;
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_protocol::ScheduledMutationHandle;
 use factory_protocol::mutation::{
-    AppliedMutation, IdMappings, MutationErrorKind, MutationRejected,
+    AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
 };
 
 /// Builds a clean `NetworkedClient` in `Running` state with a single
@@ -71,8 +71,8 @@ fn process_receive_tick_clean_matches_bare() {
     assert_dispatch_matches(|| ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
 }
@@ -96,8 +96,8 @@ fn process_receive_tick_checksum_match_no_resync() {
     let _ = probe.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
     let post_tick_hash = probe
@@ -112,15 +112,15 @@ fn process_receive_tick_checksum_match_no_resync() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::clone(&checksums),
     });
 
@@ -163,15 +163,15 @@ fn process_receive_tick_checksum_mismatch_emits_resync() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: checksums,
     });
 
@@ -203,15 +203,15 @@ fn process_receive_tick_checksum_mismatch_emits_resync() {
 
 #[test]
 fn process_receive_tick_emits_mutation_applied() {
-    // Send a non-empty mutations_applied; both clients must emit a
-    // MutationApplied output for each entry. Verifies the post-sync
+    // Send a non-empty segment_mutations_applied; both clients must emit a
+    // SegmentMutationApplied output for each entry. Verifies the post-sync
     // emission survives the split.
-    let applied = AppliedMutation {
+    let applied = AppliedSegmentMutation {
         request_id: 0,
         handle: ScheduledMutationHandle(123),
         segment_id: factory_client::factory_types::SegmentId::new(0, 0),
         operations: vec![],
-        id_mappings: IdMappings::default(),
+        id_mappings: SegmentIdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
         op_results: vec![],
@@ -223,27 +223,27 @@ fn process_receive_tick_emits_mutation_applied() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![applied.clone()],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![applied.clone()],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![applied],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![applied],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
 
     assert!(
         bare_out
             .iter()
-            .any(|o| matches!(o, ClientOutput::MutationApplied(_)))
+            .any(|o| matches!(o, ClientOutput::SegmentMutationApplied(_)))
     );
     assert!(
         wrapped_out
             .iter()
-            .any(|o| matches!(o, ClientOutput::MutationApplied(_)))
+            .any(|o| matches!(o, ClientOutput::SegmentMutationApplied(_)))
     );
     assert_eq!(format!("{bare_out:?}"), format!("{wrapped_out:?}"));
 }
@@ -261,14 +261,14 @@ fn process_receive_universe_snapshot_resets_state() {
 
     let bare_out = bare.process(ClientInput::ReceiveUniverseSnapshot {
         snapshot: Box::new(snapshot.clone()),
-        pending_mutations: vec![],
-        pending_power_topology: vec![],
+        pending_segment_mutations: vec![],
+        pending_world_mutations: vec![],
         handle_id_mappings: vec![],
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveUniverseSnapshot {
         snapshot: Box::new(snapshot),
-        pending_mutations: vec![],
-        pending_power_topology: vec![],
+        pending_segment_mutations: vec![],
+        pending_world_mutations: vec![],
         handle_id_mappings: vec![],
     });
 
@@ -288,9 +288,9 @@ fn process_disconnected_clears_session_state() {
 #[test]
 fn process_mutation_rejected_dispatches() {
     assert_dispatch_matches(|| {
-        ClientInput::ReceiveMutationRejected(MutationRejected {
+        ClientInput::ReceiveSegmentMutationRejected(SegmentMutationRejected {
             request_id: 999,
-            error: MutationErrorKind::SegmentNotAssigned,
+            error: SegmentMutationErrorKind::SegmentNotAssigned,
         })
     });
 }
@@ -336,8 +336,8 @@ fn process_receive_tick_releases_services_during_sim_phase() {
     let outputs = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
 
@@ -377,8 +377,8 @@ fn process_receive_tick_can_run_concurrently_with_render_reads() {
         let outputs = wrapped.process(ClientInput::ReceiveTick {
             tick,
             incoming_flights: vec![],
-            mutations_applied: vec![],
-            power_topology_applied: vec![],
+            segment_mutations_applied: vec![],
+            world_mutations_applied: vec![],
             world_checksums: Arc::from(Vec::new()),
         });
         assert!(
@@ -410,15 +410,15 @@ fn process_disconnected_then_tick_is_no_op() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: Arc::from(Vec::new()),
     });
 

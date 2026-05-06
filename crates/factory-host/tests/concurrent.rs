@@ -48,11 +48,11 @@ fn build_test_host() -> (ListenHost, SegmentId) {
 
     // Add a factory directly via the loopback so we have something
     // observable. Single tick processes the AddFactory mutation.
-    use factory_protocol::mutation::{MutationOp, MutationRequest};
-    let request = MutationRequest {
+    use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
+    let request = SegmentMutationRequest {
         request_id: 1,
         segment_id,
-        operations: vec![MutationOp::AddFactory {
+        operations: vec![SegmentOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
     };

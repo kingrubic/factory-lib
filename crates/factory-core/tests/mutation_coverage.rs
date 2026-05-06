@@ -2362,7 +2362,7 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
 fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+        SegmentOp, WireRefKind, WireStaleRefDetail, WireValidationError,
     };
     use factory_core::world::{FluidTankIdRef, Universe};
 
@@ -2385,7 +2385,7 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     assert_eq!(tank_id_reused, tank_id, "slot should be reused");
 
     // Stale ref: caller still claims generation 0 on the reused slot.
-    let ops = vec![MutationOp::RemoveTank {
+    let ops = vec![SegmentOp::RemoveTank {
         tank: FluidTankIdRef::existing(tank_id, 0),
     }];
 
@@ -2428,7 +2428,7 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
 fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+        SegmentOp, WireRefKind, WireStaleRefDetail, WireValidationError,
     };
     use factory_core::world::{FluidTankIdRef, Universe};
 
@@ -2446,7 +2446,7 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     universe.remove_tank(seg_id, tank_id).unwrap();
     // Slot is tombstoned (not reallocated).
 
-    let ops = vec![MutationOp::RemoveTank {
+    let ops = vec![SegmentOp::RemoveTank {
         tank: FluidTankIdRef::existing(tank_id, 0),
     }];
 
@@ -2481,7 +2481,7 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
 fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+        SegmentOp, WireRefKind, WireStaleRefDetail, WireValidationError,
     };
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
@@ -2502,7 +2502,7 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     let source_id_reused = universe.add_passive_fluid_source(seg_id, 200).unwrap();
     assert_eq!(source_id_reused, source_id, "slot should be reused");
 
-    let ops = vec![MutationOp::RemovePassiveFluidSource {
+    let ops = vec![SegmentOp::RemovePassiveFluidSource {
         source: PassiveFluidSourceIdRef::existing(source_id, 0),
     }];
 
@@ -2538,7 +2538,7 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
 fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::wire_ops::{
-        MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+        SegmentOp, WireRefKind, WireStaleRefDetail, WireValidationError,
     };
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
@@ -2557,7 +2557,7 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
         .unwrap();
     // Slot is tombstoned (not reallocated).
 
-    let ops = vec![MutationOp::DetachPassiveFluidSource {
+    let ops = vec![SegmentOp::DetachPassiveFluidSource {
         source: PassiveFluidSourceIdRef::existing(source_id, 0),
     }];
 
@@ -2675,7 +2675,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 #[test]
 fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireStaleRefDetail};
+    use factory_core::world::wire_ops::{SegmentOp, WireRefKind, WireStaleRefDetail};
     use factory_core::world::{FluidNodeIdRef, Universe};
 
     let mut universe = Universe::new();
@@ -2690,7 +2690,7 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
     universe.remove_fluid_node(node_ref).unwrap();
 
-    let ops = vec![MutationOp::RemoveFluidNode {
+    let ops = vec![SegmentOp::RemoveFluidNode {
         node: FluidNodeIdRef::existing(node_ref.local, 0),
     }];
 
@@ -2712,7 +2712,7 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
 #[test]
 fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::wire_ops::{MutationOp, WireRefKind, WireStaleRefDetail};
+    use factory_core::world::wire_ops::{SegmentOp, WireRefKind, WireStaleRefDetail};
     use factory_core::world::{FactoryIdRef, FluidNodeIdRef, Universe};
     use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
 
@@ -2747,7 +2747,7 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
     let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
     universe.remove_fluid_node(node_ref).unwrap();
 
-    let ops = vec![MutationOp::ConnectFluidInput {
+    let ops = vec![SegmentOp::ConnectFluidInput {
         factory: FactoryIdRef::existing(factory_id, 0),
         port: 0,
         node: FluidNodeIdRef::existing(node_ref.local, 0),

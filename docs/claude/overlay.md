@@ -2,13 +2,13 @@
 
 Two distinct client-side subsystems sharing a lifecycle but with separate concerns:
 
-- **`OverlayService`** ([`crates/factory-client/src/overlay.rs`](../../crates/factory-client/src/overlay.rs)) — value-prediction queue. For every overlayable `MutationOp` the local client submits, the resolver runs against cached state plus prior in-flight overlay entries, producing an `OpPrediction` returned to the caller and stored as a `PendingOp`. At apply time the authoritative `op_results[op_index]` is compared structurally; mismatch → drop and emit `ClientOutput::PendingResultMismatch`. Latency-sensitive UI flows (storage pulls, buffer push/pull, station-slot tweaks) read an optimistic answer immediately instead of waiting for the server's apply tick.
+- **`OverlayService`** ([`crates/factory-client/src/overlay.rs`](../../crates/factory-client/src/overlay.rs)) — value-prediction queue. For every overlayable `SegmentOp` the local client submits, the resolver runs against cached state plus prior in-flight overlay entries, producing an `OpPrediction` returned to the caller and stored as a `PendingOp`. At apply time the authoritative `op_results[op_index]` is compared structurally; mismatch → drop and emit `ClientOutput::PendingResultMismatch`. Latency-sensitive UI flows (storage pulls, buffer push/pull, station-slot tweaks) read an optimistic answer immediately instead of waiting for the server's apply tick.
 
-- **`PendingConstructions`** ([`crates/factory-client/src/pending_constructions.rs`](../../crates/factory-client/src/pending_constructions.rs)) — query-only registry of in-flight `MutationOp::Add*` ops. Captured at submit time so the embedder can render placeholders without maintaining a parallel "what did I just submit" cache. Pure query interface; embedders read `services.pending_constructions().iter()` each frame and decide what to draw (ghosts, hover tooltips, build-cost panels, cancel buttons). The registry itself does not render and does not emit events — lifecycle is observable through the existing `ClientOutput` stream.
+- **`PendingConstructions`** ([`crates/factory-client/src/pending_constructions.rs`](../../crates/factory-client/src/pending_constructions.rs)) — query-only registry of in-flight `SegmentOp::Add*` ops. Captured at submit time so the embedder can render placeholders without maintaining a parallel "what did I just submit" cache. Pure query interface; embedders read `services.pending_constructions().iter()` each frame and decide what to draw (ghosts, hover tooltips, build-cost panels, cancel buttons). The registry itself does not render and does not emit events — lifecycle is observable through the existing `ClientOutput` stream.
 
 Both live on `ClientServices` as siblings; both are reset on `UniverseSnapshot` rehydration; both sit entirely render-side and never feed the deterministic sim. The lockstep `state_hash` cross-check holds with both active.
 
-The wire side has no awareness of either subsystem — server delivers `MutationScheduled` / `AppliedMutation` / `MutationRejected` / `MutationCancelled` exactly as it does for clients without overlays, and these subsystems consume those broadcasts to drive their lifecycle.
+The wire side has no awareness of either subsystem — server delivers `SegmentMutationScheduled` / `AppliedSegmentMutation` / `SegmentMutationRejected` / `Cancelled` exactly as it does for clients without overlays, and these subsystems consume those broadcasts to drive their lifecycle.
 
 ## Determinism contract
 
@@ -16,7 +16,7 @@ The wire side has no awareness of either subsystem — server delivers `Mutation
 
 - `OverlayService::push` and `PendingConstructions::push` only run on the originator's local client (the submit path); broadcasts arriving from other clients never produce entries.
 - `predict_one()` reads cached entity state but never mutates it — predictions feed stack-local temp `Storage` instances, mutations to those temps never escape into sim or caches.
-- Snapshot rehydration rebuilds both from the snapshot's `pending_mutations`, filtered to `origin == Client(my_client_id)` (or, for listen-host with no client id set, every `Client(_)` origin), so the rehydrated state matches what the originator's submit-time captures would have produced.
+- Snapshot rehydration rebuilds both from the snapshot's `pending_segment_mutations`, filtered to `origin == Client(my_client_id)` (or, for listen-host with no client id set, every `Client(_)` origin), so the rehydrated state matches what the originator's submit-time captures would have produced.
 
 Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
 
@@ -41,11 +41,11 @@ Lifecycle hook sites in [`crates/factory-client/src/lib.rs`](../../crates/factor
 
 | Wire event | Hook | Registry call |
 |---|---|---|
-| `WorldMutationClient::request_segment` (submit) | inline staging + cap check | `OverlayService::push` per overlayable op |
-| `ReceiveMutationScheduled` | `handle_mutation_scheduled_inner` | `rebind_to_handle` |
-| `ReceiveTick(mutations_applied)` | `handle_tick_post_sync_phase_inner` → `reconcile_overlay_with_applied` | `drop_entry` per op_index after structural compare |
-| `ReceiveMutationRejected` | `handle_mutation_rejected_inner` | `drop_request` |
-| `ReceiveMutationCancelled` | `handle_mutation_cancelled_inner` | `drop_by_handle` |
+| `WorldMutator::request_segment` (submit) | inline staging + cap check | `OverlayService::push` per overlayable op |
+| `ReceiveSegmentMutationScheduled` | `handle_segment_mutation_scheduled_inner` | `rebind_to_handle` |
+| `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` → `reconcile_overlay_with_applied` | `drop_entry` per op_index after structural compare |
+| `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
+| `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
 | `ReceiveUniverseSnapshot` | `handle_world_snapshot_inner` | wholesale clear via fresh `ClientServices` |
 | Listen-host (in-process server outputs) | `dispatch_overlay_events` in `factory-host/src/lib.rs` | mirrors apply/reject/cancel paths |
 
@@ -65,14 +65,14 @@ Different ports of the same factory don't compose; different slots of the same s
 
 ## Mismatch detection
 
-At apply time, every overlay entry whose `(request_id, op_index)` lands in an `AppliedMutation` is reconciled by `reconcile_overlay_with_applied` ([`factory-client/src/lib.rs`](../../crates/factory-client/src/lib.rs)):
+At apply time, every overlay entry whose `(request_id, op_index)` lands in an `AppliedSegmentMutation` is reconciled by `reconcile_overlay_with_applied` ([`factory-client/src/lib.rs`](../../crates/factory-client/src/lib.rs)):
 
 1. Walk `applied.operation_failures` first. If `op_index` appears there: drop the entry, emit `PendingOpFailedAtApply`. The op didn't apply — prediction is unconditionally invalid.
 2. Otherwise consult `applied.op_results[op_index]`:
    - `Some(authoritative)`: structural compare against the stored prediction. Match → silent drop. Mismatch → drop + `PendingResultMismatch`.
    - `None` for an op the overlay tracked: reachable from cache-vs-sim drift (factory port rebound between submit and apply, station slot count shrunk, buffer tombstoned, etc. — apply silently early-returns without writing an `OpResult`). Log `tracing::warn!` and drop the entry; the next-tick cache resync brings the embedder's render set back in line. This is *not* unambiguously a bug, so no `debug_assert!`. Storage item ops never reach this case (their apply helpers always write a `Some(OpResult::*)` on the in-bounds path).
 
-Cross-client `request_id` collisions are filtered: each client's counter starts at 0, so an `AppliedMutation` broadcast from another originator may share our pending entry's `request_id`. The reconciler checks `overlay.handle_for_request(request_id) == Some(applied.handle)` before proceeding — handles are globally unique (server-allocated), so this disambiguates.
+Cross-client `request_id` collisions are filtered: each client's counter starts at 0, so an `AppliedSegmentMutation` broadcast from another originator may share our pending entry's `request_id`. The reconciler checks `overlay.handle_for_request(request_id) == Some(applied.handle)` before proceeding — handles are globally unique (server-allocated), so this disambiguates.
 
 ## Apply-logic sharing strategy
 
@@ -87,13 +87,13 @@ For value resolvers, default to **mirroring the sim's apply path via a `from_obs
 
 ## In-batch composition and apply order
 
-`request_segment` walks the submitted `Vec<MutationOp>` in **wire order** and stages each overlayable op against the cache + earlier-batch overlay entries + earlier-in-batch staged entries. Predictions are indexed by original wire `op_index` (so `predictions[i]` matches `operations[i]`).
+`request_segment` walks the submitted `Vec<SegmentOp>` in **wire order** and stages each overlayable op against the cache + earlier-batch overlay entries + earlier-in-batch staged entries. Predictions are indexed by original wire `op_index` (so `predictions[i]` matches `operations[i]`).
 
 The server's `categorize_operations` puts ops into kind-bucketed bins and applies bins in a fixed order (factory_adds, edge_adds, …, recipe_ops, station_slot_ops, …, storage_item_ops, factory_buffer_item_ops, station_slot_item_ops, …). The three consolidated item-op bins each apply in op-index order (`categorize_operations` enumerates `pending` once and pushes in traversal order), so wire order = apply order **within** an item-op bin.
 
 **Cross-bin same-batch composition** (e.g. `[SetStorageSlotLimitConfigId, StoragePushStacks]` on the same storage) is the only place the overlay can drift from server semantics. The server applies the config bin first; the overlay reads cached pre-batch state for the push prediction. If the new config affects push semantics, the prediction differs from the server's apply result and `pair_matches` fires `PendingResultMismatch` at apply time. This is documented best-effort: same-source-of-truth (`categorize_operations`) lives on the server only; the overlay does not mirror it. Mismatch detection is the safety net for both cross-bin same-batch divergence and the more common cross-batch case (another client's mutation lands between submit and apply).
 
-**Ops we can't predict get no overlay entry.** Pending refs (`StorageIdRef::Pending` / `PendingInScheduled`), cache misses on the target entity, and player-reachable port/slot OOB cases all cause `predict_one` to return `None`. The caller leaves `predictions[i] = None` (treated identically to a non-overlayable op like `AddFactory`); no `PendingOp` is staged. The wire request still ships and applies normally; the embedder picks up the result via the per-tick cache resync. Per-op overlay events (`PendingResultMismatch`, `PendingOpFailedAtApply`) only fire for ops that had a real prediction to compare against — there is no edge-trigger event for "we couldn't predict and now you have a value." That signal is the per-batch `MutationApplied(applied)` event plus the dirty-bitmap cache sync, which the embedder consumes regardless of overlay tracking.
+**Ops we can't predict get no overlay entry.** Pending refs (`StorageIdRef::Pending` / `PendingInScheduled`), cache misses on the target entity, and player-reachable port/slot OOB cases all cause `predict_one` to return `None`. The caller leaves `predictions[i] = None` (treated identically to a non-overlayable op like `AddFactory`); no `PendingOp` is staged. The wire request still ships and applies normally; the embedder picks up the result via the per-tick cache resync. Per-op overlay events (`PendingResultMismatch`, `PendingOpFailedAtApply`) only fire for ops that had a real prediction to compare against — there is no edge-trigger event for "we couldn't predict and now you have a value." That signal is the per-batch `SegmentMutationApplied(applied)` event plus the dirty-bitmap cache sync, which the embedder consumes regardless of overlay tracking.
 
 ## Per-op queue cap
 
@@ -111,7 +111,7 @@ Submit → Schedule → Apply / Reject / Cancel → entry gone
   |        └── rebind_to_handle (for cancel-by-handle teardown)
   └── push (handle: None until broadcast)
 
-Resync → clear + repopulate from pending_mutations filtered to originator
+Resync → clear + repopulate from pending_segment_mutations filtered to originator
 ```
 
 Lifecycle hook sites:
@@ -119,16 +119,16 @@ Lifecycle hook sites:
 | Wire event | Hook | Registry call |
 |---|---|---|
 | `request_segment` (submit) | inline after overlay cap check | `push` per `Add*` op |
-| `ReceiveMutationScheduled` | `handle_mutation_scheduled_inner` | `rebind_to_handle` (mirrors overlay) |
-| `ReceiveTick(mutations_applied)` | `handle_tick_post_sync_phase_inner` | `drop_request` per applied batch |
-| `ReceiveMutationRejected` | `handle_mutation_rejected_inner` | `drop_request` |
-| `ReceiveMutationCancelled` | `handle_mutation_cancelled_inner` | `drop_by_handle` |
-| `ReceiveUniverseSnapshot` | `handle_world_snapshot_inner` | clear, then re-push from `pending_mutations` filtered by `origin == Client(my_client_id)` (handle bound directly from the snapshot) |
+| `ReceiveSegmentMutationScheduled` | `handle_segment_mutation_scheduled_inner` | `rebind_to_handle` (mirrors overlay) |
+| `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` | `drop_request` per applied batch |
+| `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
+| `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
+| `ReceiveUniverseSnapshot` | `handle_world_snapshot_inner` | clear, then re-push from `pending_segment_mutations` filtered by `origin == Client(my_client_id)` (handle bound directly from the snapshot) |
 | Listen-host | `dispatch_overlay_events` | mirrors apply/reject/cancel paths |
 
-Eight construction op kinds covered — the full set of `MutationOp::Add*`:
+Eight construction op kinds covered — the full set of `SegmentOp::Add*`:
 
-| `ConstructionKind` | `MutationOp` variant | `ConstructionSpec` payload |
+| `ConstructionKind` | `SegmentOp` variant | `ConstructionSpec` payload |
 |---|---|---|
 | `Factory` | `AddFactory { spec }` | `FactorySpec` |
 | `Storage` | `AddStorage { spec }` | `StorageSpec` |
@@ -145,9 +145,9 @@ The registry is poll-only: there is no event log emitted by the registry itself.
 
 | Output | Registry effect | Embedder action |
 |---|---|---|
-| `MutationApplied(applied)` | drop entries where `key.request_id == applied.request_id` | release the placeholder; cache iteration picks up the real entity automatically |
-| `MutationRejected { request_id, .. }` | drop entries with that `request_id` | tear down the placeholder; surface error in UI |
-| `MutationCancelled { handle, .. }` | drop entries whose `handle` matches | tear down the placeholder |
+| `SegmentMutationApplied(applied)` | drop entries where `key.request_id == applied.request_id` | release the placeholder; cache iteration picks up the real entity automatically |
+| `SegmentMutationRejected { request_id, .. }` | drop entries with that `request_id` | tear down the placeholder; surface error in UI |
+| `Cancelled { handle, .. }` | drop entries whose `handle` matches | tear down the placeholder |
 | `Ready` after `RequestResync` | wholesale clear (then repopulated from snapshot) | wipe the embedder's placeholder cache |
 
 Per-frame work is `O(outputs) × O(matches per request_id)` — typically 1-5 ghosts per submission — not `O(N)` lookups across every tracked entry. Per-handle polling is unnecessary; consume the `ClientOutput` stream and apply removals to your render set there.
@@ -158,11 +158,11 @@ A registry-side event log (`drain_events()` returning per-removal events) is int
 
 Cross-batch entity references go on the wire as `FactoryIdRef::PendingInScheduled { handle, op_index }` — opaque to the embedder, resolved at apply time by the server's pre-apply resolver (see [networking.md — Cross-batch refs](networking.md#cross-batch-refs)). For rendering, the embedder's render loop iterates the entity cache; once the apply lands, the new entity appears in the cache with its real id automatically. Stop drawing the ghost (it's gone from the query), and the cache iteration draws the real entity in the same coords. No flicker, no `kind_position → real_id` resolution required from this layer.
 
-The earlier design carried a `real_id` field plus a one-tick "Resolved" lingering state. Closer inspection showed every plausible consumer either didn't need the mapping (rendering case — cache iteration covers it) or could derive it themselves from `AppliedMutation.id_mappings` (camera-focus / select-after-build cases). Stripping the resolution machinery shrunk the entry shape and removed two enum variants without losing functionality.
+The earlier design carried a `real_id` field plus a one-tick "Resolved" lingering state. Closer inspection showed every plausible consumer either didn't need the mapping (rendering case — cache iteration covers it) or could derive it themselves from `AppliedSegmentMutation.id_mappings` (camera-focus / select-after-build cases). Stripping the resolution machinery shrunk the entry shape and removed two enum variants without losing functionality.
 
 ## At-submit capture vs. post-broadcast
 
-Entries push at **submit time** (in `WorldMutationClient::request_segment`), not on `MutationScheduled` broadcast. The ~1 RTT between submit and broadcast is the difference between an instant placeholder and a delayed one. The cost is one allocation of the spec per `Add*` op submitted, which is bounded by submission rate.
+Entries push at **submit time** (in `WorldMutator::request_segment`), not on `SegmentMutationScheduled` broadcast. The ~1 RTT between submit and broadcast is the difference between an instant placeholder and a delayed one. The cost is one allocation of the spec per `Add*` op submitted, which is bounded by submission rate.
 
 Pre-broadcast entries have `handle: None`. The broadcast handler calls `rebind_to_handle(request_id, handle)` to populate it for cancel-by-handle symmetry.
 
@@ -171,22 +171,22 @@ Pre-broadcast entries have `handle: None`. The broadcast handler calls `rebind_t
 Listen-host (`factory-host::ListenHost`) runs the in-process server then translates its outputs to `LocalClientEvent`s — but the loopback path doesn't re-enter the embedded client's `handle_mutation_*` lifecycle, so neither registry sees accept / apply / reject / cancel transitions through that path. `dispatch_overlay_events` ([`factory-host/src/lib.rs`](../../crates/factory-host/src/lib.rs)) bridges this:
 
 ```
-LocalClientEvent::MutationAccepted { request_id, handle, .. } →
+LocalClientEvent::SegmentMutationAccepted { request_id, handle, .. } →
   overlay.rebind_to_handle(request_id, handle) +
   pending_constructions.rebind_to_handle(request_id, handle)
 
-LocalClientEvent::MutationApplied(applied) →
+LocalClientEvent::SegmentMutationApplied(applied) →
   reconcile_overlay_with_applied(...) +
   pending_constructions.drop_request(applied.request_id)
 
-LocalClientEvent::MutationRejected { request_id, .. } →
+LocalClientEvent::SegmentMutationRejected { request_id, .. } →
   overlay.drop_request(request_id) + pending_constructions.drop_request(request_id)
 
-LocalClientEvent::MutationCancelled { handle, .. } →
+LocalClientEvent::Cancelled { handle, .. } →
   overlay.drop_by_handle(handle) + pending_constructions.drop_by_handle(handle)
 ```
 
-**Handle binding contract**: every `*Accepted` event carries the server-allocated handle. Both networked (`handle_mutation_scheduled_inner`) and listen-host (`dispatch_overlay_events`) bind at accept time — same shape, same point in the lifecycle. This is what makes `MutationCancelled` (which keys by handle) work for cancel-before-apply requests on listen-host: the binding is in place before the cancel arrives. The earlier "lazy bind on apply" workaround left a window where cancel-before-apply leaked overlay and pending-construction entries on listen-host; closed by carrying `handle` through `LocalClientEvent::MutationAccepted` and `LocalClientEvent::PowerTopologyAccepted` (the latter for symmetry — overlay doesn't track power-topology ops today, but the binding hook is wired for future-proofing).
+**Handle binding contract**: every `*Accepted` event carries the server-allocated handle. Both networked (`handle_segment_mutation_scheduled_inner`) and listen-host (`dispatch_overlay_events`) bind at accept time — same shape, same point in the lifecycle. This is what makes `Cancelled` (which keys by handle) work for cancel-before-apply requests on listen-host: the binding is in place before the cancel arrives. The earlier "lazy bind on apply" workaround left a window where cancel-before-apply leaked overlay and pending-construction entries on listen-host; closed by carrying `handle` through `LocalClientEvent::SegmentMutationAccepted` and `LocalClientEvent::WorldMutationAccepted` (the latter for symmetry — overlay doesn't track power-topology ops today, but the binding hook is wired for future-proofing).
 
 ## Tracing
 
@@ -200,7 +200,7 @@ These were considered during design and explicitly deferred:
 |---|---|
 | Belt / feeder-wake invalidation on predicted storage push | Secondary effect; the next authoritative tick supplies it. Adding prediction here would multiply the resolver's cross-domain knowledge beyond what the cache layer carries. |
 | Factory-status (`recipe`, `progress`) prediction | Recipe ops are queued config (no sync return value) — no prediction need. Status fields are sim-driven and reading them through the overlay would conflate config-change UX with sim-state display. |
-| Authorization model for shared inventory | Game-layer concern. Factory-lib's existing rejection types (`OperationFailureInfo`, `MutationErrorKind::SegmentNotAssigned`) cover the wire-level cases. |
+| Authorization model for shared inventory | Game-layer concern. Factory-lib's existing rejection types (`OperationFailureInfo`, `SegmentMutationErrorKind::SegmentNotAssigned`) cover the wire-level cases. |
 | Force-observe an unobserved entity at submit time | First-iteration scope: callers either pre-observe or accept that the op gets no overlay entry (`predictions[i] = None`). A future extension could lazily observe the entity targeted by a submission. |
 | Pending-construction registry event log | Existing `ClientOutput` stream covers the edge-triggered notifications at batch grain. Re-evaluate when a concrete consumer needs per-entry transitions. |
 | Real-id resolution on `PendingConstructions` entries | Opaque handles + cache iteration cover both wire-side cross-batch refs and render-side post-apply transitions. |
@@ -211,7 +211,7 @@ These were considered during design and explicitly deferred:
 This doc is the canonical design reference for the overlay subsystems. Update when:
 
 - A new op kind joins `OverlayService` — add to the domain table and the `op_apply_order_kind` table.
-- A new `MutationOp::Add*` variant joins `PendingConstructions` — add to the construction-kind table.
+- A new `SegmentOp::Add*` variant joins `PendingConstructions` — add to the construction-kind table.
 - The mismatch-detection contract changes (e.g. a new `OpResult` variant lands).
 - The wire-order-bin pattern grows beyond three bins (consider extracting a generic helper at four).
 - The "out of scope" decisions reverse — replace the row with a link to the implementation.

@@ -1,7 +1,7 @@
 //! Wire format for segment-scoped mutation ops, and the shared executor
 //! that server and client both use to replay them against `SegmentMutation`.
 //!
-//! This module owns [`MutationOp`] (the canonical IR), the
+//! This module owns [`SegmentOp`] (the canonical IR), the
 //! [`apply_ops_to_mutation`] executor, and [`validate_wire_ops`] — the
 //! pre-apply pass that checks each `*IdRef::External` generation claim
 //! against the server's per-array sidecars via `Universe::validate_*_ref`.
@@ -48,10 +48,10 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Note: not every `SegmentMutation` method is exposed on the wire yet —
 /// `ExtendBelt`, `ShrinkBelt`, `ReconnectEdge`, `ReassignRouterPortKind`,
 /// and `ResizeFluidBuffers` exist on the runtime builder but have no
-/// corresponding `MutationOp` variant. Add variants here as features need
+/// corresponding `SegmentOp` variant. Add variants here as features need
 /// to cross the network boundary.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub enum MutationOp {
+pub enum SegmentOp {
     /// Add a new factory. Maps to `SegmentMutation::add_factory`.
     AddFactory { spec: FactorySpec },
     /// Add a new storage container. Maps to `SegmentMutation::add_storage`.
@@ -261,7 +261,7 @@ pub enum MutationOp {
     /// Pull items from a storage as multi-stacks. Maps to
     /// `SegmentMutationBatch::storage_pull`. The pulled stacks land in
     /// `CommitResult::op_results` at this op's index and are propagated
-    /// out to remote clients via `AppliedMutation.op_results` as
+    /// out to remote clients via `AppliedSegmentMutation.op_results` as
     /// `Some(OpResult::StoragePull(...))`. The `factory-client`
     /// render-overlay layer reads that result to confirm or rebase its
     /// local prediction (see `docs/claude/overlay.md`).
@@ -366,7 +366,7 @@ const WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY: CompactFluidVolume = 0;
 /// Default fluid producer capacity. See [`WIRE_DEFAULT_FLUID_CONSUMER_CAPACITY`].
 const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
 
-/// Replays a list of wire [`MutationOp`]s against a [`SegmentMutation`] by
+/// Replays a list of wire [`SegmentOp`]s against a [`SegmentMutation`] by
 /// forwarding each variant to its corresponding builder method. Pending refs
 /// are threaded through unchanged; the builder's `commit()` resolves them
 /// against the per-kind pending→real map it populates as `Add*` ops apply.
@@ -383,11 +383,11 @@ const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
 /// `Segment::begin_mutation()` in tests or builders) keep their existing
 /// call shape; callers building an owned batch outside the lock should
 /// use [`apply_ops_to_batch`] directly.
-pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
+pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[SegmentOp]) {
     apply_ops_to_batch(m, ops)
 }
 
-/// Replays a list of wire [`MutationOp`]s into a [`SegmentMutationBatch`](crate::world::mutation::SegmentMutationBatch)
+/// Replays a list of wire [`SegmentOp`]s into a [`SegmentMutationBatch`](crate::world::mutation::SegmentMutationBatch)
 /// — same body as [`apply_ops_to_mutation`] but operating directly on the
 /// owned batch. Used by callers building a wire-IR-driven batch outside
 /// any segment lock.
@@ -399,10 +399,7 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
 /// this with a `debug_assert!`; release builds would silently
 /// misresolve. Every production caller satisfies the precondition by
 /// passing a freshly-constructed `SegmentMutationBatch`.
-pub fn apply_ops_to_batch(
-    m: &mut crate::world::mutation::SegmentMutationBatch,
-    ops: &[MutationOp],
-) {
+pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, ops: &[SegmentOp]) {
     debug_assert!(
         m.is_fresh(),
         "apply_ops_to_batch requires a fresh batch: wire Pending(N) refs \
@@ -412,70 +409,70 @@ pub fn apply_ops_to_batch(
     );
     for op in ops {
         match op {
-            MutationOp::AddFactory { spec } => {
+            SegmentOp::AddFactory { spec } => {
                 m.add_factory(spec.clone());
             }
-            MutationOp::AddStorage { spec } => {
+            SegmentOp::AddStorage { spec } => {
                 m.add_storage(spec.clone());
             }
-            MutationOp::AddRouter { spec } => {
+            SegmentOp::AddRouter { spec } => {
                 m.add_router(spec.clone());
             }
-            MutationOp::AddEdge { spec } => {
+            SegmentOp::AddEdge { spec } => {
                 m.add_edge(spec.clone());
             }
-            MutationOp::AddStation { spec } => {
+            SegmentOp::AddStation { spec } => {
                 m.add_station(spec.clone());
             }
-            MutationOp::RemoveFactory { factory, cascade } => {
+            SegmentOp::RemoveFactory { factory, cascade } => {
                 if *cascade {
                     m.remove_factory(*factory);
                 } else {
                     m.remove_factory_only(*factory);
                 }
             }
-            MutationOp::RemoveStorage { storage, cascade } => {
+            SegmentOp::RemoveStorage { storage, cascade } => {
                 if *cascade {
                     m.remove_storage(*storage);
                 } else {
                     m.remove_storage_only(*storage);
                 }
             }
-            MutationOp::RemoveRouter { router, cascade } => {
+            SegmentOp::RemoveRouter { router, cascade } => {
                 if *cascade {
                     m.remove_router(*router);
                 } else {
                     m.remove_router_only(*router);
                 }
             }
-            MutationOp::RemoveStation { station, cascade } => {
+            SegmentOp::RemoveStation { station, cascade } => {
                 if *cascade {
                     m.remove_station(*station);
                 } else {
                     m.remove_station_only(*station);
                 }
             }
-            MutationOp::RemoveBelt { belt } => {
+            SegmentOp::RemoveBelt { belt } => {
                 m.remove_belt(*belt);
             }
-            MutationOp::SetFactoryRecipe {
+            SegmentOp::SetFactoryRecipe {
                 factory,
                 recipe,
                 ticks_per_cycle,
             } => {
                 m.set_factory_recipe(*factory, recipe.clone(), *ticks_per_cycle);
             }
-            MutationOp::ClearFactoryRecipe { factory } => {
+            SegmentOp::ClearFactoryRecipe { factory } => {
                 m.clear_factory_recipe(*factory);
             }
-            MutationOp::ResizeFactoryBuffers {
+            SegmentOp::ResizeFactoryBuffers {
                 factory,
                 target_inputs,
                 target_outputs,
             } => {
                 m.resize_factory_buffers(*factory, *target_inputs, *target_outputs);
             }
-            MutationOp::SetFactoryRecipeWithBuffers {
+            SegmentOp::SetFactoryRecipeWithBuffers {
                 factory,
                 recipe,
                 ticks_per_cycle,
@@ -488,7 +485,7 @@ pub fn apply_ops_to_batch(
                     WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY,
                 );
             }
-            MutationOp::ConnectBeltToRouter {
+            SegmentOp::ConnectBeltToRouter {
                 belt,
                 belt_end,
                 router,
@@ -496,112 +493,112 @@ pub fn apply_ops_to_batch(
             } => {
                 m.connect_belt_to_router(*belt, *belt_end, *router, *port_slot);
             }
-            MutationOp::DisconnectBeltEnd { belt, belt_end } => {
+            SegmentOp::DisconnectBeltEnd { belt, belt_end } => {
                 m.disconnect_belt_end(*belt, *belt_end);
             }
-            MutationOp::AddFluidNode => {
+            SegmentOp::AddFluidNode => {
                 // Builder allocates the `PendingFluidNodeId`; downstream ops
                 // address it by its ordinal inside the batch.
                 let _ = m.add_fluid_node();
             }
-            MutationOp::RemoveFluidNode { node } => {
+            SegmentOp::RemoveFluidNode { node } => {
                 m.remove_fluid_node(*node);
             }
-            MutationOp::ConnectFluidNodes { a, b } => {
+            SegmentOp::ConnectFluidNodes { a, b } => {
                 m.connect_fluid_nodes(*a, *b);
             }
-            MutationOp::DisconnectFluidNodes { a, b } => {
+            SegmentOp::DisconnectFluidNodes { a, b } => {
                 m.disconnect_fluid_nodes(*a, *b);
             }
-            MutationOp::AddTank { node, capacity } => {
+            SegmentOp::AddTank { node, capacity } => {
                 let _ = m.add_tank(*node, *capacity);
             }
-            MutationOp::RemoveTank { tank } => {
+            SegmentOp::RemoveTank { tank } => {
                 m.remove_tank(*tank);
             }
-            MutationOp::AddPassiveFluidSource { rate } => {
+            SegmentOp::AddPassiveFluidSource { rate } => {
                 let _ = m.add_passive_fluid_source(*rate);
             }
-            MutationOp::RemovePassiveFluidSource { source } => {
+            SegmentOp::RemovePassiveFluidSource { source } => {
                 m.remove_passive_fluid_source(*source);
             }
-            MutationOp::AttachPassiveFluidSource { source, node } => {
+            SegmentOp::AttachPassiveFluidSource { source, node } => {
                 m.attach_passive_fluid_source(*source, *node);
             }
-            MutationOp::DetachPassiveFluidSource { source } => {
+            SegmentOp::DetachPassiveFluidSource { source } => {
                 m.detach_passive_fluid_source(*source);
             }
-            MutationOp::ConnectFluidInput {
+            SegmentOp::ConnectFluidInput {
                 factory,
                 port,
                 node,
             } => {
                 m.connect_fluid_input(*factory, *port, *node);
             }
-            MutationOp::DisconnectFluidInput { factory, port } => {
+            SegmentOp::DisconnectFluidInput { factory, port } => {
                 m.disconnect_fluid_input(*factory, *port);
             }
-            MutationOp::ConnectFluidOutput {
+            SegmentOp::ConnectFluidOutput {
                 factory,
                 port,
                 node,
             } => {
                 m.connect_fluid_output(*factory, *port, *node);
             }
-            MutationOp::DisconnectFluidOutput { factory, port } => {
+            SegmentOp::DisconnectFluidOutput { factory, port } => {
                 m.disconnect_fluid_output(*factory, *port);
             }
-            MutationOp::SetStationSlotItemType {
+            SegmentOp::SetStationSlotItemType {
                 station,
                 slot,
                 item_type,
             } => {
                 m.set_station_slot_item_type(*station, *slot, *item_type);
             }
-            MutationOp::SetStationSlotMode {
+            SegmentOp::SetStationSlotMode {
                 station,
                 slot,
                 mode,
             } => {
                 m.set_station_slot_mode(*station, *slot, *mode);
             }
-            MutationOp::SetStationSlotLimitConfigId { station, config_id } => {
+            SegmentOp::SetStationSlotLimitConfigId { station, config_id } => {
                 m.set_station_slot_limit_config_id(*station, *config_id);
             }
-            MutationOp::SetStorageSlotLimitConfigId { storage, config_id } => {
+            SegmentOp::SetStorageSlotLimitConfigId { storage, config_id } => {
                 m.set_storage_slot_limit_config_id(*storage, *config_id);
             }
-            MutationOp::SetStorageMode { storage, mode } => {
+            SegmentOp::SetStorageMode { storage, mode } => {
                 m.set_storage_mode(*storage, *mode);
             }
-            MutationOp::SetStationDroneCount {
+            SegmentOp::SetStationDroneCount {
                 station,
                 mode,
                 change,
             } => {
                 m.set_station_drone_count_change(*station, *mode, *change);
             }
-            MutationOp::StoragePull {
+            SegmentOp::StoragePull {
                 storage,
                 max_stacks,
                 stack_size,
             } => {
                 m.storage_pull(*storage, *max_stacks, *stack_size);
             }
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage,
                 index,
                 stack,
             } => {
                 m.storage_set_slot(*storage, *index, *stack);
             }
-            MutationOp::StorageTakeSlot { storage, index } => {
+            SegmentOp::StorageTakeSlot { storage, index } => {
                 m.storage_take_slot(*storage, *index);
             }
-            MutationOp::StorageMoveStack { storage, from, to } => {
+            SegmentOp::StorageMoveStack { storage, from, to } => {
                 m.storage_move_stack(*storage, *from, *to);
             }
-            MutationOp::StorageSplitStack {
+            SegmentOp::StorageSplitStack {
                 storage,
                 from,
                 count,
@@ -609,31 +606,31 @@ pub fn apply_ops_to_batch(
             } => {
                 m.storage_split_stack(*storage, *from, *count, *to);
             }
-            MutationOp::StoragePushStacks { storage, stacks } => {
+            SegmentOp::StoragePushStacks { storage, stacks } => {
                 m.storage_push_stacks(*storage, stacks.clone());
             }
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory,
                 port,
                 stack,
             } => {
                 m.factory_buffer_push(*factory, *port, *stack);
             }
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory,
                 port,
                 count,
             } => {
                 m.factory_buffer_pull(*factory, *port, *count);
             }
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station,
                 slot,
                 quantity,
             } => {
                 m.station_slot_add_items(*station, *slot, *quantity);
             }
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station,
                 slot,
                 quantity,
@@ -651,7 +648,7 @@ pub fn apply_ops_to_batch(
 /// What went wrong during [`validate_wire_ops`]: which op, which ref kind,
 /// and the underlying stale-ref classification.
 ///
-/// Wire handlers surface this as `MutationErrorKind::StaleReference` (or
+/// Wire handlers surface this as `SegmentMutationErrorKind::StaleReference` (or
 /// `NodeNotFound` for `StaleRefError::NotFound`) after attaching request
 /// context.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -694,7 +691,7 @@ impl Universe {
     pub fn validate_wire_ops(
         &self,
         segment_id: SegmentId,
-        ops: &[MutationOp],
+        ops: &[SegmentOp],
     ) -> Result<(), WireValidationError> {
         validate_wire_ops(self, segment_id, ops)
     }
@@ -704,7 +701,7 @@ impl Universe {
     pub fn collect_wire_validation_failures(
         &self,
         segment_id: SegmentId,
-        ops: &[MutationOp],
+        ops: &[SegmentOp],
     ) -> Vec<WireValidationError> {
         collect_wire_validation_failures(self, segment_id, ops)
     }
@@ -767,7 +764,7 @@ impl<R> From<StaleRefError<R>> for WireStaleRefDetail {
 pub fn validate_wire_ops(
     universe: &Universe,
     segment_id: SegmentId,
-    ops: &[MutationOp],
+    ops: &[SegmentOp],
 ) -> Result<(), WireValidationError> {
     if universe.segment(segment_id).is_none() {
         return Err(WireValidationError::SegmentMissing);
@@ -790,7 +787,7 @@ pub fn validate_wire_ops(
 pub fn collect_wire_validation_failures(
     universe: &Universe,
     segment_id: SegmentId,
-    ops: &[MutationOp],
+    ops: &[SegmentOp],
 ) -> Vec<WireValidationError> {
     if universe.segment(segment_id).is_none() {
         return vec![WireValidationError::SegmentMissing];
@@ -813,16 +810,16 @@ fn validate_op_at_index(
     universe: &Universe,
     segment_id: SegmentId,
     op_index: usize,
-    op: &MutationOp,
+    op: &SegmentOp,
 ) -> Result<(), WireValidationError> {
     match op {
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddStation { .. } => {
+        SegmentOp::AddFactory { .. }
+        | SegmentOp::AddStorage { .. }
+        | SegmentOp::AddRouter { .. }
+        | SegmentOp::AddStation { .. } => {
             // These adds don't reference existing entities.
         }
-        MutationOp::AddEdge { spec } => {
+        SegmentOp::AddEdge { spec } => {
             // `AddEdge` endpoints can reference existing factories,
             // storages, station slots, or routers; any `Existing*`
             // variant carries a generation claim that must be
@@ -830,15 +827,15 @@ fn validate_op_at_index(
             validate_endpoint(universe, segment_id, op_index, &spec.from)?;
             validate_endpoint(universe, segment_id, op_index, &spec.to)?;
         }
-        MutationOp::RemoveFactory { factory, .. }
-        | MutationOp::SetFactoryRecipe { factory, .. }
-        | MutationOp::ClearFactoryRecipe { factory }
-        | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. }
-        | MutationOp::FactoryBufferPush { factory, .. }
-        | MutationOp::FactoryBufferPull { factory, .. } => {
+        SegmentOp::RemoveFactory { factory, .. }
+        | SegmentOp::SetFactoryRecipe { factory, .. }
+        | SegmentOp::ClearFactoryRecipe { factory }
+        | SegmentOp::ResizeFactoryBuffers { factory, .. }
+        | SegmentOp::SetFactoryRecipeWithBuffers { factory, .. }
+        | SegmentOp::DisconnectFluidInput { factory, .. }
+        | SegmentOp::DisconnectFluidOutput { factory, .. }
+        | SegmentOp::FactoryBufferPush { factory, .. }
+        | SegmentOp::FactoryBufferPull { factory, .. } => {
             if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
@@ -850,8 +847,8 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::ConnectFluidInput { factory, node, .. }
-        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
+        SegmentOp::ConnectFluidInput { factory, node, .. }
+        | SegmentOp::ConnectFluidOutput { factory, node, .. } => {
             if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
                 universe.validate_factory_ref(r, *generation).map_err(|e| {
@@ -864,15 +861,15 @@ fn validate_op_at_index(
             }
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
-        MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::SetStorageMode { storage, .. }
-        | MutationOp::StoragePull { storage, .. }
-        | MutationOp::StorageSetSlot { storage, .. }
-        | MutationOp::StorageTakeSlot { storage, .. }
-        | MutationOp::StorageMoveStack { storage, .. }
-        | MutationOp::StorageSplitStack { storage, .. }
-        | MutationOp::StoragePushStacks { storage, .. } => {
+        SegmentOp::RemoveStorage { storage, .. }
+        | SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
+        | SegmentOp::SetStorageMode { storage, .. }
+        | SegmentOp::StoragePull { storage, .. }
+        | SegmentOp::StorageSetSlot { storage, .. }
+        | SegmentOp::StorageTakeSlot { storage, .. }
+        | SegmentOp::StorageMoveStack { storage, .. }
+        | SegmentOp::StorageSplitStack { storage, .. }
+        | SegmentOp::StoragePushStacks { storage, .. } => {
             if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
                 universe.validate_storage_ref(r, *generation).map_err(|e| {
@@ -884,7 +881,7 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::RemoveRouter { router, .. } => {
+        SegmentOp::RemoveRouter { router, .. } => {
             if let RouterIdRef::External { id, generation } = router {
                 let r = RouterRef::new(segment_id, *id);
                 universe.validate_router_ref(r, *generation).map_err(|e| {
@@ -896,13 +893,13 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::RemoveStation { station, .. }
-        | MutationOp::SetStationSlotItemType { station, .. }
-        | MutationOp::SetStationSlotMode { station, .. }
-        | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. }
-        | MutationOp::StationSlotAddItems { station, .. }
-        | MutationOp::StationSlotRemoveItems { station, .. } => {
+        SegmentOp::RemoveStation { station, .. }
+        | SegmentOp::SetStationSlotItemType { station, .. }
+        | SegmentOp::SetStationSlotMode { station, .. }
+        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
+        | SegmentOp::SetStationDroneCount { station, .. }
+        | SegmentOp::StationSlotAddItems { station, .. }
+        | SegmentOp::StationSlotRemoveItems { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe.validate_station_ref(r, *generation).map_err(|e| {
@@ -914,7 +911,7 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+        SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
                 universe.validate_belt_ref(r, *generation).map_err(|e| {
@@ -926,7 +923,7 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+        SegmentOp::ConnectBeltToRouter { belt, router, .. } => {
             if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
                 universe.validate_belt_ref(r, *generation).map_err(|e| {
@@ -948,21 +945,21 @@ fn validate_op_at_index(
                 })?;
             }
         }
-        MutationOp::AddFluidNode => {
+        SegmentOp::AddFluidNode => {
             // `AddFluidNode` creates a new entity — no existing ref to
             // validate.
         }
-        MutationOp::RemoveFluidNode { node } => {
+        SegmentOp::RemoveFluidNode { node } => {
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
-        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
+        SegmentOp::ConnectFluidNodes { a, b } | SegmentOp::DisconnectFluidNodes { a, b } => {
             validate_fluid_node_id_ref(universe, segment_id, op_index, a)?;
             validate_fluid_node_id_ref(universe, segment_id, op_index, b)?;
         }
-        MutationOp::AddTank { node, .. } => {
+        SegmentOp::AddTank { node, .. } => {
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
-        MutationOp::RemoveTank { tank } => {
+        SegmentOp::RemoveTank { tank } => {
             // First fluid-kind op with real ABA validation on ingress.
             // `FluidTankArrays.generations` is the sidecar;
             // `Universe::validate_fluid_tank_ref` checks the claim.
@@ -977,12 +974,12 @@ fn validate_op_at_index(
                     })?;
             }
         }
-        MutationOp::AddPassiveFluidSource { .. } => {
+        SegmentOp::AddPassiveFluidSource { .. } => {
             // `AddPassiveFluidSource` creates a new entity — no existing ref
             // to validate.
         }
-        MutationOp::RemovePassiveFluidSource { source }
-        | MutationOp::DetachPassiveFluidSource { source } => {
+        SegmentOp::RemovePassiveFluidSource { source }
+        | SegmentOp::DetachPassiveFluidSource { source } => {
             // Second fluid-kind op family with real ABA validation (after
             // `RemoveTank`). `PassiveFluidSourceArrays.generations` is the
             // sidecar; `Universe::validate_passive_fluid_source_ref` checks
@@ -998,7 +995,7 @@ fn validate_op_at_index(
                     })?;
             }
         }
-        MutationOp::AttachPassiveFluidSource { source, node } => {
+        SegmentOp::AttachPassiveFluidSource { source, node } => {
             if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
@@ -1211,62 +1208,62 @@ impl std::error::Error for WireCascadeReason {}
 /// On `Err`, `op` is left in an indeterminate but safe state — callers must
 /// drop the op rather than attempt to apply it.
 pub fn remap_pending_refs_in_op(
-    op: &mut MutationOp,
+    op: &mut SegmentOp,
     belt_remap: &[Option<u16>],
     tank_remap: &[Option<u16>],
 ) -> Result<(), WireCascadeReason> {
     match op {
         // Variants carrying `BeltIdRef::Pending`.
-        MutationOp::RemoveBelt { belt }
-        | MutationOp::DisconnectBeltEnd { belt, .. }
-        | MutationOp::ConnectBeltToRouter { belt, .. } => remap_belt_ref(belt, belt_remap),
+        SegmentOp::RemoveBelt { belt }
+        | SegmentOp::DisconnectBeltEnd { belt, .. }
+        | SegmentOp::ConnectBeltToRouter { belt, .. } => remap_belt_ref(belt, belt_remap),
         // Variants carrying `FluidTankIdRef::Pending`.
-        MutationOp::RemoveTank { tank } => remap_tank_ref(tank, tank_remap),
+        SegmentOp::RemoveTank { tank } => remap_tank_ref(tank, tank_remap),
         // No `Pending` belt/tank ref — nothing to remap. Other kinds'
         // `Add*` ops can't be wire-filtered, so their `Pending(N)` refs
         // keep their original kind-positions through the filter.
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddEdge { .. }
-        | MutationOp::AddStation { .. }
-        | MutationOp::RemoveFactory { .. }
-        | MutationOp::RemoveStorage { .. }
-        | MutationOp::RemoveRouter { .. }
-        | MutationOp::RemoveStation { .. }
-        | MutationOp::SetFactoryRecipe { .. }
-        | MutationOp::ClearFactoryRecipe { .. }
-        | MutationOp::ResizeFactoryBuffers { .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { .. }
-        | MutationOp::AddFluidNode
-        | MutationOp::RemoveFluidNode { .. }
-        | MutationOp::ConnectFluidNodes { .. }
-        | MutationOp::DisconnectFluidNodes { .. }
-        | MutationOp::AddTank { .. }
-        | MutationOp::AddPassiveFluidSource { .. }
-        | MutationOp::RemovePassiveFluidSource { .. }
-        | MutationOp::AttachPassiveFluidSource { .. }
-        | MutationOp::DetachPassiveFluidSource { .. }
-        | MutationOp::ConnectFluidInput { .. }
-        | MutationOp::DisconnectFluidInput { .. }
-        | MutationOp::ConnectFluidOutput { .. }
-        | MutationOp::DisconnectFluidOutput { .. }
-        | MutationOp::SetStationSlotItemType { .. }
-        | MutationOp::SetStationSlotMode { .. }
-        | MutationOp::SetStationSlotLimitConfigId { .. }
-        | MutationOp::SetStorageSlotLimitConfigId { .. }
-        | MutationOp::SetStorageMode { .. }
-        | MutationOp::SetStationDroneCount { .. }
-        | MutationOp::StoragePull { .. }
-        | MutationOp::StorageSetSlot { .. }
-        | MutationOp::StorageTakeSlot { .. }
-        | MutationOp::StorageMoveStack { .. }
-        | MutationOp::StorageSplitStack { .. }
-        | MutationOp::StoragePushStacks { .. }
-        | MutationOp::FactoryBufferPush { .. }
-        | MutationOp::FactoryBufferPull { .. }
-        | MutationOp::StationSlotAddItems { .. }
-        | MutationOp::StationSlotRemoveItems { .. } => Ok(()),
+        SegmentOp::AddFactory { .. }
+        | SegmentOp::AddStorage { .. }
+        | SegmentOp::AddRouter { .. }
+        | SegmentOp::AddEdge { .. }
+        | SegmentOp::AddStation { .. }
+        | SegmentOp::RemoveFactory { .. }
+        | SegmentOp::RemoveStorage { .. }
+        | SegmentOp::RemoveRouter { .. }
+        | SegmentOp::RemoveStation { .. }
+        | SegmentOp::SetFactoryRecipe { .. }
+        | SegmentOp::ClearFactoryRecipe { .. }
+        | SegmentOp::ResizeFactoryBuffers { .. }
+        | SegmentOp::SetFactoryRecipeWithBuffers { .. }
+        | SegmentOp::AddFluidNode
+        | SegmentOp::RemoveFluidNode { .. }
+        | SegmentOp::ConnectFluidNodes { .. }
+        | SegmentOp::DisconnectFluidNodes { .. }
+        | SegmentOp::AddTank { .. }
+        | SegmentOp::AddPassiveFluidSource { .. }
+        | SegmentOp::RemovePassiveFluidSource { .. }
+        | SegmentOp::AttachPassiveFluidSource { .. }
+        | SegmentOp::DetachPassiveFluidSource { .. }
+        | SegmentOp::ConnectFluidInput { .. }
+        | SegmentOp::DisconnectFluidInput { .. }
+        | SegmentOp::ConnectFluidOutput { .. }
+        | SegmentOp::DisconnectFluidOutput { .. }
+        | SegmentOp::SetStationSlotItemType { .. }
+        | SegmentOp::SetStationSlotMode { .. }
+        | SegmentOp::SetStationSlotLimitConfigId { .. }
+        | SegmentOp::SetStorageSlotLimitConfigId { .. }
+        | SegmentOp::SetStorageMode { .. }
+        | SegmentOp::SetStationDroneCount { .. }
+        | SegmentOp::StoragePull { .. }
+        | SegmentOp::StorageSetSlot { .. }
+        | SegmentOp::StorageTakeSlot { .. }
+        | SegmentOp::StorageMoveStack { .. }
+        | SegmentOp::StorageSplitStack { .. }
+        | SegmentOp::StoragePushStacks { .. }
+        | SegmentOp::FactoryBufferPush { .. }
+        | SegmentOp::FactoryBufferPull { .. }
+        | SegmentOp::StationSlotAddItems { .. }
+        | SegmentOp::StationSlotRemoveItems { .. } => Ok(()),
     }
 }
 
@@ -1318,7 +1315,7 @@ fn remap_tank_ref(r: &mut FluidTankIdRef, remap: &[Option<u16>]) -> Result<(), W
 /// their pending-ref tables would be the identity — omitted to save the
 /// allocation.
 pub fn build_pending_remap_tables(
-    operations: &[MutationOp],
+    operations: &[SegmentOp],
     is_dropped: &dyn Fn(usize) -> bool,
 ) -> (Vec<Option<u16>>, Vec<Option<u16>>) {
     // Cap each remap at `operations.len()` — the worst case is "every op
@@ -1330,7 +1327,7 @@ pub fn build_pending_remap_tables(
     let mut next_tank: u16 = 0;
     for (i, op) in operations.iter().enumerate() {
         match op {
-            MutationOp::AddEdge { .. } => {
+            SegmentOp::AddEdge { .. } => {
                 if is_dropped(i) {
                     belt_remap.push(None);
                 } else {
@@ -1341,7 +1338,7 @@ pub fn build_pending_remap_tables(
                     );
                 }
             }
-            MutationOp::AddTank { .. } => {
+            SegmentOp::AddTank { .. } => {
                 if is_dropped(i) {
                     tank_remap.push(None);
                 } else {
@@ -1362,7 +1359,7 @@ pub fn build_pending_remap_tables(
 /// surviving ops, returns a `Vec<u16>` where index `post` carries the
 /// original wire kind-position `orig`.
 ///
-/// Used to re-key `IdMappings` so the first tuple element matches the
+/// Used to re-key `SegmentIdMappings` so the first tuple element matches the
 /// original wire kind-position rather than the builder's post-filter
 /// position. Without this, cross-batch `PendingInScheduled.op_index`
 /// refs would land on the wrong entity when an `AddEdge` / `AddTank`
@@ -1386,8 +1383,8 @@ mod cascade_remap_tests {
     };
     use factory_types::FluidVolume;
 
-    fn add_edge_op() -> MutationOp {
-        MutationOp::AddEdge {
+    fn add_edge_op() -> SegmentOp {
+        SegmentOp::AddEdge {
             spec: PendingEdgeSpec {
                 from: BeltEndpointRef::Dangling,
                 to: BeltEndpointRef::Dangling,
@@ -1397,8 +1394,8 @@ mod cascade_remap_tests {
         }
     }
 
-    fn add_tank_op() -> MutationOp {
-        MutationOp::AddTank {
+    fn add_tank_op() -> SegmentOp {
+        SegmentOp::AddTank {
             node: FluidNodeIdRef::Pending(
                 crate::world::mutation::PendingFluidNodeId::from_position(0),
             ),
@@ -1406,21 +1403,21 @@ mod cascade_remap_tests {
         }
     }
 
-    fn remove_belt(p: u16) -> MutationOp {
-        MutationOp::RemoveBelt {
+    fn remove_belt(p: u16) -> SegmentOp {
+        SegmentOp::RemoveBelt {
             belt: BeltIdRef::Pending(PendingBeltId::from_position(p)),
         }
     }
 
-    fn disconnect_belt(p: u16) -> MutationOp {
-        MutationOp::DisconnectBeltEnd {
+    fn disconnect_belt(p: u16) -> SegmentOp {
+        SegmentOp::DisconnectBeltEnd {
             belt: BeltIdRef::Pending(PendingBeltId::from_position(p)),
             belt_end: BeltEnd::Front,
         }
     }
 
-    fn remove_tank(p: u16) -> MutationOp {
-        MutationOp::RemoveTank {
+    fn remove_tank(p: u16) -> SegmentOp {
+        SegmentOp::RemoveTank {
             tank: FluidTankIdRef::Pending(PendingFluidTankId::from_position(p)),
         }
     }
@@ -1461,7 +1458,7 @@ mod cascade_remap_tests {
 
     /// `invert_pending_remap` produces a `Vec<u16>` whose index is the
     /// post-filter kind-position and whose value is the original wire
-    /// kind-position. Drives the IdMappings re-keying so cross-batch
+    /// kind-position. Drives the SegmentIdMappings re-keying so cross-batch
     /// `PendingInScheduled.op_index` resolves against original-wire
     /// positions instead of builder positions.
     #[test]
@@ -1476,7 +1473,7 @@ mod cascade_remap_tests {
         assert_eq!(inverse, vec![1, 2]);
     }
 
-    /// Sentinel: every `MutationOp` variant is named explicitly in this
+    /// Sentinel: every `SegmentOp` variant is named explicitly in this
     /// match. Adding a new variant breaks the build until the author
     /// has classified it as carrying a `BeltIdRef::Pending` /
     /// `FluidTankIdRef::Pending` (then update `remap_pending_refs_in_op`)
@@ -1485,57 +1482,57 @@ mod cascade_remap_tests {
     #[test]
     fn every_mutation_op_variant_is_classified_for_remap() {
         // The match arms here mirror `remap_pending_refs_in_op`; if a
-        // new MutationOp variant is added, both will fail to compile
+        // new SegmentOp variant is added, both will fail to compile
         // until the author has decided whether it carries a Pending
         // belt or fluid-tank ref.
-        fn classify(op: &MutationOp) -> &'static str {
+        fn classify(op: &SegmentOp) -> &'static str {
             match op {
-                MutationOp::RemoveBelt { .. }
-                | MutationOp::DisconnectBeltEnd { .. }
-                | MutationOp::ConnectBeltToRouter { .. } => "belt-pending",
-                MutationOp::RemoveTank { .. } => "tank-pending",
-                MutationOp::AddFactory { .. }
-                | MutationOp::AddStorage { .. }
-                | MutationOp::AddRouter { .. }
-                | MutationOp::AddEdge { .. }
-                | MutationOp::AddStation { .. }
-                | MutationOp::RemoveFactory { .. }
-                | MutationOp::RemoveStorage { .. }
-                | MutationOp::RemoveRouter { .. }
-                | MutationOp::RemoveStation { .. }
-                | MutationOp::SetFactoryRecipe { .. }
-                | MutationOp::ClearFactoryRecipe { .. }
-                | MutationOp::ResizeFactoryBuffers { .. }
-                | MutationOp::SetFactoryRecipeWithBuffers { .. }
-                | MutationOp::AddFluidNode
-                | MutationOp::RemoveFluidNode { .. }
-                | MutationOp::ConnectFluidNodes { .. }
-                | MutationOp::DisconnectFluidNodes { .. }
-                | MutationOp::AddTank { .. }
-                | MutationOp::AddPassiveFluidSource { .. }
-                | MutationOp::RemovePassiveFluidSource { .. }
-                | MutationOp::AttachPassiveFluidSource { .. }
-                | MutationOp::DetachPassiveFluidSource { .. }
-                | MutationOp::ConnectFluidInput { .. }
-                | MutationOp::DisconnectFluidInput { .. }
-                | MutationOp::ConnectFluidOutput { .. }
-                | MutationOp::DisconnectFluidOutput { .. }
-                | MutationOp::SetStationSlotItemType { .. }
-                | MutationOp::SetStationSlotMode { .. }
-                | MutationOp::SetStationSlotLimitConfigId { .. }
-                | MutationOp::SetStorageSlotLimitConfigId { .. }
-                | MutationOp::SetStorageMode { .. }
-                | MutationOp::SetStationDroneCount { .. }
-                | MutationOp::StoragePull { .. }
-                | MutationOp::StorageSetSlot { .. }
-                | MutationOp::StorageTakeSlot { .. }
-                | MutationOp::StorageMoveStack { .. }
-                | MutationOp::StorageSplitStack { .. }
-                | MutationOp::StoragePushStacks { .. }
-                | MutationOp::FactoryBufferPush { .. }
-                | MutationOp::FactoryBufferPull { .. }
-                | MutationOp::StationSlotAddItems { .. }
-                | MutationOp::StationSlotRemoveItems { .. } => "no-pending-belt-or-tank",
+                SegmentOp::RemoveBelt { .. }
+                | SegmentOp::DisconnectBeltEnd { .. }
+                | SegmentOp::ConnectBeltToRouter { .. } => "belt-pending",
+                SegmentOp::RemoveTank { .. } => "tank-pending",
+                SegmentOp::AddFactory { .. }
+                | SegmentOp::AddStorage { .. }
+                | SegmentOp::AddRouter { .. }
+                | SegmentOp::AddEdge { .. }
+                | SegmentOp::AddStation { .. }
+                | SegmentOp::RemoveFactory { .. }
+                | SegmentOp::RemoveStorage { .. }
+                | SegmentOp::RemoveRouter { .. }
+                | SegmentOp::RemoveStation { .. }
+                | SegmentOp::SetFactoryRecipe { .. }
+                | SegmentOp::ClearFactoryRecipe { .. }
+                | SegmentOp::ResizeFactoryBuffers { .. }
+                | SegmentOp::SetFactoryRecipeWithBuffers { .. }
+                | SegmentOp::AddFluidNode
+                | SegmentOp::RemoveFluidNode { .. }
+                | SegmentOp::ConnectFluidNodes { .. }
+                | SegmentOp::DisconnectFluidNodes { .. }
+                | SegmentOp::AddTank { .. }
+                | SegmentOp::AddPassiveFluidSource { .. }
+                | SegmentOp::RemovePassiveFluidSource { .. }
+                | SegmentOp::AttachPassiveFluidSource { .. }
+                | SegmentOp::DetachPassiveFluidSource { .. }
+                | SegmentOp::ConnectFluidInput { .. }
+                | SegmentOp::DisconnectFluidInput { .. }
+                | SegmentOp::ConnectFluidOutput { .. }
+                | SegmentOp::DisconnectFluidOutput { .. }
+                | SegmentOp::SetStationSlotItemType { .. }
+                | SegmentOp::SetStationSlotMode { .. }
+                | SegmentOp::SetStationSlotLimitConfigId { .. }
+                | SegmentOp::SetStorageSlotLimitConfigId { .. }
+                | SegmentOp::SetStorageMode { .. }
+                | SegmentOp::SetStationDroneCount { .. }
+                | SegmentOp::StoragePull { .. }
+                | SegmentOp::StorageSetSlot { .. }
+                | SegmentOp::StorageTakeSlot { .. }
+                | SegmentOp::StorageMoveStack { .. }
+                | SegmentOp::StorageSplitStack { .. }
+                | SegmentOp::StoragePushStacks { .. }
+                | SegmentOp::FactoryBufferPush { .. }
+                | SegmentOp::FactoryBufferPull { .. }
+                | SegmentOp::StationSlotAddItems { .. }
+                | SegmentOp::StationSlotRemoveItems { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test
@@ -1556,7 +1553,7 @@ mod cascade_remap_tests {
         let r = remap_pending_refs_in_op(&mut op, &belt_remap, &[]);
         assert!(r.is_ok());
         match op {
-            MutationOp::RemoveBelt {
+            SegmentOp::RemoveBelt {
                 belt: BeltIdRef::Pending(p),
             } => assert_eq!(p.position(), 1, "PendingBeltId(2) must remap to Pending(1)"),
             _ => panic!("expected RemoveBelt with rewritten Pending"),
@@ -1592,7 +1589,7 @@ mod cascade_remap_tests {
         let mut survive = remove_tank(1);
         assert!(remap_pending_refs_in_op(&mut survive, &[], &tank_remap).is_ok());
         match survive {
-            MutationOp::RemoveTank {
+            SegmentOp::RemoveTank {
                 tank: FluidTankIdRef::Pending(p),
             } => assert_eq!(p.position(), 0),
             _ => panic!("unexpected"),
@@ -1606,7 +1603,7 @@ mod cascade_remap_tests {
     /// concerned with positional `Pending(N)` refs.
     #[test]
     fn remap_existing_refs_passthrough() {
-        let mut op = MutationOp::RemoveBelt {
+        let mut op = SegmentOp::RemoveBelt {
             belt: BeltIdRef::External {
                 id: factory_types::BeltId::new(7),
                 generation: 3,
@@ -1614,7 +1611,7 @@ mod cascade_remap_tests {
         };
         assert!(remap_pending_refs_in_op(&mut op, &[None], &[]).is_ok());
         match op {
-            MutationOp::RemoveBelt {
+            SegmentOp::RemoveBelt {
                 belt: BeltIdRef::External { id, generation },
             } => {
                 assert_eq!(id.idx(), 7);
@@ -1625,14 +1622,14 @@ mod cascade_remap_tests {
     }
 
     /// `ConnectBeltToRouter` carries a `BeltIdRef::Pending` that also gets
-    /// remapped. Pins this variant explicitly so a future `MutationOp`
+    /// remapped. Pins this variant explicitly so a future `SegmentOp`
     /// addition reading or copying a `BeltIdRef::Pending` doesn't slip
     /// past the remap dispatch.
     #[test]
     fn remap_connect_belt_to_router_remaps_belt() {
         use crate::logistics::router::RouterPortKind;
         let belt_remap = vec![None, Some(0)];
-        let mut op = MutationOp::ConnectBeltToRouter {
+        let mut op = SegmentOp::ConnectBeltToRouter {
             belt: BeltIdRef::Pending(PendingBeltId::from_position(1)),
             belt_end: BeltEnd::Front,
             router: RouterIdRef::External {
@@ -1643,7 +1640,7 @@ mod cascade_remap_tests {
         };
         assert!(remap_pending_refs_in_op(&mut op, &belt_remap, &[]).is_ok());
         match op {
-            MutationOp::ConnectBeltToRouter {
+            SegmentOp::ConnectBeltToRouter {
                 belt: BeltIdRef::Pending(p),
                 ..
             } => assert_eq!(p.position(), 0),
@@ -1671,7 +1668,7 @@ mod cascade_remap_tests {
     // this module, the test is more naturally placed here.
     // =========================================================================
 
-    /// Constructs `Vec<MutationOp>` with a downstream op that references an
+    /// Constructs `Vec<SegmentOp>` with a downstream op that references an
     /// entity via `Pending(...)`, runs it through `apply_ops_to_mutation`,
     /// commits, and verifies the pending ref resolved correctly. Exercises
     /// the in-batch pending-ref contract (wire ops can reference entities
@@ -1694,12 +1691,12 @@ mod cascade_remap_tests {
         );
 
         let ops = vec![
-            MutationOp::AddFactory {
+            SegmentOp::AddFactory {
                 // Config id 0 is the unlimited config that `commit_default`
                 // installs via `SlotLimitConfigRegistry::with_unlimited`.
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, SlotLimitConfigId(0)),
             },
-            MutationOp::SetFactoryRecipe {
+            SegmentOp::SetFactoryRecipe {
                 factory: FactoryIdRef::Pending(PendingFactoryId::from_position(0)),
                 recipe: Recipe {
                     input_requirements: vec![],
@@ -1710,7 +1707,7 @@ mod cascade_remap_tests {
                 },
                 ticks_per_cycle: 30,
             },
-            MutationOp::RemoveFactory {
+            SegmentOp::RemoveFactory {
                 factory: FactoryIdRef::Pending(PendingFactoryId::from_position(0)),
                 cascade: true,
             },
@@ -1731,13 +1728,13 @@ mod cascade_remap_tests {
 
     // =========================================================================
     // Migrated from tests/mutation_coverage.rs — wire-IR end-to-end tests that
-    // construct positional pending refs in MutationOp values.
+    // construct positional pending refs in SegmentOp values.
     // =========================================================================
 
     #[test]
     fn test_wire_add_remove_fluid_node_with_pending_ref() {
         use crate::world::mutation::PendingFluidNodeId;
-        use crate::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+        use crate::world::wire_ops::{SegmentOp, apply_ops_to_mutation};
         use crate::world::{FluidNodeIdRef, Segment};
 
         let mut segment = Segment::new(
@@ -1750,8 +1747,8 @@ mod cascade_remap_tests {
         );
 
         let ops = vec![
-            MutationOp::AddFluidNode,
-            MutationOp::RemoveFluidNode {
+            SegmentOp::AddFluidNode,
+            SegmentOp::RemoveFluidNode {
                 node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(0)),
             },
         ];
@@ -1774,7 +1771,7 @@ mod cascade_remap_tests {
     #[test]
     fn test_wire_connect_disconnect_fluid_nodes_with_pending_refs() {
         use crate::world::mutation::PendingFluidNodeId;
-        use crate::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+        use crate::world::wire_ops::{SegmentOp, apply_ops_to_mutation};
         use crate::world::{FluidNodeIdRef, Segment};
 
         let mut segment = Segment::new(
@@ -1789,13 +1786,13 @@ mod cascade_remap_tests {
         let pending_a = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(0));
         let pending_b = FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(1));
         let ops = vec![
-            MutationOp::AddFluidNode,
-            MutationOp::AddFluidNode,
-            MutationOp::ConnectFluidNodes {
+            SegmentOp::AddFluidNode,
+            SegmentOp::AddFluidNode,
+            SegmentOp::ConnectFluidNodes {
                 a: pending_a,
                 b: pending_b,
             },
-            MutationOp::DisconnectFluidNodes {
+            SegmentOp::DisconnectFluidNodes {
                 a: pending_a,
                 b: pending_b,
             },
@@ -1829,7 +1826,7 @@ mod cascade_remap_tests {
     #[test]
     fn test_wire_add_remove_tank_with_pending_refs() {
         use crate::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
-        use crate::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+        use crate::world::wire_ops::{SegmentOp, apply_ops_to_mutation};
         use crate::world::{FluidNodeIdRef, FluidTankIdRef, Segment};
 
         let mut segment = Segment::new(
@@ -1842,12 +1839,12 @@ mod cascade_remap_tests {
         );
 
         let ops = vec![
-            MutationOp::AddFluidNode,
-            MutationOp::AddTank {
+            SegmentOp::AddFluidNode,
+            SegmentOp::AddTank {
                 node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(0)),
                 capacity: 1_000,
             },
-            MutationOp::RemoveTank {
+            SegmentOp::RemoveTank {
                 tank: FluidTankIdRef::Pending(PendingFluidTankId::from_position(0)),
             },
         ];
@@ -1872,7 +1869,7 @@ mod cascade_remap_tests {
     #[test]
     fn test_wire_passive_fluid_source_lifecycle_with_pending_refs() {
         use crate::world::mutation::{PendingFluidNodeId, PendingPassiveFluidSourceId};
-        use crate::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+        use crate::world::wire_ops::{SegmentOp, apply_ops_to_mutation};
         use crate::world::{FluidNodeIdRef, PassiveFluidSourceIdRef, Segment};
 
         let mut segment = Segment::new(
@@ -1888,16 +1885,16 @@ mod cascade_remap_tests {
         let pending_source =
             PassiveFluidSourceIdRef::Pending(PendingPassiveFluidSourceId::from_position(0));
         let ops = vec![
-            MutationOp::AddFluidNode,
-            MutationOp::AddPassiveFluidSource { rate: 750 },
-            MutationOp::AttachPassiveFluidSource {
+            SegmentOp::AddFluidNode,
+            SegmentOp::AddPassiveFluidSource { rate: 750 },
+            SegmentOp::AttachPassiveFluidSource {
                 source: pending_source,
                 node: pending_node,
             },
-            MutationOp::DetachPassiveFluidSource {
+            SegmentOp::DetachPassiveFluidSource {
                 source: pending_source,
             },
-            MutationOp::RemovePassiveFluidSource {
+            SegmentOp::RemovePassiveFluidSource {
                 source: pending_source,
             },
         ];
@@ -1923,7 +1920,7 @@ mod cascade_remap_tests {
     fn test_wire_factory_fluid_port_lifecycle_with_pending_refs() {
         use crate::logistics::SlotLimitConfigRegistry;
         use crate::world::mutation::{PendingFactoryId, PendingFluidNodeId};
-        use crate::world::wire_ops::{MutationOp, apply_ops_to_mutation};
+        use crate::world::wire_ops::{SegmentOp, apply_ops_to_mutation};
         use crate::world::{FactoryIdRef, FluidNodeIdRef, Segment};
         use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
 
@@ -1956,14 +1953,14 @@ mod cascade_remap_tests {
 
         // Batch 1: add + forward connect.
         let forward_ops = vec![
-            MutationOp::AddFactory { spec: spec.clone() },
-            MutationOp::AddFluidNode,
-            MutationOp::ConnectFluidInput {
+            SegmentOp::AddFactory { spec: spec.clone() },
+            SegmentOp::AddFluidNode,
+            SegmentOp::ConnectFluidInput {
                 factory: pending_factory,
                 port: 0,
                 node: pending_node,
             },
-            MutationOp::ConnectFluidOutput {
+            SegmentOp::ConnectFluidOutput {
                 factory: pending_factory,
                 port: 0,
                 node: pending_node,
@@ -1988,11 +1985,11 @@ mod cascade_remap_tests {
         // ports queued in the same batch as their connect.
         let factory_ref = FactoryIdRef::existing(real_factory, 0);
         let disconnect_ops = vec![
-            MutationOp::DisconnectFluidInput {
+            SegmentOp::DisconnectFluidInput {
                 factory: factory_ref,
                 port: 0,
             },
-            MutationOp::DisconnectFluidOutput {
+            SegmentOp::DisconnectFluidOutput {
                 factory: factory_ref,
                 port: 0,
             },
@@ -2013,7 +2010,7 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::mutation::PendingFluidNodeId;
         use crate::world::wire_ops::{
-            MutationOp, WireRefKind, WireStaleRefDetail, WireValidationError,
+            SegmentOp, WireRefKind, WireStaleRefDetail, WireValidationError,
         };
         use crate::world::{FactoryIdRef, FluidNodeIdRef, Universe};
         use factory_types::{CompactFluidVolume, FluidRequirement, FluidType};
@@ -2068,7 +2065,7 @@ mod cascade_remap_tests {
             .expect("reused slot populated added_factories");
         assert_eq!(reused_id, factory_id, "slot should be reused");
 
-        let ops = vec![MutationOp::ConnectFluidInput {
+        let ops = vec![SegmentOp::ConnectFluidInput {
             factory: FactoryIdRef::existing(factory_id, 0),
             port: 0,
             node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(0)),
@@ -2116,7 +2113,7 @@ mod cascade_remap_tests {
     // `tests/drone/station_mutation.rs` and `tests/mutation_coverage.rs`.
     // =========================================================================
 
-    /// `MutationOp::SetStorageSlotLimitConfigId` round-trips through
+    /// `SegmentOp::SetStorageSlotLimitConfigId` round-trips through
     /// `apply_ops_to_batch` to the `set_storage_slot_limit_config_id`
     /// builder method, which writes the new id onto the storage at
     /// commit time.
@@ -2145,7 +2142,7 @@ mod cascade_remap_tests {
         .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
 
-        let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
+        let ops = vec![SegmentOp::SetStorageSlotLimitConfigId {
             storage: StorageIdRef::existing(storage_id, gen_),
             config_id: upgraded,
         }];
@@ -2207,7 +2204,7 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
 
-        let ops = vec![MutationOp::SetStorageSlotLimitConfigId {
+        let ops = vec![SegmentOp::SetStorageSlotLimitConfigId {
             storage: StorageIdRef::existing(storage_id, 0), // stale gen
             config_id: cfg,
         }];
@@ -2233,7 +2230,7 @@ mod cascade_remap_tests {
         }
     }
 
-    /// `MutationOp::StoragePull` round-trips through `apply_ops_to_batch`
+    /// `SegmentOp::StoragePull` round-trips through `apply_ops_to_batch`
     /// to the queued `storage_pull` builder; the apply helper writes
     /// `Some(OpResult::StoragePull(...))` into `CommitResult.op_results`
     /// at the op's index, and the storage's contents reflect the pull.
@@ -2273,7 +2270,7 @@ mod cascade_remap_tests {
                 .unwrap();
         }
 
-        let ops = vec![MutationOp::StoragePull {
+        let ops = vec![SegmentOp::StoragePull {
             storage: StorageIdRef::existing(storage_id, gen_),
             max_stacks: 2,
             stack_size: 10,
@@ -2351,7 +2348,7 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
 
-        let ops = vec![MutationOp::StoragePull {
+        let ops = vec![SegmentOp::StoragePull {
             storage: StorageIdRef::existing(storage_id, 0), // stale gen
             max_stacks: 1,
             stack_size: 10,
@@ -2419,7 +2416,7 @@ mod cascade_remap_tests {
 
         // PushStacks: seed with two same-type stacks. Predicted
         // OpResult: empty leftover (capacity is 20 slots).
-        let push_ops = vec![MutationOp::StoragePushStacks {
+        let push_ops = vec![SegmentOp::StoragePushStacks {
             storage: storage_ref,
             stacks: vec![Stack::new(ITEM_X, 30), Stack::new(ITEM_Y, 20)],
         }];
@@ -2440,7 +2437,7 @@ mod cascade_remap_tests {
         // SetSlot: place a same-type stack at slot 0 — should overflow
         // back since limit is unlimited (no overflow). Set a different
         // type at slot 5 — should return None (empty slot).
-        let set_ops = vec![MutationOp::StorageSetSlot {
+        let set_ops = vec![SegmentOp::StorageSetSlot {
             storage: storage_ref,
             index: 5,
             stack: Stack::new(ITEM_Y, 10),
@@ -2458,7 +2455,7 @@ mod cascade_remap_tests {
         ));
 
         // TakeSlot: take what we just put at slot 5.
-        let take_ops = vec![MutationOp::StorageTakeSlot {
+        let take_ops = vec![SegmentOp::StorageTakeSlot {
             storage: storage_ref,
             index: 5,
         }];
@@ -2481,7 +2478,7 @@ mod cascade_remap_tests {
         // just took slot 5; slot 1 was filled by the seed push). Move
         // slot 0 → slot 1 — actually slot 1 is occupied by the
         // seed push of ITEM_Y(20), so this is a different-type swap.
-        let move_ops = vec![MutationOp::StorageMoveStack {
+        let move_ops = vec![SegmentOp::StorageMoveStack {
             storage: storage_ref,
             from: 0,
             to: 1,
@@ -2503,7 +2500,7 @@ mod cascade_remap_tests {
 
         // SplitStack: slot 1 now holds ITEM_X(30) (post-swap). Split
         // 5 items into empty slot 7. Should succeed with no overflow.
-        let split_ops = vec![MutationOp::StorageSplitStack {
+        let split_ops = vec![SegmentOp::StorageSplitStack {
             storage: storage_ref,
             from: 1,
             count: 5,
@@ -2567,28 +2564,28 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
         let stale = StorageIdRef::existing(storage_id, 0);
-        let cases: Vec<MutationOp> = vec![
-            MutationOp::StorageSetSlot {
+        let cases: Vec<SegmentOp> = vec![
+            SegmentOp::StorageSetSlot {
                 storage: stale,
                 index: 0,
                 stack: Stack::new(1, 1),
             },
-            MutationOp::StorageTakeSlot {
+            SegmentOp::StorageTakeSlot {
                 storage: stale,
                 index: 0,
             },
-            MutationOp::StorageMoveStack {
+            SegmentOp::StorageMoveStack {
                 storage: stale,
                 from: 0,
                 to: 1,
             },
-            MutationOp::StorageSplitStack {
+            SegmentOp::StorageSplitStack {
                 storage: stale,
                 from: 0,
                 count: 1,
                 to: 1,
             },
-            MutationOp::StoragePushStacks {
+            SegmentOp::StoragePushStacks {
                 storage: stale,
                 stacks: vec![Stack::new(1, 1)],
             },
@@ -2645,7 +2642,7 @@ mod cascade_remap_tests {
         let factory_ref = FactoryIdRef::existing(factory_id, 0);
 
         // Push 4 items into input port 0 — predicted leftover 0.
-        let push_ops = vec![MutationOp::FactoryBufferPush {
+        let push_ops = vec![SegmentOp::FactoryBufferPush {
             factory: factory_ref,
             port: FactoryBufferPort::Input(0),
             stack: Stack::new(ITEM_X, 4),
@@ -2665,7 +2662,7 @@ mod cascade_remap_tests {
         }
 
         // Pull 2 items from input port 0 — should return Some(stack of 2).
-        let pull_ops = vec![MutationOp::FactoryBufferPull {
+        let pull_ops = vec![SegmentOp::FactoryBufferPull {
             factory: factory_ref,
             port: FactoryBufferPort::Input(0),
             count: 2,
@@ -2689,12 +2686,12 @@ mod cascade_remap_tests {
         // empty buffer surfaces as `Some(OpResult::FactoryBufferPull(None))`
         // (well-formed op, nothing to give).
         let drain_ops = vec![
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory: factory_ref,
                 port: FactoryBufferPort::Input(0),
                 count: 2,
             },
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory: factory_ref,
                 port: FactoryBufferPort::Input(0),
                 count: 1,
@@ -2771,13 +2768,13 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
         let stale = FactoryIdRef::existing(factory_id, 0);
-        let cases: Vec<MutationOp> = vec![
-            MutationOp::FactoryBufferPush {
+        let cases: Vec<SegmentOp> = vec![
+            SegmentOp::FactoryBufferPush {
                 factory: stale,
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 1),
             },
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory: stale,
                 port: FactoryBufferPort::Input(0),
                 count: 1,
@@ -2856,7 +2853,7 @@ mod cascade_remap_tests {
         let station_ref = StationIdRef::existing(station_id, 0);
 
         // Add 25 items to slot 0 — predicted new count = 25.
-        let add_ops = vec![MutationOp::StationSlotAddItems {
+        let add_ops = vec![SegmentOp::StationSlotAddItems {
             station: station_ref,
             slot: StationSlotId(0),
             quantity: 25,
@@ -2874,7 +2871,7 @@ mod cascade_remap_tests {
         }
 
         // Remove 10 items — should return 10.
-        let remove_ops = vec![MutationOp::StationSlotRemoveItems {
+        let remove_ops = vec![SegmentOp::StationSlotRemoveItems {
             station: station_ref,
             slot: StationSlotId(0),
             quantity: 10,
@@ -2892,7 +2889,7 @@ mod cascade_remap_tests {
         }
 
         // Remove-too-many: clamp to current count.
-        let drain_ops = vec![MutationOp::StationSlotRemoveItems {
+        let drain_ops = vec![SegmentOp::StationSlotRemoveItems {
             station: station_ref,
             slot: StationSlotId(0),
             quantity: 999,
@@ -2987,13 +2984,13 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
         let stale = StationIdRef::existing(station_id, 0);
-        let cases: Vec<MutationOp> = vec![
-            MutationOp::StationSlotAddItems {
+        let cases: Vec<SegmentOp> = vec![
+            SegmentOp::StationSlotAddItems {
                 station: stale,
                 slot: StationSlotId(0),
                 quantity: 1,
             },
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station: stale,
                 slot: StationSlotId(0),
                 quantity: 1,

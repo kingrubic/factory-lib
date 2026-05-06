@@ -241,12 +241,12 @@ macro_rules! id_ref {
             /// References an entity created by an earlier scheduled
             /// batch (cross-batch ref). Resolved at the server's
             /// apply-time pre-pass by projecting the referenced handle's
-            /// `IdMappings` at `op_index` of this entity kind; the pre-pass
+            /// `SegmentIdMappings` at `op_index` of this entity kind; the pre-pass
             /// rewrites the ref into `External { id, generation }` before
             /// the builder ever sees it. If resolution fails (unknown
             /// handle, handle Failed/cancelled, `op_index` out of range,
             /// kind mismatch) the op surfaces as `UnresolvedHandle` in
-            /// `AppliedMutation::operation_failures`.
+            /// `AppliedSegmentMutation::operation_failures`.
             PendingInScheduled {
                 /// The handle of the scheduled batch that created the
                 /// referenced entity.
@@ -1389,7 +1389,7 @@ pub struct BeltModificationInfo {
 /// `Vec<MultiStack>`, `factory_buffer_push`'s leftover count). Carried in
 /// [`CommitResult::op_results`] at the apply-time op_index, then re-keyed
 /// to original wire op_index when populating
-/// `AppliedMutation.op_results` so remote clients see indexes that
+/// `AppliedSegmentMutation.op_results` so remote clients see indexes that
 /// match the wire batch they broadcast.
 ///
 /// Variants are seeded for every op the render-overlay design plan
@@ -1445,7 +1445,7 @@ pub enum OpResult {
 /// `factory_id_map` + `factory_generations` HashMap pair: id and
 /// generation are populated atomically by every add helper, so fusing
 /// them eliminates the cross-map invariant the old shape carried. Wire
-/// `IdMappings` are built by walking these vecs with
+/// `SegmentIdMappings` are built by walking these vecs with
 /// `iter().enumerate().filter_map(...)`.
 #[derive(Debug, Clone, Default)]
 pub struct CommitResult {
@@ -1530,7 +1530,7 @@ pub struct CommitResult {
     pub fluid_disconnections: Vec<FluidDisconnectionMutationResult>,
     /// Per-position results for queued `AddTank` ops. First fluid-kind
     /// with a real per-slot generation sidecar — the second tuple
-    /// element flows into `IdMappings.fluid_tanks` for client-side
+    /// element flows into `SegmentIdMappings.fluid_tanks` for client-side
     /// `FluidTankIdRef::External { id, generation }` construction.
     pub added_fluid_tanks: Vec<Option<(FluidTankId, u16)>>,
     /// Fluid tanks removed during this mutation. Each entry is
@@ -1539,7 +1539,7 @@ pub struct CommitResult {
     pub removed_tanks: Vec<(FluidTankId, FluidVolume)>,
     /// Per-position results for queued `AddPassiveFluidSource` ops.
     /// Second fluid-kind with a real per-slot generation sidecar (after
-    /// tanks). Surfaced in `IdMappings.fluid_sources` so clients can
+    /// tanks). Surfaced in `SegmentIdMappings.fluid_sources` so clients can
     /// cite them on subsequent wire ops that must pass `validate_wire_ops`.
     pub added_fluid_sources: Vec<Option<(PassiveFluidSourceId, u16)>>,
     /// Passive fluid sources removed during this mutation. Each entry is
@@ -1561,11 +1561,11 @@ pub struct CommitResult {
     /// at the top of `commit_inner`. `Some(OpResult::*)` for ops that
     /// emit a sync result; `None` otherwise (or for ops that failed
     /// at apply time — consult [`CommitFailures::failures`] /
-    /// `AppliedMutation.operation_failures` to disambiguate).
+    /// `AppliedSegmentMutation.operation_failures` to disambiguate).
     ///
     /// **Wire re-keying contract**:
     /// `apply_wire_segment_batch` re-keys this from apply-time op_index
-    /// back to the broadcast `AppliedMutation.operations` op_index by
+    /// back to the broadcast `AppliedSegmentMutation.operations` op_index by
     /// walking `original_op_index_for[apply_idx] -> applied[orig]`.
     /// Wire consumers see the original wire op_index space; in-process
     /// callers driving `commit_inner` directly see the apply-time
@@ -1979,7 +1979,7 @@ pub(crate) enum PendingOperation {
     },
     /// Atomic "resize item + fluid buffers, then set recipe" — single
     /// op_index in the queued pending vec, single `op_results` slot. The
-    /// wire-form `MutationOp::SetFactoryRecipeWithBuffers` maps to this.
+    /// wire-form `SegmentOp::SetFactoryRecipeWithBuffers` maps to this.
     /// Apply expansion (3 sub-steps, fail-fast) lives in
     /// `RecipeOp::SetWithBuffers`.
     SetFactoryRecipeWithBuffers {
@@ -2257,7 +2257,7 @@ pub(crate) enum PendingOperation {
 /// How a queued `SetStationDroneCount` mutates the station's drone count
 /// for one [`TransportMode`].
 ///
-/// Public + rkyv-derivable so the wire `MutationOp::SetStationDroneCount`
+/// Public + rkyv-derivable so the wire `SegmentOp::SetStationDroneCount`
 /// variant can carry the same enum across the network.
 #[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DroneCountChange {
@@ -3346,7 +3346,7 @@ impl SegmentMutationBatch {
     /// it would overflow. Batches are not expected to exceed 65 535 adds of
     /// a single kind — the explicit panic here replaces a silent release-mode
     /// wraparound that would otherwise collide pending IDs and corrupt the
-    /// pending→real `IdMappings`.
+    /// pending→real `SegmentIdMappings`.
     #[track_caller]
     fn alloc_pending(counter: &mut u16, kind: &'static str) -> u16 {
         let id = *counter;
@@ -4030,7 +4030,7 @@ impl SegmentMutationBatch {
     /// `RecipeOp::SetWithBuffers`.
     ///
     /// Atomic single-op-index semantics matter for the wire layer: the
-    /// wire variant `MutationOp::SetFactoryRecipeWithBuffers` maps 1:1
+    /// wire variant `SegmentOp::SetFactoryRecipeWithBuffers` maps 1:1
     /// to this builder method, so `commit_result.op_results.len()`
     /// stays equal to `effective_ops.len()` and the `op_results` /
     /// `builder_failures` re-keying in `apply_wire_segment_batch`
@@ -4158,7 +4158,7 @@ impl SegmentMutationBatch {
     }
 
     /// Queues a drone-count change with an explicit [`DroneCountChange`]
-    /// — used by the wire executor (`MutationOp::SetStationDroneCount`)
+    /// — used by the wire executor (`SegmentOp::SetStationDroneCount`)
     /// to forward set/add/remove without dispatching on the variant. The
     /// three typed wrappers ([`Self::set_station_drone_count`],
     /// [`Self::add_station_drones`], [`Self::remove_station_drones`])
@@ -4180,7 +4180,7 @@ impl SegmentMutationBatch {
     /// Queues a storage pull. The pulled stacks land in
     /// [`CommitResult::op_results`] at this op's index as
     /// `Some(OpResult::StoragePull(...))`. Consumers (in-process
-    /// callers, or remote clients reading `AppliedMutation.op_results`)
+    /// callers, or remote clients reading `AppliedSegmentMutation.op_results`)
     /// read the slot to retrieve the result — there is no synchronous
     /// return.
     pub fn storage_pull(
@@ -5983,7 +5983,7 @@ fn rebuild_station_slot_filters(
 /// Always writes a result slot (empty vec when the pull yielded
 /// nothing) so consumers can distinguish "op applied with nothing to
 /// pull" from "op didn't apply" by consulting
-/// `AppliedMutation.operation_failures` instead of the slot.
+/// `AppliedSegmentMutation.operation_failures` instead of the slot.
 fn apply_storage_pull(
     segment: &mut Segment,
     sid: StorageId,
@@ -8074,7 +8074,7 @@ enum RemovalOp {
 ///
 /// `SetWithBuffers` is an atomic "resize buffers, resize fluid buffers,
 /// and set recipe" op routed through a single op_index. It exists so
-/// the wire variant `MutationOp::SetFactoryRecipeWithBuffers` maps 1:1
+/// the wire variant `SegmentOp::SetFactoryRecipeWithBuffers` maps 1:1
 /// to one pending entry — without that, the wire-side re-keying of
 /// `op_results` and `builder_failures` assumed
 /// `pending.len() == effective_ops.len()` and panicked when SFRWB was

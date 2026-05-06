@@ -3,7 +3,7 @@
 Client library for integrating `factory-lib` simulations into game engines (Bevy, Godot, custom). Provides:
 
 - `NetworkedClient` — transport-agnostic client state machine for multiplayer
-- `ClientWorldRef` / `ClientWorldMut` / `ObservationMut` / `WorldMutationClient` — per-world facades for reads, mutations, and observation
+- `ClientWorldRef` / `ClientWorldMut` / `ObservationMut` / `WorldMutator` — per-world facades for reads, mutations, and observation
 - `ClientServices` — per-segment render caches with sub-tick interpolation
 - `RenderTick` — tick + frame-fraction bundle for smooth animation between sim steps
 
@@ -85,7 +85,7 @@ See [`docs/claude/client-integration.md`](../../docs/claude/client-integration.m
 | `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientServices }` bundle used by single-segment cache-sync paths (e.g. `commit_segment_batch`, `apply_commit_cache_effects`). The full three-phase tick path bypasses this. |
 | `ClientWorldRef` / `ClientWorldMut` | Per-world facades reached from `client.world(w)` / `client.world_mut(w)`. Deref to core `WorldRef` / `WorldMut` for session-scope queries. |
 | `ObservationRef` / `ObservationMut` | Per-world observation facades reached from `client.observation(w)` / `client.observation_mut(w)`. Deliberately decoupled from mutation. |
-| `WorldMutationClient` | Wire submission facade reached from `client.world_mut(w)?.mutations()`. Handles both `request_segment` and `request_power_topology` wire families plus `cancel`. |
+| `WorldMutator` | Wire submission facade reached from `client.world_mut(w)?.mutations()`. Handles both `request_segment` and `request_power_topology` wire families plus `cancel`. |
 | `RenderTick` | `(tick: Ticks, fraction: f32)` — passed to every interpolation query. |
 
 ## Rendering Caches
@@ -123,7 +123,7 @@ let outputs = submit.cancel(ack.request_id)?;  // CancelError on failure
 
 `request_power_topology` pre-validates locally (via `validate_power_topology_ops`) and fails fast with `WorldMutationError::InvalidPowerTopology` before the wire. `request_segment` does NOT pre-validate mutation-family ops beyond the cross-world segment check — call `Universe::validate_wire_ops(segment, &ops)` yourself for ghost-time checks. See [`docs/claude/api-guide.md`](../../docs/claude/api-guide.md) § Speculative / pre-submit validation.
 
-Commit semantics are best-effort: the server applies every op that passes validation; per-op failures surface in `AppliedMutation::operation_failures` with `FailureKind::Direct | DependencyFailed`. Pre-validate locally if you want all-or-nothing.
+Commit semantics are best-effort: the server applies every op that passes validation; per-op failures surface in `AppliedSegmentMutation::operation_failures` with `FailureKind::Direct | DependencyFailed`. Pre-validate locally if you want all-or-nothing.
 
 ## Game Engine Integration
 

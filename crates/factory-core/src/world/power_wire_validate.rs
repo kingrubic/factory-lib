@@ -5,8 +5,8 @@
 //! in-batch ops) never hit the server. The server itself does not run
 //! this — the wire protocol is best-effort per-op, so any failure that
 //! slips past the client-side check surfaces at apply time via
-//! [`PowerTopologyErrorKind::ApplyFailed`] in the broadcast
-//! `AppliedPowerTopology::op_failures`. Upper layers that want
+//! [`WorldMutationErrorKind::ApplyFailed`] in the broadcast
+//! `AppliedWorldMutation::op_failures`. Upper layers that want
 //! all-or-nothing submission must run this validator locally and treat
 //! any non-empty `op_failures` on the applied response as a full-batch
 //! failure themselves.
@@ -40,7 +40,7 @@
 //! the batch — things that only become errors when the batch is
 //! examined as a whole. Examples:
 //!
-//! - `[Connect(a, b), Connect(a, b)]` → second is [`PowerTopologyErrorKind::InvalidOperation`]
+//! - `[Connect(a, b), Connect(a, b)]` → second is [`WorldMutationErrorKind::InvalidOperation`]
 //!   because the first already added the edge.
 //! - `[AttachToPowerNode(e, n1), AttachToPowerNode(e, n2)]` → second
 //!   fails the same way (entity already attached).
@@ -62,7 +62,7 @@ use std::collections::HashMap;
 
 use crate::world::power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
+    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldMutationErrorKind, WorldOp,
 };
 use crate::world::ref_validation::StaleRefError;
 use crate::world::view::WorldRef;
@@ -70,6 +70,23 @@ use factory_types::{
     ActivePowerBufferId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId, PowerNodeId,
     PoweredEntityId, WorldId,
 };
+
+/// Validates a slice of world-tier wire ops against `world`. Thin
+/// wrapper over [`validate_power_topology_ops`] that unwraps each
+/// [`WorldOp::PowerTopology`] envelope. Future world-scoped variants
+/// land here.
+pub fn validate_world_ops(
+    world: &WorldRef<'_>,
+    ops: &[WorldOp],
+) -> Result<(), (u32, WorldMutationErrorKind)> {
+    let inner: Vec<PowerTopologyOp> = ops
+        .iter()
+        .map(|w| match w {
+            WorldOp::PowerTopology(op) => op.clone(),
+        })
+        .collect();
+    validate_power_topology_ops(world, &inner)
+}
 
 /// Walks a [`PowerTopologyOp`] batch against the read-only world state
 /// and returns the first failure found, or `Ok(())` if the whole batch
@@ -79,7 +96,7 @@ use factory_types::{
 pub fn validate_power_topology_ops(
     world: &WorldRef<'_>,
     ops: &[PowerTopologyOp],
-) -> Result<(), (u32, PowerTopologyErrorKind)> {
+) -> Result<(), (u32, WorldMutationErrorKind)> {
     let world_id = world.id();
     let universe = world.universe();
     let mut state = ProjectedState::default();
@@ -207,7 +224,7 @@ fn validate_op(
     op_index: u32,
     op: &PowerTopologyOp,
     state: &mut ProjectedState,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         // ---------- Power node lifecycle ----------
         PowerTopologyOp::AddPowerNode => {
@@ -242,7 +259,7 @@ fn validate_op(
                 ProjectedNode::from_resolved(b_idx, b_ref.local),
             );
             if let Some(&true) = state.in_batch_edge_state.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "nodes already connected earlier in this batch".to_string(),
                 });
@@ -260,7 +277,7 @@ fn validate_op(
                 ProjectedNode::from_resolved(b_idx, b_ref.local),
             );
             if let Some(&false) = state.in_batch_edge_state.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "nodes already disconnected earlier in this batch".to_string(),
                 });
@@ -273,7 +290,7 @@ fn validate_op(
             check_node_exists(world, node_ref, op_index, node_idx)?;
             check_entity_world(universe, world_id, *entity, op_index)?;
             if let AttachState::Attached = entity_attach_status(state, world, *entity) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "entity already attached to a power node".to_string(),
                 });
@@ -284,7 +301,7 @@ fn validate_op(
         PowerTopologyOp::DetachFromPower { entity } => {
             check_entity_world(universe, world_id, *entity, op_index)?;
             if let AttachState::Detached = entity_attach_status(state, world, *entity) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "entity not attached to any power node".to_string(),
                 });
@@ -315,7 +332,7 @@ fn validate_op(
             check_node_exists(world, node_ref, op_index, node_idx)?;
             let key = ProjectedEntity::from_resolved(gen_idx, real_id);
             if let Some(AttachState::Attached) = state.gen_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "passive generator already attached earlier in this batch".to_string(),
                 });
@@ -328,7 +345,7 @@ fn validate_op(
             check_gen_exists(universe, world_id, real_id, id, op_index, state)?;
             let key = ProjectedEntity::from_resolved(gen_idx, real_id);
             if let Some(AttachState::Detached) = state.gen_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "passive generator already detached earlier in this batch".to_string(),
                 });
@@ -359,7 +376,7 @@ fn validate_op(
             check_node_exists(world, node_ref, op_index, node_idx)?;
             let key = ProjectedEntity::from_resolved(buf_idx, real_id);
             if let Some(AttachState::Attached) = state.buf_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "energy buffer already attached earlier in this batch".to_string(),
                 });
@@ -372,7 +389,7 @@ fn validate_op(
             check_buf_exists(universe, world_id, real_id, id, op_index, state)?;
             let key = ProjectedEntity::from_resolved(buf_idx, real_id);
             if let Some(AttachState::Detached) = state.buf_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "energy buffer already detached earlier in this batch".to_string(),
                 });
@@ -403,7 +420,7 @@ fn validate_op(
             check_node_exists(world, node_ref, op_index, node_idx)?;
             let key = ProjectedEntity::from_resolved(con_idx, real_id);
             if let Some(AttachState::Attached) = state.con_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "passive consumer already attached earlier in this batch".to_string(),
                 });
@@ -416,7 +433,7 @@ fn validate_op(
             check_con_exists(universe, world_id, real_id, id, op_index, state)?;
             let key = ProjectedEntity::from_resolved(con_idx, real_id);
             if let Some(AttachState::Detached) = state.con_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "passive consumer already detached earlier in this batch".to_string(),
                 });
@@ -452,7 +469,7 @@ fn validate_op(
             check_node_exists(world, node_ref, op_index, node_idx)?;
             let key = ProjectedEntity::from_resolved(apb_idx, real_id);
             if let Some(AttachState::Attached) = state.apb_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "active power buffer already attached earlier in this batch"
                         .to_string(),
@@ -466,7 +483,7 @@ fn validate_op(
             check_apb_exists(universe, world_id, real_id, id, op_index, state)?;
             let key = ProjectedEntity::from_resolved(apb_idx, real_id);
             if let Some(AttachState::Detached) = state.apb_attach.get(&key) {
-                return Err(PowerTopologyErrorKind::InvalidOperation {
+                return Err(WorldMutationErrorKind::InvalidOperation {
                     op_index,
                     reason: "active power buffer already detached earlier in this batch"
                         .to_string(),
@@ -492,18 +509,18 @@ fn resolve_node_with_index(
     r: &PowerNodeIdRef,
     state: &ProjectedState,
     op_index: u32,
-) -> Result<(factory_types::PowerNodeRef, Option<usize>), PowerTopologyErrorKind> {
+) -> Result<(factory_types::PowerNodeRef, Option<usize>), WorldMutationErrorKind> {
     match *r {
         PowerNodeIdRef::External { node, .. } => {
             if node.world != world_id {
-                return Err(PowerTopologyErrorKind::CrossWorld {
+                return Err(WorldMutationErrorKind::CrossWorld {
                     op_index,
                     ref_world: node.world,
                     request_world: world_id,
                 });
             }
             if state.removed_nodes.contains_key(&node.local) {
-                return Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                return Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                     op_index,
                     kind: PowerIdKind::PowerNode,
                 });
@@ -515,7 +532,7 @@ fn resolve_node_with_index(
                 factory_types::PowerNodeRef::new(world_id, local),
                 Some(n as usize),
             )),
-            _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                 op_index,
                 kind: PowerIdKind::PowerNode,
             }),
@@ -529,11 +546,11 @@ macro_rules! resolver_for_world_scoped_kind {
             r: &$ref_ty,
             state: &ProjectedState,
             op_index: u32,
-        ) -> Result<($id_ty, Option<usize>), PowerTopologyErrorKind> {
+        ) -> Result<($id_ty, Option<usize>), WorldMutationErrorKind> {
             match *r {
                 $ref_ty::External { id, .. } => {
                     if state.$removed_field.contains_key(&id) {
-                        return Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                        return Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                             op_index,
                             kind: $kind,
                         });
@@ -542,7 +559,7 @@ macro_rules! resolver_for_world_scoped_kind {
                 }
                 $ref_ty::PendingInBatch(n) => match state.$pending_field.get(n as usize).copied() {
                     Some(Some(id)) => Ok((id, Some(n as usize))),
-                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                    _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                         op_index,
                         kind: $kind,
                     }),
@@ -593,7 +610,7 @@ resolver_for_world_scoped_kind!(
 /// so stale refs surface as "not in `PowerNodeGraph.nodes`". No
 /// generation sidecar exists for nodes by design (see
 /// `id-generation.md`): an out-of-range or freed id produces
-/// `PowerTopologyErrorKind::StaleReference { actual_gen: None }`.
+/// `WorldMutationErrorKind::StaleReference { actual_gen: None }`.
 ///
 /// Pending-in-batch refs skip the existence check — the node only
 /// materializes at apply time, and `resolve_node_with_index` has
@@ -603,12 +620,12 @@ fn check_node_exists(
     node: factory_types::PowerNodeRef,
     op_index: u32,
     pending_idx: Option<usize>,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     if pending_idx.is_some() {
         return Ok(());
     }
     if world.network_for_node(node).is_none() {
-        return Err(PowerTopologyErrorKind::StaleReference {
+        return Err(WorldMutationErrorKind::StaleReference {
             op_index,
             kind: PowerIdKind::PowerNode,
             claimed_gen: 0,
@@ -625,7 +642,7 @@ fn check_gen_exists(
     r: &PassiveGeneratorIdRef,
     op_index: u32,
     _state: &ProjectedState,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match *r {
         PassiveGeneratorIdRef::PendingInBatch(_) => Ok(()),
         PassiveGeneratorIdRef::External {
@@ -645,7 +662,7 @@ fn check_buf_exists(
     r: &EnergyBufferIdRef,
     op_index: u32,
     _state: &ProjectedState,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match *r {
         EnergyBufferIdRef::PendingInBatch(_) => Ok(()),
         EnergyBufferIdRef::External {
@@ -665,7 +682,7 @@ fn check_con_exists(
     r: &PassiveConsumerIdRef,
     op_index: u32,
     _state: &ProjectedState,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match *r {
         PassiveConsumerIdRef::PendingInBatch(_) => Ok(()),
         PassiveConsumerIdRef::External {
@@ -685,7 +702,7 @@ fn check_apb_exists(
     r: &ActivePowerBufferIdRef,
     op_index: u32,
     _state: &ProjectedState,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match *r {
         ActivePowerBufferIdRef::PendingInBatch(_) => Ok(()),
         ActivePowerBufferIdRef::External {
@@ -703,11 +720,11 @@ fn check_entity_world(
     world_id: WorldId,
     entity: PoweredEntityId,
     op_index: u32,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     let PoweredEntityId::Factory(factory) = entity;
     match universe.world_for_segment(factory.segment) {
         Some(w) if w == world_id => Ok(()),
-        Some(_) | None => Err(PowerTopologyErrorKind::EntityCrossWorld {
+        Some(_) | None => Err(WorldMutationErrorKind::EntityCrossWorld {
             op_index,
             segment: factory.segment,
             request_world: world_id,
@@ -719,13 +736,13 @@ fn stale_ref_kind<R: std::fmt::Debug>(
     kind: PowerIdKind,
     op_index: u32,
     e: &StaleRefError<R>,
-) -> PowerTopologyErrorKind {
+) -> WorldMutationErrorKind {
     match *e {
         StaleRefError::Mismatch {
             claimed_generation,
             current_generation,
             ..
-        } => PowerTopologyErrorKind::StaleReference {
+        } => WorldMutationErrorKind::StaleReference {
             op_index,
             kind,
             claimed_gen: claimed_generation,
@@ -733,7 +750,7 @@ fn stale_ref_kind<R: std::fmt::Debug>(
         },
         StaleRefError::NotFound {
             claimed_generation, ..
-        } => PowerTopologyErrorKind::StaleReference {
+        } => WorldMutationErrorKind::StaleReference {
             op_index,
             kind,
             claimed_gen: claimed_generation,
@@ -781,7 +798,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::CrossWorld {
+            WorldMutationErrorKind::CrossWorld {
                 ref_world,
                 request_world,
                 ..
@@ -805,7 +822,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            WorldMutationErrorKind::UnresolvedPendingInBatch {
                 kind: PowerIdKind::PowerNode,
                 ..
             },
@@ -834,7 +851,7 @@ mod tests {
         assert_eq!(err.0, 2);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            WorldMutationErrorKind::UnresolvedPendingInBatch {
                 kind: PowerIdKind::PowerNode,
                 ..
             },
@@ -866,7 +883,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::EntityCrossWorld {
+            WorldMutationErrorKind::EntityCrossWorld {
                 segment,
                 request_world,
                 ..
@@ -906,7 +923,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::StaleReference {
+            WorldMutationErrorKind::StaleReference {
                 kind: PowerIdKind::PassiveGenerator,
                 claimed_gen: 0,
                 ..
@@ -938,7 +955,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::StaleReference {
+            WorldMutationErrorKind::StaleReference {
                 kind: PowerIdKind::PowerNode,
                 actual_gen: None,
                 ..
@@ -1011,7 +1028,7 @@ mod tests {
         assert_eq!(err.0, 3);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 
@@ -1037,7 +1054,7 @@ mod tests {
 
         assert!(matches!(
             validate_power_topology_ops(&world, &ops).unwrap_err().1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 
@@ -1070,7 +1087,7 @@ mod tests {
         assert_eq!(err.0, 4);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 
@@ -1133,7 +1150,7 @@ mod tests {
         assert_eq!(err.0, 3);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 
@@ -1160,7 +1177,7 @@ mod tests {
         assert_eq!(err.0, 0);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 
@@ -1190,7 +1207,7 @@ mod tests {
         assert_eq!(err.0, 4);
         assert!(matches!(
             err.1,
-            PowerTopologyErrorKind::InvalidOperation { .. },
+            WorldMutationErrorKind::InvalidOperation { .. },
         ));
     }
 }

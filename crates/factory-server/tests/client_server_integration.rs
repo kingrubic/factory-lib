@@ -9,7 +9,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
-use factory_protocol::mutation::{MutationOp, MutationRequest};
+use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef};
 
@@ -96,12 +96,12 @@ impl TestHarness {
     }
 
     /// Submit a mutation from a client to the server, dispatch server responses.
-    fn submit_mutation(&mut self, client_index: usize, ops: Vec<MutationOp>) -> u64 {
+    fn submit_mutation(&mut self, client_index: usize, ops: Vec<SegmentOp>) -> u64 {
         let (handle, _) = self.clients[client_index];
         let request_id = self.next_request_id;
         self.next_request_id += 1;
 
-        let request = MutationRequest {
+        let request = SegmentMutationRequest {
             request_id,
             segment_id: self.segment_id,
             operations: ops,
@@ -130,46 +130,49 @@ impl TestHarness {
                     client,
                     tick,
                     incoming_flights,
-                    mutations_applied,
-                    power_topology_applied: _,
+                    segment_mutations_applied,
+                    world_mutations_applied: _,
                     world_checksums,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
-                            mutations_applied: mutations_applied.clone(),
-                            power_topology_applied: vec![],
+                            segment_mutations_applied: segment_mutations_applied.clone(),
+                            world_mutations_applied: vec![],
                             world_checksums: world_checksums.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                ServerOutput::BroadcastMutationScheduled(scheduled) => {
+                ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
                     for (handle, client) in &mut self.clients {
-                        let co = client
-                            .process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+                        let co = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                            scheduled.clone(),
+                        ));
                         all_client_outputs.push((*handle, co));
                     }
                 }
                 ServerOutput::RejectMutation { client, rejection } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
-                        let co = c.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
+                        let co = c.process(ClientInput::ReceiveSegmentMutationRejected(
+                            rejection.clone(),
+                        ));
                         all_client_outputs.push((*handle, co));
                     }
                 }
                 ServerOutput::SendUniverseSnapshot {
                     client,
                     snapshot,
-                    pending_mutations,
-                    pending_power_topology,
+                    pending_segment_mutations,
+                    pending_world_mutations,
                     handle_id_mappings,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveUniverseSnapshot {
                             snapshot: snapshot.clone(),
-                            pending_mutations: pending_mutations.clone(),
-                            pending_power_topology: pending_power_topology.clone(),
+                            pending_segment_mutations: pending_segment_mutations.clone(),
+                            pending_world_mutations: pending_world_mutations.clone(),
                             handle_id_mappings: handle_id_mappings.clone(),
                         });
                         all_client_outputs.push((*handle, co));
@@ -231,7 +234,7 @@ fn mutation_propagates_to_all_clients() {
     // Client A submits a mutation to add a storage
     h.submit_mutation(
         0,
-        vec![MutationOp::AddStorage {
+        vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
     );
@@ -258,10 +261,10 @@ fn invalid_mutation_rejected_no_state_change() {
     // Submit mutation for a segment client isn't assigned to
     let (handle, _) = h.clients[0];
     let fake_segment = SegmentId::new(99, 0);
-    let request = MutationRequest {
+    let request = SegmentMutationRequest {
         request_id: 0,
         segment_id: fake_segment,
-        operations: vec![MutationOp::AddStorage {
+        operations: vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
     };
@@ -290,13 +293,13 @@ fn two_clients_mutate_same_segment_both_succeed() {
     // Both clients add a storage in the same tick window
     h.submit_mutation(
         0,
-        vec![MutationOp::AddStorage {
+        vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
     );
     h.submit_mutation(
         1,
-        vec![MutationOp::AddStorage {
+        vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
     );
@@ -319,7 +322,7 @@ fn custom_delay_applies_at_correct_tick() {
 
     h.submit_mutation(
         0,
-        vec![MutationOp::AddStorage {
+        vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, h.cfg),
         }],
     );
@@ -349,7 +352,7 @@ fn multiple_mutations_same_tick_all_applied() {
     for _ in 0..3 {
         h.submit_mutation(
             0,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, h.cfg),
             }],
         );
@@ -371,7 +374,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
         if i % 2 == 0 {
             h.submit_mutation(
                 i % 2,
-                vec![MutationOp::AddStorage {
+                vec![SegmentOp::AddStorage {
                     spec: StorageSpec::new(500, h.cfg),
                 }],
             );
@@ -452,15 +455,15 @@ fn join_client_via_snapshot(
             }
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
-                pending_mutations,
-                pending_power_topology,
+                pending_segment_mutations,
+                pending_world_mutations,
                 handle_id_mappings,
                 ..
             } => {
                 let client_outputs = client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
-                    pending_mutations: pending_mutations.clone(),
-                    pending_power_topology: pending_power_topology.clone(),
+                    pending_segment_mutations: pending_segment_mutations.clone(),
+                    pending_world_mutations: pending_world_mutations.clone(),
                     handle_id_mappings: handle_id_mappings.clone(),
                 });
                 // Should emit Ready
@@ -568,10 +571,10 @@ fn snapshot_includes_pending_mutations() {
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
 
     // Submit a mutation (will be scheduled for tick 0 + 5 = 5)
-    let request = MutationRequest {
+    let request = SegmentMutationRequest {
         request_id: 42,
         segment_id,
-        operations: vec![MutationOp::AddStorage {
+        operations: vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, cfg),
         }],
     };
@@ -581,8 +584,10 @@ fn snapshot_includes_pending_mutations() {
     });
     // Dispatch broadcast to client A
     for output in &outputs {
-        if let ServerOutput::BroadcastMutationScheduled(scheduled) = output {
-            client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+        if let ServerOutput::BroadcastSegmentMutationScheduled(scheduled) = output {
+            client_a.process(ClientInput::ReceiveSegmentMutationScheduled(
+                scheduled.clone(),
+            ));
         }
     }
 
@@ -646,7 +651,7 @@ fn snapshot_includes_pending_mutations() {
 /// verify the snapshot carries the scheduled request.
 #[test]
 fn snapshot_includes_pending_power_topology() {
-    use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest};
+    use factory_protocol::power_topology::{PowerNodeIdRef, PowerTopologyOp, WorldMutationRequest};
 
     let (mut server, segment_id, _cfg) = setup_production_server();
 
@@ -655,10 +660,10 @@ fn snapshot_includes_pending_power_topology() {
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
 
     // Submit a power-topology request (apply_at_tick = current + 1).
-    let request = PowerTopologyRequest {
+    let request = WorldMutationRequest {
         request_id: 77,
         world_id: factory_types::WorldId(0),
-        ops: vec![
+        ops: factory_protocol::world_ops![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::ConnectPowerNodes {
@@ -672,15 +677,15 @@ fn snapshot_includes_pending_power_topology() {
         request,
     });
     for output in &outputs {
-        if let ServerOutput::BroadcastPowerTopologyScheduled(scheduled) = output {
-            client_a.process(ClientInput::ReceivePowerTopologyScheduled(
+        if let ServerOutput::BroadcastWorldMutationScheduled(scheduled) = output {
+            client_a.process(ClientInput::ReceiveWorldMutationScheduled(
                 scheduled.clone(),
             ));
         }
     }
 
     // Client B joins BEFORE the next tick fires — the request is still
-    // in `pending_power_topology`. Its snapshot must rehydrate the
+    // in `pending_world_mutations`. Its snapshot must rehydrate the
     // scheduled request so client B applies it at the same tick as A.
     let handle_b = ClientHandle(2);
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
@@ -698,21 +703,21 @@ fn snapshot_includes_pending_power_topology() {
     // Run the apply tick and verify all three ended up with the same
     // power-network state (both request-allocated nodes share one network).
     let tick_outputs = server.force_tick();
-    // Intercept the SendTick to capture id_mappings from AppliedPowerTopology
+    // Intercept the SendTick to capture id_mappings from AppliedWorldMutation
     // (handle_a's tick carries it; the applied envelope is broadcast).
     let applied = tick_outputs
         .iter()
         .find_map(|o| match o {
             ServerOutput::SendTick {
-                power_topology_applied,
+                world_mutations_applied,
                 ..
-            } => power_topology_applied
+            } => world_mutations_applied
                 .iter()
                 .find(|a| a.request_id == 77)
                 .cloned(),
             _ => None,
         })
-        .expect("expected AppliedPowerTopology for request_id=77");
+        .expect("expected AppliedWorldMutation for request_id=77");
     assert!(applied.op_failures.is_empty(), "{:?}", applied.op_failures);
     assert_eq!(applied.id_mappings.power_nodes.len(), 2);
     dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
@@ -788,16 +793,16 @@ fn snapshot_replaces_load_segment_flow() {
     for output in &outputs {
         if let ServerOutput::SendUniverseSnapshot {
             snapshot,
-            pending_mutations,
-            pending_power_topology,
+            pending_segment_mutations,
+            pending_world_mutations,
             handle_id_mappings,
             ..
         } = output
         {
             client.process(ClientInput::ReceiveUniverseSnapshot {
                 snapshot: snapshot.clone(),
-                pending_mutations: pending_mutations.clone(),
-                pending_power_topology: pending_power_topology.clone(),
+                pending_segment_mutations: pending_segment_mutations.clone(),
+                pending_world_mutations: pending_world_mutations.clone(),
                 handle_id_mappings: handle_id_mappings.clone(),
             });
         }
@@ -884,15 +889,15 @@ fn multiple_segments_snapshot_sync() {
             }
             ServerOutput::SendUniverseSnapshot {
                 snapshot,
-                pending_mutations,
-                pending_power_topology,
+                pending_segment_mutations,
+                pending_world_mutations,
                 handle_id_mappings,
                 ..
             } => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
-                    pending_mutations: pending_mutations.clone(),
-                    pending_power_topology: pending_power_topology.clone(),
+                    pending_segment_mutations: pending_segment_mutations.clone(),
+                    pending_world_mutations: pending_world_mutations.clone(),
                     handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
@@ -971,10 +976,10 @@ fn snapshot_sync_after_mutations_applied() {
 
     // Add 3 storages via mutations
     for i in 0..3 {
-        let request = MutationRequest {
+        let request = SegmentMutationRequest {
             request_id: i,
             segment_id,
-            operations: vec![MutationOp::AddStorage {
+            operations: vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
             }],
         };
@@ -983,8 +988,10 @@ fn snapshot_sync_after_mutations_applied() {
             request,
         });
         for output in &outputs {
-            if let ServerOutput::BroadcastMutationScheduled(scheduled) = output {
-                client_a.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            if let ServerOutput::BroadcastSegmentMutationScheduled(scheduled) = output {
+                client_a.process(ClientInput::ReceiveSegmentMutationScheduled(
+                    scheduled.clone(),
+                ));
             }
         }
     }
@@ -1026,32 +1033,34 @@ fn dispatch_to_client_no_ack(
                 client: c,
                 tick,
                 incoming_flights,
-                mutations_applied,
-                power_topology_applied: _,
+                segment_mutations_applied,
+                world_mutations_applied: _,
                 world_checksums,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
-                    mutations_applied: mutations_applied.clone(),
-                    power_topology_applied: vec![],
+                    segment_mutations_applied: segment_mutations_applied.clone(),
+                    world_mutations_applied: vec![],
                     world_checksums: world_checksums.clone(),
                 });
             }
-            ServerOutput::BroadcastMutationScheduled(scheduled) => {
-                client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+                client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                    scheduled.clone(),
+                ));
             }
             ServerOutput::SendUniverseSnapshot {
                 client: c,
                 snapshot,
-                pending_mutations,
-                pending_power_topology,
+                pending_segment_mutations,
+                pending_world_mutations,
                 handle_id_mappings,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
-                    pending_mutations: pending_mutations.clone(),
-                    pending_power_topology: pending_power_topology.clone(),
+                    pending_segment_mutations: pending_segment_mutations.clone(),
+                    pending_world_mutations: pending_world_mutations.clone(),
                     handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
@@ -1073,15 +1082,15 @@ fn dispatch_to_client(
                 client: c,
                 tick,
                 incoming_flights,
-                mutations_applied,
-                power_topology_applied: _,
+                segment_mutations_applied,
+                world_mutations_applied: _,
                 world_checksums,
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
-                    mutations_applied: mutations_applied.clone(),
-                    power_topology_applied: vec![],
+                    segment_mutations_applied: segment_mutations_applied.clone(),
+                    world_mutations_applied: vec![],
                     world_checksums: world_checksums.clone(),
                 });
                 for co in &client_outputs {
@@ -1093,26 +1102,30 @@ fn dispatch_to_client(
                     }
                 }
             }
-            ServerOutput::BroadcastMutationScheduled(scheduled) => {
-                client.process(ClientInput::ReceiveMutationScheduled(scheduled.clone()));
+            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
+                client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                    scheduled.clone(),
+                ));
             }
             ServerOutput::RejectMutation {
                 client: c,
                 rejection,
             } if *c == handle => {
-                client.process(ClientInput::ReceiveMutationRejected(rejection.clone()));
+                client.process(ClientInput::ReceiveSegmentMutationRejected(
+                    rejection.clone(),
+                ));
             }
             ServerOutput::SendUniverseSnapshot {
                 client: c,
                 snapshot,
-                pending_mutations,
-                pending_power_topology,
+                pending_segment_mutations,
+                pending_world_mutations,
                 handle_id_mappings,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseSnapshot {
                     snapshot: snapshot.clone(),
-                    pending_mutations: pending_mutations.clone(),
-                    pending_power_topology: pending_power_topology.clone(),
+                    pending_segment_mutations: pending_segment_mutations.clone(),
+                    pending_world_mutations: pending_world_mutations.clone(),
                     handle_id_mappings: handle_id_mappings.clone(),
                 });
             }
@@ -1427,9 +1440,9 @@ fn liveness_timeout_disconnects_silent_client_without_affecting_others() {
 #[test]
 fn wire_validation_best_effort_reports_per_op_stale_ref() {
     use factory_core::world::FactoryIdRef;
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
-    use factory_protocol::mutation::MutationRequest;
+    use factory_protocol::mutation::SegmentMutationRequest;
 
     let mut h = TestHarness::new(1);
 
@@ -1437,10 +1450,10 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     h.submit_mutation(
         0,
         vec![
-            CoreMutationOp::AddFactory {
+            CoreSegmentOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, h.cfg),
             },
-            CoreMutationOp::AddFactory {
+            CoreSegmentOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, h.cfg),
             },
         ],
@@ -1465,15 +1478,15 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     let request_id = 1234u64;
     let _submit = h.server.process(ServerInput::ClientMutation {
         client: client_handle,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id,
             segment_id: h.segment_id,
             operations: vec![
-                CoreMutationOp::RemoveFactory {
+                CoreSegmentOp::RemoveFactory {
                     factory: FactoryIdRef::existing(live_ids[0], 0),
                     cascade: true,
                 },
-                CoreMutationOp::RemoveFactory {
+                CoreSegmentOp::RemoveFactory {
                     factory: FactoryIdRef::existing(live_ids[1], 99),
                     cascade: true,
                 },
@@ -1483,7 +1496,7 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     let tick_outputs = h.server.force_tick();
 
     // Assertion: factory[0] IS removed (valid op applied), factory[1] is
-    // still alive (stale op did not apply), AppliedMutation carries the
+    // still alive (stale op did not apply), AppliedSegmentMutation carries the
     // per-op failure for op 1.
     let seg = h.server.universe().segment(h.segment_id).unwrap();
     let seg = seg.lock().unwrap();
@@ -1497,18 +1510,19 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
     );
     drop(seg);
 
-    // Locate the AppliedMutation carrying our request_id and verify
+    // Locate the AppliedSegmentMutation carrying our request_id and verify
     // op_index = 1 is reported as a direct failure (not dependency).
     let applied = tick_outputs.into_iter().find_map(|o| match o {
         ServerOutput::SendTick {
-            mutations_applied, ..
-        } => mutations_applied
+            segment_mutations_applied,
+            ..
+        } => segment_mutations_applied
             .iter()
             .find(|m| m.request_id == request_id)
             .cloned(),
         _ => None,
     });
-    let applied = applied.expect("AppliedMutation for request_id");
+    let applied = applied.expect("AppliedSegmentMutation for request_id");
     assert_eq!(applied.operation_failures.len(), 1);
     let (failed_idx, info) = &applied.operation_failures[0];
     assert_eq!(*failed_idx, 1, "only op 1 should fail");
@@ -1531,19 +1545,19 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
 fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() {
     use factory_core::logistics::RouterPortSlot;
     use factory_core::logistics::router::RouterPortKind;
-    use factory_core::world::MutationOp as CoreMutationOp;
     use factory_core::world::RouterIdRef;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::{
         BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec,
     };
-    use factory_protocol::mutation::MutationRequest;
+    use factory_protocol::mutation::SegmentMutationRequest;
 
     let mut h = TestHarness::new(1);
 
     // Add a router so it has a real generation.
     h.submit_mutation(
         0,
-        vec![CoreMutationOp::AddRouter {
+        vec![CoreSegmentOp::AddRouter {
             spec: RouterSpec {
                 priority_input_count: 1,
                 rr_input_count: 0,
@@ -1567,10 +1581,10 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
     let client_handle = h.clients[0].0;
     let _submit = h.server.process(ServerInput::ClientMutation {
         client: client_handle,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: bad_request_id,
             segment_id: h.segment_id,
-            operations: vec![CoreMutationOp::AddEdge {
+            operations: vec![CoreSegmentOp::AddEdge {
                 spec: PendingEdgeSpec {
                     from: BeltEndpointRef::Dangling,
                     to: BeltEndpointRef::Connected(ConnectionTarget::Router {
@@ -1590,14 +1604,15 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
 
     let applied = tick_outputs.into_iter().find_map(|o| match o {
         ServerOutput::SendTick {
-            mutations_applied, ..
-        } => mutations_applied
+            segment_mutations_applied,
+            ..
+        } => segment_mutations_applied
             .iter()
             .find(|m| m.request_id == bad_request_id)
             .cloned(),
         _ => None,
     });
-    let applied = applied.expect("AppliedMutation for bad request");
+    let applied = applied.expect("AppliedSegmentMutation for bad request");
     assert_eq!(applied.operation_failures.len(), 1);
     let (op_index, info) = &applied.operation_failures[0];
     assert_eq!(*op_index, 0);
@@ -1612,7 +1627,7 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
 // NOTE: Two tests were removed when the `testing` feature was dropped:
 //   - wire_pending_ref_cascade_drops_when_target_addedge_filtered
 //   - lockstep_remap_when_addedge_filtered_with_downstream_pending_ref
-// Both built MutationOp values with literal positional pending refs
+// Both built SegmentOp values with literal positional pending refs
 // (BeltIdRef::Pending(PendingBeltId::from_position_for_tests(N))) to
 // exercise wire-layer cascade + remap through the full server pipeline.
 // Without the testing feature the typed positional constructor is no
@@ -1647,7 +1662,7 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
 #[test]
 fn determinism_two_clients_agree_on_state_hash() {
     use factory_core::world::FactoryIdRef;
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::{FactorySpec, RouterSpec};
     use factory_types::DenseId;
 
@@ -1693,17 +1708,17 @@ fn determinism_two_clients_agree_on_state_hash() {
                       client_a: &mut NetworkedClient,
                       client_b: &mut NetworkedClient,
                       originator: ClientHandle,
-                      ops: Vec<CoreMutationOp>| {
+                      ops: Vec<CoreSegmentOp>| {
         request_id += 1;
         let outputs = server.process(ServerInput::ClientMutation {
             client: originator,
-            request: MutationRequest {
+            request: SegmentMutationRequest {
                 request_id,
                 segment_id,
                 operations: ops,
             },
         });
-        // Broadcast MutationScheduled to both clients so each
+        // Broadcast SegmentMutationScheduled to both clients so each
         // re-applies the same batch locally at its apply tick.
         dispatch_to_client(server, &outputs, handle_a, client_a);
         dispatch_to_client(server, &outputs, handle_b, client_b);
@@ -1724,13 +1739,13 @@ fn determinism_two_clients_agree_on_state_hash() {
                     &mut client_b,
                     originator,
                     vec![
-                        CoreMutationOp::AddStorage {
+                        CoreSegmentOp::AddStorage {
                             spec: StorageSpec::new(500, cfg),
                         },
-                        CoreMutationOp::AddFactory {
+                        CoreSegmentOp::AddFactory {
                             spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
                         },
-                        CoreMutationOp::AddRouter {
+                        CoreSegmentOp::AddRouter {
                             spec: RouterSpec {
                                 priority_input_count: 1,
                                 rr_input_count: 0,
@@ -1748,7 +1763,7 @@ fn determinism_two_clients_agree_on_state_hash() {
                         &mut client_a,
                         &mut client_b,
                         originator,
-                        vec![CoreMutationOp::RemoveFactory {
+                        vec![CoreSegmentOp::RemoveFactory {
                             factory: FactoryIdRef::existing(id, generation),
                             cascade: true,
                         }],
@@ -1761,7 +1776,7 @@ fn determinism_two_clients_agree_on_state_hash() {
                     &mut client_a,
                     &mut client_b,
                     originator,
-                    vec![CoreMutationOp::AddFactory {
+                    vec![CoreSegmentOp::AddFactory {
                         spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
                     }],
                 );
@@ -1800,7 +1815,7 @@ fn determinism_two_clients_agree_on_state_hash() {
 fn cross_batch_refs_resolve_on_networked_clients() {
     use factory_core::production::Recipe;
     use factory_core::world::FactoryIdRef;
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
 
     let (mut server, segment_id, cfg) = setup_production_server();
@@ -1835,13 +1850,13 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     check("post-join", &server, &client_a, &client_b);
 
     // Batch 1: AddFactory. Server allocates the handle; we read it back
-    // from the `MutationScheduled` broadcast so batch 2 can name it.
+    // from the `SegmentMutationScheduled` broadcast so batch 2 can name it.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 100,
             segment_id,
-            operations: vec![CoreMutationOp::AddFactory {
+            operations: vec![CoreSegmentOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
             }],
         },
@@ -1849,7 +1864,9 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     let batch1_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 100 => Some(s.handle),
+            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 100 => {
+                Some(s.handle)
+            }
             _ => None,
         })
         .expect("batch 1 broadcast carries server-allocated handle");
@@ -1869,10 +1886,10 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     };
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 101,
             segment_id,
-            operations: vec![CoreMutationOp::SetFactoryRecipe {
+            operations: vec![CoreSegmentOp::SetFactoryRecipe {
                 factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),
                 recipe,
                 ticks_per_cycle: 30,
@@ -1889,16 +1906,17 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     for _ in 0..8 {
         let tick_outputs = server.force_tick();
         // Positive assertion on apply-time behavior: the SetFactoryRecipe
-        // op (request_id 101) must surface in `mutations_applied` with
+        // op (request_id 101) must surface in `segment_mutations_applied` with
         // an empty `operation_failures`, proving the cross-batch ref
         // actually resolved (vs. all three participants silently
         // dropping it via a shared bug).
         for output in &tick_outputs {
             if let ServerOutput::SendTick {
-                mutations_applied, ..
+                segment_mutations_applied,
+                ..
             } = output
             {
-                for applied in mutations_applied.iter() {
+                for applied in segment_mutations_applied.iter() {
                     if applied.request_id == 101 {
                         saw_recipe_apply = true;
                         assert!(
@@ -1959,7 +1977,7 @@ fn cross_batch_refs_resolve_on_networked_clients() {
 fn stale_generation_filter_matches_across_server_and_clients() {
     use factory_core::production::Recipe;
     use factory_core::world::FactoryIdRef;
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
     use factory_types::DenseId;
 
@@ -1990,10 +2008,10 @@ fn stale_generation_filter_matches_across_server_and_clients() {
                   a: &mut NetworkedClient,
                   b: &mut NetworkedClient,
                   request_id: u64,
-                  ops: Vec<CoreMutationOp>| {
+                  ops: Vec<CoreSegmentOp>| {
         let outputs = server.process(ServerInput::ClientMutation {
             client: handle_a,
-            request: MutationRequest {
+            request: SegmentMutationRequest {
                 request_id,
                 segment_id,
                 operations: ops,
@@ -2009,7 +2027,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_a,
         &mut client_b,
         1,
-        vec![CoreMutationOp::AddFactory {
+        vec![CoreSegmentOp::AddFactory {
             spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
         }],
     );
@@ -2030,7 +2048,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_a,
         &mut client_b,
         2,
-        vec![CoreMutationOp::RemoveFactory {
+        vec![CoreSegmentOp::RemoveFactory {
             factory: FactoryIdRef::existing(original_id, 0),
             cascade: true,
         }],
@@ -2044,7 +2062,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_a,
         &mut client_b,
         3,
-        vec![CoreMutationOp::AddFactory {
+        vec![CoreSegmentOp::AddFactory {
             spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
         }],
     );
@@ -2076,7 +2094,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_a,
         &mut client_b,
         4,
-        vec![CoreMutationOp::SetFactoryRecipe {
+        vec![CoreSegmentOp::SetFactoryRecipe {
             factory: FactoryIdRef::existing(original_id, 0),
             recipe,
             ticks_per_cycle: 30,
@@ -2099,7 +2117,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
 /// `rewrite_buffered_node`'s early-return.
 #[test]
 fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::{
         BeltEndpointRef, BufferedNodeRef, ConnectionTarget, FactorySpec, PendingEdgeSpec,
     };
@@ -2117,14 +2135,14 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     // `UnresolvedHandle`. Server-only allocation: prefix is always 0.
     let bogus_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 9999);
 
-    // Batch 1: AddFactory so `real_handle`'s IdMappings will contain a
+    // Batch 1: AddFactory so `real_handle`'s SegmentIdMappings will contain a
     // resolvable FactoryIdRef::PendingInScheduled { handle, op_index: 0 }.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 50,
             segment_id,
-            operations: vec![CoreMutationOp::AddFactory {
+            operations: vec![CoreSegmentOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 1, 1, cfg),
             }],
         },
@@ -2132,7 +2150,9 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     let real_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 50 => Some(s.handle),
+            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 50 => {
+                Some(s.handle)
+            }
             _ => None,
         })
         .expect("batch 1 broadcast carries server-allocated handle");
@@ -2146,10 +2166,10 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     // `UnresolvedHandle` entry per op regardless of endpoint count.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 51,
             segment_id,
-            operations: vec![CoreMutationOp::AddEdge {
+            operations: vec![CoreSegmentOp::AddEdge {
                 spec: PendingEdgeSpec {
                     from: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
                         node: BufferedNodeRef::ScheduledFactory {
@@ -2183,10 +2203,11 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
         let tick_outputs = server.force_tick();
         for output in &tick_outputs {
             if let ServerOutput::SendTick {
-                mutations_applied, ..
+                segment_mutations_applied,
+                ..
             } = output
             {
-                for applied in mutations_applied.iter() {
+                for applied in segment_mutations_applied.iter() {
                     if applied.request_id == 51 {
                         saw_apply = true;
                         let cb_failures: Vec<_> = applied
@@ -2217,7 +2238,7 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     );
 }
 
-/// Late-join client receives a snapshot whose `pending_mutations` cite
+/// Late-join client receives a snapshot whose `pending_segment_mutations` cite
 /// a pre-snapshot handle via `PendingInScheduled`. Without the new
 /// `handle_id_mappings` field on the snapshot wire, that client would
 /// drop the referencing op (local `UnresolvedHandle`) while the server
@@ -2228,7 +2249,7 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
 fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     use factory_core::production::Recipe;
     use factory_core::world::FactoryIdRef;
-    use factory_core::world::MutationOp as CoreMutationOp;
+    use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
 
     let (mut server, segment_id, cfg) = setup_production_server();
@@ -2240,14 +2261,14 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
 
     // Batch 1: AddFactory. Capture the server-allocated handle from
-    // the `MutationScheduled` broadcast so batch 2 can name it via
+    // the `SegmentMutationScheduled` broadcast so batch 2 can name it via
     // cross-batch ref.
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 10,
             segment_id,
-            operations: vec![CoreMutationOp::AddFactory {
+            operations: vec![CoreSegmentOp::AddFactory {
                 spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
             }],
         },
@@ -2255,7 +2276,9 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     let batch1_handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastMutationScheduled(s) if s.request_id == 10 => Some(s.handle),
+            ServerOutput::BroadcastSegmentMutationScheduled(s) if s.request_id == 10 => {
+                Some(s.handle)
+            }
             _ => None,
         })
         .expect("batch 1 broadcast carries server-allocated handle");
@@ -2282,10 +2305,10 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     };
     let outputs = server.process(ServerInput::ClientMutation {
         client: handle_a,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 11,
             segment_id,
-            operations: vec![CoreMutationOp::SetFactoryRecipe {
+            operations: vec![CoreSegmentOp::SetFactoryRecipe {
                 factory: FactoryIdRef::pending_in_scheduled(batch1_handle, 0),
                 recipe,
                 ticks_per_cycle: 30,
@@ -2295,7 +2318,7 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     dispatch_to_client(&mut server, &outputs, handle_a, &mut client_a);
 
     // Client B late-joins now — after batch1 applied but with batch2
-    // still pending. The snapshot must carry batch1's IdMappings so
+    // still pending. The snapshot must carry batch1's SegmentIdMappings so
     // client B can resolve batch2's cross-batch ref locally.
     let handle_b = ClientHandle(2);
     let mut client_b = join_client_via_snapshot(&mut server, handle_b, segment_id);
@@ -2323,7 +2346,7 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
 // These exercise the end-to-end overlay flow:
 //   1. Caller submits via `request_segment` — the overlay pre-computes
 //      a predicted result against the cache.
-//   2. Server schedules + applies; broadcast `AppliedMutation` carries
+//   2. Server schedules + applies; broadcast `AppliedSegmentMutation` carries
 //      the authoritative `op_results`.
 //   3. Client reconciles: match → silent drop; mismatch →
 //      `PendingResultMismatch`; failure → `PendingOpFailedAtApply`.
@@ -2378,8 +2401,8 @@ mod overlay_pr3 {
 
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::unlimited());
-            // Set the client id so the multi-client `MutationScheduled`
-            // filter in `handle_mutation_scheduled_inner` can match by
+            // Set the client id so the multi-client `SegmentMutationScheduled`
+            // filter in `handle_segment_mutation_scheduled_inner` can match by
             // origin strictly. Without this, every `Client(_)` origin
             // is treated as "ours" (the listen-host fallback), which
             // causes cross-client `request_id=0` broadcasts to bind
@@ -2408,9 +2431,9 @@ mod overlay_pr3 {
         }
     }
 
-    /// Submit a wire-shaped `MutationOp::StoragePull` through the
+    /// Submit a wire-shaped `SegmentOp::StoragePull` through the
     /// client's render-overlay submission path, dispatch the
-    /// resulting `SendMutationRequest` to the server, and return
+    /// resulting `SendSegmentMutationRequest` to the server, and return
     /// the assigned request_id alongside the predictions slice.
     pub(super) fn submit_predicted_pull(
         h: &mut TestHarness,
@@ -2427,7 +2450,7 @@ mod overlay_pr3 {
             .mutations()
             .request_segment(
                 segment,
-                vec![MutationOp::StoragePull {
+                vec![SegmentOp::StoragePull {
                     storage: StorageIdRef::existing(StorageId::new(0), 0),
                     max_stacks,
                     stack_size,
@@ -2436,9 +2459,9 @@ mod overlay_pr3 {
             .unwrap();
         let request_id = ack.request_id;
         let predictions = ack.predictions;
-        // Forward the SendMutationRequest envelope to the server.
+        // Forward the SendSegmentMutationRequest envelope to the server.
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -2553,12 +2576,12 @@ mod overlay_pr3 {
             .request_segment(
                 segment,
                 vec![
-                    MutationOp::StoragePull {
+                    SegmentOp::StoragePull {
                         storage: StorageIdRef::existing(StorageId::new(0), 0),
                         max_stacks: 2,
                         stack_size: 10,
                     },
-                    MutationOp::StoragePull {
+                    SegmentOp::StoragePull {
                         storage: StorageIdRef::existing(StorageId::new(0), 0),
                         max_stacks: 2,
                         stack_size: 10,
@@ -2589,7 +2612,7 @@ mod overlay_pr3 {
 
         // Forward to server, tick, reconcile.
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -2654,7 +2677,7 @@ mod overlay_pr3 {
     /// Unobserved storage: cache miss → no overlay entry, no
     /// per-op event. `predictions[0]` is `None` (treated identically
     /// to a non-overlayable op). The request still ships and the
-    /// authoritative result lands via `AppliedMutation.op_results`;
+    /// authoritative result lands via `AppliedSegmentMutation.op_results`;
     /// embedder picks up the new state through the cache resync.
     #[test]
     fn unobserved_storage_skips_overlay_request_still_ships() {
@@ -2711,7 +2734,7 @@ mod overlay_pr3 {
             .mutations()
             .request_segment(
                 segment,
-                vec![MutationOp::StoragePull {
+                vec![SegmentOp::StoragePull {
                     storage: StorageIdRef::existing(StorageId::new(0), 0),
                     max_stacks: 1,
                     stack_size: 10,
@@ -2841,8 +2864,8 @@ mod overlay_pr3 {
         let (_, client) = &mut h.clients[0];
         client.process(factory_client::ClientInput::ReceiveUniverseSnapshot {
             snapshot: Box::new(snapshot),
-            pending_mutations: Vec::new(),
-            pending_power_topology: Vec::new(),
+            pending_segment_mutations: Vec::new(),
+            pending_world_mutations: Vec::new(),
             handle_id_mappings: Vec::new(),
         });
 
@@ -2859,7 +2882,7 @@ mod overlay_pr3 {
 //
 // Reuses PR3's harness via `super::overlay_pr3::*` (build_seeded_harness,
 // observe_chest, tick_and_collect_all, outputs_for). Each test exercises
-// one or more `MutationOp::Storage*` variants through the full overlay
+// one or more `SegmentOp::Storage*` variants through the full overlay
 // pipeline and asserts predicted == authoritative + overlay drops.
 // =============================================================================
 
@@ -2878,12 +2901,12 @@ mod overlay_pr4 {
     const WORLD: WorldId = WorldId(0);
 
     /// Submit a single-op `request_segment` with `op` and dispatch
-    /// the resulting `SendMutationRequest` to the server. Returns
+    /// the resulting `SendSegmentMutationRequest` to the server. Returns
     /// `(request_id, predictions)`.
     fn submit_one_op(
         h: &mut TestHarness,
         client_index: usize,
-        op: MutationOp,
+        op: SegmentOp,
     ) -> (u64, Vec<Option<OpPrediction>>) {
         let segment = h.segment_id;
         let (handle, client) = &mut h.clients[client_index];
@@ -2897,7 +2920,7 @@ mod overlay_pr4 {
         let request_id = ack.request_id;
         let predictions = ack.predictions;
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -2923,7 +2946,7 @@ mod overlay_pr4 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage: chest_ref(),
                 index: 5,
                 stack: Stack::new(ITEM_X, 20),
@@ -2955,7 +2978,7 @@ mod overlay_pr4 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageTakeSlot {
+            SegmentOp::StorageTakeSlot {
                 storage: chest_ref(),
                 index: 0,
             },
@@ -2990,7 +3013,7 @@ mod overlay_pr4 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage: chest_ref(),
                 index: 1,
                 stack: Stack::new(ITEM_Y, 10),
@@ -3001,7 +3024,7 @@ mod overlay_pr4 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageMoveStack {
+            SegmentOp::StorageMoveStack {
                 storage: chest_ref(),
                 from: 0,
                 to: 1,
@@ -3035,7 +3058,7 @@ mod overlay_pr4 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSplitStack {
+            SegmentOp::StorageSplitStack {
                 storage: chest_ref(),
                 from: 0,
                 count: 10,
@@ -3065,7 +3088,7 @@ mod overlay_pr4 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StoragePushStacks {
+            SegmentOp::StoragePushStacks {
                 storage: chest_ref(),
                 stacks: vec![Stack::new(ITEM_X, 20), Stack::new(ITEM_Y, 30)],
             },
@@ -3109,14 +3132,14 @@ mod overlay_pr4 {
                 segment,
                 vec![
                     // Op 0: place ITEM_X(20) at empty slot 0 → returns None.
-                    MutationOp::StorageSetSlot {
+                    SegmentOp::StorageSetSlot {
                         storage: chest_ref(),
                         index: 0,
                         stack: Stack::new(ITEM_X, 20),
                     },
                     // Op 1: place ITEM_Y(15) at slot 0 (now holds ITEM_X)
                     // → different-type swap → returns Some(ITEM_X(20)).
-                    MutationOp::StorageSetSlot {
+                    SegmentOp::StorageSetSlot {
                         storage: chest_ref(),
                         index: 0,
                         stack: Stack::new(ITEM_Y, 15),
@@ -3140,7 +3163,7 @@ mod overlay_pr4 {
 
         // Forward to server, tick, ensure both ops match.
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -3186,14 +3209,14 @@ mod overlay_pr4 {
                 segment,
                 vec![
                     // Wire op 0: push 30 of ITEM_X.
-                    MutationOp::StoragePushStacks {
+                    SegmentOp::StoragePushStacks {
                         storage: chest_ref(),
                         stacks: vec![Stack::new(ITEM_X, 30)],
                     },
                     // Wire op 1: set slot 0 to ITEM_Y(5). After op 0,
                     // slot 0 has ITEM_X(30) — different-type swap →
                     // returns Some(ITEM_X(30)).
-                    MutationOp::StorageSetSlot {
+                    SegmentOp::StorageSetSlot {
                         storage: chest_ref(),
                         index: 0,
                         stack: Stack::new(ITEM_Y, 5),
@@ -3218,7 +3241,7 @@ mod overlay_pr4 {
         }
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -3250,7 +3273,7 @@ mod overlay_pr4 {
         let (_, p_a) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageTakeSlot {
+            SegmentOp::StorageTakeSlot {
                 storage: chest_ref(),
                 index: 0,
             },
@@ -3258,7 +3281,7 @@ mod overlay_pr4 {
         let (_, p_b) = submit_one_op(
             &mut h,
             1,
-            MutationOp::StorageTakeSlot {
+            SegmentOp::StorageTakeSlot {
                 storage: chest_ref(),
                 index: 0,
             },
@@ -3307,7 +3330,7 @@ mod overlay_pr4 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage: chest_ref(),
                 index: 5,
                 stack: Stack::new(ITEM_Y, 12),
@@ -3316,7 +3339,7 @@ mod overlay_pr4 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StoragePushStacks {
+            SegmentOp::StoragePushStacks {
                 storage: chest_ref(),
                 stacks: vec![Stack::new(ITEM_X, 10)],
             },
@@ -3325,7 +3348,7 @@ mod overlay_pr4 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::StorageTakeSlot {
+            SegmentOp::StorageTakeSlot {
                 storage: chest_ref(),
                 index: 0,
             },
@@ -3333,7 +3356,7 @@ mod overlay_pr4 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::StorageMoveStack {
+            SegmentOp::StorageMoveStack {
                 storage: chest_ref(),
                 from: 5,
                 to: 6,
@@ -3471,12 +3494,12 @@ mod overlay_pr5 {
     }
 
     /// Submit a single op through the overlay submission path,
-    /// dispatch the resulting `SendMutationRequest` to the server,
+    /// dispatch the resulting `SendSegmentMutationRequest` to the server,
     /// and return `(request_id, predictions)`.
     fn submit_one_op(
         h: &mut TestHarness,
         client_index: usize,
-        op: MutationOp,
+        op: SegmentOp,
     ) -> (u64, Vec<Option<OpPrediction>>) {
         let segment = h.segment_id;
         let (handle, client) = &mut h.clients[client_index];
@@ -3490,7 +3513,7 @@ mod overlay_pr5 {
         let request_id = ack.request_id;
         let predictions = ack.predictions;
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -3531,7 +3554,7 @@ mod overlay_pr5 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 4),
@@ -3565,7 +3588,7 @@ mod overlay_pr5 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 count: 5,
@@ -3606,12 +3629,12 @@ mod overlay_pr5 {
             .request_segment(
                 segment,
                 vec![
-                    MutationOp::FactoryBufferPush {
+                    SegmentOp::FactoryBufferPush {
                         factory: factory_ref_external(),
                         port: FactoryBufferPort::Input(0),
                         stack: Stack::new(ITEM_X, 6),
                     },
-                    MutationOp::FactoryBufferPull {
+                    SegmentOp::FactoryBufferPull {
                         factory: factory_ref_external(),
                         port: FactoryBufferPort::Input(0),
                         count: 4,
@@ -3635,7 +3658,7 @@ mod overlay_pr5 {
         }
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -3679,7 +3702,7 @@ mod overlay_pr5 {
                 vec![
                     // Bin: storage_item_ops (kind=0). Sets ITEM_X(20)
                     // at the empty chest's slot 0 — predicted None.
-                    MutationOp::StorageSetSlot {
+                    SegmentOp::StorageSetSlot {
                         storage: chest_ref(),
                         index: 0,
                         stack: Stack::new(ITEM_X, 20),
@@ -3687,7 +3710,7 @@ mod overlay_pr5 {
                     // Bin: factory_buffer_item_ops (kind=1). Push
                     // ITEM_X(3) into the factory's input port —
                     // predicted leftover 0.
-                    MutationOp::FactoryBufferPush {
+                    SegmentOp::FactoryBufferPush {
                         factory: factory_ref_external(),
                         port: FactoryBufferPort::Input(0),
                         stack: Stack::new(ITEM_X, 3),
@@ -3706,7 +3729,7 @@ mod overlay_pr5 {
         ));
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -3737,7 +3760,7 @@ mod overlay_pr5 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 4),
@@ -3792,12 +3815,12 @@ mod overlay_pr5 {
             .request_segment(
                 segment,
                 vec![
-                    MutationOp::ResizeFactoryBuffers {
+                    SegmentOp::ResizeFactoryBuffers {
                         factory: factory_ref_external(),
                         target_inputs: 0,
                         target_outputs: 0,
                     },
-                    MutationOp::FactoryBufferPush {
+                    SegmentOp::FactoryBufferPush {
                         factory: factory_ref_external(),
                         port: FactoryBufferPort::Input(0),
                         stack: Stack::new(ITEM_X, 4),
@@ -3826,7 +3849,7 @@ mod overlay_pr5 {
         );
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: server_handle,
                     request,
@@ -3877,7 +3900,7 @@ mod overlay_pr5 {
         let (_, p_a) = submit_one_op(
             &mut h,
             0,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 50),
@@ -3886,7 +3909,7 @@ mod overlay_pr5 {
         let (_, p_b) = submit_one_op(
             &mut h,
             1,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 60),
@@ -3940,7 +3963,7 @@ mod overlay_pr5 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 8),
@@ -3949,7 +3972,7 @@ mod overlay_pr5 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage: chest_ref(),
                 index: 1,
                 stack: Stack::new(ITEM_X, 12),
@@ -3959,7 +3982,7 @@ mod overlay_pr5 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 count: 3,
@@ -3968,7 +3991,7 @@ mod overlay_pr5 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::StoragePushStacks {
+            SegmentOp::StoragePushStacks {
                 storage: chest_ref(),
                 stacks: vec![Stack::new(ITEM_X, 6)],
             },
@@ -4182,7 +4205,7 @@ mod overlay_pr6 {
     fn submit_one_op(
         h: &mut TestHarness,
         client_index: usize,
-        op: MutationOp,
+        op: SegmentOp,
     ) -> (u64, Vec<Option<OpPrediction>>) {
         let segment = h.segment_id;
         let (handle, client) = &mut h.clients[client_index];
@@ -4196,7 +4219,7 @@ mod overlay_pr6 {
         let request_id = ack.request_id;
         let predictions = ack.predictions;
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -4234,7 +4257,7 @@ mod overlay_pr6 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 25,
@@ -4267,7 +4290,7 @@ mod overlay_pr6 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 5,
@@ -4306,12 +4329,12 @@ mod overlay_pr6 {
             .request_segment(
                 segment,
                 vec![
-                    MutationOp::StationSlotAddItems {
+                    SegmentOp::StationSlotAddItems {
                         station: station_ref_external(),
                         slot: StationSlotId(0),
                         quantity: 30,
                     },
-                    MutationOp::StationSlotRemoveItems {
+                    SegmentOp::StationSlotRemoveItems {
                         station: station_ref_external(),
                         slot: StationSlotId(0),
                         quantity: 12,
@@ -4332,7 +4355,7 @@ mod overlay_pr6 {
         }
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -4375,19 +4398,19 @@ mod overlay_pr6 {
                 segment,
                 vec![
                     // Bin 0: storage_item_ops.
-                    MutationOp::StorageSetSlot {
+                    SegmentOp::StorageSetSlot {
                         storage: chest_ref(),
                         index: 0,
                         stack: Stack::new(ITEM_X, 20),
                     },
                     // Bin 1: factory_buffer_item_ops.
-                    MutationOp::FactoryBufferPush {
+                    SegmentOp::FactoryBufferPush {
                         factory: factory_ref_external(),
                         port: FactoryBufferPort::Input(0),
                         stack: Stack::new(ITEM_X, 4),
                     },
                     // Bin 2: station_slot_item_ops.
-                    MutationOp::StationSlotAddItems {
+                    SegmentOp::StationSlotAddItems {
                         station: station_ref_external(),
                         slot: StationSlotId(0),
                         quantity: 7,
@@ -4410,7 +4433,7 @@ mod overlay_pr6 {
         ));
 
         for output in ack.outputs {
-            if let ClientOutput::SendMutationRequest(request) = output {
+            if let ClientOutput::SendSegmentMutationRequest(request) = output {
                 let server_outputs = h.server.process(ServerInput::ClientMutation {
                     client: handle,
                     request,
@@ -4441,7 +4464,7 @@ mod overlay_pr6 {
         let (_, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 7,
@@ -4470,7 +4493,7 @@ mod overlay_pr6 {
     /// only but targets an unobserved entity: with PR6's full-abort,
     /// the batch produces zero overlay entries (`predictions[0]` is
     /// `None`), so `OverlayService::rebind_to_handle` no-ops on the
-    /// `MutationAccepted` broadcast. Cancel still works because
+    /// `SegmentMutationAccepted` broadcast. Cancel still works because
     /// `sim_state.requests.request_to_handle` is populated
     /// independently — `mutations().cancel(request_id)` returns Ok
     /// with the `SendCancelScheduledMutation` envelope. Verifies the
@@ -4485,7 +4508,7 @@ mod overlay_pr6 {
         let (request_id, predictions) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 7,
@@ -4498,7 +4521,7 @@ mod overlay_pr6 {
             "unpredictable op produces no overlay entry",
         );
 
-        // The MutationAccepted broadcast lands as part of the prior
+        // The SegmentMutationAccepted broadcast lands as part of the prior
         // dispatch. The client's request_to_handle map is now
         // populated; overlay's request_to_handle stays empty (no
         // entries to bind). Both invariants matter for cancel.
@@ -4542,7 +4565,7 @@ mod overlay_pr6 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 1,
@@ -4557,7 +4580,7 @@ mod overlay_pr6 {
         let (_, p_a) = submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 1,
@@ -4566,7 +4589,7 @@ mod overlay_pr6 {
         let (_, p_b) = submit_one_op(
             &mut h,
             1,
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 1,
@@ -4620,7 +4643,7 @@ mod overlay_pr6 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 8,
@@ -4629,7 +4652,7 @@ mod overlay_pr6 {
         submit_one_op(
             &mut h,
             0,
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage: chest_ref(),
                 index: 1,
                 stack: Stack::new(ITEM_X, 12),
@@ -4639,7 +4662,7 @@ mod overlay_pr6 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory: factory_ref_external(),
                 port: FactoryBufferPort::Input(0),
                 stack: Stack::new(ITEM_X, 5),
@@ -4648,7 +4671,7 @@ mod overlay_pr6 {
         submit_one_op(
             &mut h,
             1,
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station: station_ref_external(),
                 slot: StationSlotId(0),
                 quantity: 2,

@@ -17,7 +17,7 @@
 
 use crate::world::power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
+    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 use crate::world::view::WorldMut;
 use factory_types::{
@@ -29,12 +29,12 @@ use factory_types::{
 #[derive(Debug, Default, Clone)]
 pub struct PowerTopologyApplyResult {
     /// Pending→real id mappings for creation ops, in op order.
-    pub id_mappings: PowerIdMappings,
+    pub id_mappings: WorldIdMappings,
     /// Factories whose cached power state may be stale after apply;
     /// clients use this list to drive cache resyncs.
     pub affected_factories: Vec<FactoryRef>,
     /// Per-op failures, typed. Empty after a clean apply.
-    pub op_failures: Vec<(u32, PowerTopologyErrorKind)>,
+    pub op_failures: Vec<(u32, WorldMutationErrorKind)>,
 }
 
 /// Pending-in-batch id tables, one per creation-kind. `None` slots are
@@ -48,6 +48,20 @@ struct PendingTables {
     bufs: Vec<Option<EnergyBufferId>>,
     cons: Vec<Option<PassiveConsumerId>>,
     apbs: Vec<Option<ActivePowerBufferId>>,
+}
+
+/// Applies a slice of world-tier wire ops against `world`. Thin wrapper
+/// over [`apply_power_topology_ops`] that unwraps each
+/// [`WorldOp::PowerTopology`] envelope. Future world-scoped variants
+/// land here.
+pub fn apply_world_ops(world: &mut WorldMut<'_>, ops: &[WorldOp]) -> PowerTopologyApplyResult {
+    let inner: Vec<PowerTopologyOp> = ops
+        .iter()
+        .map(|w| match w {
+            WorldOp::PowerTopology(op) => op.clone(),
+        })
+        .collect();
+    apply_power_topology_ops(world, &inner)
 }
 
 /// Applies a sequence of [`PowerTopologyOp`]s against `world`.
@@ -140,12 +154,12 @@ fn resolve_node(
     pending: &[Option<PowerNodeId>],
     op_index: u32,
     world_id: WorldId,
-) -> Result<PowerNodeRef, PowerTopologyErrorKind> {
+) -> Result<PowerNodeRef, WorldMutationErrorKind> {
     match *r {
         PowerNodeIdRef::External { node, .. } => Ok(node),
         PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
             Some(Some(local)) => Ok(PowerNodeRef::new(world_id, local)),
-            _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                 op_index,
                 kind: PowerIdKind::PowerNode,
             }),
@@ -159,12 +173,12 @@ macro_rules! apply_resolver {
             r: &$ref_ty,
             pending: &[Option<$id_ty>],
             op_index: u32,
-        ) -> Result<$id_ty, PowerTopologyErrorKind> {
+        ) -> Result<$id_ty, WorldMutationErrorKind> {
             match *r {
                 $ref_ty::External { id, .. } => Ok(id),
                 $ref_ty::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok(id),
-                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                    _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                         op_index,
                         kind: $kind,
                     }),
@@ -208,12 +222,12 @@ fn resolve_node_for_remove(
     pending: &[Option<PowerNodeId>],
     op_index: u32,
     world_id: WorldId,
-) -> Result<(PowerNodeRef, Option<usize>), PowerTopologyErrorKind> {
+) -> Result<(PowerNodeRef, Option<usize>), WorldMutationErrorKind> {
     match *r {
         PowerNodeIdRef::External { node, .. } => Ok((node, None)),
         PowerNodeIdRef::PendingInBatch(n) => match pending.get(n as usize).copied() {
             Some(Some(local)) => Ok((PowerNodeRef::new(world_id, local), Some(n as usize))),
-            _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                 op_index,
                 kind: PowerIdKind::PowerNode,
             }),
@@ -227,12 +241,12 @@ macro_rules! apply_remove_resolver {
             r: &$ref_ty,
             pending: &[Option<$id_ty>],
             op_index: u32,
-        ) -> Result<($id_ty, Option<usize>), PowerTopologyErrorKind> {
+        ) -> Result<($id_ty, Option<usize>), WorldMutationErrorKind> {
             match *r {
                 $ref_ty::External { id, .. } => Ok((id, None)),
                 $ref_ty::PendingInBatch(n) => match pending.get(n as usize).copied() {
                     Some(Some(id)) => Ok((id, Some(n as usize))),
-                    _ => Err(PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                    _ => Err(WorldMutationErrorKind::UnresolvedPendingInBatch {
                         op_index,
                         kind: $kind,
                     }),
@@ -267,8 +281,8 @@ apply_remove_resolver!(
     PowerIdKind::ActivePowerBuffer
 );
 
-fn apply_failed(op_index: u32, e: &dyn std::fmt::Debug) -> PowerTopologyErrorKind {
-    PowerTopologyErrorKind::ApplyFailed {
+fn apply_failed(op_index: u32, e: &dyn std::fmt::Debug) -> WorldMutationErrorKind {
+    WorldMutationErrorKind::ApplyFailed {
         op_index,
         reason: format!("{e:?}"),
     }
@@ -285,7 +299,7 @@ fn apply_power_node_op(
     world_id: WorldId,
     pending: &mut PendingTables,
     result: &mut PowerTopologyApplyResult,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         PowerTopologyOp::AddPowerNode => {
             let local = world.add_power_node();
@@ -366,7 +380,7 @@ fn apply_passive_generator_op(
     world_id: WorldId,
     pending: &mut PendingTables,
     result: &mut PowerTopologyApplyResult,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         PowerTopologyOp::AddPassiveGenerator { output_per_tick } => {
             let id = world.add_passive_generator(*output_per_tick);
@@ -414,7 +428,7 @@ fn apply_energy_buffer_op(
     world_id: WorldId,
     pending: &mut PendingTables,
     result: &mut PowerTopologyApplyResult,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         PowerTopologyOp::AddEnergyBuffer { capacity } => {
             let id = world.add_energy_buffer(*capacity);
@@ -462,7 +476,7 @@ fn apply_passive_consumer_op(
     world_id: WorldId,
     pending: &mut PendingTables,
     result: &mut PowerTopologyApplyResult,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         PowerTopologyOp::AddPassiveConsumer { power } => {
             let id = world.add_passive_consumer(*power);
@@ -517,7 +531,7 @@ fn apply_active_power_buffer_op(
     world_id: WorldId,
     pending: &mut PendingTables,
     result: &mut PowerTopologyApplyResult,
-) -> Result<(), PowerTopologyErrorKind> {
+) -> Result<(), WorldMutationErrorKind> {
     match op {
         PowerTopologyOp::AddActivePowerBuffer {
             capacity,
@@ -602,7 +616,7 @@ mod tests {
         assert!(
             matches!(
                 kind,
-                PowerTopologyErrorKind::UnresolvedPendingInBatch {
+                WorldMutationErrorKind::UnresolvedPendingInBatch {
                     kind: PowerIdKind::PowerNode,
                     ..
                 },
@@ -641,7 +655,7 @@ mod tests {
         assert_eq!(result.op_failures[0].0, 2);
         assert!(matches!(
             result.op_failures[0].1,
-            PowerTopologyErrorKind::UnresolvedPendingInBatch {
+            WorldMutationErrorKind::UnresolvedPendingInBatch {
                 kind: PowerIdKind::PassiveGenerator,
                 ..
             },

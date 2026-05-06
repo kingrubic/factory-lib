@@ -105,7 +105,7 @@ Start here if you're integrating the library:
 
 - **[Client Integration Guide](docs/claude/client-integration.md)** — game-loop walkthrough for `NetworkedClient` and `ListenHost`, event handling, rendering, troubleshooting.
 - **[API Guide](docs/claude/api-guide.md)** — layer hierarchy, per-world facades, full quick-reference table of operations.
-- **[Client Facades](docs/claude/client-facades.md)** — `ClientWorldRef` / `ClientWorldMut` / `ObservationMut` / `WorldMutationClient` borrow rules.
+- **[Client Facades](docs/claude/client-facades.md)** — `ClientWorldRef` / `ClientWorldMut` / `ObservationMut` / `WorldMutator` borrow rules.
 
 Architecture and design:
 

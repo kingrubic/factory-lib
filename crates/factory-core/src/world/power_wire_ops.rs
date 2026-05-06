@@ -2,7 +2,7 @@
 //!
 //! [`PowerTopologyOp`] is the canonical wire IR for server-authoritative
 //! power-network mutations (connect / disconnect / attach / detach / create /
-//! remove). Unlike segment-scoped [`MutationOp`](crate::world::MutationOp),
+//! remove). Unlike segment-scoped [`SegmentOp`](crate::world::SegmentOp),
 //! these ops operate on world-scoped power state and can cross segment
 //! boundaries within a single world (the core legitimate case being
 //! `ConnectPowerNodes` where the two nodes live in different segments of
@@ -14,8 +14,8 @@
 //! name the 0-based index of the corresponding `Add*` op earlier in the
 //! same request's `ops` vec.
 //!
-//! The companion wire envelope (`PowerTopologyRequest`,
-//! `PowerTopologyScheduled`, `AppliedPowerTopology`, `PowerTopologyRejected`)
+//! The companion wire envelope (`WorldMutationRequest`,
+//! `WorldMutationScheduled`, `AppliedWorldMutation`, `WorldMutationRejected`)
 //! lives in `factory-protocol::power_topology` and re-exports the types
 //! defined here so in-process callers of `factory-core` don't have to
 //! crate-hop.
@@ -227,10 +227,44 @@ pub enum PowerTopologyOp {
 }
 
 // =============================================================================
-// Id mappings — pending→real resolution for `AppliedPowerTopology`
+// World-scope op family wrapper
 // =============================================================================
 
-/// Pending→real id mappings produced by applying a `PowerTopologyRequest`.
+/// World-scope wire-op family.
+///
+/// Phase 0 reified the segment / world tier split into the type system;
+/// `WorldOp` is the world-tier outer envelope. Today it carries only
+/// `PowerTopology(PowerTopologyOp)` — every world-scoped op on the wire
+/// is a power-topology op. Future world-scoped categories
+/// (e.g. research, world lifecycle) land as new sibling variants on
+/// this enum, not as new variants on `PowerTopologyOp`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+#[non_exhaustive]
+pub enum WorldOp {
+    PowerTopology(PowerTopologyOp),
+}
+
+impl From<PowerTopologyOp> for WorldOp {
+    fn from(op: PowerTopologyOp) -> Self {
+        WorldOp::PowerTopology(op)
+    }
+}
+
+impl WorldOp {
+    /// Borrow the inner [`PowerTopologyOp`] when this is a power-topology op.
+    /// Returns `None` for any future non-power-topology variant.
+    pub fn as_power_topology(&self) -> Option<&PowerTopologyOp> {
+        match self {
+            WorldOp::PowerTopology(op) => Some(op),
+        }
+    }
+}
+
+// =============================================================================
+// Id mappings — pending→real resolution for `AppliedWorldMutation`
+// =============================================================================
+
+/// Pending→real id mappings produced by applying a `WorldMutationRequest`.
 ///
 /// Each tuple is `(pending_index, actual_id, generation)` where
 /// `pending_index` is the 0-based index of the corresponding `Add*` op
@@ -240,7 +274,7 @@ pub enum PowerTopologyOp {
 /// reference the entity as `External { id, generation }` carry the
 /// claim needed by wire-ABA validation.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default)]
-pub struct PowerIdMappings {
+pub struct WorldIdMappings {
     /// Power node allocations. Third element is the per-slot generation
     /// from `Universe::power_node_generations`.
     pub power_nodes: Vec<(u16, PowerNodeId, u16)>,
@@ -255,8 +289,8 @@ pub struct PowerIdMappings {
 // =============================================================================
 
 /// Which kind of power id a ref was pointing at — tags
-/// [`PowerTopologyErrorKind::StaleReference`] and
-/// [`PowerTopologyErrorKind::UnresolvedPendingInBatch`] with the
+/// [`WorldMutationErrorKind::StaleReference`] and
+/// [`WorldMutationErrorKind::UnresolvedPendingInBatch`] with the
 /// originating entity family so clients can map back to the submitting
 /// op's ref type.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
@@ -277,7 +311,7 @@ pub enum PowerIdKind {
 /// `factory-protocol::power_topology` for wire callers.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 #[non_exhaustive]
-pub enum PowerTopologyErrorKind {
+pub enum WorldMutationErrorKind {
     /// The target world does not exist.
     WorldNotFound { world_id: WorldId },
     /// A ref in the request pointed at a different world than the request's

@@ -6,7 +6,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Test Organization](docs/claude/test-organization.md) — test directory layout, conventions
 - [API Guide](docs/claude/api-guide.md) — layer hierarchy, usage examples, quick reference table
 - [Client Integration](docs/claude/client-integration.md) — game-loop walkthrough for `NetworkedClient` and `ListenHost`, event handling, rendering, troubleshooting
-- [Client Facades](docs/claude/client-facades.md) — `WorldRef`/`ClientWorldMut`/`ObservationMut`/`WorldMutationClient` hierarchy, borrows table, when to use which
+- [Client Facades](docs/claude/client-facades.md) — `WorldRef`/`ClientWorldMut`/`ObservationMut`/`WorldMutator` hierarchy, borrows table, when to use which
 - [Architecture](docs/claude/architecture.md) — modules, systems, buffer design, SoA placement
 - [Patterns](docs/claude/patterns.md) — safe borrowing patterns
 - [Future Work](docs/claude/future-work.md) — serialization notes

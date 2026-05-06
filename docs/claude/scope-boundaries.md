@@ -50,7 +50,7 @@ library and owns everything outside the sim.
   blob, visuals) is the upper layer's concern and travels in *its*
   envelope, not ours. Correlation across the two streams is via
   `ScheduledMutationHandle` — the server-allocated id is broadcast in
-  every `MutationScheduled` / `AppliedMutation` / `MutationCancelled`
+  every `SegmentMutationScheduled` / `AppliedSegmentMutation` / `Cancelled`
   and in their power-topology siblings, so an external envelope can
   key off it without needing to embed our wire inside theirs. This is
   the same scope-tightening rationale that removed `apply_delay_fn`

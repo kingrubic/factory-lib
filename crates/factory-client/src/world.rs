@@ -42,7 +42,7 @@ use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
 use crate::fluid_network_cache::FluidNetworkPoolCache;
 use crate::services::ClientServices;
-use crate::world_mutations::{ClientRequestBookkeeping, WorldMutationClient};
+use crate::world_mutations::{ClientRequestBookkeeping, WorldMutator};
 
 // =============================================================================
 // ClientWorldRef — immutable client-side world view.
@@ -231,10 +231,10 @@ impl<'a> ClientWorldMut<'a> {
     /// read-only view of the caches the overlay's value resolvers need
     /// at submit time, so `ClientWorldMut` remains usable between
     /// sub-view calls.
-    pub fn mutations(&mut self) -> WorldMutationClient<'_> {
+    pub fn mutations(&mut self) -> WorldMutator<'_> {
         let world_id = self.core.id();
         let (overlay, pending_constructions, cache_view) = self.services.split_overlay_mut();
-        WorldMutationClient::new(
+        WorldMutator::new(
             world_id,
             self.core.universe(),
             self.requests,

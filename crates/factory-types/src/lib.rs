@@ -1451,7 +1451,7 @@ pub enum TransportMode {
 /// `(SERVER_ORIGIN_PREFIX, monotonic_u32_seq)` via
 /// `factory_server::ServerSubsystem::allocate_handle`. Client-allocated
 /// handles do not exist on the wire — clients learn the handle from
-/// the server's `MutationScheduled` broadcast.
+/// the server's `SegmentMutationScheduled` broadcast.
 ///
 /// # Layout
 ///
@@ -1479,7 +1479,7 @@ pub struct ScheduledMutationHandle(pub u64);
 /// [`ScheduledMutationHandle`]s. Reserved for forward compatibility
 /// with a future allocator namespace; today every handle uses this
 /// prefix because the server is the sole allocator (clients learn
-/// handles from `MutationScheduled` broadcasts, not by composing them).
+/// handles from `SegmentMutationScheduled` broadcasts, not by composing them).
 pub const SERVER_ORIGIN_PREFIX: u32 = 0;
 
 impl ScheduledMutationHandle {

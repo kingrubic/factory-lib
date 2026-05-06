@@ -8,7 +8,7 @@ This is **not** classical lockstep (the kind where the server pauses each tick u
 
 - The **server** owns the authoritative `Universe` and ticks it forward at a fixed rate, independent of client state. Per [networking.md](networking.md) principle #1: "Server never waits on clients."
 - Every **client** holds a local copy of its assigned `World`(s) and ticks them forward independently using the same deterministic simulation.
-- All gameplay changes flow through **mutations**: clients submit `MutationRequest`, the server validates and assigns an `apply_at_tick` strictly in the future, and broadcasts `MutationScheduled` so every peer applies the same mutation at the same agreed tick.
+- All gameplay changes flow through **mutations**: clients submit `SegmentMutationRequest`, the server validates and assigns an `apply_at_tick` strictly in the future, and broadcasts `SegmentMutationScheduled` so every peer applies the same mutation at the same agreed tick.
 - Per-tick traffic the server streams is the payload a client cannot derive locally: cross-segment drone arrivals, mutation broadcasts, and periodic `world_checksums: Vec<(WorldId, u64)>` for desync detection (every `CHECKSUM_INTERVAL_TICKS`).
 - A client whose state diverges from the broadcast checksum emits `RequestResync` and the server ships a fresh `UniverseSnapshot`. A client that goes silent gets dropped by the liveness timeout.
 
@@ -18,7 +18,7 @@ The bandwidth payoff over per-tick state replication is huge for factories of an
 
 ## The apply-at-tick latency budget
 
-Every accepted `MutationRequest` is assigned an `apply_at_tick` strictly greater than the tick at which the server validated it. The gap between *server-validated tick* and *apply-at tick* is the **latency budget**: the window during which the broadcast `MutationScheduled` has to reach every client before they all simultaneously apply the mutation.
+Every accepted `SegmentMutationRequest` is assigned an `apply_at_tick` strictly greater than the tick at which the server validated it. The gap between *server-validated tick* and *apply-at tick* is the **latency budget**: the window during which the broadcast `SegmentMutationScheduled` has to reach every client before they all simultaneously apply the mutation.
 
 ### Target window: ~200 ms
 
@@ -32,11 +32,11 @@ The future scheduling is what enables the **"constructing" animation pattern** t
 
 1. Player clicks "build factory" at local-tick T.
 2. Client immediately renders a *ghost* of the factory at the placement site (pure render-side; no simulation impact).
-3. Client submits `MutationRequest` to the server.
-4. Server validates at tick T+1 (or whenever it processes the request), assigns `apply_at_tick = T+1+delay`, broadcasts `MutationScheduled`.
+3. Client submits `SegmentMutationRequest` to the server.
+4. Server validates at tick T+1 (or whenever it processes the request), assigns `apply_at_tick = T+1+delay`, broadcasts `SegmentMutationScheduled`.
 5. During the latency window, every peer (including the originator) renders a "constructing" animation on the ghost.
 6. At `apply_at_tick`, every peer deterministically applies the mutation; the ghost is replaced by the real entity.
-7. If `MutationRejected` arrives instead, the originator's ghost is rolled back with a placement-failure indicator. Other peers never knew about it.
+7. If `SegmentMutationRejected` arrives instead, the originator's ghost is rolled back with a placement-failure indicator. Other peers never knew about it.
 
 The "constructing" animation is the player-visible artifact of the latency window. By the time it finishes, the mutation has been broadcast and is about to apply.
 
@@ -44,8 +44,8 @@ The "constructing" animation is the player-visible artifact of the latency windo
 
 The server owns `apply_at_tick` computation. Two surfaces:
 
-- **Client-origin mutations** (player submits `MutationRequest` / `PowerTopologyRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value configured via `ServerSubsystem::set_min_apply_latency(Option<Ticks>)` — `None` = auto (today: 1 tick; future: RTT-observed once that machinery lands), `Some(n)` = test/tuning override. The floor applies uniformly to both wire families.
-- **Server-origin mutations** (upper-layer game rules inject via `ServerSubsystem::schedule_server_mutation` / `schedule_server_power_topology`): caller passes a relative `delay: Ticks`; server schedules at `current_tick + max(delay, effective_floor())`. Below-floor delays are silently clamped up (network-propagation invariant applies even to server-origin, since `MutationScheduled` still broadcasts to all clients).
+- **Client-origin mutations** (player submits `SegmentMutationRequest` / `WorldMutationRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value configured via `ServerSubsystem::set_min_apply_latency(Option<Ticks>)` — `None` = auto (today: 1 tick; future: RTT-observed once that machinery lands), `Some(n)` = test/tuning override. The floor applies uniformly to both wire families.
+- **Server-origin mutations** (upper-layer game rules inject via `ServerSubsystem::schedule_server_mutation` / `schedule_server_power_topology`): caller passes a relative `delay: Ticks`; server schedules at `current_tick + max(delay, effective_floor())`. Below-floor delays are silently clamped up (network-propagation invariant applies even to server-origin, since `SegmentMutationScheduled` still broadcasts to all clients).
 
 Game-specific delay logic — construction-drone travel time, build progress, timed reservations — lives in the upper layer. The upper layer owns the state it needs (drone positions, player inventory, recipe state), computes the target tick, and invokes `schedule_server_mutation` with the resulting delay. Factory-lib never inspects mutation content to decide scheduling.
 
@@ -78,9 +78,9 @@ Combat (turret firing, enemy AI, projectile motion) needs ~64 Hz responsiveness 
 
 - **Factory `World`**: deterministic, server-authoritative state replication, 16 TPS (target). Owns belts, factories, fluid, drones, power, stations.
 - **Combat subsystem** (separate, future): server-authoritative + client-prediction + reconciliation (standard FPS netcode). Runs at 64 Hz on a separate tick loop.
-- Combat results that affect the factory (enemy drops loot into a chest, a turret depletes ammunition) flow back into the factory through **discrete settlement events** that submit ordinary `MutationRequest`s. From the factory's perspective they look like any other player-initiated mutation.
+- Combat results that affect the factory (enemy drops loot into a chest, a turret depletes ammunition) flow back into the factory through **discrete settlement events** that submit ordinary `SegmentMutationRequest`s. From the factory's perspective they look like any other player-initiated mutation.
 
-This split keeps the factory simulation's determinism contract intact while letting combat use the prediction-and-rollback architecture it actually needs. Cross-contamination is one-way: combat mutates the factory only via the same `MutationRequest` pipeline player actions use.
+This split keeps the factory simulation's determinism contract intact while letting combat use the prediction-and-rollback architecture it actually needs. Cross-contamination is one-way: combat mutates the factory only via the same `SegmentMutationRequest` pipeline player actions use.
 
 ### Decided: lagging clients catch up; the server does not wait
 
@@ -103,10 +103,10 @@ Factory mutations are not predicted in the simulation. The server is the input a
 Instead (per the apply-at-tick latency-budget mechanism above):
 
 - Player clicks "build factory" → client renders a *ghost* immediately at the placement site (pure render-side, no simulation impact).
-- Same click submits a `MutationRequest` through the server pipeline.
-- When the server's `MutationScheduled` arrives with the same `request_id`, the ghost transitions to a "constructing" visual ("scheduled at tick N").
+- Same click submits a `SegmentMutationRequest` through the server pipeline.
+- When the server's `SegmentMutationScheduled` arrives with the same `request_id`, the ghost transitions to a "constructing" visual ("scheduled at tick N").
 - When `apply_at_tick` rolls around, every peer applies the mutation deterministically; the ghost is replaced by the real entity.
-- If `MutationRejected` arrives instead, the ghost is removed with a placement-failure indicator.
+- If `SegmentMutationRejected` arrives instead, the ghost is removed with a placement-failure indicator.
 
 This means **no predicted state ever lives inside `Universe`**. Predicted/ghost state is held separately by the client (probably in the engine layer, not in `factory-lib` itself) and discarded when reconciliation happens. Consistent with the "server is the authority" model.
 
@@ -136,5 +136,5 @@ An incremental cached hash with per-subsystem dirty tracking (the follow-up trac
 2. **RTT-observed floor** (folds into the existing `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
 3. **Liveness timeout tuning**: current `LIVENESS_TIMEOUT_TICKS = 480` (15s @ 32 TPS) is a placeholder. Calibrate against measured residential RTT distributions before first playtest. Single timeout covers both Healthy and AwaitingResync drift (snapshot delivery resets `acked_tick` so the resync grace window flows through the same check).
 4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
-5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `MutationRequest` channel to deliver settlement events into the factory `World`.
+5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `SegmentMutationRequest` channel to deliver settlement events into the factory `World`.
 6. **Pause / time controls in multiplayer**: server-authoritative, but UX needs thinking through (host-only? voted? paused-only-for-requestor?). Not blocking initial rollout.

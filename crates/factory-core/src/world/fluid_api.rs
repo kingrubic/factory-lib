@@ -802,7 +802,7 @@ pub(super) fn add_tank_to_segment(
     // Capture the per-slot generation sidecar value. This is what
     // `validate_wire_ops` checks against `FluidTankIdRef::External.generation`
     // on later wire ops; it must be surfaced via `CommitResult` →
-    // `IdMappings.fluid_tanks` so clients can claim it correctly.
+    // `SegmentIdMappings.fluid_tanks` so clients can claim it correctly.
     let generation = segment
         .fluid_tanks()
         .generation(tank_id.idx())

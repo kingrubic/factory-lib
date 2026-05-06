@@ -115,7 +115,7 @@ thousands).
   variant on the wire, validated at apply time via `validate_*_ref`.
   Internal callers and fresh allocations don't carry generations — they're
   trusted by construction.
-- Egress of a freshly-minted ID is fine to return raw — `IdMappings`
+- Egress of a freshly-minted ID is fine to return raw — `SegmentIdMappings`
   pairs each new id with its initial generation so the next external
   reference can carry the claim.
 - When removing or overwriting a slot, bump its sidecar entry.

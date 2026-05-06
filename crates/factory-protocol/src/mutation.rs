@@ -6,10 +6,10 @@
 //!
 //! # Message Flow
 //!
-//! 1. Client sends `MutationRequest` with operations + metadata
-//! 2. Server validates and schedules → broadcasts `MutationScheduled` to all clients
-//!    (or sends `MutationRejected` to originating client)
-//! 3. At `apply_at_tick`, server applies mutation → includes `AppliedMutation` in `ServerTick`
+//! 1. Client sends `SegmentMutationRequest` with operations + metadata
+//! 2. Server validates and schedules → broadcasts `SegmentMutationScheduled` to all clients
+//!    (or sends `SegmentMutationRejected` to originating client)
+//! 3. At `apply_at_tick`, server applies mutation → includes `AppliedSegmentMutation` in `ServerTick`
 //! 4. All clients apply the same mutation at the same tick (deterministic)
 
 use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
@@ -21,18 +21,18 @@ use factory_types::{
 use rkyv::{Archive, Deserialize, Serialize};
 
 // Re-export the shared wire IR + executor so callers that reach for
-// `factory_protocol::mutation::{MutationOp, apply_ops_to_mutation,
+// `factory_protocol::mutation::{SegmentOp, apply_ops_to_mutation,
 // validate_wire_ops}` don't have to know the definitions now live in
 // factory-core. Keeping the re-export here also avoids a wire-level crate
 // boundary hop for consumers that already import from this module.
 pub use factory_core::world::{
-    MutationOp, OpResult, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
+    OpResult, SegmentOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
     apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
     collect_wire_validation_failures, invert_pending_remap, remap_pending_refs_in_op,
     validate_wire_ops,
 };
 
-/// Build `IdMappings` from a [`CommitResult`], pairing each real id with
+/// Build `SegmentIdMappings` from a [`CommitResult`], pairing each real id with
 /// the generation its per-array sidecar held at allocation time. The
 /// resulting mapping is keyed by **builder kind-position**, which is the
 /// same as the original wire kind-position when no `Add*` op was
@@ -61,7 +61,7 @@ pub use factory_core::world::{
 /// the contents agree.
 ///
 /// [`CommitResult`]: factory_core::world::CommitResult
-pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> IdMappings {
+pub fn build_id_mappings(result: &factory_core::world::CommitResult) -> SegmentIdMappings {
     build_id_mappings_remapped(result, &[], &[])
 }
 
@@ -89,7 +89,7 @@ pub fn build_id_mappings_remapped(
     result: &factory_core::world::CommitResult,
     belt_inverse: &[u16],
     tank_inverse: &[u16],
-) -> IdMappings {
+) -> SegmentIdMappings {
     /// Walk a position-indexed slot vec and collect successful adds.
     /// `translate` rewrites a builder kind-position into the original
     /// wire kind-position so cross-batch refs from later batches resolve
@@ -118,7 +118,7 @@ pub fn build_id_mappings_remapped(
                 .expect("builder kind-position must be in range of the inverse remap table")
         }
     };
-    IdMappings {
+    SegmentIdMappings {
         factories: collect(&result.added_factories, |p| p),
         storages: collect(&result.added_storages, |p| p),
         routers: collect(&result.added_routers, |p| p),
@@ -149,7 +149,7 @@ pub struct WireApplyOutcome {
     /// for belt and fluid-tank entries. Other kinds keep builder
     /// kind-position == wire kind-position because their `Add*` ops can't
     /// be filtered.
-    pub id_mappings: IdMappings,
+    pub id_mappings: SegmentIdMappings,
     /// All per-op failures keyed by the original wire batch index, with
     /// `is_dependency_failure` distinguishing direct failures from
     /// in-batch cascades.
@@ -190,23 +190,25 @@ pub enum WireApplyError {
 /// 4. Apply: lowers the post-filter `effective_ops` into a
 ///    `SegmentMutationBatch` via `apply_ops_to_batch`, then submits it
 ///    through `universe.commit_segment_batch`.
-/// 5. Re-key: builds `IdMappings` keyed by original wire kind-position
+/// 5. Re-key: builds `SegmentIdMappings` keyed by original wire kind-position
 ///    so cross-batch refs from later batches resolve correctly.
 ///
 /// All four failure sources land in `failures` keyed by the original
 /// wire batch index — consumers can correlate against the pre-rewrite
-/// `MutationOp` slice they broadcast / received.
+/// `SegmentOp` slice they broadcast / received.
 pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     universe: &mut factory_core::world::Universe,
     handle_lookup: &H,
     segment_id: SegmentId,
-    mut operations: Vec<MutationOp>,
+    mut operations: Vec<SegmentOp>,
 ) -> Result<WireApplyOutcome, WireApplyError> {
     use factory_core::world::FailureKind;
 
-    // 1. Cross-batch resolver pre-pass.
+    // 1. Cross-batch resolver pre-pass. Plumb `segment_id` so the
+    //    resolver can enforce same-segment cross-batch refs (§6.3) and
+    //    surface cross-scope refs as `CrossScopeRef`.
     let unresolved_failures =
-        crate::resolver::resolve_cross_batch_refs(&mut operations, handle_lookup);
+        crate::resolver::resolve_cross_batch_refs(&mut operations, handle_lookup, segment_id);
 
     // 2. Wire-validation pre-pass.
     let wire_failures = collect_wire_validation_failures(universe, segment_id, &operations);
@@ -231,7 +233,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     let (belt_remap, tank_remap) = build_pending_remap_tables(&operations, &is_dropped);
 
     let cap = operations.len();
-    let mut effective_ops: Vec<MutationOp> = Vec::with_capacity(cap);
+    let mut effective_ops: Vec<SegmentOp> = Vec::with_capacity(cap);
     let mut original_op_index_for: Vec<usize> = Vec::with_capacity(cap);
     let mut cascade_failures: Vec<(u32, OperationFailureInfo)> = Vec::new();
     for (i, mut op) in operations.into_iter().enumerate() {
@@ -324,7 +326,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     //    `effective_ops`) back to original wire op_index, mirroring the
     //    builder-failure re-keying above. Dropped/failed ops stay `None`
     //    in the output. Length matches the original wire batch length
-    //    (`cap`); consumers compose against `AppliedMutation.operations`,
+    //    (`cap`); consumers compose against `AppliedSegmentMutation.operations`,
     //    which is the same length.
     let mut op_results: Vec<Option<OpResult>> = Vec::with_capacity(cap);
     op_results.resize_with(cap, || None);
@@ -358,28 +360,28 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
 /// Client requests a mutation on a segment.
 ///
 /// The client does NOT apply this locally — it waits for the server's
-/// `MutationScheduled` response. The game frontend MAY show a ghost/placeholder
+/// `SegmentMutationScheduled` response. The game frontend MAY show a ghost/placeholder
 /// visual, but that is purely cosmetic (not managed by factory-lib).
 ///
 /// Commit semantics are best-effort per-op: the server applies every op
 /// that validates at apply time, and any that fail surface in
-/// [`AppliedMutation::operation_failures`]. There is no all-or-nothing
+/// [`AppliedSegmentMutation::operation_failures`]. There is no all-or-nothing
 /// mode — upper layers that want all-or-nothing guarantees must
 /// construct batches they've already locally validated, or treat any
 /// non-empty `operation_failures` as a full-batch failure themselves.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct MutationRequest {
+pub struct SegmentMutationRequest {
     /// Client-local ID for matching the server's response.
     /// Monotonically increasing per client session.
     pub request_id: u64,
     /// Which segment to mutate.
     pub segment_id: SegmentId,
     /// The requested mutation operations.
-    pub operations: Vec<MutationOp>,
+    pub operations: Vec<SegmentOp>,
 }
 
-// `MutationOp` lives in `factory_core::world::wire_ops`; re-exported at the
-// top of this module so existing `factory_protocol::mutation::MutationOp`
+// `SegmentOp` lives in `factory_core::world::wire_ops`; re-exported at the
+// top of this module so existing `factory_protocol::mutation::SegmentOp`
 // paths keep working.
 
 // =============================================================================
@@ -393,7 +395,7 @@ pub struct MutationRequest {
 /// for apply. Non-originators can also inspect [`Self::origin`] to
 /// distinguish player-driven mutations from server-driven ones.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct MutationScheduled {
+pub struct SegmentMutationScheduled {
     /// Echoed from the originating client's request. `0` for server-
     /// originated mutations that have no request_id to echo (clients
     /// should rely on [`Self::origin`] instead of matching request_id
@@ -412,7 +414,7 @@ pub struct MutationScheduled {
     /// Which segment is being mutated.
     pub segment_id: SegmentId,
     /// The operations being performed (same as request, possibly normalized).
-    pub operations: Vec<MutationOp>,
+    pub operations: Vec<SegmentOp>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the mutation.
@@ -423,16 +425,16 @@ pub struct MutationScheduled {
 
 /// A mutation that has been applied by the server at the current tick.
 ///
-/// Included in `ServerTick::mutations_applied` for the tick when the mutation
+/// Included in `ServerTick::segment_mutations_applied` for the tick when the mutation
 /// takes effect. Contains ID mappings so clients can resolve pending IDs
 /// to actual entity IDs assigned by the server.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct AppliedMutation {
+pub struct AppliedSegmentMutation {
     /// Echoed from the originating client's request.
     pub request_id: u64,
     /// The [`ScheduledMutationHandle`] this apply belongs to. Carries
     /// the same value that was broadcast via
-    /// [`MutationScheduled::handle`]. Lets non-originating clients
+    /// [`SegmentMutationScheduled::handle`]. Lets non-originating clients
     /// correlate the authoritative `id_mappings` against the entry
     /// they locally populated in `handle_mappings`, so a lockstep
     /// divergence surfaces immediately at apply time (instead
@@ -442,9 +444,9 @@ pub struct AppliedMutation {
     /// Which segment was mutated.
     pub segment_id: SegmentId,
     /// The operations that were applied.
-    pub operations: Vec<MutationOp>,
+    pub operations: Vec<SegmentOp>,
     /// Mapping from pending indices to actual entity IDs.
-    pub id_mappings: IdMappings,
+    pub id_mappings: SegmentIdMappings,
     /// Report of any items lost during removal operations.
     pub item_loss: ItemLossReport,
     /// Per-operation failures. Each entry is `(op_index, failure_info)`
@@ -496,7 +498,7 @@ pub struct OperationFailureInfo {
 /// mutations that reference the entity as `External { id, generation }`
 /// carry the claim needed by `validate_wire_ops`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
-pub struct IdMappings {
+pub struct SegmentIdMappings {
     pub factories: Vec<(u16, FactoryId, u16)>,
     pub storages: Vec<(u16, StorageId, u16)>,
     pub routers: Vec<(u16, RouterId, u16)>,
@@ -520,6 +522,14 @@ pub struct IdMappings {
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 
+/// Placeholder for universe-tier pending→real id mappings. No universe-
+/// scoped wire ops exist yet; the type is introduced here so the
+/// [`AppliedMappings`](crate::AppliedMappings) variant can lock into the
+/// type system in Phase 0 and gain fields without further wire breaks
+/// when §6.4 lands.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct UniverseIdMappings {}
+
 // =============================================================================
 // Server → Originating Client Only
 // =============================================================================
@@ -528,11 +538,11 @@ pub struct IdMappings {
 ///
 /// Sent only to the originating client, not broadcast.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub struct MutationRejected {
+pub struct SegmentMutationRejected {
     /// Echoed from the client's request.
     pub request_id: u64,
     /// Why the mutation was rejected.
-    pub error: MutationErrorKind,
+    pub error: SegmentMutationErrorKind,
 }
 
 /// Categories of mutation rejection errors.
@@ -542,7 +552,7 @@ pub struct MutationRejected {
 /// - Conflict errors: refresh state, possibly retry
 /// - Protocol errors: reconnect
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
-pub enum MutationErrorKind {
+pub enum SegmentMutationErrorKind {
     /// Referenced entity not found (wrong ID, unknown segment, or slot freed
     /// without reuse).
     NodeNotFound { description: String },
@@ -571,7 +581,7 @@ pub enum MutationErrorKind {
     /// the submitted batch could not be resolved at apply time.
     ///
     /// Surfaces as a per-op failure in
-    /// [`AppliedMutation::operation_failures`]; the rest of the batch
+    /// [`AppliedSegmentMutation::operation_failures`]; the rest of the batch
     /// applies normally per best-effort commit semantics.
     ///
     /// Causes:
@@ -579,7 +589,7 @@ pub enum MutationErrorKind {
     /// - The referenced handle never existed (stale client state or
     ///   forgery).
     /// - The referenced batch was rejected, cancelled, or its apply
-    ///   failed — no `IdMappings` entry exists.
+    ///   failed — no `SegmentIdMappings` entry exists.
     /// - **Same-tick forward ref**: the referenced batch sits later in
     ///   the tick's apply vec than the referencing batch. The server
     ///   drains the vec in insertion order without topological sorting,
@@ -594,7 +604,7 @@ pub enum MutationErrorKind {
     /// - `kind` doesn't match the actual entity kind the ref is used as
     ///   (e.g. a `FactoryIdRef::PendingInScheduled` pointing at an
     ///   op_index that named an `AddRouter`). The resolver reads the
-    ///   kind-specific slice of `IdMappings` and reports the miss as an
+    ///   kind-specific slice of `SegmentIdMappings` and reports the miss as an
     ///   out-of-range op_index — kind mismatch is indistinguishable
     ///   from op_index OOR from the failure payload.
     UnresolvedHandle {
@@ -603,6 +613,31 @@ pub enum MutationErrorKind {
         /// `Add{Kind}` the caller wanted to reference.
         op_index: u16,
         /// Which entity kind the cross-batch ref was used as.
+        kind: WireRefKind,
+    },
+    /// A `PendingInScheduled` cross-batch ref pointed at a handle whose
+    /// applied mappings belong to a *different* segment than the
+    /// referencing batch's `segment_id`. Cross-segment cross-batch refs
+    /// are a design rule violation (§6.3): same-segment is the contract,
+    /// because local IDs are u16 and segment-scoped — generation
+    /// sidecars across segments collide eagerly, so silently resolving
+    /// against the wrong segment would corrupt state.
+    CrossSegmentRef {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
+        kind: WireRefKind,
+        /// Segment the referenced handle's mappings actually belong to.
+        ref_segment: SegmentId,
+        /// Segment the referencing batch is targeting.
+        request_segment: SegmentId,
+    },
+    /// A `PendingInScheduled` cross-batch ref in a `SegmentMutationRequest`
+    /// pointed at a handle whose applied mappings sit in a non-segment
+    /// scope (world / universe). Defends preemptively against future
+    /// world- or universe-scoped `PendingInScheduled` ever existing.
+    CrossScopeRef {
+        handle: ScheduledMutationHandle,
+        op_index: u16,
         kind: WireRefKind,
     },
     /// Internal mutation error from the segment.
@@ -633,17 +668,17 @@ mod tests {
     }
 
     // =========================================================================
-    // MutationRequest Tests
+    // SegmentMutationRequest Tests
     // =========================================================================
 
     #[test]
     fn mutation_request_roundtrip_empty() {
-        let req = MutationRequest {
+        let req = SegmentMutationRequest {
             request_id: 42,
             segment_id: SegmentId::new(1, 0),
             operations: vec![],
         };
-        let rt = roundtrip!(req, MutationRequest);
+        let rt = roundtrip!(req, SegmentMutationRequest);
         assert_eq!(rt.request_id, 42);
         assert_eq!(rt.segment_id.index, 1);
         assert!(rt.operations.is_empty());
@@ -651,29 +686,29 @@ mod tests {
 
     #[test]
     fn mutation_request_roundtrip_with_ops() {
-        let req = MutationRequest {
+        let req = SegmentMutationRequest {
             request_id: 1,
             segment_id: SegmentId::new(0, 0),
             operations: vec![
-                MutationOp::AddStorage {
+                SegmentOp::AddStorage {
                     spec: StorageSpec::new(1000, SlotLimitConfigId::NONE),
                 },
-                MutationOp::RemoveBelt {
+                SegmentOp::RemoveBelt {
                     belt: BeltIdRef::existing(BeltId::new(5), 0),
                 },
             ],
         };
-        let rt = roundtrip!(req, MutationRequest);
+        let rt = roundtrip!(req, SegmentMutationRequest);
         assert_eq!(rt.operations.len(), 2);
     }
 
     // =========================================================================
-    // MutationOp Variant Tests
+    // SegmentOp Variant Tests
     // =========================================================================
 
     #[test]
     fn mutation_op_add_factory_roundtrip() {
-        let op = MutationOp::AddFactory {
+        let op = SegmentOp::AddFactory {
             spec: FactorySpec {
                 input_requirements: None,
                 output_products: None,
@@ -690,9 +725,9 @@ mod tests {
                 research_contributions: vec![],
             },
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::AddFactory { spec } => {
+            SegmentOp::AddFactory { spec } => {
                 assert_eq!(spec.ticks_per_cycle, 60);
                 assert_eq!(spec.num_outputs, 1);
             }
@@ -702,7 +737,7 @@ mod tests {
 
     #[test]
     fn mutation_op_add_storage_roundtrip() {
-        let op = MutationOp::AddStorage {
+        let op = SegmentOp::AddStorage {
             spec: StorageSpec {
                 capacity: 500,
                 slot_limit_config_id: SlotLimitConfigId::NONE,
@@ -711,9 +746,9 @@ mod tests {
                 mode: StorageMode::Fifo,
             },
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::AddStorage { spec } => {
+            SegmentOp::AddStorage { spec } => {
                 assert_eq!(spec.capacity, 500);
                 assert_eq!(spec.output_stack_size, Some(10));
             }
@@ -723,7 +758,7 @@ mod tests {
 
     #[test]
     fn mutation_op_add_router_roundtrip() {
-        let op = MutationOp::AddRouter {
+        let op = SegmentOp::AddRouter {
             spec: RouterSpec {
                 priority_input_count: 1,
                 rr_input_count: 2,
@@ -731,9 +766,9 @@ mod tests {
                 rr_output_count: 3,
             },
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::AddRouter { spec } => {
+            SegmentOp::AddRouter { spec } => {
                 assert_eq!(spec.priority_input_count, 1);
                 assert_eq!(spec.rr_output_count, 3);
             }
@@ -743,13 +778,13 @@ mod tests {
 
     #[test]
     fn mutation_op_remove_factory_roundtrip() {
-        let op = MutationOp::RemoveFactory {
+        let op = SegmentOp::RemoveFactory {
             factory: FactoryIdRef::existing(FactoryId::new(3), 7),
             cascade: true,
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::RemoveFactory {
+            SegmentOp::RemoveFactory {
                 factory: FactoryIdRef::External { id, generation },
                 cascade,
             } => {
@@ -763,7 +798,7 @@ mod tests {
 
     #[test]
     fn mutation_op_set_recipe_roundtrip() {
-        let op = MutationOp::SetFactoryRecipe {
+        let op = SegmentOp::SetFactoryRecipe {
             factory: FactoryIdRef::existing(FactoryId::new(0), 0),
             recipe: Recipe {
                 input_requirements: vec![ItemBatch {
@@ -780,9 +815,9 @@ mod tests {
             },
             ticks_per_cycle: 120,
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::SetFactoryRecipe {
+            SegmentOp::SetFactoryRecipe {
                 recipe,
                 ticks_per_cycle,
                 ..
@@ -799,15 +834,15 @@ mod tests {
 
     #[test]
     fn mutation_op_connect_belt_to_router_roundtrip() {
-        let op = MutationOp::ConnectBeltToRouter {
+        let op = SegmentOp::ConnectBeltToRouter {
             belt: BeltIdRef::existing(BeltId::new(1), 4),
             belt_end: BeltEnd::Front,
             router: RouterIdRef::existing(RouterId::new(2), 9),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
-        let rt = roundtrip!(op, MutationOp);
+        let rt = roundtrip!(op, SegmentOp);
         match rt {
-            MutationOp::ConnectBeltToRouter {
+            SegmentOp::ConnectBeltToRouter {
                 belt:
                     BeltIdRef::External {
                         id: belt,
@@ -841,18 +876,18 @@ mod tests {
     fn mutation_scheduled_roundtrip() {
         use crate::{ClientId, ScheduledMutationHandle, ScheduledMutationOrigin};
 
-        let msg = MutationScheduled {
+        let msg = SegmentMutationScheduled {
             request_id: 99,
             handle: ScheduledMutationHandle(17),
             origin: ScheduledMutationOrigin::Client(ClientId(5)),
             segment_id: SegmentId::new(0, 0),
-            operations: vec![MutationOp::ClearFactoryRecipe {
+            operations: vec![SegmentOp::ClearFactoryRecipe {
                 factory: FactoryIdRef::existing(FactoryId::new(0), 0),
             }],
             accepted_at_tick: 100,
             apply_at_tick: 101,
         };
-        let rt = roundtrip!(msg, MutationScheduled);
+        let rt = roundtrip!(msg, SegmentMutationScheduled);
         assert_eq!(rt.request_id, 99);
         assert_eq!(rt.handle.0, 17);
         assert!(matches!(
@@ -868,7 +903,7 @@ mod tests {
     fn mutation_scheduled_server_origin_roundtrip() {
         use crate::{ScheduledMutationHandle, ScheduledMutationOrigin};
 
-        let msg = MutationScheduled {
+        let msg = SegmentMutationScheduled {
             request_id: 0,
             handle: ScheduledMutationHandle(u64::MAX - 3),
             origin: ScheduledMutationOrigin::Server,
@@ -877,18 +912,18 @@ mod tests {
             accepted_at_tick: 50,
             apply_at_tick: 55,
         };
-        let rt = roundtrip!(msg, MutationScheduled);
+        let rt = roundtrip!(msg, SegmentMutationScheduled);
         assert_eq!(rt.handle.0, u64::MAX - 3);
         assert!(matches!(rt.origin, ScheduledMutationOrigin::Server));
     }
 
     #[test]
     fn applied_mutation_roundtrip() {
-        let msg = AppliedMutation {
+        let msg = AppliedSegmentMutation {
             request_id: 7,
             handle: ScheduledMutationHandle::new(1, 99),
             segment_id: SegmentId::new(2, 0),
-            operations: vec![MutationOp::AddRouter {
+            operations: vec![SegmentOp::AddRouter {
                 spec: RouterSpec {
                     priority_input_count: 1,
                     rr_input_count: 0,
@@ -896,7 +931,7 @@ mod tests {
                     rr_output_count: 1,
                 },
             }],
-            id_mappings: IdMappings {
+            id_mappings: SegmentIdMappings {
                 fluid_sources: vec![],
                 fluid_tanks: vec![],
                 factories: vec![],
@@ -910,7 +945,7 @@ mod tests {
             operation_failures: vec![],
             op_results: vec![None],
         };
-        let rt = roundtrip!(msg, AppliedMutation);
+        let rt = roundtrip!(msg, AppliedSegmentMutation);
         assert_eq!(rt.request_id, 7);
         assert_eq!(rt.id_mappings.routers.len(), 1);
         assert_eq!(rt.id_mappings.routers[0].0, 0);
@@ -920,7 +955,7 @@ mod tests {
 
     #[test]
     fn id_mappings_roundtrip() {
-        let mappings = IdMappings {
+        let mappings = SegmentIdMappings {
             fluid_sources: vec![(0, PassiveFluidSourceId::new(5), 6)],
             fluid_tanks: vec![(0, FluidTankId::new(3), 4)],
             factories: vec![(0, FactoryId::new(10), 0), (1, FactoryId::new(11), 2)],
@@ -930,7 +965,7 @@ mod tests {
             stations: vec![],
             fluid_nodes: vec![(0, FluidNodeId(7), 0)],
         };
-        let rt = roundtrip!(mappings, IdMappings);
+        let rt = roundtrip!(mappings, SegmentIdMappings);
         assert_eq!(rt.factories.len(), 2);
         assert_eq!(rt.storages.len(), 1);
         assert!(rt.routers.is_empty());
@@ -943,19 +978,19 @@ mod tests {
 
     #[test]
     fn mutation_rejected_roundtrip() {
-        let msg = MutationRejected {
+        let msg = SegmentMutationRejected {
             request_id: 13,
-            error: MutationErrorKind::StaleReference {
+            error: SegmentMutationErrorKind::StaleReference {
                 op_index: 2,
                 kind: WireRefKind::Factory,
                 claimed_gen: 1,
                 actual_gen: Some(3),
             },
         };
-        let rt = roundtrip!(msg, MutationRejected);
+        let rt = roundtrip!(msg, SegmentMutationRejected);
         assert_eq!(rt.request_id, 13);
         match rt.error {
-            MutationErrorKind::StaleReference {
+            SegmentMutationErrorKind::StaleReference {
                 op_index,
                 kind,
                 claimed_gen,
@@ -974,18 +1009,18 @@ mod tests {
     fn stale_reference_not_found_roundtrip() {
         // `NotFound` path: slot is tombstoned or never existed; `actual_gen`
         // is `None`.
-        let msg = MutationRejected {
+        let msg = SegmentMutationRejected {
             request_id: 21,
-            error: MutationErrorKind::StaleReference {
+            error: SegmentMutationErrorKind::StaleReference {
                 op_index: 0,
                 kind: WireRefKind::Belt,
                 claimed_gen: 5,
                 actual_gen: None,
             },
         };
-        let rt = roundtrip!(msg, MutationRejected);
+        let rt = roundtrip!(msg, SegmentMutationRejected);
         match rt.error {
-            MutationErrorKind::StaleReference {
+            SegmentMutationErrorKind::StaleReference {
                 kind, actual_gen, ..
             } => {
                 assert_eq!(kind, WireRefKind::Belt);
@@ -1006,24 +1041,24 @@ mod tests {
     #[test]
     fn mutation_error_variants_roundtrip() {
         let variants = vec![
-            MutationErrorKind::NodeNotFound {
+            SegmentMutationErrorKind::NodeNotFound {
                 description: "factory 5 not found".into(),
             },
-            MutationErrorKind::InvalidOperation {
+            SegmentMutationErrorKind::InvalidOperation {
                 reason: "belt too short".into(),
             },
-            MutationErrorKind::SegmentNotAssigned,
-            MutationErrorKind::ConcurrentModification,
-            MutationErrorKind::MutationFailed {
+            SegmentMutationErrorKind::SegmentNotAssigned,
+            SegmentMutationErrorKind::ConcurrentModification,
+            SegmentMutationErrorKind::MutationFailed {
                 reason: "internal error".into(),
             },
         ];
         for variant in variants {
-            let rejected = MutationRejected {
+            let rejected = SegmentMutationRejected {
                 request_id: 0,
                 error: variant,
             };
-            let rt = roundtrip!(rejected, MutationRejected);
+            let rt = roundtrip!(rejected, SegmentMutationRejected);
             assert_eq!(rt.request_id, 0);
         }
     }

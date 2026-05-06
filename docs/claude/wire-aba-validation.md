@@ -25,7 +25,7 @@ Threats split into:
 
 ## Wire shape
 
-Every wire `MutationOp` / `PowerTopologyOp` variant that references an
+Every wire `SegmentOp` / `PowerTopologyOp` variant that references an
 existing entity carries an `*IdRef` enum with three variants:
 
 ```rust
@@ -54,10 +54,10 @@ Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
 - **PendingInScheduled**: cross-batch reference to an `Add*` in a
   *different* scheduled batch. Resolved by an apply-time pre-pass that
   rewrites it into `External { id, generation }` from the referenced
-  batch's `IdMappings`. Fails per-op as `UnresolvedHandle` if the handle
+  batch's `SegmentIdMappings`. Fails per-op as `UnresolvedHandle` if the handle
   is unknown, cancelled, failed, or out of range.
 
-`IdMappings` (broadcast in `AppliedMutation`) carries
+`SegmentIdMappings` (broadcast in `AppliedSegmentMutation`) carries
 `(pending_index, id, generation)` tuples for every kind so clients can
 record the initial generation alongside the new id and reference the
 entity in later batches as `External { id, generation }`.
@@ -84,14 +84,14 @@ Concretely (`factory-server/src/lib.rs:apply_single_mutation`):
    surface as `Direct` (the op itself failed) or `DependencyFailed`
    (an in-batch `Pending` ref's `Add*` failed).
 
-All four failure sources land in `AppliedMutation::operation_failures`
+All four failure sources land in `AppliedSegmentMutation::operation_failures`
 keyed by **original wire batch index** — clients can correlate against
-`AppliedMutation::operations` (which echoes the pre-rewrite ops).
+`AppliedSegmentMutation::operations` (which echoes the pre-rewrite ops).
 
 The schedule-time path (`handle_client_mutation_impl`) only checks
 `SegmentMissing`. Generation claims and projected-state contradictions
 are deferred to apply time. Rationale: validating at schedule time
-would require a "projected sidecar" walk over `pending_mutations` to
+would require a "projected sidecar" walk over `pending_segment_mutations` to
 account for in-flight bumps, and the apply-time validator already has
 the post-prior-applies state in hand for free. Two queued requests
 that both pass schedule-time validation but race at apply time still
@@ -102,17 +102,17 @@ and reports `StaleReference`.
 
 Wire rejections distinguish:
 
-- `MutationErrorKind::NodeNotFound` — segment unknown, or a
+- `SegmentMutationErrorKind::NodeNotFound` — segment unknown, or a
   schedule-time hard error.
-- `MutationErrorKind::StaleReference { op_index, kind, claimed_gen, actual_gen }`
+- `SegmentMutationErrorKind::StaleReference { op_index, kind, claimed_gen, actual_gen }`
   — apply-time generation mismatch. `actual_gen = Some(n)` for live-slot
   mismatch (caller's view is older than the current allocation);
   `actual_gen = None` for tombstoned/never-existed slots. Clients
   separate "re-fetch state" from "user error" by inspecting `actual_gen`.
-- `MutationErrorKind::UnresolvedHandle { handle, op_index, kind }` —
+- `SegmentMutationErrorKind::UnresolvedHandle { handle, op_index, kind }` —
   cross-batch ref couldn't resolve. Per-op only (best-effort apply).
 
-Per-op failures carried in `AppliedMutation::operation_failures` use the
+Per-op failures carried in `AppliedSegmentMutation::operation_failures` use the
 same `is_dependency_failure: bool` flag from the builder cascade so the
 distinction between "this op failed directly" and "this op cascaded
 from an earlier failure" survives the wire crossing.
@@ -178,7 +178,7 @@ same `UniverseSnapshot` mechanism used for save/load.
 
 ## Cross-segment validation
 
-Wire `MutationOp` is single-segment by construction — `MutationRequest`
+Wire `SegmentOp` is single-segment by construction — `SegmentMutationRequest`
 carries one `segment_id`, and segment-local refs (factory, storage,
 router, etc.) are validated against that segment's sidecar.
 Cross-segment ABA in the drone path is handled separately:
@@ -214,7 +214,7 @@ maintain a `Version history` section in
 
 ## Pointers
 
-- `factory-core/src/world/wire_ops.rs` — `MutationOp`,
+- `factory-core/src/world/wire_ops.rs` — `SegmentOp`,
   `apply_ops_to_mutation`, `validate_wire_ops`,
   `collect_wire_validation_failures`, `remap_pending_refs_in_op`,
   `build_pending_remap_tables`.
@@ -228,5 +228,5 @@ maintain a `Version history` section in
   composes.
 - `factory-server/src/lib.rs::apply_single_mutation` — single
   source of truth for the apply-time validation pipeline.
-- `factory-protocol/src/mutation.rs` — `IdMappings`,
-  `AppliedMutation`, `MutationErrorKind`, `OperationFailureInfo`.
+- `factory-protocol/src/mutation.rs` — `SegmentIdMappings`,
+  `AppliedSegmentMutation`, `SegmentMutationErrorKind`, `OperationFailureInfo`.

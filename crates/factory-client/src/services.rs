@@ -118,7 +118,7 @@ pub struct ClientServices {
     /// Determinism contract: overlay state never feeds the deterministic
     /// sim — it's render-only. See [`crate::overlay`] for the design.
     overlay: OverlayService,
-    /// In-flight construction-op registry — captures `MutationOp::Add*`
+    /// In-flight construction-op registry — captures `SegmentOp::Add*`
     /// at submit time so the embedder can render placeholders without
     /// maintaining a parallel "what did I just submit" cache. Pure
     /// query interface; sibling lifecycle to the value-prediction
@@ -158,7 +158,7 @@ impl ClientServices {
     /// overlay (mutable write), and capture `Add*` ops into the
     /// pending-construction registry — all without satisfying the
     /// borrow checker by sequencing the calls. Used by
-    /// `WorldMutationClient::request_segment`.
+    /// `WorldMutator::request_segment`.
     pub(crate) fn split_overlay_mut(
         &mut self,
     ) -> (

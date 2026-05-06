@@ -47,10 +47,10 @@ use factory_types::WorldId;
 
 use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
-    handle_disconnected_inner, handle_load_segment_inner, handle_mutation_cancelled_inner,
-    handle_mutation_rejected_inner, handle_mutation_scheduled_inner,
-    handle_power_topology_rejected_inner, handle_power_topology_scheduled_inner,
+    handle_cancelled_inner, handle_disconnected_inner, handle_load_segment_inner,
+    handle_segment_mutation_rejected_inner, handle_segment_mutation_scheduled_inner,
     handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_welcome_inner,
+    handle_world_mutation_rejected_inner, handle_world_mutation_scheduled_inner,
     handle_world_snapshot_inner, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
@@ -143,8 +143,8 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveTick {
                 tick: _, // TODO(netcode): Validate server tick matches expected next tick
                 incoming_flights,
-                mutations_applied,
-                power_topology_applied,
+                segment_mutations_applied,
+                world_mutations_applied,
                 world_checksums,
             } => {
                 let mut sim = self.sim.lock();
@@ -180,8 +180,8 @@ impl ConcurrentNetworkedClient {
                         sim_state,
                         overlay,
                         pending_constructions,
-                        mutations_applied,
-                        power_topology_applied,
+                        segment_mutations_applied,
+                        world_mutations_applied,
                         world_checksums,
                     ));
                 }
@@ -189,8 +189,8 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveUniverseSnapshot {
                 snapshot,
-                pending_mutations,
-                pending_power_topology,
+                pending_segment_mutations,
+                pending_world_mutations,
                 handle_id_mappings,
             } => {
                 let mut sim = self.sim.lock();
@@ -201,8 +201,8 @@ impl ConcurrentNetworkedClient {
                     sim_state,
                     &mut services,
                     *snapshot,
-                    pending_mutations,
-                    pending_power_topology,
+                    pending_segment_mutations,
+                    pending_world_mutations,
                     handle_id_mappings,
                 )
             }
@@ -228,48 +228,43 @@ impl ConcurrentNetworkedClient {
                 let SimSlot { host, sim_state } = &mut *sim;
                 handle_load_segment_inner(host, sim_state, segment_id, *segment)
             }
-            ClientInput::ReceiveMutationScheduled(scheduled) => {
+            ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 // Lock order: sim before services. Overlay lives on
                 // services; mutation lifecycle hooks need both.
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
                 let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
-                handle_mutation_scheduled_inner(
+                handle_segment_mutation_scheduled_inner(
                     &mut sim.sim_state,
                     overlay,
                     pending_constructions,
                     scheduled,
                 )
             }
-            ClientInput::ReceiveMutationRejected(rejected) => {
+            ClientInput::ReceiveSegmentMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
                 let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
-                handle_mutation_rejected_inner(
+                handle_segment_mutation_rejected_inner(
                     &mut sim.sim_state,
                     overlay,
                     pending_constructions,
                     rejected,
                 )
             }
-            ClientInput::ReceivePowerTopologyScheduled(scheduled) => {
+            ClientInput::ReceiveWorldMutationScheduled(scheduled) => {
                 let mut sim = self.sim.lock();
-                handle_power_topology_scheduled_inner(&mut sim.sim_state, scheduled)
+                handle_world_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
             }
-            ClientInput::ReceivePowerTopologyRejected(rejected) => {
+            ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
-                handle_power_topology_rejected_inner(&mut sim.sim_state, rejected)
+                handle_world_mutation_rejected_inner(&mut sim.sim_state, rejected)
             }
-            ClientInput::ReceiveMutationCancelled(msg) => {
+            ClientInput::ReceiveCancelled(msg) => {
                 let mut sim = self.sim.lock();
                 let mut services = self.services.write();
                 let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
-                handle_mutation_cancelled_inner(
-                    &mut sim.sim_state,
-                    overlay,
-                    pending_constructions,
-                    msg,
-                )
+                handle_cancelled_inner(&mut sim.sim_state, overlay, pending_constructions, msg)
             }
             ClientInput::Disconnected => {
                 let mut sim = self.sim.lock();

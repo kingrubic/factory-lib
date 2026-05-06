@@ -33,12 +33,12 @@ pub use mutation::{
     SegmentMutation, SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{AddSegmentError, InsertError, SegmentEntityError, Universe, World};
-pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops};
+pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{
     ActivePowerBufferIdRef, EnergyBufferIdRef, PassiveConsumerIdRef, PassiveGeneratorIdRef,
-    PowerIdKind, PowerIdMappings, PowerNodeIdRef, PowerTopologyErrorKind, PowerTopologyOp,
+    PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
-pub use power_wire_validate::validate_power_topology_ops;
+pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;
 pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot, WorldSnapshot};
@@ -48,7 +48,7 @@ pub use validation::{
 };
 pub use view::{WorldMut, WorldRef};
 pub use wire_ops::{
-    MutationOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
+    SegmentOp, WireCascadeReason, WireRefKind, WireStaleRefDetail, WireValidationError,
     apply_ops_to_batch, apply_ops_to_mutation, build_pending_remap_tables,
     collect_wire_validation_failures, invert_pending_remap, remap_pending_refs_in_op,
     validate_wire_ops,

@@ -1,8 +1,8 @@
 //! World-scoped wire-submission sub-view.
 //!
-//! [`WorldMutationClient`] is the unified submission surface for both
-//! wire-mutation families (segment [`MutationRequest`] and world-scoped
-//! [`PowerTopologyRequest`]). Reached via
+//! [`WorldMutator`] is the unified submission surface for both
+//! wire-mutation families (segment [`SegmentMutationRequest`] and world-scoped
+//! [`WorldMutationRequest`]). Reached via
 //! [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
 //! Holds disjoint reborrows of the pending/next-id bookkeeping from the
 //! client subsystem so both families share a unified `request_id` space.
@@ -10,11 +10,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::{Universe, validate_power_topology_ops};
-use factory_protocol::mutation::{IdMappings, MutationOp, MutationRequest, MutationScheduled};
+use factory_protocol::mutation::{SegmentMutationRequest, SegmentMutationScheduled, SegmentOp};
 use factory_protocol::power_topology::{
-    PowerTopologyErrorKind, PowerTopologyOp, PowerTopologyRequest, PowerTopologyScheduled,
+    PowerTopologyOp, WorldMutationErrorKind, WorldMutationRequest, WorldMutationScheduled, WorldOp,
 };
-use factory_protocol::{CancelScheduledMutation, ScheduledMutationHandle};
+use factory_protocol::{AppliedMappings, CancelScheduledMutation, ScheduledMutationHandle};
 use factory_types::{SegmentId, Ticks, WorldId};
 
 use crate::ClientOutput;
@@ -31,7 +31,7 @@ use crate::services::OverlayCacheView;
 /// Per-subsystem request tracking shared by every wire family.
 ///
 /// Owned by [`crate::SimState`] and reborrowed through
-/// [`crate::ClientWorldMut`] / [`WorldMutationClient`] so adding a new wire
+/// [`crate::ClientWorldMut`] / [`WorldMutator`] so adding a new wire
 /// family (e.g. fluid-topology, drone-topology) grows this struct and its
 /// accessors instead of widening every downstream facade's lifetime-bound
 /// borrow list.
@@ -45,13 +45,13 @@ pub(crate) struct ClientRequestBookkeeping {
     pub next_request_id: u64,
     /// Segment mutations scheduled for future application, keyed by
     /// `apply_at_tick`.
-    pub scheduled_mutations: BTreeMap<Ticks, Vec<MutationScheduled>>,
+    pub scheduled_mutations: BTreeMap<Ticks, Vec<SegmentMutationScheduled>>,
     /// Power-topology requests scheduled for future application, keyed by
     /// `apply_at_tick`.
-    pub scheduled_power_topology: BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    pub scheduled_power_topology: BTreeMap<Ticks, Vec<WorldMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
-    /// [`MutationScheduled`] / [`PowerTopologyScheduled`] broadcast
-    /// receipt. Used by [`WorldMutationClient::cancel`] to look up the
+    /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
+    /// receipt. Used by [`WorldMutator::cancel`] to look up the
     /// handle for a cancellation by `request_id`. Entries are removed
     /// when the corresponding scheduled entry transitions out of the
     /// local queue (apply / cancel), keeping the map tightly bounded.
@@ -66,34 +66,34 @@ pub(crate) struct ClientRequestBookkeeping {
     /// already-resolved ops. The lockstep contract: each
     /// participant applies the same ops in the same order from the same
     /// state, so each participant's mirror converges by construction.
-    pub handle_mappings: HashMap<ScheduledMutationHandle, IdMappings>,
+    pub handle_mappings: HashMap<ScheduledMutationHandle, AppliedMappings>,
     /// Apply tick per entry in [`handle_mappings`], used by the GC
     /// sweep in [`crate::mutation_pump::apply_scheduled_mutations_impl`]
     /// to drop stale entries once `current_tick` moves past the liveness
     /// window (see [`factory_protocol::LIVENESS_TIMEOUT_TICKS`]). Stored
-    /// alongside rather than on `IdMappings` so the wire-format type
+    /// alongside rather than on `SegmentIdMappings` so the wire-format type
     /// stays untouched.
     pub handle_mapping_apply_ticks: HashMap<ScheduledMutationHandle, Ticks>,
 }
 
 /// Ack for a submission that made it to the wire. Carries the
-/// client-local `request_id` (for matching future `AppliedMutation` /
-/// `MutationRejected`), the outputs to dispatch on the transport, and
+/// client-local `request_id` (for matching future `AppliedSegmentMutation` /
+/// `SegmentMutationRejected`), the outputs to dispatch on the transport, and
 /// (for segment mutations) per-op render-overlay predictions parallel
 /// to the submitted ops vec.
 ///
 /// The server-allocated handle is not known at submit time — it arrives
-/// later via the [`MutationScheduled`] broadcast. Callers that need the
+/// later via the [`SegmentMutationScheduled`] broadcast. Callers that need the
 /// handle (e.g. to reference a pending entity in a follow-up batch via
 /// [`factory_core::world::FactoryIdRef::PendingInScheduled`], or to
 /// cancel) observe the broadcast through the normal client-output
-/// stream. Cancel is by `request_id`; see [`WorldMutationClient::cancel`].
+/// stream. Cancel is by `request_id`; see [`WorldMutator::cancel`].
 ///
 /// `predictions` is non-empty only for `request_segment` submissions:
 /// `predictions[i]` is `Some` when the overlay can predict op `i`
-/// locally (PR3: `MutationOp::StoragePull`; PR4-PR6 fill in more), and
-/// `None` for ops without a prediction layer (`MutationOp::AddFactory`,
-/// `MutationOp::SetFactoryRecipe`, etc.). For non-segment submissions
+/// locally (PR3: `SegmentOp::StoragePull`; PR4-PR6 fill in more), and
+/// `None` for ops without a prediction layer (`SegmentOp::AddFactory`,
+/// `SegmentOp::SetFactoryRecipe`, etc.). For non-segment submissions
 /// (`request_power_topology`) the field is an empty vec.
 #[derive(Debug, Clone)]
 pub struct SubmissionAck {
@@ -126,7 +126,7 @@ fn collect_priors<'a>(
     priors
 }
 
-/// Errors produced by [`WorldMutationClient::cancel`] when the local
+/// Errors produced by [`WorldMutator::cancel`] when the local
 /// state already says the cancel can't succeed. Network-level
 /// "you don't own this handle" rejections are silently dropped server-
 /// side; this enum only models conditions the client can detect
@@ -139,14 +139,14 @@ pub enum CancelError {
     /// previously cancelled.
     UnknownRequestId { request_id: u64 },
     /// The submission is known (its `request_id` is still in
-    /// `pending`) but the `MutationScheduled` broadcast carrying the
+    /// `pending`) but the `SegmentMutationScheduled` broadcast carrying the
     /// server-allocated handle hasn't arrived yet. Callers can retry
     /// after one transport RTT or drop the cancel if the user's intent
     /// no longer applies.
     NotYetScheduled { request_id: u64 },
 }
 
-/// Errors produced by [`WorldMutationClient`] during local-side request
+/// Errors produced by [`WorldMutator`] during local-side request
 /// preparation (before the request hits the wire).
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -166,7 +166,7 @@ pub enum WorldMutationError {
     /// can pattern-match without touching the wire response.
     InvalidPowerTopology {
         op_index: u32,
-        kind: PowerTopologyErrorKind,
+        kind: WorldMutationErrorKind,
     },
     /// The request would have pushed the render-overlay queue past
     /// its cap. The whole submission is rejected — nothing hits the
@@ -192,7 +192,7 @@ pub enum WorldMutationError {
 /// queueing), and a cache view (immutable, for predicted-op
 /// computation) so the rest of the client stays usable. Reached via
 /// [`ClientWorldMut::mutations`](crate::ClientWorldMut::mutations).
-pub struct WorldMutationClient<'a> {
+pub struct WorldMutator<'a> {
     world_id: WorldId,
     universe: &'a Universe,
     requests: &'a mut ClientRequestBookkeeping,
@@ -201,7 +201,7 @@ pub struct WorldMutationClient<'a> {
     cache_view: OverlayCacheView<'a>,
 }
 
-impl<'a> WorldMutationClient<'a> {
+impl<'a> WorldMutator<'a> {
     pub(crate) fn new(
         world_id: WorldId,
         universe: &'a Universe,
@@ -225,21 +225,21 @@ impl<'a> WorldMutationClient<'a> {
         self.world_id
     }
 
-    /// Submits a segment-scoped [`MutationRequest`] to the server.
+    /// Submits a segment-scoped [`SegmentMutationRequest`] to the server.
     ///
     /// Validates `segment ∈ self.world_id` locally before enqueueing
     /// the wire request; a cross-world segment is rejected as
     /// [`WorldMutationError::CrossWorldSegment`] without hitting the wire.
     ///
     /// Walks `operations` in order: for each op the render-overlay can
-    /// predict (PR3: `MutationOp::StoragePull`; PR4-PR6 fill in
+    /// predict (PR3: `SegmentOp::StoragePull`; PR4-PR6 fill in
     /// more), the value resolver runs against the cached state plus
     /// any earlier in-batch predictions plus any earlier-batch
     /// pending overlay entries, producing an
     /// [`OpPrediction`](crate::overlay::OpPrediction) returned in
     /// `predictions[i]` and stored as a [`PendingOp`](crate::overlay::PendingOp).
     /// Ops without a predicted return value
-    /// (`MutationOp::AddFactory`, etc.) get `predictions[i] = None`.
+    /// (`SegmentOp::AddFactory`, etc.) get `predictions[i] = None`.
     ///
     /// If pushing all newly-predicted entries would exceed the
     /// overlay's [`capacity`](crate::overlay::OverlayService::capacity),
@@ -250,11 +250,11 @@ impl<'a> WorldMutationClient<'a> {
     ///
     /// Commit semantics are best-effort: server applies every op that
     /// survives validation at apply time; per-op failures surface in
-    /// `AppliedMutation::operation_failures`.
+    /// `AppliedSegmentMutation::operation_failures`.
     pub fn request_segment(
         &mut self,
         segment: SegmentId,
-        operations: Vec<MutationOp>,
+        operations: Vec<SegmentOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
         match self.universe.world_for_segment(segment) {
             None => return Err(WorldMutationError::SegmentNotFound { segment }),
@@ -320,7 +320,7 @@ impl<'a> WorldMutationClient<'a> {
         }
         // Capture every `Add*` op into the pending-construction
         // registry so the embedder can render placeholders without
-        // waiting for the `MutationScheduled` broadcast roundtrip
+        // waiting for the `SegmentMutationScheduled` broadcast roundtrip
         // (~1 RTT). `handle` is `None` here; the broadcast handler
         // calls `rebind_to_handle` once the server-allocated handle
         // arrives.
@@ -342,14 +342,14 @@ impl<'a> WorldMutationClient<'a> {
             .pending
             .insert(request_id, self.universe.current_tick());
 
-        let request = MutationRequest {
+        let request = SegmentMutationRequest {
             request_id,
             segment_id: segment,
             operations,
         };
         Ok(SubmissionAck {
             request_id,
-            outputs: vec![ClientOutput::SendMutationRequest(request)],
+            outputs: vec![ClientOutput::SendSegmentMutationRequest(request)],
             predictions,
         })
     }
@@ -362,7 +362,7 @@ impl<'a> WorldMutationClient<'a> {
     /// `staged_pending`.
     fn predict_one(
         &self,
-        op: &MutationOp,
+        op: &SegmentOp,
         segment: SegmentId,
         request_id: u64,
         op_index: usize,
@@ -418,7 +418,7 @@ impl<'a> WorldMutationClient<'a> {
             };
 
         match op {
-            MutationOp::StoragePull {
+            SegmentOp::StoragePull {
                 storage,
                 max_stacks,
                 stack_size,
@@ -444,7 +444,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StorageSetSlot {
+            SegmentOp::StorageSetSlot {
                 storage,
                 index,
                 stack,
@@ -470,7 +470,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StorageTakeSlot { storage, index } => {
+            SegmentOp::StorageTakeSlot { storage, index } => {
                 let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
@@ -490,7 +490,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StorageMoveStack { storage, from, to } => {
+            SegmentOp::StorageMoveStack { storage, from, to } => {
                 let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
@@ -512,7 +512,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StorageSplitStack {
+            SegmentOp::StorageSplitStack {
                 storage,
                 from,
                 count,
@@ -541,7 +541,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StoragePushStacks { storage, stacks } => {
+            SegmentOp::StoragePushStacks { storage, stacks } => {
                 let storage_id = resolve_storage_id(storage)?;
                 let domain = DomainKey::Storage(storage_id);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
@@ -561,7 +561,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::FactoryBufferPush {
+            SegmentOp::FactoryBufferPush {
                 factory,
                 port,
                 stack,
@@ -589,7 +589,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::FactoryBufferPull {
+            SegmentOp::FactoryBufferPull {
                 factory,
                 port,
                 count,
@@ -617,7 +617,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StationSlotAddItems {
+            SegmentOp::StationSlotAddItems {
                 station,
                 slot,
                 quantity,
@@ -643,7 +643,7 @@ impl<'a> WorldMutationClient<'a> {
                     domain,
                 ))
             }
-            MutationOp::StationSlotRemoveItems {
+            SegmentOp::StationSlotRemoveItems {
                 station,
                 slot,
                 quantity,
@@ -674,13 +674,13 @@ impl<'a> WorldMutationClient<'a> {
         }
     }
 
-    /// Submits a world-scoped [`PowerTopologyRequest`] to the server.
+    /// Submits a world-scoped [`WorldMutationRequest`] to the server.
     ///
     /// Runs the local validator before enqueueing so obvious errors
     /// (cross-world refs, unresolved pending-in-batch, stale
     /// generations, unknown entities) never hit the wire. Commit
     /// semantics are best-effort: per-op failures at apply time surface
-    /// in `AppliedPowerTopology::op_failures`.
+    /// in `AppliedWorldMutation::op_failures`.
     pub fn request_power_topology(
         &mut self,
         ops: Vec<PowerTopologyOp>,
@@ -691,7 +691,7 @@ impl<'a> WorldMutationClient<'a> {
         let Some(world_ref) = self.universe.world(self.world_id) else {
             return Err(WorldMutationError::InvalidPowerTopology {
                 op_index: 0,
-                kind: PowerTopologyErrorKind::WorldNotFound {
+                kind: WorldMutationErrorKind::WorldNotFound {
                     world_id: self.world_id,
                 },
             });
@@ -706,14 +706,14 @@ impl<'a> WorldMutationClient<'a> {
             .pending
             .insert(request_id, self.universe.current_tick());
 
-        let request = PowerTopologyRequest {
+        let request = WorldMutationRequest {
             request_id,
             world_id: self.world_id,
-            ops,
+            ops: ops.into_iter().map(WorldOp::PowerTopology).collect(),
         };
         Ok(SubmissionAck {
             request_id,
-            outputs: vec![ClientOutput::SendPowerTopologyRequest(request)],
+            outputs: vec![ClientOutput::SendWorldMutationRequest(request)],
             // Power-topology ops have no overlay layer — caller
             // observes the empty vec to know there's nothing to
             // unwrap.
@@ -724,8 +724,8 @@ impl<'a> WorldMutationClient<'a> {
     /// Withdraw a previously-submitted mutation by `request_id`.
     ///
     /// The client doesn't know the server-allocated handle at submit
-    /// time — it's learned from the [`MutationScheduled`] /
-    /// [`PowerTopologyScheduled`] broadcast. This method resolves the
+    /// time — it's learned from the [`SegmentMutationScheduled`] /
+    /// [`WorldMutationScheduled`] broadcast. This method resolves the
     /// `request_id` to that handle via the client's
     /// `request_to_handle` bookkeeping and emits the wire envelope.
     ///
@@ -733,8 +733,8 @@ impl<'a> WorldMutationClient<'a> {
     /// (a single `SendCancelScheduledMutation` envelope). This method
     /// does **not** mutate the client's local scheduled queues — the
     /// authoritative teardown happens when the server's broadcast
-    /// `MutationCancelled` arrives back through
-    /// [`crate::ClientInput::ReceiveMutationCancelled`], which is
+    /// `Cancelled` arrives back through
+    /// [`crate::ClientInput::ReceiveCancelled`], which is
     /// already handled idempotently. Doing a local optimistic clear
     /// here would force a compensation path on server-side rejection
     /// (e.g. the cancel raced the apply); waiting on the broadcast is
@@ -744,7 +744,7 @@ impl<'a> WorldMutationClient<'a> {
     /// - [`CancelError::UnknownRequestId`] when `request_id` isn't
     ///   tracked at all.
     /// - [`CancelError::NotYetScheduled`] when the submission is still
-    ///   awaiting the `MutationScheduled` broadcast that carries the
+    ///   awaiting the `SegmentMutationScheduled` broadcast that carries the
     ///   handle.
     pub fn cancel(&mut self, request_id: u64) -> Result<Vec<ClientOutput>, CancelError> {
         if let Some(&handle) = self.requests.request_to_handle.get(&request_id) {

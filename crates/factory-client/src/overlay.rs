@@ -15,17 +15,17 @@
 //! station-slot tweaks) that's an unacceptable delay. The overlay layer
 //! lets the local client render an *optimistic* answer immediately:
 //!
-//! 1. **Submit time** — `WorldMutationClient::request_segment` walks
-//!    the submitted `Vec<MutationOp>`. For each op the overlay can
+//! 1. **Submit time** — `WorldMutator::request_segment` walks
+//!    the submitted `Vec<SegmentOp>`. For each op the overlay can
 //!    predict, the resolver runs against the cached state plus any
 //!    earlier overlay entries that touch the same domain, producing an
 //!    `OpPrediction` returned to the caller and stored as a
 //!    [`PendingOp`].
-//! 2. **Schedule** — server broadcasts `MutationScheduled`. We
+//! 2. **Schedule** — server broadcasts `SegmentMutationScheduled`. We
 //!    [`OverlayService::rebind_to_handle`] the entry by `request_id` →
 //!    `ScheduledMutationHandle` so later apply/cancel paths can match
 //!    by handle.
-//! 3. **Apply** — server broadcasts `AppliedMutation`. We compare the
+//! 3. **Apply** — server broadcasts `AppliedSegmentMutation`. We compare the
 //!    authoritative `op_results[op_index]` against our prediction.
 //!    Match → drop the entry silently. Mismatch → drop and surface
 //!    `ClientOutput::PendingResultMismatch` so the UI can correct.
@@ -70,8 +70,8 @@ use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 pub const DEFAULT_OVERLAY_CAPACITY: usize = 256;
 
 /// Stable composite key for a pending overlay entry. `request_id` plus
-/// `op_index` matches the keying used by `AppliedMutation.op_results`,
-/// `AppliedMutation.operation_failures`, and the wire `MutationOp` vec
+/// `op_index` matches the keying used by `AppliedSegmentMutation.op_results`,
+/// `AppliedSegmentMutation.operation_failures`, and the wire `SegmentOp` vec
 /// — the same composite addresses the entry on every lifecycle edge.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct RequestKey {
@@ -218,7 +218,7 @@ pub struct OverlayService {
     /// resolver enumerate prior entries in O(touched) instead of O(n).
     per_domain: HashMap<DomainKey, Vec<RequestKey>>,
     /// Maps `request_id` → `ScheduledMutationHandle` after the
-    /// `MutationScheduled` broadcast. Tracked here so cancel / apply
+    /// `SegmentMutationScheduled` broadcast. Tracked here so cancel / apply
     /// paths can resolve handle-keyed broadcasts back to the affected
     /// queue entries without re-scanning `pending`.
     request_to_handle: HashMap<u64, ScheduledMutationHandle>,
@@ -317,9 +317,9 @@ impl OverlayService {
     }
 
     /// Returns the server-allocated handle bound to `request_id`, or
-    /// `None` if no `MutationScheduled` rebind has run yet for this
+    /// `None` if no `SegmentMutationScheduled` rebind has run yet for this
     /// request_id. Used by the apply-time reconciler to filter out
-    /// `AppliedMutation` broadcasts that originated from a different
+    /// `AppliedSegmentMutation` broadcasts that originated from a different
     /// client (cross-client `request_id` collisions are routine —
     /// each client's `request_id` counter starts at 0).
     pub fn handle_for_request(&self, request_id: u64) -> Option<ScheduledMutationHandle> {
@@ -327,7 +327,7 @@ impl OverlayService {
     }
 
     /// Drops every pending entry whose request was bound to `handle`.
-    /// Used by the `MutationCancelled` lifecycle path, which keys by
+    /// Used by the `Cancelled` lifecycle path, which keys by
     /// the server-allocated handle.
     pub fn drop_by_handle(&mut self, handle: ScheduledMutationHandle) -> Vec<PendingOp> {
         let request_id = self
@@ -341,9 +341,9 @@ impl OverlayService {
     }
 
     /// Records the server-allocated handle for a request after
-    /// `MutationScheduled` arrives. Lookup by handle isn't needed at
+    /// `SegmentMutationScheduled` arrives. Lookup by handle isn't needed at
     /// apply time (apply paths key by `(request_id, op_index)` from
-    /// `AppliedMutation`) but is required for cancellation, which
+    /// `AppliedSegmentMutation`) but is required for cancellation, which
     /// keys by handle (see [`Self::drop_by_handle`]).
     pub fn rebind_to_handle(&mut self, request_id: u64, handle: ScheduledMutationHandle) {
         if self

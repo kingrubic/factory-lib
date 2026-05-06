@@ -606,7 +606,7 @@ impl<'a> WorldMut<'a> {
     /// Escape hatch — returns the enclosing `&Universe` by shared reference.
     /// Companion of [`Self::universe_mut`] for call sites that only need
     /// read access (factory-client's `ClientWorldMut::mutations()` uses
-    /// this to hand a `&Universe` to `WorldMutationClient` without the
+    /// this to hand a `&Universe` to `WorldMutator` without the
     /// `&*…universe_mut()` reborrow trick).
     #[inline]
     pub fn universe(&self) -> &Universe {

@@ -28,10 +28,10 @@ use factory_client::{
 };
 use factory_host::{ListenHost, LocalClientEvent};
 use factory_protocol::mutation::{
-    AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
-    MutationScheduled,
+    AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
+    SegmentMutationRequest, SegmentMutationScheduled, SegmentOp,
 };
-use factory_protocol::{CancellationReason, MutationCancelled, ScheduledMutationHandle};
+use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
 use factory_types::{
     FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId, WorldId,
@@ -148,8 +148,8 @@ fn receive_tick_produces_ack_and_completed() {
     let outputs = networked_client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        mutations_applied: vec![],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![],
+        world_mutations_applied: vec![],
         world_checksums: std::sync::Arc::from([]),
     });
 
@@ -1411,7 +1411,7 @@ fn request_mutation_emits_send_request() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
         )
@@ -1422,7 +1422,7 @@ fn request_mutation_emits_send_request() {
     assert_eq!(outputs.len(), 1);
     assert!(matches!(
         &outputs[0],
-        ClientOutput::SendMutationRequest(req) if req.request_id == 0
+        ClientOutput::SendSegmentMutationRequest(req) if req.request_id == 0
     ));
     assert_eq!(
         client
@@ -1487,19 +1487,23 @@ fn mutation_scheduled_emits_accepted_for_own_request() {
         .unwrap()
         .request_id;
 
-    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle: factory_protocol::ScheduledMutationHandle(1),
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    let outputs = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle: factory_protocol::ScheduledMutationHandle(1),
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
     assert!(outputs.iter().any(|o| matches!(
         o,
-        ClientOutput::MutationAccepted {
+        ClientOutput::SegmentMutationAccepted {
             request_id: rid,
             apply_at_tick: 2,
         } if *rid == request_id
@@ -1516,17 +1520,21 @@ fn mutation_scheduled_no_output_for_others_request() {
     let world_id = WorldId(0);
 
     // Receive a scheduled mutation we didn't request (from another client)
-    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id: 999,
-        handle: factory_protocol::ScheduledMutationHandle(2),
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    let outputs = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id: 999,
+            handle: factory_protocol::ScheduledMutationHandle(2),
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                7,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
-    // No MutationAccepted output since this isn't our request
+    // No SegmentMutationAccepted output since this isn't our request
     assert!(outputs.is_empty());
     // But still queued for application
     assert_eq!(
@@ -1544,8 +1552,8 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
     // Regression: without strict origin matching, if my client has a
     // pending `request_id = 0` in-flight AND another client's mutation
     // with `request_id = 0` + `origin: Client(other)` is broadcast, my
-    // `handle_mutation_scheduled` would false-positive the pending
-    // lookup and emit a spurious `MutationAccepted` for someone else's
+    // `handle_segment_mutation_scheduled` would false-positive the pending
+    // lookup and emit a spurious `SegmentMutationAccepted` for someone else's
     // mutation. The fix: set my own `ClientId` and require
     // `origin == Client(my_id)` before consuming the pending entry.
     let (mut client, segment_id) = setup_networked_client();
@@ -1569,23 +1577,27 @@ fn mutation_scheduled_does_not_match_pending_from_other_client_when_id_set() {
 
     // Someone else's broadcast arrives with the same request_id but a
     // different client origin.
-    let outputs = client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id: 0,
-        handle: factory_protocol::ScheduledMutationHandle(99),
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    let outputs = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id: 0,
+            handle: factory_protocol::ScheduledMutationHandle(99),
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                7,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
-    // Must NOT emit MutationAccepted — the pending entry belongs to us,
+    // Must NOT emit SegmentMutationAccepted — the pending entry belongs to us,
     // not to client 7.
     assert!(
         !outputs
             .iter()
-            .any(|o| matches!(o, ClientOutput::MutationAccepted { .. })),
-        "strict origin match should suppress spurious MutationAccepted, got {:?}",
+            .any(|o| matches!(o, ClientOutput::SegmentMutationAccepted { .. })),
+        "strict origin match should suppress spurious SegmentMutationAccepted, got {:?}",
         outputs
     );
     // Our pending entry must still be intact.
@@ -1612,14 +1624,16 @@ fn mutation_rejected_emits_rejected_output() {
         .unwrap()
         .request_id;
 
-    let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
-        request_id,
-        error: MutationErrorKind::SegmentNotAssigned,
-    }));
+    let outputs = client.process(ClientInput::ReceiveSegmentMutationRejected(
+        SegmentMutationRejected {
+            request_id,
+            error: SegmentMutationErrorKind::SegmentNotAssigned,
+        },
+    ));
 
     assert!(outputs.iter().any(|o| matches!(
         o,
-        ClientOutput::MutationRejected { request_id: rid, .. } if *rid == request_id
+        ClientOutput::SegmentMutationRejected { request_id: rid, .. } if *rid == request_id
     )));
     assert_eq!(
         client
@@ -1635,10 +1649,12 @@ fn mutation_rejected_emits_rejected_output() {
 fn mutation_rejected_for_unknown_request_ignored() {
     let (mut client, _segment_id) = setup_networked_client();
 
-    let outputs = client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
-        request_id: 999,
-        error: MutationErrorKind::SegmentNotAssigned,
-    }));
+    let outputs = client.process(ClientInput::ReceiveSegmentMutationRejected(
+        SegmentMutationRejected {
+            request_id: 999,
+            error: SegmentMutationErrorKind::SegmentNotAssigned,
+        },
+    ));
 
     assert!(outputs.is_empty());
 }
@@ -1649,16 +1665,18 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
     let world_id = WorldId(0);
     let handle = ScheduledMutationHandle(77);
 
-    // Seed the client's scheduled queue by receiving a MutationScheduled.
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id: 0,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Server,
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 5,
-    }));
+    // Seed the client's scheduled queue by receiving a SegmentMutationScheduled.
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id: 0,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Server,
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 5,
+        },
+    ));
     assert_eq!(
         client
             .world_mut(world_id)
@@ -1668,7 +1686,7 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
         1
     );
 
-    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle,
         reason: CancellationReason::ServerRequested,
     }));
@@ -1676,12 +1694,12 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
     assert!(
         outputs.iter().any(|o| matches!(
             o,
-            ClientOutput::MutationCancelled {
+            ClientOutput::Cancelled {
                 handle: h,
                 reason: CancellationReason::ServerRequested,
             } if *h == handle
         )),
-        "expected MutationCancelled output, got {:?}",
+        "expected Cancelled output, got {:?}",
         outputs
     );
     assert_eq!(
@@ -1702,7 +1720,7 @@ fn mutation_cancelled_for_unknown_handle_drops_silently() {
     // Explicit cancels (ServerRequested / ClientRequested) for an unknown
     // handle drop silently: the queue entry is gone, so there's nothing
     // for the game layer to tear down.
-    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle: ScheduledMutationHandle(12345),
         reason: CancellationReason::ServerRequested,
     }));
@@ -1723,14 +1741,14 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
     // unknown to the scheduled queue, but the signal is still useful
     // as a desync/debug breadcrumb — so the event surfaces to the game
     // layer regardless of whether the queue still carries the handle.
-    let outputs = client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle: ScheduledMutationHandle(54321),
         reason: CancellationReason::ApplyFailed,
     }));
     assert!(
         outputs.iter().any(|o| matches!(
             o,
-            ClientOutput::MutationCancelled {
+            ClientOutput::Cancelled {
                 handle: h,
                 reason: CancellationReason::ApplyFailed,
             } if h.0 == 54321
@@ -1742,7 +1760,7 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
 
 /// Verifies that a mutation submitted via the server with a 2-tick apply
 /// delay is applied on the second tick and not earlier. Exercises the
-/// server-side `pending_mutations` queue (the `ListenHost` equivalent of
+/// server-side `pending_segment_mutations` queue (the `ListenHost` equivalent of
 /// the old client-side `scheduled_mutations` path).
 #[test]
 fn scheduled_mutation_applied_at_correct_tick() {
@@ -1767,10 +1785,10 @@ fn scheduled_mutation_applied_at_correct_tick() {
     // it will be scheduled for apply_at_tick = current + 2.
     client.server_view().process(ServerInput::ClientMutation {
         client: handle,
-        request: MutationRequest {
+        request: SegmentMutationRequest {
             request_id: 0,
             segment_id,
-            operations: vec![MutationOp::AddStorage {
+            operations: vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, cfg),
             }],
         },
@@ -1787,15 +1805,15 @@ fn scheduled_mutation_applied_at_correct_tick() {
 }
 
 #[test]
-fn mutations_applied_output_forwarded_from_server() {
+fn segment_mutations_applied_output_forwarded_from_server() {
     let (mut client, segment_id) = setup_networked_client();
 
-    let applied = AppliedMutation {
+    let applied = AppliedSegmentMutation {
         request_id: 42,
         handle: ScheduledMutationHandle::new(0, 1),
         segment_id,
         operations: vec![],
-        id_mappings: IdMappings::default(),
+        id_mappings: SegmentIdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
         op_results: vec![],
@@ -1804,20 +1822,20 @@ fn mutations_applied_output_forwarded_from_server() {
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        mutations_applied: vec![applied],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![applied],
+        world_mutations_applied: vec![],
         world_checksums: std::sync::Arc::from([]),
     });
 
     assert!(
         outputs
             .iter()
-            .any(|o| matches!(o, ClientOutput::MutationApplied(a) if a.request_id == 42))
+            .any(|o| matches!(o, ClientOutput::SegmentMutationApplied(a) if a.request_id == 42))
     );
 }
 
 // =============================================================================
-// WorldMutationClient::cancel — Shape 1 (cancel by request_id)
+// WorldMutator::cancel — Shape 1 (cancel by request_id)
 // =============================================================================
 
 #[test]
@@ -1842,7 +1860,7 @@ fn cancel_unknown_request_id_returns_error_and_emits_no_wire() {
 #[test]
 fn cancel_before_scheduled_broadcast_returns_not_yet_scheduled() {
     // Submit a mutation, then attempt to cancel before the server's
-    // `MutationScheduled` broadcast arrives — the client can't know the
+    // `SegmentMutationScheduled` broadcast arrives — the client can't know the
     // handle yet, so cancel returns `NotYetScheduled` and emits no
     // wire envelope.
     let (mut client, segment_id) = setup_networked_client();
@@ -1872,7 +1890,7 @@ fn cancel_before_scheduled_broadcast_returns_not_yet_scheduled() {
 
 #[test]
 fn cancel_known_request_id_emits_wire_envelope() {
-    // Submit a mutation, fake a ReceiveMutationScheduled with a
+    // Submit a mutation, fake a ReceiveSegmentMutationScheduled with a
     // server-allocated handle so the client's scheduled queue and
     // request_to_handle map are populated, then cancel by request_id.
     let (mut client, segment_id) = setup_networked_client();
@@ -1887,15 +1905,19 @@ fn cancel_known_request_id_emits_wire_envelope() {
         .request_id;
 
     let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 1);
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 5,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 5,
+        },
+    ));
 
     let outputs = client
         .world_mut(world_id)
@@ -1916,7 +1938,7 @@ fn cancel_known_request_id_emits_wire_envelope() {
 #[test]
 fn cancel_does_not_optimistically_clear_local_queue() {
     // The local scheduled queue stays populated after cancel — the
-    // server's broadcast `MutationCancelled` is the authoritative
+    // server's broadcast `Cancelled` is the authoritative
     // teardown signal (tested separately).
     let (mut client, segment_id) = setup_networked_client();
     let world_id = WorldId(0);
@@ -1930,15 +1952,19 @@ fn cancel_does_not_optimistically_clear_local_queue() {
         .request_id;
 
     let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 2);
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 5,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 5,
+        },
+    ));
 
     let scheduled_count_before = client
         .world_mut(world_id)
@@ -2074,10 +2100,10 @@ fn pending_constructions_capture_at_submit() {
         .request_segment(
             segment_id,
             vec![
-                MutationOp::AddStorage {
+                SegmentOp::AddStorage {
                     spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
                 },
-                MutationOp::AddFluidNode,
+                SegmentOp::AddFluidNode,
             ],
         )
         .unwrap()
@@ -2111,7 +2137,7 @@ fn pending_constructions_skip_non_add_ops() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::ClearFactoryRecipe {
+            vec![SegmentOp::ClearFactoryRecipe {
                 factory: factory_client::factory_core::world::FactoryIdRef::External {
                     id: FactoryId(0),
                     generation: 0,
@@ -2137,7 +2163,7 @@ fn pending_constructions_handle_bound_on_scheduled_broadcast() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
         )
@@ -2145,15 +2171,19 @@ fn pending_constructions_handle_bound_on_scheduled_broadcast() {
         .request_id;
 
     let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 7);
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
     let entries: Vec<_> = client.services().pending_constructions().iter().collect();
     assert_eq!(entries.len(), 1);
@@ -2171,7 +2201,7 @@ fn pending_constructions_dropped_on_applied_mutation() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
         )
@@ -2180,22 +2210,26 @@ fn pending_constructions_dropped_on_applied_mutation() {
     assert_eq!(client.services().pending_constructions().iter().count(), 1);
 
     let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 11);
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
-    let applied = AppliedMutation {
+    let applied = AppliedSegmentMutation {
         request_id,
         handle,
         segment_id,
         operations: vec![],
-        id_mappings: IdMappings::default(),
+        id_mappings: SegmentIdMappings::default(),
         item_loss: factory_client::factory_core::world::ItemLossReport::default(),
         operation_failures: vec![],
         op_results: vec![],
@@ -2203,8 +2237,8 @@ fn pending_constructions_dropped_on_applied_mutation() {
     client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        mutations_applied: vec![applied],
-        power_topology_applied: vec![],
+        segment_mutations_applied: vec![applied],
+        world_mutations_applied: vec![],
         world_checksums: std::sync::Arc::from([]),
     });
 
@@ -2225,7 +2259,7 @@ fn pending_constructions_dropped_on_mutation_rejected() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
         )
@@ -2233,10 +2267,12 @@ fn pending_constructions_dropped_on_mutation_rejected() {
         .request_id;
     assert_eq!(client.services().pending_constructions().iter().count(), 1);
 
-    client.process(ClientInput::ReceiveMutationRejected(MutationRejected {
-        request_id,
-        error: MutationErrorKind::SegmentNotAssigned,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationRejected(
+        SegmentMutationRejected {
+            request_id,
+            error: SegmentMutationErrorKind::SegmentNotAssigned,
+        },
+    ));
 
     assert!(
         client.services().pending_constructions().is_empty(),
@@ -2255,7 +2291,7 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
         .mutations()
         .request_segment(
             segment_id,
-            vec![MutationOp::AddStorage {
+            vec![SegmentOp::AddStorage {
                 spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
             }],
         )
@@ -2263,17 +2299,21 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
         .request_id;
 
     let handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 13);
-    client.process(ClientInput::ReceiveMutationScheduled(MutationScheduled {
-        request_id,
-        handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(0)),
-        segment_id,
-        operations: vec![],
-        accepted_at_tick: 0,
-        apply_at_tick: 2,
-    }));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id,
+            handle,
+            origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(
+                0,
+            )),
+            segment_id,
+            operations: vec![],
+            accepted_at_tick: 0,
+            apply_at_tick: 2,
+        },
+    ));
 
-    client.process(ClientInput::ReceiveMutationCancelled(MutationCancelled {
+    client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle,
         reason: CancellationReason::ClientRequested,
     }));
@@ -2297,23 +2337,23 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 
     let my_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 23);
     let other_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 24);
-    let my_scheduled = MutationScheduled {
+    let my_scheduled = SegmentMutationScheduled {
         request_id: 100,
         handle: my_handle,
         origin: factory_protocol::ScheduledMutationOrigin::Client(my_id),
         segment_id,
-        operations: vec![MutationOp::AddStorage {
+        operations: vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
         }],
         accepted_at_tick: 0,
         apply_at_tick: 5,
     };
-    let other_scheduled = MutationScheduled {
+    let other_scheduled = SegmentMutationScheduled {
         request_id: 101,
         handle: other_handle,
         origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
         segment_id,
-        operations: vec![MutationOp::AddStorage {
+        operations: vec![SegmentOp::AddStorage {
             spec: StorageSpec::new(300, SlotLimitConfigId::NONE),
         }],
         accepted_at_tick: 0,
@@ -2322,8 +2362,8 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 
     client.process(ClientInput::ReceiveUniverseSnapshot {
         snapshot: Box::new(snapshot),
-        pending_mutations: vec![my_scheduled, other_scheduled],
-        pending_power_topology: vec![],
+        pending_segment_mutations: vec![my_scheduled, other_scheduled],
+        pending_world_mutations: vec![],
         handle_id_mappings: vec![],
     });
 

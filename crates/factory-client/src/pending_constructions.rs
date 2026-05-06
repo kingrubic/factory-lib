@@ -1,6 +1,6 @@
 //! Queryable view of in-flight construction operations.
 //!
-//! Captures `MutationOp::Add*` ops at submit time so the local client
+//! Captures `SegmentOp::Add*` ops at submit time so the local client
 //! can render placeholders for entities that haven't yet been
 //! authoritatively created. The registry is purely a query interface:
 //! the embedder reads [`PendingConstructions::iter`] each frame and
@@ -9,23 +9,23 @@
 //!
 //! # Lifecycle
 //!
-//! 1. **Submit** — `WorldMutationClient::request_segment` walks the
+//! 1. **Submit** — `WorldMutator::request_segment` walks the
 //!    submitted ops; each `Add*` produces a [`PendingConstruction`]
 //!    pushed via [`PendingConstructions::push`]. Captured at submit
-//!    time (not on `MutationScheduled` broadcast) so the placeholder
+//!    time (not on `SegmentMutationScheduled` broadcast) so the placeholder
 //!    appears instantly instead of after the ~1 RTT to the server and
 //!    back. `handle` is `None` until the broadcast lands.
-//! 2. **Schedule** — `MutationScheduled` broadcast carries the server-
+//! 2. **Schedule** — `SegmentMutationScheduled` broadcast carries the server-
 //!    allocated [`ScheduledMutationHandle`].
 //!    [`PendingConstructions::rebind_to_handle`] populates `handle` on
 //!    every entry sharing the broadcast's `request_id`.
-//! 3. **Apply** — `AppliedMutation` (whether the op succeeded or its
+//! 3. **Apply** — `AppliedSegmentMutation` (whether the op succeeded or its
 //!    apply failed) means the construction lifecycle is over. Drop
 //!    the entry. The real entity, on success, is in the cache;
 //!    embedder rendering picks it up automatically.
 //! 4. **Reject / cancel** — drop the entry.
 //! 5. **Snapshot rehydration** — clear and repopulate from the
-//!    snapshot's `pending_mutations` filtered to the originator's
+//!    snapshot's `pending_segment_mutations` filtered to the originator's
 //!    own scheduled mutations, so a mid-construction reconnect still
 //!    renders correctly.
 //!
@@ -37,11 +37,11 @@
 //! [`crate::ClientOutput`] stream, which is already edge-triggered
 //! at the **batch grain** that matches the registry's lifecycle:
 //!
-//! - [`crate::ClientOutput::MutationApplied`] →
+//! - [`crate::ClientOutput::SegmentMutationApplied`] →
 //!   drop every entry where `key.request_id == applied.request_id`.
-//! - [`crate::ClientOutput::MutationRejected { request_id, .. }`] →
+//! - [`crate::ClientOutput::SegmentMutationRejected { request_id, .. }`] →
 //!   same key.
-//! - [`crate::ClientOutput::MutationCancelled { handle, .. }`] →
+//! - [`crate::ClientOutput::Cancelled { handle, .. }`] →
 //!   drop every entry whose `handle` field matches.
 //! - [`crate::ClientOutput::Ready`] following a
 //!   [`crate::ClientOutput::RequestResync`] → wipe everything.
@@ -91,12 +91,12 @@ use factory_core::world::{
     FactorySpec, FluidNodeIdRef, PendingEdgeSpec, RouterSpec, StationSpec, StorageSpec,
 };
 use factory_protocol::ScheduledMutationHandle;
-use factory_protocol::mutation::MutationOp;
+use factory_protocol::mutation::SegmentOp;
 use factory_types::{FluidRate, FluidVolume, SegmentId};
 
 use crate::overlay::RequestKey;
 
-/// Owned spec data for an in-flight `MutationOp::Add*`. Captured at
+/// Owned spec data for an in-flight `SegmentOp::Add*`. Captured at
 /// submit time so the embedder can render the placeholder without
 /// maintaining a parallel "what did I just submit" cache.
 #[derive(Debug, Clone)]
@@ -136,19 +136,19 @@ impl ConstructionSpec {
 
     /// Build a spec from a wire op. Returns `None` for non-`Add*`
     /// variants — callers filter the batch by matching on the result.
-    pub fn from_op(op: &MutationOp) -> Option<Self> {
+    pub fn from_op(op: &SegmentOp) -> Option<Self> {
         match op {
-            MutationOp::AddFactory { spec } => Some(Self::Factory(spec.clone())),
-            MutationOp::AddStorage { spec } => Some(Self::Storage(spec.clone())),
-            MutationOp::AddRouter { spec } => Some(Self::Router(spec.clone())),
-            MutationOp::AddStation { spec } => Some(Self::Station(spec.clone())),
-            MutationOp::AddEdge { spec } => Some(Self::Belt(spec.clone())),
-            MutationOp::AddFluidNode => Some(Self::FluidNode),
-            MutationOp::AddTank { node, capacity } => Some(Self::Tank {
+            SegmentOp::AddFactory { spec } => Some(Self::Factory(spec.clone())),
+            SegmentOp::AddStorage { spec } => Some(Self::Storage(spec.clone())),
+            SegmentOp::AddRouter { spec } => Some(Self::Router(spec.clone())),
+            SegmentOp::AddStation { spec } => Some(Self::Station(spec.clone())),
+            SegmentOp::AddEdge { spec } => Some(Self::Belt(spec.clone())),
+            SegmentOp::AddFluidNode => Some(Self::FluidNode),
+            SegmentOp::AddTank { node, capacity } => Some(Self::Tank {
                 node: *node,
                 capacity: *capacity,
             }),
-            MutationOp::AddPassiveFluidSource { rate } => {
+            SegmentOp::AddPassiveFluidSource { rate } => {
                 Some(Self::PassiveFluidSource { rate: *rate })
             }
             _ => None,
@@ -162,7 +162,7 @@ impl ConstructionSpec {
 pub struct PendingConstruction {
     /// Composite identity. `request_id` is the local client's
     /// per-submission counter; `op_index` is the position within the
-    /// submission's `Vec<MutationOp>`.
+    /// submission's `Vec<SegmentOp>`.
     pub key: RequestKey,
     /// Segment the op targets — copied from the request. Useful for
     /// per-segment filtering by the embedder.
@@ -171,7 +171,7 @@ pub struct PendingConstruction {
     /// so the registry stays valid after the wire request leaves.
     pub spec: ConstructionSpec,
     /// Server-allocated handle once the corresponding
-    /// `MutationScheduled` broadcast lands. `None` during the
+    /// `SegmentMutationScheduled` broadcast lands. `None` during the
     /// submit → broadcast window (~1 RTT).
     pub handle: Option<ScheduledMutationHandle>,
 }
@@ -281,7 +281,7 @@ impl PendingConstructions {
     }
 
     /// Drop every entry whose handle matches `handle`. Used by the
-    /// `MutationCancelled` lifecycle path, which keys by the server-
+    /// `Cancelled` lifecycle path, which keys by the server-
     /// allocated handle. O(n) scan — acceptable for the typical
     /// in-flight count (1-10).
     pub fn drop_by_handle(&mut self, handle: ScheduledMutationHandle) -> Vec<PendingConstruction> {
@@ -305,7 +305,7 @@ impl PendingConstructions {
     }
 
     /// Drop every entry. Used by the snapshot rehydration path before
-    /// repopulating from the snapshot's `pending_mutations`.
+    /// repopulating from the snapshot's `pending_segment_mutations`.
     pub fn clear(&mut self) {
         if !self.entries.is_empty() {
             tracing::trace!(count = self.entries.len(), "PendingConstructions::clear",);
@@ -385,7 +385,7 @@ mod tests {
 
     #[test]
     fn from_op_filters_non_add_variants() {
-        let recipe_op = MutationOp::ClearFactoryRecipe {
+        let recipe_op = SegmentOp::ClearFactoryRecipe {
             factory: factory_core::world::FactoryIdRef::External {
                 id: factory_types::FactoryId(0),
                 generation: 0,
@@ -393,7 +393,7 @@ mod tests {
         };
         assert!(ConstructionSpec::from_op(&recipe_op).is_none());
 
-        let add_op = MutationOp::AddStorage {
+        let add_op = SegmentOp::AddStorage {
             spec: StorageSpec::new(100, SlotLimitConfigId::NONE),
         };
         assert!(matches!(

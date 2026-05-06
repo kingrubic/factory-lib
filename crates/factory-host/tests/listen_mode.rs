@@ -14,9 +14,9 @@ use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
 use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords, WorldId};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
-use factory_protocol::mutation::{MutationOp, MutationRequest};
+use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_protocol::power_topology::{
-    PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, PowerTopologyRequest,
+    PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, WorldMutationRequest,
 };
 
 fn empty_segment() -> Segment {
@@ -56,32 +56,33 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     // the authoritative server pipeline under the reserved local-client
     // handle, scheduled at `apply_at_tick = current + 1` (the default
     // delay).
-    let request = MutationRequest {
+    let request = SegmentMutationRequest {
         request_id: 1,
         segment_id,
-        operations: vec![MutationOp::AddFactory {
+        operations: vec![SegmentOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
     };
     let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
-    // One tick does it all: the server accepts (MutationAccepted from
-    // `BroadcastMutationScheduled`), schedules for `current + delay = 1`,
+    // One tick does it all: the server accepts (SegmentMutationAccepted from
+    // `BroadcastSegmentMutationScheduled`), schedules for `current + delay = 1`,
     // then `execute_tick_impl` drains pending at `apply_tick = current + 1
-    // = 1` and applies it inside the same tick call (MutationApplied from
+    // = 1` and applies it inside the same tick call (SegmentMutationApplied from
     // `SendTick`).
     assert!(
-        events
-            .iter()
-            .any(|e| matches!(e, LocalClientEvent::MutationAccepted { request_id: 1, .. })),
-        "expected MutationAccepted{{request_id=1}} event, got {events:?}"
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationAccepted { request_id: 1, .. }
+        )),
+        "expected SegmentMutationAccepted{{request_id=1}} event, got {events:?}"
     );
     assert!(
         events.iter().any(|e| matches!(
             e,
-            LocalClientEvent::MutationApplied(a) if a.request_id == 1
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 1
         )),
-        "expected MutationApplied event with request_id=1, got {events:?}"
+        "expected SegmentMutationApplied event with request_id=1, got {events:?}"
     );
     assert!(
         events
@@ -122,10 +123,10 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Submit one add-factory mutation up front.
-    let request = MutationRequest {
+    let request = SegmentMutationRequest {
         request_id: 1,
         segment_id,
-        operations: vec![MutationOp::AddFactory {
+        operations: vec![SegmentOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
         }],
     };
@@ -136,10 +137,10 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     // the run.
     for tick in 1..100u32 {
         let inputs = if tick.is_multiple_of(25) {
-            vec![LocalClientRequest::Mutation(MutationRequest {
+            vec![LocalClientRequest::Mutation(SegmentMutationRequest {
                 request_id: tick as u64 + 10,
                 segment_id,
-                operations: vec![MutationOp::AddFactory {
+                operations: vec![SegmentOp::AddFactory {
                     spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
                 }],
             })]
@@ -163,11 +164,11 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
     assert_eq!(listen.current_tick(), 100);
 }
 
-/// Server-origin schedule → tick → MutationApplied round-trip via
+/// Server-origin schedule → tick → SegmentMutationApplied round-trip via
 /// `ServerSubsystem::schedule_server_mutation`. Confirms:
 /// (a) `schedule_server_mutation` with a delay of 2 lands `apply_at_tick = current + 2`
-/// (b) the local client sees no `MutationAccepted` (server-origin has no originator)
-/// (c) `tick()` at apply_at_tick fires `MutationApplied` via the normal path
+/// (b) the local client sees no `SegmentMutationAccepted` (server-origin has no originator)
+/// (c) `tick()` at apply_at_tick fires `SegmentMutationApplied` via the normal path
 /// (d) factory count reflects the mutation in the shared universe
 #[test]
 fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
@@ -182,21 +183,21 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
         .schedule_server_mutation(
             WorldId(0),
             segment_id,
-            vec![MutationOp::AddFactory {
+            vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
             2,
         )
         .unwrap();
 
-    // Server-origin schedule emits no MutationAccepted at the listen-host
+    // Server-origin schedule emits no SegmentMutationAccepted at the listen-host
     // boundary — the caller already has the handle.
     assert_eq!(handle.0, 0);
     assert!(
         !schedule_events
             .iter()
-            .any(|e| matches!(e, LocalClientEvent::MutationAccepted { .. })),
-        "server-origin schedule must not emit MutationAccepted, got {schedule_events:?}"
+            .any(|e| matches!(e, LocalClientEvent::SegmentMutationAccepted { .. })),
+        "server-origin schedule must not emit SegmentMutationAccepted, got {schedule_events:?}"
     );
 
     // Tick once at `start`: effective_floor=2 → apply_at_tick=start+2. Drain at
@@ -205,7 +206,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
     assert!(
         !events1
             .iter()
-            .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+            .any(|e| matches!(e, LocalClientEvent::SegmentMutationApplied(_))),
         "mutation must not apply at tick {}, got {events1:?}",
         listen.current_tick()
     );
@@ -217,12 +218,12 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
     }
 
     // Tick 2: `apply_pending_mutations_impl` drains at current+1 = start+2,
-    // applies, fires MutationApplied.
+    // applies, fires SegmentMutationApplied.
     let events2 = listen.tick(vec![]);
     assert!(
         events2
             .iter()
-            .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+            .any(|e| matches!(e, LocalClientEvent::SegmentMutationApplied(_))),
         "mutation must apply at tick {}, got {events2:?}",
         listen.current_tick()
     );
@@ -237,8 +238,8 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
 }
 
 /// Server-origin schedule then cancel before apply: the pending entry is
-/// removed from the server queue, a `MutationCancelled` event fires, and
-/// ticking past the original `apply_at_tick` does NOT emit `MutationApplied`.
+/// removed from the server queue, a `Cancelled` event fires, and
+/// ticking past the original `apply_at_tick` does NOT emit `SegmentMutationApplied`.
 #[test]
 fn listen_mode_cancel_scheduled_prevents_apply() {
     let mut listen = ListenHost::new();
@@ -251,7 +252,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
         .schedule_server_mutation(
             WorldId(0),
             segment_id,
-            vec![MutationOp::AddFactory {
+            vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
             3,
@@ -263,9 +264,9 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
     assert!(
         cancel_events.iter().any(|e| matches!(
             e,
-            LocalClientEvent::MutationCancelled { handle: h, .. } if *h == handle
+            LocalClientEvent::Cancelled { handle: h, .. } if *h == handle
         )),
-        "expected MutationCancelled event, got {cancel_events:?}"
+        "expected Cancelled event, got {cancel_events:?}"
     );
 
     // Tick past the original apply window — nothing applies.
@@ -274,7 +275,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
         assert!(
             !events
                 .iter()
-                .any(|e| matches!(e, LocalClientEvent::MutationApplied(_))),
+                .any(|e| matches!(e, LocalClientEvent::SegmentMutationApplied(_))),
             "cancelled mutation must not apply, got {events:?}"
         );
     }
@@ -310,9 +311,9 @@ fn listen_mode_local_client_stays_live_across_long_run() {
     );
 }
 
-/// Regression: `MutationApplied` events must flow through
+/// Regression: `SegmentMutationApplied` events must flow through
 /// `ListenHost::tick`. The server's per-client `SendTick` payload is
-/// translated into `LocalClientEvent::MutationApplied`, so callers
+/// translated into `LocalClientEvent::SegmentMutationApplied`, so callers
 /// observe applied mutations without cache spelunking.
 #[test]
 fn listen_mode_mutation_applied_event_observed() {
@@ -321,25 +322,25 @@ fn listen_mode_mutation_applied_event_observed() {
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
     // Submit three mutations on successive ticks. Each should produce
-    // exactly one `MutationAccepted` (on submission) and one
-    // `MutationApplied` (on the tick after).
+    // exactly one `SegmentMutationAccepted` (on submission) and one
+    // `SegmentMutationApplied` (on the tick after).
     let mut accepted_ids = Vec::new();
     let mut applied_ids = Vec::new();
 
     for request_id in [1u64, 2, 3] {
-        let events = listen.tick(vec![LocalClientRequest::Mutation(MutationRequest {
+        let events = listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
             request_id,
             segment_id,
-            operations: vec![MutationOp::AddFactory {
+            operations: vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
         })]);
         for e in &events {
             match e {
-                LocalClientEvent::MutationAccepted { request_id, .. } => {
+                LocalClientEvent::SegmentMutationAccepted { request_id, .. } => {
                     accepted_ids.push(*request_id);
                 }
-                LocalClientEvent::MutationApplied(a) => {
+                LocalClientEvent::SegmentMutationApplied(a) => {
                     applied_ids.push(a.request_id);
                 }
                 _ => {}
@@ -349,7 +350,7 @@ fn listen_mode_mutation_applied_event_observed() {
     // Drain one more tick so the last-submitted mutation lands.
     let final_events = listen.tick(vec![]);
     for e in &final_events {
-        if let LocalClientEvent::MutationApplied(a) = e {
+        if let LocalClientEvent::SegmentMutationApplied(a) = e {
             applied_ids.push(a.request_id);
         }
     }
@@ -358,9 +359,9 @@ fn listen_mode_mutation_applied_event_observed() {
     assert_eq!(applied_ids, vec![1, 2, 3]);
 }
 
-/// Smoke test for `PowerTopologyRequest` end-to-end:
+/// Smoke test for `WorldMutationRequest` end-to-end:
 /// add two power nodes via pending-in-batch refs, connect them in the
-/// same request, and verify the resulting `AppliedPowerTopology`
+/// same request, and verify the resulting `AppliedWorldMutation`
 /// carries id mappings for both nodes and no op failures.
 #[test]
 fn power_topology_request_add_add_connect_applied() {
@@ -370,10 +371,10 @@ fn power_topology_request_add_add_connect_applied() {
     // themselves are world-scoped and don't require segment placement.
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
-    let request = PowerTopologyRequest {
+    let request = WorldMutationRequest {
         request_id: 1,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::ConnectPowerNodes {
@@ -392,18 +393,18 @@ fn power_topology_request_add_add_connect_applied() {
     assert!(
         events.iter().any(|e| matches!(
             e,
-            LocalClientEvent::PowerTopologyAccepted { request_id: 1, .. }
+            LocalClientEvent::WorldMutationAccepted { request_id: 1, .. }
         )),
-        "expected PowerTopologyAccepted, got {events:?}"
+        "expected WorldMutationAccepted, got {events:?}"
     );
 
     let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
-        .expect("expected PowerTopologyApplied for request_id=1");
+        .expect("expected WorldMutationApplied for request_id=1");
 
     assert_eq!(
         applied.id_mappings.power_nodes.len(),
@@ -420,7 +421,7 @@ fn power_topology_request_add_add_connect_applied() {
 
 /// A `ConnectPowerNodes` op whose two endpoints live in different worlds
 /// fails at apply time. Best-effort: the op surfaces as a per-op
-/// failure in `AppliedPowerTopology::op_failures` rather than rejecting
+/// failure in `AppliedWorldMutation::op_failures` rather than rejecting
 /// the whole request. Clients that want all-or-nothing should use the
 /// client-side validator before submitting (see
 /// `client_side_validator_rejects_cross_world_pre_submission`).
@@ -439,10 +440,10 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
     let node_b = listen.add_power_node(world_b);
 
     // Cross-world connect targeted at world A (ref b belongs to world B).
-    let request = PowerTopologyRequest {
+    let request = WorldMutationRequest {
         request_id: 1,
         world_id: world_a,
-        ops: vec![PowerTopologyOp::ConnectPowerNodes {
+        ops: factory_protocol::world_ops![PowerTopologyOp::ConnectPowerNodes {
             a: PowerNodeIdRef::External {
                 node: node_a,
                 generation: 0,
@@ -459,24 +460,24 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
     let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
-        .expect("expected PowerTopologyApplied for request_id=1");
+        .expect("expected WorldMutationApplied for request_id=1");
 
     assert_eq!(applied.op_failures.len(), 1);
     let (op_index, _kind) = &applied.op_failures[0];
     assert_eq!(*op_index, 0);
 }
 
-/// `WorldMutationClient::request_power_topology` runs the validator
+/// `WorldMutator::request_power_topology` runs the validator
 /// locally. A cross-world ref is caught before any wire output is
-/// emitted — no `SendPowerTopologyRequest`, no `pending_count`
+/// emitted — no `SendWorldMutationRequest`, no `pending_count`
 /// increment.
 #[test]
 fn client_side_validator_rejects_cross_world_pre_submission() {
     use factory_client::{NetworkedClient, WorldMutationError};
-    use factory_protocol::power_topology::PowerTopologyErrorKind;
+    use factory_protocol::power_topology::WorldMutationErrorKind;
 
     let mut client = NetworkedClient::new_standalone();
     let world_a = WorldId(0);
@@ -519,7 +520,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
         Err(WorldMutationError::InvalidPowerTopology {
             op_index,
             kind:
-                PowerTopologyErrorKind::CrossWorld {
+                WorldMutationErrorKind::CrossWorld {
                     ref_world,
                     request_world,
                     ..
@@ -547,7 +548,7 @@ fn client_side_validator_rejects_cross_world_pre_submission() {
 
 /// Connect two power nodes, then disconnect them in a second request.
 /// Verifies the disconnect op is applied and the network splits — both
-/// applies produce an `AppliedPowerTopology` with zero op failures.
+/// applies produce an `AppliedWorldMutation` with zero op failures.
 #[test]
 fn power_topology_disconnect_roundtrip_splits_network() {
     let mut listen = ListenHost::new();
@@ -555,10 +556,10 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
     // Setup: two nodes in one world, connect them via a single wire request.
-    let connect_req = PowerTopologyRequest {
+    let connect_req = WorldMutationRequest {
         request_id: 1,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::ConnectPowerNodes {
@@ -571,7 +572,7 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     let connect_applied = connect_events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
         .expect("connect applied");
@@ -596,10 +597,10 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     };
 
     // Now disconnect via a second wire request.
-    let disconnect_req = PowerTopologyRequest {
+    let disconnect_req = WorldMutationRequest {
         request_id: 2,
         world_id,
-        ops: vec![PowerTopologyOp::DisconnectPowerNodes {
+        ops: factory_protocol::world_ops![PowerTopologyOp::DisconnectPowerNodes {
             a: PowerNodeIdRef::External {
                 node: node_0,
                 generation: 0,
@@ -614,7 +615,7 @@ fn power_topology_disconnect_roundtrip_splits_network() {
     let disc_applied = disc_events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 2 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2 => Some(a),
             _ => None,
         })
         .expect("disconnect applied");
@@ -658,10 +659,10 @@ fn power_topology_creation_chain_attaches_generator() {
     // Pre-existing node via the synchronous fixture path.
     let node = listen.add_power_node(world_id);
 
-    let request = PowerTopologyRequest {
+    let request = WorldMutationRequest {
         request_id: 1,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             PowerTopologyOp::AddPassiveGenerator {
                 output_per_tick: 1000,
             },
@@ -679,10 +680,10 @@ fn power_topology_creation_chain_attaches_generator() {
     let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
-        .expect("expected PowerTopologyApplied for request_id=1");
+        .expect("expected WorldMutationApplied for request_id=1");
 
     assert_eq!(
         applied.id_mappings.passive_generators.len(),
@@ -725,10 +726,10 @@ fn power_topology_best_effort_partial_success() {
     let world_id = WorldId(0);
     let _segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
 
-    let request = PowerTopologyRequest {
+    let request = WorldMutationRequest {
         request_id: 1,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             // 0: succeeds — allocates a new power node.
             PowerTopologyOp::AddPowerNode,
             // 1: fails — consumer was never attached (AddPassiveConsumer does
@@ -743,17 +744,17 @@ fn power_topology_best_effort_partial_success() {
     let setup_applied = setup_events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 1 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1 => Some(a),
             _ => None,
         })
         .expect("setup applied");
     assert!(setup_applied.op_failures.is_empty());
     let (_, consumer_id, _) = setup_applied.id_mappings.passive_consumers[0];
 
-    let partial = PowerTopologyRequest {
+    let partial = WorldMutationRequest {
         request_id: 2,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             // 0: succeeds — fresh node allocation.
             PowerTopologyOp::AddPowerNode,
             // 1: fails — consumer is not currently attached to any node.
@@ -772,7 +773,7 @@ fn power_topology_best_effort_partial_success() {
     let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 2 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2 => Some(a),
             _ => None,
         })
         .expect("best-effort applied");
@@ -790,7 +791,7 @@ fn power_topology_best_effort_partial_success() {
     let (op_index, kind) = &applied.op_failures[0];
     assert_eq!(*op_index, 1);
     match kind {
-        factory_protocol::power_topology::PowerTopologyErrorKind::ApplyFailed {
+        factory_protocol::power_topology::WorldMutationErrorKind::ApplyFailed {
             reason, ..
         } => assert!(
             reason.contains("NotAttached"),
@@ -801,10 +802,10 @@ fn power_topology_best_effort_partial_success() {
     }
 }
 
-/// Observed-factory cache sync: after a `PowerTopologyRequest` that
+/// Observed-factory cache sync: after a `WorldMutationRequest` that
 /// attaches a power-consuming factory to a generator-backed node, the
 /// client's `factory_cache` for that factory must reflect the post-apply
-/// satisfaction. `AppliedPowerTopology::affected_factories` is populated
+/// satisfaction. `AppliedWorldMutation::affected_factories` is populated
 /// by the apply executor for each attach/detach/connect/disconnect op;
 /// the listen-host path relies on the segment's power orchestrator to
 /// flag `satisfaction_changed_bitmap` so `post_tick_sync` syncs the
@@ -823,10 +824,10 @@ fn power_topology_attach_syncs_observed_factory_cache() {
         .set_observed_factories(segment_id, &[FactoryId::new(0)]);
 
     // Tick 1: create a power-consuming factory via the wire.
-    let add_factory = MutationRequest {
+    let add_factory = SegmentMutationRequest {
         request_id: 10,
         segment_id,
-        operations: vec![MutationOp::AddFactory {
+        operations: vec![SegmentOp::AddFactory {
             spec: FactorySpec::without_recipe(PowerRole::Consumer { power: 1000 }, 0, 0, cfg),
         }],
     };
@@ -836,10 +837,10 @@ fn power_topology_attach_syncs_observed_factory_cache() {
 
     // Tick 2: single power-topology request — add node, add generator,
     // attach generator to node, attach factory to node.
-    let attach_req = PowerTopologyRequest {
+    let attach_req = WorldMutationRequest {
         request_id: 11,
         world_id,
-        ops: vec![
+        ops: factory_protocol::world_ops![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPassiveGenerator {
                 output_per_tick: 1000,
@@ -858,7 +859,7 @@ fn power_topology_attach_syncs_observed_factory_cache() {
     let applied = events
         .iter()
         .find_map(|e| match e {
-            LocalClientEvent::PowerTopologyApplied(a) if a.request_id == 11 => Some(a),
+            LocalClientEvent::WorldMutationApplied(a) if a.request_id == 11 => Some(a),
             _ => None,
         })
         .expect("attach applied");

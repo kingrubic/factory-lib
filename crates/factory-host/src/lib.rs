@@ -41,7 +41,7 @@
 //! remote client's would.
 //!
 //! `ClientInput` is NOT reused here: its variants (`ReceiveWelcome`,
-//! `LoadSegment`, `ReceiveTick`, `ReceiveMutationScheduled`,
+//! `LoadSegment`, `ReceiveTick`, `ReceiveSegmentMutationScheduled`,
 //! `ReceiveUniverseSnapshot`, `Disconnected`) are all "the server sent me
 //! something", which is meaningless in a single-process loopback. A
 //! `ClientInput::ReceiveTick` hypothetically routed through listen-host
@@ -64,7 +64,7 @@
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 //! for event in events {
 //!     match event {
-//!         LocalClientEvent::MutationApplied(applied) => { /* rebind pending IDs */ }
+//!         LocalClientEvent::SegmentMutationApplied(applied) => { /* rebind pending IDs */ }
 //!         LocalClientEvent::TickCompleted { tick } => { /* render */ }
 //!         _ => {}
 //!     }
@@ -87,9 +87,11 @@ use factory_client::factory_core::world::mutation::{
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe};
 use factory_client::{ClientView, ClientWorldMut, EntityCache, LocalBeltCache, NetworkedClient};
-use factory_protocol::mutation::{AppliedMutation, MutationErrorKind, MutationRequest};
+use factory_protocol::mutation::{
+    AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRequest,
+};
 use factory_protocol::power_topology::{
-    AppliedPowerTopology, PowerTopologyErrorKind, PowerTopologyRequest,
+    AppliedWorldMutation, WorldMutationErrorKind, WorldMutationRequest,
 };
 use factory_protocol::{CancellationReason, ScheduledMutationHandle};
 use factory_server::{
@@ -115,7 +117,7 @@ use std::sync::{Arc, Mutex};
 /// gameplay.
 ///
 /// `ClientInput` (which includes `ReceiveWelcome`, `LoadSegment`,
-/// `ReceiveTick`, `ReceiveMutationScheduled`, `ReceiveUniverseSnapshot`,
+/// `ReceiveTick`, `ReceiveSegmentMutationScheduled`, `ReceiveUniverseSnapshot`,
 /// `Disconnected`) is deliberately NOT reused here: those variants are
 /// all "the server sent me something," which is meaningless in a
 /// single-process loopback where the server's output feeds directly
@@ -125,11 +127,11 @@ use std::sync::{Arc, Mutex};
 pub enum LocalClientRequest {
     /// Request a gameplay mutation. Routed through
     /// `ServerView::process(ServerInput::ClientMutation)` — the same
-    /// pipeline a networked client's `MutationRequest` would take.
-    Mutation(MutationRequest),
+    /// pipeline a networked client's `SegmentMutationRequest` would take.
+    Mutation(SegmentMutationRequest),
     /// Request a world-scoped power-topology mutation. Routed through
     /// `ServerView::process(ServerInput::ClientPowerTopology)`.
-    PowerTopology(PowerTopologyRequest),
+    PowerTopology(WorldMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
     /// variant is exercised only by tests, but it exists so the
@@ -144,7 +146,7 @@ pub enum LocalClientRequest {
 /// Per-tick event observable by the game layer running the listen-host.
 /// This is the boundary analog of a networked client's `ClientOutput`,
 /// trimmed to variants that make sense in a single-process deployment.
-/// Wire-only events (`SendTickAck`, `SendMutationRequest`, `Ready`) are
+/// Wire-only events (`SendTickAck`, `SendSegmentMutationRequest`, `Ready`) are
 /// omitted — the loopback satisfies those internally.
 #[derive(Debug, Clone)]
 pub enum LocalClientEvent {
@@ -153,57 +155,57 @@ pub enum LocalClientEvent {
     TickCompleted { tick: Ticks },
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::Mutation`] and scheduled it for
-    /// `apply_at_tick`. Matches networked `ClientOutput::MutationAccepted`.
+    /// `apply_at_tick`. Matches networked `ClientOutput::SegmentMutationAccepted`.
     /// Carries the server-allocated `handle` so the embedded client's
     /// overlay can bind it on accept (closes the listen-host
     /// cancel-before-apply gap that the prior thinner shape opened).
-    MutationAccepted {
+    SegmentMutationAccepted {
         request_id: u64,
         apply_at_tick: Ticks,
         handle: ScheduledMutationHandle,
     },
     /// The server rejected a previously-submitted
     /// [`LocalClientRequest::Mutation`].
-    MutationRejected {
+    SegmentMutationRejected {
         request_id: u64,
-        error: MutationErrorKind,
+        error: SegmentMutationErrorKind,
     },
     /// The server applied a mutation at this tick. Carries the full
-    /// [`AppliedMutation`] (request id + id mappings + item loss), so
+    /// [`AppliedSegmentMutation`] (request id + id mappings + item loss), so
     /// callers can rebind pending-ID references without spelunking
     /// through the client cache.
-    MutationApplied(Box<AppliedMutation>),
+    SegmentMutationApplied(Box<AppliedSegmentMutation>),
     /// The server accepted a previously-submitted
     /// [`LocalClientRequest::PowerTopology`] and scheduled it for
-    /// `apply_at_tick`. Mirrors `MutationAccepted` for the power-topology
+    /// `apply_at_tick`. Mirrors `SegmentMutationAccepted` for the power-topology
     /// wire family. Carries the server-allocated `handle` for symmetry
     /// (the overlay does not currently track power-topology ops, but
     /// future-proofing the surface keeps the two `*Accepted` shapes
     /// aligned).
-    PowerTopologyAccepted {
+    WorldMutationAccepted {
         request_id: u64,
         apply_at_tick: Ticks,
         handle: ScheduledMutationHandle,
     },
     /// The server rejected a previously-submitted
     /// [`LocalClientRequest::PowerTopology`].
-    PowerTopologyRejected {
+    WorldMutationRejected {
         request_id: u64,
-        error: PowerTopologyErrorKind,
+        error: WorldMutationErrorKind,
     },
     /// The server applied a power-topology request at this tick.
-    PowerTopologyApplied(Box<AppliedPowerTopology>),
+    WorldMutationApplied(Box<AppliedWorldMutation>),
     /// A scheduled mutation or power-topology request (either submitted
     /// by the local client or injected server-origin) was cancelled
     /// before its `apply_at_tick`. Fires on every client — originators
     /// tear down any locally-shown ghost; non-originators roll back any
     /// pre-apply animation.
-    MutationCancelled {
+    Cancelled {
         handle: ScheduledMutationHandle,
         reason: CancellationReason,
     },
     /// A render-overlay-tracked op's predicted result didn't match
-    /// the authoritative `OpResult` from `AppliedMutation.op_results`.
+    /// the authoritative `OpResult` from `AppliedSegmentMutation.op_results`.
     /// Mirrors networked `ClientOutput::PendingResultMismatch`. UI
     /// should rebase optimistic display.
     PendingResultMismatch {
@@ -213,7 +215,7 @@ pub enum LocalClientEvent {
         authoritative: factory_protocol::mutation::OpResult,
     },
     /// A render-overlay-tracked op had a corresponding entry in
-    /// `AppliedMutation.operation_failures`. Mirrors networked
+    /// `AppliedSegmentMutation.operation_failures`. Mirrors networked
     /// `ClientOutput::PendingOpFailedAtApply`.
     PendingOpFailedAtApply {
         request_id: u64,
@@ -270,7 +272,7 @@ impl ListenHost {
         server.register_listen_host_local_client(client.universe().current_tick());
         // Listen-host sessions always have exactly one local client;
         // setting its id up front lets the client's broadcast-handler
-        // strictly match origin when a `MutationScheduled` echoes back
+        // strictly match origin when a `SegmentMutationScheduled` echoes back
         // (see `NetworkedClient::set_client_id`).
         client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
         Self { client, server }
@@ -385,9 +387,9 @@ impl ListenHost {
     //
     // The returned events are what the local client sees from the
     // primitive's broadcast — for server-origin schedules this is empty
-    // (see the translator: server-origin `BroadcastMutationScheduled`
-    // emits no `MutationAccepted`), so the caller typically ignores it.
-    // For cancel, the translator emits `LocalClientEvent::MutationCancelled`
+    // (see the translator: server-origin `BroadcastSegmentMutationScheduled`
+    // emits no `SegmentMutationAccepted`), so the caller typically ignores it.
+    // For cancel, the translator emits `LocalClientEvent::Cancelled`
     // which the game layer can use for animation teardown.
     // -----------------------------------------------------------------------
 
@@ -399,7 +401,7 @@ impl ListenHost {
         &mut self,
         world_id: WorldId,
         segment: SegmentId,
-        ops: Vec<factory_protocol::mutation::MutationOp>,
+        ops: Vec<factory_protocol::mutation::SegmentOp>,
         delay: Ticks,
     ) -> Result<
         (
@@ -439,7 +441,7 @@ impl ListenHost {
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`. Returns translated events
-    /// for the local client (a single `LocalClientEvent::MutationCancelled`
+    /// for the local client (a single `LocalClientEvent::Cancelled`
     /// on success; empty on `NotFound`).
     pub fn cancel_scheduled(
         &mut self,
@@ -471,7 +473,7 @@ impl ListenHost {
     /// 2. **Forward local requests as `ServerInput`s.** Each
     ///    `LocalClientRequest` maps 1:1 onto a `ServerInput` variant
     ///    under the `LISTEN_HOST_LOCAL_CLIENT` handle. Outputs from
-    ///    `process()` (e.g. `BroadcastMutationScheduled`,
+    ///    `process()` (e.g. `BroadcastSegmentMutationScheduled`,
     ///    `RejectMutation`, `SendUniverseSnapshot` for resync requests)
     ///    are collected into the same buffer as the tick outputs.
     /// 3. **Run the server tick** via `ServerView::force_tick` —
@@ -486,8 +488,8 @@ impl ListenHost {
     ///    into `LocalClientEvent`s and return them.
     ///
     /// Returns a flat `Vec<LocalClientEvent>`. `TickCompleted` fires
-    /// exactly once per tick; `MutationAccepted` / `MutationRejected` /
-    /// `MutationApplied` fire as produced by the server during this
+    /// exactly once per tick; `SegmentMutationAccepted` / `SegmentMutationRejected` /
+    /// `SegmentMutationApplied` fire as produced by the server during this
     /// tick. `SendUniverseSnapshot` responses (from resync requests) are
     /// intentionally swallowed: listen-host shares memory with the
     /// server, so the snapshot would be identical to the in-memory
@@ -1074,49 +1076,49 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 client,
                 tick,
                 incoming_flights: _,
-                mutations_applied,
-                power_topology_applied,
+                segment_mutations_applied,
+                world_mutations_applied,
                 world_checksums: _,
             } if client == LISTEN_HOST_LOCAL_CLIENT => {
                 events.push(LocalClientEvent::TickCompleted { tick });
-                for applied in mutations_applied {
-                    events.push(LocalClientEvent::MutationApplied(Box::new(applied)));
+                for applied in segment_mutations_applied {
+                    events.push(LocalClientEvent::SegmentMutationApplied(Box::new(applied)));
                 }
-                for applied in power_topology_applied {
-                    events.push(LocalClientEvent::PowerTopologyApplied(Box::new(applied)));
+                for applied in world_mutations_applied {
+                    events.push(LocalClientEvent::WorldMutationApplied(Box::new(applied)));
                 }
             }
-            ServerOutput::BroadcastMutationScheduled(scheduled) => {
+            ServerOutput::BroadcastSegmentMutationScheduled(scheduled) => {
                 // Server-origin mutations have no client originator — the
                 // upper layer called `schedule_server_mutation` and already
-                // has the handle. Emitting a `MutationAccepted` event
+                // has the handle. Emitting a `SegmentMutationAccepted` event
                 // (whose semantics is "your submission was accepted")
                 // would be misleading.
                 if matches!(
                     scheduled.origin,
                     factory_protocol::ScheduledMutationOrigin::Client(_)
                 ) {
-                    events.push(LocalClientEvent::MutationAccepted {
+                    events.push(LocalClientEvent::SegmentMutationAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
                         handle: scheduled.handle,
                     });
                 }
             }
-            ServerOutput::BroadcastPowerTopologyScheduled(scheduled) => {
+            ServerOutput::BroadcastWorldMutationScheduled(scheduled) => {
                 if matches!(
                     scheduled.origin,
                     factory_protocol::ScheduledMutationOrigin::Client(_)
                 ) {
-                    events.push(LocalClientEvent::PowerTopologyAccepted {
+                    events.push(LocalClientEvent::WorldMutationAccepted {
                         request_id: scheduled.request_id,
                         apply_at_tick: scheduled.apply_at_tick,
                         handle: scheduled.handle,
                     });
                 }
             }
-            ServerOutput::BroadcastMutationCancelled(msg) => {
-                events.push(LocalClientEvent::MutationCancelled {
+            ServerOutput::BroadcastCancelled(msg) => {
+                events.push(LocalClientEvent::Cancelled {
                     handle: msg.handle,
                     reason: msg.reason,
                 });
@@ -1124,7 +1126,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             ServerOutput::RejectMutation { client, rejection }
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
             {
-                events.push(LocalClientEvent::MutationRejected {
+                events.push(LocalClientEvent::SegmentMutationRejected {
                     request_id: rejection.request_id,
                     error: rejection.error,
                 });
@@ -1132,7 +1134,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             ServerOutput::RejectPowerTopology { client, rejection }
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
             {
-                events.push(LocalClientEvent::PowerTopologyRejected {
+                events.push(LocalClientEvent::WorldMutationRejected {
                     request_id: rejection.request_id,
                     error: rejection.error,
                 });
@@ -1169,18 +1171,18 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
 /// `PendingOpFailedAtApply`) that fall out of comparing predictions
 /// against authoritative `op_results`.
 ///
-/// Lifecycle binding: `LocalClientEvent::MutationAccepted` carries the
+/// Lifecycle binding: `LocalClientEvent::SegmentMutationAccepted` carries the
 /// server-allocated `handle`, so the overlay and pending-construction
 /// registries are bound at accept time — the same shape as networked
-/// `handle_mutation_scheduled_inner`. Cancel-by-handle on listen-host
+/// `handle_segment_mutation_scheduled_inner`. Cancel-by-handle on listen-host
 /// works for cancel-before-apply requests because the binding happens
 /// at accept, not at apply.
 ///
 /// The dispatch logic mirrors networked
 /// [`factory_client::handle_tick_post_sync_phase_inner`] +
-/// [`factory_client::handle_mutation_scheduled_inner`] +
-/// [`factory_client::handle_mutation_rejected_inner`] +
-/// [`factory_client::handle_mutation_cancelled_inner`] — same
+/// [`factory_client::handle_segment_mutation_scheduled_inner`] +
+/// [`factory_client::handle_segment_mutation_rejected_inner`] +
+/// [`factory_client::handle_cancelled_inner`] — same
 /// reconciliation, fed by the trimmed `LocalClientEvent` shape
 /// instead of the wire types.
 ///
@@ -1200,16 +1202,16 @@ pub fn dispatch_overlay_events(
     let mut overlay_outputs: Vec<ClientOutput> = Vec::new();
     for event in events.iter().take(original_len) {
         match event {
-            LocalClientEvent::MutationAccepted {
+            LocalClientEvent::SegmentMutationAccepted {
                 request_id, handle, ..
             } => {
                 // Bind handle at accept time so cancel-before-apply
                 // and apply-time reconciliation both find it. Mirrors
-                // networked `handle_mutation_scheduled_inner`.
+                // networked `handle_segment_mutation_scheduled_inner`.
                 overlay.rebind_to_handle(*request_id, *handle);
                 pending_constructions.rebind_to_handle(*request_id, *handle);
             }
-            LocalClientEvent::MutationApplied(applied) => {
+            LocalClientEvent::SegmentMutationApplied(applied) => {
                 factory_client::reconcile_overlay_with_applied(
                     overlay,
                     applied,
@@ -1220,15 +1222,15 @@ pub fn dispatch_overlay_events(
                 // is over for every op (success or per-op failure).
                 let _dropped = pending_constructions.drop_request(applied.request_id);
             }
-            LocalClientEvent::MutationRejected { request_id, .. } => {
+            LocalClientEvent::SegmentMutationRejected { request_id, .. } => {
                 let _dropped = overlay.drop_request(*request_id);
                 let _dropped_constructions = pending_constructions.drop_request(*request_id);
             }
-            LocalClientEvent::MutationCancelled { handle, .. } => {
+            LocalClientEvent::Cancelled { handle, .. } => {
                 let _dropped = overlay.drop_by_handle(*handle);
                 let _dropped_constructions = pending_constructions.drop_by_handle(*handle);
             }
-            // PowerTopologyAccepted carries a handle for symmetry, but
+            // WorldMutationAccepted carries a handle for symmetry, but
             // overlay doesn't track power-topology ops today, so no
             // rebind. Other events don't touch overlay state.
             _ => {}

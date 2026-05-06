@@ -1,6 +1,6 @@
 //! Cross-batch mutation-ref resolver.
 //!
-//! Rewrites [`MutationOp`] ref fields from
+//! Rewrites [`SegmentOp`] ref fields from
 //! `PendingInScheduled { handle, op_index }` to
 //! `Existing { id, generation }` using a participant-local
 //! handle-mappings mirror. Both server and client run this before
@@ -12,9 +12,10 @@
 //! local apply time and exposing it via [`HandleMappingLookup`]:
 //! - Server: implements the trait on
 //!   `HashMap<ScheduledMutationHandle, HandleIndexEntry>` (unwrapping
-//!   the terminal `Applied { Segment(..) }` variant).
+//!   the terminal `Applied { mappings, .. }` field, which carries the
+//!   scope-typed [`AppliedMappings`] enum).
 //! - Client: implements the trait on `ClientRequestBookkeeping` (which
-//!   owns `handle_mappings: HashMap<Handle, IdMappings>`).
+//!   owns `handle_mappings: HashMap<Handle, AppliedMappings>`).
 //!
 //! The lockstep model hinges on every participant running this same
 //! resolver against a byte-identical mapping set — see
@@ -25,34 +26,44 @@ use std::collections::HashMap;
 use factory_core::world::mutation::{BeltEndpointRef, BufferedNodeRef, ConnectionTarget};
 use factory_core::world::wire_ops::WireRefKind;
 use factory_core::world::{
-    BeltIdRef, FactoryIdRef, FluidNodeIdRef, FluidTankIdRef, MutationOp, PassiveFluidSourceIdRef,
-    PendingEdgeSpec, RouterIdRef, StationIdRef, StorageIdRef,
+    BeltIdRef, FactoryIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
+    PendingEdgeSpec, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
 };
 use factory_types::{
     BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId,
-    ScheduledMutationHandle, StationId, StorageId,
+    ScheduledMutationHandle, SegmentId, StationId, StorageId,
 };
 
-use crate::mutation::{IdMappings, MutationErrorKind};
+use crate::AppliedMappings;
+use crate::mutation::{SegmentIdMappings, SegmentMutationErrorKind};
 
 /// Read-only view over a participant's handle-mappings mirror. The
 /// resolver projects a cross-batch ref's `(handle, op_index)` against the
 /// terminal `Applied` mappings exposed through this trait.
 ///
-/// A `None` return covers every non-resolvable case — unknown handle,
-/// still-`Scheduled`, `Failed`, wrong family — which the resolver then
-/// surfaces as a per-op [`MutationErrorKind::UnresolvedHandle`] failure.
+/// `None` covers every non-resolvable case — unknown handle,
+/// still-`Scheduled`, `Failed`. The resolver then inspects the returned
+/// [`AppliedMappings`] variant to enforce the same-segment / same-scope
+/// contract (§6.3) and surfaces per-op
+/// [`SegmentMutationErrorKind::UnresolvedHandle`] / `CrossSegmentRef` /
+/// `CrossScopeRef` failures accordingly.
 pub trait HandleMappingLookup {
-    /// Returns the `IdMappings` for a handle whose apply succeeded, or
-    /// `None` in any other case.
-    fn get_applied_mappings(&self, handle: ScheduledMutationHandle) -> Option<&IdMappings>;
+    /// Returns the [`AppliedMappings`] for a handle whose apply
+    /// succeeded, or `None` in any other case.
+    fn get_applied_handle_mapping(
+        &self,
+        handle: ScheduledMutationHandle,
+    ) -> Option<&AppliedMappings>;
 }
 
-/// Bare-map impl: useful for clients that hold
-/// `HashMap<ScheduledMutationHandle, IdMappings>` directly (no per-entry
-/// terminal-state enum).
-impl HandleMappingLookup for HashMap<ScheduledMutationHandle, IdMappings> {
-    fn get_applied_mappings(&self, handle: ScheduledMutationHandle) -> Option<&IdMappings> {
+/// Bare-map impl on the wire-shape mirror: useful for clients that hold
+/// `HashMap<ScheduledMutationHandle, AppliedMappings>` directly (no
+/// per-entry terminal-state enum).
+impl HandleMappingLookup for HashMap<ScheduledMutationHandle, AppliedMappings> {
+    fn get_applied_handle_mapping(
+        &self,
+        handle: ScheduledMutationHandle,
+    ) -> Option<&AppliedMappings> {
         self.get(&handle)
     }
 }
@@ -73,24 +84,32 @@ impl HandleMappingLookup for HashMap<ScheduledMutationHandle, IdMappings> {
 /// the referencing batch's apply, that surfaces here as a normal
 /// `StaleRef`, not as `UnresolvedHandle`.
 pub fn resolve_cross_batch_refs<H: HandleMappingLookup>(
-    ops: &mut [MutationOp],
+    ops: &mut [SegmentOp],
     handle_index: &H,
-) -> Vec<(u32, MutationErrorKind)> {
+    request_segment: SegmentId,
+) -> Vec<(u32, SegmentMutationErrorKind)> {
     if !has_cross_batch_refs(ops) {
         return Vec::new();
     }
-    let mut failures: Vec<(u32, MutationErrorKind)> = Vec::new();
+    let mut failures: Vec<(u32, SegmentMutationErrorKind)> = Vec::new();
     for (i, op) in ops.iter_mut().enumerate() {
         let mut failed = false;
         let op_idx = i as u32;
-        rewrite_op_refs(op, op_idx, handle_index, &mut failures, &mut failed);
+        rewrite_op_refs(
+            op,
+            op_idx,
+            handle_index,
+            request_segment,
+            &mut failures,
+            &mut failed,
+        );
     }
     failures
 }
 
 /// Cheap pre-scan: returns `true` iff any op carries a
 /// `PendingInScheduled` ref that the resolver needs to rewrite.
-pub fn has_cross_batch_refs(ops: &[MutationOp]) -> bool {
+pub fn has_cross_batch_refs(ops: &[SegmentOp]) -> bool {
     ops.iter().any(op_has_cross_batch_ref)
 }
 
@@ -100,7 +119,7 @@ pub fn has_cross_batch_refs(ops: &[MutationOp]) -> bool {
 /// entries need to be shipped so a resync / late-join client can
 /// resolve its pending cross-batch refs locally — see
 /// `SendUniverseSnapshot::handle_id_mappings`.
-pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMutationHandle>) {
+pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMutationHandle>) {
     fn push_factory(r: &FactoryIdRef, out: &mut Vec<ScheduledMutationHandle>) {
         if let FactoryIdRef::PendingInScheduled { handle, .. } = r {
             out.push(*handle);
@@ -161,65 +180,65 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
     }
     for op in ops {
         match op {
-            MutationOp::AddFactory { .. }
-            | MutationOp::AddStorage { .. }
-            | MutationOp::AddRouter { .. }
-            | MutationOp::AddStation { .. }
-            | MutationOp::AddFluidNode
-            | MutationOp::AddPassiveFluidSource { .. } => {}
-            MutationOp::RemoveFactory { factory, .. }
-            | MutationOp::SetFactoryRecipe { factory, .. }
-            | MutationOp::ClearFactoryRecipe { factory }
-            | MutationOp::ResizeFactoryBuffers { factory, .. }
-            | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-            | MutationOp::DisconnectFluidInput { factory, .. }
-            | MutationOp::DisconnectFluidOutput { factory, .. }
-            | MutationOp::FactoryBufferPush { factory, .. }
-            | MutationOp::FactoryBufferPull { factory, .. } => push_factory(factory, out),
-            MutationOp::RemoveStorage { storage, .. }
-            | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-            | MutationOp::SetStorageMode { storage, .. }
-            | MutationOp::StoragePull { storage, .. }
-            | MutationOp::StorageSetSlot { storage, .. }
-            | MutationOp::StorageTakeSlot { storage, .. }
-            | MutationOp::StorageMoveStack { storage, .. }
-            | MutationOp::StorageSplitStack { storage, .. }
-            | MutationOp::StoragePushStacks { storage, .. } => push_storage(storage, out),
-            MutationOp::RemoveRouter { router, .. } => push_router(router, out),
-            MutationOp::RemoveStation { station, .. }
-            | MutationOp::SetStationSlotItemType { station, .. }
-            | MutationOp::SetStationSlotMode { station, .. }
-            | MutationOp::SetStationSlotLimitConfigId { station, .. }
-            | MutationOp::SetStationDroneCount { station, .. }
-            | MutationOp::StationSlotAddItems { station, .. }
-            | MutationOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
-            MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+            SegmentOp::AddFactory { .. }
+            | SegmentOp::AddStorage { .. }
+            | SegmentOp::AddRouter { .. }
+            | SegmentOp::AddStation { .. }
+            | SegmentOp::AddFluidNode
+            | SegmentOp::AddPassiveFluidSource { .. } => {}
+            SegmentOp::RemoveFactory { factory, .. }
+            | SegmentOp::SetFactoryRecipe { factory, .. }
+            | SegmentOp::ClearFactoryRecipe { factory }
+            | SegmentOp::ResizeFactoryBuffers { factory, .. }
+            | SegmentOp::SetFactoryRecipeWithBuffers { factory, .. }
+            | SegmentOp::DisconnectFluidInput { factory, .. }
+            | SegmentOp::DisconnectFluidOutput { factory, .. }
+            | SegmentOp::FactoryBufferPush { factory, .. }
+            | SegmentOp::FactoryBufferPull { factory, .. } => push_factory(factory, out),
+            SegmentOp::RemoveStorage { storage, .. }
+            | SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
+            | SegmentOp::SetStorageMode { storage, .. }
+            | SegmentOp::StoragePull { storage, .. }
+            | SegmentOp::StorageSetSlot { storage, .. }
+            | SegmentOp::StorageTakeSlot { storage, .. }
+            | SegmentOp::StorageMoveStack { storage, .. }
+            | SegmentOp::StorageSplitStack { storage, .. }
+            | SegmentOp::StoragePushStacks { storage, .. } => push_storage(storage, out),
+            SegmentOp::RemoveRouter { router, .. } => push_router(router, out),
+            SegmentOp::RemoveStation { station, .. }
+            | SegmentOp::SetStationSlotItemType { station, .. }
+            | SegmentOp::SetStationSlotMode { station, .. }
+            | SegmentOp::SetStationSlotLimitConfigId { station, .. }
+            | SegmentOp::SetStationDroneCount { station, .. }
+            | SegmentOp::StationSlotAddItems { station, .. }
+            | SegmentOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
+            SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
-            MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+            SegmentOp::ConnectBeltToRouter { belt, router, .. } => {
                 push_belt(belt, out);
                 push_router(router, out);
             }
-            MutationOp::RemoveFluidNode { node } | MutationOp::AddTank { node, .. } => {
+            SegmentOp::RemoveFluidNode { node } | SegmentOp::AddTank { node, .. } => {
                 push_fluid_node(node, out)
             }
-            MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
+            SegmentOp::ConnectFluidNodes { a, b } | SegmentOp::DisconnectFluidNodes { a, b } => {
                 push_fluid_node(a, out);
                 push_fluid_node(b, out);
             }
-            MutationOp::RemoveTank { tank } => push_fluid_tank(tank, out),
-            MutationOp::RemovePassiveFluidSource { source }
-            | MutationOp::DetachPassiveFluidSource { source } => push_source(source, out),
-            MutationOp::AttachPassiveFluidSource { source, node } => {
+            SegmentOp::RemoveTank { tank } => push_fluid_tank(tank, out),
+            SegmentOp::RemovePassiveFluidSource { source }
+            | SegmentOp::DetachPassiveFluidSource { source } => push_source(source, out),
+            SegmentOp::AttachPassiveFluidSource { source, node } => {
                 push_source(source, out);
                 push_fluid_node(node, out);
             }
-            MutationOp::ConnectFluidInput { factory, node, .. }
-            | MutationOp::ConnectFluidOutput { factory, node, .. } => {
+            SegmentOp::ConnectFluidInput { factory, node, .. }
+            | SegmentOp::ConnectFluidOutput { factory, node, .. } => {
                 push_factory(factory, out);
                 push_fluid_node(node, out);
             }
-            MutationOp::AddEdge { spec } => {
+            SegmentOp::AddEdge { spec } => {
                 push_endpoint(&spec.from, out);
                 push_endpoint(&spec.to, out);
             }
@@ -227,7 +246,7 @@ pub fn collect_referenced_handles(ops: &[MutationOp], out: &mut Vec<ScheduledMut
     }
 }
 
-fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
+fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
     fn is_cb_factory(r: &FactoryIdRef) -> bool {
         matches!(r, FactoryIdRef::PendingInScheduled { .. })
     }
@@ -271,61 +290,61 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
         }
     }
     match op {
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddStation { .. }
-        | MutationOp::AddFluidNode
-        | MutationOp::AddPassiveFluidSource { .. } => false,
-        MutationOp::RemoveFactory { factory, .. }
-        | MutationOp::SetFactoryRecipe { factory, .. }
-        | MutationOp::ClearFactoryRecipe { factory }
-        | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. }
-        | MutationOp::FactoryBufferPush { factory, .. }
-        | MutationOp::FactoryBufferPull { factory, .. } => is_cb_factory(factory),
-        MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::SetStorageMode { storage, .. }
-        | MutationOp::StoragePull { storage, .. }
-        | MutationOp::StorageSetSlot { storage, .. }
-        | MutationOp::StorageTakeSlot { storage, .. }
-        | MutationOp::StorageMoveStack { storage, .. }
-        | MutationOp::StorageSplitStack { storage, .. }
-        | MutationOp::StoragePushStacks { storage, .. } => is_cb_storage(storage),
-        MutationOp::RemoveRouter { router, .. } => is_cb_router(router),
-        MutationOp::RemoveStation { station, .. }
-        | MutationOp::SetStationSlotItemType { station, .. }
-        | MutationOp::SetStationSlotMode { station, .. }
-        | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. }
-        | MutationOp::StationSlotAddItems { station, .. }
-        | MutationOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
-        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+        SegmentOp::AddFactory { .. }
+        | SegmentOp::AddStorage { .. }
+        | SegmentOp::AddRouter { .. }
+        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddFluidNode
+        | SegmentOp::AddPassiveFluidSource { .. } => false,
+        SegmentOp::RemoveFactory { factory, .. }
+        | SegmentOp::SetFactoryRecipe { factory, .. }
+        | SegmentOp::ClearFactoryRecipe { factory }
+        | SegmentOp::ResizeFactoryBuffers { factory, .. }
+        | SegmentOp::SetFactoryRecipeWithBuffers { factory, .. }
+        | SegmentOp::DisconnectFluidInput { factory, .. }
+        | SegmentOp::DisconnectFluidOutput { factory, .. }
+        | SegmentOp::FactoryBufferPush { factory, .. }
+        | SegmentOp::FactoryBufferPull { factory, .. } => is_cb_factory(factory),
+        SegmentOp::RemoveStorage { storage, .. }
+        | SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
+        | SegmentOp::SetStorageMode { storage, .. }
+        | SegmentOp::StoragePull { storage, .. }
+        | SegmentOp::StorageSetSlot { storage, .. }
+        | SegmentOp::StorageTakeSlot { storage, .. }
+        | SegmentOp::StorageMoveStack { storage, .. }
+        | SegmentOp::StorageSplitStack { storage, .. }
+        | SegmentOp::StoragePushStacks { storage, .. } => is_cb_storage(storage),
+        SegmentOp::RemoveRouter { router, .. } => is_cb_router(router),
+        SegmentOp::RemoveStation { station, .. }
+        | SegmentOp::SetStationSlotItemType { station, .. }
+        | SegmentOp::SetStationSlotMode { station, .. }
+        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
+        | SegmentOp::SetStationDroneCount { station, .. }
+        | SegmentOp::StationSlotAddItems { station, .. }
+        | SegmentOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
+        SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
-        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+        SegmentOp::ConnectBeltToRouter { belt, router, .. } => {
             is_cb_belt(belt) || is_cb_router(router)
         }
-        MutationOp::RemoveFluidNode { node } | MutationOp::AddTank { node, .. } => {
+        SegmentOp::RemoveFluidNode { node } | SegmentOp::AddTank { node, .. } => {
             is_cb_fluid_node(node)
         }
-        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
+        SegmentOp::ConnectFluidNodes { a, b } | SegmentOp::DisconnectFluidNodes { a, b } => {
             is_cb_fluid_node(a) || is_cb_fluid_node(b)
         }
-        MutationOp::RemoveTank { tank } => is_cb_fluid_tank(tank),
-        MutationOp::RemovePassiveFluidSource { source }
-        | MutationOp::DetachPassiveFluidSource { source } => is_cb_source(source),
-        MutationOp::AttachPassiveFluidSource { source, node } => {
+        SegmentOp::RemoveTank { tank } => is_cb_fluid_tank(tank),
+        SegmentOp::RemovePassiveFluidSource { source }
+        | SegmentOp::DetachPassiveFluidSource { source } => is_cb_source(source),
+        SegmentOp::AttachPassiveFluidSource { source, node } => {
             is_cb_source(source) || is_cb_fluid_node(node)
         }
-        MutationOp::ConnectFluidInput { factory, node, .. }
-        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
+        SegmentOp::ConnectFluidInput { factory, node, .. }
+        | SegmentOp::ConnectFluidOutput { factory, node, .. } => {
             is_cb_factory(factory) || is_cb_fluid_node(node)
         }
-        MutationOp::AddEdge { spec } => endpoint_has_cb(&spec.from) || endpoint_has_cb(&spec.to),
+        SegmentOp::AddEdge { spec } => endpoint_has_cb(&spec.from) || endpoint_has_cb(&spec.to),
     }
 }
 
@@ -333,32 +352,52 @@ fn op_has_cross_batch_ref(op: &MutationOp) -> bool {
 /// `(id, generation)` for rewriting, or an `UnresolvedHandle` failure.
 ///
 /// `project` extracts the kind-specific `(pending_index, real_id,
-/// generation)` slice from the referenced handle's `IdMappings`.
+/// generation)` slice from the referenced handle's `SegmentIdMappings`.
 /// Kind mismatch (wire ref is `FactoryIdRef::PendingInScheduled` but
 /// `op_index` was an `AddRouter` in the referenced batch) resolves
 /// against the wrong slice and misses — surfaces as the same
 /// `UnresolvedHandle` failure as a genuine out-of-range `op_index`.
 fn resolve_by_handle<ID: Copy + std::fmt::Debug, H: HandleMappingLookup>(
     handle_index: &H,
+    request_segment: SegmentId,
     handle: ScheduledMutationHandle,
     op_index: u16,
     kind: WireRefKind,
-    project: impl Fn(&IdMappings) -> &[(u16, ID, u16)],
-) -> Result<(ID, u16), MutationErrorKind> {
-    match handle_index.get_applied_mappings(handle) {
-        Some(m) => {
-            for (pi, id, generation) in project(m) {
+    project: impl Fn(&SegmentIdMappings) -> &[(u16, ID, u16)],
+) -> Result<(ID, u16), SegmentMutationErrorKind> {
+    match handle_index.get_applied_handle_mapping(handle) {
+        Some(AppliedMappings::Segment {
+            segment_id: source,
+            mappings,
+        }) => {
+            if *source != request_segment {
+                return Err(SegmentMutationErrorKind::CrossSegmentRef {
+                    handle,
+                    op_index,
+                    kind,
+                    ref_segment: *source,
+                    request_segment,
+                });
+            }
+            for (pi, id, generation) in project(mappings) {
                 if *pi == op_index {
                     return Ok((*id, *generation));
                 }
             }
-            Err(MutationErrorKind::UnresolvedHandle {
+            Err(SegmentMutationErrorKind::UnresolvedHandle {
                 handle,
                 op_index,
                 kind,
             })
         }
-        None => Err(MutationErrorKind::UnresolvedHandle {
+        Some(AppliedMappings::World { .. } | AppliedMappings::Universe { .. }) => {
+            Err(SegmentMutationErrorKind::CrossScopeRef {
+                handle,
+                op_index,
+                kind,
+            })
+        }
+        None => Err(SegmentMutationErrorKind::UnresolvedHandle {
             handle,
             op_index,
             kind,
@@ -367,7 +406,7 @@ fn resolve_by_handle<ID: Copy + std::fmt::Debug, H: HandleMappingLookup>(
 }
 
 macro_rules! rewrite_ref {
-    ($r:expr, $kind:expr, $op_idx:expr, $handle_index:expr, $failures:expr, $failed:expr,
+    ($r:expr, $kind:expr, $op_idx:expr, $handle_index:expr, $req_seg:expr, $failures:expr, $failed:expr,
      $wire_ty:ident, $id_ty:ty, $project:expr) => {{
         // Short-circuit on prior failure in the same op: ops like
         // `ConnectBeltToRouter` or `AddEdge` carry multiple refs; once
@@ -378,6 +417,7 @@ macro_rules! rewrite_ref {
             if let $wire_ty::PendingInScheduled { handle, op_index } = *$r {
                 match resolve_by_handle::<$id_ty, _>(
                     $handle_index,
+                    $req_seg,
                     handle,
                     op_index,
                     $kind,
@@ -397,247 +437,271 @@ macro_rules! rewrite_ref {
 }
 
 fn rewrite_op_refs<H: HandleMappingLookup>(
-    op: &mut MutationOp,
+    op: &mut SegmentOp,
     op_idx: u32,
     handle_index: &H,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
+    request_segment: SegmentId,
+    failures: &mut Vec<(u32, SegmentMutationErrorKind)>,
     failed: &mut bool,
 ) {
     match op {
-        MutationOp::AddFactory { .. }
-        | MutationOp::AddStorage { .. }
-        | MutationOp::AddRouter { .. }
-        | MutationOp::AddStation { .. }
-        | MutationOp::AddFluidNode
-        | MutationOp::AddPassiveFluidSource { .. } => {
+        SegmentOp::AddFactory { .. }
+        | SegmentOp::AddStorage { .. }
+        | SegmentOp::AddRouter { .. }
+        | SegmentOp::AddStation { .. }
+        | SegmentOp::AddFluidNode
+        | SegmentOp::AddPassiveFluidSource { .. } => {
             // No refs to rewrite.
         }
-        MutationOp::RemoveFactory { factory, .. }
-        | MutationOp::SetFactoryRecipe { factory, .. }
-        | MutationOp::ClearFactoryRecipe { factory }
-        | MutationOp::ResizeFactoryBuffers { factory, .. }
-        | MutationOp::SetFactoryRecipeWithBuffers { factory, .. }
-        | MutationOp::DisconnectFluidInput { factory, .. }
-        | MutationOp::DisconnectFluidOutput { factory, .. }
-        | MutationOp::FactoryBufferPush { factory, .. }
-        | MutationOp::FactoryBufferPull { factory, .. } => {
+        SegmentOp::RemoveFactory { factory, .. }
+        | SegmentOp::SetFactoryRecipe { factory, .. }
+        | SegmentOp::ClearFactoryRecipe { factory }
+        | SegmentOp::ResizeFactoryBuffers { factory, .. }
+        | SegmentOp::SetFactoryRecipeWithBuffers { factory, .. }
+        | SegmentOp::DisconnectFluidInput { factory, .. }
+        | SegmentOp::DisconnectFluidOutput { factory, .. }
+        | SegmentOp::FactoryBufferPush { factory, .. }
+        | SegmentOp::FactoryBufferPull { factory, .. } => {
             rewrite_ref!(
                 factory,
                 WireRefKind::Factory,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FactoryIdRef,
                 FactoryId,
-                |m: &IdMappings| m.factories.as_slice()
+                |m: &SegmentIdMappings| m.factories.as_slice()
             );
         }
-        MutationOp::RemoveStorage { storage, .. }
-        | MutationOp::SetStorageSlotLimitConfigId { storage, .. }
-        | MutationOp::SetStorageMode { storage, .. }
-        | MutationOp::StoragePull { storage, .. }
-        | MutationOp::StorageSetSlot { storage, .. }
-        | MutationOp::StorageTakeSlot { storage, .. }
-        | MutationOp::StorageMoveStack { storage, .. }
-        | MutationOp::StorageSplitStack { storage, .. }
-        | MutationOp::StoragePushStacks { storage, .. } => {
+        SegmentOp::RemoveStorage { storage, .. }
+        | SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
+        | SegmentOp::SetStorageMode { storage, .. }
+        | SegmentOp::StoragePull { storage, .. }
+        | SegmentOp::StorageSetSlot { storage, .. }
+        | SegmentOp::StorageTakeSlot { storage, .. }
+        | SegmentOp::StorageMoveStack { storage, .. }
+        | SegmentOp::StorageSplitStack { storage, .. }
+        | SegmentOp::StoragePushStacks { storage, .. } => {
             rewrite_ref!(
                 storage,
                 WireRefKind::Storage,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 StorageIdRef,
                 StorageId,
-                |m: &IdMappings| m.storages.as_slice()
+                |m: &SegmentIdMappings| m.storages.as_slice()
             );
         }
-        MutationOp::RemoveRouter { router, .. } => {
+        SegmentOp::RemoveRouter { router, .. } => {
             rewrite_ref!(
                 router,
                 WireRefKind::Router,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 RouterIdRef,
                 RouterId,
-                |m: &IdMappings| m.routers.as_slice()
+                |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
-        MutationOp::RemoveStation { station, .. }
-        | MutationOp::SetStationSlotItemType { station, .. }
-        | MutationOp::SetStationSlotMode { station, .. }
-        | MutationOp::SetStationSlotLimitConfigId { station, .. }
-        | MutationOp::SetStationDroneCount { station, .. }
-        | MutationOp::StationSlotAddItems { station, .. }
-        | MutationOp::StationSlotRemoveItems { station, .. } => {
+        SegmentOp::RemoveStation { station, .. }
+        | SegmentOp::SetStationSlotItemType { station, .. }
+        | SegmentOp::SetStationSlotMode { station, .. }
+        | SegmentOp::SetStationSlotLimitConfigId { station, .. }
+        | SegmentOp::SetStationDroneCount { station, .. }
+        | SegmentOp::StationSlotAddItems { station, .. }
+        | SegmentOp::StationSlotRemoveItems { station, .. } => {
             rewrite_ref!(
                 station,
                 WireRefKind::Station,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 StationIdRef,
                 StationId,
-                |m: &IdMappings| m.stations.as_slice()
+                |m: &SegmentIdMappings| m.stations.as_slice()
             );
         }
-        MutationOp::RemoveBelt { belt } | MutationOp::DisconnectBeltEnd { belt, .. } => {
+        SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             rewrite_ref!(
                 belt,
                 WireRefKind::Belt,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 BeltIdRef,
                 BeltId,
-                |m: &IdMappings| m.belts.as_slice()
+                |m: &SegmentIdMappings| m.belts.as_slice()
             );
         }
-        MutationOp::ConnectBeltToRouter { belt, router, .. } => {
+        SegmentOp::ConnectBeltToRouter { belt, router, .. } => {
             rewrite_ref!(
                 belt,
                 WireRefKind::Belt,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 BeltIdRef,
                 BeltId,
-                |m: &IdMappings| m.belts.as_slice()
+                |m: &SegmentIdMappings| m.belts.as_slice()
             );
             rewrite_ref!(
                 router,
                 WireRefKind::Router,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 RouterIdRef,
                 RouterId,
-                |m: &IdMappings| m.routers.as_slice()
+                |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
-        MutationOp::RemoveFluidNode { node } | MutationOp::AddTank { node, .. } => {
+        SegmentOp::RemoveFluidNode { node } | SegmentOp::AddTank { node, .. } => {
             rewrite_ref!(
                 node,
                 WireRefKind::FluidNode,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
+                |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
-        MutationOp::ConnectFluidNodes { a, b } | MutationOp::DisconnectFluidNodes { a, b } => {
+        SegmentOp::ConnectFluidNodes { a, b } | SegmentOp::DisconnectFluidNodes { a, b } => {
             rewrite_ref!(
                 a,
                 WireRefKind::FluidNode,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
+                |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
             rewrite_ref!(
                 b,
                 WireRefKind::FluidNode,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
+                |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
-        MutationOp::RemoveTank { tank } => {
+        SegmentOp::RemoveTank { tank } => {
             rewrite_ref!(
                 tank,
                 WireRefKind::FluidTank,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidTankIdRef,
                 FluidTankId,
-                |m: &IdMappings| m.fluid_tanks.as_slice()
+                |m: &SegmentIdMappings| m.fluid_tanks.as_slice()
             );
         }
-        MutationOp::RemovePassiveFluidSource { source }
-        | MutationOp::DetachPassiveFluidSource { source } => {
+        SegmentOp::RemovePassiveFluidSource { source }
+        | SegmentOp::DetachPassiveFluidSource { source } => {
             rewrite_ref!(
                 source,
                 WireRefKind::PassiveFluidSource,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 PassiveFluidSourceIdRef,
                 PassiveFluidSourceId,
-                |m: &IdMappings| m.fluid_sources.as_slice()
+                |m: &SegmentIdMappings| m.fluid_sources.as_slice()
             );
         }
-        MutationOp::AttachPassiveFluidSource { source, node } => {
+        SegmentOp::AttachPassiveFluidSource { source, node } => {
             rewrite_ref!(
                 source,
                 WireRefKind::PassiveFluidSource,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 PassiveFluidSourceIdRef,
                 PassiveFluidSourceId,
-                |m: &IdMappings| m.fluid_sources.as_slice()
+                |m: &SegmentIdMappings| m.fluid_sources.as_slice()
             );
             rewrite_ref!(
                 node,
                 WireRefKind::FluidNode,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
+                |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
-        MutationOp::ConnectFluidInput { factory, node, .. }
-        | MutationOp::ConnectFluidOutput { factory, node, .. } => {
+        SegmentOp::ConnectFluidInput { factory, node, .. }
+        | SegmentOp::ConnectFluidOutput { factory, node, .. } => {
             rewrite_ref!(
                 factory,
                 WireRefKind::Factory,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FactoryIdRef,
                 FactoryId,
-                |m: &IdMappings| m.factories.as_slice()
+                |m: &SegmentIdMappings| m.factories.as_slice()
             );
             rewrite_ref!(
                 node,
                 WireRefKind::FluidNode,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
-                |m: &IdMappings| m.fluid_nodes.as_slice()
+                |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
-        MutationOp::AddEdge { spec } => {
-            rewrite_edge_spec(spec, op_idx, handle_index, failures, failed);
+        SegmentOp::AddEdge { spec } => {
+            rewrite_edge_spec(
+                spec,
+                op_idx,
+                handle_index,
+                request_segment,
+                failures,
+                failed,
+            );
         }
     }
 }
@@ -646,18 +710,34 @@ fn rewrite_edge_spec<H: HandleMappingLookup>(
     spec: &mut PendingEdgeSpec,
     op_idx: u32,
     handle_index: &H,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
+    request_segment: SegmentId,
+    failures: &mut Vec<(u32, SegmentMutationErrorKind)>,
     failed: &mut bool,
 ) {
-    rewrite_endpoint(&mut spec.from, op_idx, handle_index, failures, failed);
-    rewrite_endpoint(&mut spec.to, op_idx, handle_index, failures, failed);
+    rewrite_endpoint(
+        &mut spec.from,
+        op_idx,
+        handle_index,
+        request_segment,
+        failures,
+        failed,
+    );
+    rewrite_endpoint(
+        &mut spec.to,
+        op_idx,
+        handle_index,
+        request_segment,
+        failures,
+        failed,
+    );
 }
 
 fn rewrite_endpoint<H: HandleMappingLookup>(
     ep: &mut BeltEndpointRef,
     op_idx: u32,
     handle_index: &H,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
+    request_segment: SegmentId,
+    failures: &mut Vec<(u32, SegmentMutationErrorKind)>,
     failed: &mut bool,
 ) {
     let target = match ep {
@@ -666,7 +746,14 @@ fn rewrite_endpoint<H: HandleMappingLookup>(
     };
     match target {
         ConnectionTarget::Buffered { node, .. } => {
-            rewrite_buffered_node(node, op_idx, handle_index, failures, failed);
+            rewrite_buffered_node(
+                node,
+                op_idx,
+                handle_index,
+                request_segment,
+                failures,
+                failed,
+            );
         }
         ConnectionTarget::Router { router, .. } => {
             rewrite_ref!(
@@ -674,11 +761,12 @@ fn rewrite_endpoint<H: HandleMappingLookup>(
                 WireRefKind::Router,
                 op_idx,
                 handle_index,
+                request_segment,
                 failures,
                 failed,
                 RouterIdRef,
                 RouterId,
-                |m: &IdMappings| m.routers.as_slice()
+                |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
     }
@@ -688,7 +776,8 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
     node: &mut BufferedNodeRef,
     op_idx: u32,
     handle_index: &H,
-    failures: &mut Vec<(u32, MutationErrorKind)>,
+    request_segment: SegmentId,
+    failures: &mut Vec<(u32, SegmentMutationErrorKind)>,
     failed: &mut bool,
 ) {
     // Mirror `rewrite_ref!`'s short-circuit — an `AddEdge`'s pair of
@@ -700,10 +789,11 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
         BufferedNodeRef::ScheduledFactory { handle, op_index } => {
             match resolve_by_handle::<FactoryId, _>(
                 handle_index,
+                request_segment,
                 handle,
                 op_index,
                 WireRefKind::Factory,
-                |m: &IdMappings| m.factories.as_slice(),
+                |m: &SegmentIdMappings| m.factories.as_slice(),
             ) {
                 Ok((id, generation)) => {
                     *node = BufferedNodeRef::ExistingFactory { id, generation };
@@ -717,10 +807,11 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
         BufferedNodeRef::ScheduledStorage { handle, op_index } => {
             match resolve_by_handle::<StorageId, _>(
                 handle_index,
+                request_segment,
                 handle,
                 op_index,
                 WireRefKind::Storage,
-                |m: &IdMappings| m.storages.as_slice(),
+                |m: &SegmentIdMappings| m.storages.as_slice(),
             ) {
                 Ok((id, generation)) => {
                     *node = BufferedNodeRef::ExistingStorage { id, generation };
@@ -738,10 +829,11 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
         } => {
             match resolve_by_handle::<StationId, _>(
                 handle_index,
+                request_segment,
                 handle,
                 op_index,
                 WireRefKind::Station,
-                |m: &IdMappings| m.stations.as_slice(),
+                |m: &SegmentIdMappings| m.stations.as_slice(),
             ) {
                 Ok((id, generation)) => {
                     *node = BufferedNodeRef::ExistingStationSlot {
@@ -758,5 +850,147 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
         }
         // Existing* / Pending* already resolved or not cross-batch.
         _ => {}
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::AppliedMappings;
+    use crate::mutation::{SegmentIdMappings, SegmentMutationErrorKind};
+    use factory_core::world::FactoryIdRef;
+    use factory_core::world::SegmentOp;
+    use factory_core::world::WorldIdMappings;
+    use factory_types::{FactoryId, ScheduledMutationHandle, SegmentId, WorldId};
+
+    fn make_set_recipe_ref(handle: ScheduledMutationHandle) -> SegmentOp {
+        SegmentOp::SetFactoryRecipe {
+            factory: FactoryIdRef::PendingInScheduled {
+                handle,
+                op_index: 0,
+            },
+            recipe: factory_core::production::Recipe {
+                input_requirements: vec![],
+                output_products: vec![],
+                fluid_inputs: vec![],
+                fluid_outputs: vec![],
+                research_contributions: vec![],
+            },
+            ticks_per_cycle: 60,
+        }
+    }
+
+    #[test]
+    fn same_segment_cross_batch_ref_resolves() {
+        let segment_a = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id: segment_a,
+                mappings: SegmentIdMappings {
+                    factories: vec![(0, FactoryId(42), 3)],
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_a);
+        assert!(
+            failures.is_empty(),
+            "same-segment ref should resolve, got {failures:?}"
+        );
+        match &ops[0] {
+            SegmentOp::SetFactoryRecipe {
+                factory: FactoryIdRef::External { id, generation },
+                ..
+            } => {
+                assert_eq!(*id, FactoryId(42));
+                assert_eq!(*generation, 3);
+            }
+            other => panic!("expected External after resolve, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn cross_segment_cross_batch_ref_rejects_with_cross_segment_ref() {
+        let request_segment = SegmentId::new(1, 0);
+        let other_segment = SegmentId::new(2, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id: other_segment,
+                mappings: SegmentIdMappings {
+                    factories: vec![(0, FactoryId(42), 3)],
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
+        let (op_idx, kind) = &failures[0];
+        assert_eq!(*op_idx, 0);
+        match kind {
+            SegmentMutationErrorKind::CrossSegmentRef {
+                ref_segment,
+                request_segment: rs,
+                ..
+            } => {
+                assert_eq!(*ref_segment, other_segment);
+                assert_eq!(*rs, request_segment);
+            }
+            other => panic!("expected CrossSegmentRef, got {other:?}"),
+        }
+        // Ref left unchanged on failure.
+        assert!(matches!(
+            ops[0],
+            SegmentOp::SetFactoryRecipe {
+                factory: FactoryIdRef::PendingInScheduled { .. },
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn cross_scope_world_ref_rejects_with_cross_scope_ref() {
+        let request_segment = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::World {
+                world_id: WorldId(0),
+                mappings: WorldIdMappings::default(),
+            },
+        );
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(failures.len(), 1, "expected one failure, got {failures:?}");
+        assert!(matches!(
+            failures[0].1,
+            SegmentMutationErrorKind::CrossScopeRef { .. }
+        ));
+    }
+
+    #[test]
+    fn unknown_handle_still_surfaces_unresolved_handle() {
+        let request_segment = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+
+        let mut ops = vec![make_set_recipe_ref(handle)];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, request_segment);
+        assert_eq!(failures.len(), 1);
+        assert!(matches!(
+            failures[0].1,
+            SegmentMutationErrorKind::UnresolvedHandle { .. }
+        ));
     }
 }

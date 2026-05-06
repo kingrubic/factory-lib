@@ -33,7 +33,7 @@ NetworkedClient                    (top-level; the one type GDExtension binds)
 ├── sim_state: SimState            (sim-only state; no render caches)
 │   ├── state:    ClientState
 │   ├── pending_requests          ┐
-│   ├── scheduled_mutations       ├─ back WorldMutationClient<'_>
+│   ├── scheduled_mutations       ├─ back WorldMutator<'_>
 │   ├── scheduled_power_topology  │  (reached via ClientWorldMut::mutations)
 │   ├── next_request_id           ┘
 │   ├── pending_segments
@@ -74,7 +74,7 @@ NetworkedClient::
   view_mut()          -> ClientView<'_>                   ─ single-segment cache-sync paths
 ```
 
-`ClientWorldMut::mutations()` returns the `WorldMutationClient<'_>`
+`ClientWorldMut::mutations()` returns the `WorldMutator<'_>`
 wire-submission sub-view (see below) — the unified entry point for
 both segment and power-topology wire families, scoped to the
 enclosing world.
@@ -101,7 +101,7 @@ WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut
 
                                                          ObservationRef<'a>       (client-only)
                                                          ObservationMut<'a>       (client-only)
-                                                         WorldMutationClient<'a>  (client-only, from ClientWorldMut::mutations)
+                                                         WorldMutator<'a>  (client-only, from ClientWorldMut::mutations)
                                                          ClientView<'a>           (pub(crate), bundle)
 ```
 
@@ -118,11 +118,11 @@ WorldMut<'a> { &mut Universe, WorldId } ◀ composed by ─── ClientWorldMut
 | `ClientWorldMut`        | client | one world   | `WorldMut` + `&mut ClientServices` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
 | `ObservationRef`        | client | one world   | `&Universe` + `&ClientServices`                                                      |
 | `ObservationMut`        | client | one world   | `&mut Universe` + `&mut ClientServices`                                              |
-| `WorldMutationClient`   | client | one world   | `&Universe` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
+| `WorldMutator`   | client | one world   | `&Universe` + `&mut {pending, next_request_id}` + `&{scheduled_mutations, scheduled_power_topology}` |
 | `RenderView<'a>`        | client | universe    | `&ClientServices` (Phase 3 — pure `&self`)                                           |
 | `ClientView`            | client | universe    | `&mut Universe` + `&mut ClientServices` (single-segment sync paths)                  |
 
-`WorldMutationClient` is reached via
+`WorldMutator` is reached via
 `ClientWorldMut::mutations()`. Both the segment-mutation and
 power-topology wire families share a single process-global `u64`
 `request_id` space (one `pending` table + one `next_request_id`), so the
@@ -187,15 +187,15 @@ per-variant lock cadence:
 
 - `ReceiveTick`: sim mutex held continuously across the sim phase, the
   brief services-write window (just `sync_render_caches_inner`), and the
-  post-sync wire bookkeeping (id-mapping drift, `MutationApplied` /
-  `PowerTopologyApplied` emission, checksum desync, `SendTickAck`). The
+  post-sync wire bookkeeping (id-mapping drift, `SegmentMutationApplied` /
+  `WorldMutationApplied` emission, checksum desync, `SendTickAck`). The
   long universe `run` and the post-sync work do **not** hold
   services-write — render reads block only for the brief sync window.
 - `ReceiveUniverseSnapshot`: both locks held for the duration. It's
   allocation, not simulation, so the window is brief by nature.
 - All other variants (`ReceiveWelcome`, `LoadSegment`,
-  `ReceiveMutationScheduled` / `Rejected` / `Cancelled`,
-  `ReceivePowerTopologyScheduled` / `Rejected`, `Disconnected`):
+  `ReceiveSegmentMutationScheduled` / `Rejected` / `Cancelled`,
+  `ReceiveWorldMutationScheduled` / `Rejected`, `Disconnected`):
   sim mutex only.
 
 Setup-time mutations stay on the bare type — build a `NetworkedClient` /
@@ -206,7 +206,7 @@ Mid-run direct-universe mutation isn't supported on the wrapper;
 ## Maintenance convention
 
 Any change that **adds, renames, or alters the borrow shape** of a facade
-(`WorldRef`/`WorldMut`/`ClientWorld*`/`Observation*`/`WorldMutationClient`/
+(`WorldRef`/`WorldMut`/`ClientWorld*`/`Observation*`/`WorldMutator`/
 `ClientView` — or new ones) must update this doc in the same commit.
 Diagrams, the scope+borrows table, and the "when to use which" table all
 drift silently if not updated alongside the code.

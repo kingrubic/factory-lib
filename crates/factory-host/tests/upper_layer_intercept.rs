@@ -2,7 +2,7 @@
 //!
 //! Proves the construction-drone scenario: the upper game layer can
 //! defer a placement via [`ListenHost::schedule_server_mutation`],
-//! broadcasting the resulting `MutationScheduled` with a server-
+//! broadcasting the resulting `SegmentMutationScheduled` with a server-
 //! allocated handle, and the client's follow-up batch can reference
 //! that handle via `PendingInScheduled` while the deferred batch is
 //! still pending. See `docs/claude/networking.md` for the cross-batch
@@ -17,7 +17,7 @@ use factory_client::factory_core::world::mutation::{
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
 use factory_client::factory_types::{PowerRole, WorldId};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
-use factory_protocol::mutation::{MutationOp, MutationRequest};
+use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 
 fn empty_segment() -> Segment {
     Segment::new(
@@ -35,7 +35,7 @@ fn empty_segment() -> Segment {
 /// 1. Upper layer defers a factory placement via
 ///    [`ListenHost::schedule_server_mutation`] with a long delay
 ///    (drone travel time). Server allocates `h_server` and broadcasts
-///    `MutationScheduled { origin: Server, apply_at_tick: T+8 }`.
+///    `SegmentMutationScheduled { origin: Server, apply_at_tick: T+8 }`.
 /// 2. Client (mid-player-drag) submits batch 2 — `AddEdge` referencing
 ///    `h_server` via `PendingInScheduled` — *while batch 1 is still
 ///    Scheduled*. The min-apply-latency floor is set so batch 2's
@@ -62,7 +62,7 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
         .schedule_server_mutation(
             WorldId(0),
             segment_id,
-            vec![MutationOp::AddFactory {
+            vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 1, cfg),
             }],
             8,
@@ -76,9 +76,9 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     for _ in 0..4 {
         all_events.extend(listen.tick(vec![]));
     }
-    let factory_applied_pre = all_events
-        .iter()
-        .any(|ev| matches!(ev, LocalClientEvent::MutationApplied(a) if a.handle == h_server));
+    let factory_applied_pre = all_events.iter().any(
+        |ev| matches!(ev, LocalClientEvent::SegmentMutationApplied(a) if a.handle == h_server),
+    );
     assert!(
         !factory_applied_pre,
         "test invariant violated: batch 1 must still be Scheduled at the \
@@ -89,10 +89,10 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     // and current_tick=4 → batch 2 applies at tick 9, strictly after
     // batch 1's apply tick 8.
     let batch2_request_id = 42u64;
-    let submit_events = listen.tick(vec![LocalClientRequest::Mutation(MutationRequest {
+    let submit_events = listen.tick(vec![LocalClientRequest::Mutation(SegmentMutationRequest {
         request_id: batch2_request_id,
         segment_id,
-        operations: vec![MutationOp::AddEdge {
+        operations: vec![SegmentOp::AddEdge {
             spec: PendingEdgeSpec {
                 from: BeltEndpointRef::Connected(ConnectionTarget::Buffered {
                     node: BufferedNodeRef::ScheduledFactory {
@@ -120,7 +120,7 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     let factory_apply = all_events
         .iter()
         .find_map(|ev| match ev {
-            LocalClientEvent::MutationApplied(applied) if applied.handle == h_server => {
+            LocalClientEvent::SegmentMutationApplied(applied) if applied.handle == h_server => {
                 Some(applied.as_ref())
             }
             _ => None,
@@ -136,7 +136,7 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     let edge_apply = all_events
         .iter()
         .find_map(|ev| match ev {
-            LocalClientEvent::MutationApplied(applied)
+            LocalClientEvent::SegmentMutationApplied(applied)
                 if applied.request_id == batch2_request_id =>
             {
                 Some(applied.as_ref())

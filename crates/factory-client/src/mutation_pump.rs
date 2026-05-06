@@ -15,11 +15,11 @@
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::Universe;
-use factory_core::world::apply_power_topology_ops;
+use factory_core::world::apply_world_ops;
 use factory_core::world::mutation::CommitResult;
-use factory_protocol::ScheduledMutationHandle;
-use factory_protocol::mutation::{IdMappings, MutationScheduled};
-use factory_protocol::power_topology::PowerTopologyScheduled;
+use factory_protocol::mutation::SegmentMutationScheduled;
+use factory_protocol::power_topology::WorldMutationScheduled;
+use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
 use factory_types::{SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -80,7 +80,7 @@ pub(crate) fn apply_dirty_segment_effects(
 /// can't be reached by any still-connected participant's in-flight
 /// cross-batch ref.
 fn gc_handle_mappings(
-    handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, AppliedMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     current_tick: Ticks,
 ) {
@@ -137,13 +137,13 @@ fn drain_due_scheduled<T>(
 /// Runs the `factory-protocol` cross-batch resolver against the client's
 /// own `handle_mappings` mirror before forwarding each op to the builder
 /// — matches the server's pre-apply resolver pass. On a successful
-/// commit, the resulting `IdMappings` is inserted into `handle_mappings`
+/// commit, the resulting `SegmentIdMappings` is inserted into `handle_mappings`
 /// keyed by the mutation's handle, so any subsequent batch in this
 /// session that cites that handle via `PendingInScheduled` can resolve.
 pub(crate) fn apply_scheduled_mutations_impl(
     universe: &mut Universe,
-    scheduled: &mut BTreeMap<Ticks, Vec<MutationScheduled>>,
-    handle_mappings: &mut HashMap<ScheduledMutationHandle, IdMappings>,
+    scheduled: &mut BTreeMap<Ticks, Vec<SegmentMutationScheduled>>,
+    handle_mappings: &mut HashMap<ScheduledMutationHandle, AppliedMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
@@ -211,7 +211,13 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // resolve correctly). Insert even on partial failure: any op
         // that did commit gets a real id, and later cross-batch refs
         // need to find them. Drop everything else.
-        handle_mappings.insert(handle, outcome.id_mappings);
+        handle_mappings.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id,
+                mappings: outcome.id_mappings,
+            },
+        );
         apply_ticks.insert(handle, apply_tick);
     }
 }
@@ -225,7 +231,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
 /// sync runs in Phase 2 via [`apply_commit_batch`].
 pub(crate) fn apply_scheduled_power_topology_impl(
     universe: &mut Universe,
-    scheduled: &mut BTreeMap<Ticks, Vec<PowerTopologyScheduled>>,
+    scheduled: &mut BTreeMap<Ticks, Vec<WorldMutationScheduled>>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
@@ -245,7 +251,7 @@ pub(crate) fn apply_scheduled_power_topology_impl(
             );
             continue;
         };
-        let result = apply_power_topology_ops(&mut world_mut, &req.ops);
+        let result = apply_world_ops(&mut world_mut, &req.ops);
         tracing::debug!(
             "Client applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
             req.request_id,
@@ -306,15 +312,22 @@ mod tests {
         assert_eq!(map.len(), 1);
     }
 
+    fn empty_segment_mapping() -> AppliedMappings {
+        AppliedMappings::Segment {
+            segment_id: factory_types::SegmentId::new(0, 0),
+            mappings: factory_protocol::mutation::SegmentIdMappings::default(),
+        }
+    }
+
     #[test]
     fn gc_handle_mappings_keeps_recent_and_drops_stale() {
-        let mut mappings: HashMap<ScheduledMutationHandle, IdMappings> = HashMap::new();
+        let mut mappings: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
         let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
         let recent = ScheduledMutationHandle::new(1, 1);
         let stale = ScheduledMutationHandle::new(1, 2);
-        mappings.insert(recent, IdMappings::default());
+        mappings.insert(recent, empty_segment_mapping());
         apply_ticks.insert(recent, 700);
-        mappings.insert(stale, IdMappings::default());
+        mappings.insert(stale, empty_segment_mapping());
         apply_ticks.insert(stale, 100);
 
         // current_tick = 800; cutoff = 800 - 480 = 320. Stale (100) < 320
@@ -328,10 +341,10 @@ mod tests {
 
     #[test]
     fn gc_handle_mappings_early_tick_keeps_everything() {
-        let mut mappings: HashMap<ScheduledMutationHandle, IdMappings> = HashMap::new();
+        let mut mappings: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
         let mut apply_ticks: HashMap<ScheduledMutationHandle, Ticks> = HashMap::new();
         let h = ScheduledMutationHandle::new(1, 1);
-        mappings.insert(h, IdMappings::default());
+        mappings.insert(h, empty_segment_mapping());
         apply_ticks.insert(h, 10);
 
         // current_tick = 100 < LIVENESS_TIMEOUT_TICKS = 480; nothing
