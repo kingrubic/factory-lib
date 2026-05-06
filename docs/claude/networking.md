@@ -131,12 +131,10 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 - `DedicatedServer::cancel_scheduled(handle)` — withdraw a scheduled entry (segment or power-topology) before its `apply_at_tick`. Emits `BroadcastMutationCancelled` on success; `CancelError::NotFound` if the handle is unknown OR already applied (storage cannot distinguish drained-past-apply from never-existed; both collapse to the same variant).
 
 **Tick execution:**
-- `try_tick(cache_sink, power_sink)` — advance only if all clients acked (lockstep)
-- `force_tick(cache_sink, power_sink)` — advance regardless (single-player/debug)
+- `try_tick()` — advance only if all clients acked (lockstep)
+- `force_tick()` — advance regardless (single-player/debug)
 
-The `cache_sink: &mut dyn FnMut(SegmentId, &CommitResult)` parameter fires for every successful per-segment `CommitResult` produced during mutation application, before the per-client `AppliedMutation` is extracted. It is the mechanism by which `ListenHost` routes server-side commits into the client sidecar's cache layer. `DedicatedServer` passes a no-op sink internally.
-
-The `power_sink: &mut dyn FnMut(WorldId, &[FactoryRef])` parameter is the parallel surface for the world-scoped power-topology wire family: it fires once per applied `PowerTopologyRequest` with `(world_id, &affected_factories)`. `ListenHost` routes this into client-side factory-cache sync; `DedicatedServer` passes a no-op sink.
+Cache sync between server-applied commits and client-side observation flows through segment dirty/removed bitmaps, not through tick callbacks. `ListenHost` walks those bitmaps in step 4 of its tick sequence (`NetworkedClient::sync_render_caches`); networked clients receive equivalent state via the broadcast `AppliedMutation` / `SendTick` outputs.
 
 **Client management:**
 - `AssignClient { client, worlds: Vec<WorldId> }` → server resolves each world's segments, emits `SendWelcome { assigned_segments, ... }` + `SendUniverseSnapshot` (with pending mutations). Inserts the client into the registry with `sync_state = Healthy` and `acked_tick = current`.
@@ -360,7 +358,7 @@ Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved
 
 1. **Stamp liveness** for the in-process local client at `universe.current_tick()`. The loopback never forgets to ack its own client.
 2. **Forward requests** as `ServerInput` events through `server_view().process(...)`, collecting their outputs.
-3. **Run the authoritative tick** via `ServerView::force_tick` with no-op `cache_sink` / `power_sink` closures (`tick_sim`). Cache-sync deltas land in segment dirty/removed bitmaps as a side effect.
+3. **Run the authoritative tick** via `ServerView::force_tick` (`tick_sim`). Cache-sync deltas land in segment dirty/removed bitmaps as a side effect.
 4. **Sync render caches** via `NetworkedClient::sync_render_caches()` — walks segment bitmaps, post-tick executed/satisfaction state, and runs iterate-all sync (APBs, fluid pools). No local `Universe::run` — the server already ran it in step 3.
 5. **Translate server outputs** into `LocalClientEvent`s via an exhaustive match on `ServerOutput`. Adding a new `ServerOutput` variant upstream forces a compile-time decision about whether it's observable at the local-client boundary.
 
@@ -383,6 +381,6 @@ Mixing the two is allowed but should be intentional: setup-time mutators are for
 - **Server**: client management, mutation validation, liveness/resync split, `ClientRequestResync` handling, snapshot build, rate limiting
 - **Client**: networked mode (welcome → load → run), standalone mode, mutation request flow, checksum-driven resync emission
 - **Integration** (`crates/factory-server/tests/client_server_integration.rs`): multi-client sync, mutations, snapshots, client-initiated resync recovery, liveness timeout
-- **Listen-host** (`crates/factory-host/tests/listen_mode.rs`): loopback correctness, cache-sink routing, `MutationApplied` event observation, long-run liveness
+- **Listen-host** (`crates/factory-host/tests/listen_mode.rs`): loopback correctness, bitmap-driven cache sync, `MutationApplied` event observation, long-run liveness
 - **Snapshot roundtrip**: snapshot serialization in factory-core
 - **Determinism** (`crates/factory-core/tests/execution/determinism.rs`): `world_state_hash` stability + mutation detection + parallel-vs-sequential determinism. This is the per-commit enforcement of the copy-replication model's correctness contract.

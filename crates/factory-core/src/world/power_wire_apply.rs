@@ -120,9 +120,8 @@ pub fn apply_power_topology_ops(
     // marks dirty); the !merged_has_power case has no observable state
     // change for surviving-side factories (satisfaction stays 0), so
     // they don't need a dirty bit. The result.affected_factories list
-    // is now consumer-only — feeds the wire-protocol `power_sink` and
-    // ListenHost's `sync_factory_caches_batch` fan-out, neither of
-    // which inspects the dirty bitmap.
+    // is consumer-only — feeds ListenHost's `sync_factory_caches_batch`
+    // fan-out, which does not inspect the dirty bitmap.
     result
 }
 

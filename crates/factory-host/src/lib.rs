@@ -474,10 +474,9 @@ impl ListenHost {
     ///    `process()` (e.g. `BroadcastMutationScheduled`,
     ///    `RejectMutation`, `SendUniverseSnapshot` for resync requests)
     ///    are collected into the same buffer as the tick outputs.
-    /// 3. **Run the server tick** via `ServerView::force_tick` with
-    ///    no-op cache-sink closures — render-cache sync is bitmap-driven
-    ///    now (each commit sets bits in `segment.sync_dirty_*` /
-    ///    `sync_removed_*`, which Phase 2 reads).
+    /// 3. **Run the server tick** via `ServerView::force_tick` —
+    ///    render-cache sync is bitmap-driven (each commit sets bits in
+    ///    `segment.sync_dirty_*` / `sync_removed_*`, which Phase 2 reads).
     /// 4. **Sync render caches** via [`Self::sync_render_caches`], which
     ///    walks segment dirty + removed bitmaps, post-tick executed /
     ///    satisfaction state, and runs iterate-all sync for APBs + fluid
@@ -1048,13 +1047,12 @@ pub(crate) fn tick_sim_inner(
         server_out.extend(input_outputs);
     }
 
-    // Step 3: run the authoritative tick. Sinks are no-ops because
-    // cache sync is bitmap-driven now; the server outputs translated
-    // below carry every wire-protocol artifact (id_mappings, item
-    // loss, etc.) the local client needs.
+    // Step 3: run the authoritative tick. Cache sync is bitmap-driven;
+    // the server outputs translated below carry every wire-protocol
+    // artifact (id_mappings, item loss, etc.) the local client needs.
     {
         let mut view = ServerView::new(host.universe_mut(), server);
-        let tick_outputs = view.force_tick(&mut |_segment_id, _commit| {}, &mut |_, _| {});
+        let tick_outputs = view.force_tick();
         server_out.extend(tick_outputs);
     }
 

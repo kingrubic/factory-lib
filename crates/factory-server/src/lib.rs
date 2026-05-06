@@ -11,12 +11,6 @@
 //! fields live on the transient `ServerView<'a>` wrapper, constructed via
 //! `DedicatedServer::view_mut`.
 //!
-//! `ServerView::try_tick` / `force_tick` take a `cache_sink` callback parameter
-//! that fires for every successful per-segment commit. `DedicatedServer`'s
-//! forwarders supply a no-op closure internally so their public signatures are
-//! unchanged. `ListenHost` (in a future crate) supplies a real sink that routes
-//! commits into client-side cache sync.
-//!
 //! # Usage
 //!
 //! ```ignore
@@ -49,7 +43,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{CommitResult, Universe, UniverseSnapshot, apply_power_topology_ops};
+use factory_core::world::{Universe, UniverseSnapshot, apply_power_topology_ops};
 use factory_protocol::mutation::{
     AppliedMutation, IdMappings, MutationErrorKind, MutationOp, MutationRejected, MutationRequest,
     MutationScheduled, WireStaleRefDetail, WireValidationError,
@@ -63,7 +57,7 @@ use factory_protocol::{
     CancelScheduledMutation, CancellationReason, ClientId, DroneFlightSchedule, MutationCancelled,
     SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
 };
-use factory_types::{FactoryRef, SegmentId, Ticks, WorldId};
+use factory_types::{SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -504,17 +498,11 @@ pub struct ServerSubsystem {
 /// etc.) at the same time live here instead of on `ServerSubsystem`, so the
 /// borrow checker can see the two borrows as disjoint fields of the view.
 ///
-/// Constructed by `DedicatedServer::view_mut` (and in the future by
-/// `ListenHost`), which owns the `SimHost` and hands out the `&mut Universe`.
-/// Internal helpers called from multiple `ServerView` methods take disjoint
-/// field parameters directly (`&mut Universe`, `&mut HashMap<_, _>`, ...) as free
-/// functions to avoid coarse `&mut self` reborrows.
-///
-/// `try_tick` / `force_tick` take a `cache_sink: &mut dyn FnMut(SegmentId,
-/// &CommitResult)` parameter — callers cannot drive the server without
-/// supplying one. The sink fires for every successful per-segment commit
-/// inside `apply_single_mutation`, which is exactly the point
-/// `ListenHost` routes commits into client-side cache sync.
+/// Constructed by `DedicatedServer::view_mut` and by `ListenHost`, which owns
+/// the `SimHost` and hands out the `&mut Universe`. Internal helpers called
+/// from multiple `ServerView` methods take disjoint field parameters directly
+/// (`&mut Universe`, `&mut HashMap<_, _>`, ...) as free functions to avoid
+/// coarse `&mut self` reborrows.
 pub struct ServerView<'a> {
     universe: &'a mut Universe,
     server: &'a mut ServerSubsystem,
@@ -616,14 +604,14 @@ impl DedicatedServer {
     /// Returns empty if not all clients have acknowledged the current tick.
     /// Returns `TickCompleted` and `SendTick` outputs on success.
     pub fn try_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().try_tick(&mut |_, _| {}, &mut |_, _| {})
+        self.view_mut().try_tick()
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     ///
     /// Use this for single-player mode or when clients are considered optional.
     pub fn force_tick(&mut self) -> Vec<ServerOutput> {
-        self.view_mut().force_tick(&mut |_, _| {}, &mut |_, _| {})
+        self.view_mut().force_tick()
     }
 
     /// Returns whether all clients have acknowledged the current tick.
@@ -1418,27 +1406,7 @@ impl<'a> ServerView<'a> {
     ///
     /// Returns empty if not all clients have acknowledged the current tick.
     /// Returns `TickCompleted` and `SendTick` outputs on success.
-    ///
-    /// `cache_sink` fires with `(segment_id, &commit)` for every successful
-    /// per-segment `CommitResult` produced during mutation application,
-    /// before `id_mappings` / `item_loss` are extracted. This is the ONLY
-    /// hook that sees the full `CommitResult` (including `recipe_changes`
-    /// and `belt_modifications`, which are otherwise dropped on the floor
-    /// on the dedicated-server path). `ListenHost` will route this sink
-    /// into client-side cache sync; `DedicatedServer` passes a no-op.
-    ///
-    /// The sink only covers *structural* mutations. Per-tick simulation
-    /// state transitions produced by `Universe::run()` do NOT go through the
-    /// sink — they're observed by the client's `post_tick_sync` path,
-    /// which reads post-tick universe state directly. This split is
-    /// intentional: `CommitResult` describes structural changes only,
-    /// so feeding simulation deltas through the same pipe would conflate
-    /// two very different kinds of update.
-    pub fn try_tick(
-        &mut self,
-        cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-        power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
-    ) -> Vec<ServerOutput> {
+    pub fn try_tick(&mut self) -> Vec<ServerOutput> {
         if !self.server.all_clients_ready(self.universe) {
             debug!(
                 "Waiting for client acks before tick {}",
@@ -1446,22 +1414,12 @@ impl<'a> ServerView<'a> {
             );
             return vec![];
         }
-        execute_tick_impl(self.universe, self.server, cache_sink, power_sink)
+        execute_tick_impl(self.universe, self.server)
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
-    ///
-    /// See [`try_tick`](Self::try_tick) for `cache_sink` semantics.
-    /// `power_sink` is the parallel surface for power-topology apply
-    /// affected factories: it fires once per applied `PowerTopologyRequest`
-    /// with `(world_id, &affected_factories)`. `DedicatedServer` passes a
-    /// no-op; `ListenHost` routes this into client-side factory-cache sync.
-    pub fn force_tick(
-        &mut self,
-        cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-        power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
-    ) -> Vec<ServerOutput> {
-        execute_tick_impl(self.universe, self.server, cache_sink, power_sink)
+    pub fn force_tick(&mut self) -> Vec<ServerOutput> {
+        execute_tick_impl(self.universe, self.server)
     }
 }
 
@@ -1944,16 +1902,9 @@ struct AppliedPowerTopologyOutcome {
 
 /// Apply all power-topology requests scheduled for the current tick
 /// (before `universe.run()`). Sibling to `apply_pending_mutations_impl`.
-///
-/// `power_sink` fires once per successfully-applied request with
-/// `(world_id, &affected_factories)`. Listen-host wires this into its
-/// client-side factory-cache sync so an observed factory's
-/// `power_satisfaction` reflects the post-apply state on the same tick
-/// as the server.
 fn apply_pending_power_topology_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
-    power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
 ) -> AppliedPowerTopologyOutcome {
     let apply_tick = universe.current_tick() + 1;
 
@@ -2002,9 +1953,6 @@ fn apply_pending_power_topology_impl(
             .expect("world liveness rechecked above");
         let result = apply_power_topology_ops(&mut world_mut, &req.wire.ops);
         let op_failures = result.op_failures;
-        if !result.affected_factories.is_empty() {
-            power_sink(req.wire.world_id, &result.affected_factories);
-        }
 
         debug!(
             "Applied power-topology request_id={} on world {:?} at tick {} ({} failures)",
@@ -2035,20 +1983,12 @@ fn apply_pending_power_topology_impl(
 }
 
 /// Free-function helper: run one simulation tick and collect outputs.
-///
-/// Threads `cache_sink` down through mutation application so listen-mode can
-/// observe every successful commit before its metadata is dropped.
-fn execute_tick_impl(
-    universe: &mut Universe,
-    server: &mut ServerSubsystem,
-    cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
-    power_sink: &mut dyn FnMut(WorldId, &[FactoryRef]),
-) -> Vec<ServerOutput> {
+fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> Vec<ServerOutput> {
     // Apply pending mutations before running the simulation
     let AppliedMutationsOutcome {
         applied,
         rejections: apply_rejections,
-    } = apply_pending_mutations_impl(universe, server, cache_sink);
+    } = apply_pending_mutations_impl(universe, server);
 
     // Apply pending power-topology requests in the same pre-tick slot so
     // both wire families observe a deterministic apply order across
@@ -2058,7 +1998,7 @@ fn execute_tick_impl(
     let AppliedPowerTopologyOutcome {
         applied: power_topology_applied,
         rejections: power_topology_rejections,
-    } = apply_pending_power_topology_impl(universe, server, power_sink);
+    } = apply_pending_power_topology_impl(universe, server);
 
     // Run the simulation
     universe.run();
@@ -2150,7 +2090,6 @@ struct AppliedMutationsOutcome {
 fn apply_pending_mutations_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
-    cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> AppliedMutationsOutcome {
     // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
     // current_tick() is the tick *about* to run (universe.run() increments it afterward).
@@ -2180,7 +2119,7 @@ fn apply_pending_mutations_impl(
         let request_id = mutation.wire.request_id;
         let segment_id = mutation.wire.segment_id;
         let originator = mutation.originator;
-        let result = apply_single_mutation(universe, &server.handle_index, mutation, cache_sink);
+        let result = apply_single_mutation(universe, &server.handle_index, mutation);
 
         match result {
             Ok(applied_mutation) => {
@@ -2286,7 +2225,6 @@ fn apply_single_mutation(
     universe: &mut Universe,
     handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
     mutation: ScheduledMutation,
-    cache_sink: &mut dyn FnMut(SegmentId, &CommitResult),
 ) -> Result<AppliedMutation, MutationErrorKind> {
     let ScheduledMutation {
         wire,
@@ -2327,8 +2265,6 @@ fn apply_single_mutation(
         }
     };
 
-    // Fire the cache sink before consuming `commit_result.item_loss`.
-    cache_sink(segment_id, &outcome.commit_result);
     Ok(AppliedMutation {
         request_id,
         handle,
@@ -3437,63 +3373,6 @@ mod tests {
 
         // Pending queue should be empty
         assert_eq!(subsystem.pending_mutation_count(), 0);
-    }
-
-    #[test]
-    fn cache_sink_fires_on_successful_commit_with_full_result() {
-        // The sink exists so that listen-host mode can observe the full
-        // CommitResult (recipe_changes / belt_modifications / id_mappings)
-        // before it's partially extracted into AppliedMutation and dropped.
-        // On the dedicated-server path the sink is a no-op, so this
-        // test is the only place the wiring is exercised. If this test
-        // breaks, ListenHost's cache-sync correctness breaks with it.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-
-        subsystem.process(ServerInput::ClientMutation {
-            client: ClientHandle(1),
-            request: MutationRequest {
-                request_id: 7,
-                segment_id,
-                operations: vec![MutationOp::AddStorage {
-                    spec: StorageSpec::new(500, cfg),
-                }],
-            },
-        });
-
-        let mut observed: Vec<(SegmentId, usize)> = Vec::new();
-        let mut sink = |sid: SegmentId, commit: &CommitResult| {
-            // Record enough of the commit to prove we saw the full struct,
-            // not just a pre-extraction subset.
-            observed.push((
-                sid,
-                commit.added_storages.iter().filter(|s| s.is_some()).count(),
-            ));
-        };
-        let _outputs = subsystem.view_mut().force_tick(&mut sink, &mut |_, _| {});
-
-        assert_eq!(
-            observed.len(),
-            1,
-            "sink must fire exactly once per successful commit"
-        );
-        assert_eq!(observed[0].0, segment_id);
-        assert_eq!(
-            observed[0].1, 1,
-            "sink observed CommitResult must carry the full added_storages (not pre-extracted)"
-        );
-    }
-
-    #[test]
-    fn cache_sink_does_not_fire_when_no_mutations_scheduled() {
-        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
-
-        let mut fire_count = 0usize;
-        let mut sink = |_: SegmentId, _: &CommitResult| {
-            fire_count += 1;
-        };
-        let _outputs = subsystem.view_mut().force_tick(&mut sink, &mut |_, _| {});
-
-        assert_eq!(fire_count, 0);
     }
 
     #[test]

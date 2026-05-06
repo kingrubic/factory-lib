@@ -35,8 +35,8 @@ fn empty_segment() -> Segment {
 /// universe AND the client's factory cache observes it without any
 /// explicit client-side `mutate_segment` call. This is the central
 /// correctness claim of the listen-host loopback: server-originated
-/// commits must flow into the client cache layer via the cache-sink
-/// wired through `ListenHost::tick`.
+/// commits must flow into the client cache layer via the bitmap-driven
+/// render-cache sync wired through `ListenHost::tick`.
 #[test]
 fn listen_mode_server_mutation_routes_into_client_caches() {
     let mut listen = ListenHost::new();
@@ -99,13 +99,14 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     );
     drop(segment);
 
-    // Factory cache still observes factory 0 — proving the cache sink kept
-    // the client cache layer coherent without any direct `mutate_segment`.
+    // Factory cache still observes factory 0 — proving the bitmap-driven
+    // render-cache sync kept the client cache layer coherent without any
+    // direct `mutate_segment`.
     let factory_cache = listen.services().factory_cache(segment_id).unwrap();
     assert!(
         factory_cache.is_observed(FactoryId::new(0)),
         "factory cache should still observe factory 0 after the loopback \
-         mutation (the sink should not have pruned the pre-observed entry)"
+         mutation (sync should not have pruned the pre-observed entry)"
     );
 }
 

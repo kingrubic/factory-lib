@@ -13,7 +13,7 @@
 //! a constructor that built a `NetworkedClient` in `Running` state without
 //! going through a networked welcome handshake — now uses
 //! `factory_host::ListenHost::new()`, so the old "offline" tests actually
-//! exercise the listen-host tick path (server tick → cache sink → client
+//! exercise the listen-host tick path (server tick → bitmap-driven render
 //! cache sync). Networked-mode tests (those that used `NetworkedClient::new()`
 //! plus a synthetic welcome) are unchanged.
 
