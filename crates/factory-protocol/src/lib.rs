@@ -232,7 +232,7 @@ pub enum CancellationReason {
     /// Under lockstep determinism the client's own local apply should
     /// fail the same way deterministically; this broadcast is therefore
     /// **not** the authoritative teardown signal (the client's own
-    /// `universe.mutate_segment` returning `Err` is). It's a belt-and-
+    /// `commit_segment_batch` returning `Err` is). It's a belt-and-
     /// suspenders signal useful for:
     /// - **Desync detection**: if a client's local apply succeeded while
     ///   the server's broadcast says `ApplyFailed`, the state has

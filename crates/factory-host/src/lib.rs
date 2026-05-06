@@ -24,8 +24,8 @@
 //! Every successful per-segment commit produced by the server tick is routed
 //! back into the client's cache layer via `ClientView::apply_commit_cache_effects`,
 //! so a mutation submitted through the loopback (or through `server_view()`
-//! directly) immediately appears in client-side caches without any
-//! explicit client-side `mutate_segment` call.
+//! directly) immediately appears in client-side caches via the bitmap-driven
+//! sync wired through `ListenHost::tick`.
 //!
 //! # The loopback boundary
 //!

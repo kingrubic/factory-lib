@@ -129,7 +129,6 @@ fn factory_resumes_after_mutation_attaches_belt() {
             belt_speed: ITEM_SIZE as BeltSpeed,
         });
         // Now mutate: add a storage and connect it to the factory's output.
-        // The closure doesn't return — mutate_segment calls commit automatically.
         universe.commit_segment_batch(segment_id, batch)
     }
     .unwrap()

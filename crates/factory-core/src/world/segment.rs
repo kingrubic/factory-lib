@@ -1947,12 +1947,12 @@ impl Segment {
         self.sync_satisfaction_changed
             .clear_and_resize(self.factory_arrays.len());
         // Cache-tracking bitmaps: resize WITHOUT clearing. Bits set by
-        // mutations between ticks (via `Universe::mutate_segment` /
-        // `SegmentMutation::commit`, before `run()` starts) must survive
-        // to be consumed by `sync_entities` AFTER `run()` completes; the
-        // client clears them via `clear_dirty_bitmaps` at the end of
-        // `sync_entities`. Server-only builds (no `client-cache-tracking`
-        // feature) compile `CacheTracking::prepare`'s body to a no-op,
+        // mutations between ticks (via `Universe::commit_segment_batch`,
+        // before `run()` starts) must survive to be consumed by
+        // `sync_entities` AFTER `run()` completes; the client clears
+        // them via `clear_dirty_bitmaps` at the end of `sync_entities`.
+        // Server-only builds (no `client-cache-tracking` feature)
+        // compile `CacheTracking::prepare`'s body to a no-op,
         // so the bitmaps stay at len 0.
         self.cache_tracking.prepare(ArenaLens {
             factories: self.factory_arrays.len(),

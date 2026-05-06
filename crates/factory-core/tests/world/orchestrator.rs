@@ -342,13 +342,12 @@ fn mutate_segment_invalid_id_returns_none() {
     assert!(result.is_none());
 }
 
-/// Phase 5 validation: the imperative `commit_segment_batch` path must
-/// produce the same observable segment state as the closure-form
-/// `mutate_segment` path for an identical sequence of queued ops.
-/// Builds a small batch (factory + storage + edge), commits it via the
-/// owned-batch API, and asserts the segment state matches what
-/// `mutate_segment_adds_factory` produces. Also verifies the post-commit
-/// pending → real id resolution still works through `commit.factory(p)`.
+/// Asserts that pending → real id resolution works after
+/// `commit_segment_batch`: builds a small batch (single factory),
+/// commits it, and resolves the `PendingFactoryId` returned by
+/// `add_factory` to the real `FactoryId` through `commit.factory(p)`.
+/// Companion to `mutate_segment_adds_factory`, which exercises the
+/// same path without the pending-id lookup.
 #[test]
 fn commit_segment_batch_matches_closure_form() {
     use factory_core::world::mutation::SegmentMutationBatch;
@@ -383,7 +382,7 @@ fn commit_segment_batch_matches_closure_form() {
         .factory(pending_factory)
         .expect("AddFactory at position 0 populates added_factories[0]");
 
-    // Same observable segment state as the closure-form sibling test
+    // Same observable segment state as `mutate_segment_adds_factory`
     // above: one factory with the requested ticks_per_cycle and recipe.
     let segment_lock = universe.segment(segment).unwrap();
     let segment_guard = segment_lock.lock().unwrap();
@@ -398,9 +397,7 @@ fn commit_segment_batch_matches_closure_form() {
     assert_eq!(recipe.output_products[0].quantity, 2);
 }
 
-/// `commit_segment_batch` returns `None` for an unknown segment, same
-/// as `mutate_segment`. Confirms the two paths share the
-/// segment-not-found behavior end-to-end.
+/// `commit_segment_batch` returns `None` for an unknown segment.
 #[test]
 fn commit_segment_batch_invalid_id_returns_none() {
     use factory_core::world::mutation::SegmentMutationBatch;

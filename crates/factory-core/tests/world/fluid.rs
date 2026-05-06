@@ -1857,7 +1857,7 @@ fn recipe_change_swaps_fluid_type() {
 // =========================================================================
 
 /// Attempting to shrink fluid buffers below what the active recipe requires
-/// should return a `RecipeOperationFailed` error through `Universe::mutate_segment`.
+/// should return a `RecipeOperationFailed` error through `Universe::commit_segment_batch`.
 ///
 /// The guard checks `recipe.fluid_inputs.len()`, so we first set a recipe
 /// that includes fluid batches, then try to shrink below that count.

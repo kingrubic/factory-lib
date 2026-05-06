@@ -1,8 +1,8 @@
 //! Builders for constructing test factories, segments, and common patterns.
 //!
 //! These builders are designed for tests and examples. For production code,
-//! use the `Universe` API to add segments and `Universe::mutate_segment` to modify
-//! segment internals.
+//! use the `Universe` API to add segments and `Universe::commit_segment_batch`
+//! to modify segment internals.
 
 use crate::logistics::buffer::{BufferFilter, ConnectionBufferArrays};
 use crate::logistics::config::SlotLimitConfigRegistry;

@@ -423,7 +423,7 @@ pub struct NetworkedClient {
 
 /// Transient bundle of `&mut Universe + &mut ClientServices` for the few
 /// remaining single-segment cache-sync paths (e.g.
-/// [`ClientView::mutate_segment`] and
+/// [`ClientView::commit_segment_batch`] and
 /// [`ClientView::apply_commit_cache_effects`]).
 ///
 /// The full three-phase tick path lives on [`NetworkedClient::tick_sim`] /

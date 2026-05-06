@@ -29,10 +29,10 @@ use crate::services::ClientServices;
 /// Pure same-frame coherency hook: locks the segment, walks every
 /// `CacheTracking` bitmap (dirty + removed + buffer-ids-changed)
 /// populated by the mutation, and syncs the matching cache entries.
-/// Used by `ClientView::mutate_segment` and the world-facade direct
-/// `mutate_segment` path. The full tick path (`tick_sim` →
-/// `sync_render_caches`) doesn't use this — `post_tick_sync` walks the
-/// same bitmaps once per segment for every tick.
+/// Used by `ClientView::commit_segment_batch` and the world-facade
+/// direct `commit_segment_batch` path. The full tick path (`tick_sim`
+/// → `sync_render_caches`) doesn't use this — `post_tick_sync` walks
+/// the same bitmaps once per segment for every tick.
 ///
 /// `_commit` is unused: every cache-relevant signal is now bitmap-driven
 /// (removals, dirty marks, buffer-ID changes). Kept in the signature so

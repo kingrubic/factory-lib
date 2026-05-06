@@ -4014,7 +4014,7 @@ mod overlay_pr6 {
     /// Build a harness with a single supplier drone station + chest +
     /// factory. Both sides (server + each client) must build identical
     /// segments — the lockstep contract requires byte-equal world state
-    /// across participants. The station is added via `mutate_segment`
+    /// across participants. The station is added via `commit_segment_batch`
     /// after segment insertion (SegmentBuilder doesn't support stations).
     fn build_harness_with_station(num_clients: usize) -> TestHarness {
         let mut universe = Universe::new();

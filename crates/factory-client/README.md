@@ -82,7 +82,7 @@ See [`docs/claude/client-integration.md`](../../docs/claude/client-integration.m
 | `SimState` | Sim-only state (request bookkeeping, scheduled mutations, state machine). Owned by `NetworkedClient`. Disjoint from `ClientServices` so Phase 1 (sim advance) doesn't touch render caches. |
 | `ClientServices` | Per-segment / per-world render caches. Mutated only in Phase 2 (`sync_render_caches`) and Phase 3 read via `render_view()`. |
 | `RenderView<'a>` | `&self`-flavoured Phase 3 facade returned by `client.render_view()` — disjoint from sim advance / cache sync. |
-| `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientServices }` bundle used by single-segment cache-sync paths (e.g. `mutate_segment`). The full three-phase tick path bypasses this. |
+| `ClientView<'a>` | Transient `{ &mut Universe, &mut ClientServices }` bundle used by single-segment cache-sync paths (e.g. `commit_segment_batch`, `apply_commit_cache_effects`). The full three-phase tick path bypasses this. |
 | `ClientWorldRef` / `ClientWorldMut` | Per-world facades reached from `client.world(w)` / `client.world_mut(w)`. Deref to core `WorldRef` / `WorldMut` for session-scope queries. |
 | `ObservationRef` / `ObservationMut` | Per-world observation facades reached from `client.observation(w)` / `client.observation_mut(w)`. Deliberately decoupled from mutation. |
 | `WorldMutationClient` | Wire submission facade reached from `client.world_mut(w)?.mutations()`. Handles both `request_segment` and `request_power_topology` wire families plus `cancel`. |

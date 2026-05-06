@@ -1,4 +1,4 @@
-//! Integration tests for mutations applied through `Universe::mutate_segment`.
+//! Integration tests for mutations applied through `Universe::commit_segment_batch`.
 //!
 //! These tests verify that belt topology mutations (extend, shrink) and
 //! factory removal with combined power+fluid cleanup work correctly when

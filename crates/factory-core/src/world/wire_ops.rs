@@ -378,10 +378,11 @@ const WIRE_DEFAULT_FLUID_PRODUCER_CAPACITY: CompactFluidVolume = 0;
 /// [`validate_wire_ops`].
 ///
 /// Compat wrapper: forwards to [`apply_ops_to_batch`] via `SegmentMutation`'s
-/// `DerefMut<Target = SegmentMutationBatch>`. Wire callers that already
-/// hold a `&mut SegmentMutation<'_>` (e.g. inside a `mutate_segment`
-/// closure) keep their existing call shape; new callers building an
-/// owned batch outside the lock can use [`apply_ops_to_batch`] directly.
+/// `DerefMut<Target = SegmentMutationBatch>`. Internal callers that
+/// already hold a `&mut SegmentMutation<'_>` (e.g. via
+/// `Segment::begin_mutation()` in tests or builders) keep their existing
+/// call shape; callers building an owned batch outside the lock should
+/// use [`apply_ops_to_batch`] directly.
 pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
     apply_ops_to_batch(m, ops)
 }
@@ -397,9 +398,7 @@ pub fn apply_ops_to_mutation(m: &mut SegmentMutation<'_>, ops: &[MutationOp]) {
 /// shift every subsequent wire ref's resolution. Debug builds enforce
 /// this with a `debug_assert!`; release builds would silently
 /// misresolve. Every production caller satisfies the precondition by
-/// routing through a fresh `SegmentMutation` via
-/// [`Universe::mutate_segment`] or through a freshly-constructed
-/// `SegmentMutationBatch`.
+/// passing a freshly-constructed `SegmentMutationBatch`.
 pub fn apply_ops_to_batch(
     m: &mut crate::world::mutation::SegmentMutationBatch,
     ops: &[MutationOp],
@@ -409,8 +408,7 @@ pub fn apply_ops_to_batch(
         "apply_ops_to_batch requires a fresh batch: wire Pending(N) refs \
          resolve by per-kind counter offset, so any prior add_* on this \
          batch shifts every subsequent wire ref's resolution. Build a \
-         fresh SegmentMutationBatch (or use the closure form via \
-         Universe::mutate_segment) before applying wire ops."
+         fresh SegmentMutationBatch before applying wire ops."
     );
     for op in ops {
         match op {

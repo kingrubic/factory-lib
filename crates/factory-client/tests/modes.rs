@@ -2478,8 +2478,8 @@ fn belt_extend_mutation_wakes_belt_for_cache_sync() {
 // Cache Consistency After Structural Mutation
 // =========================================================================
 
-/// After removing a belt via `client.mutate_segment()`, the belt cache entry
-/// is automatically pruned. The wrapper reads `CommitResult::removed_belts`
+/// After removing a belt via `client.commit_segment_batch()`, the belt cache
+/// entry is automatically pruned. The wrapper reads `CommitResult::removed_belts`
 /// and calls `cache.remove()` for each.
 #[test]
 fn belt_cache_after_belt_removal() {
@@ -2552,7 +2552,7 @@ fn belt_cache_after_belt_removal() {
     .unwrap()
     .unwrap();
 
-    // Belt cache entry should be pruned immediately by mutate_segment().
+    // Belt cache entry should be pruned immediately by commit_segment_batch().
     // The cache partition may be gone entirely if the removed belt was the
     // only observed one in the segment — either outcome is correct.
     if let Some(cache) = client.belt_cache_mut(segment_id) {
@@ -2566,8 +2566,8 @@ fn belt_cache_after_belt_removal() {
     client.tick(vec![]);
 }
 
-/// After removing an observed factory via `client.mutate_segment()`, the factory
-/// is automatically unobserved and its cache entry is cleaned up.
+/// After removing an observed factory via `client.commit_segment_batch()`, the
+/// factory is automatically unobserved and its cache entry is cleaned up.
 #[test]
 fn factory_cache_after_factory_removal() {
     use factory_core::world::mutation::{
@@ -2644,7 +2644,7 @@ fn factory_cache_after_factory_removal() {
     .unwrap()
     .unwrap();
 
-    // Factory should be unobserved and cache entry cleaned up by mutate_segment()
+    // Factory should be unobserved and cache entry cleaned up by commit_segment_batch()
     let cache = client.services().factory_cache(segment_id).unwrap();
     assert!(
         !cache.is_observed(factory_id),
@@ -3793,7 +3793,7 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
     };
     assert!(
         result.is_some(),
-        "mutate_segment must find the segment and run"
+        "commit_segment_batch must find the segment and run"
     );
     assert!(
         result.unwrap().is_ok(),

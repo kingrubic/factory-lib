@@ -6,7 +6,7 @@
 //! the reserved `LISTEN_HOST_LOCAL_CLIENT` handle, and translates the
 //! resulting server outputs into events addressed to the in-process
 //! local client. Server-originated structural commits reach the client
-//! cache layer without any explicit `mutate_segment` call.
+//! cache layer via the bitmap-driven sync wired through `ListenHost::tick`.
 
 use factory_client::SlotLimitConfig;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
@@ -32,11 +32,11 @@ fn empty_segment() -> Segment {
 
 /// Submits a `LocalClientRequest::Mutation` that adds a factory, advances
 /// one `tick`, and asserts the new factory is visible in the shared
-/// universe AND the client's factory cache observes it without any
-/// explicit client-side `mutate_segment` call. This is the central
-/// correctness claim of the listen-host loopback: server-originated
-/// commits must flow into the client cache layer via the bitmap-driven
-/// render-cache sync wired through `ListenHost::tick`.
+/// universe AND the client's factory cache observes it via the
+/// bitmap-driven render-cache sync wired through `ListenHost::tick`.
+/// This is the central correctness claim of the listen-host loopback:
+/// server-originated commits must flow into the client cache layer
+/// without the embedder having to drive cache sync explicitly.
 #[test]
 fn listen_mode_server_mutation_routes_into_client_caches() {
     let mut listen = ListenHost::new();
@@ -100,8 +100,8 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     drop(segment);
 
     // Factory cache still observes factory 0 — proving the bitmap-driven
-    // render-cache sync kept the client cache layer coherent without any
-    // direct `mutate_segment`.
+    // render-cache sync kept the client cache layer coherent through
+    // the loopback alone.
     let factory_cache = listen.services().factory_cache(segment_id).unwrap();
     assert!(
         factory_cache.is_observed(FactoryId::new(0)),

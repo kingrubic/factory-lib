@@ -1591,10 +1591,11 @@ impl Universe {
     // Segment Mutation
     // -------------------------------------------------------------------------
 
-    /// Imperative-form mutation: applies an owned [`SegmentMutationBatch`]
-    /// built outside the segment lock. Mirrors [`mutate_segment`]'s
-    /// commit + side-effect pipeline exactly — both go through
-    /// [`commit_segment_locked`].
+    /// Applies an owned [`SegmentMutationBatch`] built outside the
+    /// segment lock. Single entry point for queued segment mutations;
+    /// runs through [`commit_segment_locked`] so post-commit
+    /// side-effects (power-graph membership, fluid cleanup, render
+    /// caches) cannot diverge.
     ///
     /// Lets callers compose mutations imperatively with `?` propagation
     /// and helper-function reuse, then submit the whole batch as one
@@ -1615,7 +1616,6 @@ impl Universe {
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
     ///
-    /// [`mutate_segment`]: Universe::mutate_segment
     /// [`commit_segment_locked`]: Universe::commit_segment_locked
     /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
     #[allow(clippy::result_large_err)]
@@ -1635,19 +1635,18 @@ impl Universe {
     /// offline reports, fluid detachment for removed factories).
     ///
     /// Single source of truth for the segment-mutation lock + post-commit
-    /// pipeline. Both [`mutate_segment`] (closure form) and
-    /// `commit_segment_batch` (owned-batch form, see future phases) call
-    /// this helper. Keeping the post-commit step here means alternative
-    /// mutation entry points cannot diverge on side-effect handling.
+    /// pipeline. [`commit_segment_batch`] routes through this helper so
+    /// post-commit side-effects (power-graph, fluid cleanup, render
+    /// caches) cannot diverge across alternative entry points.
     ///
-    /// `f` receives a `&mut Segment` and the universe's slot-limit registry
-    /// and returns the commit result. Building the [`SegmentMutation`] is
-    /// the caller's responsibility — closure callers do `begin_mutation()`,
-    /// owned-batch callers do `SegmentMutation::from_batch(...)`.
+    /// `f` receives a `&mut Segment` and the universe's slot-limit
+    /// registry and returns the commit result. Building the
+    /// [`SegmentMutation`] is the caller's responsibility —
+    /// `commit_segment_batch` uses `SegmentMutation::from_batch(...)`.
     ///
     /// [`apply_commit_side_effects`]: Universe::apply_commit_side_effects
     /// [`CommitResult`]: super::mutation::CommitResult
-    /// [`mutate_segment`]: Universe::mutate_segment
+    /// [`commit_segment_batch`]: Universe::commit_segment_batch
     /// [`SegmentMutation`]: super::mutation::SegmentMutation
     #[allow(clippy::result_large_err)]
     fn commit_segment_locked<F>(

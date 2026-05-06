@@ -21,7 +21,7 @@
 //!    `crates/factory-client/src/world.rs`.
 //!
 //! 3. **Standalone offline-path roundtrip** — `NetworkedClient::new_standalone()`
-//!    + `world_mut(sole).add_segment(seg)` + `world_mut(sole).mutate_segment(...)`
+//!    + `world_mut(sole).add_segment(seg)` + `world_mut(sole).commit_segment_batch(seg, batch)`
 //!    + `tick()` + `world(sole).factory_status(f)` succeeds end-to-end through
 //!      the facade with no flat-method fallback.
 //!
@@ -193,7 +193,7 @@ fn mutate_segment_cross_world_returns_none() {
     };
     assert!(
         result.is_none(),
-        "cross-world mutate_segment must return None"
+        "cross-world commit_segment_batch must return None"
     );
 }
 
@@ -259,7 +259,7 @@ fn standalone_world_facade_roundtrip() {
         .add_segment(segment)
         .unwrap();
 
-    // mutate_segment with a no-op closure exercises the facade's commit path.
+    // commit_segment_batch with an empty batch exercises the facade's commit path.
     let result = {
         let batch = SegmentMutationBatch::new();
 
@@ -1672,8 +1672,9 @@ fn removed_tank_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
             .contains(&t_a)
     );
 
-    // Remove t_a. `remove_tank` routes through mutate_segment → commit →
-    // bitmap-driven `apply_dirty_caches` (reads `cache_tracking.tank_removed`).
+    // Remove t_a. `remove_tank` routes through commit_segment_batch →
+    // apply_commit_cache_effects → bitmap-driven `apply_dirty_caches`
+    // (reads `cache_tracking.tank_removed`).
     client
         .world_mut(world)
         .unwrap()

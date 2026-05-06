@@ -309,7 +309,7 @@ fn items_flow_through_router_to_multiple_storages() {
 }
 
 // =========================================================================
-// Universe::mutate_segment with Router
+// Universe::commit_segment_batch with Router
 // =========================================================================
 
 #[test]
@@ -341,7 +341,7 @@ fn world_mutate_segment_creates_router() {
             belt_length: BELT_LENGTH,
             belt_speed: BELT_SPEED,
         });
-        // Add a router via Universe::mutate_segment
+        // Add a router via Universe::commit_segment_batch
         universe.commit_segment_batch(segment_id, batch)
     };
 

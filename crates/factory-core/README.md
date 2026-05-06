@@ -73,9 +73,9 @@ let satisfaction = universe.world(w).unwrap()
 |---|---|---|
 | Session | `Universe` directly | `add_slot_limit_config`, `add_drone_network`, `current_tick`, `run` |
 | Per-world | `universe.world(w)` / `universe.world_mut(w)` | `add_power_node`, `add_passive_generator`, `add_segment`, `storage_item_count`, `power_satisfaction`, `fluid_network_stats` |
-| Segment | `segment.begin_mutation().commit(&registry)` or `universe.mutate_segment(id, \|m\| ...)` | `add_factory`, `add_edge`, `add_router`, `add_storage`, `add_station` |
+| Segment | `universe.commit_segment_batch(id, batch)` (build a `SegmentMutationBatch` outside the lock) | `add_factory`, `add_edge`, `add_router`, `add_storage`, `add_station` |
 
-Segment-scoped mutation via `mutate_segment` bypasses render cache invalidation, which is fine for core tests but wrong for game code — integrate via `factory-client` instead.
+Segment-scoped mutation via `Universe::commit_segment_batch` bypasses render cache invalidation, which is fine for core tests but wrong for game code — integrate via `factory-client` instead.
 
 ## Module Structure
 

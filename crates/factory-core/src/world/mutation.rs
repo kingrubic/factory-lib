@@ -2290,12 +2290,13 @@ pub enum DroneCountChange {
 /// `Universe::commit_segment_batch` (or its `ClientView` counterpart) to
 /// apply.
 ///
-/// `SegmentMutation` is the closure-form facade that combines a batch
-/// with a `&mut Segment`; it [`Deref`]s to `SegmentMutationBatch` so the
-/// closure-form callers can call queued-op methods through the existing
-/// `&mut SegmentMutation<'_>` handle without behavior change. Immediate
-/// operations (`storage_set_slot`, `factory_buffer_push`, `wake_belt`,
-/// etc.) stay on `SegmentMutation` because they need the segment borrow.
+/// `SegmentMutation` is the internal facade that combines a batch with a
+/// `&mut Segment`; it [`Deref`]s to `SegmentMutationBatch` so internal
+/// callers (e.g. `factory-core` tests reaching it via
+/// `Segment::begin_mutation()`) can invoke queued-op methods through the
+/// `&mut SegmentMutation<'_>` handle. Immediate operations
+/// (`storage_set_slot`, `factory_buffer_push`, `wake_belt`, etc.) live
+/// only on `SegmentMutation` because they need the segment borrow.
 pub struct SegmentMutationBatch {
     pending: Vec<PendingOperation>,
     pending_factory_count: u16,
@@ -2404,9 +2405,9 @@ impl<'a> SegmentMutation<'a> {
     /// Construct a `SegmentMutation` from a pre-built `SegmentMutationBatch`
     /// and a segment borrow. Used by `Universe::commit_segment_batch` /
     /// `ClientView::commit_segment_batch` to apply an owned batch built
-    /// outside the lock inside the same commit pipeline the closure form
-    /// uses. `pub(in crate::world)` so only the world module's submodules
-    /// can call it; external callers go through `commit_segment_batch`.
+    /// outside the lock inside the shared commit pipeline.
+    /// `pub(in crate::world)` so only the world module's submodules can
+    /// call it; external callers go through `commit_segment_batch`.
     pub(in crate::world) fn from_batch(
         segment: &'a mut Segment,
         batch: SegmentMutationBatch,

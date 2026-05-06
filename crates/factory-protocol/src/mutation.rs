@@ -187,8 +187,9 @@ pub enum WireApplyError {
 ///    surviving `BeltIdRef::Pending` / `FluidTankIdRef::Pending` to
 ///    their post-filter kind-positions, and surfaces dropped-target
 ///    refs as `is_dependency_failure: true` cascades.
-/// 4. Apply: hands the post-filter `effective_ops` to
-///    `apply_ops_to_mutation` inside `universe.mutate_segment`.
+/// 4. Apply: lowers the post-filter `effective_ops` into a
+///    `SegmentMutationBatch` via `apply_ops_to_batch`, then submits it
+///    through `universe.commit_segment_batch`.
 /// 5. Re-key: builds `IdMappings` keyed by original wire kind-position
 ///    so cross-batch refs from later batches resolve correctly.
 ///

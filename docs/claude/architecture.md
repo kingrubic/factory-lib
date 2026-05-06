@@ -130,7 +130,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 
 - **`Universe`**: Top-level container holding worlds + global state.
   - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`).
-  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `mutate_segment()` (closure form) / `commit_segment_batch()` (owned-batch form), `state_hash()`, `snapshot()`.
+  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `commit_segment_batch()`, `state_hash()`, `snapshot()`.
   - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-world code. Forwarding lives inline in `world/orchestrator.rs` (the standalone `power_forwarding.rs` file was folded in; see commit `01f6c08`).
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
 
@@ -141,7 +141,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 
 - **`Segment`**: Self-contained execution unit with internal SoA storage.
   - **Key methods**: `factory_count()`, `belt_count()`, `storage_count()`, `alive_belts()`, `begin_mutation()`
-  - **Mutation forms**: closure (`Universe::mutate_segment(seg, |m| { ... })`) or owned-batch (`Universe::commit_segment_batch(seg, batch)` after building a `SegmentMutationBatch` outside the lock). Both route through the same `commit_segment_locked` helper so post-commit side-effects (power-graph, fluid cleanup, cache pump) cannot diverge. `SegmentMutation` `Deref`s to `SegmentMutationBatch` so closure-form callers (`m.add_factory(...)`) keep working unchanged. Immediate ops (`storage_set_slot`, `factory_buffer_push`, etc.) stay on `SegmentMutation` because they need the segment borrow.
+  - **Mutation form**: build a `SegmentMutationBatch` outside the lock, then submit via `Universe::commit_segment_batch(seg, batch)`. This is the single entry point for queued ops; the segment `Mutex` is never held during user code. Immediate ops that need a segment borrow (`storage_set_slot`, `factory_buffer_push`, `wake_belt`, etc.) live on `SegmentMutation`, reached via `Segment::begin_mutation()` from inside `factory-core` for low-level test/builder use.
   - **Mutation commit**: `SegmentMutation::commit(&registry)` returns `Result<CommitResult, CommitFailures>`. Every op runs independently; direct failures and dependency-cascade failures land in `CommitFailures::failures` while `CommitFailures::partial_result` carries the ops that did commit. The segment is always left in a valid state.
   - **CommitResult shape**: per-kind `added_*: Vec<Option<(Id, u16)>>` indexed by `PendingFooId.position()`. Use the typed accessors (`commit.factory(p)`, `commit.storage(p)`, etc.) — pending IDs are opaque and constructable only via builder return values (`m.add_factory(spec) -> PendingFactoryId`).
   - **Internal storage** (prefer high-level APIs over direct access):
