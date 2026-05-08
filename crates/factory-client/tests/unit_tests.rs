@@ -2398,3 +2398,146 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 // projection lived here through Phase 1.5C. Phase 1.5D removed the wire
 // field and the buffer/drain logic; equivalent coverage against the new
 // `ServerTick.drone_outputs` envelope lands in Phase 1.5F.
+
+/// Phase 1.5F — `wire_replay_dropped_by_per_segment_seq` (defense-1).
+///
+/// A client that has already advanced its `last_applied_wire_seq`
+/// cursor to N must drop any envelope whose `wire_seq <= N`. We
+/// drive this through `NetworkedClient::process(ReceiveTick)` with
+/// the same envelope twice: the first pass should land cargo into
+/// the destination station; the second (replayed) pass must be
+/// silently dropped before reaching `Universe::ingest_*`.
+///
+/// Standalone construction (`new_standalone`) builds a server-mode
+/// client universe so the segment's pre-phase actually drains the
+/// queued cargo into the destination slot — the assertion is a
+/// state-after observation, not a queue-content check.
+#[test]
+fn wire_replay_dropped_by_per_segment_seq() {
+    use factory_client::factory_core::drone::messages::CargoDelivery;
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::world::StationSpec;
+    use factory_protocol::EnvelopedMessage;
+    use factory_types::{
+        GlobalPosition, ItemType, LocalCoords, RequestId, StationId, StationRef, StationSlotId,
+        WorldCoords,
+    };
+
+    const ITEM_X: ItemType = 1;
+
+    // Build a standalone client with a single segment + demand station.
+    let mut client = NetworkedClient::new_standalone();
+    let world_id = WorldId(0);
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+    let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
+    let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
+
+    let mut dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let mut mutation = dest_seg.begin_mutation();
+    mutation.add_station(StationSpec {
+        config: station_cfg,
+        coordinates: coords,
+        network_id: drone_net,
+        power_network_id: None,
+    });
+    mutation.commit_default().unwrap();
+    let dest_seg_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(dest_seg)
+        .unwrap();
+    let dest_station = StationRef::new(dest_seg_id, StationId(0));
+
+    // Mint a request_id rooted at a phantom non-local segment so
+    // defense-2 (pending-request revalidation) sees a non-local
+    // demander and best-effort skips. That isolates defense-1
+    // (the wire_seq cursor) as the only validator under test.
+    let phantom_demander = SegmentId::new(99, 0);
+    let request_id = RequestId::from_segment(phantom_demander, 1);
+
+    // First delivery: wire_seq = 1, cursor was 0 → applies.
+    let cargo = CargoDelivery {
+        request_id,
+        dest_station,
+        dest_slot: StationSlotId(0),
+        item_type: ITEM_X,
+        quantity: 5,
+    };
+    let envelope = EnvelopedMessage {
+        segment_id: dest_seg_id,
+        wire_seq: 1,
+        payload: cargo,
+    };
+    let drone_outputs = DroneSegmentOutputs {
+        cargo: vec![envelope.clone()],
+        ..DroneSegmentOutputs::default()
+    };
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 1,
+        drone_outputs,
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+    // One more empty tick to flush the double-buffer's write→read swap
+    // and let the segment pre-phase drain the cargo into the slot.
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 2,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+
+    let item_count_after_first = {
+        let arc = client.universe().segment(dest_seg_id).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state()
+            .station_arrays()
+            .station_slots(StationId(0))
+            .unwrap()
+            .item_count(0)
+    };
+    assert_eq!(
+        item_count_after_first,
+        Some(5),
+        "first delivery must land in the destination slot",
+    );
+
+    // Replay: same envelope, same wire_seq=1. Cursor is now 1, so
+    // `wire_seq <= cursor` → dropped before reaching `ingest_*`.
+    // The destination slot's count must NOT increase.
+    let drone_outputs_replay = DroneSegmentOutputs {
+        cargo: vec![envelope],
+        ..DroneSegmentOutputs::default()
+    };
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 3,
+        drone_outputs: drone_outputs_replay,
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 4,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+
+    let item_count_after_replay = {
+        let arc = client.universe().segment(dest_seg_id).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state()
+            .station_arrays()
+            .station_slots(StationId(0))
+            .unwrap()
+            .item_count(0)
+    };
+    assert_eq!(
+        item_count_after_replay, item_count_after_first,
+        "replayed envelope must be dropped by defense-1; slot count must not increase",
+    );
+}

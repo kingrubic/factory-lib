@@ -1317,3 +1317,71 @@ fn cross_world_power_connect_errors() {
         other => panic!("expected CrossWorldConnection, got {other:?}"),
     }
 }
+
+// =========================================================================
+// Phase 1.5 — Client-mirror universe (drone scheduler off)
+// =========================================================================
+
+/// Phase 1.5F — `client_universe_run_is_no_op_for_drone_networks`.
+///
+/// Constructing a `Universe` via `new_client()` (or any `_with_pool` /
+/// `_with_threads` variant) sets the `is_client_mirror` flag, which
+/// gates `run_drone_networks_with_pending` off in `Universe::run`. The
+/// segment-side pre-phase, parallel ticks, and post-phase work all
+/// run normally — only the scheduler step is skipped — so the
+/// returned `NetworkOutputs` carries empty target-segment Vecs even
+/// when a network and a station are present.
+///
+/// This is the load-bearing observation that lets the client trust
+/// `ServerTick.drone_outputs` as the only path drone messages enter
+/// its segment queues (`docs/claude/drone-subsystem.md` §2).
+#[test]
+fn client_universe_run_is_no_op_for_drone_networks() {
+    let mut universe = Universe::new_client();
+    assert!(
+        universe.is_client_mirror(),
+        "Universe::new_client() must set is_client_mirror"
+    );
+    let world = universe.add_world(WorldCoords::default());
+    // A drone network present so the scheduler-loop branch is reachable
+    // — the gate must skip it regardless.
+    let _net = universe.add_drone_network();
+    let seg = SegmentBuilder::new().build_for_world(&universe, world);
+    let _seg_id = universe
+        .add_segment(world, seg)
+        .expect("add_segment must succeed");
+
+    // First tick exercises the gated path.
+    let outputs = universe.run();
+    assert!(
+        outputs.pickups.is_empty(),
+        "client mode must produce no pickups (got {})",
+        outputs.pickups.len()
+    );
+    assert!(
+        outputs.cargo.is_empty(),
+        "client mode must produce no cargo deliveries"
+    );
+    assert!(
+        outputs.returns.is_empty(),
+        "client mode must produce no drone returns"
+    );
+    assert!(
+        outputs.dispatches.is_empty(),
+        "client mode must produce no dispatches"
+    );
+    assert!(
+        outputs.demand_expirations.is_empty(),
+        "client mode must produce no demand expirations"
+    );
+
+    // Server-mode counterpart: same setup, scheduler runs (outputs may
+    // be empty too because there's no demand pressure, but the gate
+    // is at least reached). Spot-check that `is_client_mirror` differs.
+    let mut server_universe = Universe::new_sequential();
+    let _ = server_universe.add_world(WorldCoords::default());
+    assert!(
+        !server_universe.is_client_mirror(),
+        "Universe::new_sequential() must default to server mode"
+    );
+}

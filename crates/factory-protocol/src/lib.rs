@@ -442,6 +442,50 @@ mod tests {
         assert!(archived.drone_outputs.cargo.is_empty());
     }
 
+    /// Phase 1.5F — wire round-trip for the `DroneSegmentOutputs`
+    /// envelope. Validates that an enveloped message survives rkyv
+    /// serialize/deserialize byte-for-byte (segment_id, wire_seq,
+    /// payload). Catches schema regressions on the new wire shape.
+    #[test]
+    fn drone_segment_outputs_rkyv_roundtrip() {
+        use factory_core::drone::messages::CargoDelivery;
+        use factory_types::{RequestId, StationId, StationRef, StationSlotId};
+
+        let dest_segment = SegmentId::new(7, 3);
+        let dest_station = StationRef::new(dest_segment, StationId(11));
+        let cargo = CargoDelivery {
+            request_id: RequestId::new(2, 5, 99),
+            dest_station,
+            dest_slot: StationSlotId(1),
+            item_type: 42,
+            quantity: 13,
+        };
+        let outputs = DroneSegmentOutputs {
+            cargo: vec![EnvelopedMessage {
+                segment_id: dest_segment,
+                wire_seq: 12345,
+                payload: cargo,
+            }],
+            ..DroneSegmentOutputs::default()
+        };
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
+        let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.pickups.len(), 0);
+        assert_eq!(rt.cargo.len(), 1);
+        assert_eq!(rt.returns.len(), 0);
+        assert_eq!(rt.dispatches.len(), 0);
+        assert_eq!(rt.demand_expirations.len(), 0);
+        let env = &rt.cargo[0];
+        assert_eq!(env.segment_id, dest_segment);
+        assert_eq!(env.wire_seq, 12345);
+        assert_eq!(env.payload.request_id, RequestId::new(2, 5, 99));
+        assert_eq!(env.payload.dest_station, dest_station);
+        assert_eq!(env.payload.dest_slot, StationSlotId(1));
+        assert_eq!(env.payload.item_type, 42);
+        assert_eq!(env.payload.quantity, 13);
+    }
+
     #[test]
     fn mutation_cancelled_roundtrip() {
         let msg = Cancelled {
