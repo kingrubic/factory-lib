@@ -33,7 +33,9 @@ use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp,
 };
-use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
+use factory_protocol::{
+    CancellationReason, Cancelled, DroneSegmentOutputs, ScheduledMutationHandle,
+};
 use factory_server::{ClientHandle, ServerInput};
 use factory_types::{
     FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId, WorldId,
@@ -150,6 +152,7 @@ fn receive_tick_produces_ack_and_completed() {
     let outputs = networked_client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -1833,6 +1836,7 @@ fn segment_mutations_applied_output_forwarded_from_server() {
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2248,6 +2252,7 @@ fn pending_constructions_dropped_on_applied_mutation() {
     client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2402,7 +2407,14 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 // queue at the tick matching `arrival_tick`. These tests pin down the
 // buffer + drain + cargo-arrival path end-to-end.
 
+// `incoming_drone_flights` is the Phase 1.5 legacy projection path —
+// servers still emit it through 1.5C for transitional compatibility but
+// the client now ignores it (drone outputs flow through
+// `ServerTick.drone_outputs` instead). Phase 1.5D removes the field
+// outright and these tests will be deleted with it. Phase 1.5F adds
+// equivalent coverage against the new envelope.
 #[test]
+#[ignore = "phase-1.5C: legacy incoming_drone_flights ingestion is no-op'd; deleted in 1.5D"]
 fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
@@ -2463,6 +2475,7 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![schedule.clone()],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2475,6 +2488,7 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![],
+            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
@@ -2488,6 +2502,7 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 6,
         incoming_flights: vec![],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2499,6 +2514,7 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 7,
         incoming_flights: vec![],
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2524,6 +2540,7 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
 }
 
 #[test]
+#[ignore = "phase-1.5C: legacy incoming_drone_flights ingestion is no-op'd; deleted in 1.5D"]
 fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
@@ -2578,6 +2595,7 @@ fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![schedule.clone()],
+            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
@@ -2588,6 +2606,7 @@ fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![],
+            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),

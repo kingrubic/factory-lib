@@ -174,8 +174,8 @@ use factory_protocol::power_topology::{
 };
 use factory_protocol::{
     AppliedMappings, CancelScheduledMutation, CancellationReason, Cancelled, DroneFlightSchedule,
-    ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
-    UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
+    DroneSegmentOutputs, ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason,
+    SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{
     ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, FlightId, SegmentId,
@@ -220,7 +220,19 @@ pub enum ClientInput {
     /// Received tick data from server.
     ReceiveTick {
         tick: Ticks,
+        /// **Phase 1.5 transitional, ignored by the client.** The legacy
+        /// per-tick `incoming_drone_flights` projection is still
+        /// emitted by Phase 1.5C servers but the client now applies
+        /// drone outputs through [`Self::ReceiveTick::drone_outputs`]
+        /// instead. Phase 1.5D's wire break removes this field.
         incoming_flights: Vec<DroneFlightSchedule>,
+        /// Per-tick segment-targeted drone outputs (cargo, returns,
+        /// dispatches, pickups, demand_expirations) filtered server-side
+        /// to this client's owned segments. The client applies them via
+        /// `apply_drone_outputs` before each tick — see
+        /// `docs/claude/drone-subsystem.md` §5a for the apply-ordering
+        /// contract.
+        drone_outputs: DroneSegmentOutputs,
         /// Mutations that were applied at this tick (from `ServerTick::segment_mutations_applied`).
         /// Client uses these for ID mapping confirmations. `Arc<[_]>` so
         /// the server-side fan-out can share per-world buckets across
@@ -931,13 +943,14 @@ impl NetworkedClient {
             } => self.handle_load_segment(segment_id, *segment),
             ClientInput::ReceiveTick {
                 tick,
-                incoming_flights,
+                incoming_flights: _, // legacy projection — ignored, removed in 1.5D
+                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied,
                 world_checksums,
             } => self.handle_tick(
                 tick,
-                incoming_flights,
+                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied,
                 world_checksums,
@@ -1203,7 +1216,7 @@ impl NetworkedClient {
     fn handle_tick(
         &mut self,
         _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
-        incoming_flights: Vec<DroneFlightSchedule>,
+        drone_outputs: DroneSegmentOutputs,
         segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
         world_mutations_applied: Arc<[AppliedWorldMutation]>,
         world_checksums: Arc<[(WorldId, u64)]>,
@@ -1213,7 +1226,7 @@ impl NetworkedClient {
         }
 
         let mut outputs =
-            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, incoming_flights);
+            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, drone_outputs);
         sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
@@ -1348,29 +1361,92 @@ pub fn tick_sim_inner(
 /// phase's borrows so the concurrent wrapper can hold the sim mutex
 /// here and re-borrow for the post-sync phase without contention.
 ///
-/// Buffers `incoming_flights` (cross-segment drone arrivals) by
-/// `flight_id`, then drains entries whose `arrival_tick` matches the
-/// about-to-run tick into the destination segment's drone queue. This
-/// mirrors the server-side `process_outbound_arrivals` →
-/// `sync_drone_queues` push that the client's local `Universe` cannot
-/// produce on its own (the in-flight drone state lives on the
-/// originating client's segment, not this one). Stale entries
-/// (`arrival_tick < current_tick`, i.e. an arrival we somehow missed —
-/// indicates a determinism gap) are purged with a warning so the
-/// buffer can't grow without bound.
+/// Applies `drone_outputs` (per-tick segment-targeted drone messages
+/// from the server-authoritative scheduler) before `Universe::run`.
+/// Each surviving message is pushed into the destination segment's
+/// `incoming_*_write` queue via `Universe::ingest_*`, mirroring the
+/// server-side `sync_drone_queues` push. The client's local
+/// `Universe` cannot produce these on its own — the scheduler is
+/// gated off in client-mirror mode (1.5B) and only the server runs
+/// it. See `docs/claude/drone-subsystem.md` §5a for the apply
+/// ordering contract.
 #[doc(hidden)]
 pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
-    incoming_flights: Vec<DroneFlightSchedule>,
+    drone_outputs: DroneSegmentOutputs,
 ) -> Vec<ClientOutput> {
-    apply_incoming_flights(host, sim_state, incoming_flights);
+    apply_drone_outputs(host, drone_outputs);
     tick_sim_inner(host, sim_state)
+}
+
+/// Iterates the five per-tick drone-output Vecs in `drone_outputs` and
+/// dispatches each `EnvelopedMessage` to the matching `Universe::ingest_*`
+/// sibling. The legacy `apply_incoming_flights` path is no longer
+/// invoked from `handle_tick_sim_phase_inner` — it remains as
+/// transitional code only and Phase 1.5D removes it together with
+/// `incoming_flight_buffer`.
+///
+/// Defense-1 (wire_seq cursor) and defense-2 (pending-request
+/// revalidation) land in Phase 1.5E; until then the apply path is a
+/// straight dispatch with a warn log on routing-layer drops
+/// (segment doesn't exist locally → orphan or tombstoned-then-reused).
+fn apply_drone_outputs(host: &mut factory_core::SimHost, outputs: DroneSegmentOutputs) {
+    if outputs.pickups.is_empty()
+        && outputs.cargo.is_empty()
+        && outputs.returns.is_empty()
+        && outputs.dispatches.is_empty()
+        && outputs.demand_expirations.is_empty()
+    {
+        return;
+    }
+    let universe = host.universe_mut();
+    for env in outputs.pickups {
+        if !universe.ingest_incoming_pickup(env.segment_id, env.payload) {
+            warn!(
+                "Dropping drone pickup for non-local segment {:?} (wire_seq={})",
+                env.segment_id, env.wire_seq
+            );
+        }
+    }
+    for env in outputs.cargo {
+        if !universe.ingest_incoming_cargo(env.segment_id, env.payload) {
+            warn!(
+                "Dropping drone cargo for non-local segment {:?} (wire_seq={})",
+                env.segment_id, env.wire_seq
+            );
+        }
+    }
+    for env in outputs.returns {
+        if !universe.ingest_incoming_return(env.segment_id, env.payload) {
+            warn!(
+                "Dropping drone return for non-local segment {:?} (wire_seq={})",
+                env.segment_id, env.wire_seq
+            );
+        }
+    }
+    for env in outputs.dispatches {
+        if !universe.ingest_incoming_dispatch(env.segment_id, env.payload) {
+            warn!(
+                "Dropping drone dispatch for non-local segment {:?} (wire_seq={})",
+                env.segment_id, env.wire_seq
+            );
+        }
+    }
+    for env in outputs.demand_expirations {
+        if !universe.ingest_incoming_demand_expiration(env.segment_id, env.payload) {
+            warn!(
+                "Dropping demand-expiration for non-local segment {:?} (wire_seq={})",
+                env.segment_id, env.wire_seq
+            );
+        }
+    }
 }
 
 /// Buffer + drain step for cross-segment drone arrivals. Extracted so
 /// the listen-host wrapper can share the logic if/when its current
 /// drop-on-the-floor behavior changes.
+#[allow(dead_code)] // legacy path — call site removed in 1.5C; full deletion in 1.5D
 fn apply_incoming_flights(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,

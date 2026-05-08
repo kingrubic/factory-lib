@@ -140,6 +140,7 @@ impl TestHarness {
                     client,
                     tick,
                     incoming_flights,
+                    drone_outputs,
                     segment_mutations_applied,
                     world_mutations_applied: _,
                     world_checksums,
@@ -148,6 +149,7 @@ impl TestHarness {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
+                            drone_outputs: drone_outputs.clone(),
                             segment_mutations_applied: segment_mutations_applied.clone(),
                             world_mutations_applied: Arc::from([]),
                             world_checksums: world_checksums.clone(),
@@ -1084,6 +1086,7 @@ fn dispatch_to_client_no_ack(
                 client: c,
                 tick,
                 incoming_flights,
+                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
                 world_checksums,
@@ -1091,6 +1094,7 @@ fn dispatch_to_client_no_ack(
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
+                    drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),
@@ -1133,6 +1137,7 @@ fn dispatch_to_client(
                 client: c,
                 tick,
                 incoming_flights,
+                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
                 world_checksums,
@@ -1140,6 +1145,7 @@ fn dispatch_to_client(
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
+                    drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),

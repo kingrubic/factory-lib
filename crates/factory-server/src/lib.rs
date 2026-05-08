@@ -64,8 +64,9 @@ use factory_protocol::power_topology::{
 use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
     CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneFlightSchedule,
-    SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
-    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
+    DroneSegmentOutputs, EnvelopedMessage, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle,
+    ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
+    UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -166,6 +167,19 @@ pub enum ServerOutput {
         client: ClientHandle,
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
+        /// Per-tick segment-targeted drone outputs filtered to the
+        /// recipient's `assigned_segments`. The five Vecs hold
+        /// [`EnvelopedMessage`]-wrapped `(segment_id, wire_seq,
+        /// payload)` triples — see [`DroneSegmentOutputs`] for the
+        /// design doc and `docs/claude/drone-subsystem.md` §5 for
+        /// the per-tick wire contract.
+        ///
+        /// **Phase 1.5C** populates this alongside the legacy
+        /// `incoming_flights` projection; the client applies the new
+        /// envelope via `apply_drone_outputs` and ignores
+        /// `incoming_flights`. **Phase 1.5D** removes the legacy
+        /// projection entirely.
+        drone_outputs: DroneSegmentOutputs,
         /// Mutations applied this tick whose owning world is in the
         /// recipient's `assigned_worlds`. `Arc<[_]>` so a per-world
         /// bucket can fan out to every subscriber of that world without
@@ -2441,9 +2455,70 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         rejections: power_topology_rejections,
     } = apply_pending_power_topology_impl(universe, server);
 
-    // Run the simulation
-    universe.run();
+    // Run the simulation. Capture `NetworkOutputs` so the per-client
+    // fan-out below can stamp each drone-output message with a
+    // monotonic `wire_seq` and ship it in `ServerTick.drone_outputs`
+    // — the new authoritative drone wire path under Phase 1.5
+    // (`docs/claude/drone-subsystem.md` §5). The legacy
+    // `incoming_drone_flights` projection is still emitted alongside
+    // for one PR cycle (1.5D removes it).
+    let network_outputs = universe.run();
     let current = universe.current_tick();
+
+    // Stamp every drone-output message with the next monotonic
+    // `wire_seq`. Allocation order (pickups → cargo → returns →
+    // dispatches → demand_expirations) is fixed per tick, so the
+    // recipient's cursor advances over a deterministic sequence
+    // regardless of how the per-client filter slices it. Within a
+    // single tick the ordering is incidental — the recipient applies
+    // each kind into its own queue and the cursor only enforces
+    // strict monotonicity, not any cross-kind ordering invariant
+    // (§6.1, defense-1 scope).
+    let stamped_pickups: Vec<EnvelopedMessage<_>> = network_outputs
+        .pickups
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
+    let stamped_cargo: Vec<EnvelopedMessage<_>> = network_outputs
+        .cargo
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
+    let stamped_returns: Vec<EnvelopedMessage<_>> = network_outputs
+        .returns
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
+    let stamped_dispatches: Vec<EnvelopedMessage<_>> = network_outputs
+        .dispatches
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
+    let stamped_demand_expirations: Vec<EnvelopedMessage<_>> = network_outputs
+        .demand_expirations
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
 
     // Per-tick handle-index GC. One tick-based retention window
     // ([`factory_protocol::LIVENESS_TIMEOUT_TICKS`]) covers both
@@ -2504,6 +2579,14 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
         let incoming_flights = collect_incoming_flights(universe, &state.assigned_segments);
+        let drone_outputs = filter_drone_outputs_for_client(
+            &state.assigned_segments,
+            &stamped_pickups,
+            &stamped_cargo,
+            &stamped_returns,
+            &stamped_dispatches,
+            &stamped_demand_expirations,
+        );
 
         let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
             Arc::from([])
@@ -2525,6 +2608,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
             client,
             tick: current,
             incoming_flights,
+            drone_outputs,
             segment_mutations_applied: segment_mutations_for_client,
             world_mutations_applied: world_mutations_for_client,
             world_checksums,
@@ -2822,6 +2906,61 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
         .filter(|(_, state)| state.assigned_worlds.contains(&world_id))
         .map(|(handle, _)| *handle)
         .collect()
+}
+
+/// Builds a per-client [`DroneSegmentOutputs`] by filtering the
+/// already-stamped global slices to messages whose `segment_id` is in
+/// the client's `assigned_segments`. Mirrors §6.2's per-client
+/// broadcast filter shape (segment-scoped predicate, fail-closed) and
+/// matches the per-segment ownership invariant — if `assigned_segments`
+/// is sorted across clients (which it is, today, by construction in
+/// the subscribe path), no message is delivered to two clients at once.
+///
+/// `assigned_segments.contains(...)` is a linear scan; the slice is
+/// small per client (the same docstring on `collect_incoming_flights`
+/// applies). The five Vecs are filtered in lockstep so the recipient's
+/// `wire_seq` cursor advances strictly within its received subset
+/// (defense-1 on the client side; `docs/claude/drone-subsystem.md`
+/// §6).
+fn filter_drone_outputs_for_client(
+    assigned_segments: &[SegmentId],
+    pickups: &[EnvelopedMessage<factory_core::drone::messages::CargoPickup>],
+    cargo: &[EnvelopedMessage<factory_core::drone::messages::CargoDelivery>],
+    returns: &[EnvelopedMessage<factory_core::drone::messages::DroneReturn>],
+    dispatches: &[EnvelopedMessage<factory_core::drone::messages::DispatchNotification>],
+    demand_expirations: &[EnvelopedMessage<factory_core::drone::messages::DemandExpired>],
+) -> DroneSegmentOutputs {
+    if assigned_segments.is_empty() {
+        return DroneSegmentOutputs::default();
+    }
+    let owns = |seg: SegmentId| assigned_segments.contains(&seg);
+    DroneSegmentOutputs {
+        pickups: pickups
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+        cargo: cargo
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+        returns: returns
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+        dispatches: dispatches
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+        demand_expirations: demand_expirations
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+    }
 }
 
 /// Projects active outbound `TransportMode::Global` drone flights destined for

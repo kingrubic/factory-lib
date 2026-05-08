@@ -1101,6 +1101,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 client,
                 tick,
                 incoming_flights: _,
+                drone_outputs: _,
                 segment_mutations_applied,
                 world_mutations_applied,
                 world_checksums: _,

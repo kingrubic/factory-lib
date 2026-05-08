@@ -4,7 +4,9 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
-use crate::drone::messages::CargoDelivery;
+use crate::drone::messages::{
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+};
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -752,6 +754,82 @@ impl Universe {
         };
         let mut seg = arc.lock().expect("segment lock poisoned");
         seg.drone_state_mut().drone_queues_mut().push_cargo(cargo);
+        true
+    }
+
+    /// Pushes a drone-return notification into the owner segment's drone queue.
+    ///
+    /// Sibling of [`Self::ingest_incoming_cargo`] for the
+    /// `DroneSegmentOutputs.returns` wire envelope kind. Mirrors the
+    /// server-side `sync_drone_queues` push that runs after
+    /// `advance_flights` produces a return. Returns `false` if the
+    /// segment doesn't exist (orphan / tombstoned-then-reused index)
+    /// — caller drops the message without advancing the wire-seq
+    /// cursor (defense-1 / routing-layer separation in
+    /// `docs/claude/drone-subsystem.md` §6).
+    pub fn ingest_incoming_return(&self, segment_id: SegmentId, ret: DroneReturn) -> bool {
+        let Some(arc) = self.segment_arc(segment_id) else {
+            return false;
+        };
+        let mut seg = arc.lock().expect("segment lock poisoned");
+        seg.drone_state_mut()
+            .drone_queues_mut()
+            .push_drone_return(ret);
+        true
+    }
+
+    /// Pushes a dispatch notification into the dispatcher segment's drone queue.
+    ///
+    /// Sibling of [`Self::ingest_incoming_cargo`] for the
+    /// `DroneSegmentOutputs.dispatches` wire envelope kind. Returns
+    /// `false` if the segment doesn't exist.
+    pub fn ingest_incoming_dispatch(
+        &self,
+        segment_id: SegmentId,
+        dispatch: DispatchNotification,
+    ) -> bool {
+        let Some(arc) = self.segment_arc(segment_id) else {
+            return false;
+        };
+        let mut seg = arc.lock().expect("segment lock poisoned");
+        seg.drone_state_mut()
+            .drone_queues_mut()
+            .push_dispatch(dispatch);
+        true
+    }
+
+    /// Pushes a cargo-pickup notification into the supplier segment's drone queue.
+    ///
+    /// Sibling of [`Self::ingest_incoming_cargo`] for the
+    /// `DroneSegmentOutputs.pickups` wire envelope kind. Returns
+    /// `false` if the segment doesn't exist.
+    pub fn ingest_incoming_pickup(&self, segment_id: SegmentId, pickup: CargoPickup) -> bool {
+        let Some(arc) = self.segment_arc(segment_id) else {
+            return false;
+        };
+        let mut seg = arc.lock().expect("segment lock poisoned");
+        seg.drone_state_mut().drone_queues_mut().push_pickup(pickup);
+        true
+    }
+
+    /// Pushes a demand-expiration notification into the originating
+    /// demander segment's drone queue.
+    ///
+    /// Sibling of [`Self::ingest_incoming_cargo`] for the
+    /// `DroneSegmentOutputs.demand_expirations` wire envelope kind.
+    /// Returns `false` if the segment doesn't exist.
+    pub fn ingest_incoming_demand_expiration(
+        &self,
+        segment_id: SegmentId,
+        expired: DemandExpired,
+    ) -> bool {
+        let Some(arc) = self.segment_arc(segment_id) else {
+            return false;
+        };
+        let mut seg = arc.lock().expect("segment lock poisoned");
+        seg.drone_state_mut()
+            .drone_queues_mut()
+            .push_demand_expiration(expired);
         true
     }
 
