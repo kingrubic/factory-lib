@@ -621,6 +621,24 @@ impl DedicatedServer {
         self.host.universe().current_tick()
     }
 
+    /// Test-only forwarder for
+    /// [`ServerSubsystem::force_subscribe_client_to_worlds_phase_1_test_bypass`].
+    /// Removed alongside the Phase 1 close-out 0A guard in Phase 1.5
+    /// (see `.tmp/server-impl/phase-1.5-drone-server-authority.md` Sec G).
+    #[doc(hidden)]
+    pub fn force_subscribe_client_to_worlds_phase_1_test_bypass(
+        &mut self,
+        client: ClientHandle,
+        worlds: &[WorldId],
+    ) {
+        self.server
+            .force_subscribe_client_to_worlds_phase_1_test_bypass(
+                self.host.universe(),
+                client,
+                worlds,
+            );
+    }
+
     /// Sets the minimum latency floor applied to every scheduled mutation,
     /// in ticks. `None` selects auto (today: effective floor of 1 tick);
     /// `Some(n)` forces an explicit override with `n >= 1`.
@@ -1382,6 +1400,38 @@ impl ServerSubsystem {
         }
     }
 
+    /// Test-only escape hatch for the Phase 1 close-out partial-world
+    /// subscription guard. Stamps `worlds` directly into the client's
+    /// `assigned_worlds` and recomputes `assigned_segments`, bypassing
+    /// [`SubscribeRejectionReason::PartialSubscriptionUnsupported`] in
+    /// [`handle_client_subscribe_world_impl`]. The client must already be
+    /// connected (typically via [`ServerInput::ClientConnected`]); no-op
+    /// otherwise. No outputs are emitted.
+    ///
+    /// Intended for tests that intentionally exercise broadcast filtering
+    /// or cross-world drone projection with disjoint subscriptions —
+    /// scenarios the guard rejects via the protocol path. Removed
+    /// alongside the guard in Phase 1.5 (see
+    /// `.tmp/server-impl/phase-1.5-drone-server-authority.md` Sec G).
+    #[doc(hidden)]
+    pub fn force_subscribe_client_to_worlds_phase_1_test_bypass(
+        &mut self,
+        universe: &Universe,
+        client: ClientHandle,
+        worlds: &[WorldId],
+    ) {
+        let Some(state) = self.clients.get_mut(&client) else {
+            return;
+        };
+        for &world_id in worlds {
+            if !state.assigned_worlds.contains(&world_id) {
+                state.assigned_worlds.push(world_id);
+            }
+        }
+        state.assigned_worlds.sort();
+        state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
+    }
+
     /// Stamp `tick` as the last-ack timestamp for a registered client
     /// without going through the full `ClientTickAck` input path.
     /// Intended for `factory_host::ListenHost::tick`, which has no real
@@ -1654,6 +1704,12 @@ fn recompute_assigned_segments(universe: &Universe, worlds: &[WorldId]) -> Vec<S
 /// the client's `assigned_worlds` (deduped) and refreshes `assigned_segments`,
 /// then acks via [`ServerOutput::SendWorldSubscribed`]. Unknown world →
 /// [`ServerOutput::SendSubscribeRejected`] with [`SubscribeRejectionReason::WorldNotFound`].
+///
+/// Phase 1 close-out interim guard: rejects requests that would leave the
+/// client owning a strict subset of the universe's worlds, with reason
+/// [`SubscribeRejectionReason::PartialSubscriptionUnsupported`]. Removed
+/// in Phase 1.5 (see `.tmp/server-impl/phase-1.5-drone-server-authority.md`
+/// Sec G).
 fn handle_client_subscribe_world_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
@@ -1681,7 +1737,29 @@ fn handle_client_subscribe_world_impl(
         .clients
         .get_mut(&client)
         .expect("contains_key check above guarantees presence");
-    if !state.assigned_worlds.contains(&request.world_id) {
+    // Phase 1 close-out interim guard: reject if the request would leave
+    // the client owning a strict subset of the universe's worlds.
+    // Partial-world subscriptions expose the cross-segment drone double-
+    // delivery / counter-drift bugs that Phase 1.5 fixes. Removed in
+    // Phase 1.5 (see `docs/claude/server-roadmap.md` and
+    // `.tmp/server-impl/phase-1.5-drone-server-authority.md` Sec G).
+    let already_owned = state.assigned_worlds.contains(&request.world_id);
+    let post_subscribe_owned = if already_owned {
+        state.assigned_worlds.len()
+    } else {
+        state.assigned_worlds.len() + 1
+    };
+    if post_subscribe_owned < universe.world_count() {
+        return vec![ServerOutput::SendSubscribeRejected {
+            client,
+            rejection: SubscribeRejected {
+                request_id: request.request_id,
+                world_id: request.world_id,
+                reason: SubscribeRejectionReason::PartialSubscriptionUnsupported,
+            },
+        }];
+    }
+    if !already_owned {
         state.assigned_worlds.push(request.world_id);
         state.assigned_worlds.sort();
         state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
@@ -2872,7 +2950,13 @@ mod tests {
         );
     }
 
+    // Phase 1 close-out 0A: the partial-world subscription guard rejects
+    // each individual SubscribeWorld in a multi-world universe (the
+    // sequential 0→1→2 path is impossible because 1 < 2 trips the guard
+    // mid-flight). Phase 1.5's Sec G removes the guard and restores this
+    // test (see `.tmp/server-impl/phase-1.5-drone-server-authority.md`).
     #[test]
+    #[ignore = "phase-1-closeout-0A: guard blocks sequential multi-world subscribe; restored in Phase 1.5 sub-step 1.5H"]
     fn multi_world_subscribe_acks_each_world() {
         // Post-PR-E: `ClientConnected` welcome is empty; subscribe to
         // each world separately and expect a `SendWorldSubscribed` ack

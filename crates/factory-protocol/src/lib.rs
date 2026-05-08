@@ -224,6 +224,13 @@ pub struct WorldSubscribed {
 pub enum SubscribeRejectionReason {
     /// The world ID does not exist in the server's universe.
     WorldNotFound,
+    /// Phase 1 interim guard: the request would leave the client owning a
+    /// strict subset of the universe's worlds. Partial-world subscription
+    /// exposes cross-segment drone double-delivery / counter-drift bugs
+    /// that Phase 1.5 fixes; until then, multi-world clients must
+    /// subscribe to every world. Removed by Phase 1.5 (see
+    /// `docs/claude/server-roadmap.md`).
+    PartialSubscriptionUnsupported,
 }
 
 /// Negative acknowledgment for a [`SubscribeWorld`] request.

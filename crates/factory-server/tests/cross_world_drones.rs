@@ -11,28 +11,25 @@ use std::sync::Arc;
 use factory_core::drone::{FlightRequest, StationConfig, StationSlotConfig};
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::{StationSpec, Universe};
-use factory_protocol::{ClientId, DroneFlightSchedule, SubscribeWorld};
+use factory_protocol::{ClientId, DroneFlightSchedule};
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{
-    ClientRequestId, DroneNetworkId, RequestId, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, TransportMode, WorldCoords, WorldId,
+    DroneNetworkId, RequestId, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
+    TransportMode, WorldCoords, WorldId,
 };
 
 const ITEM_X: factory_types::ItemType = 1;
 
 /// Test sugar mirroring the helper in `tests/modes.rs`. Post-PR-E
 /// boot is `ClientConnected` + per-world `ClientSubscribeWorld`.
+///
+/// Phase 1 close-out 0A: this file's tests rely on disjoint partial-world
+/// subscriptions, which the protocol path now rejects. Use
+/// `force_subscribe_client_to_worlds_phase_1_test_bypass` to set up
+/// state directly until Phase 1.5 lifts the guard.
 fn register_client(server: &mut DedicatedServer, client: ClientHandle, worlds: &[WorldId]) {
     let _ = server.process(ServerInput::ClientConnected { client });
-    for &world_id in worlds {
-        let _ = server.process(ServerInput::ClientSubscribeWorld {
-            client,
-            request: SubscribeWorld {
-                request_id: ClientRequestId(0),
-                world_id,
-            },
-        });
-    }
+    server.force_subscribe_client_to_worlds_phase_1_test_bypass(client, worlds);
 }
 
 /// Build a 2-world universe with one segment + station per world, plus a single
