@@ -148,15 +148,13 @@ impl DroneNetwork {
         }
     }
 
-    /// Returns a reference to the flight arrays.
-    pub fn flight_arrays(&self) -> &FlightArrays {
-        &self.flight_arrays
-    }
-
-    /// Returns a mutable reference to the flight arrays.
-    pub fn flight_arrays_mut(&mut self) -> &mut FlightArrays {
-        &mut self.flight_arrays
-    }
+    // `flight_arrays` / `flight_arrays_mut` accessors removed in Phase
+    // 1.5G. The scheduler-internal `FlightArrays` is now reachable
+    // only through `&mut self.flight_arrays` inside `DroneNetwork`'s
+    // own impls — no external read paths. Maintains the §7 opacity
+    // contract: client-mode universes carry the SoA in their
+    // snapshot for resync continuity, but reading it would surface
+    // post-snapshot scheduler drift.
 
     /// Returns the network ID.
     pub fn id(&self) -> DroneNetworkId {
@@ -196,10 +194,10 @@ impl DroneNetwork {
         self.transport_cost_config_id = id;
     }
 
-    /// Returns a reference to the supplier cache.
-    pub fn supplier_cache(&self) -> &SupplierCache {
-        &self.supplier_cache
-    }
+    // `supplier_cache` accessor removed in Phase 1.5G alongside
+    // `flight_arrays` (see comment above). The cache stays internal
+    // to scheduler paths inside this impl block; downstream code has
+    // no read access.
 
     /// Ingests capacity updates from segment broadcasts.
     ///
@@ -762,7 +760,7 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 0);
 
         // Flight should be created
-        assert_eq!(network.flight_arrays().active_count(), 1);
+        assert_eq!(network.flight_arrays.active_count(), 1);
     }
 
     #[test]
@@ -1197,7 +1195,7 @@ mod tests {
         assert_eq!(drone_returns.len(), 0);
 
         // Flight should still be active (in Returning state)
-        assert_eq!(network.flight_arrays().active_count(), 1);
+        assert_eq!(network.flight_arrays.active_count(), 1);
     }
 
     #[test]
@@ -1241,7 +1239,7 @@ mod tests {
         // Step 2: Calculate return arrival tick (same travel time)
         let flight_id = dispatches[0].1.flight_id;
         let return_arrival = network
-            .flight_arrays()
+            .flight_arrays
             .arrival_tick(flight_id)
             .expect("flight should have return arrival tick");
 
@@ -1259,7 +1257,7 @@ mod tests {
         assert_eq!(ret.transport_mode, TransportMode::Local);
 
         // Flight should be completed (no longer active)
-        assert_eq!(network.flight_arrays().active_count(), 0);
+        assert_eq!(network.flight_arrays.active_count(), 0);
     }
 
     // =========================================================================
@@ -1412,7 +1410,7 @@ mod tests {
 
         // All pending demands should be cleared
         assert_eq!(network.pending_demand_count(), 0);
-        assert_eq!(network.flight_arrays().active_count(), 10);
+        assert_eq!(network.flight_arrays.active_count(), 10);
     }
 
     #[test]

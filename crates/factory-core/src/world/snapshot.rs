@@ -178,6 +178,27 @@ pub struct UniverseSnapshot {
     /// lockstep with `drone_networks` and is consulted only at wire
     /// ingress via `Universe::validate_drone_network_ref` (#83 Part B).
     pub drone_network_generations: Vec<u16>,
+
+    /// Server's per-universe monotonic
+    /// `factory_protocol::EnvelopedMessage::wire_seq` cursor at the
+    /// moment of snapshot, populated by the server before shipping to
+    /// the client. Client-mode rehydrate seeds
+    /// `SimState::last_applied_wire_seq` from this so any wire
+    /// envelope emitted *before* the snapshot was taken is
+    /// retroactively rejected by defense-1
+    /// (`docs/claude/drone-subsystem.md` §6, §7).
+    ///
+    /// `Universe::snapshot()` emits `0` here unconditionally — the
+    /// universe doesn't own the counter (it lives on
+    /// `ServerSubsystem`). Server-side ship code overrides this
+    /// before transmission. Keeping `Universe::snapshot()`'s output
+    /// independent of the counter keeps `Universe::state_hash`
+    /// deterministic across the server / client divide.
+    ///
+    /// The mode flag (`Universe::is_client_mirror`) is *not* in the
+    /// snapshot — it is set at the rehydrate site by choosing
+    /// `Universe::from_snapshot` vs `Universe::from_snapshot_client`.
+    pub wire_seq: u32,
 }
 
 /// Save file magic bytes. ASCII "FLIBSAVE".

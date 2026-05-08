@@ -1698,7 +1698,14 @@ fn build_snapshot_and_pending_mutations(
     segments: &[SegmentId],
     worlds: &[WorldId],
 ) -> SnapshotBundle {
-    let snapshot = universe.snapshot();
+    let mut snapshot = universe.snapshot();
+    // Stamp the server's current emission cursor so the client can
+    // seed `SimState::last_applied_wire_seq` and reject any wire
+    // envelope emitted before the snapshot was taken (defense-1 §7
+    // post-snapshot stale catch). `Universe::snapshot()` always
+    // emits 0 here so its rkyv bytes stay deterministic across the
+    // server / client divide; the override happens here at ship time.
+    snapshot.wire_seq = server.wire_seq_cursor();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
     let pending_segment_mutations: Vec<SegmentMutationScheduled> = server

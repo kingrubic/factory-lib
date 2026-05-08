@@ -2384,7 +2384,16 @@ pub fn handle_world_snapshot_inner(
         snapshot.segments.len()
     );
 
-    *host.universe_mut() = Universe::from_snapshot(snapshot);
+    // Reseed the wire-seq cursor from the server's snapshot-time
+    // value before swapping the universe. Defense-1 then drops any
+    // wire envelope emitted before the snapshot was taken (§7
+    // post-snapshot stale-emission catch).
+    sim_state.last_applied_wire_seq = snapshot.wire_seq;
+
+    // Client-mode rehydrate: the resulting universe is a mirror of
+    // the server's, with the drone scheduler gated off in
+    // `Universe::run` (server-authoritative).
+    *host.universe_mut() = Universe::from_snapshot_client(snapshot);
 
     sim_state.requests.scheduled_mutations.clear();
     for mutation in pending_segment_mutations {

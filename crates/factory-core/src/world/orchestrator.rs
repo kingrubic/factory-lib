@@ -2534,6 +2534,14 @@ impl Universe {
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             next_segment: self.next_segment,
             drone_network_generations: self.drone_network_generations.clone(),
+            // Universe doesn't own the wire-seq counter (it's on
+            // `ServerSubsystem`). Server-side ship code overrides
+            // this before transmission. Always-zero here keeps
+            // `Universe::state_hash`'s rkyv-bytes hash independent
+            // of the counter, so server and client produce identical
+            // hashes for byte-identical universes regardless of
+            // counter divergence.
+            wire_seq: 0,
         }
     }
 
@@ -2567,7 +2575,12 @@ impl Universe {
         self.worlds.get(id).map(|w| w.state_hash())
     }
 
-    /// Reconstructs a `Universe` from a deserialized snapshot.
+    /// Reconstructs a server-mode `Universe` from a deserialized
+    /// snapshot. Convenience wrapper for the common path; clients
+    /// rehydrating a snapshot from a server should use
+    /// [`Self::from_snapshot_client`] instead so the resulting
+    /// universe is a client-mirror (no scheduler advance, see
+    /// `docs/claude/drone-subsystem.md` §7).
     ///
     /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /
     /// `Arc<Mutex<_>>`, and calls `rebuild_derived_state()` on each segment
@@ -2578,6 +2591,28 @@ impl Universe {
     /// [`Universe::new_with_threads`] or [`Universe::new_with_pool`]
     /// afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
+        Self::from_snapshot_with_mode(snapshot, false)
+    }
+
+    /// Client-mode counterpart to [`Self::from_snapshot`]. Sets
+    /// `is_client_mirror`, so the rehydrated universe's
+    /// [`Self::run`] does not advance drone-network scheduler state.
+    /// The drone networks themselves are still restored byte-for-byte
+    /// (so station→network grouping and resync continuity work);
+    /// downstream client code may only read `network_id` past the
+    /// opacity boundary (`docs/claude/drone-subsystem.md` §7).
+    pub fn from_snapshot_client(snapshot: super::snapshot::UniverseSnapshot) -> Self {
+        Self::from_snapshot_with_mode(snapshot, true)
+    }
+
+    /// Internal: reconstructs a `Universe` with an explicit
+    /// `is_client_mirror` mode. Both [`Self::from_snapshot`] and
+    /// [`Self::from_snapshot_client`] dispatch through here so the
+    /// rehydrate body stays in one place.
+    fn from_snapshot_with_mode(
+        snapshot: super::snapshot::UniverseSnapshot,
+        is_client_mirror: bool,
+    ) -> Self {
         let mut worlds: DenseMap<WorldId, World> = DenseMap::new();
 
         // Restore each world at its original `WorldId`. `DenseMap::insert`
@@ -2657,11 +2692,7 @@ impl Universe {
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
-            // Defaults to server-mode rehydrate. Phase 1.5G adds a
-            // mode flag carried in `UniverseSnapshot` so client-mode
-            // resync rehydrates a client-mirror universe; until then
-            // every snapshot rehydrate is server-mode.
-            is_client_mirror: false,
+            is_client_mirror,
         }
     }
 
