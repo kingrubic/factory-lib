@@ -25,16 +25,19 @@ High-level architecture and roadmap for the authoritative simulation server in `
 - [`wire-aba-validation.md`](wire-aba-validation.md) — apply-time wire validation pipeline.
 - [`id-generation.md`](id-generation.md) — sidecar pattern that wire-ABA depends on.
 - [`client-facades.md`](client-facades.md) — `WorldRef` / `ClientWorldMut` / `ObservationMut` hierarchy.
+- [`drone-subsystem.md`](drone-subsystem.md) — server-authoritative drone-network architecture, wire envelope, snapshot policy. Design-of-record for Phase 1.5.
 
 ### Implementation working notes
 Per-phase impl plans live in `.tmp/server-impl/` (ephemeral; rewritten against the codebase when work begins):
 - [`phase-0-tiered-types.md`](../../.tmp/server-impl/phase-0-tiered-types.md) — Phase 0 rename refactor detail.
 - [`phase-1-impl-notes.md`](../../.tmp/server-impl/phase-1-impl-notes.md) — Phase 1 algorithms, audit table, code sketches.
+- [`phase-1-closeout.md`](../../.tmp/server-impl/phase-1-closeout.md) — Phase 1 close-out steps (non-drone review findings).
+- [`phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md) — Phase 1.5 implementation working notes.
 - [`migration-order.md`](../../.tmp/server-impl/migration-order.md) — PR sequencing with file:line refs and ordering constraints.
 
 ## 2. Replication-model recap
 
-The factory simulation does **deterministic state replication with input ordering by an authoritative server** ([`multiplayer.md`](multiplayer.md)). The server ticks at its own clock and never waits on clients; lagging clients catch up by consuming buffered tick broadcasts; clients that fall further than `LIVENESS_TIMEOUT_TICKS` behind get disconnected. The transport's per-client send buffer is the *implicit* replay log under a transport contract the embedder is responsible for honoring (§7). Determinism is enforced by `Universe::state_hash()` and the `world_state_hash_determinism_*` tests. Cross-segment / cross-world traffic (drones) flows through `ServerTick.incoming_drone_flights` so each client's local sim has the inputs it cannot derive on its own.
+The factory simulation does **deterministic state replication with input ordering by an authoritative server** ([`multiplayer.md`](multiplayer.md)). The server ticks at its own clock and never waits on clients; lagging clients catch up by consuming buffered tick broadcasts; clients that fall further than `LIVENESS_TIMEOUT_TICKS` behind get disconnected. The transport's per-client send buffer is the *implicit* replay log under a transport contract the embedder is responsible for honoring (§7). Determinism is enforced by `Universe::state_hash()` and the `world_state_hash_determinism_*` tests. Cross-segment / cross-world drone traffic is server-authoritative — the server runs the drone scheduler, clients are pure mirrors, and per-tick segment-targeted drone outputs flow on the wire as `ServerTick.drone_outputs` (filtered to each client's owned segments). See [`drone-subsystem.md`](drone-subsystem.md) for the full subsystem design.
 
 The word "lockstep" appears in older comments and is colloquial; the doc-of-record contradicting that phrasing is `multiplayer.md`. New work should not reintroduce lockstep semantics.
 
@@ -56,7 +59,7 @@ The word "lockstep" appears in older comments and is colloquial; the doc-of-reco
 
 ### What is broken (not just missing)
 - **Cross-batch refs can silently cross segments and worlds.** `SegmentMutationRequest` is single-segment, but `HandleIndexEntry::Applied` ([`crates/factory-server/src/lib.rs:332-336`](../../crates/factory-server/src/lib.rs#L332)) does not carry the source segment, so the resolver projects mappings onto the referencing batch without checking that source-segment == target-segment. Local IDs (`FactoryId`, `BeltId`, …) are u16 and segment-scoped, so generation-sidecar collisions across segments are not just possible — they are *expected* early in a session. The wire validator catches the mismatch only when the local-(id, gen) tuple happens not to collide. **Today, not a future hazard**; §6.3 is a Phase 1 correctness fix.
-- **Client drops `incoming_drone_flights`.** [`crates/factory-client/src/lib.rs:1162-1173`](../../crates/factory-client/src/lib.rs#L1162) is a TODO that discards the field; cross-segment drone arrivals are not currently delivered into the local sim.
+- **Drone-network architecture has drifted from the design-of-record.** Cross-segment drone arrivals are documented as server-authoritative payload (the `ServerTick.incoming_drone_flights` channel exists for exactly that), but the implementation has the client running the full drone scheduler locally via `Universe::run_drone_networks_with_pending` ([`crates/factory-core/src/world/drone_coord.rs:104-166`](../../crates/factory-core/src/world/drone_coord.rs#L104)) AND consuming a per-tick projection of every in-flight drone. Two close-out attempts (v2 per-client snapshot filter, v3 drop-cross-world-cargo-locally) failed because the architectural fix is bigger than a TODO close. **Phase 1.5** ([`phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md), [`drone-subsystem.md`](drone-subsystem.md)) brings the implementation into line with the design.
 
 ### What does not exist
 - Subscribe-protocol messages.
@@ -94,7 +97,12 @@ Exit criteria: every wire request, lifecycle message, and apply-time bookkeeping
 ### Phase 1 — Subscription correctness for first multi-client deploy
 Closes the gaps that block running multiple distinct-world clients against one dedicated server. Builds on Phase 0's typed scopes.
 
-Exit criteria: a client subscribes to a world, receives only that world's lifecycle events (schedule / cancel / applied), and a research-driven config change reaches every client at the same agreed tick. Cross-segment refs from a buggy or malicious client surface as `SegmentMutationErrorKind::CrossSegmentRef` instead of corrupting state.
+Exit criteria: a client subscribes to a world, receives only that world's lifecycle events (schedule / cancel / applied), and a research-driven config change reaches every client at the same agreed tick. Cross-segment refs from a buggy or malicious client surface as `SegmentMutationErrorKind::CrossSegmentRef` instead of corrupting state. Partial-world subscriptions are gated by an interim guard (rejected at subscribe time) until Phase 1.5 lands.
+
+### Phase 1.5 — Drone server-authority
+Brings the drone-network implementation into line with the documented "client cannot derive cross-segment drone payload locally" intent (§2). Client universe stops running the drone scheduler; server emits per-tick segment-targeted drone outputs filtered by owned segments; client applies them to its segment queues. Replaces the `incoming_drone_flights` projection with a `DroneSegmentOutputs` envelope (`PROTOCOL_VERSION` bump). Defense-in-depth (per-segment monotonic seq + pending-request revalidation) at wire ingest.
+
+Exit criteria: client's `Universe::run` does not advance drone networks; per-world / partial-world subscriptions work end-to-end; Phase 1's interim subscribe-rejection guard removed. Design-of-record at [`drone-subsystem.md`](drone-subsystem.md); impl notes at [`.tmp/server-impl/phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md).
 
 ### Phase 2 — Per-world snapshot bandwidth
 Reduces per-client bandwidth at subscribe time without changing simulation scope.
@@ -188,21 +196,21 @@ Audit table with file:line citations of current mutators, per-slice issue templa
 
 **Universe-level metadata** rides separately (§6.7).
 
+**Drone networks excluded.** They are universe-scoped and, after Phase 1.5, server-authoritative — the per-world snapshot does not carry network state. Stations retain `network_id` for grouping; the `DroneNetwork` struct itself rides via universe metadata or is omitted on the client per Phase 1.5's snapshot policy ([`drone-subsystem.md`](drone-subsystem.md) Sec D).
+
 Impl detail: [`.tmp/server-impl/phase-1-impl-notes.md`](../../.tmp/server-impl/phase-1-impl-notes.md) (Phase 2 sketch).
 
-### 6.6 (Phase 3, DEFERRED) Per-world local simulation scope
+### 6.6 (Phase 3) Per-world local simulation scope
 
-**Not Phase 1 or Phase 2 work.** The user-facing aspiration ("client runs only its subscribed worlds in parallel") implies the client's local `Universe` contains only subscribed worlds. The straightforward sketch (splice `WorldSnapshot` in/out, "swallow" drone outflows to unsubscribed worlds) is hand-waving:
+The user-facing aspiration ("client runs only its subscribed worlds in parallel") implies the client's local `Universe` contains only subscribed worlds. After Phase 1.5 the drone-network half of this work is solved: drone networks are server-authoritative ([`drone-subsystem.md`](drone-subsystem.md)), the client doesn't run the scheduler, cross-segment cargo / returns / dispatches arrive on the wire as `DroneSegmentOutputs`. What remains in Phase 3 is straightforward:
 
-- Drone scheduling mutates network flight state and routes through segment inboxes; a local Universe missing unsubscribed segments cannot trivially reproduce server routing.
-- The server must drive `incoming_drone_flights` for arrivals into subscribed worlds — the current TODO at [`crates/factory-client/src/lib.rs:1162-1173`](../../crates/factory-client/src/lib.rs#L1162) drops them. Even before per-world scope, this TODO must close.
-- Per-world local sim requires a designed *drone-network projection*: which network state a client sees, what routing the local sim does for outflows whose destinations it cannot simulate, what it does for arrivals injected by the server, and how all of these stay byte-identical to the server's view.
+- Constructing the client's local `Universe` from a per-world snapshot subset (Phase 2 ships the snapshot wire shape; Phase 3 wires the rehydrate path to consume just the subscribed slice).
+- Trimming `pending_segment_mutations` / `pending_world_mutations` ingress to subscribed worlds (already filtered by §6.2 broadcast filter).
+- Verifying that client-local `Universe::run` over the subscribed-worlds-only universe produces byte-identical state-hash to the server's per-world hash.
 
-**Phase 1 obligation:** close the `incoming_drone_flights` TODO independent of scoping (Phase 1 task in the migration plan).
+**Phase 3 deliverable:** the rehydrate-from-`WorldSnapshot` path + an integration test against a partial-subscription client.
 
-**Phase 3 deliverable:** dedicated design doc (`drone-projection.md` or similar). Out of scope for this roadmap.
-
-**Until then:** Phase 1+2 ship full `Universe` to every client and run all worlds locally regardless of subscription. Subscription is a bandwidth/observability filter, not a CPU/memory scope.
+**Until then:** Phase 1 ships full `Universe` to every client and runs all worlds locally. Phase 1.5 stops drone scheduling on the client (drone networks become server-only inputs to the client). Phase 2 lets a per-world subscribe transfer ~1/N data. Phase 3 lets the client's own simulation be ~1/N as well.
 
 ### 6.7 (Phase 2) Universe-level metadata propagation
 
@@ -271,13 +279,12 @@ To be filed once this doc is reviewed and merged. Each becomes a tracking issue 
 - **cross-batch-ref-source-segment** (§6.3) — **landed bundled with Phase 0** (Q4 decision): runtime same-segment / same-scope check active, surfaces `SegmentMutationErrorKind::CrossSegmentRef` / `CrossScopeRef`.
 - **subscribe-protocol** (§6.1): `SubscribeWorld` / `UnsubscribeWorld` messages.
 - **broadcast-filter-by-world** (§6.2): per-client filter at every fan-out point.
-- **universe-mutation-audit** (§6.4): full traversal of `Universe` and `World` fields; per-slice issues are children.
-- **client-incoming-drone-flights**: close the TODO.
+- **universe-mutation-audit** (§6.4): full traversal of `Universe` and `World` fields; per-slice issues are children. Drone-network lifecycle (create/destroy/membership) becomes a `UniverseOp` candidate naturally after Phase 1.5.
+- **drone-server-authority** (Phase 1.5, was `client-incoming-drone-flights` + `drone-projection-design`): server-authoritative drone networks, `DroneSegmentOutputs` wire envelope, defense-in-depth at ingest. Supersedes the original "close the `incoming_drone_flights` TODO" framing — the work is architectural, not a TODO patch. Design-of-record: [`drone-subsystem.md`](drone-subsystem.md).
 - **segment-id-aba-audit** (§6.3 adjacent): are `SegmentId`s reusable inside the handle-index GC window?
-- **per-world-snapshot** (§6.5, Phase 2).
+- **per-world-snapshot** (§6.5, Phase 2): drone networks excluded after Phase 1.5; per-world slice is power + segments + world subset only.
 - **universe-context-channel** (§6.7, Phase 2).
-- **drone-projection-design** (§6.6, Phase 3 prerequisite).
-- **client-local-universe-scope** (§6.6, Phase 3): blocked on `drone-projection-design`.
+- **client-local-universe-scope** (§6.6, Phase 3): unblocked once Phase 1.5 lands.
 - **bootstrap-grace-state** (§6.8, Phase 4 conditional).
 - **spectator-demotion** (Phase 4).
 
@@ -288,4 +295,11 @@ To be filed once this doc is reviewed and merged. Each becomes a tracking issue 
 
 ## 10. Migration order
 
-PR sequencing with file:line references and ordering constraints lives in [`.tmp/server-impl/migration-order.md`](../../.tmp/server-impl/migration-order.md). High-level shape: Phase 0 first (wire-break for the rename); then Phase 1 in dependency order (subscribe protocol → drone-flights TODO → source-segment plumb → cross-segment enforcement → ListenHost world-tracking → broadcast filtering → audit issue → boot-path migration → welcome-semantics flip → AssignClient deprecation).
+PR sequencing with file:line references and ordering constraints lives in [`.tmp/server-impl/migration-order.md`](../../.tmp/server-impl/migration-order.md). High-level shape:
+
+1. **Phase 0** — wire-break for the type-rename (landed).
+2. **Phase 1** — subscribe protocol → source-segment plumb → cross-segment enforcement → ListenHost world-tracking → broadcast filtering → audit issue → boot-path migration → welcome-semantics flip → `AssignClient` deprecation. Close-out (per [`phase-1-closeout.md`](../../.tmp/server-impl/phase-1-closeout.md)) adds an interim partial-world-subscription guard.
+3. **Phase 1.5** — drone server-authority ([`phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md)). Replaces the `incoming_drone_flights` projection. Removes the Phase 1 interim guard on exit. Blocks Phase 2.
+4. **Phase 2** — per-world snapshot bandwidth.
+5. **Phase 3** — per-world local simulation scope.
+6. **Phase 4** — UX hardening (conditional).
