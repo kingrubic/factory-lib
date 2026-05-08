@@ -1252,32 +1252,44 @@ impl ServerSubsystem {
                 return Err(CancelError::NotFound { handle });
             }
         };
-        // Compute recipients before mutating the queues / index. The
-        // helper reads the wire payload to find the owning scope, so it
-        // must run while the entry is still indexed.
-        let recipients = recipients_for_scheduled_handle(universe, self, handle);
-        match family {
+        // Pop the entry from its queue, then read the owning scope off
+        // the popped wire payload. This is symmetric to the apply path
+        // (recipients computed from the same struct that drives the
+        // broadcast) and avoids the prior re-scan-by-handle helper plus
+        // its all-clients fallback, which would have leaked cancels to
+        // unsubscribed clients on an inconsistent index.
+        let recipients = match family {
             HandleFamily::Segment => {
                 let queue = self
                     .pending_segment_mutations
                     .get_mut(&tick)
                     .expect("index says handle is scheduled at this tick");
-                queue.retain(|m| m.wire.handle != handle);
+                let idx = queue
+                    .iter()
+                    .position(|m| m.wire.handle == handle)
+                    .expect("index says handle is in this queue");
+                let entry = queue.remove(idx);
                 if queue.is_empty() {
                     self.pending_segment_mutations.remove(&tick);
                 }
+                recipients_for_segment(universe, self, entry.wire.segment_id)
             }
             HandleFamily::PowerTopology => {
                 let queue = self
                     .pending_world_mutations
                     .get_mut(&tick)
                     .expect("index says handle is scheduled at this tick");
-                queue.retain(|r| r.wire.handle != handle);
+                let idx = queue
+                    .iter()
+                    .position(|r| r.wire.handle == handle)
+                    .expect("index says handle is in this queue");
+                let entry = queue.remove(idx);
                 if queue.is_empty() {
                     self.pending_world_mutations.remove(&tick);
                 }
+                recipients_for_world(self, entry.wire.world_id)
             }
-        }
+        };
         self.handle_index.remove(&handle);
         debug!(
             "Cancelled scheduled entry handle={:?} family={:?} tick={} (reason={:?})",
@@ -2623,42 +2635,6 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
         })
         .map(|(handle, _)| *handle)
         .collect()
-}
-
-/// Returns the recipient list for a `Cancelled` broadcast of a still-
-/// `Scheduled` handle (pre-apply cancel path). Reads the wire payload
-/// directly from the pending queue to find the owning segment/world,
-/// then defers to [`recipients_for_segment`] / [`recipients_for_world`].
-/// Falls back to every connected client when the queue scan fails to
-/// locate the entry (e.g. an inconsistent index — should not happen).
-fn recipients_for_scheduled_handle(
-    universe: &Universe,
-    server: &ServerSubsystem,
-    handle: ScheduledMutationHandle,
-) -> Vec<ClientHandle> {
-    let fallback = || -> Vec<ClientHandle> { server.clients.keys().copied().collect() };
-    let Some(HandleIndexEntry::Scheduled {
-        family,
-        apply_at_tick,
-        ..
-    }) = server.handle_index.get(&handle)
-    else {
-        return fallback();
-    };
-    match *family {
-        HandleFamily::Segment => server
-            .pending_segment_mutations
-            .get(apply_at_tick)
-            .and_then(|queue| queue.iter().find(|e| e.wire.handle == handle))
-            .map(|e| recipients_for_segment(universe, server, e.wire.segment_id))
-            .unwrap_or_else(fallback),
-        HandleFamily::PowerTopology => server
-            .pending_world_mutations
-            .get(apply_at_tick)
-            .and_then(|queue| queue.iter().find(|e| e.wire.handle == handle))
-            .map(|e| recipients_for_world(server, e.wire.world_id))
-            .unwrap_or_else(fallback),
-    }
 }
 
 /// Projects active outbound `TransportMode::Global` drone flights destined for
