@@ -2334,21 +2334,19 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
                 .into()
         };
 
-        let local = is_local_client(client);
         let segment_mutations_for_client: Vec<AppliedSegmentMutation> = applied
             .iter()
             .filter(|m| {
-                local
-                    || universe
-                        .world_for_segment(m.segment_id)
-                        .is_some_and(|w| state.assigned_worlds.contains(&w))
+                universe
+                    .world_for_segment(m.segment_id)
+                    .is_some_and(|w| state.assigned_worlds.contains(&w))
             })
             .cloned()
             .collect();
 
         let world_mutations_for_client: Vec<AppliedWorldMutation> = world_mutations_applied
             .iter()
-            .filter(|m| local || state.assigned_worlds.contains(&m.world_id))
+            .filter(|m| state.assigned_worlds.contains(&m.world_id))
             .cloned()
             .collect();
 
@@ -2590,25 +2588,17 @@ fn apply_single_mutation(
     })
 }
 
-/// Returns `true` if the listen-host local client is the recipient: it
-/// always observes every world because it shares the universe with the
-/// server (loopback, no wire serialization). Bypasses the
-/// `assigned_worlds` filter so single-player listen-host sessions don't
-/// have to subscribe explicitly to every world they create.
-fn is_local_client(handle: ClientHandle) -> bool {
-    handle == LISTEN_HOST_LOCAL_CLIENT
-}
-
 /// Returns the recipient list for a segment-scoped broadcast: every client
-/// whose `assigned_worlds` contains the segment's owning world, plus the
-/// listen-host local client (which always observes everything; see
-/// [`is_local_client`]). Iterates `server.clients` in stored order
-/// (a `BTreeMap`) so the emitted recipient list is deterministic
-/// across runs.
+/// whose `assigned_worlds` contains the segment's owning world. Iterates
+/// `server.clients` in stored order (a `BTreeMap`) so the emitted
+/// recipient list is deterministic across runs.
 ///
-/// Returns the unfiltered listen-host-local client list if the segment
-/// has no owning world (orphaned segment — should not happen in normal
-/// operation).
+/// Returns an empty list if the segment has no owning world (orphaned
+/// segment — should not happen in normal operation) or if no client
+/// subscribes to that world. The listen-host local client subscribes
+/// to every world it observes via `ListenHost::new()` /
+/// `append_client_segment`, so it lands in this list through the same
+/// filter as any other client.
 fn recipients_for_segment(
     universe: &Universe,
     server: &ServerSubsystem,
@@ -2618,24 +2608,18 @@ fn recipients_for_segment(
     server
         .clients
         .iter()
-        .filter(|(handle, state)| {
-            is_local_client(**handle)
-                || world_id.is_some_and(|w| state.assigned_worlds.contains(&w))
-        })
+        .filter(|(_, state)| world_id.is_some_and(|w| state.assigned_worlds.contains(&w)))
         .map(|(handle, _)| *handle)
         .collect()
 }
 
 /// Returns the recipient list for a world-scoped broadcast: every client
-/// whose `assigned_worlds` contains the named world, plus the listen-host
-/// local client.
+/// whose `assigned_worlds` contains the named world.
 fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<ClientHandle> {
     server
         .clients
         .iter()
-        .filter(|(handle, state)| {
-            is_local_client(**handle) || state.assigned_worlds.contains(&world_id)
-        })
+        .filter(|(_, state)| state.assigned_worlds.contains(&world_id))
         .map(|(handle, _)| *handle)
         .collect()
 }
