@@ -162,6 +162,9 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
+use factory_core::drone::messages::{
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+};
 use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::mutation::{
@@ -459,6 +462,17 @@ pub struct SimState {
     /// inside `requests` (which sits on a different lifetime — segment
     /// generation rolls invalidate it).
     pub(crate) next_client_request_id: u64,
+    /// Defense-1 cursor for the per-universe monotonic
+    /// [`factory_protocol::EnvelopedMessage::wire_seq`] counter.
+    /// Initialised to `0` (the never-emitted value) at construction;
+    /// `apply_drone_outputs` drops any envelope whose `wire_seq <=
+    /// last_applied_wire_seq` and advances the cursor on every
+    /// processed message — see `docs/claude/drone-subsystem.md` §6.
+    ///
+    /// On snapshot rehydrate the cursor is reseeded from
+    /// `UniverseSnapshot.wire_seq` (Phase 1.5G) so post-snapshot
+    /// stale wire emissions are caught.
+    pub(crate) last_applied_wire_seq: u32,
 }
 
 impl SimState {
@@ -519,6 +533,7 @@ impl NetworkedClient {
                 world_sync_scratch: Vec::new(),
                 assigned_worlds: Vec::new(),
                 next_client_request_id: 0,
+                last_applied_wire_seq: 0,
             },
             services: ClientServices::new(),
         }
@@ -552,6 +567,7 @@ impl NetworkedClient {
                 // welcome.
                 assigned_worlds: vec![world],
                 next_client_request_id: 0,
+                last_applied_wire_seq: 0,
             },
             services: ClientServices::new(),
         }
@@ -1354,19 +1370,38 @@ pub fn handle_tick_sim_phase_inner(
     sim_state: &mut SimState,
     drone_outputs: DroneSegmentOutputs,
 ) -> Vec<ClientOutput> {
-    apply_drone_outputs(host, drone_outputs);
+    apply_drone_outputs(host, sim_state, drone_outputs);
     tick_sim_inner(host, sim_state)
 }
 
 /// Iterates the five per-tick drone-output Vecs in `drone_outputs` and
 /// dispatches each `EnvelopedMessage` to the matching `Universe::ingest_*`
-/// sibling.
+/// sibling, with two layers of defense (`docs/claude/drone-subsystem.md`
+/// §6):
 ///
-/// Defense-1 (wire_seq cursor) and defense-2 (pending-request
-/// revalidation) land in Phase 1.5E; until then the apply path is a
-/// straight dispatch with a warn log on routing-layer drops
-/// (segment doesn't exist locally → orphan or tombstoned-then-reused).
-fn apply_drone_outputs(host: &mut factory_core::SimHost, outputs: DroneSegmentOutputs) {
+/// * **Defense-1 (`wire_seq` cursor):** drop messages whose
+///   `wire_seq <= sim_state.last_applied_wire_seq`. Catches replays
+///   and post-snapshot stale emissions. The cursor advances on
+///   every message that survives both defenses (and on defense-2
+///   drops too — defense-2 is a "this message has been processed,
+///   final disposition: drop" outcome).
+/// * **Defense-2 (pending-request revalidation):** for each message,
+///   look up the originating demander segment via
+///   `request_id.originating_segment()` and verify
+///   `SegmentDroneState::has_pending_request` is still `true`. A
+///   cleared pending entry signals a server-side cancellation that
+///   the wire event slipped past — drop the message. Best-effort
+///   under partial-world subscriptions: if the demander segment is
+///   not local, the check is skipped (the cancellation phantom
+///   slips through, defense-1 still runs). Per-segment routing
+///   ABA (tombstoned-then-reused index) is handled at
+///   `Universe::ingest_*` via the generation field — separate
+///   layer, no overlap with defense-2 (§6.1).
+fn apply_drone_outputs(
+    host: &mut factory_core::SimHost,
+    sim_state: &mut SimState,
+    outputs: DroneSegmentOutputs,
+) {
     if outputs.pickups.is_empty()
         && outputs.cargo.is_empty()
         && outputs.returns.is_empty()
@@ -1375,47 +1410,98 @@ fn apply_drone_outputs(host: &mut factory_core::SimHost, outputs: DroneSegmentOu
     {
         return;
     }
-    let universe = host.universe_mut();
-    for env in outputs.pickups {
-        if !universe.ingest_incoming_pickup(env.segment_id, env.payload) {
-            warn!(
-                "Dropping drone pickup for non-local segment {:?} (wire_seq={})",
-                env.segment_id, env.wire_seq
-            );
-        }
+
+    macro_rules! apply_kind {
+        ($iter:expr, $kind_str:literal, $rid:expr, $ingest:ident) => {
+            for env in $iter {
+                if env.wire_seq <= sim_state.last_applied_wire_seq {
+                    warn!(
+                        "Dropping stale drone {} envelope: wire_seq={} <= cursor={}",
+                        $kind_str, env.wire_seq, sim_state.last_applied_wire_seq
+                    );
+                    continue;
+                }
+                let request_id = $rid(&env.payload);
+                if !pending_request_revalidation_passes(host, request_id) {
+                    warn!(
+                        "Dropping drone {} for cancelled request {:?} (wire_seq={})",
+                        $kind_str, request_id, env.wire_seq
+                    );
+                    sim_state.last_applied_wire_seq = env.wire_seq;
+                    continue;
+                }
+                let universe = host.universe_mut();
+                if !universe.$ingest(env.segment_id, env.payload) {
+                    // Routing-layer drop: segment doesn't exist (orphan /
+                    // tombstoned-then-reused). Cursor stays put — the
+                    // routing layer caught it, not defense-1.
+                    warn!(
+                        "Dropping drone {} for non-local segment {:?} (wire_seq={})",
+                        $kind_str, env.segment_id, env.wire_seq
+                    );
+                    continue;
+                }
+                sim_state.last_applied_wire_seq = env.wire_seq;
+            }
+        };
     }
-    for env in outputs.cargo {
-        if !universe.ingest_incoming_cargo(env.segment_id, env.payload) {
-            warn!(
-                "Dropping drone cargo for non-local segment {:?} (wire_seq={})",
-                env.segment_id, env.wire_seq
-            );
-        }
-    }
-    for env in outputs.returns {
-        if !universe.ingest_incoming_return(env.segment_id, env.payload) {
-            warn!(
-                "Dropping drone return for non-local segment {:?} (wire_seq={})",
-                env.segment_id, env.wire_seq
-            );
-        }
-    }
-    for env in outputs.dispatches {
-        if !universe.ingest_incoming_dispatch(env.segment_id, env.payload) {
-            warn!(
-                "Dropping drone dispatch for non-local segment {:?} (wire_seq={})",
-                env.segment_id, env.wire_seq
-            );
-        }
-    }
-    for env in outputs.demand_expirations {
-        if !universe.ingest_incoming_demand_expiration(env.segment_id, env.payload) {
-            warn!(
-                "Dropping demand-expiration for non-local segment {:?} (wire_seq={})",
-                env.segment_id, env.wire_seq
-            );
-        }
-    }
+
+    apply_kind!(
+        outputs.pickups,
+        "pickup",
+        |p: &CargoPickup| p.request_id,
+        ingest_incoming_pickup
+    );
+    apply_kind!(
+        outputs.cargo,
+        "cargo",
+        |c: &CargoDelivery| c.request_id,
+        ingest_incoming_cargo
+    );
+    apply_kind!(
+        outputs.returns,
+        "return",
+        |r: &DroneReturn| r.request_id,
+        ingest_incoming_return
+    );
+    apply_kind!(
+        outputs.dispatches,
+        "dispatch",
+        |d: &DispatchNotification| d.request_id,
+        ingest_incoming_dispatch
+    );
+    apply_kind!(
+        outputs.demand_expirations,
+        "demand-expiration",
+        |e: &DemandExpired| e.request_id,
+        ingest_incoming_demand_expiration
+    );
+}
+
+/// Defense-2 helper: look up the originating demander segment from
+/// `request_id` and verify a matching pending-request entry is still
+/// present. Returns `true` if the message should be applied; `false`
+/// if it must be dropped.
+///
+/// Three outcomes:
+/// * Demander segment not in local universe → return `true`
+///   (best-effort: defense-2 cannot run for non-local demanders;
+///   defense-1 still active).
+/// * Demander segment present and has matching pending entry → `true`.
+/// * Demander segment present but pending entry missing → `false`
+///   (cancellation phantom; drop).
+fn pending_request_revalidation_passes(
+    host: &factory_core::SimHost,
+    request_id: factory_types::RequestId,
+) -> bool {
+    let demander_segment = request_id.originating_segment();
+    let universe = host.universe();
+    let Some(arc) = universe.segment(demander_segment) else {
+        // Non-local demander — best-effort skip.
+        return true;
+    };
+    let seg = arc.lock().expect("segment lock poisoned");
+    seg.drone_state().has_pending_request(request_id)
 }
 
 /// Post-sync wire bookkeeping phase of [`NetworkedClient::handle_tick`].

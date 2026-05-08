@@ -284,6 +284,16 @@ impl SegmentDroneState {
         &mut self.pending_requests
     }
 
+    /// Returns `true` if `request_id` is still pending on this
+    /// segment's local request map. Used by client-side wire-ingest
+    /// defense-2 (pending-request revalidation) — a wire message for
+    /// a request whose pending entry has been cleared (cancellation
+    /// phantom; see `docs/claude/drone-subsystem.md` §6) is dropped.
+    /// Cheap O(log n) lookup; no clones.
+    pub fn has_pending_request(&self, request_id: RequestId) -> bool {
+        self.pending_requests.contains_key(&request_id)
+    }
+
     // =========================================================================
     // Station Management
     // =========================================================================
