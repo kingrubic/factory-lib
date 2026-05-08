@@ -505,9 +505,18 @@ pub struct ClientView<'a> {
 
 impl NetworkedClient {
     /// Creates a new networked client (starts in `AwaitingWelcome` state).
+    ///
+    /// Constructs a client-mirror [`Universe`] (`Universe::new_client`),
+    /// so [`Universe::run`] does not advance drone-network scheduler
+    /// state — drone outputs arrive on the wire and apply through the
+    /// `Universe::ingest_*` siblings before each tick. See
+    /// `docs/claude/drone-subsystem.md` §2 for the design.
+    ///
+    /// `new_standalone` keeps server-mode for in-process / listen-host
+    /// embedders that own a server-authoritative universe locally.
     pub fn new() -> Self {
         Self {
-            host: factory_core::SimHost::new(Universe::new()),
+            host: factory_core::SimHost::new(Universe::new_client()),
             sim_state: SimState {
                 state: ClientState::AwaitingWelcome,
                 pending_segments: Vec::new(),

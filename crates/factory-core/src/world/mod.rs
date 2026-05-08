@@ -22,6 +22,7 @@ mod view;
 pub mod wire_ops;
 
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
+pub use drone_coord::NetworkOutputs;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,

@@ -388,6 +388,31 @@ pub struct Universe {
     /// [`ThreadPool`], a per-worker-queue pool that preserves
     /// segment→thread affinity across ticks.
     pub(super) pool: Arc<dyn SimulationPool>,
+
+    /// `true` when this universe is a client-side mirror of an
+    /// authoritative server universe. Set at construction by
+    /// [`Universe::new_client`] (and the `_with_*` variants) and never
+    /// changes for the lifetime of the universe. Server-mode universes
+    /// (the default) leave this `false`.
+    ///
+    /// When set, [`Universe::run`] skips
+    /// [`Universe::run_drone_networks_with_pending`] — the drone
+    /// scheduler is server-authoritative under the Phase 1.5 design
+    /// (see `docs/claude/drone-subsystem.md` §2). Clients receive
+    /// per-tick segment-targeted drone outputs on the wire and apply
+    /// them through `Universe::ingest_*` siblings before
+    /// `Universe::run` is called; the scheduler being a no-op on the
+    /// client is what makes the wire-applied state and the
+    /// server-locally-emitted state byte-identical at the next sync
+    /// barrier (§5a).
+    ///
+    /// See `Universe::run` for the call-time gating; the segment-side
+    /// pre-phase, parallel ticks, segment post-phase (demand
+    /// generation, capacity broadcast), and end-of-tick
+    /// `swap_buffers` are all unaffected by the flag — they run
+    /// identically on server and client to preserve the
+    /// `state_hash()` determinism contract.
+    pub(super) is_client_mirror: bool,
 }
 
 impl Universe {
@@ -419,6 +444,15 @@ impl Universe {
     /// at construction; callers are responsible for keeping it stable
     /// for the lifetime of the `Universe`.
     pub fn new_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
+        Self::new_with_pool_and_mode(pool, false)
+    }
+
+    /// Internal constructor: builds a universe with the given pool and
+    /// `is_client_mirror` flag. The public entry points
+    /// ([`Self::new_with_pool`], [`Self::new_client_with_pool`])
+    /// dispatch through this helper so the `Self { ... }` initializer
+    /// stays in one place.
+    fn new_with_pool_and_mode(pool: Arc<dyn SimulationPool>, is_client_mirror: bool) -> Self {
         Self {
             worlds: DenseMap::new(),
             segment_to_world: BTreeMap::new(),
@@ -434,6 +468,7 @@ impl Universe {
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
+            is_client_mirror,
         }
     }
 
@@ -445,6 +480,45 @@ impl Universe {
     /// Creates a new universe with sequential execution (single-threaded pool).
     pub fn new_sequential() -> Self {
         Self::new_with_threads(1)
+    }
+
+    /// Creates a new client-mirror universe with auto-detected parallelism.
+    ///
+    /// Sets [`Self::is_client_mirror`], so [`Self::run`] does not advance
+    /// drone-network scheduler state. Embedders calling this constructor
+    /// are responsible for receiving authoritative per-tick drone outputs
+    /// from a server-mode universe and applying them through the
+    /// `Universe::ingest_*` siblings before each tick — see
+    /// `docs/claude/drone-subsystem.md` §5a for the apply ordering
+    /// contract.
+    pub fn new_client() -> Self {
+        Self::new_client_with_threads(0)
+    }
+
+    /// Creates a client-mirror universe with the specified worker
+    /// thread count. Mirrors [`Self::new_with_threads`] for the
+    /// client-mode flag.
+    pub fn new_client_with_threads(thread_count: usize) -> Self {
+        let effective_count = if thread_count == 0 {
+            std::thread::available_parallelism()
+                .map(|p| p.get())
+                .unwrap_or(1)
+        } else {
+            thread_count
+        };
+        Self::new_client_with_pool(Arc::new(ThreadPool::new(effective_count)))
+    }
+
+    /// Creates a client-mirror universe backed by a caller-supplied
+    /// pool. Mirrors [`Self::new_with_pool`] for the client-mode flag.
+    pub fn new_client_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
+        Self::new_with_pool_and_mode(pool, true)
+    }
+
+    /// Returns `true` if this universe is a client-side mirror (no
+    /// drone-network scheduler advance — see [`Self::is_client_mirror`]).
+    pub fn is_client_mirror(&self) -> bool {
+        self.is_client_mirror
     }
 
     /// Returns whether parallel execution is enabled (more than 1 worker).
@@ -1941,7 +2015,15 @@ impl Universe {
     /// After `run()`, per-tick sync bitmaps are available on each segment:
     /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
     /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
-    pub fn run(&mut self) {
+    ///
+    /// Returns the [`NetworkOutputs`] produced by the drone scheduler.
+    /// Server-mode universes use this to drive per-client wire fan-out
+    /// (see `docs/claude/drone-subsystem.md` §5). Client-mode universes
+    /// (`is_client_mirror == true`) skip the scheduler and return
+    /// [`NetworkOutputs::default()`] — the segment-targeted output Vecs
+    /// are empty, the `pending_*` input fields still echo back the
+    /// drained segment messages.
+    pub fn run(&mut self) -> NetworkOutputs {
         // Multi-world is supported. Power networks are world-local
         // (`Cross-World power connections are a type error` — see World
         // docs); drone networks span worlds and live on `Universe`.
@@ -2022,6 +2104,15 @@ impl Universe {
         // =====================================================================
         // PHASE 3: Sync Barrier
         // =====================================================================
+        // Clone before passing into `sync_drone_queues` (which consumes
+        // by value) so server-mode embedders can capture the same
+        // outputs for per-client wire fan-out. The struct is small —
+        // five `Vec<(SegmentId, Copy)>` fields plus three diagnostic
+        // pending-input Vecs — and only the server-mode path will
+        // actually carry sizable data here. In client mode the
+        // segment-targeted output Vecs are empty (the scheduler is
+        // gated off in `run_phase2`), so the clone is near-free.
+        let returned = outputs.clone();
         self.sync_drone_queues(outputs);
 
         self.current_tick = self.current_tick.wrapping_add(1);
@@ -2036,6 +2127,8 @@ impl Universe {
         // sync_satisfaction_changed bitmap, set by
         // wake_and_collect_power_changes (Phase 1). Fluid satisfaction
         // changes are handled within segment execution.
+
+        returned
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -2196,6 +2289,7 @@ impl Universe {
         let net_refs_by_world_ref: &[Vec<&PowerNetwork>] = &net_refs_by_world;
         let collected_cell_ref = &collected_cell;
         let drone_output_slot_ref = &drone_output_slot;
+        let is_client_mirror = self.is_client_mirror;
 
         {
             let _span = info_span!("parallel_wave").entered();
@@ -2206,12 +2300,24 @@ impl Universe {
                         .expect("collected snapshot lock poisoned")
                         .take()
                         .expect("drone worker runs exactly once per dispatch");
-                    let outputs = Self::run_drone_networks_with_pending(
-                        drone_networks_ref,
-                        taken,
-                        current_tick,
-                        transport_cost_registry,
-                    );
+                    // Client-mirror mode skips the scheduler entirely
+                    // (server-authoritative drone subsystem; see
+                    // `docs/claude/drone-subsystem.md` §2). The drained
+                    // segment-side capacity/demand/failure messages are
+                    // intentionally dropped — clients receive
+                    // authoritative drone outputs on the wire and
+                    // produce none of their own.
+                    let outputs = if is_client_mirror {
+                        drop(taken);
+                        NetworkOutputs::default()
+                    } else {
+                        Self::run_drone_networks_with_pending(
+                            drone_networks_ref,
+                            taken,
+                            current_tick,
+                            transport_cost_registry,
+                        )
+                    };
                     drone_output_slot_ref
                         .set(outputs)
                         .ok()
@@ -2473,6 +2579,11 @@ impl Universe {
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
+            // Defaults to server-mode rehydrate. Phase 1.5G adds a
+            // mode flag carried in `UniverseSnapshot` so client-mode
+            // resync rehydrates a client-mirror universe; until then
+            // every snapshot rehydrate is server-mode.
+            is_client_mirror: false,
         }
     }
 

@@ -30,8 +30,19 @@ pub(super) struct CollectedPending {
 ///
 /// Used to defer pushing messages to segments until the sync barrier,
 /// enabling lock-free double-buffered queue design.
-#[derive(Default)]
-pub(super) struct NetworkOutputs {
+///
+/// Returned by [`Universe::run`] so server-mode embedders can capture
+/// the per-tick drone outputs for per-client wire fan-out (see
+/// `docs/claude/drone-subsystem.md` §5). The `pending_*` input fields
+/// echo back the drained segment messages for diagnostics; the
+/// remaining fields hold the scheduler's per-target-segment outputs.
+/// In client-mode universes (`Universe::is_client_mirror`) the
+/// scheduler does not run and every segment-targeted output Vec
+/// returns empty; the segment-side pre-phase still drains incoming
+/// queues and the post-phase still produces outgoing capacity /
+/// demand requests.
+#[derive(Default, Clone)]
+pub struct NetworkOutputs {
     /// Pending capacity updates collected from segments (for network processing).
     pub pending_capacity: Vec<CapacityUpdate>,
     /// Pending demand requests collected from segments.
