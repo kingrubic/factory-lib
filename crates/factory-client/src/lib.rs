@@ -468,6 +468,17 @@ pub struct SimState {
     pub(crate) incoming_flight_buffer: BTreeMap<FlightId, DroneFlightSchedule>,
 }
 
+impl SimState {
+    /// Allocates the next [`ClientRequestId`] for client-originated
+    /// world-subscription requests. Wraps on overflow — request ids
+    /// only need to be unique within an in-flight window.
+    pub(crate) fn alloc_client_request_id(&mut self) -> ClientRequestId {
+        let id = ClientRequestId(self.next_client_request_id);
+        self.next_client_request_id = self.next_client_request_id.wrapping_add(1);
+        id
+    }
+}
+
 /// Owns a [`SimHost`](factory_core::SimHost) + [`SimState`] + [`ClientServices`]
 /// as three disjoint top-level fields. This shape lets [`Self::tick_sim`] (sim
 /// advance) and [`Self::sync_render_caches`] (cache sync) hold disjoint `&mut`
@@ -1149,9 +1160,7 @@ impl NetworkedClient {
     /// [`ClientInput::ReceiveWorldSubscribed`] /
     /// [`ClientInput::ReceiveSubscribeRejected`].
     pub fn subscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
-        let request_id = ClientRequestId(self.sim_state.next_client_request_id);
-        self.sim_state.next_client_request_id =
-            self.sim_state.next_client_request_id.wrapping_add(1);
+        let request_id = self.sim_state.alloc_client_request_id();
         let request = SubscribeWorld {
             request_id,
             world_id,
@@ -1163,9 +1172,7 @@ impl NetworkedClient {
     /// the [`ClientRequestId`] for correlation with the eventual
     /// [`ClientInput::ReceiveWorldUnsubscribed`].
     pub fn unsubscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
-        let request_id = ClientRequestId(self.sim_state.next_client_request_id);
-        self.sim_state.next_client_request_id =
-            self.sim_state.next_client_request_id.wrapping_add(1);
+        let request_id = self.sim_state.alloc_client_request_id();
         let request = UnsubscribeWorld {
             request_id,
             world_id,

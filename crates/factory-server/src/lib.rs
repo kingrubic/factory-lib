@@ -67,7 +67,7 @@ use factory_protocol::{
     SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
     SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
-use factory_types::{SegmentId, Ticks, WorldId};
+use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -646,6 +646,37 @@ impl DedicatedServer {
                 client,
                 worlds,
             );
+    }
+
+    /// Test-only sugar: register a client via the public protocol path
+    /// (`ClientConnected` + per-world `ClientSubscribeWorld`) and return
+    /// the concatenated outputs. Mirrors the post-PR-E boot flow that
+    /// real clients exercise; tests that need to bypass the partial-
+    /// world subscription guard for disjoint multi-world setups should
+    /// reach for
+    /// [`Self::force_subscribe_client_to_worlds_phase_1_test_bypass`]
+    /// instead.
+    ///
+    /// `request_id` is hard-coded to `ClientRequestId(0)` for every
+    /// subscribe — tests that care about request-id correlation should
+    /// dispatch the inputs themselves.
+    #[doc(hidden)]
+    pub fn register_client_for_test(
+        &mut self,
+        client: ClientHandle,
+        worlds: &[WorldId],
+    ) -> Vec<ServerOutput> {
+        let mut all = self.process(ServerInput::ClientConnected { client });
+        for &world_id in worlds {
+            all.extend(self.process(ServerInput::ClientSubscribeWorld {
+                client,
+                request: SubscribeWorld {
+                    request_id: ClientRequestId(0),
+                    world_id,
+                },
+            }));
+        }
+        all
     }
 
     /// Sets the minimum latency floor applied to every scheduled mutation,
@@ -1403,12 +1434,15 @@ impl ServerSubsystem {
         let Some(state) = self.clients.get_mut(&client) else {
             return;
         };
-        if !state.assigned_segments.contains(&segment) {
-            state.assigned_segments.push(segment);
+        // Sorted insertion so `assigned_segments` matches the
+        // `recompute_assigned_segments` shape (sorted) regardless of
+        // which mutator wrote it. Future-determinism guard for §6.2
+        // recipient lookups that may want to assume sortedness.
+        if let Err(idx) = state.assigned_segments.binary_search(&segment) {
+            state.assigned_segments.insert(idx, segment);
         }
-        if !state.assigned_worlds.contains(&world_id) {
-            state.assigned_worlds.push(world_id);
-            state.assigned_worlds.sort();
+        if let Err(idx) = state.assigned_worlds.binary_search(&world_id) {
+            state.assigned_worlds.insert(idx, world_id);
         }
     }
 
@@ -1710,7 +1744,7 @@ fn handle_client_connected_impl(
 /// the world subscription set — broadcast filtering and mutation
 /// validation both consult the cached segment list.
 fn recompute_assigned_segments(universe: &Universe, worlds: &[WorldId]) -> Vec<SegmentId> {
-    worlds
+    let mut segments: Vec<SegmentId> = worlds
         .iter()
         .flat_map(|&world_id| {
             universe
@@ -1718,7 +1752,12 @@ fn recompute_assigned_segments(universe: &Universe, worlds: &[WorldId]) -> Vec<S
                 .map(|w| w.segments().collect::<Vec<_>>())
                 .unwrap_or_default()
         })
-        .collect()
+        .collect();
+    // Per S8: keep `assigned_segments` sorted regardless of which
+    // mutator wrote it. `append_client_segment` already inserts in
+    // sorted order; this matches that contract for the recompute path.
+    segments.sort();
+    segments
 }
 
 /// Handles a [`ServerInput::ClientSubscribeWorld`]. On success extends
@@ -1737,12 +1776,26 @@ fn handle_client_subscribe_world_impl(
     client: ClientHandle,
     request: SubscribeWorld,
 ) -> Vec<ServerOutput> {
+    // No special-case for `LISTEN_HOST_LOCAL_CLIENT` here, mirroring the
+    // post-0D filter helpers: the local client is registered via
+    // `register_listen_host_local_client` (not via wire `ClientConnected`),
+    // and from then on it goes through the same subscribe path as any
+    // remote client. The asymmetry is one-sided — `ClientConnected`
+    // refuses the reserved handle, but subscribe accepts it because by
+    // that point the client is already registered.
     if !server.clients.contains_key(&client) {
         warn!(
             "Subscribe from unknown client {:?}, world={:?}",
             client, request.world_id
         );
-        return vec![];
+        return vec![ServerOutput::SendSubscribeRejected {
+            client,
+            rejection: SubscribeRejected {
+                request_id: request.request_id,
+                world_id: request.world_id,
+                reason: SubscribeRejectionReason::UnknownClient,
+            },
+        }];
     }
     if universe.world(request.world_id).is_none() {
         return vec![ServerOutput::SendSubscribeRejected {
@@ -2881,30 +2934,17 @@ mod tests {
     use factory_core::logistics::SlotLimitConfig;
     use factory_core::utils::builders::SegmentBuilder;
     use factory_core::world::StorageSpec;
-    use factory_protocol::SubscribeWorld;
-    use factory_types::{ClientRequestId, SlotLimitConfigId};
+    use factory_types::SlotLimitConfigId;
 
-    /// Test sugar: post-PR-E, the boot path is `ClientConnected`
-    /// followed by per-world `ClientSubscribeWorld`. This helper
-    /// bundles them and returns the concatenated outputs so existing
-    /// inline tests can iterate over them as they did with
-    /// `AssignClient`.
+    /// Test sugar wrapper: forwards to
+    /// [`DedicatedServer::register_client_for_test`] so the inline
+    /// test module shares the boot helper with `tests/`.
     fn register_client(
         server: &mut DedicatedServer,
         client: ClientHandle,
         worlds: &[WorldId],
     ) -> Vec<ServerOutput> {
-        let mut all = server.process(ServerInput::ClientConnected { client });
-        for &world_id in worlds {
-            all.extend(server.process(ServerInput::ClientSubscribeWorld {
-                client,
-                request: SubscribeWorld {
-                    request_id: ClientRequestId(0),
-                    world_id,
-                },
-            }));
-        }
-        all
+        server.register_client_for_test(client, worlds)
     }
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {

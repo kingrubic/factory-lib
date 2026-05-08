@@ -231,6 +231,12 @@ pub enum SubscribeRejectionReason {
     /// subscribe to every world. Removed by Phase 1.5 (see
     /// `docs/claude/server-roadmap.md`).
     PartialSubscriptionUnsupported,
+    /// The server has no record of the requesting `ClientHandle`. Reachable
+    /// when a subscribe arrives before `ClientConnected`, after
+    /// `ClientDisconnected`, or for a fabricated handle. Surfaces as an
+    /// explicit rejection rather than a silent drop so the embedder /
+    /// upstream client can observe the contract.
+    UnknownClient,
 }
 
 /// Negative acknowledgment for a [`SubscribeWorld`] request.

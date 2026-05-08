@@ -11,37 +11,19 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
-use factory_protocol::SubscribeWorld;
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
-use factory_types::{
-    ClientRequestId, SegmentId, SlotLimitConfigId, StorageId, StorageRef, WorldId,
-};
+use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef, WorldId};
 
-/// Test sugar: post-PR-E, registering a client + subscribing it to
-/// worlds is two ServerInput inputs (`ClientConnected`, then per-world
-/// `ClientSubscribeWorld`). This helper bundles them and returns the
-/// concatenated outputs so callers that previously consumed
-/// `AssignClient`'s side-effect stream (`SendWelcome` +
-/// `SendUniverseSnapshot`) can still iterate over them — the new
-/// flow's `SendWelcome` is empty (no `assigned_worlds`), and snapshot
-/// delivery is on-demand via `ClientRequestResync`.
+/// Test sugar wrapper: forwards to
+/// [`DedicatedServer::register_client_for_test`] so the integration
+/// test crate shares the boot helper with the inline `mod tests` block.
 fn register_client(
     server: &mut DedicatedServer,
     client: ClientHandle,
     worlds: &[WorldId],
 ) -> Vec<ServerOutput> {
-    let mut all = server.process(ServerInput::ClientConnected { client });
-    for &world_id in worlds {
-        all.extend(server.process(ServerInput::ClientSubscribeWorld {
-            client,
-            request: SubscribeWorld {
-                request_id: ClientRequestId(0),
-                world_id,
-            },
-        }));
-    }
-    all
+    server.register_client_for_test(client, worlds)
 }
 
 /// A test harness that runs a server and multiple clients in-process.
