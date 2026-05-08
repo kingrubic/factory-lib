@@ -5276,9 +5276,24 @@ mod boot_migration_tests {
         });
         let ack = ack.expect("subscribe must succeed for an existing world");
 
-        // Client receives ack — `assigned_worlds` populates.
-        let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack));
+        // Client receives ack — `assigned_worlds` populates AND auto-emits
+        // a RequestResync (Phase 1 close-out 0E / D1 fix). Without the
+        // resync, subsequent SendTicks would carry the world's mutations
+        // before the client has authoritative segment state.
+        let ack_outputs = client.process(ClientInput::ReceiveWorldSubscribed(ack));
         assert_eq!(client.assigned_worlds(), &[world]);
+        let resync_emitted = ack_outputs.iter().any(|o| {
+            matches!(
+                o,
+                factory_client::ClientOutput::RequestResync { local_checksum, .. }
+                    if local_checksum.is_none()
+            )
+        });
+        assert!(
+            resync_emitted,
+            "fresh subscribe must auto-emit RequestResync, got {:?}",
+            ack_outputs
+        );
     }
 
     /// Subscribe-rejected surfaces as `WorldSubscriptionRejected` for

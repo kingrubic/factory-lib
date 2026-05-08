@@ -1844,10 +1844,16 @@ pub fn handle_welcome_inner(
 /// follow-up `ReceiveUniverseSnapshot` overwrites with real state) and
 /// extends `sim_state.assigned_worlds`. Idempotent: re-subscribing to
 /// a world the client already tracks is a no-op (sorted insert with
-/// dedup). Emits no outputs — the game layer correlates the matching
-/// `ClientRequestId` against its dispatched
-/// [`ClientOutput::SendSubscribeWorld`] without an explicit "confirmed"
-/// signal, matching the existing `SegmentMutationAccepted` pattern.
+/// dedup).
+///
+/// On a fresh subscribe, auto-emits [`ClientOutput::RequestResync`].
+/// Without it the server would start including the new world's
+/// mutations in subsequent `SendTick`s while the client still has no
+/// authoritative state for that world (the local `ensure_world` here
+/// stamps a placeholder), and broadcasts would apply against missing
+/// data. The standard `awaiting_resync` rate-limit gate suppresses
+/// further `RequestResync` outputs until the snapshot lands. Closes
+/// review finding D1.
 #[doc(hidden)]
 pub fn handle_world_subscribed_inner(
     universe: &mut Universe,
@@ -1855,7 +1861,8 @@ pub fn handle_world_subscribed_inner(
     ack: WorldSubscribed,
 ) -> Vec<ClientOutput> {
     universe.ensure_world(ack.world_id, factory_types::WorldCoords::default());
-    if !sim_state.assigned_worlds.contains(&ack.world_id) {
+    let newly_subscribed = !sim_state.assigned_worlds.contains(&ack.world_id);
+    if newly_subscribed {
         sim_state.assigned_worlds.push(ack.world_id);
         sim_state.assigned_worlds.sort();
     }
@@ -1863,6 +1870,13 @@ pub fn handle_world_subscribed_inner(
         "Client subscribed to world {:?} (request_id={:?})",
         ack.world_id, ack.request_id
     );
+    if newly_subscribed && !sim_state.awaiting_resync {
+        sim_state.awaiting_resync = true;
+        return vec![ClientOutput::RequestResync {
+            at_tick: universe.current_tick(),
+            local_checksum: None,
+        }];
+    }
     vec![]
 }
 
