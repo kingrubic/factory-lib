@@ -173,15 +173,14 @@ use factory_protocol::power_topology::{
     WorldMutationScheduled,
 };
 use factory_protocol::{
-    AppliedMappings, CancelScheduledMutation, CancellationReason, Cancelled, DroneFlightSchedule,
-    DroneSegmentOutputs, ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason,
-    SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
+    AppliedMappings, CancelScheduledMutation, CancellationReason, Cancelled, DroneSegmentOutputs,
+    ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
+    UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{
-    ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, FlightId, SegmentId,
-    SlotLimitConfigId, Ticks, TransportCostConfigId, WorldId,
+    ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId,
+    Ticks, TransportCostConfigId, WorldId,
 };
-use std::collections::BTreeMap;
 use tracing::{info, warn};
 
 /// Current state of the client subsystem.
@@ -220,12 +219,6 @@ pub enum ClientInput {
     /// Received tick data from server.
     ReceiveTick {
         tick: Ticks,
-        /// **Phase 1.5 transitional, ignored by the client.** The legacy
-        /// per-tick `incoming_drone_flights` projection is still
-        /// emitted by Phase 1.5C servers but the client now applies
-        /// drone outputs through [`Self::ReceiveTick::drone_outputs`]
-        /// instead. Phase 1.5D's wire break removes this field.
-        incoming_flights: Vec<DroneFlightSchedule>,
         /// Per-tick segment-targeted drone outputs (cargo, returns,
         /// dispatches, pickups, demand_expirations) filtered server-side
         /// to this client's owned segments. The client applies them via
@@ -466,18 +459,6 @@ pub struct SimState {
     /// inside `requests` (which sits on a different lifetime — segment
     /// generation rolls invalidate it).
     pub(crate) next_client_request_id: u64,
-    /// Buffer of in-transit drone flights destined for this client's segments.
-    ///
-    /// Populated by every `ServerTick.incoming_drone_flights` payload (insert
-    /// is idempotent on `flight_id` — repeated emissions of the same flight
-    /// overwrite the entry rather than duplicating). Drained inside
-    /// `handle_tick_sim_phase_inner` before the local `Universe::run`: any
-    /// entry whose `arrival_tick` matches the about-to-run tick has its cargo
-    /// pushed into the destination segment's drone queue via
-    /// [`Universe::ingest_incoming_cargo`], mirroring the server-side
-    /// `process_outbound_arrivals` path. `BTreeMap` (not `HashMap`) for
-    /// deterministic iteration when multiple flights drain on the same tick.
-    pub(crate) incoming_flight_buffer: BTreeMap<FlightId, DroneFlightSchedule>,
 }
 
 impl SimState {
@@ -538,7 +519,6 @@ impl NetworkedClient {
                 world_sync_scratch: Vec::new(),
                 assigned_worlds: Vec::new(),
                 next_client_request_id: 0,
-                incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -572,7 +552,6 @@ impl NetworkedClient {
                 // welcome.
                 assigned_worlds: vec![world],
                 next_client_request_id: 0,
-                incoming_flight_buffer: BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -943,7 +922,6 @@ impl NetworkedClient {
             } => self.handle_load_segment(segment_id, *segment),
             ClientInput::ReceiveTick {
                 tick,
-                incoming_flights: _, // legacy projection — ignored, removed in 1.5D
                 drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied,
@@ -1382,10 +1360,7 @@ pub fn handle_tick_sim_phase_inner(
 
 /// Iterates the five per-tick drone-output Vecs in `drone_outputs` and
 /// dispatches each `EnvelopedMessage` to the matching `Universe::ingest_*`
-/// sibling. The legacy `apply_incoming_flights` path is no longer
-/// invoked from `handle_tick_sim_phase_inner` — it remains as
-/// transitional code only and Phase 1.5D removes it together with
-/// `incoming_flight_buffer`.
+/// sibling.
 ///
 /// Defense-1 (wire_seq cursor) and defense-2 (pending-request
 /// revalidation) land in Phase 1.5E; until then the apply path is a
@@ -1440,74 +1415,6 @@ fn apply_drone_outputs(host: &mut factory_core::SimHost, outputs: DroneSegmentOu
                 env.segment_id, env.wire_seq
             );
         }
-    }
-}
-
-/// Buffer + drain step for cross-segment drone arrivals. Extracted so
-/// the listen-host wrapper can share the logic if/when its current
-/// drop-on-the-floor behavior changes.
-#[allow(dead_code)] // legacy path — call site removed in 1.5C; full deletion in 1.5D
-fn apply_incoming_flights(
-    host: &mut factory_core::SimHost,
-    sim_state: &mut SimState,
-    incoming_flights: Vec<DroneFlightSchedule>,
-) {
-    use factory_core::drone::messages::CargoDelivery;
-
-    // Idempotent insert keyed on flight_id. Repeated emissions for the
-    // same flight (the server includes every still-in-transit flight in
-    // every tick) overwrite rather than duplicate.
-    for schedule in incoming_flights {
-        sim_state
-            .incoming_flight_buffer
-            .insert(schedule.flight_id, schedule);
-    }
-
-    let next_tick = host.universe().current_tick();
-    if sim_state.incoming_flight_buffer.is_empty() {
-        return;
-    }
-
-    let mut due: Vec<FlightId> = Vec::new();
-    let mut stale: Vec<FlightId> = Vec::new();
-    for (&flight_id, schedule) in &sim_state.incoming_flight_buffer {
-        if schedule.arrival_tick == next_tick {
-            due.push(flight_id);
-        } else if schedule.arrival_tick < next_tick {
-            stale.push(flight_id);
-        }
-    }
-
-    let universe = host.universe_mut();
-    for flight_id in due {
-        let schedule = sim_state
-            .incoming_flight_buffer
-            .remove(&flight_id)
-            .expect("flight_id sourced from same buffer in same borrow");
-        let cargo = CargoDelivery {
-            request_id: schedule.request_id,
-            dest_station: schedule.destination_station,
-            dest_slot: schedule.dest_slot,
-            item_type: schedule.cargo_item,
-            quantity: schedule.cargo_count,
-        };
-        let dest_segment = schedule.destination_station.segment;
-        if !universe.ingest_incoming_cargo(dest_segment, cargo) {
-            warn!(
-                "Dropping incoming drone cargo: destination segment {:?} not in local universe (flight_id={:?})",
-                dest_segment, flight_id
-            );
-        }
-    }
-    for flight_id in stale {
-        let schedule = sim_state
-            .incoming_flight_buffer
-            .remove(&flight_id)
-            .expect("flight_id sourced from same buffer in same borrow");
-        warn!(
-            "Purging stale buffered drone arrival: arrival_tick={} < current_tick={} (flight_id={:?}, dest_segment={:?})",
-            schedule.arrival_tick, next_tick, flight_id, schedule.destination_station.segment
-        );
     }
 }
 
@@ -2445,13 +2352,6 @@ pub fn handle_world_snapshot_inner(
     // universe is now authoritative and the next checksum comparison
     // starts from a clean slate.
     sim_state.awaiting_resync = false;
-
-    // Drop any buffered incoming-drone-flights — `flight_id` values are not
-    // generation-stable across snapshot rebuilds, and the snapshot's tick
-    // may have rewound past entries we'd been carrying forward. The next
-    // `ServerTick` will re-emit any still-in-transit flights against the
-    // rebuilt `FlightArrays` indices, so the buffer self-heals.
-    sim_state.incoming_flight_buffer.clear();
 
     // Clear and rebuild render caches for the new universe state.
     *services = ClientServices::new();

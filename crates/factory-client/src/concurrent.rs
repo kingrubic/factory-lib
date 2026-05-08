@@ -143,8 +143,7 @@ impl ConcurrentNetworkedClient {
     pub fn process(&self, input: ClientInput) -> Vec<ClientOutput> {
         match input {
             ClientInput::ReceiveTick {
-                tick: _,             // TODO(netcode): Validate server tick matches expected next tick
-                incoming_flights: _, // legacy projection — ignored, removed in 1.5D
+                tick: _, // TODO(netcode): Validate server tick matches expected next tick
                 drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied,

@@ -139,7 +139,6 @@ impl TestHarness {
                 ServerOutput::SendTick {
                     client,
                     tick,
-                    incoming_flights,
                     drone_outputs,
                     segment_mutations_applied,
                     world_mutations_applied: _,
@@ -148,7 +147,6 @@ impl TestHarness {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
-                            incoming_flights: incoming_flights.clone(),
                             drone_outputs: drone_outputs.clone(),
                             segment_mutations_applied: segment_mutations_applied.clone(),
                             world_mutations_applied: Arc::from([]),
@@ -1085,7 +1083,6 @@ fn dispatch_to_client_no_ack(
             ServerOutput::SendTick {
                 client: c,
                 tick,
-                incoming_flights,
                 drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
@@ -1093,7 +1090,6 @@ fn dispatch_to_client_no_ack(
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
-                    incoming_flights: incoming_flights.clone(),
                     drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),
@@ -1136,7 +1132,6 @@ fn dispatch_to_client(
             ServerOutput::SendTick {
                 client: c,
                 tick,
-                incoming_flights,
                 drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
@@ -1144,7 +1139,6 @@ fn dispatch_to_client(
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
-                    incoming_flights: incoming_flights.clone(),
                     drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),

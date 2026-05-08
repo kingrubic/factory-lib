@@ -63,10 +63,10 @@ use factory_protocol::power_topology::{
 };
 use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
-    CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneFlightSchedule,
-    DroneSegmentOutputs, EnvelopedMessage, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle,
-    ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
-    UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
+    CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneSegmentOutputs,
+    EnvelopedMessage, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
+    SubscribeRejected, SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed,
+    WorldUnsubscribed,
 };
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -166,19 +166,12 @@ pub enum ServerOutput {
     SendTick {
         client: ClientHandle,
         tick: Ticks,
-        incoming_flights: Vec<DroneFlightSchedule>,
         /// Per-tick segment-targeted drone outputs filtered to the
         /// recipient's `assigned_segments`. The five Vecs hold
         /// [`EnvelopedMessage`]-wrapped `(segment_id, wire_seq,
         /// payload)` triples — see [`DroneSegmentOutputs`] for the
         /// design doc and `docs/claude/drone-subsystem.md` §5 for
         /// the per-tick wire contract.
-        ///
-        /// **Phase 1.5C** populates this alongside the legacy
-        /// `incoming_flights` projection; the client applies the new
-        /// envelope via `apply_drone_outputs` and ignores
-        /// `incoming_flights`. **Phase 1.5D** removes the legacy
-        /// projection entirely.
         drone_outputs: DroneSegmentOutputs,
         /// Mutations applied this tick whose owning world is in the
         /// recipient's `assigned_worlds`. `Arc<[_]>` so a per-world
@@ -2458,10 +2451,8 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // Run the simulation. Capture `NetworkOutputs` so the per-client
     // fan-out below can stamp each drone-output message with a
     // monotonic `wire_seq` and ship it in `ServerTick.drone_outputs`
-    // — the new authoritative drone wire path under Phase 1.5
-    // (`docs/claude/drone-subsystem.md` §5). The legacy
-    // `incoming_drone_flights` projection is still emitted alongside
-    // for one PR cycle (1.5D removes it).
+    // — the authoritative drone wire path
+    // (`docs/claude/drone-subsystem.md` §5).
     let network_outputs = universe.run();
     let current = universe.current_tick();
 
@@ -2578,7 +2569,6 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // `BroadcastWorldMutationScheduled` recipients, so every fan-out
     // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
-        let incoming_flights = collect_incoming_flights(universe, &state.assigned_segments);
         let drone_outputs = filter_drone_outputs_for_client(
             &state.assigned_segments,
             &stamped_pickups,
@@ -2607,7 +2597,6 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         outputs.push(ServerOutput::SendTick {
             client,
             tick: current,
-            incoming_flights,
             drone_outputs,
             segment_mutations_applied: segment_mutations_for_client,
             world_mutations_applied: world_mutations_for_client,
@@ -2917,8 +2906,7 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 /// the subscribe path), no message is delivered to two clients at once.
 ///
 /// `assigned_segments.contains(...)` is a linear scan; the slice is
-/// small per client (the same docstring on `collect_incoming_flights`
-/// applies). The five Vecs are filtered in lockstep so the recipient's
+/// small per client. The five Vecs are filtered in lockstep so the recipient's
 /// `wire_seq` cursor advances strictly within its received subset
 /// (defense-1 on the client side; `docs/claude/drone-subsystem.md`
 /// §6).
@@ -2961,54 +2949,6 @@ fn filter_drone_outputs_for_client(
             .cloned()
             .collect(),
     }
-}
-
-/// Projects active outbound `TransportMode::Global` drone flights destined for
-/// `assigned_segments` into wire-format [`DroneFlightSchedule`] records.
-///
-/// Iterates `Universe::drone_networks_iter()` in `DroneNetworkId` order so the
-/// emitted Vec is deterministic across thread counts. Only flights whose
-/// destination station's segment is in the client's assigned set are returned;
-/// already-arrived flights are excluded — those are handled by the destination
-/// segment's own inbound delivery path.
-fn collect_incoming_flights(
-    universe: &Universe,
-    assigned_segments: &[SegmentId],
-) -> Vec<DroneFlightSchedule> {
-    if assigned_segments.is_empty() {
-        return Vec::new();
-    }
-
-    // Linear scan; the assigned-segments slice is small per client.
-    let assigned_contains = |seg: SegmentId| assigned_segments.contains(&seg);
-
-    let current_tick = universe.current_tick();
-    let mut out = Vec::new();
-    for (_net_id, network_arc) in universe.drone_networks_iter() {
-        let net = network_arc.lock().unwrap();
-        for f in net.flight_arrays().iter_active_global_outbound() {
-            if !assigned_contains(f.to_station.segment) {
-                continue;
-            }
-            if f.arrival_tick <= current_tick {
-                continue;
-            }
-            // travel_ticks is one-way travel time; depart = arrival - travel.
-            let departure_tick = f.arrival_tick.saturating_sub(f.travel_ticks);
-            out.push(DroneFlightSchedule {
-                flight_id: f.flight_id,
-                request_id: f.request_id,
-                origin_station: f.from_station,
-                destination_station: f.to_station,
-                dest_slot: f.dest_slot,
-                cargo_item: f.item_type,
-                cargo_count: f.quantity,
-                arrival_tick: f.arrival_tick,
-                departure_tick,
-            });
-        }
-    }
-    out
 }
 
 /// Liveness enforcement: check all clients against
