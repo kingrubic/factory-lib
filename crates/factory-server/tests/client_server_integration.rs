@@ -4897,6 +4897,81 @@ mod subscribe_protocol_tests {
         assert!(acked, "expected SendWorldUnsubscribed, got {:?}", outputs);
     }
 
+    /// Phase 1 close-out 0F (D4): on unsubscribe the originator's
+    /// still-pending mutations targeting the unsubscribed world are
+    /// auto-cancelled, so the originator-success / originator-failure
+    /// observability contract stays symmetric.
+    #[test]
+    fn unsubscribe_cancels_originators_pending_mutations() {
+        use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
+
+        let (universe, world, seg_id) = build_single_world_universe();
+        let cfg = SlotLimitConfigId(0);
+        let mut server = DedicatedServer::new(universe);
+        // 5-tick apply latency so the submitted mutation stays pending
+        // long enough for the unsubscribe to find it.
+        server.set_min_apply_latency(Some(5));
+        let client = ClientHandle(1);
+        let _ = register_client(&mut server, client, &[world]);
+
+        let outputs = server.process(ServerInput::ClientMutation {
+            client,
+            request: SegmentMutationRequest {
+                request_id: 99,
+                segment_id: seg_id,
+                operations: vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(50, cfg),
+                }],
+            },
+        });
+        let scheduled_handle = outputs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. }
+                    if scheduled.request_id == 99 =>
+                {
+                    Some(scheduled.handle)
+                }
+                _ => None,
+            })
+            .expect("submitted mutation must be scheduled");
+
+        let unsub_outputs = server.process(ServerInput::ClientUnsubscribeWorld {
+            client,
+            request: UnsubscribeWorld {
+                request_id: ClientRequestId(7),
+                world_id: world,
+            },
+        });
+
+        let cancelled = unsub_outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::BroadcastCancelled { cancelled, .. }
+                    if cancelled.handle == scheduled_handle
+            )
+        });
+        assert!(
+            cancelled,
+            "unsubscribe must auto-cancel originator's pending mutation, got {:?}",
+            unsub_outputs
+        );
+        let acked = unsub_outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::SendWorldUnsubscribed { client: c, ack }
+                    if *c == client
+                        && ack.world_id == world
+                        && ack.request_id == ClientRequestId(7)
+            )
+        });
+        assert!(
+            acked,
+            "unsubscribe ack must still ship after auto-cancel, got {:?}",
+            unsub_outputs
+        );
+    }
+
     /// Phase 1 close-out 0A: the partial-world subscription guard rejects
     /// any subscribe attempt that would leave the client with a strict
     /// subset of the universe's worlds. Removed by Phase 1.5; see

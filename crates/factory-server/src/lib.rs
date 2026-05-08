@@ -1803,6 +1803,17 @@ fn handle_client_subscribe_world_impl(
 /// [`ServerOutput::SendWorldUnsubscribed`]. Idempotent — unsubscribing
 /// from a world the client wasn't subscribed to still acks (no error
 /// surface for the harmless case).
+///
+/// Phase 1 close-out 0F: before clearing the subscription, scan the
+/// segment- and world-mutation queues for still-pending entries this
+/// client originated against the unsubscribed world and cancel each
+/// via the regular [`ServerSubsystem::cancel_scheduled`] path
+/// ([`CancellationReason::ClientRequested`]). Without this, the
+/// originator's success-path `SegmentMutationApplied` /
+/// `WorldMutationApplied` would be filtered out by the post-unsubscribe
+/// `assigned_worlds` check while the failure-path `RejectMutation`
+/// still reaches the originator unconditionally — an asymmetric
+/// contract (D4 in the close-out review).
 fn handle_client_unsubscribe_world_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
@@ -1816,6 +1827,46 @@ fn handle_client_unsubscribe_world_impl(
         );
         return vec![];
     }
+
+    // Collect handles to cancel before any mutation, so the cancel path
+    // (which itself mutates the pending queues) doesn't fight a borrow
+    // of `server`. Filter by originator + owning world: segment entries
+    // route via `world_for_segment`; world entries carry `world_id`
+    // directly.
+    let mut handles_to_cancel: Vec<ScheduledMutationHandle> = Vec::new();
+    for queue in server.pending_segment_mutations.values() {
+        for entry in queue {
+            if entry.originator == Some(client)
+                && universe.world_for_segment(entry.wire.segment_id) == Some(request.world_id)
+            {
+                handles_to_cancel.push(entry.wire.handle);
+            }
+        }
+    }
+    for queue in server.pending_world_mutations.values() {
+        for entry in queue {
+            if entry.originator == Some(client) && entry.wire.world_id == request.world_id {
+                handles_to_cancel.push(entry.wire.handle);
+            }
+        }
+    }
+
+    let mut outputs: Vec<ServerOutput> = Vec::new();
+    for handle in handles_to_cancel {
+        match server.cancel_scheduled(universe, handle, CancellationReason::ClientRequested) {
+            Ok(cancel_outputs) => outputs.extend(cancel_outputs),
+            Err(err) => {
+                // Should not happen — the entry was just observed in the
+                // queue. Log and continue so the unsubscribe ack still
+                // ships.
+                warn!(
+                    "Auto-cancel on unsubscribe failed for handle {:?}: {:?}",
+                    handle, err
+                );
+            }
+        }
+    }
+
     let state = server
         .clients
         .get_mut(&client)
@@ -1829,13 +1880,14 @@ fn handle_client_unsubscribe_world_impl(
         "Client {:?} unsubscribed from world {:?} (request_id={:?})",
         client, request.world_id, request.request_id
     );
-    vec![ServerOutput::SendWorldUnsubscribed {
+    outputs.push(ServerOutput::SendWorldUnsubscribed {
         client,
         ack: WorldUnsubscribed {
             request_id: request.request_id,
             world_id: request.world_id,
         },
-    }]
+    });
+    outputs
 }
 
 /// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
