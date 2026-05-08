@@ -4954,53 +4954,8 @@ mod subscribe_protocol_tests {
         );
     }
 
-    /// Phase 1 close-out 0A: the partial-world subscription guard rejects
-    /// any subscribe attempt that would leave the client with a strict
-    /// subset of the universe's worlds. Removed by Phase 1.5; see
-    /// `.tmp/server-impl/phase-1.5-drone-server-authority.md` Sec G for
-    /// the deletion contract.
-    #[test]
-    fn partial_world_subscribe_rejected_with_phase_1_5_guard() {
-        let (universe, world_a, _world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
-        let mut server = DedicatedServer::new(universe);
-        let client = ClientHandle(1);
-        let _ = server.process(ServerInput::ClientConnected { client });
-
-        // Subscribing to only one of two worlds must be rejected.
-        let outputs = server.process(ServerInput::ClientSubscribeWorld {
-            client,
-            request: SubscribeWorld {
-                request_id: ClientRequestId(13),
-                world_id: world_a,
-            },
-        });
-        let rejected = outputs.iter().any(|o| {
-            matches!(
-                o,
-                ServerOutput::SendSubscribeRejected { client: c, rejection }
-                    if *c == client
-                        && rejection.world_id == world_a
-                        && rejection.request_id == ClientRequestId(13)
-                        && rejection.reason
-                            == SubscribeRejectionReason::PartialSubscriptionUnsupported
-            )
-        });
-        assert!(
-            rejected,
-            "expected SendSubscribeRejected with PartialSubscriptionUnsupported, \
-             got {:?}",
-            outputs
-        );
-        let acked = outputs.iter().any(
-            |o| matches!(o, ServerOutput::SendWorldSubscribed { client: c, .. } if *c == client),
-        );
-        assert!(!acked, "rejected subscribe must NOT ack, got {:?}", outputs);
-    }
-
     #[test]
     fn subscribe_is_idempotent() {
-        // Single-world universe so the partial-world guard never trips —
-        // see `subscribe_world_round_trip_acks` for the rationale.
         let (universe, world, _seg_id) = build_single_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
@@ -5037,12 +4992,6 @@ mod broadcast_filter_tests {
     /// Mutations submitted by client A on world A's segment must NOT
     /// land in client B's broadcast list (and vice-versa) — every
     /// fan-out point honors the §6.2 filter consistently.
-    ///
-    /// Phase 1 close-out 0A: the partial-world guard rejects this setup
-    /// through the public protocol, so the test uses the documented
-    /// `force_subscribe_client_to_worlds_phase_1_test_bypass` escape
-    /// hatch. Phase 1.5 lifts the guard and these tests revert to the
-    /// regular `register_client` path.
     #[test]
     fn two_clients_disjoint_worlds_dont_see_each_others_mutations() {
         let mut universe = Universe::new();
@@ -5061,10 +5010,8 @@ mod broadcast_filter_tests {
         let mut server = DedicatedServer::new(universe);
         let client_a = ClientHandle(1);
         let client_b = ClientHandle(2);
-        let _ = server.process(ServerInput::ClientConnected { client: client_a });
-        let _ = server.process(ServerInput::ClientConnected { client: client_b });
-        server.force_subscribe_client_to_worlds_phase_1_test_bypass(client_a, &[world_a]);
-        server.force_subscribe_client_to_worlds_phase_1_test_bypass(client_b, &[world_b]);
+        let _ = server.register_client_for_test(client_a, &[world_a]);
+        let _ = server.register_client_for_test(client_b, &[world_b]);
 
         // Client A submits a mutation on world A's segment.
         let outputs = server.process(ServerInput::ClientMutation {
@@ -5139,10 +5086,6 @@ mod broadcast_filter_tests {
 
     /// Cancel-time filter: cancellation broadcast for a handle scoped
     /// to world A's segment must reach client_a only.
-    ///
-    /// Phase 1 close-out 0A: see the sibling test for why this uses the
-    /// `force_subscribe_client_to_worlds_phase_1_test_bypass` escape
-    /// hatch instead of the regular `register_client` path.
     #[test]
     fn cancel_filter_targets_only_subscribers_of_owning_world() {
         let mut universe = Universe::new();
@@ -5161,10 +5104,8 @@ mod broadcast_filter_tests {
         let mut server = DedicatedServer::new(universe);
         let client_a = ClientHandle(1);
         let client_b = ClientHandle(2);
-        let _ = server.process(ServerInput::ClientConnected { client: client_a });
-        let _ = server.process(ServerInput::ClientConnected { client: client_b });
-        server.force_subscribe_client_to_worlds_phase_1_test_bypass(client_a, &[world_a]);
-        server.force_subscribe_client_to_worlds_phase_1_test_bypass(client_b, &[world_b]);
+        let _ = server.register_client_for_test(client_a, &[world_a]);
+        let _ = server.register_client_for_test(client_b, &[world_b]);
 
         // Schedule a server-origin mutation on world A; cancel before apply.
         let (handle, _outs) = server

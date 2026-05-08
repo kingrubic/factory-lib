@@ -215,12 +215,34 @@ Network creation, destruction, membership changes (station joins/leaves a networ
 
 ## Implementation status
 
-As of post-Phase-1-closeout (2026-05-08) the implementation has not yet caught up with this design:
+Phase 1.5 (drone server-authority) landed across sub-steps 1.5A–1.5H
+(2026-05-08). The implementation now matches the design:
 
-- `Universe::run_drone_networks_with_pending` runs unconditionally on both server and client ([`crates/factory-core/src/world/drone_coord.rs:92-169`](../../crates/factory-core/src/world/drone_coord.rs#L92)).
-- `ServerTick.incoming_drone_flights: Vec<DroneFlightSchedule>` ([`crates/factory-protocol/src/lib.rs:135`](../../crates/factory-protocol/src/lib.rs#L135)) is a per-tick projection of in-flight drones, not the per-tick segment-output bundle described above.
-- Client's `apply_incoming_flights` ([`crates/factory-client/src/lib.rs:1365-1427`](../../crates/factory-client/src/lib.rs#L1365)) buffers the projection by `FlightId` and synthesizes `CargoDelivery` at arrival tick — duplicates the local sim's already-running scheduler.
-- `EnvelopedMessage<T>` wrapper, per-universe `wire_seq` counter, and `last_applied_wire_seq` cursor are not implemented; `CargoPickup` / `DroneReturn` do not yet carry `request_id`; `DroneNetwork`'s scheduler-internal fields are still `pub` (no opacity enforcement).
-- Defense-in-depth (`wire_seq` cursor + pending revalidation) is not implemented.
+- `Universe::is_client_mirror` gates `run_drone_networks_with_pending`
+  off on the client (1.5B). Server runs the scheduler authoritatively.
+- `ServerTick.drone_outputs: DroneSegmentOutputs` carries the five
+  per-tick segment-targeted output kinds in `EnvelopedMessage<T>`
+  wrappers (1.5A wire shape, 1.5C server emit, 1.5D legacy wire
+  break — `incoming_drone_flights` / `DroneFlightSchedule` /
+  `apply_incoming_flights` / `incoming_flight_buffer` deleted,
+  `PROTOCOL_VERSION` 4 → 5).
+- `CargoPickup` and `DroneReturn` carry `request_id` (1.5A); five
+  `Universe::ingest_*` siblings handle the wire-applied messages
+  (1.5C).
+- `SimState::last_applied_wire_seq` cursor + per-message defense-1
+  (`wire_seq` monotonicity) and best-effort defense-2 (pending-request
+  revalidation against the demander segment derived from
+  `RequestId::originating_segment()`) live in
+  `apply_drone_outputs` (1.5E).
+- `Universe::from_snapshot_client` rehydrates the client universe
+  in client-mirror mode; `UniverseSnapshot.wire_seq` carries the
+  server's emission cursor across resync (1.5G). The opacity
+  contract is enforced by removing the public observation API for
+  `DroneNetwork`'s scheduler-internal `flight_arrays` /
+  `supplier_cache` (1.5G); the fields stay private and
+  `pending_demands` / `pending_dispatches` were already
+  module-private.
+- Phase 1 close-out 0A's partial-world rejection guard is removed
+  (1.5H); partial-world subscriptions work end-to-end.
 
-Phase 1.5 closes the gap. Working notes at [`.tmp/server-impl/phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md). Until then, partial-world subscriptions are rejected at the server's subscribe handler (Phase 1 close-out 0A, commit `fd41651`).
+Working notes archived at [`.tmp/server-impl/phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md).
