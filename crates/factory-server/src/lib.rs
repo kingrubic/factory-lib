@@ -74,7 +74,7 @@ use tracing::{debug, info, warn};
 ///
 /// Game assigns these - factory subsystem doesn't care how clients are identified
 /// by the transport layer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct ClientHandle(pub u64);
 
 /// Input events processed by the factory subsystem.
@@ -500,8 +500,11 @@ const LIVENESS_TIMEOUT_TICKS: Ticks = factory_protocol::LIVENESS_TIMEOUT_TICKS;
 /// Mutations flow: client request → validate → schedule → broadcast scheduled →
 /// apply at `apply_at_tick` → include `AppliedSegmentMutation` in `SendTick`.
 pub struct ServerSubsystem {
-    /// Connected clients and their state.
-    clients: HashMap<ClientHandle, ClientState>,
+    /// Connected clients and their state. `BTreeMap` rather than
+    /// `HashMap` so iteration order matches `ClientHandle` ordering and
+    /// emitted recipient lists (e.g. from [`recipients_for_segment`])
+    /// are deterministic across runs.
+    clients: BTreeMap<ClientHandle, ClientState>,
     /// Mutations queued for future application, keyed by apply tick.
     pending_segment_mutations: BTreeMap<Ticks, Vec<ScheduledMutation>>,
     /// Power-topology requests queued for future application, keyed by
@@ -577,7 +580,7 @@ impl DedicatedServer {
         Self {
             host: factory_core::SimHost::new(universe),
             server: ServerSubsystem {
-                clients: HashMap::new(),
+                clients: BTreeMap::new(),
                 pending_segment_mutations: BTreeMap::new(),
                 pending_world_mutations: BTreeMap::new(),
                 min_apply_latency: None,
@@ -792,7 +795,7 @@ impl ServerSubsystem {
     /// [`Self::set_min_apply_latency`].
     pub fn new_bare() -> Self {
         Self {
-            clients: HashMap::new(),
+            clients: BTreeMap::new(),
             pending_segment_mutations: BTreeMap::new(),
             pending_world_mutations: BTreeMap::new(),
             min_apply_latency: None,
