@@ -99,6 +99,11 @@ pub struct ObservedFlightState {
 pub struct CompletedFlight {
     /// Flight ID.
     pub flight_id: FlightId,
+    /// Request that initiated this flight. Surfaced so the
+    /// `DroneReturn` constructed in `advance_flights` carries the
+    /// demand identifier for wire-ingest revalidation (defense-2,
+    /// `docs/claude/drone-subsystem.md` §6).
+    pub request_id: RequestId,
     /// Station that owns the drone.
     pub owner_station: StationRef,
     /// Source station of the trip.
@@ -373,6 +378,7 @@ impl FlightArrays {
             {
                 completed.push(CompletedFlight {
                     flight_id: FlightId(i as u32),
+                    request_id: self.request_ids[i],
                     owner_station: self.owner_stations[i],
                     from_station: self.from_stations[i],
                     to_station: self.to_stations[i],

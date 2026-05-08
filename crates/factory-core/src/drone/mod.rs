@@ -1046,6 +1046,7 @@ mod tests {
 
         // Write pickup to incoming write buffer, then swap
         let pickup = CargoPickup {
+            request_id: RequestId::new(0, 0, 1),
             supplier: station_ref(local_id.0),
             slot_id: StationSlotId(0),
             item_type: 42,
@@ -1093,6 +1094,7 @@ mod tests {
 
         // Write drone return to incoming write buffer, then swap
         let ret = DroneReturn {
+            request_id: RequestId::new(0, 0, 1),
             owner_station: station_ref(local_id.0),
             transport_mode: TransportMode::Local,
         };
@@ -1152,6 +1154,7 @@ mod tests {
 
         // Return the global drone
         let ret = DroneReturn {
+            request_id: RequestId::new(0, 0, 2),
             owner_station: station_ref(local_id.0),
             transport_mode: TransportMode::Global,
         };

@@ -199,8 +199,17 @@ pub struct DemandExpired {
 ///
 /// This is sent immediately when the network creates a flight to reserve items
 /// from the supplier. The supplier segment should decrement its inventory.
+///
+/// `request_id` is the demand the pickup fulfills. The supplier-side action is
+/// not keyed off the request (the slot decrement only needs `slot_id` and
+/// `quantity`), but the field is carried so wire-ingest defense-2 can
+/// revalidate against the originating segment's pending-request set
+/// uniformly across all 5 drone-output message types — see
+/// `docs/claude/drone-subsystem.md` §6.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CargoPickup {
+    /// The request this pickup fulfills (for wire-ingest revalidation).
+    pub request_id: RequestId,
     /// The supplier station to pick up from.
     pub supplier: StationRef,
     /// Which slot to pick up from.
@@ -242,8 +251,17 @@ pub struct CargoDelivery {
 ///
 /// Separate from cargo delivery because drones return to their owner,
 /// which may be different from the cargo destination.
+///
+/// `request_id` is the demand whose flight produced this return. The
+/// owner-side action is not keyed off the request (the available-drone
+/// increment only needs `owner_station` and `transport_mode`), but the
+/// field is carried so wire-ingest defense-2 can revalidate against
+/// pending-request state uniformly across all 5 drone-output message
+/// types — see `docs/claude/drone-subsystem.md` §6.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneReturn {
+    /// The request whose flight this return concludes (for wire-ingest revalidation).
+    pub request_id: RequestId,
     /// The station that owns this drone.
     pub owner_station: StationRef,
     /// Transport mode of the returning drone (Local or Global).

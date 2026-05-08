@@ -409,6 +409,7 @@ mod tests {
 
     fn cargo_pickup(quantity: u16) -> CargoPickup {
         CargoPickup {
+            request_id: RequestId::new(0, 0, 0),
             supplier: station(0),
             slot_id: StationSlotId(0),
             item_type: 1,
@@ -428,6 +429,7 @@ mod tests {
 
     fn drone_return(mode: TransportMode) -> DroneReturn {
         DroneReturn {
+            request_id: RequestId::new(0, 0, 0),
             owner_station: station(0),
             transport_mode: mode,
         }

@@ -554,6 +554,22 @@ pub struct ServerSubsystem {
     /// per-tick tick-based retention window shared with the client's
     /// `handle_mappings` mirror, bounding memory for long-lived sessions.
     handle_index: HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+    /// Per-universe monotonic emission counter for
+    /// [`factory_protocol::EnvelopedMessage::wire_seq`]. Allocated by
+    /// [`Self::next_wire_seq`] when the server stamps a drone-output
+    /// envelope. Strictly monotonic; clients use `last_applied_wire_seq`
+    /// to drop messages whose seq is `<=` the cursor (defense-1 in
+    /// `docs/claude/drone-subsystem.md` §6).
+    ///
+    /// Starts at `0`; the first emission stamps `1`. The cursor is
+    /// initialised to `0` on the client so `wire_seq <= cursor` rejects
+    /// the never-emitted `0` value uniformly with stale messages.
+    ///
+    /// `u32` gives ~4.3B emissions before wraparound — at sustained
+    /// 100 messages/tick × 32 TPS, ~15 days of session lifetime.
+    /// Persisted via the universe snapshot (1.5G) so the cursor
+    /// survives resync.
+    next_wire_seq: u32,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -593,6 +609,7 @@ impl DedicatedServer {
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
+                next_wire_seq: 0,
             },
         }
     }
@@ -839,7 +856,34 @@ impl ServerSubsystem {
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
+            next_wire_seq: 0,
         }
+    }
+
+    /// Allocates the next monotonic [`factory_protocol::EnvelopedMessage::wire_seq`]
+    /// value for a drone-output emission. Increments by one per call;
+    /// panics on `u32` overflow (~4.3B emissions per session is well
+    /// above any realistic workload — see the field doc on
+    /// [`Self::next_wire_seq`]).
+    ///
+    /// Phase 1.5A wires the allocator; Phase 1.5C wires the call sites
+    /// inside `execute_tick_impl` that stamp each emitted envelope.
+    #[allow(dead_code)] // call sites land in Phase 1.5C
+    pub(crate) fn next_wire_seq(&mut self) -> u32 {
+        let seq = self
+            .next_wire_seq
+            .checked_add(1)
+            .expect("server-origin wire_seq u32 counter overflow");
+        self.next_wire_seq = seq;
+        seq
+    }
+
+    /// Returns the current value of the wire-sequence counter without
+    /// advancing it. Used by `UniverseSnapshot` plumbing in Phase 1.5G
+    /// so the snapshot carries the server's emission cursor for the
+    /// client to seed `last_applied_wire_seq`.
+    pub fn wire_seq_cursor(&self) -> u32 {
+        self.next_wire_seq
     }
 
     /// Allocates a fresh [`ScheduledMutationHandle`] inside

@@ -536,6 +536,7 @@ impl DroneNetwork {
         pickups.push((
             supplier_id.segment,
             CargoPickup {
+                request_id: request.request_id,
                 supplier: supplier_id,
                 slot_id: supplier_slot,
                 item_type: request.item_type,
@@ -630,6 +631,7 @@ impl DroneNetwork {
             drone_returns.push((
                 flight.owner_station.segment,
                 DroneReturn {
+                    request_id: flight.request_id,
                     owner_station: flight.owner_station,
                     transport_mode: flight.transport_mode,
                 },

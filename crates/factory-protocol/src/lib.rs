@@ -73,6 +73,9 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
     current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
 }
 
+use factory_core::drone::messages::{
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+};
 use factory_core::world::WorldIdMappings;
 use factory_types::{
     ClientRequestId, FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
@@ -124,6 +127,8 @@ pub enum AppliedMappings {
 ///
 /// Contains data the client cannot compute locally:
 /// - Cross-segment drone flights entering the client's segment graph
+/// - Per-tick segment-targeted drone outputs (Phase 1.5; coexists with the
+///   legacy projection until Phase 1.5D's wire break)
 /// - Mutations scheduled and applied this tick
 /// - Periodic universe-state checksum for desync detection
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
@@ -132,7 +137,24 @@ pub struct ServerTick {
     pub tick: Ticks,
     /// Cross-segment drone flights that will interact with client's segments.
     /// Only includes flights originating from other clients' segments.
+    ///
+    /// **Phase 1.5 transitional.** This field is the legacy projection that
+    /// the Phase 1.5D wire break removes once `drone_outputs` is fully
+    /// load-bearing. Until then it is still emitted and ingested via the
+    /// legacy path. See `docs/claude/drone-subsystem.md` (Implementation
+    /// status).
     pub incoming_drone_flights: Vec<DroneFlightSchedule>,
+    /// Per-tick segment-targeted drone outputs filtered to the client's
+    /// owned segments. Carries the five drone-network output kinds
+    /// (cargo, returns, dispatches, pickups, demand_expirations) wrapped
+    /// in [`EnvelopedMessage`] so each one carries a `(SegmentId,
+    /// wire_seq)` routing/replay-rejection header. See
+    /// `docs/claude/drone-subsystem.md` §5.
+    ///
+    /// **Phase 1.5A** ships the type and field plumbing. The server does
+    /// not yet populate it (default-empty); 1.5C wires the per-client
+    /// emit path.
+    pub drone_outputs: DroneSegmentOutputs,
     /// Mutations that completed (were applied) at this tick.
     /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
     pub segment_mutations_applied: Vec<AppliedSegmentMutation>,
@@ -153,6 +175,58 @@ pub struct ServerTick {
     /// emits a `ClientRequestResync` on mismatch or on a structural
     /// divergence (a world the client doesn't know about).
     pub world_checksums: Vec<(WorldId, u64)>,
+}
+
+/// Wire wrapper that pairs a drone-output payload with its routing
+/// `SegmentId` and a per-universe monotonic emission counter `wire_seq`.
+///
+/// `wire_seq` is **only** used for old-message rejection at wire ingest
+/// (defense-1). It is not a routing key (`SegmentId` is), not a message
+/// identifier (`payload.request_id` is, where present), and not a
+/// reordering buffer hint (the embedder's transport is responsible for
+/// in-order delivery). See `docs/claude/drone-subsystem.md` §6.
+///
+/// Generic over the payload so the same wrapper applies uniformly to
+/// the five drone-output kinds carried by [`DroneSegmentOutputs`].
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
+pub struct EnvelopedMessage<T> {
+    /// Routing target — must be in the receiving client's
+    /// `assigned_segments` for the message to apply.
+    pub segment_id: SegmentId,
+    /// Per-universe monotonic emission counter. Strictly greater than
+    /// the recipient's `last_applied_wire_seq` cursor for the message
+    /// to apply.
+    pub wire_seq: u32,
+    /// The wrapped drone-output payload.
+    pub payload: T,
+}
+
+/// Per-tick segment-targeted drone outputs, filtered server-side per
+/// client to those whose `segment_id` is in the recipient's
+/// `assigned_segments`.
+///
+/// Replaces the legacy `incoming_drone_flights` projection; coexists
+/// with it through Phase 1.5C and supersedes it at the Phase 1.5D wire
+/// break. Each Vec carries one of the five drone-network output kinds
+/// — every message that the server's local `sync_drone_queues` would
+/// push to a `Segment.drone_queues` reaches the client owning that
+/// segment via the matching field here.
+///
+/// See `docs/claude/drone-subsystem.md` §5 for the design contract and
+/// §8 for the determinism invariant the filter must preserve.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
+pub struct DroneSegmentOutputs {
+    /// Cargo-pickup notifications targeting supplier segments.
+    pub pickups: Vec<EnvelopedMessage<CargoPickup>>,
+    /// Cargo-delivery notifications targeting destination segments.
+    pub cargo: Vec<EnvelopedMessage<CargoDelivery>>,
+    /// Drone-return notifications targeting owner segments.
+    pub returns: Vec<EnvelopedMessage<DroneReturn>>,
+    /// Dispatch notifications targeting dispatcher segments.
+    pub dispatches: Vec<EnvelopedMessage<DispatchNotification>>,
+    /// Demand-expired notifications targeting originating-demander
+    /// segments.
+    pub demand_expirations: Vec<EnvelopedMessage<DemandExpired>>,
 }
 
 /// Schedule for a drone flight crossing segment boundaries.
@@ -418,6 +492,7 @@ mod tests {
         let tick = ServerTick {
             tick: 100,
             incoming_drone_flights: vec![],
+            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: vec![],
             segment_mutations_scheduled: vec![],
             world_mutations_applied: vec![],
