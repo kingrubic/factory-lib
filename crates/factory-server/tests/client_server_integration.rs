@@ -4,6 +4,8 @@
 //! `NetworkedClient` (client) by passing `ServerInput`/`ServerOutput`/
 //! `ClientInput`/`ClientOutput` directly.
 
+use std::sync::Arc;
+
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
@@ -165,7 +167,7 @@ impl TestHarness {
                             tick: *tick,
                             incoming_flights: incoming_flights.clone(),
                             segment_mutations_applied: segment_mutations_applied.clone(),
-                            world_mutations_applied: vec![],
+                            world_mutations_applied: Arc::from([]),
                             world_checksums: world_checksums.clone(),
                         });
                         all_client_outputs.push((*handle, co));
@@ -1108,7 +1110,7 @@ fn dispatch_to_client_no_ack(
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
-                    world_mutations_applied: vec![],
+                    world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),
                 });
             }
@@ -1157,7 +1159,7 @@ fn dispatch_to_client(
                     tick: *tick,
                     incoming_flights: incoming_flights.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
-                    world_mutations_applied: vec![],
+                    world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),
                 });
                 for co in &client_outputs {

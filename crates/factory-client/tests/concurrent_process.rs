@@ -71,8 +71,8 @@ fn process_receive_tick_clean_matches_bare() {
     assert_dispatch_matches(|| ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
 }
@@ -96,8 +96,8 @@ fn process_receive_tick_checksum_match_no_resync() {
     let _ = probe.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
     let post_tick_hash = probe
@@ -112,15 +112,15 @@ fn process_receive_tick_checksum_match_no_resync() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
     });
 
@@ -163,15 +163,15 @@ fn process_receive_tick_checksum_mismatch_emits_resync() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: checksums,
     });
 
@@ -223,15 +223,15 @@ fn process_receive_tick_emits_mutation_applied() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![applied.clone()],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from(vec![applied.clone()]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![applied],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
 
@@ -336,8 +336,8 @@ fn process_receive_tick_releases_services_during_sim_phase() {
     let outputs = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
 
@@ -377,8 +377,8 @@ fn process_receive_tick_can_run_concurrently_with_render_reads() {
         let outputs = wrapped.process(ClientInput::ReceiveTick {
             tick,
             incoming_flights: vec![],
-            segment_mutations_applied: vec![],
-            world_mutations_applied: vec![],
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
             world_checksums: Arc::from(Vec::new()),
         });
         assert!(
@@ -410,15 +410,15 @@ fn process_disconnected_then_tick_is_no_op() {
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
 

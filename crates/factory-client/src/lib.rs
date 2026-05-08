@@ -222,12 +222,14 @@ pub enum ClientInput {
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
         /// Mutations that were applied at this tick (from `ServerTick::segment_mutations_applied`).
-        /// Client uses these for ID mapping confirmations.
-        segment_mutations_applied: Vec<AppliedSegmentMutation>,
+        /// Client uses these for ID mapping confirmations. `Arc<[_]>` so
+        /// the server-side fan-out can share per-world buckets across
+        /// every subscriber without re-cloning the inner payloads.
+        segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
         /// Power-topology requests applied at this tick
         /// (from `ServerTick::world_mutations_applied`). Client uses these for
         /// pending-ID mapping confirmations and cache sync.
-        world_mutations_applied: Vec<AppliedWorldMutation>,
+        world_mutations_applied: Arc<[AppliedWorldMutation]>,
         /// Authoritative checksums for this tick if the server emitted any
         /// (non-empty only on `CHECKSUM_INTERVAL_TICKS` cadence ticks).
         /// Client compares against its own post-tick `state_hash` and emits
@@ -1186,8 +1188,8 @@ impl NetworkedClient {
         &mut self,
         _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
         incoming_flights: Vec<DroneFlightSchedule>,
-        segment_mutations_applied: Vec<AppliedSegmentMutation>,
-        world_mutations_applied: Vec<AppliedWorldMutation>,
+        segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
+        world_mutations_applied: Arc<[AppliedWorldMutation]>,
         world_checksums: Arc<[(WorldId, u64)]>,
     ) -> Vec<ClientOutput> {
         if !matches!(self.sim_state.state, ClientState::Running) {
@@ -1432,8 +1434,8 @@ pub fn handle_tick_post_sync_phase_inner(
     sim_state: &mut SimState,
     overlay: &mut crate::overlay::OverlayService,
     pending_constructions: &mut crate::pending_constructions::PendingConstructions,
-    segment_mutations_applied: Vec<AppliedSegmentMutation>,
-    world_mutations_applied: Vec<AppliedWorldMutation>,
+    segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
+    world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
 ) -> Vec<ClientOutput> {
     let mut outputs: Vec<ClientOutput> = Vec::new();
@@ -1448,7 +1450,7 @@ pub fn handle_tick_post_sync_phase_inner(
     // eventually catches it, but often many ticks later — giving bad
     // state time to propagate via cross-batch refs).
     let mut id_mapping_drift = false;
-    for applied in &segment_mutations_applied {
+    for applied in segment_mutations_applied.iter() {
         let Some(local) = sim_state.requests.handle_mappings.get(&applied.handle) else {
             // Client skipped inserting (apply failure locally) —
             // surfaced via the shared cross-batch resolver on later
@@ -1505,7 +1507,7 @@ pub fn handle_tick_post_sync_phase_inner(
     //     restricted to factory-buffer / station-slot ops.
     // Run before the `SegmentMutationApplied` emission so the UI sees overlay
     // teardown signals first; render order is up to the embedder.
-    for applied in &segment_mutations_applied {
+    for applied in segment_mutations_applied.iter() {
         reconcile_overlay_with_applied(overlay, applied, &mut outputs);
         // Pending-construction entries don't need per-op
         // reconciliation — apply (success or per-op failure)
@@ -1518,14 +1520,23 @@ pub fn handle_tick_post_sync_phase_inner(
         let _dropped = pending_constructions.drop_request(applied.request_id);
     }
 
-    // Emit SegmentMutationApplied outputs for each applied mutation (ID mapping confirmation)
-    for applied in segment_mutations_applied {
-        outputs.push(ClientOutput::SegmentMutationApplied(Box::new(applied)));
+    // Emit SegmentMutationApplied outputs for each applied mutation (ID mapping confirmation).
+    // The slice is owned by an `Arc<[_]>` so we clone each element on
+    // emission rather than consuming the Arc — the per-client deep
+    // clone that pre-bucketing avoided on the server side moves to the
+    // single client that received this Arc, which is a 1× cost per
+    // mutation regardless of how many clients the server fanned out to.
+    for applied in segment_mutations_applied.iter() {
+        outputs.push(ClientOutput::SegmentMutationApplied(Box::new(
+            applied.clone(),
+        )));
     }
 
     // Emit WorldMutationApplied outputs (pending-ID mapping confirmation).
-    for applied in world_mutations_applied {
-        outputs.push(ClientOutput::WorldMutationApplied(Box::new(applied)));
+    for applied in world_mutations_applied.iter() {
+        outputs.push(ClientOutput::WorldMutationApplied(Box::new(
+            applied.clone(),
+        )));
     }
 
     // Desync detection: for each authoritative per-world checksum the

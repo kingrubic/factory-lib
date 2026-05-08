@@ -17,6 +17,8 @@
 //! cache sync). Networked-mode tests (those that used `NetworkedClient::new()`
 //! plus a synthetic welcome) are unchanged.
 
+use std::sync::Arc;
+
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::utils::builders::SegmentBuilder;
@@ -148,8 +150,8 @@ fn receive_tick_produces_ack_and_completed() {
     let outputs = networked_client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
 
@@ -1831,8 +1833,8 @@ fn segment_mutations_applied_output_forwarded_from_server() {
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![applied],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
 
@@ -2246,8 +2248,8 @@ fn pending_constructions_dropped_on_applied_mutation() {
     client.process(ClientInput::ReceiveTick {
         tick: 0,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![applied],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from(vec![applied]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
 
@@ -2461,8 +2463,8 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 1,
         incoming_flights: vec![schedule.clone()],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
     assert_eq!(client.current_tick(), 1);
@@ -2473,8 +2475,8 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![],
-            segment_mutations_applied: vec![],
-            world_mutations_applied: vec![],
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
         });
     }
@@ -2486,8 +2488,8 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 6,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
     assert_eq!(client.current_tick(), 6);
@@ -2497,8 +2499,8 @@ fn incoming_drone_flight_delivers_cargo_to_destination_station_slot() {
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 7,
         incoming_flights: vec![],
-        segment_mutations_applied: vec![],
-        world_mutations_applied: vec![],
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
     assert_eq!(client.current_tick(), 7);
@@ -2576,8 +2578,8 @@ fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![schedule.clone()],
-            segment_mutations_applied: vec![],
-            world_mutations_applied: vec![],
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
         });
     }
@@ -2586,8 +2588,8 @@ fn incoming_drone_flight_buffer_dedupes_repeated_emissions() {
         let _ = client.process(ClientInput::ReceiveTick {
             tick: t,
             incoming_flights: vec![],
-            segment_mutations_applied: vec![],
-            world_mutations_applied: vec![],
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
         });
     }

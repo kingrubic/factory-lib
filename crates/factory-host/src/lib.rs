@@ -1106,11 +1106,15 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 world_checksums: _,
             } if client == LISTEN_HOST_LOCAL_CLIENT => {
                 events.push(LocalClientEvent::TickCompleted { tick });
-                for applied in segment_mutations_applied {
-                    events.push(LocalClientEvent::SegmentMutationApplied(Box::new(applied)));
+                for applied in segment_mutations_applied.iter() {
+                    events.push(LocalClientEvent::SegmentMutationApplied(Box::new(
+                        applied.clone(),
+                    )));
                 }
-                for applied in world_mutations_applied {
-                    events.push(LocalClientEvent::WorldMutationApplied(Box::new(applied)));
+                for applied in world_mutations_applied.iter() {
+                    events.push(LocalClientEvent::WorldMutationApplied(Box::new(
+                        applied.clone(),
+                    )));
                 }
             }
             ServerOutput::BroadcastSegmentMutationScheduled {

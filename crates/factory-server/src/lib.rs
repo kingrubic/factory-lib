@@ -166,10 +166,16 @@ pub enum ServerOutput {
         client: ClientHandle,
         tick: Ticks,
         incoming_flights: Vec<DroneFlightSchedule>,
-        segment_mutations_applied: Vec<AppliedSegmentMutation>,
+        /// Mutations applied this tick whose owning world is in the
+        /// recipient's `assigned_worlds`. `Arc<[_]>` so a per-world
+        /// bucket can fan out to every subscriber of that world without
+        /// re-cloning the inner `AppliedSegmentMutation` payloads (each
+        /// of which carries `Vec<SegmentOp>`, `SegmentIdMappings`,
+        /// `ItemLossReport`, `op_results`).
+        segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
         /// Power-topology requests applied this tick. Parallel to
         /// [`Self::SendTick::segment_mutations_applied`] for the power-topology wire family.
-        world_mutations_applied: Vec<AppliedWorldMutation>,
+        world_mutations_applied: Arc<[AppliedWorldMutation]>,
         /// Authoritative `Universe::state_hash` entries at the end of this
         /// tick. Non-empty on every `CHECKSUM_INTERVAL_TICKS`-th tick, empty
         /// otherwise.
@@ -2314,6 +2320,33 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         BTreeMap::new()
     };
 
+    // Pre-bucket applied mutations once per world so per-client SendTick
+    // fan-out picks up shared `Arc<[_]>` slices instead of deep-cloning
+    // `AppliedSegmentMutation` payloads N times. Single-world clients
+    // share their world's bucket directly via `Arc::clone`; multi-world
+    // clients (only fully-subscribed under the Phase 1 close-out 0A
+    // guard) merge their assigned worlds' slices into one Arc — see the
+    // per-client lookup below.
+    let mut segment_buckets: BTreeMap<WorldId, Vec<AppliedSegmentMutation>> = BTreeMap::new();
+    for m in &applied {
+        if let Some(w) = universe.world_for_segment(m.segment_id) {
+            segment_buckets.entry(w).or_default().push(m.clone());
+        }
+    }
+    let segment_buckets: BTreeMap<WorldId, Arc<[AppliedSegmentMutation]>> = segment_buckets
+        .into_iter()
+        .map(|(w, v)| (w, Arc::<[_]>::from(v)))
+        .collect();
+
+    let mut world_buckets: BTreeMap<WorldId, Vec<AppliedWorldMutation>> = BTreeMap::new();
+    for m in &world_mutations_applied {
+        world_buckets.entry(m.world_id).or_default().push(m.clone());
+    }
+    let world_buckets: BTreeMap<WorldId, Arc<[AppliedWorldMutation]>> = world_buckets
+        .into_iter()
+        .map(|(w, v)| (w, Arc::<[_]>::from(v)))
+        .collect();
+
     // SendTick for each client. The applied-mutation lists are filtered
     // per-client by world ownership: a client only sees mutations whose
     // owning world is in their `assigned_worlds`. The same predicate
@@ -2334,21 +2367,10 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
                 .into()
         };
 
-        let segment_mutations_for_client: Vec<AppliedSegmentMutation> = applied
-            .iter()
-            .filter(|m| {
-                universe
-                    .world_for_segment(m.segment_id)
-                    .is_some_and(|w| state.assigned_worlds.contains(&w))
-            })
-            .cloned()
-            .collect();
-
-        let world_mutations_for_client: Vec<AppliedWorldMutation> = world_mutations_applied
-            .iter()
-            .filter(|m| state.assigned_worlds.contains(&m.world_id))
-            .cloned()
-            .collect();
+        let segment_mutations_for_client: Arc<[AppliedSegmentMutation]> =
+            arc_for_assigned_worlds(&segment_buckets, &state.assigned_worlds);
+        let world_mutations_for_client: Arc<[AppliedWorldMutation]> =
+            arc_for_assigned_worlds(&world_buckets, &state.assigned_worlds);
 
         outputs.push(ServerOutput::SendTick {
             client,
@@ -2586,6 +2608,35 @@ fn apply_single_mutation(
         operation_failures: outcome.failures,
         op_results: outcome.op_results,
     })
+}
+
+/// Builds the per-client `Arc<[T]>` slice from a per-world bucket map
+/// for a client subscribed to `assigned_worlds`. Empty subscriptions
+/// yield an empty `Arc`; single-world subscriptions share the bucket's
+/// `Arc` via `Arc::clone`; multi-world subscriptions merge each bucket
+/// into a fresh `Vec` (one element clone per world's slice) and wrap
+/// the result. Under the Phase 1 close-out 0A guard, multi-world
+/// subscriptions only happen for fully-subscribed clients, which all
+/// share the same `assigned_worlds` set — a future memoization pass
+/// could collapse the merge to one allocation per tick if profiling
+/// motivates it.
+fn arc_for_assigned_worlds<T: Clone>(
+    buckets: &BTreeMap<WorldId, Arc<[T]>>,
+    assigned_worlds: &[WorldId],
+) -> Arc<[T]> {
+    match assigned_worlds {
+        [] => Arc::from([]),
+        [w] => buckets.get(w).cloned().unwrap_or_else(|| Arc::from([])),
+        many => {
+            let mut merged: Vec<T> = Vec::new();
+            for w in many {
+                if let Some(arc) = buckets.get(w) {
+                    merged.extend_from_slice(arc);
+                }
+            }
+            Arc::<[T]>::from(merged)
+        }
+    }
 }
 
 /// Returns the recipient list for a segment-scoped broadcast: every client
