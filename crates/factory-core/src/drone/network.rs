@@ -217,6 +217,63 @@ impl DroneNetwork {
     // Demand-based scheduling
     // =========================================================================
 
+    /// Cleans up every reference this network holds to `removed` — the
+    /// station has been tombstoned at the segment layer and the network
+    /// must purge its scheduler state to match.
+    ///
+    /// Contract:
+    ///
+    /// * Drones owned by `removed` are removed (cargo lost) — the
+    ///   flight slot is freed and no `DroneReturn` fires (the owner
+    ///   is gone).
+    /// * Drones with `from`/`to` pointing at `removed` (mid-Outbound)
+    ///   are converted to `Returning`; the drone goes home empty.
+    /// * Drones already returning are unaffected — `from`/`to` are
+    ///   post-delivery vestigial; the drone goes to `owner`.
+    ///
+    /// Drops:
+    /// * `pending_demands` entries where the demander matches.
+    /// * `pending_dispatches` entries where the demander matches *or*
+    ///   where the corresponding flight was killed/converted by
+    ///   `FlightArrays::cleanup_for_removed_station`.
+    /// * `supplier_cache` entries where the supplier matches.
+    ///
+    /// `current_tick` is used to compute the new `arrival_tick` for
+    /// converted flights (one full one-way travel back to the owner —
+    /// same calculation `advance_flights` uses for normal return-leg
+    /// transitions).
+    ///
+    /// See `docs/claude/drone-subsystem.md` (station-removal section)
+    /// for the design rationale.
+    pub fn cleanup_for_removed_station(&mut self, removed: StationRef, current_tick: Ticks) {
+        // 1. Drop pending demands the removed station originated.
+        self.pending_demands
+            .retain(|_, demand| demand.demander != removed);
+
+        // 2. Walk in-flight drones, kill or convert per the contract.
+        let cancelled_request_ids = self
+            .flight_arrays
+            .cleanup_for_removed_station(removed, current_tick);
+
+        // 3. Drop pending_dispatches for cancelled flights and for
+        //    any other dispatch keyed by a request whose demander is
+        //    the removed station (defensive — there shouldn't be any
+        //    that aren't already covered by the flight walk, but
+        //    pending_dispatches is the source of truth for
+        //    "request awaiting confirmation" so cleaning both ways
+        //    closes the loop).
+        for request_id in &cancelled_request_ids {
+            self.pending_dispatches.remove(request_id);
+        }
+        self.pending_dispatches
+            .retain(|_, demand| demand.demander != removed);
+
+        // 4. Drop supplier-cache entries pointing at the removed
+        //    station so future scheduling cycles can't match new
+        //    demands to it.
+        self.supplier_cache.drop_supplier_entries(removed);
+    }
+
     /// Ingests demand requests from segments.
     ///
     /// Each request is keyed by its unique `RequestId`, allowing multiple

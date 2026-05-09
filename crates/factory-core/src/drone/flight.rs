@@ -406,6 +406,65 @@ impl FlightArrays {
         }
     }
 
+    /// Cleans up flights touching a removed station per the
+    /// station-removal contract:
+    ///
+    /// * **Owner == removed:** the drone has no home left.
+    ///   `complete_flight` frees the slot; cargo (if Outbound) is
+    ///   silently lost — the supplier already decremented its
+    ///   inventory at dispatch time, so this is a one-sided loss
+    ///   rather than a double-spend. The flight's `request_id` is
+    ///   recorded in the returned `cancelled_request_ids` so the
+    ///   caller can prune `pending_dispatches` (and emit
+    ///   cancellation wire events in a future option-1 channel).
+    /// * **State == Outbound and (from == removed or to == removed):**
+    ///   the drone is mid-trip but the supplier or destination is
+    ///   gone. Convert the flight to `Returning`, set the new
+    ///   `arrival_tick` to `current_tick + travel_ticks` (one full
+    ///   one-way trip back to the owner — same accounting
+    ///   `advance_flights` uses for normal returns). The drone goes
+    ///   home empty; cargo in flight is lost (supplier already lost
+    ///   it at pickup, demander never gets it). The owner's
+    ///   `available_drones` will increment when `DroneReturn` fires
+    ///   at the new arrival_tick, so the in-flight counter stays
+    ///   consistent. Records the `request_id` so the caller can
+    ///   prune `pending_dispatches`.
+    /// * **State == Returning** with from/to matching: no-op. The
+    ///   drone is already going home; from/to are vestigial post-
+    ///   delivery and the owner is what matters.
+    ///
+    /// Returns the request IDs of every flight that ended up
+    /// killed-or-converted, in flight-id order. Caller is responsible
+    /// for using the list to clean up `pending_dispatches`,
+    /// `pending_demands`, and any client-side `pending_requests`.
+    pub fn cleanup_for_removed_station(
+        &mut self,
+        removed: StationRef,
+        current_tick: Ticks,
+    ) -> Vec<RequestId> {
+        let mut cancelled = Vec::new();
+        for i in 0..self.is_active.len() {
+            if !self.is_active[i] {
+                continue;
+            }
+            let id = FlightId(i as u32);
+            if self.owner_stations[i] == removed {
+                cancelled.push(self.request_ids[i]);
+                self.is_active[i] = false;
+                self.free_slots.push(id);
+                continue;
+            }
+            if self.states[i] == DroneFlightState::Outbound
+                && (self.from_stations[i] == removed || self.to_stations[i] == removed)
+            {
+                cancelled.push(self.request_ids[i]);
+                self.states[i] = DroneFlightState::Returning;
+                self.arrival_ticks[i] = current_tick.wrapping_add(self.travel_ticks[i]);
+            }
+        }
+        cancelled
+    }
+
     /// Returns all active flight IDs.
     pub fn active_flights(&self) -> Vec<FlightId> {
         self.is_active
@@ -990,5 +1049,133 @@ mod tests {
         let completed = flights.process_return_arrivals(10);
         assert_eq!(completed.len(), 1);
         assert_eq!(completed[0].flight_id, id2);
+    }
+
+    /// Owner-removal kills the flight slot. The drone has no home left;
+    /// cargo (if Outbound) is silently lost. Returns the request_id so
+    /// the caller can prune `pending_dispatches`.
+    #[test]
+    fn cleanup_for_removed_station_owner_kills_flight() {
+        let mut flights = FlightArrays::new();
+        let owner = station(0, 0);
+        let request_id = RequestId::new(0, 0, 42);
+        let id = flights.start_flight(FlightRequest {
+            request_id,
+            owner_station: owner,
+            from_station: station(0, 1),
+            to_station: station(0, 2),
+            item_type: 1,
+            quantity: 5,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 10,
+            travel_ticks: 5,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        assert!(flights.is_active(id));
+
+        let cancelled = flights.cleanup_for_removed_station(owner, 7);
+
+        assert_eq!(cancelled, vec![request_id]);
+        assert!(!flights.is_active(id));
+        assert_eq!(flights.active_count(), 0);
+    }
+
+    /// Outbound flight whose `from` station is removed converts to
+    /// `Returning` and the new arrival_tick is `current_tick +
+    /// travel_ticks`. Drone goes home empty; cargo lost.
+    #[test]
+    fn cleanup_for_removed_station_outbound_supplier_converts_to_returning() {
+        let mut flights = FlightArrays::new();
+        let supplier = station(0, 1);
+        let request_id = RequestId::new(0, 0, 7);
+        let id = flights.start_flight(FlightRequest {
+            request_id,
+            owner_station: station(0, 0),
+            from_station: supplier,
+            to_station: station(0, 2),
+            item_type: 1,
+            quantity: 3,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 100,
+            travel_ticks: 8,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        let cancelled = flights.cleanup_for_removed_station(supplier, 50);
+
+        assert_eq!(cancelled, vec![request_id]);
+        assert!(flights.is_active(id));
+        assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
+        // current_tick (50) + travel_ticks (8) = 58.
+        assert_eq!(flights.arrival_tick(id), Some(58));
+    }
+
+    /// Outbound flight whose `to` station is removed converts to
+    /// `Returning` (same path as supplier-removal). Sanity check that
+    /// the predicate matches both endpoints.
+    #[test]
+    fn cleanup_for_removed_station_outbound_destination_converts_to_returning() {
+        let mut flights = FlightArrays::new();
+        let dest = station(0, 2);
+        let request_id = RequestId::new(0, 0, 11);
+        let id = flights.start_flight(FlightRequest {
+            request_id,
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: dest,
+            item_type: 1,
+            quantity: 1,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 100,
+            travel_ticks: 4,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+
+        let cancelled = flights.cleanup_for_removed_station(dest, 20);
+
+        assert_eq!(cancelled, vec![request_id]);
+        assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
+        assert_eq!(flights.arrival_tick(id), Some(24));
+    }
+
+    /// Already-returning flight whose `from`/`to` matches the removed
+    /// station is left alone — those fields are post-delivery
+    /// vestigial; the drone is going home regardless.
+    #[test]
+    fn cleanup_for_removed_station_returning_flight_unaffected() {
+        let mut flights = FlightArrays::new();
+        let dest = station(0, 2);
+        let request_id = RequestId::new(0, 0, 21);
+        let id = flights.start_flight(FlightRequest {
+            request_id,
+            owner_station: station(0, 0),
+            from_station: station(0, 1),
+            to_station: dest,
+            item_type: 1,
+            quantity: 1,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 50,
+            travel_ticks: 4,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Local,
+        });
+        flights.set_state(id, DroneFlightState::Returning);
+        flights.set_arrival_tick(id, 50);
+
+        let cancelled = flights.cleanup_for_removed_station(dest, 20);
+
+        assert!(
+            cancelled.is_empty(),
+            "returning flight must not be in the cancelled set"
+        );
+        assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
+        assert_eq!(flights.arrival_tick(id), Some(50));
     }
 }

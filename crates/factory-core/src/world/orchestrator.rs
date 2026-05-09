@@ -1494,6 +1494,27 @@ impl Universe {
         self.drone_networks.iter()
     }
 
+    /// Cleans up the named drone network's references to a removed
+    /// station. Called from `apply_commit_side_effects` for every
+    /// station the segment-mutation pipeline tombstoned that was
+    /// participating in a drone network — see
+    /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]
+    /// for the contract.
+    ///
+    /// Silently no-ops if `network_id` is unknown (the station's
+    /// network was removed in the same mutation, or the id is stale).
+    pub(crate) fn cleanup_drone_network_for_removed_station(
+        &self,
+        network_id: DroneNetworkId,
+        removed: StationRef,
+    ) {
+        let Some(arc) = self.drone_networks.get(network_id) else {
+            return;
+        };
+        let mut net = arc.lock().expect("drone network lock poisoned");
+        net.cleanup_for_removed_station(removed, self.current_tick);
+    }
+
     // === Transport Cost Configuration ===
 
     /// Registers a transport cost config and returns its ID.
@@ -1976,6 +1997,20 @@ impl Universe {
                     network.remove_tank_capacity(capacity);
                 }
             }
+        }
+
+        // Drone-network cleanup for stations the segment-mutation
+        // tombstoned. The segment-side mutation can't reach
+        // universe-scoped drone networks; it captures the
+        // (StationRef, DroneNetworkId) pair before tombstoning so we
+        // can dispatch each one here. See
+        // `crates/factory-core/src/drone/network.rs` for the
+        // cleanup contract — owner-removed flights are killed,
+        // pulling/pushing flights are converted to Returning,
+        // pending demands / dispatches / supplier-cache entries
+        // referencing the station are dropped.
+        for &(removed, network_id) in &commit_result.drone_station_removals {
+            self.cleanup_drone_network_for_removed_station(network_id, removed);
         }
 
         // Detach fluid entities from segment-local node graph and remove implicit nodes.

@@ -83,7 +83,8 @@ use factory_types::{
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
     FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, Power,
     PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
-    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationSlotId, StorageId, TransportMode,
+    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -1516,6 +1517,16 @@ pub struct CommitResult {
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
     pub removed_stations: Vec<StationId>,
+    /// Removed stations that were participating in a drone network at
+    /// removal time. The caller (`Universe::apply_commit_side_effects`)
+    /// dispatches each entry to the universe-level
+    /// `cleanup_drone_network_for_removed_station` helper so the
+    /// network purges any pending demands / dispatches / supplier-cache
+    /// rows / in-flight drones referencing the tombstoned station.
+    /// See `crates/factory-core/src/drone/network.rs` for the cleanup
+    /// contract; entries here are recorded *before* the segment-side
+    /// tombstone so the network_id lookup is still valid.
+    pub drone_station_removals: Vec<(StationRef, DroneNetworkId)>,
     /// Fluid nodes removed during this mutation. Each entry pairs the removed
     /// node id with the full `FluidNodeRemovalResult` describing network
     /// splits, resulting-network ids, and affected factories.
@@ -6977,6 +6988,38 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
                 }
                 segment.power_buffers.remove_consumer(power_consumer_id);
             }
+
+            // Capture the station's drone-network membership before the
+            // tombstone so `apply_commit_side_effects` can dispatch the
+            // network-side cleanup (purge pending demands / dispatches /
+            // supplier-cache rows / in-flight drones referencing this
+            // station). After `remove_station` runs the slot is dead and
+            // `network_id` is no longer reachable. See
+            // `crates/factory-core/src/drone/network.rs`'s
+            // `cleanup_for_removed_station` for the contract.
+            let drone_network_id = segment.drone_state.station_arrays().network_id(id);
+            let segment_id = segment.id();
+            let station_ref = StationRef {
+                segment: segment_id,
+                local: id,
+            };
+
+            // Drop the segment's own `pending_requests` entries that
+            // originated from the removed station. These track
+            // outstanding demands on the demander side; without
+            // cleanup the slot's `reserved_incoming` would stay
+            // pinned to a tombstone forever. `PendingRequest`'s
+            // `station_id` is the demander's local id on this
+            // segment, so a direct comparison suffices.
+            segment
+                .drone_state
+                .pending_requests_mut()
+                .retain(|_, pending| pending.station_id != id);
+
+            // Record for downstream universe-level cleanup.
+            result
+                .drone_station_removals
+                .push((station_ref, drone_network_id));
 
             // Tombstone the station slot. `SegmentStationArrays::remove_station`
             // drops the per-station `StationSlots` heap and resets the cold

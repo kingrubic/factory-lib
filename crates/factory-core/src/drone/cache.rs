@@ -344,6 +344,18 @@ impl SupplierCache {
         }
     }
 
+    /// Drops every cache entry whose supplier matches `removed`.
+    ///
+    /// Called from station-removal cleanup: the supplier station is
+    /// being tombstoned, so any cached capacity rows referencing it
+    /// would otherwise let the scheduler match new demands to a
+    /// non-existent supplier and emit dispatches against it. Cheap
+    /// `BTreeMap::retain` walk; the cache is small per network.
+    pub fn drop_supplier_entries(&mut self, removed: StationRef) {
+        self.entries
+            .retain(|(_, station, _), _| *station != removed);
+    }
+
     /// Invalidate stale entries (TTL-based).
     ///
     /// Removes all entries older than `ttl` ticks.
