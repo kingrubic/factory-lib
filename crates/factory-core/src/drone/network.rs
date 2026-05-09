@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
-use crate::drone::flight::{FlightArrays, FlightRequest};
+use crate::drone::flight::{FlightArrays, FlightDisposition, FlightRequest};
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn, RequestCancelled,
+    DispatchNotification, DroneReturn,
 };
 use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
@@ -238,94 +238,98 @@ impl DroneNetwork {
     ///   `FlightArrays::cleanup_for_removed_station`.
     /// * `supplier_cache` entries where the supplier matches.
     ///
-    /// Returns one `(SegmentId, RequestCancelled)` envelope per
-    /// (cancelled-request, blast-radius-segment) pair, suitable for
-    /// the wire-emit phase to stamp as
-    /// `DroneSegmentOutputs.cancellations`:
+    /// Returns `(SegmentId, DemandExpired)` entries that the orchestrator
+    /// pushes onto `NetworkOutputs.demand_expirations` so both the
+    /// server's local `sync_drone_queues` and each subscribed client
+    /// receive them. The demander's `drain_incoming_demand_expirations`
+    /// then clears the `pending_request` entry and releases the slot's
+    /// `reserved_incoming` reservation — the same code path used for
+    /// the scheduler's age-based expiries, just with cleanup as the
+    /// trigger source.
     ///
-    /// * For each killed/converted flight: one envelope per *unique*
-    ///   segment in `{owner, from, to}`. The recipient drops any
-    ///   subsequent CargoPickup / CargoDelivery / DroneReturn /
-    ///   DispatchNotification carrying the same `request_id`.
-    /// * For each pre-dispatch demand removed from `pending_demands`:
-    ///   one envelope routed to the demander's segment (the only
-    ///   place a stale event for that request_id could ever appear
-    ///   — pre-dispatch requests have no flights yet).
+    /// Narrow-routing matrix (per `docs/claude/drone-subsystem.md` §6):
+    ///
+    /// | Case | DemandExpired routed to |
+    /// |---|---|
+    /// | Pre-dispatch demand, demander==removed | (none — the segment-mutation pipeline already cleared the demander's `pending_requests` synchronously via `apply_removal`) |
+    /// | Owner-removed Outbound flight | demander.segment (cargo will not arrive; reservation must release) |
+    /// | Owner-removed Returning flight | (none — cargo already delivered, reservation already cleared) |
+    /// | Outbound flight converted (from/to removed) | demander.segment (cargo will not arrive; reservation must release) |
     ///
     /// `current_tick` is used to compute the new `arrival_tick` for
     /// converted flights (one full one-way travel back to the owner —
     /// same calculation `advance_flights` uses for normal return-leg
     /// transitions).
-    ///
-    /// See `docs/claude/drone-subsystem.md` §6 for the design
-    /// rationale.
     pub fn cleanup_for_removed_station(
         &mut self,
         removed: StationRef,
         current_tick: Ticks,
-    ) -> Vec<(SegmentId, RequestCancelled)> {
-        let mut cancellations: Vec<(SegmentId, RequestCancelled)> = Vec::new();
+    ) -> Vec<(SegmentId, DemandExpired)> {
+        let mut demand_expirations: Vec<(SegmentId, DemandExpired)> = Vec::new();
 
-        // 1. Drop pending demands the removed station originated;
-        //    emit one cancellation per dropped entry routed to the
-        //    demander's segment (no flight blast radius — the request
-        //    never dispatched, so the only wire event ever emitted
-        //    for it would have targeted the demander).
-        let mut pre_dispatch_cancelled: Vec<RequestId> = Vec::new();
-        self.pending_demands.retain(|request_id, demand| {
-            let keep = demand.demander != removed;
-            if !keep {
-                pre_dispatch_cancelled.push(*request_id);
-            }
-            keep
-        });
-        for request_id in pre_dispatch_cancelled {
-            cancellations.push((removed.segment, RequestCancelled { request_id }));
-        }
+        // 1. Drop pending demands the removed station originated. No
+        //    DemandExpired emission — the segment-mutation pipeline
+        //    has already cleared the demander's `pending_requests`
+        //    synchronously (`apply_removal` retains by station_id),
+        //    and no wire events for these requests can be in flight
+        //    (no DispatchNotification has been emitted yet — the
+        //    scheduler runs after this cleanup).
+        self.pending_demands
+            .retain(|_, demand| demand.demander != removed);
 
-        // 2. Walk in-flight drones, kill or convert per the contract.
-        //    Each entry carries the blast-radius segment set; emit
-        //    one envelope per *unique* segment per flight.
+        // 2. Walk in-flight drones, kill or convert per the contract,
+        //    and emit DemandExpired for the dispositions whose
+        //    demander reservations are still live. The flight layer
+        //    has already chosen kill-vs-convert; we only consume the
+        //    disposition here.
         let flight_cleanup = self
             .flight_arrays
             .cleanup_for_removed_station(removed, current_tick);
 
-        // 3. Drop pending_dispatches for cancelled flights and for
-        //    any other dispatch keyed by a request whose demander is
-        //    the removed station (defensive — there shouldn't be any
-        //    that aren't already covered by the flight walk, but
-        //    pending_dispatches is the source of truth for
-        //    "request awaiting confirmation" so cleaning both ways
-        //    closes the loop). Emit cancellations to {owner, from,
-        //    to} per flight, deduped — three local segments max,
-        //    sorting and skip-duplicate is cheaper than a HashSet.
         for entry in &flight_cleanup {
             self.pending_dispatches.remove(&entry.request_id);
-            let mut targets = [entry.owner_segment, entry.from_segment, entry.to_segment];
-            targets.sort();
-            let mut last: Option<SegmentId> = None;
-            for &seg in &targets {
-                if Some(seg) == last {
-                    continue;
+            match entry.disposition {
+                FlightDisposition::OwnerKilledOutbound | FlightDisposition::Converted => {
+                    demand_expirations.push((
+                        entry.demander_segment,
+                        DemandExpired {
+                            request_id: entry.request_id,
+                            network_id: entry.network_id,
+                        },
+                    ));
                 }
-                last = Some(seg);
-                cancellations.push((
-                    seg,
-                    RequestCancelled {
-                        request_id: entry.request_id,
-                    },
-                ));
+                // Cargo already delivered before owner removal; the
+                // demander's pending entry was cleared by the prior
+                // tick's drain_incoming_cargo. No reservation to
+                // release.
+                FlightDisposition::OwnerKilledReturning => {}
             }
         }
+
+        // 3. Defensive sweep: any pending_dispatches with the removed
+        //    station as demander that the flight walk somehow missed.
+        //    Every dispatched request has a flight, and the flight
+        //    walk handles all matching flights — so this should never
+        //    remove anything. A debug assertion catches the assumption
+        //    breaking; in release we still scrub to keep the network
+        //    consistent.
+        let dispatches_before = self.pending_dispatches.len();
         self.pending_dispatches
             .retain(|_, demand| demand.demander != removed);
+        debug_assert_eq!(
+            dispatches_before,
+            self.pending_dispatches.len(),
+            "cleanup_for_removed_station: post-flight pending_dispatches sweep \
+             removed entries the flight walk missed for {removed:?} — flight \
+             tracking and pending_dispatches have diverged"
+        );
 
         // 4. Drop supplier-cache entries pointing at the removed
         //    station so future scheduling cycles can't match new
         //    demands to it.
         self.supplier_cache.drop_supplier_entries(removed);
 
-        cancellations
+        demand_expirations
     }
 
     /// Ingests demand requests from segments.
@@ -1756,13 +1760,14 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 0);
     }
 
-    /// Station removal that hits a pre-dispatch demand emits one
-    /// cancellation envelope routed to the demander's segment (the
-    /// only place a stale wire event for a never-dispatched request
-    /// could ever appear).
+    /// Station removal that hits a pre-dispatch demand drops the
+    /// `pending_demands` entry without emitting a `DemandExpired`.
+    /// The segment-mutation pipeline has already cleared the demander's
+    /// `pending_requests` synchronously via `apply_removal`, and no
+    /// wire events for never-dispatched requests can be in flight (the
+    /// scheduler hasn't run yet to emit any).
     #[test]
-    fn cleanup_for_removed_station_emits_pre_dispatch_cancellation() {
-        use crate::drone::flight::FlightRequest;
+    fn cleanup_for_removed_station_pre_dispatch_no_demand_expired() {
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
         let demander = StationRef {
@@ -1775,23 +1780,20 @@ mod tests {
         demand.demander = demander;
         network.pending_demands.insert(request_id, demand);
 
-        let cancellations = network.cleanup_for_removed_station(demander, 0);
+        let demand_expirations = network.cleanup_for_removed_station(demander, 0);
 
-        assert_eq!(cancellations.len(), 1);
-        assert_eq!(cancellations[0].0, demander.segment);
-        assert_eq!(cancellations[0].1.request_id, request_id);
+        assert!(demand_expirations.is_empty());
         assert!(network.pending_demands.is_empty());
-        // Suppress unused-import warning for FlightRequest.
-        let _ = std::any::TypeId::of::<FlightRequest>();
     }
 
-    /// Station removal that hits an in-flight drone owned by the
-    /// removed station emits cancellations to every blast-radius
-    /// segment (`{owner, from, to}`) so any segment that could
-    /// receive a stale CargoPickup / CargoDelivery / DroneReturn /
-    /// DispatchNotification learns the request was cancelled.
+    /// Owner-removed Outbound flight: the slot is freed and a
+    /// `DemandExpired` is emitted to the demander's segment so the
+    /// reservation releases. Cargo isn't coming and no `DroneReturn`
+    /// fires, so the demander would otherwise leak its
+    /// `pending_request` until the safety-net `DEMAND_REQUEST_TIMEOUT`
+    /// trips a debug assert.
     #[test]
-    fn cleanup_for_removed_station_emits_blast_radius_cancellations() {
+    fn cleanup_for_removed_station_owner_killed_outbound_emits_demand_expired() {
         use crate::drone::flight::FlightRequest;
         let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
 
@@ -1823,19 +1825,62 @@ mod tests {
             transport_mode: TransportMode::Global,
         });
 
-        // Remove the owner — the flight's `owner` predicate fires.
-        let cancellations = network.cleanup_for_removed_station(owner, 50);
+        let demand_expirations = network.cleanup_for_removed_station(owner, 50);
 
-        // One cancellation per unique blast-radius segment. Three
-        // distinct segments here, so three envelopes.
-        assert_eq!(cancellations.len(), 3, "got {:?}", cancellations);
-        let mut targets: Vec<_> = cancellations.iter().map(|c| c.0).collect();
-        targets.sort();
-        let mut expected = [owner.segment, supplier.segment, demander.segment];
-        expected.sort();
-        assert_eq!(targets, expected.to_vec());
-        for (_, cancel) in &cancellations {
-            assert_eq!(cancel.request_id, request_id);
-        }
+        assert_eq!(demand_expirations.len(), 1);
+        assert_eq!(demand_expirations[0].0, demander.segment);
+        assert_eq!(demand_expirations[0].1.request_id, request_id);
+        assert_eq!(demand_expirations[0].1.network_id, DroneNetworkId(0));
+    }
+
+    /// Supplier removed mid-Outbound: flight converts to Returning,
+    /// `DemandExpired` routed to demander.segment so the reservation
+    /// releases. The legitimate `DroneReturn` at the new arrival_tick
+    /// still fires (no cancellation channel suppresses it).
+    #[test]
+    fn cleanup_for_removed_station_supplier_removed_emits_demand_expired() {
+        use crate::drone::flight::{DroneFlightState, FlightRequest};
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let owner = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: StationId::new(0),
+        };
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(2, 0),
+            local: StationId::new(0),
+        };
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(3, 0),
+            local: StationId::new(0),
+        };
+        let request_id = RequestId::new(1, 0, 9);
+        let flight_id = network.flight_arrays.start_flight(FlightRequest {
+            request_id,
+            owner_station: owner,
+            from_station: supplier,
+            to_station: demander,
+            item_type: 1,
+            quantity: 1,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 100,
+            travel_ticks: 10,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Global,
+        });
+
+        let demand_expirations = network.cleanup_for_removed_station(supplier, 50);
+
+        assert_eq!(demand_expirations.len(), 1);
+        assert_eq!(demand_expirations[0].0, demander.segment);
+        assert_eq!(demand_expirations[0].1.request_id, request_id);
+        // Flight converted to Returning, scheduled for owner-return at
+        // current_tick + travel_ticks.
+        assert_eq!(
+            network.flight_arrays.state(flight_id),
+            Some(DroneFlightState::Returning)
+        );
+        assert_eq!(network.flight_arrays.arrival_tick(flight_id), Some(60));
     }
 }

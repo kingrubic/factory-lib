@@ -162,9 +162,6 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
-use factory_core::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
-};
 use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::mutation::{
@@ -462,37 +459,23 @@ pub struct SimState {
     /// inside `requests` (which sits on a different lifetime — segment
     /// generation rolls invalidate it).
     pub(crate) next_client_request_id: u64,
-    /// Defense-1 cursor for the per-universe monotonic
-    /// [`factory_protocol::EnvelopedMessage::wire_seq`] counter.
-    /// Initialised to `0` (the never-emitted value) at construction;
-    /// `apply_drone_outputs` drops any envelope whose `wire_seq <=
-    /// last_applied_wire_seq` and advances the cursor on every
-    /// processed message — see `docs/claude/drone-subsystem.md` §6.
+    /// Replay-rejection cursor for `DroneSegmentOutputs` bundles: the
+    /// `ServerTick.tick` of the most recently applied bundle. Each
+    /// incoming bundle whose `tick <= last_drone_apply_tick` is
+    /// dropped (with a warn) before any per-kind dispatch runs — this
+    /// catches replay and post-snapshot stale emissions in one place.
     ///
-    /// On snapshot rehydrate the cursor is reseeded from
-    /// `UniverseSnapshot.wire_seq` (Phase 1.5G) so post-snapshot
-    /// stale wire emissions are caught.
-    pub(crate) last_applied_wire_seq: u32,
-    /// Set of request IDs the server has explicitly cancelled,
-    /// keyed by `RequestId`, valued by the local tick the
-    /// cancellation was admitted. Populated by
-    /// `apply_drone_outputs` from
-    /// `DroneSegmentOutputs.cancellations`. Consulted by the
-    /// pending-request revalidation check at wire ingest — any
-    /// drone-output message whose `request_id` is in the set is
-    /// dropped (the cancellation phantom: server cancelled the
-    /// request, but a stale wire event for it slipped through).
+    /// Initialised to `0` (the pre-tick-1 value) at construction; on
+    /// snapshot rehydrate it's reseeded from `UniverseSnapshot.current_tick`
+    /// so any wire bundle from before the snapshot's tick is retroactively
+    /// rejected.
     ///
-    /// Tick-window GC drops entries older than
-    /// `LIVENESS_TIMEOUT_TICKS` so the set bounds at the same
-    /// scale the rest of the wire-protocol GC operates at — well
-    /// past the longest plausible in-flight time.
-    ///
-    /// Cleared on `from_snapshot` rehydrate (the snapshot's
-    /// `wire_seq` reseeds the cursor; any stale post-snapshot
-    /// emission is rejected by the cursor before reaching the
-    /// pending-request check anyway).
-    pub(crate) cancelled_requests: std::collections::BTreeMap<factory_types::RequestId, Ticks>,
+    /// With reliable in-order transport (TCP/QUIC) and one
+    /// `ServerTick` per simulation tick, this single cursor is all the
+    /// replay protection drone outputs need; per-message wire
+    /// sequences would only catch object-reuse server bugs that are
+    /// obvious in review. See `docs/claude/drone-subsystem.md` §6.
+    pub(crate) last_drone_apply_tick: Ticks,
 }
 
 impl SimState {
@@ -553,8 +536,7 @@ impl NetworkedClient {
                 world_sync_scratch: Vec::new(),
                 assigned_worlds: Vec::new(),
                 next_client_request_id: 0,
-                last_applied_wire_seq: 0,
-                cancelled_requests: std::collections::BTreeMap::new(),
+                last_drone_apply_tick: 0,
             },
             services: ClientServices::new(),
         }
@@ -588,8 +570,7 @@ impl NetworkedClient {
                 // welcome.
                 assigned_worlds: vec![world],
                 next_client_request_id: 0,
-                last_applied_wire_seq: 0,
-                cancelled_requests: std::collections::BTreeMap::new(),
+                last_drone_apply_tick: 0,
             },
             services: ClientServices::new(),
         }
@@ -1231,7 +1212,7 @@ impl NetworkedClient {
 
     fn handle_tick(
         &mut self,
-        _tick: Ticks, // TODO(netcode): Validate server tick matches expected next tick
+        tick: Ticks,
         drone_outputs: DroneSegmentOutputs,
         segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
         world_mutations_applied: Arc<[AppliedWorldMutation]>,
@@ -1242,7 +1223,7 @@ impl NetworkedClient {
         }
 
         let mut outputs =
-            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, drone_outputs);
+            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, tick, drone_outputs);
         sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
@@ -1380,162 +1361,82 @@ pub fn tick_sim_inner(
 /// Applies `drone_outputs` (per-tick segment-targeted drone messages
 /// from the server-authoritative scheduler) before `Universe::run`.
 /// Each surviving message is pushed into the destination segment's
-/// `incoming_*_write` queue via `Universe::ingest_*`, mirroring the
-/// server-side `sync_drone_queues` push. The client's local
-/// `Universe` cannot produce these on its own — the scheduler is
-/// gated off in client-mirror mode (1.5B) and only the server runs
-/// it. See `docs/claude/drone-subsystem.md` §5a for the apply
-/// ordering contract.
+/// `incoming_*_write` queue via `Universe::ingest_drone_message`,
+/// mirroring the server-side `sync_drone_queues` push. The client's
+/// local `Universe` cannot produce these on its own — the scheduler is
+/// gated off in client-mirror mode (1.5B) and only the server runs it.
+/// See `docs/claude/drone-subsystem.md` §5a for the apply ordering
+/// contract.
+///
+/// `server_tick` is `ServerTick.tick` and drives bundle-level replay
+/// rejection: if `server_tick <= sim_state.last_drone_apply_tick`, the
+/// whole bundle is dropped (with a warn) before any per-kind dispatch.
+/// With reliable in-order transport and one ServerTick per simulation
+/// tick, this single check covers replay, post-snapshot stale, and
+/// re-emission — see `docs/claude/drone-subsystem.md` §6.
 #[doc(hidden)]
 pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
+    server_tick: Ticks,
     drone_outputs: DroneSegmentOutputs,
 ) -> Vec<ClientOutput> {
-    apply_drone_outputs(host, sim_state, drone_outputs);
+    apply_drone_outputs(host, sim_state, server_tick, drone_outputs);
     tick_sim_inner(host, sim_state)
 }
 
-/// Iterates the per-tick drone-output Vecs in `drone_outputs` and
-/// dispatches each `EnvelopedMessage` to the matching `Universe::ingest_*`
-/// sibling, with two layers of validation (`docs/claude/drone-subsystem.md`
-/// §6):
+/// Bundle-level replay-rejection followed by per-kind dispatch into
+/// the destination segments' drone queues.
 ///
-/// * **Wire-seq replay rejection:** drop messages whose
-///   `wire_seq <= sim_state.last_applied_wire_seq`. Catches replays
-///   and post-snapshot stale emissions. The cursor advances on
-///   every message that survives both checks (and on
-///   pending-request-revalidation drops too — those are a "this
-///   message has been processed, final disposition: drop" outcome).
-/// * **Pending-request revalidation:** drop messages whose
-///   `request_id` is in `sim_state.cancelled_requests`. The
-///   cancellation set is populated by `RequestCancelled` envelopes
-///   the server emits from cancellation paths (today: station-
-///   removal cleanup). Catches the cancellation phantom uniformly
-///   regardless of whether the demander segment is local — the
-///   wire-broadcast cancel set replaces the local-demander
-///   `pending_requests` lookup that used to be best-effort under
-///   partial-world subscription.
-///
-/// Cancellations are processed *first* so any subsequent same-tick
-/// message for a cancelled request_id sees the set populated. With
-/// in-order transport this case shouldn't naturally arise (the
-/// server emits the cancel after the original events), but the
-/// ordering is defensive.
-///
-/// Per-segment routing ABA (tombstoned-then-reused index) is
-/// handled at `Universe::ingest_*` via the generation field —
-/// separate layer, no overlap with the pending revalidation check.
+/// Drops the entire `outputs` bundle if `server_tick <=
+/// sim_state.last_drone_apply_tick` (the bundle has already been
+/// applied or is from before a snapshot). Otherwise iterates each
+/// per-kind Vec and pushes via the generic
+/// [`Universe::ingest_drone_message`]; per-segment routing ABA
+/// (tombstoned-then-reused index) is handled there via the generation
+/// field. The cursor advances even when the dispatched bundle is
+/// empty so a later stale ServerTick is still rejected.
 fn apply_drone_outputs(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
+    server_tick: Ticks,
     outputs: DroneSegmentOutputs,
 ) {
-    if outputs.pickups.is_empty()
-        && outputs.cargo.is_empty()
-        && outputs.returns.is_empty()
-        && outputs.dispatches.is_empty()
-        && outputs.demand_expirations.is_empty()
-        && outputs.cancellations.is_empty()
-    {
+    if server_tick <= sim_state.last_drone_apply_tick {
+        warn!(
+            "Dropping stale drone bundle: server_tick={} <= cursor={}",
+            server_tick, sim_state.last_drone_apply_tick
+        );
         return;
     }
+    sim_state.last_drone_apply_tick = server_tick;
 
-    // 1) Process cancellations first. Each cancel envelope passes
-    //    the wire-seq cursor check, then records its request_id in
-    //    `sim_state.cancelled_requests` so any later same-batch
-    //    message with the same request_id is rejected by the
-    //    pending-request check.
-    let current_tick = host.universe().current_tick();
-    for env in outputs.cancellations {
-        if env.wire_seq <= sim_state.last_applied_wire_seq {
+    let universe = host.universe_mut();
+    apply_kind(universe, outputs.pickups, "pickup");
+    apply_kind(universe, outputs.cargo, "cargo");
+    apply_kind(universe, outputs.returns, "return");
+    apply_kind(universe, outputs.dispatches, "dispatch");
+    apply_kind(universe, outputs.demand_expirations, "demand-expiration");
+}
+
+/// Pushes each `(SegmentId, payload)` from `iter` into the target
+/// segment's drone queue via [`Universe::ingest_drone_message`]. Logs
+/// a warn when the routing layer rejects (segment doesn't exist).
+/// Generic over the five drone-message kinds via the
+/// [`factory_core::world::DroneIngestMessage`] trait.
+fn apply_kind<M: factory_core::world::DroneIngestMessage + Copy + std::fmt::Debug>(
+    universe: &mut Universe,
+    iter: Vec<(SegmentId, M)>,
+    kind_str: &'static str,
+) {
+    for (segment_id, payload) in iter {
+        if !universe.ingest_drone_message(segment_id, payload) {
             warn!(
-                "Dropping stale drone cancellation envelope: wire_seq={} <= cursor={}",
-                env.wire_seq, sim_state.last_applied_wire_seq
+                "Dropping drone {} for non-local segment {:?}",
+                kind_str, segment_id
             );
-            continue;
         }
-        sim_state
-            .cancelled_requests
-            .insert(env.payload.request_id, current_tick);
-        sim_state.last_applied_wire_seq = env.wire_seq;
     }
-
-    macro_rules! apply_kind {
-        ($iter:expr, $kind_str:literal, $rid:expr, $ingest:ident) => {
-            for env in $iter {
-                if env.wire_seq <= sim_state.last_applied_wire_seq {
-                    warn!(
-                        "Dropping stale drone {} envelope: wire_seq={} <= cursor={}",
-                        $kind_str, env.wire_seq, sim_state.last_applied_wire_seq
-                    );
-                    continue;
-                }
-                let request_id = $rid(&env.payload);
-                if sim_state.cancelled_requests.contains_key(&request_id) {
-                    warn!(
-                        "Dropping drone {} for cancelled request {:?} (wire_seq={})",
-                        $kind_str, request_id, env.wire_seq
-                    );
-                    sim_state.last_applied_wire_seq = env.wire_seq;
-                    continue;
-                }
-                let universe = host.universe_mut();
-                if !universe.$ingest(env.segment_id, env.payload) {
-                    // Routing-layer drop: segment doesn't exist (orphan /
-                    // tombstoned-then-reused). Cursor stays put — the
-                    // routing layer caught it, not the wire-seq cursor.
-                    warn!(
-                        "Dropping drone {} for non-local segment {:?} (wire_seq={})",
-                        $kind_str, env.segment_id, env.wire_seq
-                    );
-                    continue;
-                }
-                sim_state.last_applied_wire_seq = env.wire_seq;
-            }
-        };
-    }
-
-    apply_kind!(
-        outputs.pickups,
-        "pickup",
-        |p: &CargoPickup| p.request_id,
-        ingest_incoming_pickup
-    );
-    apply_kind!(
-        outputs.cargo,
-        "cargo",
-        |c: &CargoDelivery| c.request_id,
-        ingest_incoming_cargo
-    );
-    apply_kind!(
-        outputs.returns,
-        "return",
-        |r: &DroneReturn| r.request_id,
-        ingest_incoming_return
-    );
-    apply_kind!(
-        outputs.dispatches,
-        "dispatch",
-        |d: &DispatchNotification| d.request_id,
-        ingest_incoming_dispatch
-    );
-    apply_kind!(
-        outputs.demand_expirations,
-        "demand-expiration",
-        |e: &DemandExpired| e.request_id,
-        ingest_incoming_demand_expiration
-    );
-
-    // GC entries older than `LIVENESS_TIMEOUT_TICKS` so the set
-    // bounds at the same scale the rest of the wire-protocol GC
-    // operates at — well past the longest plausible in-flight
-    // time. Cheap O(n) BTreeMap retain at the end of the apply
-    // pass, since cancelled_requests is small in practice.
-    let cutoff = current_tick.saturating_sub(factory_protocol::LIVENESS_TIMEOUT_TICKS);
-    sim_state
-        .cancelled_requests
-        .retain(|_, &mut admitted_at| admitted_at >= cutoff);
 }
 
 /// Post-sync wire bookkeeping phase of [`NetworkedClient::handle_tick`].
@@ -2418,18 +2319,11 @@ pub fn handle_world_snapshot_inner(
         snapshot.segments.len()
     );
 
-    // Reseed the wire-seq cursor from the server's snapshot-time
-    // value before swapping the universe. Defense-1 then drops any
-    // wire envelope emitted before the snapshot was taken (§7
-    // post-snapshot stale-emission catch).
-    sim_state.last_applied_wire_seq = snapshot.wire_seq;
-    // Clear the cancelled-requests set: any cancellation predating
-    // the snapshot is already applied to the rehydrated drone-network
-    // state, and any post-snapshot stale event would be rejected by
-    // the cursor reseed above before reaching the cancel check
-    // anyway. The set rebuilds from post-snapshot `RequestCancelled`
-    // wire events.
-    sim_state.cancelled_requests.clear();
+    // Reseed the drone-bundle replay cursor from the snapshot's tick
+    // so any `ServerTick.tick <= snapshot.current_tick` bundle is
+    // dropped (post-snapshot stale-emission catch — §7 of the
+    // drone-subsystem design).
+    sim_state.last_drone_apply_tick = snapshot.current_tick;
 
     // Client-mode rehydrate: the resulting universe is a mirror of
     // the server's, with the drone scheduler gated off in

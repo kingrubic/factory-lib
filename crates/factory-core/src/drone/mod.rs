@@ -166,7 +166,8 @@ pub use config::{
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
 pub use flight::{
-    DroneFlightState, FlightArrays, FlightRequest, GlobalOutboundFlight, ObservedFlightState,
+    DroneFlightState, FlightArrays, FlightCleanupEntry, FlightDisposition, FlightRequest,
+    GlobalOutboundFlight, ObservedFlightState,
 };
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandExpired, DemandRequest, DispatchFailure,
@@ -282,16 +283,6 @@ impl SegmentDroneState {
 
     pub fn pending_requests_mut(&mut self) -> &mut BTreeMap<RequestId, PendingRequest> {
         &mut self.pending_requests
-    }
-
-    /// Returns `true` if `request_id` is still pending on this
-    /// segment's local request map. Used by client-side wire-ingest
-    /// pending-request revalidation — a wire message for a request
-    /// whose pending entry has been cleared (cancellation phantom;
-    /// see `docs/claude/drone-subsystem.md` §6) is dropped. Cheap
-    /// O(log n) lookup; no clones.
-    pub fn has_pending_request(&self, request_id: RequestId) -> bool {
-        self.pending_requests.contains_key(&request_id)
     }
 
     // =========================================================================

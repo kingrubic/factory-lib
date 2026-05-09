@@ -64,9 +64,8 @@ use factory_protocol::power_topology::{
 use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
     CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneSegmentOutputs,
-    EnvelopedMessage, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
-    SubscribeRejected, SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed,
-    WorldUnsubscribed,
+    SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
+    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -168,10 +167,10 @@ pub enum ServerOutput {
         tick: Ticks,
         /// Per-tick segment-targeted drone outputs filtered to the
         /// recipient's `assigned_segments`. The five Vecs hold
-        /// [`EnvelopedMessage`]-wrapped `(segment_id, wire_seq,
-        /// payload)` triples — see [`DroneSegmentOutputs`] for the
-        /// design doc and `docs/claude/drone-subsystem.md` §5 for
-        /// the per-tick wire contract.
+        /// `(SegmentId, payload)` tuples — see [`DroneSegmentOutputs`]
+        /// for the design doc and `docs/claude/drone-subsystem.md` §5
+        /// for the per-tick wire contract. Replay rejection runs at
+        /// the bundle level via the surrounding [`Self::SendTick::tick`].
         drone_outputs: DroneSegmentOutputs,
         /// Mutations applied this tick whose owning world is in the
         /// recipient's `assigned_worlds`. `Arc<[_]>` so a per-world
@@ -561,22 +560,6 @@ pub struct ServerSubsystem {
     /// per-tick tick-based retention window shared with the client's
     /// `handle_mappings` mirror, bounding memory for long-lived sessions.
     handle_index: HashMap<ScheduledMutationHandle, HandleIndexEntry>,
-    /// Per-universe monotonic emission counter for
-    /// [`factory_protocol::EnvelopedMessage::wire_seq`]. Allocated by
-    /// [`Self::next_wire_seq`] when the server stamps a drone-output
-    /// envelope. Strictly monotonic; clients use `last_applied_wire_seq`
-    /// to drop messages whose seq is `<=` the cursor (the wire-seq
-    /// replay-rejection check in `docs/claude/drone-subsystem.md` §6).
-    ///
-    /// Starts at `0`; the first emission stamps `1`. The cursor is
-    /// initialised to `0` on the client so `wire_seq <= cursor` rejects
-    /// the never-emitted `0` value uniformly with stale messages.
-    ///
-    /// `u32` gives ~4.3B emissions before wraparound — at sustained
-    /// 100 messages/tick × 32 TPS, ~15 days of session lifetime.
-    /// Persisted via the universe snapshot so the cursor survives
-    /// resync.
-    next_wire_seq: u32,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -616,7 +599,6 @@ impl DedicatedServer {
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
-                next_wire_seq: 0,
             },
         }
     }
@@ -659,9 +641,11 @@ impl DedicatedServer {
     /// the concatenated outputs. Mirrors the post-PR-E boot flow that
     /// real clients exercise.
     ///
-    /// `request_id` is hard-coded to `ClientRequestId(0)` for every
-    /// subscribe — tests that care about request-id correlation should
-    /// dispatch the inputs themselves.
+    /// `request_id` is set to `ClientRequestId(u64::MAX)` for every
+    /// subscribe — a clearly-test-only sentinel that cannot collide
+    /// with the client's own `next_client_request_id` allocator (which
+    /// starts at 0 and increments). Tests that care about request-id
+    /// correlation should dispatch the inputs themselves.
     #[doc(hidden)]
     pub fn register_client_for_test(
         &mut self,
@@ -673,7 +657,7 @@ impl DedicatedServer {
             all.extend(self.process(ServerInput::ClientSubscribeWorld {
                 client,
                 request: SubscribeWorld {
-                    request_id: ClientRequestId(0),
+                    request_id: ClientRequestId(u64::MAX),
                     world_id,
                 },
             }));
@@ -841,30 +825,7 @@ impl ServerSubsystem {
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
-            next_wire_seq: 0,
         }
-    }
-
-    /// Allocates the next monotonic [`factory_protocol::EnvelopedMessage::wire_seq`]
-    /// value for a drone-output emission. Increments by one per call;
-    /// panics on `u32` overflow (~4.3B emissions per session is well
-    /// above any realistic workload — see the field doc on
-    /// [`Self::next_wire_seq`]).
-    pub(crate) fn next_wire_seq(&mut self) -> u32 {
-        let seq = self
-            .next_wire_seq
-            .checked_add(1)
-            .expect("server-origin wire_seq u32 counter overflow");
-        self.next_wire_seq = seq;
-        seq
-    }
-
-    /// Returns the current value of the wire-sequence counter without
-    /// advancing it. Used by `UniverseSnapshot` plumbing in Phase 1.5G
-    /// so the snapshot carries the server's emission cursor for the
-    /// client to seed `last_applied_wire_seq`.
-    pub fn wire_seq_cursor(&self) -> u32 {
-        self.next_wire_seq
     }
 
     /// Allocates a fresh [`ScheduledMutationHandle`] inside
@@ -1640,15 +1601,7 @@ fn build_snapshot_and_pending_mutations(
     segments: &[SegmentId],
     worlds: &[WorldId],
 ) -> SnapshotBundle {
-    let mut snapshot = universe.snapshot();
-    // Stamp the server's current emission cursor so the client can
-    // seed `SimState::last_applied_wire_seq` and reject any wire
-    // envelope emitted before the snapshot was taken (the
-    // post-snapshot stale catch in §7 of the wire-seq cursor
-    // contract). `Universe::snapshot()` always emits 0 here so its
-    // rkyv bytes stay deterministic across the server / client
-    // divide; the override happens here at ship time.
-    snapshot.wire_seq = server.wire_seq_cursor();
+    let snapshot = universe.snapshot();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
     let pending_segment_mutations: Vec<SegmentMutationScheduled> = server
@@ -2372,76 +2325,14 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     } = apply_pending_power_topology_impl(universe, server);
 
     // Run the simulation. Capture `NetworkOutputs` so the per-client
-    // fan-out below can stamp each drone-output message with a
-    // monotonic `wire_seq` and ship it in `ServerTick.drone_outputs`
+    // fan-out below can filter each drone-output message into the
+    // recipient's `DroneSegmentOutputs` for `ServerTick.drone_outputs`
     // — the authoritative drone wire path
-    // (`docs/claude/drone-subsystem.md` §5).
+    // (`docs/claude/drone-subsystem.md` §5). Replay rejection runs at
+    // the bundle level on the client via the surrounding `ServerTick.tick`,
+    // so no per-message sequence is needed.
     let network_outputs = universe.run();
     let current = universe.current_tick();
-
-    // Stamp every drone-output message with the next monotonic
-    // `wire_seq`. Allocation order (pickups → cargo → returns →
-    // dispatches → demand_expirations) is fixed per tick, so the
-    // recipient's cursor advances over a deterministic sequence
-    // regardless of how the per-client filter slices it. Within a
-    // single tick the ordering is incidental — the recipient applies
-    // each kind into its own queue and the cursor only enforces
-    // strict monotonicity, not any cross-kind ordering invariant
-    // (the wire-seq cursor's only contract; see §6).
-    let stamped_pickups: Vec<EnvelopedMessage<_>> = network_outputs
-        .pickups
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
-    let stamped_cargo: Vec<EnvelopedMessage<_>> = network_outputs
-        .cargo
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
-    let stamped_returns: Vec<EnvelopedMessage<_>> = network_outputs
-        .returns
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
-    let stamped_dispatches: Vec<EnvelopedMessage<_>> = network_outputs
-        .dispatches
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
-    let stamped_demand_expirations: Vec<EnvelopedMessage<_>> = network_outputs
-        .demand_expirations
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
-    let stamped_cancellations: Vec<EnvelopedMessage<_>> = network_outputs
-        .cancellations
-        .into_iter()
-        .map(|(segment_id, payload)| EnvelopedMessage {
-            segment_id,
-            wire_seq: server.next_wire_seq(),
-            payload,
-        })
-        .collect();
 
     // Per-tick handle-index GC. One tick-based retention window
     // ([`factory_protocol::LIVENESS_TIMEOUT_TICKS`]) covers both
@@ -2501,15 +2392,8 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // `BroadcastWorldMutationScheduled` recipients, so every fan-out
     // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
-        let drone_outputs = filter_drone_outputs_for_client(
-            &state.assigned_segments,
-            &stamped_pickups,
-            &stamped_cargo,
-            &stamped_returns,
-            &stamped_dispatches,
-            &stamped_demand_expirations,
-            &stamped_cancellations,
-        );
+        let drone_outputs =
+            filter_drone_outputs_for_client(&state.assigned_segments, &network_outputs);
 
         let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
             Arc::from([])
@@ -2830,63 +2714,35 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
         .collect()
 }
 
-/// Builds a per-client [`DroneSegmentOutputs`] by filtering the
-/// already-stamped global slices to messages whose `segment_id` is in
-/// the client's `assigned_segments`. Mirrors §6.2's per-client
-/// broadcast filter shape (segment-scoped predicate, fail-closed) and
-/// matches the per-segment ownership invariant — if `assigned_segments`
-/// is sorted across clients (which it is, today, by construction in
-/// the subscribe path), no message is delivered to two clients at once.
+/// Builds a per-client [`DroneSegmentOutputs`] by filtering each kind
+/// in the global [`factory_core::world::NetworkOutputs`] to messages
+/// whose `segment_id` is in the client's `assigned_segments`. Mirrors
+/// §6.2's per-client broadcast filter shape (segment-scoped predicate,
+/// fail-closed) and matches the per-segment ownership invariant — no
+/// message is delivered to two clients at once because no segment is
+/// in two clients' `assigned_segments`.
 ///
 /// `assigned_segments.contains(...)` is a linear scan; the slice is
-/// small per client. The five Vecs are filtered in lockstep so the recipient's
-/// `wire_seq` cursor advances strictly within its received subset
-/// (the client-side replay-rejection contract;
-/// `docs/claude/drone-subsystem.md` §6).
+/// small per client.
 fn filter_drone_outputs_for_client(
     assigned_segments: &[SegmentId],
-    pickups: &[EnvelopedMessage<factory_core::drone::messages::CargoPickup>],
-    cargo: &[EnvelopedMessage<factory_core::drone::messages::CargoDelivery>],
-    returns: &[EnvelopedMessage<factory_core::drone::messages::DroneReturn>],
-    dispatches: &[EnvelopedMessage<factory_core::drone::messages::DispatchNotification>],
-    demand_expirations: &[EnvelopedMessage<factory_core::drone::messages::DemandExpired>],
-    cancellations: &[EnvelopedMessage<factory_core::drone::messages::RequestCancelled>],
+    network_outputs: &factory_core::world::NetworkOutputs,
 ) -> DroneSegmentOutputs {
     if assigned_segments.is_empty() {
         return DroneSegmentOutputs::default();
     }
-    let owns = |seg: SegmentId| assigned_segments.contains(&seg);
+    fn pick<T: Copy>(src: &[(SegmentId, T)], assigned: &[SegmentId]) -> Vec<(SegmentId, T)> {
+        src.iter()
+            .filter(|(seg, _)| assigned.contains(seg))
+            .copied()
+            .collect()
+    }
     DroneSegmentOutputs {
-        pickups: pickups
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
-        cargo: cargo
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
-        returns: returns
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
-        dispatches: dispatches
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
-        demand_expirations: demand_expirations
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
-        cancellations: cancellations
-            .iter()
-            .filter(|m| owns(m.segment_id))
-            .cloned()
-            .collect(),
+        pickups: pick(&network_outputs.pickups, assigned_segments),
+        cargo: pick(&network_outputs.cargo, assigned_segments),
+        returns: pick(&network_outputs.returns, assigned_segments),
+        dispatches: pick(&network_outputs.dispatches, assigned_segments),
+        demand_expirations: pick(&network_outputs.demand_expirations, assigned_segments),
     }
 }
 

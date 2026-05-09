@@ -2394,31 +2394,25 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
     );
 }
 
-// Cross-segment drone arrival tests for the legacy `incoming_drone_flights`
-// projection lived here through Phase 1.5C. Phase 1.5D removed the wire
-// field and the buffer/drain logic; equivalent coverage against the new
-// `ServerTick.drone_outputs` envelope lands in Phase 1.5F.
-
-/// `wire_replay_dropped_by_per_segment_seq` — exercises the wire-seq
-/// replay-rejection cursor.
+/// `bundle_replay_dropped_by_tick_cursor` — exercises bundle-level
+/// tick replay rejection.
 ///
-/// A client that has already advanced its `last_applied_wire_seq`
-/// cursor to N must drop any envelope whose `wire_seq <= N`. We
-/// drive this through `NetworkedClient::process(ReceiveTick)` with
-/// the same envelope twice: the first pass should land cargo into
-/// the destination station; the second (replayed) pass must be
-/// silently dropped before reaching `Universe::ingest_*`.
+/// A client that has applied a `ServerTick` for tick=N must drop any
+/// later bundle whose `tick <= last_drone_apply_tick`. We drive this
+/// through `NetworkedClient::process(ReceiveTick)` with a fresh
+/// envelope on tick=2, then re-deliver the same payload on tick=2
+/// (same tick number → must be dropped) and on tick=1 (older →
+/// must be dropped).
 ///
 /// Standalone construction (`new_standalone`) builds a server-mode
 /// client universe so the segment's pre-phase actually drains the
 /// queued cargo into the destination slot — the assertion is a
 /// state-after observation, not a queue-content check.
 #[test]
-fn wire_replay_dropped_by_per_segment_seq() {
+fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::drone::messages::CargoDelivery;
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
-    use factory_protocol::EnvelopedMessage;
     use factory_types::{
         GlobalPosition, ItemType, LocalCoords, RequestId, StationId, StationRef, StationSlotId,
         WorldCoords,
@@ -2426,7 +2420,6 @@ fn wire_replay_dropped_by_per_segment_seq() {
 
     const ITEM_X: ItemType = 1;
 
-    // Build a standalone client with a single segment + demand station.
     let mut client = NetworkedClient::new_standalone();
     let world_id = WorldId(0);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -2450,14 +2443,9 @@ fn wire_replay_dropped_by_per_segment_seq() {
         .unwrap();
     let dest_station = StationRef::new(dest_seg_id, StationId(0));
 
-    // Mint a request_id rooted at a phantom non-local segment so
-    // pending-request revalidation sees a non-local demander and
-    // best-effort skips. That isolates the wire-seq cursor as the
-    // only validator under test.
     let phantom_demander = SegmentId::new(99, 0);
     let request_id = RequestId::from_segment(phantom_demander, 1);
 
-    // First delivery: wire_seq = 1, cursor was 0 → applies.
     let cargo = CargoDelivery {
         request_id,
         dest_station,
@@ -2465,26 +2453,23 @@ fn wire_replay_dropped_by_per_segment_seq() {
         item_type: ITEM_X,
         quantity: 5,
     };
-    let envelope = EnvelopedMessage {
-        segment_id: dest_seg_id,
-        wire_seq: 1,
-        payload: cargo,
-    };
-    let drone_outputs = DroneSegmentOutputs {
-        cargo: vec![envelope.clone()],
+    let bundle = || DroneSegmentOutputs {
+        cargo: vec![(dest_seg_id, cargo)],
         ..DroneSegmentOutputs::default()
     };
+
+    // First delivery: tick=2, cursor was 0 → applies.
     let _ = client.process(ClientInput::ReceiveTick {
-        tick: 1,
-        drone_outputs,
+        tick: 2,
+        drone_outputs: bundle(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
-    // One more empty tick to flush the double-buffer's write→read swap
-    // and let the segment pre-phase drain the cargo into the slot.
+    // Empty tick to flush the write→read swap and let the segment
+    // pre-phase drain into the slot.
     let _ = client.process(ClientInput::ReceiveTick {
-        tick: 2,
+        tick: 3,
         drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
@@ -2506,22 +2491,34 @@ fn wire_replay_dropped_by_per_segment_seq() {
         "first delivery must land in the destination slot",
     );
 
-    // Replay: same envelope, same wire_seq=1. Cursor is now 1, so
-    // `wire_seq <= cursor` → dropped before reaching `ingest_*`.
-    // The destination slot's count must NOT increase.
-    let drone_outputs_replay = DroneSegmentOutputs {
-        cargo: vec![envelope],
-        ..DroneSegmentOutputs::default()
-    };
+    // Replay-equal-tick: cursor is now 3 (last empty bundle), so
+    // tick=2 is < cursor → dropped.
     let _ = client.process(ClientInput::ReceiveTick {
-        tick: 3,
-        drone_outputs: drone_outputs_replay,
+        tick: 2,
+        drone_outputs: bundle(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+    // Replay-older-tick: tick=1 is < cursor → dropped.
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 1,
+        drone_outputs: bundle(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: std::sync::Arc::from([]),
+    });
+    // Run a couple of empty ticks past the original to give any
+    // accidentally-applied bundle time to drain.
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: 4,
+        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
     let _ = client.process(ClientInput::ReceiveTick {
-        tick: 4,
+        tick: 5,
         drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
@@ -2539,6 +2536,6 @@ fn wire_replay_dropped_by_per_segment_seq() {
     };
     assert_eq!(
         item_count_after_replay, item_count_after_first,
-        "replayed envelope must be dropped by the wire-seq cursor; slot count must not increase",
+        "replayed bundles (same tick or older) must be dropped by the tick cursor",
     );
 }

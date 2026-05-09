@@ -62,37 +62,31 @@ Replaces the legacy `ServerTick.incoming_drone_flights: Vec<DroneFlightSchedule>
 
 ```rust
 // factory-protocol
-pub struct EnvelopedMessage<T> {
-    pub segment_id: SegmentId,   // routing target
-    pub wire_seq:   u32,         // monotonic per universe; replay-rejection only (§6)
-    pub payload:    T,
-}
-
 pub struct DroneSegmentOutputs {
-    pub pickups:            Vec<EnvelopedMessage<CargoPickup>>,
-    pub cargo:              Vec<EnvelopedMessage<CargoDelivery>>,
-    pub returns:            Vec<EnvelopedMessage<DroneReturn>>,
-    pub dispatches:         Vec<EnvelopedMessage<DispatchNotification>>,
-    pub demand_expirations: Vec<EnvelopedMessage<DemandExpired>>,
+    pub pickups:            Vec<(SegmentId, CargoPickup)>,
+    pub cargo:              Vec<(SegmentId, CargoDelivery)>,
+    pub returns:            Vec<(SegmentId, DroneReturn)>,
+    pub dispatches:         Vec<(SegmentId, DispatchNotification)>,
+    pub demand_expirations: Vec<(SegmentId, DemandExpired)>,
 }
 
 // ServerTick
 pub struct ServerTick {
-    // ...
+    pub tick: Ticks,                  // doubles as drone-bundle replay cursor (§6)
     pub drone_outputs: DroneSegmentOutputs,
+    // ...
 }
 ```
 
-**Per-client filter:** each `EnvelopedMessage` survives iff `segment_id ∈ client.assigned_segments`. Symmetric to §6.2's per-client filter for applied mutations.
+**Per-client filter:** each `(SegmentId, payload)` tuple survives iff `SegmentId ∈ client.assigned_segments`. Symmetric to §6.2's per-client filter for applied mutations.
 
 **Why the segment-targeted bundle, not a higher-level event.** Segment-targeted is the natural shape of `NetworkOutputs` already (the scheduler buckets by `SegmentId` for `sync_drone_queues`). Filtering by segment id is one predicate and one set membership; reusing the already-bucketed Vecs avoids re-deriving anything. No semantic narrowing — every message that the server's local `sync_drone_queues` would push to `segment.drone_queues` is exactly what the wire delivers to the client owning that segment.
 
-**Two distinct identifiers.** A wire message carries two integer ids that must not be confused:
+**`RequestId` carried for traceability.** `RequestId = { segment_index: u16, segment_generation: u16, sequence: u32 }` — see [`id-generation.md`](id-generation.md). The demand identifier rides on every wire message tied to that demand (DispatchNotification → CargoPickup → CargoDelivery → DroneReturn, or DispatchNotification → DemandExpired), even kinds whose action isn't keyed off it (CargoPickup, DroneReturn). Used for log correlation today; future cleanup paths can key off it without a schema bump.
 
-- **`payload.request_id: RequestId`** — the demand identifier. Allocated on the *demander* segment when a `DemandRequest` is first emitted; reused across every wire message that fulfills or cancels that demand (DispatchNotification → CargoPickup → CargoDelivery → DroneReturn, or DispatchNotification → DemandExpired). Same `RequestId` appears in multiple messages for one demand. `RequestId = { segment_index: u16, segment_generation: u16, sequence: u32 }` — see [`id-generation.md`](id-generation.md).
-- **`wire_seq: u32`** — a per-universe monotonic emission counter on the `EnvelopedMessage` wrapper. Stamped at server-side wire emission, increments by one per `EnvelopedMessage` emitted. **Used for replay rejection only** — not for routing, not for message identity, not for ordering. See §6.
+**No per-message wire sequence.** Earlier iterations stamped each envelope with a per-universe monotonic `wire_seq` for replay rejection. With reliable in-order transport (TCP/QUIC) and one `ServerTick` per simulation tick, `ServerTick.tick` already covers replay-of-bundle and snapshot-stale rejection — see §6 for the cursor design and the bug class a per-message sequence catches but the tick check doesn't (a server-side object-reuse bug obvious in review).
 
-`RequestId` is uniformly present on all 5 message types (CargoPickup and DroneReturn carry it for traceability and uniform pending-request revalidation, even though the action itself isn't keyed off the demand).
+**Mutation-driven cleanup rides `demand_expirations`.** When a station-removal mutation kills or converts an in-flight drone, the network layer emits `DemandExpired` entries (narrow-routed to demanders whose reservations need releasing) into the same `demand_expirations` channel the scheduler uses for age-based expiries. There is no separate cancellation wire channel — the demander segment's `drain_incoming_demand_expirations` handles state cleanup symmetrically on server and client (§6).
 
 ## 5a. Tick math: when wire outputs apply
 
@@ -111,7 +105,7 @@ So a `CargoDelivery` produced by the network at tick N **applies at tick N+1's**
 **Client tick N under server-authoritative drones:**
 
 1. Receive `ServerTick { tick: N, drone_outputs }`.
-2. Apply drone outputs **before** `Universe::run`: iterate the envelope, drop any `EnvelopedMessage` with stale `wire_seq` (§6 wire-seq replay rejection), call `Universe::ingest_*` siblings to push surviving messages into `incoming_*_write`.
+2. Apply drone outputs **before** `Universe::run`: bundle-level replay check drops the whole bundle if `tick <= last_drone_apply_tick` (§6); otherwise iterate each per-kind Vec and push via `Universe::ingest_drone_message` into `incoming_*_write`.
 3. `Universe::run`: scheduler is no-op (client mode), `sync_drone_queues(empty)` is a no-op append, `swap_buffers` runs as normal — the wire-pushed messages move write → read.
 4. End of client's tick N. `incoming_*_read` matches server's `incoming_*_read`.
 5. Client tick N+1 pre-phase drains and applies. State hash matches server's at tick N+1's checksum boundary.
@@ -122,57 +116,54 @@ So a `CargoDelivery` produced by the network at tick N **applies at tick N+1's**
 
 ## 6. Defense in depth at wire ingest
 
-Two cheap client-side validators guard against contract violations the architecture rules out by design but should still be defended against (server emission bugs, wire replay, late-arriving stale events).
+The drone wire path relies on the embedder's transport (TCP/QUIC) to provide reliable in-order delivery and the server's "one `ServerTick` per simulation tick" emission discipline. Given those, **bundle-level tick replay rejection** is the only client-side check needed.
 
-### Wire-seq replay rejection
+### Tick-based replay rejection
 
 ```rust
 // SimState
-pub(crate) last_applied_wire_seq: u32,
+pub(crate) last_drone_apply_tick: Ticks,
 ```
 
-On each `EnvelopedMessage` arriving via `apply_drone_outputs`: drop if `msg.wire_seq <= last_applied_wire_seq`. Otherwise apply and update.
+On each `ServerTick` arriving via `apply_drone_outputs`: drop the entire `DroneSegmentOutputs` bundle if `server_tick <= last_drone_apply_tick`. Otherwise apply each per-kind Vec via `Universe::ingest_drone_message` and advance the cursor.
 
-**Single global counter, single client cursor.** The server stamps `wire_seq` from one universe-scoped monotonic counter at emission time. Strict monotonicity is the only property the cursor relies on — and that's all it needs to do.
+**Single cursor, bundle-level granularity.** One simulation tick produces at most one `ServerTick` for any given client; that tick number is the cursor. No per-message sequence is needed.
 
-**Scope: replay rejection only.** This counter is *not* a message identifier (the existing `RequestId` is the demand identifier), *not* a routing key (`SegmentId` is), *not* a reordering buffer (the embedder's transport must provide in-order delivery). Treating it as anything other than "drop messages whose seq ≤ cursor" introduces design pressure the cursor wasn't built for and breaks under partial-world subscription (where the client sees a sparse subset of the server's emission stream).
+**Scope: replay rejection only.** The cursor is *not* a message identifier (the existing `RequestId` is the demand identifier), *not* a routing key (`SegmentId` is), *not* a reordering buffer (the embedder's transport must provide in-order delivery).
 
-**ABA on segment slots is a separate concern.** A stale message targeting a tombstoned-then-reused (`segment_index`, `generation`) is caught by the routing layer at `Universe::ingest_*` time — when the (index, generation) doesn't match a live segment, ingest returns `false` and the message is dropped without advancing the cursor. The two checks are independent; per-segment cursor bookkeeping would duplicate what the routing layer already does.
+**ABA on segment slots is a separate concern.** A stale message targeting a tombstoned-then-reused (`segment_index`, `generation`) is caught by the routing layer at `Universe::ingest_drone_message` time — when the (index, generation) doesn't match a live segment, ingest returns `false` and the message is dropped without advancing the cursor. The two checks are independent.
 
-**On snapshot rehydrate** the cursor rebuilds from `snapshot.wire_seq` (server's counter at snapshot time). Future wire envelopes must have `seq > snapshot.wire_seq`. Catches stale post-snapshot wire emissions even if they slip through transport ordering.
+**On snapshot rehydrate** the cursor reseeds from `snapshot.current_tick`. Any wire bundle with `tick <= snapshot.current_tick` is rejected — catches stale post-snapshot bundles even if they slip through transport ordering.
 
-**Counter overflow.** `u32` gives 4.3B emissions before wraparound — at sustained 100 messages/tick × 32 TPS, ~15 days. Acceptable for now. If a deployment runs longer than that without snapshot-rehydrate, escalate to `u64` (+4 bytes per envelope message).
+### Mutation-driven cleanup uses the existing `DemandExpired` channel
 
-### Pending-request revalidation
+When a station-removal mutation causes the network to kill or convert in-flight drones, the demander's `pending_requests` reservation must be released. Cleanup emits `(SegmentId, DemandExpired)` entries (narrow-routed to demanders whose reservations are still live) into the same `NetworkOutputs.demand_expirations` channel the scheduler uses for age-based expiries. From there:
 
-Before applying any `RequestId`-carrying wire message, verify the destination station and its pending-request entry are still present. Catches the post-cancel phantom: server cancels a request, but a wire event for the pre-cancel cargo arrives anyway (server bug or transport replay) — the wire-seq cursor misses this case (the wire_seq is fresh, the message *is* a legitimate new emission, the cancel happened later); pending-request revalidation catches it (the pending entry is gone post-cancel).
+- Server-side: `sync_drone_queues` pushes them into the demander's `incoming_demand_expirations` queue. Next-tick `drain_incoming_demand_expirations` clears `pending_requests` and releases the reservation.
+- Client-side: the wire envelope arrives in `DroneSegmentOutputs.demand_expirations`, gets ingested by `Universe::ingest_drone_message`, and follows the same drain path.
 
-```rust
-let drone_state = dest_seg.drone_state();
-if drone_state.station_arrays().station_slots(dest_station.local).is_none() {
-    warn!("destination station tombstoned; dropping wire {kind}");
-    continue;
-}
-if !drone_state.has_pending_request(msg.request_id) {
-    warn!("request_id no longer pending; dropping wire {kind}");
-    continue;
-}
-```
+There is no separate `RequestCancelled` wire channel. The narrow-routing matrix (in `DroneNetwork::cleanup_for_removed_station` doc):
 
-Applies uniformly to all 5 message types since `CargoPickup` and `DroneReturn` carry `request_id` (§5).
+| Case | DemandExpired routed to |
+|---|---|
+| Pre-dispatch demand (demander==removed) | (none — `apply_removal` clears demander pending_requests synchronously) |
+| Owner-removed Outbound flight | demander.segment (cargo will not arrive) |
+| Owner-removed Returning flight | (none — cargo already delivered, reservation already cleared) |
+| Outbound flight converted (from/to removed) | demander.segment (cargo will not arrive) |
+
+For the converted case, the legitimate `DroneReturn` at the new `arrival_tick` still fires — owner accounting stays consistent because no cancellation channel suppresses it. (Earlier iterations had a `RequestCancelled` set keyed by `request_id` that incorrectly dropped this return; the bug was the motivating reason for the narrow-routing rewrite.)
 
 ### Threat / coverage table
 
-| Threat | Wire-seq cursor | Pending revalidation |
+| Threat | Tick cursor | DemandExpired channel |
 |---|---|---|
-| Wire replay (transport / server resends already-delivered) | catches | catches |
-| Server emission bug (re-emits within session) | catches | catches |
-| Cancellation phantom (request cancelled, server's wire shouldn't have fired but did) | misses (seq is fresh) | catches (pending cleared by cancel) |
-| Snapshot+wire duplicate (stale wire arrives after snapshot rehydrate) | catches (cursor reset to snapshot's seq) | catches (local delivery cleared pending) |
-| ABA on segment slot (message targets tombstoned-then-reused index) | n/a — routing layer handles via generation mismatch | n/a — routing layer handles |
+| Bundle replay (transport / server resends already-delivered tick) | catches | n/a |
+| Snapshot+wire duplicate (stale bundle arrives after snapshot rehydrate) | catches (cursor reseeds to snapshot.current_tick) | n/a |
+| Stale demand reservation after station removal (cargo won't arrive) | n/a | catches (drains `pending_requests`) |
+| ABA on segment slot (message targets tombstoned-then-reused index) | n/a | n/a — routing layer handles via generation mismatch |
 | Legitimate late delivery (the request really did happen) | clean | clean |
 
-Two defenses, complementary false-positive profiles. ~15 LOC + 4 bytes universe-wide for the cursor + 4 bytes per envelope message for `wire_seq`.
+What the tick cursor does *not* catch: a server-side bug that emits the same logical content under a fresh tick header (the cursor advances, the bogus content is processed). A per-message wire sequence wouldn't catch this either — both rely on the server's emission being correct. Such bugs surface in review or in the existing per-world checksum (§8).
 
 ## 7. Snapshot policy
 
@@ -189,7 +180,7 @@ Two defenses, complementary false-positive profiles. ~15 LOC + 4 bytes universe-
 
 Enforced by demoting the relevant `pub` fields on `DroneNetwork` to `pub(crate)` (or `pub(in factory_core::drone)`) so factory-client code physically can't reach them. Network-level UI features that need internal state ("total demand on network X", "active flight count across network") become explicit wire emissions in a later phase, out of scope for the per-tick `DroneSegmentOutputs` envelope.
 
-**`wire_seq` cursor on snapshot.** `UniverseSnapshot` includes the server's current `wire_seq` value. Client-mode `from_snapshot` populates `SimState::last_applied_wire_seq` from it. See §6.
+**Replay cursor on snapshot.** `SimState::last_drone_apply_tick` reseeds from `UniverseSnapshot.current_tick` on rehydrate (already part of the snapshot). Future bundles must have `tick > snapshot.current_tick` to apply. See §6.
 
 ## 8. Determinism contract
 
@@ -216,33 +207,35 @@ Network creation, destruction, membership changes (station joins/leaves a networ
 ## Implementation status
 
 Phase 1.5 (drone server-authority) landed across sub-steps 1.5A–1.5H
-(2026-05-08). The implementation now matches the design:
+(2026-05-08); a follow-up correctness pass simplified the wire shape
+and rebuilt the cleanup channel (2026-05-09). The implementation
+matches the design:
 
 - `Universe::is_client_mirror` gates `run_drone_networks_with_pending`
-  off on the client (1.5B). Server runs the scheduler authoritatively.
+  off on the client. Server runs the scheduler authoritatively.
 - `ServerTick.drone_outputs: DroneSegmentOutputs` carries the five
-  per-tick segment-targeted output kinds in `EnvelopedMessage<T>`
-  wrappers (1.5A wire shape, 1.5C server emit, 1.5D legacy wire
-  break — `incoming_drone_flights` / `DroneFlightSchedule` /
-  `apply_incoming_flights` / `incoming_flight_buffer` deleted,
-  `PROTOCOL_VERSION` 4 → 5).
-- `CargoPickup` and `DroneReturn` carry `request_id` (1.5A); five
-  `Universe::ingest_*` siblings handle the wire-applied messages
-  (1.5C).
-- `SimState::last_applied_wire_seq` cursor + per-message
-  wire-seq replay rejection and best-effort pending-request
-  revalidation against the demander segment derived from
-  `RequestId::originating_segment()`) live in
-  `apply_drone_outputs` (1.5E).
-- `Universe::from_snapshot_client` rehydrates the client universe
-  in client-mirror mode; `UniverseSnapshot.wire_seq` carries the
-  server's emission cursor across resync (1.5G). The opacity
-  contract is enforced by removing the public observation API for
-  `DroneNetwork`'s scheduler-internal `flight_arrays` /
-  `supplier_cache` (1.5G); the fields stay private and
-  `pending_demands` / `pending_dispatches` were already
-  module-private.
-- Phase 1 close-out 0A's partial-world rejection guard is removed
-  (1.5H); partial-world subscriptions work end-to-end.
+  per-tick segment-targeted output kinds as `(SegmentId, payload)`
+  tuples. Legacy wire shape (`incoming_drone_flights` /
+  `DroneFlightSchedule`) and the intermediate `EnvelopedMessage<T>` /
+  per-message `wire_seq` are both gone; `PROTOCOL_VERSION = 5`.
+- `CargoPickup` and `DroneReturn` carry `request_id` for log
+  correlation. `Universe::ingest_drone_message<M: DroneIngestMessage>`
+  handles the five wire-applied kinds via a single generic.
+- `SimState::last_drone_apply_tick` cursor + bundle-level
+  `server_tick <= cursor` replay rejection live in
+  `apply_drone_outputs`.
+- Mutation-driven cleanup
+  (`DroneNetwork::cleanup_for_removed_station`) emits narrow-routed
+  `(SegmentId, DemandExpired)` entries into the same
+  `NetworkOutputs.demand_expirations` channel the scheduler uses for
+  age-based expiries — server- and client-side cleanup both flow
+  through `drain_incoming_demand_expirations`.
+- `Universe::from_snapshot_client` rehydrates in client-mirror mode;
+  `last_drone_apply_tick` reseeds from `UniverseSnapshot.current_tick`
+  on rehydrate. Network opacity contract enforced by removing the
+  public `flight_arrays` / `supplier_cache` accessors; internal
+  fields stay private.
+- Phase 1 close-out 0A's partial-world rejection guard is removed;
+  partial-world subscriptions work end-to-end.
 
 Working notes archived at [`.tmp/server-impl/phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md).

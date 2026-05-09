@@ -74,7 +74,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 }
 
 use factory_core::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn, RequestCancelled,
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
 };
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
@@ -130,14 +130,19 @@ pub enum AppliedMappings {
 /// - Periodic universe-state checksum for desync detection.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
-    /// Current simulation tick.
+    /// Current simulation tick. Doubles as the replay-rejection cursor
+    /// for [`Self::drone_outputs`] — the client drops the bundle if
+    /// `tick <= last_drone_apply_tick`. With reliable in-order transport
+    /// (TCP/QUIC) and one `ServerTick` per tick, this is sufficient
+    /// replay protection; no separate per-message sequence is needed
+    /// (see `docs/claude/drone-subsystem.md` §6).
     pub tick: Ticks,
     /// Per-tick segment-targeted drone outputs filtered to the client's
     /// owned segments. Carries the five drone-network output kinds
-    /// (cargo, returns, dispatches, pickups, demand_expirations) wrapped
-    /// in [`EnvelopedMessage`] so each one carries a `(SegmentId,
-    /// wire_seq)` routing/replay-rejection header. See
-    /// `docs/claude/drone-subsystem.md` §5.
+    /// (pickups, cargo, returns, dispatches, demand_expirations) as
+    /// `(SegmentId, payload)` tuples — the routing target sits next to
+    /// the payload and replay rejection runs at the bundle level via
+    /// [`Self::tick`]. See `docs/claude/drone-subsystem.md` §5.
     pub drone_outputs: DroneSegmentOutputs,
     /// Mutations that completed (were applied) at this tick.
     /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
@@ -161,31 +166,6 @@ pub struct ServerTick {
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 
-/// Wire wrapper that pairs a drone-output payload with its routing
-/// `SegmentId` and a per-universe monotonic emission counter `wire_seq`.
-///
-/// `wire_seq` is **only** used for replay rejection at wire ingest
-/// (the wire-seq cursor in `docs/claude/drone-subsystem.md` §6). It is
-/// not a routing key (`SegmentId` is), not a message identifier
-/// (`payload.request_id` is, where present), and not a reordering
-/// buffer hint (the embedder's transport is responsible for in-order
-/// delivery).
-///
-/// Generic over the payload so the same wrapper applies uniformly to
-/// the five drone-output kinds carried by [`DroneSegmentOutputs`].
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq)]
-pub struct EnvelopedMessage<T> {
-    /// Routing target — must be in the receiving client's
-    /// `assigned_segments` for the message to apply.
-    pub segment_id: SegmentId,
-    /// Per-universe monotonic emission counter. Strictly greater than
-    /// the recipient's `last_applied_wire_seq` cursor for the message
-    /// to apply.
-    pub wire_seq: u32,
-    /// The wrapped drone-output payload.
-    pub payload: T,
-}
-
 /// Per-tick segment-targeted drone outputs, filtered server-side per
 /// client to those whose `segment_id` is in the recipient's
 /// `assigned_segments`.
@@ -195,29 +175,32 @@ pub struct EnvelopedMessage<T> {
 /// push to a `Segment.drone_queues` reaches the client owning that
 /// segment via the matching field here.
 ///
-/// See `docs/claude/drone-subsystem.md` §5 for the design contract
-/// and §8 for the determinism invariant the filter must preserve.
+/// Each entry is a `(SegmentId, payload)` tuple: the segment is the
+/// routing target, the payload is the drone-network message. Replay
+/// rejection runs at the bundle level via [`ServerTick::tick`] — see
+/// `docs/claude/drone-subsystem.md` §5 for the design contract and §8
+/// for the determinism invariant the filter must preserve.
+///
+/// Mutation-driven cleanup (e.g. station removal) emits through
+/// `demand_expirations` so the demander's `pending_requests`
+/// reservation is released by the same code path as the scheduler's
+/// age-based expirations — there is no separate cancellation channel
+/// (see §6).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
 pub struct DroneSegmentOutputs {
     /// Cargo-pickup notifications targeting supplier segments.
-    pub pickups: Vec<EnvelopedMessage<CargoPickup>>,
+    pub pickups: Vec<(SegmentId, CargoPickup)>,
     /// Cargo-delivery notifications targeting destination segments.
-    pub cargo: Vec<EnvelopedMessage<CargoDelivery>>,
+    pub cargo: Vec<(SegmentId, CargoDelivery)>,
     /// Drone-return notifications targeting owner segments.
-    pub returns: Vec<EnvelopedMessage<DroneReturn>>,
+    pub returns: Vec<(SegmentId, DroneReturn)>,
     /// Dispatch notifications targeting dispatcher segments.
-    pub dispatches: Vec<EnvelopedMessage<DispatchNotification>>,
+    pub dispatches: Vec<(SegmentId, DispatchNotification)>,
     /// Demand-expired notifications targeting originating-demander
-    /// segments.
-    pub demand_expirations: Vec<EnvelopedMessage<DemandExpired>>,
-    /// Request-cancellation notifications routed to every segment in
-    /// the cancelled request's blast radius (for in-flight cancels:
-    /// `{owner, from, to}`; for pre-dispatch cancels: just the
-    /// demander). The recipient client records each `request_id` in
-    /// `SimState.cancelled_requests` so subsequent wire messages
-    /// carrying the same id are dropped at wire ingest. See
-    /// [`RequestCancelled`] and `docs/claude/drone-subsystem.md` §6.
-    pub cancellations: Vec<EnvelopedMessage<RequestCancelled>>,
+    /// segments. Sourced from both the scheduler's age-based
+    /// `expire_old_demands` and from mutation-driven cleanup
+    /// (`DroneNetwork::cleanup_for_removed_station`).
+    pub demand_expirations: Vec<(SegmentId, DemandExpired)>,
 }
 
 /// Welcome message sent after successful connection.
@@ -451,10 +434,10 @@ mod tests {
         assert!(archived.drone_outputs.cargo.is_empty());
     }
 
-    /// Phase 1.5F — wire round-trip for the `DroneSegmentOutputs`
-    /// envelope. Validates that an enveloped message survives rkyv
-    /// serialize/deserialize byte-for-byte (segment_id, wire_seq,
-    /// payload). Catches schema regressions on the new wire shape.
+    /// Wire round-trip for the `DroneSegmentOutputs` bundle.
+    /// Validates that a `(SegmentId, payload)` tuple survives rkyv
+    /// serialize/deserialize byte-for-byte. Catches schema regressions
+    /// on the wire shape.
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
         use factory_core::drone::messages::CargoDelivery;
@@ -470,11 +453,7 @@ mod tests {
             quantity: 13,
         };
         let outputs = DroneSegmentOutputs {
-            cargo: vec![EnvelopedMessage {
-                segment_id: dest_segment,
-                wire_seq: 12345,
-                payload: cargo,
-            }],
+            cargo: vec![(dest_segment, cargo)],
             ..DroneSegmentOutputs::default()
         };
 
@@ -485,46 +464,13 @@ mod tests {
         assert_eq!(rt.returns.len(), 0);
         assert_eq!(rt.dispatches.len(), 0);
         assert_eq!(rt.demand_expirations.len(), 0);
-        assert_eq!(rt.cancellations.len(), 0);
-        let env = &rt.cargo[0];
-        assert_eq!(env.segment_id, dest_segment);
-        assert_eq!(env.wire_seq, 12345);
-        assert_eq!(env.payload.request_id, RequestId::new(2, 5, 99));
-        assert_eq!(env.payload.dest_station, dest_station);
-        assert_eq!(env.payload.dest_slot, StationSlotId(1));
-        assert_eq!(env.payload.item_type, 42);
-        assert_eq!(env.payload.quantity, 13);
-    }
-
-    /// Wire round-trip for `RequestCancelled`. The cancellation
-    /// channel sits inside `DroneSegmentOutputs` next to the five
-    /// scheduler-output kinds; this validates rkyv schema for the
-    /// new envelope payload type.
-    #[test]
-    fn request_cancelled_rkyv_roundtrip() {
-        use factory_core::drone::messages::RequestCancelled;
-        use factory_types::RequestId;
-
-        let target_segment = SegmentId::new(3, 1);
-        let cancelled = RequestCancelled {
-            request_id: RequestId::new(7, 2, 314),
-        };
-        let outputs = DroneSegmentOutputs {
-            cancellations: vec![EnvelopedMessage {
-                segment_id: target_segment,
-                wire_seq: 999,
-                payload: cancelled,
-            }],
-            ..DroneSegmentOutputs::default()
-        };
-
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
-        let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
-        assert_eq!(rt.cancellations.len(), 1);
-        let env = &rt.cancellations[0];
-        assert_eq!(env.segment_id, target_segment);
-        assert_eq!(env.wire_seq, 999);
-        assert_eq!(env.payload.request_id, RequestId::new(7, 2, 314));
+        let (seg, payload) = &rt.cargo[0];
+        assert_eq!(*seg, dest_segment);
+        assert_eq!(payload.request_id, RequestId::new(2, 5, 99));
+        assert_eq!(payload.dest_station, dest_station);
+        assert_eq!(payload.dest_slot, StationSlotId(1));
+        assert_eq!(payload.item_type, 42);
+        assert_eq!(payload.quantity, 13);
     }
 
     #[test]

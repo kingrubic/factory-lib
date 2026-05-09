@@ -143,7 +143,7 @@ impl ConcurrentNetworkedClient {
     pub fn process(&self, input: ClientInput) -> Vec<ClientOutput> {
         match input {
             ClientInput::ReceiveTick {
-                tick: _, // TODO(netcode): Validate server tick matches expected next tick
+                tick,
                 drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied,
@@ -158,7 +158,7 @@ impl ConcurrentNetworkedClient {
                 let SimSlot { host, sim_state } = &mut *sim;
 
                 // Sim phase (long) — services free for render reads.
-                let mut outputs = handle_tick_sim_phase_inner(host, sim_state, drone_outputs);
+                let mut outputs = handle_tick_sim_phase_inner(host, sim_state, tick, drone_outputs);
 
                 // Sync phase (brief) — services-write window. Nested
                 // scope drops the write guard before the post-sync phase

@@ -96,25 +96,52 @@ pub struct ObservedFlightState {
 }
 
 /// One cancelled flight from
-/// [`FlightArrays::cleanup_for_removed_station`]. Carries both the
-/// `request_id` (for `pending_dispatches` / segment-side
-/// `pending_requests` cleanup) and the blast-radius segment set
-/// (for routing `RequestCancelled` wire envelopes to every segment
-/// that could otherwise receive a stale follow-up event for this
-/// flight).
+/// [`FlightArrays::cleanup_for_removed_station`].
+///
+/// The disposition (which removal branch ran) drives the
+/// network-side decision of which segments need a `DemandExpired`
+/// emission to clear the demander's reservation — see
+/// [`crate::drone::DroneNetwork::cleanup_for_removed_station`].
 #[derive(Debug, Clone, Copy)]
 pub struct FlightCleanupEntry {
     /// The cancelled request.
     pub request_id: RequestId,
-    /// Segment of the drone's owner — the segment that would have
-    /// received the `DroneReturn` for this flight.
-    pub owner_segment: SegmentId,
-    /// Segment of the supplier — the segment that would have
-    /// received the `CargoPickup`.
-    pub from_segment: SegmentId,
-    /// Segment of the destination demander — the segment that would
-    /// have received the `CargoDelivery`.
-    pub to_segment: SegmentId,
+    /// Segment of the destination demander. For Outbound dispositions
+    /// (`OwnerKilledOutbound`, `Converted`) the demander's
+    /// `pending_requests` reservation is still live and the
+    /// network-level cleanup emits a `DemandExpired` to this segment
+    /// to release it. For `OwnerKilledReturning`, the cargo has
+    /// already been delivered and this field is informational only.
+    pub demander_segment: SegmentId,
+    /// Network the cancelled flight belonged to. Carried so the
+    /// `DemandExpired` payload can name its source network.
+    pub network_id: DroneNetworkId,
+    /// Disposition: how the flight was resolved by the cleanup pass.
+    pub disposition: FlightDisposition,
+}
+
+/// How [`FlightArrays::cleanup_for_removed_station`] resolved a
+/// flight that touched the removed station.
+///
+/// * `OwnerKilledOutbound` — owner was the removed station, flight
+///   was Outbound at removal: slot freed; no `DroneReturn` will
+///   fire; the demander's reservation is still live and the network
+///   layer must emit `DemandExpired` to release it.
+/// * `OwnerKilledReturning` — owner was the removed station, flight
+///   was already Returning: cargo was already delivered (the demand
+///   already cleared on the previous tick), slot freed; no further
+///   action needed.
+/// * `Converted` — `from` or `to` matched the removed station while
+///   the flight was Outbound: the flight is converted to Returning
+///   so the drone goes home empty, the cargo never arrives, and the
+///   network layer emits `DemandExpired` to release the demander's
+///   reservation. The legitimate `DroneReturn` at the new
+///   `arrival_tick` still fires for the owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightDisposition {
+    OwnerKilledOutbound,
+    OwnerKilledReturning,
+    Converted,
 }
 
 /// Information about a completed flight.
@@ -432,14 +459,17 @@ impl FlightArrays {
     /// Cleans up flights touching a removed station per the
     /// station-removal contract:
     ///
-    /// * **Owner == removed:** the drone has no home left.
-    ///   `complete_flight` frees the slot; cargo (if Outbound) is
-    ///   silently lost — the supplier already decremented its
-    ///   inventory at dispatch time, so this is a one-sided loss
-    ///   rather than a double-spend. The flight's `request_id` is
-    ///   recorded in the returned `cancelled_request_ids` so the
-    ///   caller can prune `pending_dispatches` (and emit
-    ///   cancellation wire events in a future option-1 channel).
+    /// * **Owner == removed (Outbound):** the drone has no home left.
+    ///   `complete_flight` frees the slot; cargo is silently lost —
+    ///   the supplier already decremented its inventory at dispatch
+    ///   time, so this is a one-sided loss rather than a double-spend.
+    ///   No `DroneReturn` will fire (slot is freed). The demander's
+    ///   reservation is still live; the caller emits `DemandExpired`
+    ///   to release it.
+    /// * **Owner == removed (Returning):** cargo was already
+    ///   delivered (that's how the flight became Returning), so the
+    ///   demander's pending entry is already cleared. Slot freed,
+    ///   no further action needed.
     /// * **State == Outbound and (from == removed or to == removed):**
     ///   the drone is mid-trip but the supplier or destination is
     ///   gone. Convert the flight to `Returning`, set the new
@@ -450,19 +480,15 @@ impl FlightArrays {
     ///   it at pickup, demander never gets it). The owner's
     ///   `available_drones` will increment when `DroneReturn` fires
     ///   at the new arrival_tick, so the in-flight counter stays
-    ///   consistent. Records the `request_id` so the caller can
-    ///   prune `pending_dispatches`.
+    ///   consistent. The caller emits `DemandExpired` to release the
+    ///   demander's reservation since the cargo will not arrive.
     /// * **State == Returning** with from/to matching: no-op. The
     ///   drone is already going home; from/to are vestigial post-
     ///   delivery and the owner is what matters.
     ///
-    /// Returns one [`FlightCleanupEntry`] per flight that ended up
-    /// killed-or-converted, in flight-id order. Each entry carries the
-    /// `request_id` for `pending_dispatches` cleanup *and* the blast-
-    /// radius `{owner, from, to}` segment set so the caller can emit
-    /// `RequestCancelled` envelopes routed to every segment that
-    /// could otherwise receive a stale follow-up wire event for the
-    /// killed/converted flight.
+    /// Returns one [`FlightCleanupEntry`] per killed-or-converted
+    /// flight, in flight-id order, carrying the disposition that
+    /// drives the network-level `DemandExpired` decision.
     pub fn cleanup_for_removed_station(
         &mut self,
         removed: StationRef,
@@ -475,11 +501,15 @@ impl FlightArrays {
             }
             let id = FlightId(i as u32);
             if self.owner_stations[i] == removed {
+                let disposition = match self.states[i] {
+                    DroneFlightState::Outbound => FlightDisposition::OwnerKilledOutbound,
+                    DroneFlightState::Returning => FlightDisposition::OwnerKilledReturning,
+                };
                 cancelled.push(FlightCleanupEntry {
                     request_id: self.request_ids[i],
-                    owner_segment: self.owner_stations[i].segment,
-                    from_segment: self.from_stations[i].segment,
-                    to_segment: self.to_stations[i].segment,
+                    demander_segment: self.to_stations[i].segment,
+                    network_id: self.network_ids[i],
+                    disposition,
                 });
                 self.is_active[i] = false;
                 self.free_slots.push(id);
@@ -490,9 +520,9 @@ impl FlightArrays {
             {
                 cancelled.push(FlightCleanupEntry {
                     request_id: self.request_ids[i],
-                    owner_segment: self.owner_stations[i].segment,
-                    from_segment: self.from_stations[i].segment,
-                    to_segment: self.to_stations[i].segment,
+                    demander_segment: self.to_stations[i].segment,
+                    network_id: self.network_ids[i],
+                    disposition: FlightDisposition::Converted,
                 });
                 self.states[i] = DroneFlightState::Returning;
                 self.arrival_ticks[i] = current_tick.wrapping_add(self.travel_ticks[i]);
@@ -1115,7 +1145,13 @@ mod tests {
 
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].request_id, request_id);
-        assert_eq!(cancelled[0].owner_segment, owner.segment);
+        assert_eq!(
+            cancelled[0].disposition,
+            FlightDisposition::OwnerKilledOutbound
+        );
+        // demander_segment is to_station.segment (which is alive even
+        // when owner is removed); the network layer uses this to route
+        // a `DemandExpired` to the demander.
         assert!(!flights.is_active(id));
         assert_eq!(flights.active_count(), 0);
     }
@@ -1147,7 +1183,7 @@ mod tests {
 
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].request_id, request_id);
-        assert_eq!(cancelled[0].from_segment, supplier.segment);
+        assert_eq!(cancelled[0].disposition, FlightDisposition::Converted);
         assert!(flights.is_active(id));
         assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
         // current_tick (50) + travel_ticks (8) = 58.
@@ -1181,7 +1217,8 @@ mod tests {
 
         assert_eq!(cancelled.len(), 1);
         assert_eq!(cancelled[0].request_id, request_id);
-        assert_eq!(cancelled[0].to_segment, dest.segment);
+        assert_eq!(cancelled[0].demander_segment, dest.segment);
+        assert_eq!(cancelled[0].disposition, FlightDisposition::Converted);
         assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
         assert_eq!(flights.arrival_tick(id), Some(24));
     }

@@ -33,8 +33,49 @@ use tracing::info_span;
 
 use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
+use crate::drone::DroneQueues;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
+
+/// Trait for the five drone-network message kinds that can be ingested
+/// into a segment's `DroneQueues`. Implemented by [`CargoPickup`],
+/// [`CargoDelivery`], [`DroneReturn`], [`DispatchNotification`], and
+/// [`DemandExpired`]. Used by [`Universe::ingest_drone_message`] so a
+/// single generic entry point covers all five kinds.
+pub trait DroneIngestMessage {
+    /// Pushes `self` into the appropriate per-kind queue field.
+    fn push_into(self, queues: &mut DroneQueues);
+}
+
+impl DroneIngestMessage for CargoPickup {
+    fn push_into(self, queues: &mut DroneQueues) {
+        queues.push_pickup(self);
+    }
+}
+
+impl DroneIngestMessage for CargoDelivery {
+    fn push_into(self, queues: &mut DroneQueues) {
+        queues.push_cargo(self);
+    }
+}
+
+impl DroneIngestMessage for DroneReturn {
+    fn push_into(self, queues: &mut DroneQueues) {
+        queues.push_drone_return(self);
+    }
+}
+
+impl DroneIngestMessage for DispatchNotification {
+    fn push_into(self, queues: &mut DroneQueues) {
+        queues.push_dispatch(self);
+    }
+}
+
+impl DroneIngestMessage for DemandExpired {
+    fn push_into(self, queues: &mut DroneQueues) {
+        queues.push_demand_expiration(self);
+    }
+}
 
 /// Error for operations that address entities within segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -416,20 +457,23 @@ pub struct Universe {
     /// `state_hash()` determinism contract.
     pub(super) is_client_mirror: bool,
 
-    /// Per-tick buffer of drone-request cancellations awaiting
-    /// emission on the wire. Populated outside the scheduler — most
+    /// Per-tick buffer of mutation-driven `DemandExpired` entries
+    /// awaiting emission. Populated outside the scheduler — most
     /// commonly by `apply_commit_side_effects` when a station
-    /// removal cleans up the network — and drained at the start of
-    /// [`Universe::run_phase2`] into `NetworkOutputs.cancellations`
-    /// so the wire-emit phase ships them alongside the
-    /// scheduler-produced outputs.
+    /// removal cleans up the network — and drained at the end of
+    /// [`Universe::run_phase2`] into `NetworkOutputs.demand_expirations`
+    /// so the existing per-tick channel ships them alongside the
+    /// scheduler's age-based expiries. The wire-emit phase then
+    /// filters per client and `sync_drone_queues` pushes them into
+    /// the demander's `incoming_demand_expirations` queue, releasing
+    /// the slot reservation symmetrically on server and client.
     ///
     /// Cleared every tick after `run_phase2` consumes it. Not
-    /// snapshotted (no in-flight cancellations across resync — the
-    /// resync's snapshot includes the post-cleanup state and any
-    /// stale wire emission predating the snapshot is rejected by
-    /// the wire-seq cursor).
-    pending_drone_cancellations: Vec<(SegmentId, crate::drone::messages::RequestCancelled)>,
+    /// snapshotted — the snapshot includes the post-cleanup network
+    /// state, and the segment-side `pending_requests` is also
+    /// snapshotted, so resync converges without replaying these
+    /// cleanup-driven expirations.
+    pending_drone_demand_expirations: Vec<(SegmentId, crate::drone::messages::DemandExpired)>,
 }
 
 impl Universe {
@@ -486,7 +530,7 @@ impl Universe {
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
             is_client_mirror,
-            pending_drone_cancellations: Vec::new(),
+            pending_drone_demand_expirations: Vec::new(),
         }
     }
 
@@ -750,102 +794,31 @@ impl Universe {
         self.worlds.iter().map(|(_, w)| w.segments.len()).sum()
     }
 
-    /// Pushes a cargo delivery into the destination segment's drone queue.
+    /// Pushes a drone-network message into the target segment's drone
+    /// queue. Generic over the five message kinds carried by
+    /// `factory_protocol::DroneSegmentOutputs` — pickups, cargo,
+    /// returns, dispatches, and demand expirations.
     ///
-    /// Mirror of the server-side `sync_drone_queues` push that runs after
-    /// `advance_flights` produces a delivery. Used by networked clients to
-    /// ingest the cargo arrival of a flight that originated in a segment they
-    /// don't own — the authoritative flight state lives on the server's
-    /// universe (and on the originating client's universe), but the
-    /// destination side needs the cargo materialized on its local universe at
-    /// the same tick or its segment tick observes a missed delivery.
+    /// Mirrors the server-side `sync_drone_queues` push that runs
+    /// after the scheduler produces output. Used by client-mode
+    /// universes to apply per-tick wire-delivered drone messages
+    /// before the segment's pre-phase drains them. The caller is
+    /// responsible for sequencing this before `Universe::run` (see
+    /// `handle_tick_sim_phase_inner` in `factory-client`).
     ///
-    /// Returns `true` if the segment exists and the cargo was queued; `false`
-    /// otherwise. The caller is responsible for sequencing this before the
-    /// destination segment's tick (typically inside `handle_tick_sim_phase_inner`
-    /// before `Universe::run`).
-    pub fn ingest_incoming_cargo(&self, segment_id: SegmentId, cargo: CargoDelivery) -> bool {
-        let Some(arc) = self.segment_arc(segment_id) else {
-            return false;
-        };
-        let mut seg = arc.lock().expect("segment lock poisoned");
-        seg.drone_state_mut().drone_queues_mut().push_cargo(cargo);
-        true
-    }
-
-    /// Pushes a drone-return notification into the owner segment's drone queue.
-    ///
-    /// Sibling of [`Self::ingest_incoming_cargo`] for the
-    /// `DroneSegmentOutputs.returns` wire envelope kind. Mirrors the
-    /// server-side `sync_drone_queues` push that runs after
-    /// `advance_flights` produces a return. Returns `false` if the
-    /// segment doesn't exist (orphan / tombstoned-then-reused index)
-    /// — caller drops the message without advancing the wire-seq
-    /// cursor (cursor / routing-layer separation in
-    /// `docs/claude/drone-subsystem.md` §6).
-    pub fn ingest_incoming_return(&self, segment_id: SegmentId, ret: DroneReturn) -> bool {
-        let Some(arc) = self.segment_arc(segment_id) else {
-            return false;
-        };
-        let mut seg = arc.lock().expect("segment lock poisoned");
-        seg.drone_state_mut()
-            .drone_queues_mut()
-            .push_drone_return(ret);
-        true
-    }
-
-    /// Pushes a dispatch notification into the dispatcher segment's drone queue.
-    ///
-    /// Sibling of [`Self::ingest_incoming_cargo`] for the
-    /// `DroneSegmentOutputs.dispatches` wire envelope kind. Returns
-    /// `false` if the segment doesn't exist.
-    pub fn ingest_incoming_dispatch(
+    /// Returns `true` if the segment exists and the message was
+    /// queued; `false` if the segment doesn't exist (orphan /
+    /// tombstoned-then-reused index — the routing layer caught it).
+    pub fn ingest_drone_message<M: DroneIngestMessage>(
         &self,
         segment_id: SegmentId,
-        dispatch: DispatchNotification,
+        message: M,
     ) -> bool {
         let Some(arc) = self.segment_arc(segment_id) else {
             return false;
         };
         let mut seg = arc.lock().expect("segment lock poisoned");
-        seg.drone_state_mut()
-            .drone_queues_mut()
-            .push_dispatch(dispatch);
-        true
-    }
-
-    /// Pushes a cargo-pickup notification into the supplier segment's drone queue.
-    ///
-    /// Sibling of [`Self::ingest_incoming_cargo`] for the
-    /// `DroneSegmentOutputs.pickups` wire envelope kind. Returns
-    /// `false` if the segment doesn't exist.
-    pub fn ingest_incoming_pickup(&self, segment_id: SegmentId, pickup: CargoPickup) -> bool {
-        let Some(arc) = self.segment_arc(segment_id) else {
-            return false;
-        };
-        let mut seg = arc.lock().expect("segment lock poisoned");
-        seg.drone_state_mut().drone_queues_mut().push_pickup(pickup);
-        true
-    }
-
-    /// Pushes a demand-expiration notification into the originating
-    /// demander segment's drone queue.
-    ///
-    /// Sibling of [`Self::ingest_incoming_cargo`] for the
-    /// `DroneSegmentOutputs.demand_expirations` wire envelope kind.
-    /// Returns `false` if the segment doesn't exist.
-    pub fn ingest_incoming_demand_expiration(
-        &self,
-        segment_id: SegmentId,
-        expired: DemandExpired,
-    ) -> bool {
-        let Some(arc) = self.segment_arc(segment_id) else {
-            return false;
-        };
-        let mut seg = arc.lock().expect("segment lock poisoned");
-        seg.drone_state_mut()
-            .drone_queues_mut()
-            .push_demand_expiration(expired);
+        message.push_into(seg.drone_state_mut().drone_queues_mut());
         true
     }
 
@@ -1517,11 +1490,16 @@ impl Universe {
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]
     /// for the contract.
     ///
-    /// Stamps the cleanup's blast-radius cancellation envelopes onto
-    /// [`Self::pending_drone_cancellations`] so the next
-    /// `run_phase2` ships them in `NetworkOutputs.cancellations`,
-    /// where the wire-emit phase picks them up as
-    /// `DroneSegmentOutputs.cancellations`.
+    /// Stamps the cleanup's `(SegmentId, DemandExpired)` entries onto
+    /// [`Self::pending_drone_demand_expirations`] so the next
+    /// `run_phase2` merges them into `NetworkOutputs.demand_expirations`
+    /// alongside the scheduler's age-based expiries. From there
+    /// `sync_drone_queues` pushes each into the demander's queue
+    /// server-side and the wire-emit phase ships per-client copies for
+    /// the client's symmetric cleanup. The demander's
+    /// `drain_incoming_demand_expirations` releases the slot
+    /// reservation on both sides — same code path used by the
+    /// scheduler's age-based path.
     ///
     /// Silently no-ops if `network_id` is unknown (the station's
     /// network was removed in the same mutation, or the id is stale).
@@ -1533,11 +1511,12 @@ impl Universe {
         let Some(arc) = self.drone_networks.get(network_id) else {
             return;
         };
-        let cancellations = {
+        let demand_expirations = {
             let mut net = arc.lock().expect("drone network lock poisoned");
             net.cleanup_for_removed_station(removed, self.current_tick)
         };
-        self.pending_drone_cancellations.extend(cancellations);
+        self.pending_drone_demand_expirations
+            .extend(demand_expirations);
     }
 
     // === Transport Cost Configuration ===
@@ -2029,15 +2008,22 @@ impl Universe {
         // universe-scoped drone networks; it captures the
         // (StationRef, DroneNetworkId) pair before tombstoning so we
         // can dispatch each one here. See
-        // `crates/factory-core/src/drone/network.rs` for the
-        // cleanup contract — owner-removed flights are killed,
-        // pulling/pushing flights are converted to Returning,
-        // pending demands / dispatches / supplier-cache entries
-        // referencing the station are dropped. Returned cancellations
-        // are accumulated on `Universe::pending_drone_cancellations`
-        // for the wire-emit phase to ship.
+        // `crates/factory-core/src/drone/network.rs` for the cleanup
+        // contract — owner-removed flights are killed, pulling/pushing
+        // flights are converted to Returning, pending demands /
+        // dispatches / supplier-cache entries referencing the station
+        // are dropped. The cleanup also emits per-flight
+        // `(SegmentId, DemandExpired)` entries (narrow-routed to
+        // demanders whose reservations need releasing); those land on
+        // `Universe::pending_drone_demand_expirations` for `run_phase2`
+        // to merge into `NetworkOutputs.demand_expirations`.
+        //
         // Clone the small Vec so the loop isn't holding an immutable
-        // borrow of `commit_result` while calling into `&mut self`.
+        // borrow of `commit_result` while calling into `&mut self`. The
+        // Vec is empty in the typical no-stations-removed case and
+        // bounded by the count of stations a single mutation batch can
+        // tombstone, so the alloc is negligible vs the scheduling work
+        // it gates.
         let drone_station_removals = commit_result.drone_station_removals.clone();
         for (removed, network_id) in drone_station_removals {
             self.cleanup_drone_network_for_removed_station(network_id, removed);
@@ -2247,16 +2233,11 @@ impl Universe {
         // =====================================================================
         // PHASE 3: Sync Barrier
         // =====================================================================
-        // Clone before passing into `sync_drone_queues` (which consumes
-        // by value) so server-mode embedders can capture the same
-        // outputs for per-client wire fan-out. The struct is small —
-        // five `Vec<(SegmentId, Copy)>` fields plus three diagnostic
-        // pending-input Vecs — and only the server-mode path will
-        // actually carry sizable data here. In client mode the
-        // segment-targeted output Vecs are empty (the scheduler is
-        // gated off in `run_phase2`), so the clone is near-free.
-        let returned = outputs.clone();
-        self.sync_drone_queues(outputs);
+        // `sync_drone_queues` borrows `outputs` (Copy element types let
+        // it iterate without consuming), so server-mode embedders can
+        // also use the returned struct for per-client wire fan-out
+        // without an extra clone.
+        self.sync_drone_queues(&outputs);
 
         self.current_tick = self.current_tick.wrapping_add(1);
 
@@ -2271,7 +2252,7 @@ impl Universe {
         // wake_and_collect_power_changes (Phase 1). Fluid satisfaction
         // changes are handled within segment execution.
 
-        returned
+        outputs
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -2514,23 +2495,24 @@ impl Universe {
             .into_inner()
             .expect("drone worker must have produced output");
 
-        // Drain any non-scheduler-sourced cancellations buffered
+        // Drain any mutation-driven `DemandExpired` entries buffered
         // since the previous tick (today: station-removal cleanup
         // populates these via `cleanup_drone_network_for_removed_station`).
-        // The wire-emit phase will stamp them onto
-        // `DroneSegmentOutputs.cancellations` alongside the
-        // scheduler outputs above. Drained unconditionally — both
-        // server-mode and client-mirror universes accumulate
-        // cancellations during mutation apply, but only the server
-        // ships them on the wire (client_mirror's
-        // `factory-server::execute_tick_impl` doesn't run; the
-        // client's local cancellations from its own mutation apply
-        // are dropped on the floor here, which is fine — the wire
-        // envelope from the server carries the authoritative
-        // cancellation set).
+        // Merged into the existing `demand_expirations` channel so
+        // `sync_drone_queues` pushes them into demanders' queues
+        // server-side AND the wire-emit phase ships per-client copies
+        // for the client's symmetric cleanup. Drained unconditionally
+        // — both server-mode and client-mirror universes accumulate
+        // entries during mutation apply, but only the server ships
+        // them on the wire (the client's local entries from its own
+        // mutation apply are correct cleanup signals; they reach the
+        // segment via `sync_drone_queues` and the corresponding wire
+        // entry from the server is then a redundant re-cleanup that
+        // `drain_incoming_demand_expirations` no-ops on the
+        // already-cleared `pending_request`).
         outputs
-            .cancellations
-            .extend(std::mem::take(&mut self.pending_drone_cancellations));
+            .demand_expirations
+            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
 
         outputs
     }
@@ -2619,14 +2601,6 @@ impl Universe {
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             next_segment: self.next_segment,
             drone_network_generations: self.drone_network_generations.clone(),
-            // Universe doesn't own the wire-seq counter (it's on
-            // `ServerSubsystem`). Server-side ship code overrides
-            // this before transmission. Always-zero here keeps
-            // `Universe::state_hash`'s rkyv-bytes hash independent
-            // of the counter, so server and client produce identical
-            // hashes for byte-identical universes regardless of
-            // counter divergence.
-            wire_seq: 0,
         }
     }
 
@@ -2778,7 +2752,7 @@ impl Universe {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror,
-            pending_drone_cancellations: Vec::new(),
+            pending_drone_demand_expirations: Vec::new(),
         }
     }
 

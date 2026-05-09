@@ -1385,3 +1385,254 @@ fn client_universe_run_is_no_op_for_drone_networks() {
         "Universe::new_sequential() must default to server mode"
     );
 }
+
+// =========================================================================
+// Regression tests for the C1 (tick replay) + C2/C3 (cleanup → DemandExpired)
+// + per-client filter behavior.
+// =========================================================================
+
+/// Sets up a single-segment server-mode universe with a supplier and
+/// a demander station on a shared drone network. Returns the universe,
+/// segment id, and the two `StationRef`s.
+///
+/// Used by the supplier-removal regression tests below. The two stations
+/// share one segment so the safety-net trigger (`DEMAND_REQUEST_TIMEOUT`
+/// in `generate_demand_requests` on the demander segment) fires inside
+/// the same Universe::run loop the cleanup runs in.
+fn setup_supplier_demander() -> (
+    Universe,
+    SegmentId,
+    factory_types::StationRef,
+    factory_types::StationRef,
+) {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let power_node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    let power_network_id = universe.network_for_node(power_node).unwrap();
+    let gen_id = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(10000);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_generator(gen_id, power_node)
+        .unwrap();
+
+    let _drone_net = universe.add_drone_network();
+
+    let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
+    let segment = universe.add_segment(world, segment).unwrap();
+
+    let supplier_config = StationConfig::new(
+        vec![StationSlotConfig::supply(1, 100, false)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(2)
+    .with_energy_buffer_capacity(1000);
+    let supplier_ref = {
+        let seg_arc = universe.segment(segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_station(StationSpec {
+            config: supplier_config,
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id.local),
+        });
+        let result = mutation.commit_default().unwrap();
+        let local = result.station(pending).unwrap();
+        factory_types::StationRef {
+            segment: SegmentId::new(0, 0),
+            local,
+        }
+    };
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        supplier_ref,
+        StationSlotId(0),
+        50,
+    );
+
+    let demander_config = StationConfig::new(
+        vec![StationSlotConfig::demand(1, 100)],
+        SlotLimitConfigId(0),
+    )
+    .with_drones(1)
+    .with_energy_buffer_capacity(1000);
+    let demander_ref = {
+        let seg_arc = universe.segment(segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        let pending = mutation.add_station(StationSpec {
+            config: demander_config,
+            coordinates: GlobalPosition::at_origin(30, 40),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id.local),
+        });
+        let result = mutation.commit_default().unwrap();
+        let local = result.station(pending).unwrap();
+        factory_types::StationRef {
+            segment: SegmentId::new(0, 0),
+            local,
+        }
+    };
+
+    (universe, segment, supplier_ref, demander_ref)
+}
+
+/// C3 regression — supplier-removal mid-flight must release the
+/// demander's reservation via the `DemandExpired` channel so the
+/// safety-net `debug_assert!(false)` in
+/// `generate_demand_requests`'s `DEMAND_REQUEST_TIMEOUT` sweep
+/// never trips.
+///
+/// Pre-fix: the cleanup emitted a `RequestCancelled` envelope (or
+/// nothing at the segment side); the demander's `pending_requests`
+/// stayed live until the 200-tick safety-net hit, panicking under
+/// `--features sanity-check`.
+///
+/// Post-fix: cleanup emits `DemandExpired` to the demander.segment.
+/// `sync_drone_queues` pushes it into the demander's
+/// `incoming_demand_expirations` queue, and
+/// `drain_incoming_demand_expirations` clears the reservation
+/// before the safety-net threshold.
+#[test]
+fn supplier_removal_releases_demander_reservation_no_panic() {
+    let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();
+
+    // Run enough ticks to dispatch a flight from supplier to demander
+    // (capacity broadcast + scheduling + dispatch). The flight needs
+    // travel_ticks to complete, but we only care that a pending_request
+    // exists on the demander side for the supplier to be in-flight to.
+    for _ in 0..30 {
+        let _ = universe.run();
+    }
+
+    // Confirm the demander has a pending_request — if not, the test
+    // setup didn't trigger a dispatch and the rest is meaningless.
+    let pending_count_before = {
+        let arc = universe.segment(segment).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state().pending_requests().len()
+    };
+    assert!(
+        pending_count_before > 0,
+        "test setup should produce a pending request on the demander side; got 0",
+    );
+
+    // Remove the supplier mid-flight via Universe::commit_segment_batch
+    // — which runs `apply_commit_side_effects` AFTER the segment commit
+    // and dispatches `cleanup_drone_network_for_removed_station` for
+    // the tombstoned station. The segment-only `begin_mutation` /
+    // `commit_default` path skips side-effects, so without this the
+    // network cleanup never runs and the bug doesn't reproduce.
+    let mut batch = factory_core::world::SegmentMutationBatch::new();
+    batch.remove_station(supplier_ref.local);
+    universe
+        .commit_segment_batch(segment, batch)
+        .expect("segment must exist")
+        .expect("commit must succeed");
+    let _ = universe.run();
+
+    // Run well past DEMAND_REQUEST_TIMEOUT (200 ticks) to confirm
+    // the safety-net `debug_assert!(false)` doesn't trip.
+    for _ in 0..250 {
+        let _ = universe.run();
+    }
+
+    // Demander's `pending_requests` should be drained — either by the
+    // cleanup-emitted DemandExpired (the design) or by some legitimate
+    // delivery path. Either way, no entry older than DEMAND_REQUEST_TIMEOUT
+    // should remain.
+    let pending_count_after = {
+        let arc = universe.segment(segment).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state().pending_requests().len()
+    };
+    assert_eq!(
+        pending_count_after, 0,
+        "demander's pending_requests should be cleared after supplier removal",
+    );
+
+    // Demander station must still be alive (we didn't remove it).
+    let arc = universe.segment(segment).unwrap();
+    let seg = arc.lock().unwrap();
+    assert!(
+        seg.drone_state()
+            .station_arrays()
+            .station_slots(demander_ref.local)
+            .is_some(),
+        "demander station must remain alive after supplier removal",
+    );
+}
+
+/// C2 regression — owner-survives, mid-Outbound from-removed flights
+/// convert to Returning and the legitimate `DroneReturn` decrements
+/// the owner's `in_flight` counter. Pre-fix, a `RequestCancelled`
+/// envelope routed to the owner segment caused the client to drop
+/// the matching `DroneReturn`, leaking the in-flight count. With
+/// the cancellation channel removed, the return is processed
+/// normally on both server and client.
+///
+/// Server-only test (single Universe). The C2 bug was server-and-client
+/// divergence; with no cancellation set the return path is just
+/// "scheduler emits DroneReturn → drain_drone_returns runs", which
+/// decrements `in_flight_*_drones`.
+#[test]
+fn supplier_removal_drone_return_decrements_owner_in_flight() {
+    let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();
+
+    // Get to a state where a flight is in progress.
+    for _ in 0..30 {
+        let _ = universe.run();
+    }
+
+    // Snapshot the demander's drone counts BEFORE removal. The
+    // demander is the owner in the PULL setup (demander has 1 drone,
+    // supplier has 2 drones; demander dispatches via PULL).
+    let in_flight_before = {
+        let arc = universe.segment(segment).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state()
+            .station_arrays()
+            .in_flight_drones_for_mode(demander_ref.local, factory_types::TransportMode::Local)
+    };
+    assert!(
+        in_flight_before > 0,
+        "demander (owner under PULL) should have at least one drone in flight; got {in_flight_before}",
+    );
+
+    // Remove the supplier — converts the in-flight Outbound to
+    // Returning at current_tick + travel_ticks.
+    {
+        let seg_arc = universe.segment(segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let mut mutation = seg.begin_mutation();
+        mutation.remove_station(supplier_ref.local);
+        mutation.commit_default().unwrap();
+    }
+
+    // Run enough ticks for the converted-Returning flight to arrive
+    // at the owner. travel_ticks for distance 50 is ~35; give plenty
+    // of headroom.
+    for _ in 0..120 {
+        let _ = universe.run();
+    }
+
+    let in_flight_after = {
+        let arc = universe.segment(segment).unwrap();
+        let seg = arc.lock().unwrap();
+        seg.drone_state()
+            .station_arrays()
+            .in_flight_drones_for_mode(demander_ref.local, factory_types::TransportMode::Local)
+    };
+    assert_eq!(
+        in_flight_after, 0,
+        "owner's in_flight count must decrement when the converted Returning flight arrives \
+         (pre-fix: a RequestCancelled set dropped the DroneReturn, leaking this counter)",
+    );
+}

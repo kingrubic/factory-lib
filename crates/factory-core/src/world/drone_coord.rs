@@ -7,7 +7,7 @@ use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn, RequestCancelled,
+    DispatchNotification, DroneReturn,
 };
 use crate::drone::network::DemandExpiredBatch;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
@@ -41,6 +41,11 @@ pub(super) struct CollectedPending {
 /// returns empty; the segment-side pre-phase still drains incoming
 /// queues and the post-phase still produces outgoing capacity /
 /// demand requests.
+///
+/// Mutation-driven cleanup (e.g. station removal) populates
+/// `demand_expirations` via `Universe::pending_drone_demand_expirations`
+/// — drained at the end of `run_phase2` so the wire-emit phase ships
+/// them alongside the scheduler-produced expirations.
 #[derive(Default, Clone)]
 pub struct NetworkOutputs {
     /// Pending capacity updates collected from segments (for network processing).
@@ -58,16 +63,10 @@ pub struct NetworkOutputs {
     /// Dispatch notifications from networks to route to dispatcher segments.
     pub dispatches: Vec<(SegmentId, DispatchNotification)>,
     /// Demand expirations from networks to route to originating segments.
+    /// Sourced from both the scheduler's age-based `expire_old_demands`
+    /// and from mutation-driven cleanup (e.g. station removal — see
+    /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]).
     pub demand_expirations: DemandExpiredBatch,
-    /// Request-cancellation notifications routed to every segment in
-    /// each cancelled request's blast radius. Sourced today from
-    /// station-removal cleanup
-    /// (`DroneNetwork::cleanup_for_removed_station`); future
-    /// explicit-cancel and network-removal paths emit through here
-    /// too. Drained by `Universe::run_phase2` from a Universe-level
-    /// pending-cancellations buffer so the wire-emit phase ships
-    /// them alongside the scheduler-produced outputs.
-    pub cancellations: Vec<(SegmentId, RequestCancelled)>,
 }
 
 impl Universe {
@@ -194,38 +193,42 @@ impl Universe {
     ///    per segment.
     /// 2. Collect capacity broadcasts, distribute to caches, and swap buffers
     ///    in one lock per segment.
-    pub(super) fn sync_drone_queues(&self, outputs: NetworkOutputs) {
+    ///
+    /// Borrows `outputs` so the caller can keep ownership for downstream
+    /// per-client wire fan-out — the per-kind elements are all `Copy`,
+    /// so we iterate without consuming.
+    pub(super) fn sync_drone_queues(&self, outputs: &NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
         // Bucket all routed messages by destination segment so we take each
         // segment's lock exactly once during the push phase.
         let mut per_segment: std::collections::BTreeMap<SegmentId, SegmentInbox> =
             std::collections::BTreeMap::new();
-        for (segment_id, pickup) in outputs.pickups {
+        for &(segment_id, pickup) in &outputs.pickups {
             per_segment
                 .entry(segment_id)
                 .or_default()
                 .pickups
                 .push(pickup);
         }
-        for (segment_id, cargo) in outputs.cargo {
+        for &(segment_id, cargo) in &outputs.cargo {
             per_segment.entry(segment_id).or_default().cargo.push(cargo);
         }
-        for (segment_id, drone_return) in outputs.returns {
+        for &(segment_id, drone_return) in &outputs.returns {
             per_segment
                 .entry(segment_id)
                 .or_default()
                 .returns
                 .push(drone_return);
         }
-        for (segment_id, dispatch) in outputs.dispatches {
+        for &(segment_id, dispatch) in &outputs.dispatches {
             per_segment
                 .entry(segment_id)
                 .or_default()
                 .dispatches
                 .push(dispatch);
         }
-        for (segment_id, expired) in outputs.demand_expirations {
+        for &(segment_id, expired) in &outputs.demand_expirations {
             per_segment
                 .entry(segment_id)
                 .or_default()
