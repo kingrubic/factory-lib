@@ -1376,27 +1376,27 @@ pub fn handle_tick_sim_phase_inner(
 
 /// Iterates the five per-tick drone-output Vecs in `drone_outputs` and
 /// dispatches each `EnvelopedMessage` to the matching `Universe::ingest_*`
-/// sibling, with two layers of defense (`docs/claude/drone-subsystem.md`
+/// sibling, with two layers of validation (`docs/claude/drone-subsystem.md`
 /// §6):
 ///
-/// * **Defense-1 (`wire_seq` cursor):** drop messages whose
+/// * **Wire-seq replay rejection:** drop messages whose
 ///   `wire_seq <= sim_state.last_applied_wire_seq`. Catches replays
 ///   and post-snapshot stale emissions. The cursor advances on
-///   every message that survives both defenses (and on defense-2
-///   drops too — defense-2 is a "this message has been processed,
-///   final disposition: drop" outcome).
-/// * **Defense-2 (pending-request revalidation):** for each message,
-///   look up the originating demander segment via
+///   every message that survives both checks (and on
+///   pending-request-revalidation drops too — those are a "this
+///   message has been processed, final disposition: drop" outcome).
+/// * **Pending-request revalidation:** for each message, look up
+///   the originating demander segment via
 ///   `request_id.originating_segment()` and verify
 ///   `SegmentDroneState::has_pending_request` is still `true`. A
 ///   cleared pending entry signals a server-side cancellation that
 ///   the wire event slipped past — drop the message. Best-effort
 ///   under partial-world subscriptions: if the demander segment is
 ///   not local, the check is skipped (the cancellation phantom
-///   slips through, defense-1 still runs). Per-segment routing
-///   ABA (tombstoned-then-reused index) is handled at
+///   slips through, the wire-seq cursor still runs). Per-segment
+///   routing ABA (tombstoned-then-reused index) is handled at
 ///   `Universe::ingest_*` via the generation field — separate
-///   layer, no overlap with defense-2 (§6.1).
+///   layer, no overlap with the pending revalidation check.
 fn apply_drone_outputs(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
@@ -1434,7 +1434,7 @@ fn apply_drone_outputs(
                 if !universe.$ingest(env.segment_id, env.payload) {
                     // Routing-layer drop: segment doesn't exist (orphan /
                     // tombstoned-then-reused). Cursor stays put — the
-                    // routing layer caught it, not defense-1.
+                    // routing layer caught it, not the wire-seq cursor.
                     warn!(
                         "Dropping drone {} for non-local segment {:?} (wire_seq={})",
                         $kind_str, env.segment_id, env.wire_seq
@@ -1478,15 +1478,15 @@ fn apply_drone_outputs(
     );
 }
 
-/// Defense-2 helper: look up the originating demander segment from
-/// `request_id` and verify a matching pending-request entry is still
-/// present. Returns `true` if the message should be applied; `false`
-/// if it must be dropped.
+/// Pending-request revalidation: look up the originating demander
+/// segment from `request_id` and verify a matching pending-request
+/// entry is still present. Returns `true` if the message should be
+/// applied; `false` if it must be dropped.
 ///
 /// Three outcomes:
 /// * Demander segment not in local universe → return `true`
-///   (best-effort: defense-2 cannot run for non-local demanders;
-///   defense-1 still active).
+///   (best-effort: revalidation cannot run for non-local demanders;
+///   the wire-seq cursor still applies).
 /// * Demander segment present and has matching pending entry → `true`.
 /// * Demander segment present but pending entry missing → `false`
 ///   (cancellation phantom; drop).

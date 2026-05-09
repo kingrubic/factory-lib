@@ -565,8 +565,8 @@ pub struct ServerSubsystem {
     /// [`factory_protocol::EnvelopedMessage::wire_seq`]. Allocated by
     /// [`Self::next_wire_seq`] when the server stamps a drone-output
     /// envelope. Strictly monotonic; clients use `last_applied_wire_seq`
-    /// to drop messages whose seq is `<=` the cursor (defense-1 in
-    /// `docs/claude/drone-subsystem.md` §6).
+    /// to drop messages whose seq is `<=` the cursor (the wire-seq
+    /// replay-rejection check in `docs/claude/drone-subsystem.md` §6).
     ///
     /// Starts at `0`; the first emission stamps `1`. The cursor is
     /// initialised to `0` on the client so `wire_seq <= cursor` rejects
@@ -574,8 +574,8 @@ pub struct ServerSubsystem {
     ///
     /// `u32` gives ~4.3B emissions before wraparound — at sustained
     /// 100 messages/tick × 32 TPS, ~15 days of session lifetime.
-    /// Persisted via the universe snapshot (1.5G) so the cursor
-    /// survives resync.
+    /// Persisted via the universe snapshot so the cursor survives
+    /// resync.
     next_wire_seq: u32,
 }
 
@@ -850,10 +850,6 @@ impl ServerSubsystem {
     /// panics on `u32` overflow (~4.3B emissions per session is well
     /// above any realistic workload — see the field doc on
     /// [`Self::next_wire_seq`]).
-    ///
-    /// Phase 1.5A wires the allocator; Phase 1.5C wires the call sites
-    /// inside `execute_tick_impl` that stamp each emitted envelope.
-    #[allow(dead_code)] // call sites land in Phase 1.5C
     pub(crate) fn next_wire_seq(&mut self) -> u32 {
         let seq = self
             .next_wire_seq
@@ -1647,10 +1643,11 @@ fn build_snapshot_and_pending_mutations(
     let mut snapshot = universe.snapshot();
     // Stamp the server's current emission cursor so the client can
     // seed `SimState::last_applied_wire_seq` and reject any wire
-    // envelope emitted before the snapshot was taken (defense-1 §7
-    // post-snapshot stale catch). `Universe::snapshot()` always
-    // emits 0 here so its rkyv bytes stay deterministic across the
-    // server / client divide; the override happens here at ship time.
+    // envelope emitted before the snapshot was taken (the
+    // post-snapshot stale catch in §7 of the wire-seq cursor
+    // contract). `Universe::snapshot()` always emits 0 here so its
+    // rkyv bytes stay deterministic across the server / client
+    // divide; the override happens here at ship time.
     snapshot.wire_seq = server.wire_seq_cursor();
     let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
@@ -2390,7 +2387,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // single tick the ordering is incidental — the recipient applies
     // each kind into its own queue and the cursor only enforces
     // strict monotonicity, not any cross-kind ordering invariant
-    // (§6.1, defense-1 scope).
+    // (the wire-seq cursor's only contract; see §6).
     let stamped_pickups: Vec<EnvelopedMessage<_>> = network_outputs
         .pickups
         .into_iter()
@@ -2834,8 +2831,8 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 /// `assigned_segments.contains(...)` is a linear scan; the slice is
 /// small per client. The five Vecs are filtered in lockstep so the recipient's
 /// `wire_seq` cursor advances strictly within its received subset
-/// (defense-1 on the client side; `docs/claude/drone-subsystem.md`
-/// §6).
+/// (the client-side replay-rejection contract;
+/// `docs/claude/drone-subsystem.md` §6).
 fn filter_drone_outputs_for_client(
     assigned_segments: &[SegmentId],
     pickups: &[EnvelopedMessage<factory_core::drone::messages::CargoPickup>],

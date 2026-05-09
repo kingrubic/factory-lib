@@ -101,8 +101,8 @@ pub struct CompletedFlight {
     pub flight_id: FlightId,
     /// Request that initiated this flight. Surfaced so the
     /// `DroneReturn` constructed in `advance_flights` carries the
-    /// demand identifier for wire-ingest revalidation (defense-2,
-    /// `docs/claude/drone-subsystem.md` §6).
+    /// demand identifier for wire-ingest pending-request
+    /// revalidation (`docs/claude/drone-subsystem.md` §6).
     pub request_id: RequestId,
     /// Station that owns the drone.
     pub owner_station: StationRef,

@@ -765,7 +765,7 @@ impl Universe {
     /// `advance_flights` produces a return. Returns `false` if the
     /// segment doesn't exist (orphan / tombstoned-then-reused index)
     /// — caller drops the message without advancing the wire-seq
-    /// cursor (defense-1 / routing-layer separation in
+    /// cursor (cursor / routing-layer separation in
     /// `docs/claude/drone-subsystem.md` §6).
     pub fn ingest_incoming_return(&self, segment_id: SegmentId, ret: DroneReturn) -> bool {
         let Some(arc) = self.segment_arc(segment_id) else {

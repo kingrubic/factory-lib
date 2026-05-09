@@ -164,11 +164,12 @@ pub struct ServerTick {
 /// Wire wrapper that pairs a drone-output payload with its routing
 /// `SegmentId` and a per-universe monotonic emission counter `wire_seq`.
 ///
-/// `wire_seq` is **only** used for old-message rejection at wire ingest
-/// (defense-1). It is not a routing key (`SegmentId` is), not a message
-/// identifier (`payload.request_id` is, where present), and not a
-/// reordering buffer hint (the embedder's transport is responsible for
-/// in-order delivery). See `docs/claude/drone-subsystem.md` §6.
+/// `wire_seq` is **only** used for replay rejection at wire ingest
+/// (the wire-seq cursor in `docs/claude/drone-subsystem.md` §6). It is
+/// not a routing key (`SegmentId` is), not a message identifier
+/// (`payload.request_id` is, where present), and not a reordering
+/// buffer hint (the embedder's transport is responsible for in-order
+/// delivery).
 ///
 /// Generic over the payload so the same wrapper applies uniformly to
 /// the five drone-output kinds carried by [`DroneSegmentOutputs`].

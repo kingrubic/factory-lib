@@ -2399,7 +2399,8 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 // field and the buffer/drain logic; equivalent coverage against the new
 // `ServerTick.drone_outputs` envelope lands in Phase 1.5F.
 
-/// Phase 1.5F — `wire_replay_dropped_by_per_segment_seq` (defense-1).
+/// `wire_replay_dropped_by_per_segment_seq` — exercises the wire-seq
+/// replay-rejection cursor.
 ///
 /// A client that has already advanced its `last_applied_wire_seq`
 /// cursor to N must drop any envelope whose `wire_seq <= N`. We
@@ -2450,9 +2451,9 @@ fn wire_replay_dropped_by_per_segment_seq() {
     let dest_station = StationRef::new(dest_seg_id, StationId(0));
 
     // Mint a request_id rooted at a phantom non-local segment so
-    // defense-2 (pending-request revalidation) sees a non-local
-    // demander and best-effort skips. That isolates defense-1
-    // (the wire_seq cursor) as the only validator under test.
+    // pending-request revalidation sees a non-local demander and
+    // best-effort skips. That isolates the wire-seq cursor as the
+    // only validator under test.
     let phantom_demander = SegmentId::new(99, 0);
     let request_id = RequestId::from_segment(phantom_demander, 1);
 
@@ -2538,6 +2539,6 @@ fn wire_replay_dropped_by_per_segment_seq() {
     };
     assert_eq!(
         item_count_after_replay, item_count_after_first,
-        "replayed envelope must be dropped by defense-1; slot count must not increase",
+        "replayed envelope must be dropped by the wire-seq cursor; slot count must not increase",
     );
 }

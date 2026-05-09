@@ -185,7 +185,7 @@ pub struct UniverseSnapshot {
     /// the client. Client-mode rehydrate seeds
     /// `SimState::last_applied_wire_seq` from this so any wire
     /// envelope emitted *before* the snapshot was taken is
-    /// retroactively rejected by defense-1
+    /// retroactively rejected by the wire-seq cursor
     /// (`docs/claude/drone-subsystem.md` §6, §7).
     ///
     /// `Universe::snapshot()` emits `0` here unconditionally — the

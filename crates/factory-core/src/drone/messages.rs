@@ -202,8 +202,8 @@ pub struct DemandExpired {
 ///
 /// `request_id` is the demand the pickup fulfills. The supplier-side action is
 /// not keyed off the request (the slot decrement only needs `slot_id` and
-/// `quantity`), but the field is carried so wire-ingest defense-2 can
-/// revalidate against the originating segment's pending-request set
+/// `quantity`), but the field is carried so wire-ingest pending-request
+/// revalidation can run against the originating segment's pending set
 /// uniformly across all 5 drone-output message types — see
 /// `docs/claude/drone-subsystem.md` §6.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -255,9 +255,9 @@ pub struct CargoDelivery {
 /// `request_id` is the demand whose flight produced this return. The
 /// owner-side action is not keyed off the request (the available-drone
 /// increment only needs `owner_station` and `transport_mode`), but the
-/// field is carried so wire-ingest defense-2 can revalidate against
-/// pending-request state uniformly across all 5 drone-output message
-/// types — see `docs/claude/drone-subsystem.md` §6.
+/// field is carried so wire-ingest pending-request revalidation can
+/// run against pending state uniformly across all 5 drone-output
+/// message types — see `docs/claude/drone-subsystem.md` §6.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneReturn {
     /// The request whose flight this return concludes (for wire-ingest revalidation).

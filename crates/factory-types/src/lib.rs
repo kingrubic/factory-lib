@@ -1150,9 +1150,8 @@ impl RequestId {
     ///
     /// The encoded `(segment_index, segment_generation)` pair lets the
     /// recipient look up the demander segment for, e.g., wire-ingest
-    /// pending-request revalidation (defense-2 in
-    /// `docs/claude/drone-subsystem.md` §6) without an additional
-    /// field on the message.
+    /// pending-request revalidation (`docs/claude/drone-subsystem.md`
+    /// §6) without an additional field on the message.
     #[inline]
     pub const fn originating_segment(self) -> SegmentId {
         SegmentId {
