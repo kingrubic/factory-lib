@@ -7,7 +7,7 @@ use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
+    DispatchNotification, DroneReturn, RequestCancelled,
 };
 use crate::drone::network::DemandExpiredBatch;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
@@ -59,6 +59,15 @@ pub struct NetworkOutputs {
     pub dispatches: Vec<(SegmentId, DispatchNotification)>,
     /// Demand expirations from networks to route to originating segments.
     pub demand_expirations: DemandExpiredBatch,
+    /// Request-cancellation notifications routed to every segment in
+    /// each cancelled request's blast radius. Sourced today from
+    /// station-removal cleanup
+    /// (`DroneNetwork::cleanup_for_removed_station`); future
+    /// explicit-cancel and network-removal paths emit through here
+    /// too. Drained by `Universe::run_phase2` from a Universe-level
+    /// pending-cancellations buffer so the wire-emit phase ships
+    /// them alongside the scheduler-produced outputs.
+    pub cancellations: Vec<(SegmentId, RequestCancelled)>,
 }
 
 impl Universe {

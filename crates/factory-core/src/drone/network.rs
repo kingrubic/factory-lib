@@ -16,7 +16,7 @@ use crate::drone::config::TransportCostConfig;
 use crate::drone::flight::{FlightArrays, FlightRequest};
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
+    DispatchNotification, DroneReturn, RequestCancelled,
 };
 use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
@@ -238,20 +238,55 @@ impl DroneNetwork {
     ///   `FlightArrays::cleanup_for_removed_station`.
     /// * `supplier_cache` entries where the supplier matches.
     ///
+    /// Returns one `(SegmentId, RequestCancelled)` envelope per
+    /// (cancelled-request, blast-radius-segment) pair, suitable for
+    /// the wire-emit phase to stamp as
+    /// `DroneSegmentOutputs.cancellations`:
+    ///
+    /// * For each killed/converted flight: one envelope per *unique*
+    ///   segment in `{owner, from, to}`. The recipient drops any
+    ///   subsequent CargoPickup / CargoDelivery / DroneReturn /
+    ///   DispatchNotification carrying the same `request_id`.
+    /// * For each pre-dispatch demand removed from `pending_demands`:
+    ///   one envelope routed to the demander's segment (the only
+    ///   place a stale event for that request_id could ever appear
+    ///   — pre-dispatch requests have no flights yet).
+    ///
     /// `current_tick` is used to compute the new `arrival_tick` for
     /// converted flights (one full one-way travel back to the owner —
     /// same calculation `advance_flights` uses for normal return-leg
     /// transitions).
     ///
-    /// See `docs/claude/drone-subsystem.md` (station-removal section)
-    /// for the design rationale.
-    pub fn cleanup_for_removed_station(&mut self, removed: StationRef, current_tick: Ticks) {
-        // 1. Drop pending demands the removed station originated.
-        self.pending_demands
-            .retain(|_, demand| demand.demander != removed);
+    /// See `docs/claude/drone-subsystem.md` §6 for the design
+    /// rationale.
+    pub fn cleanup_for_removed_station(
+        &mut self,
+        removed: StationRef,
+        current_tick: Ticks,
+    ) -> Vec<(SegmentId, RequestCancelled)> {
+        let mut cancellations: Vec<(SegmentId, RequestCancelled)> = Vec::new();
+
+        // 1. Drop pending demands the removed station originated;
+        //    emit one cancellation per dropped entry routed to the
+        //    demander's segment (no flight blast radius — the request
+        //    never dispatched, so the only wire event ever emitted
+        //    for it would have targeted the demander).
+        let mut pre_dispatch_cancelled: Vec<RequestId> = Vec::new();
+        self.pending_demands.retain(|request_id, demand| {
+            let keep = demand.demander != removed;
+            if !keep {
+                pre_dispatch_cancelled.push(*request_id);
+            }
+            keep
+        });
+        for request_id in pre_dispatch_cancelled {
+            cancellations.push((removed.segment, RequestCancelled { request_id }));
+        }
 
         // 2. Walk in-flight drones, kill or convert per the contract.
-        let cancelled_request_ids = self
+        //    Each entry carries the blast-radius segment set; emit
+        //    one envelope per *unique* segment per flight.
+        let flight_cleanup = self
             .flight_arrays
             .cleanup_for_removed_station(removed, current_tick);
 
@@ -261,9 +296,26 @@ impl DroneNetwork {
         //    that aren't already covered by the flight walk, but
         //    pending_dispatches is the source of truth for
         //    "request awaiting confirmation" so cleaning both ways
-        //    closes the loop).
-        for request_id in &cancelled_request_ids {
-            self.pending_dispatches.remove(request_id);
+        //    closes the loop). Emit cancellations to {owner, from,
+        //    to} per flight, deduped — three local segments max,
+        //    sorting and skip-duplicate is cheaper than a HashSet.
+        for entry in &flight_cleanup {
+            self.pending_dispatches.remove(&entry.request_id);
+            let mut targets = [entry.owner_segment, entry.from_segment, entry.to_segment];
+            targets.sort();
+            let mut last: Option<SegmentId> = None;
+            for &seg in &targets {
+                if Some(seg) == last {
+                    continue;
+                }
+                last = Some(seg);
+                cancellations.push((
+                    seg,
+                    RequestCancelled {
+                        request_id: entry.request_id,
+                    },
+                ));
+            }
         }
         self.pending_dispatches
             .retain(|_, demand| demand.demander != removed);
@@ -272,6 +324,8 @@ impl DroneNetwork {
         //    station so future scheduling cycles can't match new
         //    demands to it.
         self.supplier_cache.drop_supplier_entries(removed);
+
+        cancellations
     }
 
     /// Ingests demand requests from segments.
@@ -1700,5 +1754,88 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].1.request_id, request_id);
         assert_eq!(network.pending_demand_count(), 0);
+    }
+
+    /// Station removal that hits a pre-dispatch demand emits one
+    /// cancellation envelope routed to the demander's segment (the
+    /// only place a stale wire event for a never-dispatched request
+    /// could ever appear).
+    #[test]
+    fn cleanup_for_removed_station_emits_pre_dispatch_cancellation() {
+        use crate::drone::flight::FlightRequest;
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(5, 0),
+            local: StationId::new(2),
+        };
+        let request_id = RequestId::new(5, 0, 100);
+        let mut demand = base_demand_request();
+        demand.request_id = request_id;
+        demand.demander = demander;
+        network.pending_demands.insert(request_id, demand);
+
+        let cancellations = network.cleanup_for_removed_station(demander, 0);
+
+        assert_eq!(cancellations.len(), 1);
+        assert_eq!(cancellations[0].0, demander.segment);
+        assert_eq!(cancellations[0].1.request_id, request_id);
+        assert!(network.pending_demands.is_empty());
+        // Suppress unused-import warning for FlightRequest.
+        let _ = std::any::TypeId::of::<FlightRequest>();
+    }
+
+    /// Station removal that hits an in-flight drone owned by the
+    /// removed station emits cancellations to every blast-radius
+    /// segment (`{owner, from, to}`) so any segment that could
+    /// receive a stale CargoPickup / CargoDelivery / DroneReturn /
+    /// DispatchNotification learns the request was cancelled.
+    #[test]
+    fn cleanup_for_removed_station_emits_blast_radius_cancellations() {
+        use crate::drone::flight::FlightRequest;
+        let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+
+        let owner = StationRef {
+            segment: factory_types::SegmentId::new(1, 0),
+            local: StationId::new(0),
+        };
+        let supplier = StationRef {
+            segment: factory_types::SegmentId::new(2, 0),
+            local: StationId::new(0),
+        };
+        let demander = StationRef {
+            segment: factory_types::SegmentId::new(3, 0),
+            local: StationId::new(0),
+        };
+        let request_id = RequestId::new(1, 0, 7);
+        network.flight_arrays.start_flight(FlightRequest {
+            request_id,
+            owner_station: owner,
+            from_station: supplier,
+            to_station: demander,
+            item_type: 1,
+            quantity: 1,
+            source_slot: StationSlotId(0),
+            dest_slot: StationSlotId(0),
+            arrival_tick: 100,
+            travel_ticks: 10,
+            network_id: DroneNetworkId(0),
+            transport_mode: TransportMode::Global,
+        });
+
+        // Remove the owner — the flight's `owner` predicate fires.
+        let cancellations = network.cleanup_for_removed_station(owner, 50);
+
+        // One cancellation per unique blast-radius segment. Three
+        // distinct segments here, so three envelopes.
+        assert_eq!(cancellations.len(), 3, "got {:?}", cancellations);
+        let mut targets: Vec<_> = cancellations.iter().map(|c| c.0).collect();
+        targets.sort();
+        let mut expected = [owner.segment, supplier.segment, demander.segment];
+        expected.sort();
+        assert_eq!(targets, expected.to_vec());
+        for (_, cancel) in &cancellations {
+            assert_eq!(cancel.request_id, request_id);
+        }
     }
 }

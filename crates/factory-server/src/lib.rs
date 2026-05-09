@@ -2433,6 +2433,15 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
             payload,
         })
         .collect();
+    let stamped_cancellations: Vec<EnvelopedMessage<_>> = network_outputs
+        .cancellations
+        .into_iter()
+        .map(|(segment_id, payload)| EnvelopedMessage {
+            segment_id,
+            wire_seq: server.next_wire_seq(),
+            payload,
+        })
+        .collect();
 
     // Per-tick handle-index GC. One tick-based retention window
     // ([`factory_protocol::LIVENESS_TIMEOUT_TICKS`]) covers both
@@ -2499,6 +2508,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
             &stamped_returns,
             &stamped_dispatches,
             &stamped_demand_expirations,
+            &stamped_cancellations,
         );
 
         let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
@@ -2840,6 +2850,7 @@ fn filter_drone_outputs_for_client(
     returns: &[EnvelopedMessage<factory_core::drone::messages::DroneReturn>],
     dispatches: &[EnvelopedMessage<factory_core::drone::messages::DispatchNotification>],
     demand_expirations: &[EnvelopedMessage<factory_core::drone::messages::DemandExpired>],
+    cancellations: &[EnvelopedMessage<factory_core::drone::messages::RequestCancelled>],
 ) -> DroneSegmentOutputs {
     if assigned_segments.is_empty() {
         return DroneSegmentOutputs::default();
@@ -2867,6 +2878,11 @@ fn filter_drone_outputs_for_client(
             .cloned()
             .collect(),
         demand_expirations: demand_expirations
+            .iter()
+            .filter(|m| owns(m.segment_id))
+            .cloned()
+            .collect(),
+        cancellations: cancellations
             .iter()
             .filter(|m| owns(m.segment_id))
             .cloned()

@@ -3,7 +3,8 @@
 //! Tracks drones currently in transit between stations, including their cargo.
 
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, RequestId, StationRef, StationSlotId, Ticks, TransportMode,
+    DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -92,6 +93,28 @@ pub struct ObservedFlightState {
     pub item_type: ItemType,
     /// Quantity being carried.
     pub quantity: u16,
+}
+
+/// One cancelled flight from
+/// [`FlightArrays::cleanup_for_removed_station`]. Carries both the
+/// `request_id` (for `pending_dispatches` / segment-side
+/// `pending_requests` cleanup) and the blast-radius segment set
+/// (for routing `RequestCancelled` wire envelopes to every segment
+/// that could otherwise receive a stale follow-up event for this
+/// flight).
+#[derive(Debug, Clone, Copy)]
+pub struct FlightCleanupEntry {
+    /// The cancelled request.
+    pub request_id: RequestId,
+    /// Segment of the drone's owner — the segment that would have
+    /// received the `DroneReturn` for this flight.
+    pub owner_segment: SegmentId,
+    /// Segment of the supplier — the segment that would have
+    /// received the `CargoPickup`.
+    pub from_segment: SegmentId,
+    /// Segment of the destination demander — the segment that would
+    /// have received the `CargoDelivery`.
+    pub to_segment: SegmentId,
 }
 
 /// Information about a completed flight.
@@ -433,15 +456,18 @@ impl FlightArrays {
     ///   drone is already going home; from/to are vestigial post-
     ///   delivery and the owner is what matters.
     ///
-    /// Returns the request IDs of every flight that ended up
-    /// killed-or-converted, in flight-id order. Caller is responsible
-    /// for using the list to clean up `pending_dispatches`,
-    /// `pending_demands`, and any client-side `pending_requests`.
+    /// Returns one [`FlightCleanupEntry`] per flight that ended up
+    /// killed-or-converted, in flight-id order. Each entry carries the
+    /// `request_id` for `pending_dispatches` cleanup *and* the blast-
+    /// radius `{owner, from, to}` segment set so the caller can emit
+    /// `RequestCancelled` envelopes routed to every segment that
+    /// could otherwise receive a stale follow-up wire event for the
+    /// killed/converted flight.
     pub fn cleanup_for_removed_station(
         &mut self,
         removed: StationRef,
         current_tick: Ticks,
-    ) -> Vec<RequestId> {
+    ) -> Vec<FlightCleanupEntry> {
         let mut cancelled = Vec::new();
         for i in 0..self.is_active.len() {
             if !self.is_active[i] {
@@ -449,7 +475,12 @@ impl FlightArrays {
             }
             let id = FlightId(i as u32);
             if self.owner_stations[i] == removed {
-                cancelled.push(self.request_ids[i]);
+                cancelled.push(FlightCleanupEntry {
+                    request_id: self.request_ids[i],
+                    owner_segment: self.owner_stations[i].segment,
+                    from_segment: self.from_stations[i].segment,
+                    to_segment: self.to_stations[i].segment,
+                });
                 self.is_active[i] = false;
                 self.free_slots.push(id);
                 continue;
@@ -457,7 +488,12 @@ impl FlightArrays {
             if self.states[i] == DroneFlightState::Outbound
                 && (self.from_stations[i] == removed || self.to_stations[i] == removed)
             {
-                cancelled.push(self.request_ids[i]);
+                cancelled.push(FlightCleanupEntry {
+                    request_id: self.request_ids[i],
+                    owner_segment: self.owner_stations[i].segment,
+                    from_segment: self.from_stations[i].segment,
+                    to_segment: self.to_stations[i].segment,
+                });
                 self.states[i] = DroneFlightState::Returning;
                 self.arrival_ticks[i] = current_tick.wrapping_add(self.travel_ticks[i]);
             }
@@ -1077,7 +1113,9 @@ mod tests {
 
         let cancelled = flights.cleanup_for_removed_station(owner, 7);
 
-        assert_eq!(cancelled, vec![request_id]);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].request_id, request_id);
+        assert_eq!(cancelled[0].owner_segment, owner.segment);
         assert!(!flights.is_active(id));
         assert_eq!(flights.active_count(), 0);
     }
@@ -1107,7 +1145,9 @@ mod tests {
 
         let cancelled = flights.cleanup_for_removed_station(supplier, 50);
 
-        assert_eq!(cancelled, vec![request_id]);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].request_id, request_id);
+        assert_eq!(cancelled[0].from_segment, supplier.segment);
         assert!(flights.is_active(id));
         assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
         // current_tick (50) + travel_ticks (8) = 58.
@@ -1139,7 +1179,9 @@ mod tests {
 
         let cancelled = flights.cleanup_for_removed_station(dest, 20);
 
-        assert_eq!(cancelled, vec![request_id]);
+        assert_eq!(cancelled.len(), 1);
+        assert_eq!(cancelled[0].request_id, request_id);
+        assert_eq!(cancelled[0].to_segment, dest.segment);
         assert_eq!(flights.state(id), Some(DroneFlightState::Returning));
         assert_eq!(flights.arrival_tick(id), Some(24));
     }

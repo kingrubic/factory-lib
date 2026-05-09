@@ -268,6 +268,44 @@ pub struct DroneReturn {
     pub transport_mode: TransportMode,
 }
 
+// =============================================================================
+// Request Cancellation (Server → All blast-radius Segments)
+// =============================================================================
+
+/// Server-emitted notification that a drone request has been cancelled.
+///
+/// Fired from server-side cancellation paths (today: station-removal
+/// cleanup; future: explicit cancel API, network removal). The
+/// recipient client records the `request_id` in its
+/// `SimState.cancelled_requests` set so any subsequent wire message
+/// referencing it (CargoPickup, CargoDelivery, DroneReturn,
+/// DispatchNotification, DemandExpired) is dropped at wire ingest by
+/// the pending-request revalidation check.
+///
+/// Routed by *blast radius*: for an in-flight cancellation (flight
+/// existed at cancel time), one envelope is emitted per segment in
+/// `{owner, from, to}` so each segment that could receive a stale
+/// follow-up event learns about the cancellation. For pre-dispatch
+/// cancellation (no flight yet), only the demander's segment receives
+/// it — that's the only segment the cancelled request could ever
+/// have wire events for. Deduped within a single tick so a flight
+/// with `owner == from == to` (same segment) only produces one
+/// envelope.
+///
+/// The client's cancellation set replaces the local-demander
+/// `pending_requests` lookup that defense-2 used pre-Option-1, which
+/// closed the partial-world gap (where a non-local demander left the
+/// check best-effort). With wire-broadcast cancellations the check
+/// works regardless of which world the demander lives in. See
+/// `docs/claude/drone-subsystem.md` §6.
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct RequestCancelled {
+    /// The request whose lifecycle has been cut short. Recipient
+    /// adds this to its `cancelled_requests` set; any subsequent
+    /// wire message carrying the same `request_id` is dropped.
+    pub request_id: RequestId,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

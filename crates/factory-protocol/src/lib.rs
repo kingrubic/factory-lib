@@ -74,7 +74,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 }
 
 use factory_core::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn, RequestCancelled,
 };
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
@@ -210,6 +210,14 @@ pub struct DroneSegmentOutputs {
     /// Demand-expired notifications targeting originating-demander
     /// segments.
     pub demand_expirations: Vec<EnvelopedMessage<DemandExpired>>,
+    /// Request-cancellation notifications routed to every segment in
+    /// the cancelled request's blast radius (for in-flight cancels:
+    /// `{owner, from, to}`; for pre-dispatch cancels: just the
+    /// demander). The recipient client records each `request_id` in
+    /// `SimState.cancelled_requests` so subsequent wire messages
+    /// carrying the same id are dropped at wire ingest. See
+    /// [`RequestCancelled`] and `docs/claude/drone-subsystem.md` §6.
+    pub cancellations: Vec<EnvelopedMessage<RequestCancelled>>,
 }
 
 /// Welcome message sent after successful connection.
@@ -477,6 +485,7 @@ mod tests {
         assert_eq!(rt.returns.len(), 0);
         assert_eq!(rt.dispatches.len(), 0);
         assert_eq!(rt.demand_expirations.len(), 0);
+        assert_eq!(rt.cancellations.len(), 0);
         let env = &rt.cargo[0];
         assert_eq!(env.segment_id, dest_segment);
         assert_eq!(env.wire_seq, 12345);
@@ -485,6 +494,37 @@ mod tests {
         assert_eq!(env.payload.dest_slot, StationSlotId(1));
         assert_eq!(env.payload.item_type, 42);
         assert_eq!(env.payload.quantity, 13);
+    }
+
+    /// Wire round-trip for `RequestCancelled`. The cancellation
+    /// channel sits inside `DroneSegmentOutputs` next to the five
+    /// scheduler-output kinds; this validates rkyv schema for the
+    /// new envelope payload type.
+    #[test]
+    fn request_cancelled_rkyv_roundtrip() {
+        use factory_core::drone::messages::RequestCancelled;
+        use factory_types::RequestId;
+
+        let target_segment = SegmentId::new(3, 1);
+        let cancelled = RequestCancelled {
+            request_id: RequestId::new(7, 2, 314),
+        };
+        let outputs = DroneSegmentOutputs {
+            cancellations: vec![EnvelopedMessage {
+                segment_id: target_segment,
+                wire_seq: 999,
+                payload: cancelled,
+            }],
+            ..DroneSegmentOutputs::default()
+        };
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
+        let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.cancellations.len(), 1);
+        let env = &rt.cancellations[0];
+        assert_eq!(env.segment_id, target_segment);
+        assert_eq!(env.wire_seq, 999);
+        assert_eq!(env.payload.request_id, RequestId::new(7, 2, 314));
     }
 
     #[test]

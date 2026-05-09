@@ -415,6 +415,21 @@ pub struct Universe {
     /// identically on server and client to preserve the
     /// `state_hash()` determinism contract.
     pub(super) is_client_mirror: bool,
+
+    /// Per-tick buffer of drone-request cancellations awaiting
+    /// emission on the wire. Populated outside the scheduler — most
+    /// commonly by `apply_commit_side_effects` when a station
+    /// removal cleans up the network — and drained at the start of
+    /// [`Universe::run_phase2`] into `NetworkOutputs.cancellations`
+    /// so the wire-emit phase ships them alongside the
+    /// scheduler-produced outputs.
+    ///
+    /// Cleared every tick after `run_phase2` consumes it. Not
+    /// snapshotted (no in-flight cancellations across resync — the
+    /// resync's snapshot includes the post-cleanup state and any
+    /// stale wire emission predating the snapshot is rejected by
+    /// the wire-seq cursor).
+    pending_drone_cancellations: Vec<(SegmentId, crate::drone::messages::RequestCancelled)>,
 }
 
 impl Universe {
@@ -471,6 +486,7 @@ impl Universe {
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
             is_client_mirror,
+            pending_drone_cancellations: Vec::new(),
         }
     }
 
@@ -1501,18 +1517,27 @@ impl Universe {
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]
     /// for the contract.
     ///
+    /// Stamps the cleanup's blast-radius cancellation envelopes onto
+    /// [`Self::pending_drone_cancellations`] so the next
+    /// `run_phase2` ships them in `NetworkOutputs.cancellations`,
+    /// where the wire-emit phase picks them up as
+    /// `DroneSegmentOutputs.cancellations`.
+    ///
     /// Silently no-ops if `network_id` is unknown (the station's
     /// network was removed in the same mutation, or the id is stale).
     pub(crate) fn cleanup_drone_network_for_removed_station(
-        &self,
+        &mut self,
         network_id: DroneNetworkId,
         removed: StationRef,
     ) {
         let Some(arc) = self.drone_networks.get(network_id) else {
             return;
         };
-        let mut net = arc.lock().expect("drone network lock poisoned");
-        net.cleanup_for_removed_station(removed, self.current_tick);
+        let cancellations = {
+            let mut net = arc.lock().expect("drone network lock poisoned");
+            net.cleanup_for_removed_station(removed, self.current_tick)
+        };
+        self.pending_drone_cancellations.extend(cancellations);
     }
 
     // === Transport Cost Configuration ===
@@ -2008,8 +2033,13 @@ impl Universe {
         // cleanup contract — owner-removed flights are killed,
         // pulling/pushing flights are converted to Returning,
         // pending demands / dispatches / supplier-cache entries
-        // referencing the station are dropped.
-        for &(removed, network_id) in &commit_result.drone_station_removals {
+        // referencing the station are dropped. Returned cancellations
+        // are accumulated on `Universe::pending_drone_cancellations`
+        // for the wire-emit phase to ship.
+        // Clone the small Vec so the loop isn't holding an immutable
+        // borrow of `commit_result` while calling into `&mut self`.
+        let drone_station_removals = commit_result.drone_station_removals.clone();
+        for (removed, network_id) in drone_station_removals {
             self.cleanup_drone_network_for_removed_station(network_id, removed);
         }
 
@@ -2480,9 +2510,29 @@ impl Universe {
             segment.maybe_broadcast_capacity_updates();
         }
 
-        drone_output_slot
+        let mut outputs = drone_output_slot
             .into_inner()
-            .expect("drone worker must have produced output")
+            .expect("drone worker must have produced output");
+
+        // Drain any non-scheduler-sourced cancellations buffered
+        // since the previous tick (today: station-removal cleanup
+        // populates these via `cleanup_drone_network_for_removed_station`).
+        // The wire-emit phase will stamp them onto
+        // `DroneSegmentOutputs.cancellations` alongside the
+        // scheduler outputs above. Drained unconditionally — both
+        // server-mode and client-mirror universes accumulate
+        // cancellations during mutation apply, but only the server
+        // ships them on the wire (client_mirror's
+        // `factory-server::execute_tick_impl` doesn't run; the
+        // client's local cancellations from its own mutation apply
+        // are dropped on the floor here, which is fine — the wire
+        // envelope from the server carries the authoritative
+        // cancellation set).
+        outputs
+            .cancellations
+            .extend(std::mem::take(&mut self.pending_drone_cancellations));
+
+        outputs
     }
 
     // sync_drone_queues is in drone_coord.rs
@@ -2728,6 +2778,7 @@ impl Universe {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror,
+            pending_drone_cancellations: Vec::new(),
         }
     }
 
