@@ -50,7 +50,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | Message | Purpose |
 |---------|---------|
 | `ServerWelcome` | Assigns segments and initial tick |
-| `ServerTick` | Per-tick sync: `drone_outputs` (per-segment-targeted cargo / returns / dispatches / pickups / demand-expirations, filtered to client's owned segments and stamped with a `wire_seq` for old-message rejection — see [`drone-subsystem.md`](drone-subsystem.md) §5-§6), `segment_mutations_applied`, `segment_mutations_scheduled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise). Cancels are NOT bundled into the per-tick envelope — they ride on the standalone `Cancelled` broadcast (one wire path, no risk of producer/consumer drift). *(Today the field is named `incoming_drone_flights: Vec<DroneFlightSchedule>` and carries a per-tick projection of in-flight drones; Phase 1.5 replaces it with the segment-targeted `DroneSegmentOutputs` envelope described above and bumps `PROTOCOL_VERSION`.)* |
+| `ServerTick` | Per-tick sync: `drone_outputs` (per-segment-targeted cargo / returns / dispatches / pickups / demand-expirations as `(SegmentId, payload)` tuples, filtered to client's owned segments — see [`drone-subsystem.md`](drone-subsystem.md) §5-§6; replay rejection runs at the bundle level via `ServerTick.tick`), `segment_mutations_applied`, `segment_mutations_scheduled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise). Cancels are NOT bundled into the per-tick envelope — they ride on the standalone `Cancelled` broadcast (one wire path, no risk of producer/consumer drift). |
 | `SegmentMutationScheduled` | Broadcast: mutation accepted (or server-origin-injected), apply at `apply_at_tick`. Carries `handle: ScheduledMutationHandle` (unique across both wire families) and `origin: ScheduledMutationOrigin::{Client(ClientId), Server}`. |
 | `WorldMutationScheduled` | World-scoped sibling of `SegmentMutationScheduled`. Same `handle` + `origin` fields. |
 | `Cancelled` | Broadcast: a scheduled entry was cancelled before its `apply_at_tick` (or its server-side apply returned `Err` for a server-origin entry). Carries `handle` + `reason: CancellationReason::{ServerRequested, ClientRequested, ApplyFailed}`. Shared across both wire families (handle identifies the family). The `ApplyFailed` variant is a desync-detection / debug breadcrumb — clients discover apply failures locally via their own deterministic `commit_segment_batch` call; the broadcast is belt-and-suspenders. |
@@ -112,15 +112,15 @@ Field types use `*IdRef` wire references (generation-validated at ingress) unles
 
 Initial sync and resync use `factory_core::UniverseSnapshot` directly (not a protocol-level type). Contains all segments, power/fluid/drone networks, research state, and config registries. Serialized with rkyv. The snapshot is shipped in response to `ClientHello` (join flow) or `ClientRequestResync` (recovery flow) — it is never pushed speculatively.
 
-### `wire_seq` — old-message rejection (drone subsystem only)
+### Replay rejection — drone subsystem (bundle-level via `ServerTick.tick`)
 
-The drone-output envelope (`ServerTick.drone_outputs`, post-Phase-1.5) carries a per-message `wire_seq: u32`, stamped at server-side emission from a single per-universe monotonic counter. Clients hold a single `last_applied_wire_seq: u32` cursor in `SimState` and drop any envelope message whose `wire_seq <= cursor`. The cursor is rebuilt from `snapshot.wire_seq` on resync.
+The drone-output envelope (`ServerTick.drone_outputs`) is replay-rejected at the *bundle* level using the surrounding `ServerTick.tick`. Clients hold a single `last_drone_apply_tick: Ticks` cursor in `SimState`; any incoming `ServerTick` whose `tick <= cursor` is dropped before any per-kind dispatch. The cursor reseeds from `snapshot.current_tick` on rehydrate.
 
-**Scope: replay rejection only.** `wire_seq` is *not* a message identifier (the existing `RequestId` is the demand identifier), *not* a routing key (`SegmentId` is), *not* an in-flight reordering buffer (the embedder's transport must provide in-order delivery within a stream). The cursor relies on strict monotonicity and nothing else; treating `wire_seq` as anything else introduces design pressure the cursor wasn't built for and breaks under partial-world subscription (where each client sees only a sparse subset of the global emission stream).
+**Why bundle-level, not per-message.** With reliable in-order transport (TCP/QUIC) and one `ServerTick` per simulation tick, the tick number is sufficient: there is no scenario where two distinct bundles share a tick or arrive out-of-order. A per-message `wire_seq` (an earlier iteration) only catches one extra bug class — server-side object reuse — that's already obvious in code review. See [`drone-subsystem.md`](drone-subsystem.md) §6 for the full design and the threat-coverage table.
 
-ABA on segment slots is a separate concern — handled at the routing layer via the `SegmentId { index, generation }` field. Per-segment cursor bookkeeping is unnecessary; see [`drone-subsystem.md`](drone-subsystem.md) §6 for the full discussion.
+ABA on segment slots is a separate concern — handled at the routing layer via the `SegmentId { index, generation }` field, which `Universe::ingest_drone_message` validates per envelope.
 
-Other wire families (segment / world mutations) do not carry `wire_seq`. They use `ScheduledMutationHandle` (allocated server-side, broadcast in `*MutationScheduled`) for unique identity and the `apply_at_tick` mechanism for ordering — replay is handled by the deterministic apply path's idempotence on already-applied handles.
+Other wire families (segment / world mutations) do not have a separate replay cursor either. They use `ScheduledMutationHandle` (allocated server-side, broadcast in `*MutationScheduled`) for unique identity and the `apply_at_tick` mechanism for ordering — replay is handled by the deterministic apply path's idempotence on already-applied handles.
 
 ## Server (`factory-server`)
 
@@ -228,13 +228,13 @@ Client-side rate-limit: after emitting a `RequestResync`, the client sets an int
 
 **Faster drift detection via id_mappings cross-check**: each `AppliedSegmentMutation` carries its `handle`, and the client compares the authoritative `id_mappings` against the entry it locally populated in `handle_mappings` at apply time. A mismatch is a certain lockstep divergence and triggers `RequestResync` immediately, without waiting for the next `CHECKSUM_INTERVAL_TICKS` cadence. Catches drift ≤1 tick after the offending batch applies instead of ≤32.
 
-Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums (server broadcasts drone arrivals explicitly via `incoming_drone_flights`).
+Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums; the per-tick `ServerTick.drone_outputs` envelope (cargo / returns / dispatches / pickups / demand-expirations as `(SegmentId, payload)` tuples) keeps server and clients in sync directly.
 
 ### ServerInput / ServerOutput
 
 ```
 ServerInput                             ServerOutput
-├── ClientTickAck { client, tick }       ├── SendTick { client, tick, flights, segment_mutations_applied, ..., world_checksums }
+├── ClientTickAck { client, tick }       ├── SendTick { client, tick, drone_outputs, segment_mutations_applied, ..., world_checksums }
 ├── ClientDisconnected { client }        ├── SendWelcome { client, segments, initial_tick }
 ├── AssignClient { client, worlds }      ├── BroadcastSegmentMutationScheduled(SegmentMutationScheduled)
 ├── ClientMutation { client, req }       ├── BroadcastCancelled(Cancelled)

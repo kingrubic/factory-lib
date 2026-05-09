@@ -172,27 +172,6 @@ pub struct CompletedFlight {
     pub transport_mode: TransportMode,
 }
 
-/// Read-only projection of an active outbound `TransportMode::Global` flight.
-///
-/// Surfaces just the fields needed to construct a per-client
-/// `factory_protocol::DroneFlightSchedule` so the server can broadcast
-/// cross-world drone arrivals without reaching into the SoA itself.
-/// Returning-leg flights and local flights are excluded by the iterator.
-#[derive(Debug, Clone, Copy)]
-pub struct GlobalOutboundFlight {
-    pub flight_id: FlightId,
-    pub request_id: RequestId,
-    pub from_station: StationRef,
-    pub to_station: StationRef,
-    pub dest_slot: StationSlotId,
-    pub item_type: ItemType,
-    pub quantity: u16,
-    pub arrival_tick: Ticks,
-    /// One-way travel time. `arrival_tick - travel_ticks` is the original
-    /// departure tick.
-    pub travel_ticks: Ticks,
-}
-
 // =============================================================================
 // FlightArrays - SoA Storage
 // =============================================================================
@@ -539,36 +518,6 @@ impl FlightArrays {
             .filter(|(_, active)| **active)
             .map(|(i, _)| FlightId(i as u32))
             .collect()
-    }
-
-    // === Observation API (for rendering) ===
-
-    /// Iterates active outbound `TransportMode::Global` flights.
-    ///
-    /// Used by the server to broadcast cross-world arrivals to clients whose
-    /// assigned segments include the destination. Skips local-mode flights
-    /// (which never cross worlds) and returning-leg flights (which are not
-    /// inbound to a destination station).
-    pub fn iter_active_global_outbound(&self) -> impl Iterator<Item = GlobalOutboundFlight> + '_ {
-        (0..self.is_active.len()).filter_map(move |i| {
-            if !self.is_active[i]
-                || self.states[i] != DroneFlightState::Outbound
-                || self.transport_modes[i] != TransportMode::Global
-            {
-                return None;
-            }
-            Some(GlobalOutboundFlight {
-                flight_id: FlightId(i as u32),
-                request_id: self.request_ids[i],
-                from_station: self.from_stations[i],
-                to_station: self.to_stations[i],
-                dest_slot: self.dest_slots[i],
-                item_type: self.item_types[i],
-                quantity: self.quantities[i],
-                arrival_tick: self.arrival_ticks[i],
-                travel_ticks: self.travel_ticks[i],
-            })
-        })
     }
 
     /// Returns all warm-path fields for an active flight, or `None` if inactive.

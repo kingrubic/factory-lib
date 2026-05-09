@@ -167,7 +167,7 @@ pub use config::{
 };
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupEntry, FlightDisposition, FlightRequest,
-    GlobalOutboundFlight, ObservedFlightState,
+    ObservedFlightState,
 };
 pub use messages::{
     CapacityUpdate, CargoDelivery, DemandExpired, DemandRequest, DispatchFailure,

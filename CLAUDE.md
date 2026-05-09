@@ -20,7 +20,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Compiled Mode](docs/claude/compiled-mode.md) — when a balanced segment skips intermediates: rules, decompile triggers, conservation contract, frozen-vs-stepped table
 - [Render Overlay](docs/claude/overlay.md) — value-prediction overlay (`OverlayService`) + pending-construction registry (`PendingConstructions`): determinism contract, lifecycle, domain composition, mismatch detection, listen-host symmetry
 - [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: tiered mutation wire types (Segment / World / Universe), per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
-- [Drone Subsystem](docs/claude/drone-subsystem.md) — server-authoritative drone-network architecture, `DroneSegmentOutputs` per-tick wire envelope, snapshot policy, defense-in-depth at wire ingest (Phase 1.5 design-of-record)
+- [Drone Subsystem](docs/claude/drone-subsystem.md) — server-authoritative drone-network architecture, `DroneSegmentOutputs` per-tick wire envelope ((`SegmentId, payload)` tuples), bundle-level replay rejection via `ServerTick.tick`, snapshot policy, narrow-routed `DemandExpired` for mutation-driven cleanup
 - [Universe-Mutation Audit](docs/claude/universe-mutation-audit.md) — per-slice catalogue of universe-level mutable state: current mutators, wire-coverage status, sibling-family decisions for future `UniverseOp` variants
 
 ## Build and Test Commands
