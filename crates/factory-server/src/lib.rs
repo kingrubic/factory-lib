@@ -2317,6 +2317,12 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         .map(|(w, v)| (w, Arc::<[_]>::from(v)))
         .collect();
 
+    // Pre-bucket drone outputs by owning world once per tick. Per-client
+    // fan-out below just flattens the buckets for each client's
+    // assigned_worlds — `world_for_segment` is called once per tuple
+    // here, not N_clients × per-tuple.
+    let drone_buckets = bucket_drone_outputs_by_world(universe, &network_outputs);
+
     // SendTick for each client. The applied-mutation lists are filtered
     // per-client by world ownership: a client only sees mutations whose
     // owning world is in their `assigned_worlds`. The same predicate
@@ -2324,8 +2330,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // `BroadcastWorldMutationScheduled` recipients, so every fan-out
     // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
-        let drone_outputs =
-            filter_drone_outputs_for_client(universe, &state.assigned_worlds, &network_outputs);
+        let drone_outputs = filter_drone_outputs_for_client(&drone_buckets, &state.assigned_worlds);
 
         let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
             Arc::from([])
@@ -2646,48 +2651,84 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
         .collect()
 }
 
-/// Builds a per-client [`DroneSegmentOutputs`] by filtering each kind
-/// in the global [`factory_core::world::NetworkOutputs`] to messages
-/// whose owning world is in the client's `assigned_worlds`. Mirrors
-/// §6.2's per-client broadcast filter shape (world-scoped predicate,
-/// fail-closed) and matches the per-segment ownership invariant — no
-/// message is delivered to two clients at once because no segment is
-/// in two clients' worlds simultaneously.
-///
-/// `world_for_segment` is a `BTreeMap` lookup; `assigned_worlds.contains`
-/// is a linear scan over the (small) world set per client.
-fn filter_drone_outputs_for_client(
+/// Per-tick pre-bucketed drone outputs keyed by owning [`WorldId`].
+/// Built once per tick from [`factory_core::world::NetworkOutputs`] so
+/// each `(SegmentId, payload)` tuple's owning world is resolved once
+/// (via [`Universe::world_for_segment`]) rather than N_clients times in
+/// the per-client SendTick fan-out. Orphaned segments (no owning world)
+/// are dropped at bucket time — fail-closed.
+struct BucketedDroneOutputs {
+    pickups: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::CargoPickup)>>,
+    cargo: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::CargoDelivery)>>,
+    returns: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DroneReturn)>>,
+    dispatches: BTreeMap<
+        WorldId,
+        Vec<(
+            SegmentId,
+            factory_core::drone::messages::DispatchNotification,
+        )>,
+    >,
+    demand_expirations:
+        BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DemandExpired)>>,
+}
+
+/// Pre-buckets each of [`factory_core::world::NetworkOutputs`]'s five
+/// kinds by owning world. Run once per tick; consumed by
+/// [`filter_drone_outputs_for_client`] for every client.
+fn bucket_drone_outputs_by_world(
     universe: &Universe,
-    assigned_worlds: &[WorldId],
     network_outputs: &factory_core::world::NetworkOutputs,
+) -> BucketedDroneOutputs {
+    fn bucket<T: Copy>(
+        universe: &Universe,
+        src: &[(SegmentId, T)],
+    ) -> BTreeMap<WorldId, Vec<(SegmentId, T)>> {
+        let mut out: BTreeMap<WorldId, Vec<(SegmentId, T)>> = BTreeMap::new();
+        for &(seg, payload) in src {
+            if let Some(w) = universe.world_for_segment(seg) {
+                out.entry(w).or_default().push((seg, payload));
+            }
+        }
+        out
+    }
+    BucketedDroneOutputs {
+        pickups: bucket(universe, &network_outputs.pickups),
+        cargo: bucket(universe, &network_outputs.cargo),
+        returns: bucket(universe, &network_outputs.returns),
+        dispatches: bucket(universe, &network_outputs.dispatches),
+        demand_expirations: bucket(universe, &network_outputs.demand_expirations),
+    }
+}
+
+/// Builds a per-client [`DroneSegmentOutputs`] by flattening the
+/// per-world buckets for each of the client's `assigned_worlds`. Mirrors
+/// the per-segment ownership invariant — each segment has exactly one
+/// owning world, so no tuple appears in more than one bucket.
+fn filter_drone_outputs_for_client(
+    buckets: &BucketedDroneOutputs,
+    assigned_worlds: &[WorldId],
 ) -> DroneSegmentOutputs {
     if assigned_worlds.is_empty() {
         return DroneSegmentOutputs::default();
     }
-    fn pick<T: Copy>(
-        src: &[(SegmentId, T)],
-        universe: &Universe,
+    fn flatten<T: Copy>(
+        buckets: &BTreeMap<WorldId, Vec<(SegmentId, T)>>,
         worlds: &[WorldId],
     ) -> Vec<(SegmentId, T)> {
-        src.iter()
-            .filter(|(seg, _)| {
-                universe
-                    .world_for_segment(*seg)
-                    .is_some_and(|w| worlds.contains(&w))
-            })
-            .copied()
-            .collect()
+        let mut out = Vec::new();
+        for w in worlds {
+            if let Some(b) = buckets.get(w) {
+                out.extend_from_slice(b);
+            }
+        }
+        out
     }
     DroneSegmentOutputs {
-        pickups: pick(&network_outputs.pickups, universe, assigned_worlds),
-        cargo: pick(&network_outputs.cargo, universe, assigned_worlds),
-        returns: pick(&network_outputs.returns, universe, assigned_worlds),
-        dispatches: pick(&network_outputs.dispatches, universe, assigned_worlds),
-        demand_expirations: pick(
-            &network_outputs.demand_expirations,
-            universe,
-            assigned_worlds,
-        ),
+        pickups: flatten(&buckets.pickups, assigned_worlds),
+        cargo: flatten(&buckets.cargo, assigned_worlds),
+        returns: flatten(&buckets.returns, assigned_worlds),
+        dispatches: flatten(&buckets.dispatches, assigned_worlds),
+        demand_expirations: flatten(&buckets.demand_expirations, assigned_worlds),
     }
 }
 
