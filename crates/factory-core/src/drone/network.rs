@@ -16,7 +16,7 @@ use crate::drone::config::TransportCostConfig;
 use crate::drone::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn, FlightDisposition,
+    DispatchNotification, DroneReturn, FlightDirection, FlightDisposition, FlightInfo,
 };
 use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
@@ -95,6 +95,13 @@ pub type DispatchNotificationBatch = Vec<(SegmentId, DispatchNotification)>;
 
 /// Batch of demand-expiration notifications to route to demander segments.
 pub type DemandExpiredBatch = Vec<(SegmentId, DemandExpired)>;
+
+/// Phase 1.6 batch of [`FlightInfo`] payloads emitted alongside the
+/// legacy 4-kind dispatch/pickup/cargo/return tuples. One entry per
+/// scheduled flight — broadcast to every client whose
+/// `assigned_worlds` covers either `flight.src.world` or
+/// `flight.dst.world` (no per-target-segment routing).
+pub type FlightInfoBatch = Vec<crate::drone::messages::FlightInfo>;
 
 /// A network of logistics stations that can exchange items via drones.
 ///
@@ -264,6 +271,7 @@ impl DroneNetwork {
         &mut self,
         removed: StationRef,
         current_tick: Ticks,
+        drone_apply_delay: Ticks,
     ) -> Vec<(SegmentId, DemandExpired)> {
         let mut demand_expirations: Vec<(SegmentId, DemandExpired)> = Vec::new();
 
@@ -285,6 +293,11 @@ impl DroneNetwork {
         let flight_cleanup = self
             .flight_arrays
             .cleanup_for_removed_station(removed, current_tick);
+        // Phase 1.6: stamp apply_at_tick offset by drone_apply_delay
+        // so the universe-level apply queue drains the cancellation
+        // on a future segment pre-phase rather than the same tick
+        // the cleanup ran on.
+        let apply_tick = current_tick.wrapping_add(drone_apply_delay);
 
         for entry in &flight_cleanup {
             self.pending_dispatches.remove(&entry.request_id);
@@ -307,7 +320,7 @@ impl DroneNetwork {
                             network_id: entry.network_id,
                             flight_id: entry.flight_id,
                             disposition,
-                            apply_at_tick: current_tick,
+                            apply_at_tick: apply_tick,
                             new_return_tick,
                         },
                     ));
@@ -380,10 +393,21 @@ impl DroneNetwork {
     /// chance to consume the demand. The threshold should be strictly less
     /// than the segment-side `DEMAND_REQUEST_TIMEOUT` so this network-driven
     /// path is the primary cancellation mechanism.
-    pub fn expire_old_demands(&mut self, expiry_ticks: Ticks) -> DemandExpiredBatch {
+    pub fn expire_old_demands(
+        &mut self,
+        expiry_ticks: Ticks,
+        drone_apply_delay: Ticks,
+    ) -> DemandExpiredBatch {
         let mut expired = DemandExpiredBatch::new();
         let current = self.current_tick;
         let net = self.id;
+        // Phase 1.6: apply_at_tick is the universe tick at which the
+        // server-local apply queue (and the equivalent client-side
+        // ingest) should fire the cancellation. Offset by
+        // drone_apply_delay so the queue drain lands on a future
+        // pre-phase rather than the same tick that scheduled this
+        // expiry.
+        let apply_tick = current.wrapping_add(drone_apply_delay);
         self.pending_demands.retain(|&request_id, request| {
             if current.wrapping_sub(request.tick) > expiry_ticks {
                 expired.push((
@@ -393,7 +417,7 @@ impl DroneNetwork {
                         network_id: net,
                         flight_id: FlightId::NONE,
                         disposition: FlightDisposition::AgedOut,
-                        apply_at_tick: current,
+                        apply_at_tick: apply_tick,
                         new_return_tick: None,
                     },
                 ));
@@ -420,21 +444,27 @@ impl DroneNetwork {
     pub fn schedule_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
+        drone_apply_delay: Ticks,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch, FlightInfoBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
+        let mut flights = Vec::new();
 
         // Phase 1: PULL - demanders with available drones
-        let (pull_dispatches, pull_pickups) = self.schedule_pull_trips(cost_config);
+        let (pull_dispatches, pull_pickups, pull_flights) =
+            self.schedule_pull_trips(cost_config, drone_apply_delay);
         dispatches.extend(pull_dispatches);
         pickups.extend(pull_pickups);
+        flights.extend(pull_flights);
 
         // Phase 2: PUSH - suppliers with drones for remaining demands
-        let (push_dispatches, push_pickups) = self.schedule_push_trips(cost_config);
+        let (push_dispatches, push_pickups, push_flights) =
+            self.schedule_push_trips(cost_config, drone_apply_delay);
         dispatches.extend(push_dispatches);
         pickups.extend(push_pickups);
+        flights.extend(push_flights);
 
-        (dispatches, pickups)
+        (dispatches, pickups, flights)
     }
 
     /// Phase 1: Schedule PULL trips for demanders that have available drones.
@@ -445,9 +475,11 @@ impl DroneNetwork {
     fn schedule_pull_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
+        drone_apply_delay: Ticks,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch, FlightInfoBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
+        let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
         // Collect candidate keys and sort by RequestId for deterministic processing order.
@@ -492,6 +524,7 @@ impl DroneNetwork {
                 &mut self.supplier_cache,
                 self.id,
                 self.current_tick,
+                drone_apply_delay,
                 &request,
                 supplier_id,
                 supplier_slot,
@@ -502,6 +535,7 @@ impl DroneNetwork {
                 request.demander,
                 &mut dispatches,
                 &mut pickups,
+                &mut flights,
             ) {
                 fulfilled_keys.push(request_id);
             }
@@ -512,7 +546,7 @@ impl DroneNetwork {
             &mut self.pending_dispatches,
             fulfilled_keys,
         );
-        (dispatches, pickups)
+        (dispatches, pickups, flights)
     }
 
     /// Phase 2: Schedule PUSH trips for demands without demander drones.
@@ -522,9 +556,11 @@ impl DroneNetwork {
     fn schedule_push_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-    ) -> (DispatchNotificationBatch, CargoPickupBatch) {
+        drone_apply_delay: Ticks,
+    ) -> (DispatchNotificationBatch, CargoPickupBatch, FlightInfoBatch) {
         let mut dispatches = Vec::new();
         let mut pickups = Vec::new();
+        let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
 
         let min_energy_needed = |distance: TransportDistance| -> CompactEnergy {
@@ -572,6 +608,7 @@ impl DroneNetwork {
                     &mut self.supplier_cache,
                     self.id,
                     self.current_tick,
+                    drone_apply_delay,
                     &request,
                     supplier_id,
                     supplier_slot,
@@ -582,6 +619,7 @@ impl DroneNetwork {
                     supplier_id,
                     &mut dispatches,
                     &mut pickups,
+                    &mut flights,
                 ) {
                     fulfilled_keys.push(request_id);
                     break;
@@ -594,10 +632,11 @@ impl DroneNetwork {
             &mut self.pending_dispatches,
             fulfilled_keys,
         );
-        (dispatches, pickups)
+        (dispatches, pickups, flights)
     }
 
-    /// Creates a flight, dispatch notification, and pickup for a matched demand-supplier pair.
+    /// Creates a flight, dispatch notification, pickup, and Phase 1.6
+    /// `FlightInfo` for a matched demand-supplier pair.
     ///
     /// Returns `Some(request_id)` if the demand was fulfilled, `None` if quantity was
     /// insufficient to meet the min_batch threshold.
@@ -610,6 +649,7 @@ impl DroneNetwork {
         supplier_cache: &mut SupplierCache,
         network_id: DroneNetworkId,
         current_tick: Ticks,
+        drone_apply_delay: Ticks,
         request: &DemandRequest,
         supplier_id: StationRef,
         supplier_slot: StationSlotId,
@@ -620,6 +660,7 @@ impl DroneNetwork {
         dispatcher_and_owner: StationRef,
         dispatches: &mut DispatchNotificationBatch,
         pickups: &mut CargoPickupBatch,
+        flights: &mut FlightInfoBatch,
     ) -> Option<RequestId> {
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
         let energy_cost = trip_cost.energy_cost;
@@ -678,6 +719,61 @@ impl DroneNetwork {
                 quantity,
             },
         ));
+
+        // Phase 1.6 — broadcast-per-flight payload. `dispatch_tick`
+        // is offset by `drone_apply_delay` so the per-segment apply
+        // queue fires once the wire payload (or the server's local
+        // sync_drone_queues equivalent) has had time to enqueue the
+        // event. `dst_arrival_tick` and `return_tick` ride that same
+        // offset; the legacy `arrival_tick` above stays anchored to
+        // `current_tick` so the server's `flight_arrays` continues
+        // to advance the legacy CargoDelivery / DroneReturn emission
+        // schedule unchanged during the migration window.
+        let dispatch_tick = current_tick.wrapping_add(drone_apply_delay);
+        let dst_arrival_tick = dispatch_tick.wrapping_add(travel_ticks);
+        let return_tick = dispatch_tick.wrapping_add(travel_ticks.wrapping_mul(2));
+        let direction = if dispatcher_and_owner == supplier_id {
+            FlightDirection::Push
+        } else {
+            FlightDirection::Pull
+        };
+        let (src_ref, dst_ref, src_pos, dst_pos, fi_src_slot, fi_dst_slot) = match direction {
+            FlightDirection::Push => (
+                supplier_id,
+                request.demander,
+                capacity.coordinates,
+                request.demander_coords,
+                supplier_slot,
+                request.demander_slot,
+            ),
+            FlightDirection::Pull => (
+                request.demander,
+                supplier_id,
+                request.demander_coords,
+                capacity.coordinates,
+                request.demander_slot,
+                supplier_slot,
+            ),
+        };
+        flights.push(FlightInfo {
+            flight_id,
+            request_id: request.request_id,
+            network_id,
+            src: src_ref,
+            dst: dst_ref,
+            direction,
+            transport_mode,
+            item_type: request.item_type,
+            quantity,
+            src_slot: fi_src_slot,
+            dst_slot: fi_dst_slot,
+            src_pos,
+            dst_pos,
+            energy_cost,
+            dispatch_tick,
+            dst_arrival_tick,
+            return_tick,
+        });
 
         supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
 
@@ -878,7 +974,7 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 1);
 
         // Schedule trips
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // In PULL mode, demander should be the dispatcher
         assert_eq!(dispatches.len(), 1);
@@ -941,7 +1037,7 @@ mod tests {
         network.ingest_demand_requests(&[demand]);
 
         // Schedule trips - PULL phase will skip (no drone), PUSH phase should match
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // In PUSH mode, supplier should be the dispatcher
         assert_eq!(dispatches.len(), 1);
@@ -1020,7 +1116,7 @@ mod tests {
         assert_eq!(network.pending_demand_count(), 2);
 
         // Schedule trips
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // Should have 2 dispatches
         assert_eq!(dispatches.len(), 2);
@@ -1087,7 +1183,7 @@ mod tests {
         network.ingest_demand_requests(&[demand]);
 
         // Schedule trips - PULL phase skips (no drone), PUSH phase skips (not push_enabled)
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // No dispatches since PUSH is not enabled on supplier
         assert_eq!(dispatches.len(), 0);
@@ -1145,7 +1241,7 @@ mod tests {
         };
         network.ingest_demand_requests(&[demand]);
 
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
 
         assert_eq!(dispatches.len(), 1);
         let (_, dispatch) = &dispatches[0];
@@ -1257,7 +1353,7 @@ mod tests {
         network.ingest_demand_requests(&[demand]);
 
         // Schedule - demand gets fulfilled and moved to pending_dispatches
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
         assert_eq!(dispatches.len(), 1);
         assert_eq!(network.pending_demand_count(), 0);
 
@@ -1312,7 +1408,7 @@ mod tests {
             ..base_demand_request()
         };
         network.ingest_demand_requests(&[demand]);
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
         assert_eq!(dispatches.len(), 1);
 
         let arrival_tick = dispatches[0].1.arrival_tick;
@@ -1367,7 +1463,7 @@ mod tests {
             ..base_demand_request()
         };
         network.ingest_demand_requests(&[demand]);
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
         let arrival_tick = dispatches[0].1.arrival_tick;
 
         // Step 1: Outbound arrival → transitions to Returning
@@ -1454,7 +1550,7 @@ mod tests {
         ];
         network.ingest_demand_requests(&demands);
 
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // First demand should get 10, second should get 5 (remaining capacity)
         assert_eq!(dispatches.len(), 2);
@@ -1524,7 +1620,7 @@ mod tests {
         network.ingest_demand_requests(&demands);
         assert_eq!(network.pending_demand_count(), 10);
 
-        let (dispatches, pickups) = network.schedule_trips(&cost_config);
+        let (dispatches, pickups, _) = network.schedule_trips(&cost_config, 1);
 
         // All 10 requests should be fulfilled (closest supplier exhausted first)
         assert_eq!(dispatches.len(), 10);
@@ -1582,7 +1678,7 @@ mod tests {
             ..base_demand_request()
         };
         network.ingest_demand_requests(&[demand]);
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
         assert_eq!(dispatches.len(), 1);
 
         // pending_dispatches should have the request
@@ -1628,18 +1724,18 @@ mod tests {
 
         // Advance one schedule pass — no supplier, demand stays.
         let cost_config = test_cost_config();
-        let _ = network.schedule_trips(&cost_config);
+        let _ = network.schedule_trips(&cost_config, 1);
         assert_eq!(network.pending_demand_count(), 1);
 
         // Below threshold: not expired.
         network.set_tick(50);
-        let expired = network.expire_old_demands(100);
+        let expired = network.expire_old_demands(100, 1);
         assert!(expired.is_empty());
         assert_eq!(network.pending_demand_count(), 1);
 
         // Past threshold: expires and routes to demander's segment.
         network.set_tick(150);
-        let expired = network.expire_old_demands(100);
+        let expired = network.expire_old_demands(100, 1);
         assert_eq!(expired.len(), 1);
         let (segment_id, msg) = &expired[0];
         assert_eq!(*segment_id, demander_segment);
@@ -1684,13 +1780,13 @@ mod tests {
             ..base_demand_request()
         }]);
 
-        let _ = network.schedule_trips(&cost_config);
+        let _ = network.schedule_trips(&cost_config, 1);
         // Now the demand has been moved to `pending_dispatches`.
         assert_eq!(network.pending_demand_count(), 0);
         assert_eq!(network.pending_dispatches.len(), 1);
 
         network.set_tick(1000);
-        let expired = network.expire_old_demands(100);
+        let expired = network.expire_old_demands(100, 1);
         assert!(expired.is_empty());
         assert_eq!(network.pending_dispatches.len(), 1);
     }
@@ -1735,7 +1831,7 @@ mod tests {
         }]);
 
         // Schedule succeeds and moves the demand into `pending_dispatches`.
-        let (dispatches, _) = network.schedule_trips(&cost_config);
+        let (dispatches, _, _) = network.schedule_trips(&cost_config, 1);
         assert_eq!(dispatches.len(), 1);
         assert_eq!(network.pending_dispatches.len(), 1);
 
@@ -1764,19 +1860,19 @@ mod tests {
             GlobalPosition::at_origin(10, 0),
             500,
         )]);
-        let _ = network.schedule_trips(&cost_config);
+        let _ = network.schedule_trips(&cost_config, 1);
         assert_eq!(network.pending_demand_count(), 1);
 
         // 99 ticks past re-queue: still alive (would be ancient if we used
         // the original submission tick).
         network.set_tick(599);
-        let expired = network.expire_old_demands(100);
+        let expired = network.expire_old_demands(100, 1);
         assert!(expired.is_empty(), "demand expired one tick too early");
         assert_eq!(network.pending_demand_count(), 1);
 
         // 101 ticks past re-queue: now genuinely aged out.
         network.set_tick(601);
-        let expired = network.expire_old_demands(100);
+        let expired = network.expire_old_demands(100, 1);
         assert_eq!(expired.len(), 1);
         assert_eq!(expired[0].1.request_id, request_id);
         assert_eq!(network.pending_demand_count(), 0);
@@ -1802,7 +1898,7 @@ mod tests {
         demand.demander = demander;
         network.pending_demands.insert(request_id, demand);
 
-        let demand_expirations = network.cleanup_for_removed_station(demander, 0);
+        let demand_expirations = network.cleanup_for_removed_station(demander, 0, 1);
 
         assert!(demand_expirations.is_empty());
         assert!(network.pending_demands.is_empty());
@@ -1847,7 +1943,7 @@ mod tests {
             transport_mode: TransportMode::Global,
         });
 
-        let demand_expirations = network.cleanup_for_removed_station(owner, 50);
+        let demand_expirations = network.cleanup_for_removed_station(owner, 50, 1);
 
         assert_eq!(demand_expirations.len(), 1);
         assert_eq!(demand_expirations[0].0, demander.segment);
@@ -1892,7 +1988,7 @@ mod tests {
             transport_mode: TransportMode::Global,
         });
 
-        let demand_expirations = network.cleanup_for_removed_station(supplier, 50);
+        let demand_expirations = network.cleanup_for_removed_station(supplier, 50, 1);
 
         assert_eq!(demand_expirations.len(), 1);
         assert_eq!(demand_expirations[0].0, demander.segment);

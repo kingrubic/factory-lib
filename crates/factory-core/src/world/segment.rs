@@ -1231,6 +1231,29 @@ impl Segment {
         self.drone_state.drain_incoming_demand_expirations();
     }
 
+    /// Phase 1.6 — drains every drone event scheduled at exactly
+    /// `tick` from this segment's apply queue and applies each one
+    /// in turn via [`SegmentDroneState::process_drone_event`].
+    ///
+    /// Replaces the legacy `drain_incoming_*` per-kind drains for
+    /// segments sourced via the [`crate::drone::messages::FlightInfo`]
+    /// pipeline (server's local segments from Phase 1.6B; clients
+    /// from Phase 1.6C).
+    pub fn drain_and_process_drone_events_at(&mut self, tick: Ticks) {
+        let events = self.drone_state.drain_drone_events_at(tick);
+        let segment_id = self.id;
+        let current_tick = self.current_tick;
+        for (kind, flight) in events {
+            self.drone_state.process_drone_event(
+                segment_id,
+                current_tick,
+                &mut self.power_buffers,
+                kind,
+                &flight,
+            );
+        }
+    }
+
     /// Generates demand requests for all demanding stations.
     pub fn generate_demand_requests(
         &mut self,

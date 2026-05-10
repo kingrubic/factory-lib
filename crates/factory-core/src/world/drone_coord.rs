@@ -6,8 +6,8 @@
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
+    DispatchNotification, DroneReturn, FlightInfo,
 };
 use crate::drone::network::DemandExpiredBatch;
 use factory_types::{DroneNetworkId, SegmentId, Ticks};
@@ -67,6 +67,16 @@ pub struct NetworkOutputs {
     /// and from mutation-driven cleanup (e.g. station removal — see
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]).
     pub demand_expirations: DemandExpiredBatch,
+    /// Phase 1.6 broadcast-per-flight payloads. One entry per
+    /// scheduled flight; delivered to every client whose
+    /// `assigned_worlds` covers either `flight.src.world` or
+    /// `flight.dst.world`. Server-local segments source per-segment
+    /// effects from this list (via `enqueue_flight_events`); the
+    /// legacy `pickups` / `dispatches` / `cargo` / `returns` fields
+    /// continue to ride the wire to clients still on the legacy
+    /// drain path until [`FlightInfo`]-side ingest lands client-side
+    /// and the four legacy kinds are removed in Phase 1.6E.
+    pub flights: Vec<FlightInfo>,
 }
 
 impl Universe {
@@ -112,6 +122,7 @@ impl Universe {
         drone_networks: &[&Arc<Mutex<DroneNetwork>>],
         collected: CollectedPending,
         current_tick: Ticks,
+        drone_apply_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
         let mut outputs = NetworkOutputs {
@@ -164,18 +175,23 @@ impl Universe {
 
             // Ingest demand requests and run scheduling
             network.ingest_demand_requests(&network_demand_requests);
-            let (dispatches, new_pickups) = network.schedule_trips(cost_config);
+            let (dispatches, new_pickups, new_flights) =
+                network.schedule_trips(cost_config, drone_apply_delay);
             outputs.dispatches.extend(dispatches);
             outputs.pickups.extend(new_pickups);
+            outputs.flights.extend(new_flights);
 
             // Drop pending demands that aged past the network expiry and route a
             // DemandExpired back to each originating segment so it can release
             // the slot reservation. Threshold must be < segment-side
             // DEMAND_REQUEST_TIMEOUT so this path fires before the segment's
             // safety-net sweep.
-            outputs
-                .demand_expirations
-                .extend(network.expire_old_demands(crate::drone::NETWORK_DEMAND_EXPIRY_TICKS));
+            outputs.demand_expirations.extend(
+                network.expire_old_demands(
+                    crate::drone::NETWORK_DEMAND_EXPIRY_TICKS,
+                    drone_apply_delay,
+                ),
+            );
 
             // Advance flights and collect deliveries/returns
             let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
@@ -187,79 +203,49 @@ impl Universe {
         outputs
     }
 
-    /// Syncs drone queues at the barrier between phases.
+    /// Syncs drone state at the barrier between phases.
     ///
-    /// 1. Bucket network outputs by destination segment, push them in one lock
-    ///    per segment.
-    /// 2. Collect capacity broadcasts, distribute to caches, and swap buffers
-    ///    in one lock per segment.
+    /// Phase 1.6B: server's local segments are sourced exclusively
+    /// from [`FlightInfo`] (via the per-segment apply queue) and
+    /// [`DemandExpired`] (via the universe-level apply queue). The
+    /// legacy `pickups` / `cargo` / `returns` / `dispatches` /
+    /// `demand_expirations` tuples in `outputs` continue to ride
+    /// the wire to clients still on the legacy drain path; they are
+    /// not pushed into the server's own segment queues to avoid
+    /// double-applying through both the new and legacy code paths.
     ///
-    /// Borrows `outputs` so the caller can keep ownership for downstream
-    /// per-client wire fan-out — the per-kind elements are all `Copy`,
-    /// so we iterate without consuming.
-    pub(super) fn sync_drone_queues(&self, outputs: &NetworkOutputs) {
+    /// Phase 1.6E will delete the legacy fields entirely once
+    /// client-side ingest has migrated to the new path (1.6C) and
+    /// the gate-test coverage (1.6D) has landed.
+    ///
+    /// Borrows `outputs` so the caller can keep ownership for
+    /// downstream per-client wire fan-out — every payload field is
+    /// `Copy`, so we iterate without consuming.
+    pub(super) fn sync_drone_queues(&mut self, outputs: &NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
-        // Bucket all routed messages by destination segment so we take each
-        // segment's lock exactly once during the push phase.
-        let mut per_segment: std::collections::BTreeMap<SegmentId, SegmentInbox> =
-            std::collections::BTreeMap::new();
-        for &(segment_id, pickup) in &outputs.pickups {
-            per_segment
-                .entry(segment_id)
-                .or_default()
-                .pickups
-                .push(pickup);
-        }
-        for &(segment_id, cargo) in &outputs.cargo {
-            per_segment.entry(segment_id).or_default().cargo.push(cargo);
-        }
-        for &(segment_id, drone_return) in &outputs.returns {
-            per_segment
-                .entry(segment_id)
-                .or_default()
-                .returns
-                .push(drone_return);
-        }
-        for &(segment_id, dispatch) in &outputs.dispatches {
-            per_segment
-                .entry(segment_id)
-                .or_default()
-                .dispatches
-                .push(dispatch);
-        }
-        for &(segment_id, expired) in &outputs.demand_expirations {
-            per_segment
-                .entry(segment_id)
-                .or_default()
-                .demand_expirations
-                .push(expired);
+        // Per-flight broadcast routing on the server's own
+        // segments: enqueue Dispatch/Pickup/Delivery/Return events
+        // at their flight-info-stamped ticks and upsert the render
+        // registry. Single source of truth for server-local apply.
+        for flight in &outputs.flights {
+            self.enqueue_flight_events(flight);
         }
 
-        for (segment_id, inbox) in per_segment {
-            let Some(segment_arc) = self.segment_arc(segment_id) else {
-                continue;
-            };
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let queues = segment.drone_state_mut().drone_queues_mut();
-            for p in inbox.pickups {
-                queues.push_pickup(p);
-            }
-            for c in inbox.cargo {
-                queues.push_cargo(c);
-            }
-            for r in inbox.returns {
-                queues.push_drone_return(r);
-            }
-            for d in inbox.dispatches {
-                queues.push_dispatch(d);
-            }
-            for e in inbox.demand_expirations {
-                queues.push_demand_expiration(e);
-            }
+        // Cancellation routing on the server's own segments: queue
+        // each [`DemandExpired`] for application at its stamped
+        // `apply_at_tick`. The legacy push-into-incoming-queue path
+        // for cancellations is replaced by this universe-level
+        // apply queue; clients still drain the legacy queue until
+        // Phase 1.6C migrates them.
+        for &(demander_segment, expired) in &outputs.demand_expirations {
+            self.queue_demand_expired_apply(demander_segment, expired);
         }
 
-        // Collect all capacity updates that were broadcast this tick.
+        // Capacity-broadcast bookkeeping (unchanged): pull
+        // outgoing_capacity from each segment, distribute back into
+        // each segment's supplier cache for the next scheduling
+        // cycle, and swap drone-queue buffers.
         let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
         for segment_arc in self.all_segment_arcs() {
             all_capacity_updates.extend(
@@ -272,7 +258,6 @@ impl Universe {
             );
         }
 
-        // Broadcast capacity + swap buffers in a single lock per segment.
         let current_tick = self.current_tick;
         for segment_arc in self.all_segment_arcs() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
@@ -283,13 +268,4 @@ impl Universe {
             queues.swap_buffers();
         }
     }
-}
-
-#[derive(Default)]
-struct SegmentInbox {
-    pickups: Vec<CargoPickup>,
-    cargo: Vec<CargoDelivery>,
-    returns: Vec<DroneReturn>,
-    dispatches: Vec<DispatchNotification>,
-    demand_expirations: Vec<DemandExpired>,
 }
