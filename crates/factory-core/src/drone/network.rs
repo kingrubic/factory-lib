@@ -13,17 +13,17 @@ use std::sync::{Arc, Mutex};
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
-use crate::drone::flight::{FlightArrays, FlightDisposition, FlightRequest};
+use crate::drone::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
 use crate::drone::messages::{
     CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
+    DispatchNotification, DroneReturn, FlightDisposition,
 };
 use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
 use crate::utils::DenseMap;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, RequestId, SegmentId, StationRef, StationSlotId, Ticks,
-    TransportCostConfigId,
+    CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
+    Ticks, TransportCostConfigId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -289,20 +289,38 @@ impl DroneNetwork {
         for entry in &flight_cleanup {
             self.pending_dispatches.remove(&entry.request_id);
             match entry.disposition {
-                FlightDisposition::OwnerKilledOutbound | FlightDisposition::Converted => {
+                FlightCleanupDisposition::OwnerKilledOutbound
+                | FlightCleanupDisposition::Converted => {
+                    let (disposition, new_return_tick) = match entry.disposition {
+                        FlightCleanupDisposition::OwnerKilledOutbound => {
+                            (FlightDisposition::OwnerKilledOutbound, None)
+                        }
+                        FlightCleanupDisposition::Converted => {
+                            (FlightDisposition::Converted, Some(entry.new_return_tick))
+                        }
+                        FlightCleanupDisposition::OwnerKilledReturning => unreachable!(),
+                    };
                     demand_expirations.push((
                         entry.demander_segment,
                         DemandExpired {
                             request_id: entry.request_id,
                             network_id: entry.network_id,
+                            flight_id: entry.flight_id,
+                            disposition,
+                            apply_at_tick: current_tick,
+                            new_return_tick,
                         },
                     ));
                 }
                 // Cargo already delivered before owner removal; the
                 // demander's pending entry was cleared by the prior
                 // tick's drain_incoming_cargo. No reservation to
-                // release.
-                FlightDisposition::OwnerKilledReturning => {}
+                // release. Phase 1.6 will broaden this to emit
+                // DemandExpired with `OwnerKilledReturning` so
+                // destination-only clients can sweep their queued
+                // Return event — see docs/claude/drone-subsystem.md
+                // §"Phase 1.6 (Path B)" disposition matrix.
+                FlightCleanupDisposition::OwnerKilledReturning => {}
             }
         }
 
@@ -373,6 +391,10 @@ impl DroneNetwork {
                     DemandExpired {
                         request_id,
                         network_id: net,
+                        flight_id: FlightId::NONE,
+                        disposition: FlightDisposition::AgedOut,
+                        apply_at_tick: current,
+                        new_return_tick: None,
                     },
                 ));
                 false

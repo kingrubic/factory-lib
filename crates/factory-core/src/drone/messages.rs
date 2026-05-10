@@ -10,6 +10,162 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
+// Phase 1.6 — Per-flight broadcast wire surface
+// =============================================================================
+
+/// Direction of cargo flow on a flight, distinct from [`TransportMode`]
+/// (which is `Local` / `Global` and parameterises energy cost / range).
+///
+/// * `Push` — supplier dispatches; cargo flows src → dst. Drone owner is
+///   the supplier; pickup happens at src, delivery at dst.
+/// * `Pull` — demander dispatches; cargo flows dst → src. Drone owner is
+///   the demander; pickup happens at dst, delivery at src.
+///
+/// In both modes the **owner** is `src` and the drone returns to `src`
+/// after the round trip — `Push` vs `Pull` selects which endpoint is
+/// the dispatcher and where cargo is picked up vs delivered.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Archive, RkyvDeserialize, RkyvSerialize,
+)]
+pub enum FlightDirection {
+    /// Supplier-dispatched, cargo src → dst.
+    #[default]
+    Push,
+    /// Demander-dispatched, cargo dst → src.
+    Pull,
+}
+
+/// How a [`DemandExpired`] cancellation was resolved on the server.
+///
+/// This is the **wire-format** disposition — distinct from
+/// [`crate::drone::FlightCleanupDisposition`], which describes how a
+/// flight cleanup pass resolved an in-flight drone (subset of variants
+/// here). Phase 1.6 carries the wire-format disposition on
+/// [`DemandExpired`] so per-segment apply-time logic can branch on the
+/// same enum the server emitted, including the pre-dispatch /
+/// age-based-expiry case which has no flight to clean up.
+///
+/// Disposition matrix (from `docs/claude/drone-subsystem.md` §"Phase
+/// 1.6 (Path B)"):
+///
+/// | Variant | When emitted | `new_return_tick` | Apply effects |
+/// |---|---|---|---|
+/// | `OwnerKilledOutbound` | Owner=src removed during Outbound | `None` | Drop all queued events for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
+/// | `OwnerKilledReturning` | Owner=src removed during Returning | `None` | Drop queued Return event for `flight_id`; mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
+/// | `Converted` | Other endpoint removed during Outbound | `Some(new_tick)` | Drop queued Pickup/Delivery for `flight_id`; clear demander `pending_request`; re-queue Return at `new_tick`; mark `active_flights` ConvertedReturning |
+/// | `AgedOut` | `pending_demands` aged past expiry without being scheduled | `None` | Clear demander `pending_request`; no flight ever existed |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum FlightDisposition {
+    /// Owner=src station removed while flight was Outbound. Cargo lost,
+    /// demander reservation must be released.
+    OwnerKilledOutbound,
+    /// Owner=src station removed while flight was Returning. Cargo
+    /// already delivered; no demander reservation to release.
+    OwnerKilledReturning,
+    /// Non-owner endpoint removed mid-Outbound. Flight converts to
+    /// Returning and the drone goes home empty; demander reservation
+    /// released and a new Return event re-queued at `new_return_tick`.
+    Converted,
+    /// `pending_demands` aged past the network's expiry threshold
+    /// without being matched. No flight was ever dispatched, so no
+    /// flight-side cleanup is needed; `flight_id` is
+    /// [`FlightId::NONE`] for this disposition.
+    AgedOut,
+}
+
+/// Single source of truth on the wire for a drone flight — Phase 1.6
+/// (Path B) consolidation of `DispatchNotification` + `CargoPickup` +
+/// `CargoDelivery` + `DroneReturn` into one broadcast-per-flight
+/// payload. Recipients with subscriptions to either `src.world` or
+/// `dst.world` derive per-segment effects locally via
+/// `enqueue_flight_events` + per-tick `drain_drone_events_at`.
+///
+/// Carries every tick the flight touches a segment so a destination-
+/// only client (subscribed to `dst.world` but not `src.world`) can
+/// schedule the dst-side delivery without needing the source-segment
+/// view. Same FlightInfo is consumed by the server's own segments —
+/// the server does not double-emit the legacy narrow kinds to its own
+/// queues.
+///
+/// Inserted into [`crate::world::Universe::active_flights`] on
+/// receipt; auto-cleaned past `return_tick + small_margin` by the
+/// universe's per-tick maintenance pass. Status mutates on
+/// [`DemandExpired`] arrival.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct FlightInfo {
+    /// Network-local flight identifier — uniquely names this flight
+    /// within the originating drone network. Pair with `network_id`
+    /// for a globally unique key on the receiving side.
+    pub flight_id: FlightId,
+    /// The demand this flight is fulfilling.
+    pub request_id: RequestId,
+    /// Network the flight belongs to. Combined with `flight_id` for
+    /// the [`crate::world::Universe::active_flights`] composite key.
+    pub network_id: DroneNetworkId,
+    /// Owner endpoint — the drone lives here when not in flight, and
+    /// returns here at `return_tick`.
+    pub src: StationRef,
+    /// The other endpoint of the flight.
+    pub dst: StationRef,
+    /// Cargo flow direction: `Push` (cargo src→dst) or `Pull` (cargo
+    /// dst→src). See [`FlightDirection`].
+    pub direction: FlightDirection,
+    /// Local vs Global drone (energy cost / range parameter).
+    pub transport_mode: TransportMode,
+    pub item_type: ItemType,
+    pub quantity: u16,
+    /// Slot at `src` involved in the cargo move (supplier slot for
+    /// Push, demander slot for Pull).
+    pub src_slot: StationSlotId,
+    /// Slot at `dst` involved in the cargo move (demander slot for
+    /// Push, supplier slot for Pull).
+    pub dst_slot: StationSlotId,
+    /// Cached coordinate of the src station for renderer interpolation.
+    pub src_pos: GlobalPosition,
+    /// Cached coordinate of the dst station for renderer interpolation.
+    pub dst_pos: GlobalPosition,
+    /// Total round-trip energy cost; consumed at dispatch time.
+    pub energy_cost: CompactEnergy,
+    /// Tick at which the drone leaves `src`. Equal to `T_decide +
+    /// drone_apply_delay`; minimum 1 tick after the scheduling tick to
+    /// give every segment's pre-phase a chance to drain the event.
+    pub dispatch_tick: Ticks,
+    /// Tick at which the drone reaches `dst`.
+    pub dst_arrival_tick: Ticks,
+    /// Tick at which the drone arrives back at `src`.
+    pub return_tick: Ticks,
+}
+
+/// Internal per-segment apply-queue tag — describes which side-effect
+/// a queued [`FlightInfo`] entry should apply at its scheduled tick.
+///
+/// Not a wire-format message on its own; the `(DroneEventKind,
+/// FlightInfo)` tuple lives in [`crate::drone::SegmentDroneState`]'s
+/// drone-apply queue and is drained during the segment pre-phase. The
+/// derive set includes rkyv archive so the queue can be snapshotted
+/// alongside the rest of segment state.
+///
+/// Effect summary (mode-aware via `flight.direction`):
+///
+/// | Kind | Owner segment (==src) action | Other segment (==dst) action |
+/// |---|---|---|
+/// | `Dispatch` | Decrement available drones at `flight.src`; deduct `flight.energy_cost` | n/a — never queued on dst |
+/// | `Pickup` | (Push) decrement supplier slot at `src_slot` | (Pull) decrement supplier slot at `dst_slot` |
+/// | `Delivery` | (Pull) increment demander slot at `src_slot`; clear pending_request | (Push) increment demander slot at `dst_slot`; clear pending_request |
+/// | `Return` | Increment available drones at `flight.src` | n/a — never queued on dst |
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum DroneEventKind {
+    /// Drone leaves `src`: drone count decrement + energy consume.
+    Dispatch,
+    /// Cargo picked up from the source slot of the cargo flow.
+    Pickup,
+    /// Cargo delivered to the destination slot of the cargo flow.
+    Delivery,
+    /// Drone arrives back at `src`: drone count increment.
+    Return,
+}
+
+// =============================================================================
 // Capacity Updates (Supplier → Network → All Segments)
 // =============================================================================
 
@@ -189,6 +345,27 @@ pub struct DemandExpired {
     pub request_id: RequestId,
     /// Drone network the request was submitted to.
     pub network_id: DroneNetworkId,
+    /// The flight this cancellation refers to. [`FlightId::NONE`] for
+    /// [`FlightDisposition::AgedOut`] — that disposition fires before
+    /// any flight is allocated. Carried so the per-segment apply path
+    /// can drop queued events keyed by `flight_id` without a
+    /// per-disposition branch.
+    pub flight_id: FlightId,
+    /// Which kind of cancellation this is. Drives the apply-time
+    /// branch (drop-all vs drop-pickup-only-and-requeue-return vs
+    /// pre-dispatch reservation release). See
+    /// [`FlightDisposition`].
+    pub disposition: FlightDisposition,
+    /// Tick at which the apply path runs. Server emits at
+    /// `T_decide + drone_apply_delay` so all clients have time to
+    /// receive and schedule before the per-segment pre-phase drains
+    /// the event.
+    pub apply_at_tick: Ticks,
+    /// New return tick for [`FlightDisposition::Converted`] — the
+    /// converted flight's drone goes home empty along the original
+    /// owner-→destination travel time, so the existing Return event
+    /// is re-queued at this tick. `None` for every other disposition.
+    pub new_return_tick: Option<Ticks>,
 }
 
 // =============================================================================

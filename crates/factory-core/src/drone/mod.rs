@@ -154,8 +154,8 @@ use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId, StationRef,
-    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
+    DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
+    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use station::StationSlotOps;
@@ -166,12 +166,13 @@ pub use config::{
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
 pub use flight::{
-    DroneFlightState, FlightArrays, FlightCleanupEntry, FlightDisposition, FlightRequest,
+    DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
     ObservedFlightState,
 };
 pub use messages::{
-    CapacityUpdate, CargoDelivery, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchFailureReason, DispatchNotification, DroneReturn,
+    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
+    DispatchFailureReason, DispatchNotification, DroneEventKind, DroneReturn, FlightDirection,
+    FlightDisposition, FlightInfo,
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
@@ -239,7 +240,46 @@ pub struct SegmentDroneState {
     /// `flight_arrays`, which are also serialized and reference the same
     /// [`RequestId`]s.
     pending_requests: BTreeMap<RequestId, PendingRequest>,
+    /// Phase 1.6 per-segment drone-event apply queue.
+    ///
+    /// Keyed by the absolute tick at which the queued event should
+    /// fire. Each entry is a `(DroneEventKind, FlightInfo)` tuple —
+    /// the event kind selects the per-segment side-effect, the
+    /// inlined `FlightInfo` carries every parameter needed to apply
+    /// it without a network-side lookup.
+    ///
+    /// Populated locally by:
+    /// * the wire-driven ingest path on clients (each [`FlightInfo`]
+    ///   broadcast resolves into 2-4 queued events on the touched
+    ///   `src` / `dst` segments), and
+    /// * the symmetric server-side ingest after the scheduler emits a
+    ///   flight (server's own segments queue identically to clients).
+    ///
+    /// Drained at the segment pre-phase by [`Segment::drain_drone_events_at`]
+    /// (TODO Phase 1.6B/C) and consumed by [`Self::process_drone_event`].
+    /// Cancellations apply through [`Self::drop_drone_events_for_flight`]
+    /// before the next pre-phase, with optional re-queue at
+    /// `new_return_tick` for [`FlightDisposition::Converted`].
+    ///
+    /// **BTreeMap** for deterministic iteration order across server
+    /// and client mirrors. Inner `Vec` order is retained — within a
+    /// tick the queue effectively orders events by ingest order; per
+    /// the design, no two events on the same segment+tick depend on
+    /// each other (they target disjoint slots / counters or the same
+    /// counter monotonically).
+    ///
+    /// Serialized so snapshots preserve scheduled events past a
+    /// resync barrier.
+    drone_apply_queue: BTreeMap<Ticks, Vec<DroneApplyEvent>>,
 }
+
+/// Queued drone-event entry: the event kind plus the inlined
+/// [`FlightInfo`] needed to apply it. Stored on
+/// [`SegmentDroneState`]'s internal apply queue (see
+/// [`SegmentDroneState::queue_drone_event`]); rkyv-serialized via
+/// the outer struct so no extra derive is required here beyond the
+/// [`DroneEventKind`] / [`FlightInfo`] derives.
+pub type DroneApplyEvent = (DroneEventKind, FlightInfo);
 
 impl Default for SegmentDroneState {
     fn default() -> Self {
@@ -254,6 +294,7 @@ impl SegmentDroneState {
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
             pending_requests: BTreeMap::new(),
+            drone_apply_queue: BTreeMap::new(),
         }
     }
 
@@ -283,6 +324,167 @@ impl SegmentDroneState {
 
     pub fn pending_requests_mut(&mut self) -> &mut BTreeMap<RequestId, PendingRequest> {
         &mut self.pending_requests
+    }
+
+    // =========================================================================
+    // Phase 1.6 — Per-flight apply queue
+    // =========================================================================
+    //
+    // The apply queue is the segment-side counterpart to the
+    // server's `FlightInfo` broadcasts: each broadcast resolves
+    // locally into 2-4 per-tick events (Dispatch/Pickup/Delivery/
+    // Return), enqueued at the wire-supplied tick. The segment
+    // pre-phase drains and applies them in order.
+    //
+    // No callers in 1.6A — wire-driven ingest lands in 1.6B/C and
+    // exercises this surface. Methods are pub(crate) until the
+    // ingest path needs them.
+
+    /// Queues a drone event to fire at `tick`. Caller is responsible
+    /// for ensuring the queueing segment is the routing target for
+    /// this event kind (see [`DroneEventKind`] effect table).
+    pub fn queue_drone_event(&mut self, tick: Ticks, kind: DroneEventKind, flight: FlightInfo) {
+        self.drone_apply_queue
+            .entry(tick)
+            .or_default()
+            .push((kind, flight));
+    }
+
+    /// Removes and returns all events scheduled at exactly `tick`.
+    /// Returns an empty `Vec` if there are no events for the tick.
+    pub fn drain_drone_events_at(&mut self, tick: Ticks) -> Vec<DroneApplyEvent> {
+        self.drone_apply_queue.remove(&tick).unwrap_or_default()
+    }
+
+    /// Drops every queued event whose flight matches the given
+    /// `(network_id, flight_id)` composite key, regardless of
+    /// scheduled tick. Used by [`FlightDisposition::OwnerKilledOutbound`]
+    /// and by the pickup-and-delivery sweep that precedes a
+    /// [`FlightDisposition::Converted`] re-queue.
+    ///
+    /// `FlightId` is network-local in this codebase (see
+    /// [`crate::drone::flight::FlightArrays`]), so callers must pass
+    /// `network_id` to disambiguate against the same `FlightId` used
+    /// in a different network.
+    pub fn drop_drone_events_for_flight(
+        &mut self,
+        network_id: DroneNetworkId,
+        flight_id: FlightId,
+    ) {
+        for events in self.drone_apply_queue.values_mut() {
+            events.retain(|(_, f)| !(f.network_id == network_id && f.flight_id == flight_id));
+        }
+        self.drone_apply_queue.retain(|_, v| !v.is_empty());
+    }
+
+    /// Drops only queued events of the given kinds for `(network_id,
+    /// flight_id)`. Used by the [`FlightDisposition::Converted`]
+    /// apply path which needs to drop pending Pickup/Delivery while
+    /// preserving the flight identity for a re-queued Return at
+    /// `new_return_tick`.
+    pub fn drop_drone_event_kinds_for_flight(
+        &mut self,
+        network_id: DroneNetworkId,
+        flight_id: FlightId,
+        kinds: &[DroneEventKind],
+    ) {
+        for events in self.drone_apply_queue.values_mut() {
+            events.retain(|(kind, f)| {
+                !(f.network_id == network_id && f.flight_id == flight_id && kinds.contains(kind))
+            });
+        }
+        self.drone_apply_queue.retain(|_, v| !v.is_empty());
+    }
+
+    /// Applies a single drone event against this segment's drone
+    /// state. The caller is responsible for routing — events whose
+    /// target segment doesn't match `segment` are silently no-ops to
+    /// match the defensive routing pattern used by the legacy
+    /// `drain_incoming_*` siblings (replaced by this method in
+    /// Phase 1.6B/C).
+    ///
+    /// Mirrors the existing per-kind drains:
+    /// * `Dispatch` — `drain_incoming_dispatches` minus the
+    ///   feasibility re-check (server-authoritative),
+    /// * `Pickup` — `drain_incoming_pickups` plus immediate
+    ///   capacity rebroadcast,
+    /// * `Delivery` — `drain_incoming_cargo`,
+    /// * `Return` — `drain_drone_returns`.
+    pub fn process_drone_event(
+        &mut self,
+        segment: SegmentId,
+        current_tick: Ticks,
+        power_buffers: &mut StationPowerBuffers,
+        kind: DroneEventKind,
+        flight: &FlightInfo,
+    ) {
+        match kind {
+            DroneEventKind::Dispatch => {
+                if flight.src.segment != segment {
+                    return;
+                }
+                let local_id = flight.src.local;
+                let consumer_id = self.station_arrays.power_consumer_id(local_id);
+                power_buffers.consume_amount(consumer_id, flight.energy_cost);
+                self.station_arrays
+                    .dispatch_drone_for_mode(local_id, flight.transport_mode);
+            }
+            DroneEventKind::Pickup => {
+                let (pickup_segment, pickup_local, pickup_slot) = match flight.direction {
+                    FlightDirection::Push => {
+                        (flight.src.segment, flight.src.local, flight.src_slot)
+                    }
+                    FlightDirection::Pull => {
+                        (flight.dst.segment, flight.dst.local, flight.dst_slot)
+                    }
+                };
+                if pickup_segment != segment {
+                    return;
+                }
+                self.station_arrays
+                    .remove_items(pickup_local, pickup_slot, flight.quantity);
+                self.broadcast_slot_capacity(
+                    pickup_local,
+                    pickup_slot,
+                    flight.item_type,
+                    segment,
+                    current_tick,
+                    power_buffers,
+                );
+            }
+            DroneEventKind::Delivery => {
+                let (delivery_segment, delivery_local, delivery_slot) = match flight.direction {
+                    FlightDirection::Push => {
+                        (flight.dst.segment, flight.dst.local, flight.dst_slot)
+                    }
+                    FlightDirection::Pull => {
+                        (flight.src.segment, flight.src.local, flight.src_slot)
+                    }
+                };
+                if delivery_segment != segment {
+                    return;
+                }
+                self.station_arrays
+                    .add_items(delivery_local, delivery_slot, flight.quantity);
+                if let Some(pending) = self.pending_requests.remove(&flight.request_id) {
+                    self.station_arrays.slot_clear_incoming_reservation(
+                        delivery_local,
+                        delivery_slot,
+                        pending.reserved_quantity,
+                    );
+                }
+                self.station_arrays.wake(delivery_local, None);
+            }
+            DroneEventKind::Return => {
+                if flight.src.segment != segment {
+                    return;
+                }
+                let local_id = flight.src.local;
+                self.station_arrays
+                    .return_drone_for_mode(local_id, flight.transport_mode);
+                self.station_arrays.wake(local_id, None);
+            }
+        }
     }
 
     // =========================================================================

@@ -5,7 +5,7 @@
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn, FlightInfo,
 };
 use crate::drone::{DroneNetwork, StationInfo};
 use crate::execution::{SimulationPool, ThreadPool};
@@ -21,7 +21,7 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
-    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef,
+    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
     GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
@@ -75,6 +75,71 @@ impl DroneIngestMessage for DemandExpired {
     fn push_into(self, queues: &mut DroneQueues) {
         queues.push_demand_expiration(self);
     }
+}
+
+// =============================================================================
+// Phase 1.6 — Universe::active_flights render registry
+// =============================================================================
+
+/// Universe-level render-only entry tracking one in-flight drone.
+///
+/// Populated locally on receipt of a [`FlightInfo`] broadcast (server
+/// or client) and updated as cancellations / conversions arrive
+/// through the [`DemandExpired`] apply path. Read by renderers via
+/// [`Universe::active_flights`] / [`Universe::flight`].
+///
+/// Auto-cleaned past `flight.return_tick + small_margin` by the
+/// universe's per-tick maintenance pass — once a flight has returned,
+/// the per-segment apply path has already mutated authoritative
+/// state, so the render entry has nothing left to advertise.
+///
+/// Not part of the determinism oracle: the parent
+/// [`Universe::active_flights`] field is omitted from
+/// `UniverseSnapshot::snapshot` so render-only state stays out of
+/// per-world `state_hash`. Re-populated organically as the next
+/// tick's [`FlightInfo`] broadcasts arrive after a resync.
+#[derive(Debug, Clone)]
+pub struct ActiveFlight {
+    /// Original [`FlightInfo`] broadcast that opened this entry.
+    /// Renderers read coordinates / item type / quantity from here;
+    /// `dispatch_tick` / `dst_arrival_tick` / `return_tick` drive
+    /// interpolation along the leg.
+    pub flight: FlightInfo,
+    /// Current lifecycle status. Mutates from [`FlightStatus::Active`]
+    /// when a [`DemandExpired`] applies.
+    pub status: FlightStatus,
+}
+
+/// Renderer-visible lifecycle of a flight in [`ActiveFlight`].
+///
+/// Mirrors the disposition matrix in
+/// [`crate::drone::messages::FlightDisposition`]:
+///
+/// * `Active` — flight in progress per the original `FlightInfo` ticks.
+/// * `ConvertedReturning { new_return_tick }` — owner→destination
+///   path was cut (dst removed mid-Outbound). Drone is returning home
+///   empty along the original outbound travel time.
+/// * `Cancelled` — owner removed mid-Outbound; drone never arrives
+///   home. Renderer typically fades out the trail.
+/// * `DeliveryComplete` — owner removed mid-Returning; cargo was
+///   already delivered. Renderer can collapse the trail at the
+///   destination.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FlightStatus {
+    /// Flight is proceeding per the original `FlightInfo` schedule.
+    Active,
+    /// Mid-Outbound conversion: drone returns home empty at the
+    /// adjusted tick.
+    ConvertedReturning {
+        /// Tick at which the converted drone arrives back at `src`.
+        /// Replaces the original `return_tick` for renderer
+        /// interpolation.
+        new_return_tick: Ticks,
+    },
+    /// Owner-killed mid-Outbound: cargo lost, drone never returns.
+    Cancelled,
+    /// Owner-killed mid-Returning: cargo already delivered.
+    DeliveryComplete,
 }
 
 /// Error for operations that address entities within segments.
@@ -474,6 +539,32 @@ pub struct Universe {
     /// snapshotted, so resync converges without replaying these
     /// cleanup-driven expirations.
     pending_drone_demand_expirations: Vec<(SegmentId, crate::drone::messages::DemandExpired)>,
+
+    /// Phase 1.6 render-only registry of currently active flights.
+    ///
+    /// Populated on receipt of a [`FlightInfo`] (server-local emit
+    /// path AND client wire-ingest path use the same entry-points,
+    /// so the registry shape matches across roles), and mutated
+    /// through the [`DemandExpired`] apply path. Read by renderers
+    /// to draw drones in-flight; the per-segment apply queue is
+    /// authoritative for the simulation state itself.
+    ///
+    /// Keyed by `(network_id, flight_id)` because [`FlightId`] is
+    /// network-local in this codebase (see
+    /// [`crate::drone::flight::FlightArrays`]). The composite key
+    /// keeps server and client lookups symmetric.
+    ///
+    /// Universe itself isn't `Archive`-derived ([`UniverseSnapshot`]
+    /// is the rkyv container); this field is simply omitted from the
+    /// snapshot (and therefore from every per-world `state_hash`) to
+    /// keep render-only state out of the determinism oracle. The
+    /// on-the-wire source of truth is the [`FlightInfo`] /
+    /// [`DemandExpired`] stream itself, so post-resync mirrors
+    /// converge as the next tick's broadcasts repopulate the entries
+    /// that are still in flight.
+    ///
+    /// [`UniverseSnapshot`]: super::snapshot::UniverseSnapshot
+    active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>,
 }
 
 impl Universe {
@@ -531,6 +622,7 @@ impl Universe {
             pool,
             is_client_mirror,
             pending_drone_demand_expirations: Vec::new(),
+            active_flights: BTreeMap::new(),
         }
     }
 
@@ -1481,6 +1573,93 @@ impl Universe {
         &self,
     ) -> impl Iterator<Item = (DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> + '_ {
         self.drone_networks.iter()
+    }
+
+    // =========================================================================
+    // Phase 1.6 — active_flights render registry
+    // =========================================================================
+
+    /// Iterates every currently active flight in deterministic
+    /// `(network_id, flight_id)` order.
+    ///
+    /// Render-only; the per-segment apply queue and the
+    /// authoritative `flight_arrays` on each network drive simulation
+    /// state. See [`ActiveFlight`] for what each entry carries and
+    /// [`FlightStatus`] for lifecycle states.
+    pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
+        self.active_flights.values()
+    }
+
+    /// Looks up a single flight by `(network_id, flight_id)`. Returns
+    /// `None` when the flight has been auto-cleaned (past `return_tick
+    /// + small_margin`) or never existed in this mirror's view.
+    pub fn flight(&self, network_id: DroneNetworkId, flight_id: FlightId) -> Option<&ActiveFlight> {
+        self.active_flights.get(&(network_id, flight_id))
+    }
+
+    /// Inserts (or replaces) an [`ActiveFlight`] entry. Phase 1.6B/C
+    /// ingest paths call this on `FlightInfo` receipt; tests may
+    /// also use it directly. Returns the previous entry, if any —
+    /// duplicate inserts are a server bug, but we leave detection to
+    /// the caller (this method is content-addressable, idempotent
+    /// for the same `FlightInfo`).
+    pub fn upsert_active_flight(&mut self, flight: FlightInfo) -> Option<ActiveFlight> {
+        self.active_flights.insert(
+            (flight.network_id, flight.flight_id),
+            ActiveFlight {
+                flight,
+                status: FlightStatus::Active,
+            },
+        )
+    }
+
+    /// Updates the lifecycle status of an existing entry. No-op (and
+    /// returns `false`) when the entry has already been cleaned up;
+    /// the cancellation apply path is idempotent so this is fine.
+    pub fn update_flight_status(
+        &mut self,
+        network_id: DroneNetworkId,
+        flight_id: FlightId,
+        status: FlightStatus,
+    ) -> bool {
+        if let Some(entry) = self.active_flights.get_mut(&(network_id, flight_id)) {
+            entry.status = status;
+            true
+        } else {
+            false
+        }
+    }
+
+    /// Removes the named flight from the registry. Used by the
+    /// auto-cleanup pass after `return_tick` and by the explicit
+    /// remove path in cancellation flows that no longer need to be
+    /// drawn.
+    pub fn remove_active_flight(
+        &mut self,
+        network_id: DroneNetworkId,
+        flight_id: FlightId,
+    ) -> Option<ActiveFlight> {
+        self.active_flights.remove(&(network_id, flight_id))
+    }
+
+    /// Drops every flight whose effective end-tick is at or before
+    /// `current_tick - margin`. Effective end is `return_tick` for
+    /// every status except [`FlightStatus::ConvertedReturning`],
+    /// which substitutes `new_return_tick`. Margin gives the
+    /// renderer a few ticks of grace for the trail to fade.
+    ///
+    /// Phase 1.6B/C wires this into the per-tick maintenance pass on
+    /// [`Self::run`]; until then the registry only grows on calls to
+    /// `upsert_active_flight`, which has no callers in 1.6A.
+    pub fn cleanup_completed_flights(&mut self, current_tick: Ticks, margin: Ticks) {
+        let cutoff = current_tick.saturating_sub(margin);
+        self.active_flights.retain(|_, entry| {
+            let end_tick = match entry.status {
+                FlightStatus::ConvertedReturning { new_return_tick } => new_return_tick,
+                _ => entry.flight.return_tick,
+            };
+            end_tick > cutoff
+        });
     }
 
     /// Cleans up the named drone network's references to a removed
@@ -2753,6 +2932,7 @@ impl Universe {
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror,
             pending_drone_demand_expirations: Vec::new(),
+            active_flights: BTreeMap::new(),
         }
     }
 
