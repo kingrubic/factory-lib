@@ -156,7 +156,6 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
-use factory_core::world::segment::Segment;
 use factory_core::world::{Universe, UniverseSnapshot};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
@@ -182,13 +181,6 @@ use tracing::{info, warn};
 pub enum ClientState {
     /// Waiting for welcome message from server (networked mode).
     AwaitingWelcome,
-    /// Loading segments after receiving welcome.
-    LoadingSegments {
-        /// Number of segments loaded so far.
-        loaded: usize,
-        /// Total number of segments to load.
-        total: usize,
-    },
     /// Running simulation (ready to process ticks).
     Running,
     /// Disconnected from server.
@@ -204,11 +196,6 @@ pub enum ClientInput {
     ReceiveWelcome {
         assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
-    },
-    /// Load a segment (called after welcome, game provides snapshot data).
-    LoadSegment {
-        segment_id: SegmentId,
-        segment: Box<Segment>,
     },
     /// Received tick data from server.
     ReceiveTick {
@@ -292,9 +279,8 @@ pub enum ClientInput {
 /// Output events produced by the client subsystem.
 #[derive(Debug, Clone)]
 pub enum ClientOutput {
-    /// Request segment data from game (game should fetch and call LoadSegment).
-    NeedSegment { segment_id: SegmentId },
-    /// Client is ready (all segments loaded, initial tick synced).
+    /// Client is ready (initial tick synced; world state arrives via the
+    /// subscribe → snapshot path).
     Ready,
     /// Send tick acknowledgment to server.
     SendTickAck { tick: Ticks },
@@ -412,8 +398,6 @@ pub enum ClientOutput {
 pub struct SimState {
     /// Current state.
     pub(crate) state: ClientState,
-    /// Segments pending load (networked mode only).
-    pub(crate) pending_segments: Vec<SegmentId>,
     /// Per-sim-state request tracking (pending table, id counter,
     /// scheduled mutations, scheduled power-topology requests) shared by
     /// every wire family. Grouped so downstream facades
@@ -523,7 +507,6 @@ impl NetworkedClient {
             host: factory_core::SimHost::new(Universe::new_client()),
             sim_state: SimState {
                 state: ClientState::AwaitingWelcome,
-                pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
                 my_client_id: None,
@@ -553,7 +536,6 @@ impl NetworkedClient {
             host: factory_core::SimHost::new(universe),
             sim_state: SimState {
                 state: ClientState::Running,
-                pending_segments: Vec::new(),
                 requests: ClientRequestBookkeeping::default(),
                 awaiting_resync: false,
                 my_client_id: None,
@@ -928,10 +910,6 @@ impl NetworkedClient {
                 assigned_worlds,
                 initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
             } => self.handle_welcome(assigned_worlds),
-            ClientInput::LoadSegment {
-                segment_id,
-                segment,
-            } => self.handle_load_segment(segment_id, *segment),
             ClientInput::ReceiveTick {
                 tick,
                 drone_outputs,
@@ -1188,14 +1166,6 @@ impl NetworkedClient {
             request_id,
             vec![ClientOutput::SendUnsubscribeWorld(request)],
         )
-    }
-
-    fn handle_load_segment(
-        &mut self,
-        segment_id: SegmentId,
-        segment: Segment,
-    ) -> Vec<ClientOutput> {
-        handle_load_segment_inner(&mut self.host, &mut self.sim_state, segment_id, segment)
     }
 
     fn handle_tick(
@@ -1913,57 +1883,6 @@ pub fn handle_world_unsubscribed_inner(
     vec![]
 }
 
-/// Free-fn body of [`NetworkedClient::handle_load_segment`]. Touches
-/// `host` (universe insert) + `sim_state` (pending list / state).
-///
-/// Routes the inserted segment into the first world the welcome assigned to
-/// this client. Multi-world clients should receive segment state via
-/// `ReceiveUniverseSnapshot` (which carries `segment_to_world`); the
-/// `LoadSegment` input is a single-world test convenience and an alternate
-/// entry point for callers that bootstrap segments outside the snapshot path.
-#[doc(hidden)]
-pub fn handle_load_segment_inner(
-    host: &mut factory_core::SimHost,
-    sim_state: &mut SimState,
-    segment_id: SegmentId,
-    segment: Segment,
-) -> Vec<ClientOutput> {
-    let world_id = match sim_state.assigned_worlds.first().copied() {
-        Some(id) => id,
-        None => {
-            tracing::error!(
-                "LoadSegment for {:?} arrived before ReceiveWelcome populated \
-                 assigned_worlds; dropping",
-                segment_id
-            );
-            return vec![];
-        }
-    };
-    if let Err(e) = host
-        .universe_mut()
-        .insert_segment(world_id, segment_id, segment)
-    {
-        tracing::error!("Failed to load segment {:?}: {:?}", segment_id, e);
-        return vec![];
-    }
-
-    sim_state.pending_segments.retain(|&id| id != segment_id);
-
-    if let ClientState::LoadingSegments { loaded, total } = &mut sim_state.state {
-        *loaded += 1;
-        info!("Loaded segment {:?} ({}/{})", segment_id, *loaded, *total);
-    }
-
-    if let Some(&next_segment) = sim_state.pending_segments.first() {
-        vec![ClientOutput::NeedSegment {
-            segment_id: next_segment,
-        }]
-    } else {
-        sim_state.state = ClientState::Running;
-        vec![ClientOutput::Ready]
-    }
-}
-
 /// Free-fn body of [`NetworkedClient::handle_segment_mutation_scheduled`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
@@ -2411,8 +2330,6 @@ pub fn handle_world_snapshot_inner(
             "Snapshot rehydration restored pending-construction entries",
         );
     }
-
-    sim_state.pending_segments.clear();
 
     sim_state.state = ClientState::Running;
     vec![ClientOutput::Ready]

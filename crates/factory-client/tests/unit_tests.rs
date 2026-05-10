@@ -84,40 +84,11 @@ fn receive_welcome_transitions_to_running() {
 }
 
 #[test]
-fn load_segment_updates_state() {
-    let mut client = NetworkedClient::new();
-
-    client.process(ClientInput::ReceiveWelcome {
-        assigned_worlds: vec![factory_types::WorldId(0)],
-        initial_tick: 0,
-    });
-
-    let outputs = client.process(ClientInput::LoadSegment {
-        segment_id: SegmentId::new(0, 0),
-        segment: Box::new(empty_segment()),
-    });
-
-    assert_eq!(client.state(), ClientState::Running);
-    assert!(outputs.iter().any(|o| matches!(o, ClientOutput::Ready)));
-    assert_eq!(client.universe().segment_count(), 1);
-}
-
-#[test]
 fn receive_tick_produces_ack_and_completed() {
-    let mut client = ListenHost::new();
-    client
-        .insert_segment(WorldId(0), SegmentId::new(0, 0), empty_segment())
-        .unwrap();
-
-    // Switch to networked-style tick handling
     let mut networked_client = NetworkedClient::new();
     networked_client.process(ClientInput::ReceiveWelcome {
         assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
-    });
-    networked_client.process(ClientInput::LoadSegment {
-        segment_id: SegmentId::new(0, 0),
-        segment: Box::new(empty_segment()),
     });
 
     let outputs = networked_client.process(ClientInput::ReceiveTick {
@@ -1361,15 +1332,17 @@ fn set_observed_replaces_observation_set() {
 fn setup_networked_client() -> (NetworkedClient, SegmentId) {
     let mut client = NetworkedClient::new();
     let segment_id = SegmentId::new(0, 0);
+    let world_id = factory_types::WorldId(0);
 
     client.process(ClientInput::ReceiveWelcome {
-        assigned_worlds: vec![factory_types::WorldId(0)],
+        assigned_worlds: vec![world_id],
         initial_tick: 0,
     });
-    client.process(ClientInput::LoadSegment {
-        segment_id,
-        segment: Box::new(empty_segment()),
-    });
+    client
+        .host_mut()
+        .universe_mut()
+        .insert_segment(world_id, segment_id, empty_segment())
+        .unwrap();
 
     (client, segment_id)
 }

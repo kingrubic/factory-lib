@@ -799,8 +799,8 @@ fn snapshot_rehydrates_subscribed_world() {
     assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
 
     // Connect + subscribe + on-demand resync. Post-PR-E the welcome
-    // is empty (no LoadingSegments intermediate state) and the
-    // snapshot is shipped only in response to ClientRequestResync.
+    // is empty and the snapshot is shipped only in response to
+    // ClientRequestResync.
     let mut outputs = register_client(&mut server, ClientHandle(1), &[factory_types::WorldId(0)]);
     outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: ClientHandle(1),

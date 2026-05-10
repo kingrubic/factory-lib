@@ -47,13 +47,12 @@ use factory_types::WorldId;
 
 use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
-    handle_cancelled_inner, handle_disconnected_inner, handle_load_segment_inner,
-    handle_segment_mutation_rejected_inner, handle_segment_mutation_scheduled_inner,
-    handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
-    handle_tick_sim_phase_inner, handle_welcome_inner, handle_world_mutation_rejected_inner,
-    handle_world_mutation_scheduled_inner, handle_world_snapshot_inner,
-    handle_world_subscribed_inner, handle_world_unsubscribed_inner, sync_render_caches_inner,
-    tick_sim_inner, world::ObservationMut,
+    handle_cancelled_inner, handle_disconnected_inner, handle_segment_mutation_rejected_inner,
+    handle_segment_mutation_scheduled_inner, handle_subscribe_rejected_inner,
+    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_welcome_inner,
+    handle_world_mutation_rejected_inner, handle_world_mutation_scheduled_inner,
+    handle_world_snapshot_inner, handle_world_subscribed_inner, handle_world_unsubscribed_inner,
+    sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -215,14 +214,6 @@ impl ConcurrentNetworkedClient {
                 let mut sim = self.sim.lock();
                 let SimSlot { host, sim_state } = &mut *sim;
                 handle_welcome_inner(host.universe_mut(), sim_state, assigned_worlds)
-            }
-            ClientInput::LoadSegment {
-                segment_id,
-                segment,
-            } => {
-                let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
-                handle_load_segment_inner(host, sim_state, segment_id, *segment)
             }
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 // Lock order: sim before services. Overlay lives on

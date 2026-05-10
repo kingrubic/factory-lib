@@ -41,7 +41,7 @@
 //! remote client's would.
 //!
 //! `ClientInput` is NOT reused here: its variants (`ReceiveWelcome`,
-//! `LoadSegment`, `ReceiveTick`, `ReceiveSegmentMutationScheduled`,
+//! `ReceiveTick`, `ReceiveSegmentMutationScheduled`,
 //! `ReceiveUniverseSnapshot`, `Disconnected`) are all "the server sent me
 //! something", which is meaningless in a single-process loopback. A
 //! `ClientInput::ReceiveTick` hypothetically routed through listen-host
@@ -116,8 +116,8 @@ use std::sync::{Arc, Mutex};
 /// as direct forwarders — those are one-shot fixture building, not
 /// gameplay.
 ///
-/// `ClientInput` (which includes `ReceiveWelcome`, `LoadSegment`,
-/// `ReceiveTick`, `ReceiveSegmentMutationScheduled`, `ReceiveUniverseSnapshot`,
+/// `ClientInput` (which includes `ReceiveWelcome`, `ReceiveTick`,
+/// `ReceiveSegmentMutationScheduled`, `ReceiveUniverseSnapshot`,
 /// `Disconnected`) is deliberately NOT reused here: those variants are
 /// all "the server sent me something," which is meaningless in a
 /// single-process loopback where the server's output feeds directly
