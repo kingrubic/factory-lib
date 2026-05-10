@@ -58,6 +58,16 @@ Server's local sim populates the inbox via `sync_drone_queues` after the schedul
 
 ## 5. Wire envelope (`DroneSegmentOutputs`)
 
+> **Historical (Phase 1.5).** Sections 5 / 5a / 6 describe the
+> Phase 1.5 wire shape (five segment-routed kinds + per-segment
+> incoming queues). Phase 1.6 (this document's bottom section)
+> superseded that shape with two kinds (`FlightInfo` broadcast +
+> `DemandExpired` segment-routed) and a tick-keyed apply queue.
+> Phase 1.5's per-message routing, double-buffered incoming queues,
+> and `drain_incoming_*` siblings no longer exist. Read sections 5
+> / 5a / 6 only for the design history; the current shape is
+> "Phase 1.6 (Path B) — drone subsystem refactor" below.
+
 Replaces the legacy `ServerTick.incoming_drone_flights: Vec<DroneFlightSchedule>`.
 
 ```rust
@@ -238,108 +248,158 @@ matches the design:
 - Phase 1 close-out 0A's partial-world rejection guard is removed;
   partial-world subscriptions work end-to-end.
 
-## Phase 1.6 (Path B) — drone subsystem refactor
+## Phase 1.6 (Path B) — drone subsystem refactor ✅ landed
 
-Phase 1.5 landed the **server-authority** half; Phase 1.6 (planned)
-refactors the **wire shape** to apply-at-tick discipline and
-consolidates the surface so it's easier to reason about. End state:
+Phase 1.5 landed the **server-authority** half. Phase 1.6 landed in
+five staged commits (1.6A foundation → 1.6E wire break) and is the
+**current** drone-wire shape — sections 5 / 5a / 6 above describe
+the pre-1.6 historical state that this refactor replaced.
+`PROTOCOL_VERSION` bumped 6 → 7 (1.6A additive schema) → 8 (1.6E
+deletion).
 
 ### Wire surface
 
-Two wire kinds replace the previous five:
+Two wire kinds:
 
 - **`FlightInfo`** — broadcast per flight to every client whose
   `assigned_worlds` contains the source or destination world. Carries
-  `flight_id`, `request_id`, `src` and `dst` (`StationRef`),
-  `transport_mode` (PUSH | PULL), `item_type`, `quantity`, `src_slot`,
-  `dst_slot`, `src_pos` and `dst_pos` (`GlobalPosition`),
-  `energy_cost`, and three tick fields: `dispatch_tick`,
-  `dst_arrival_tick`, `return_tick`.
-- **`DemandExpired`** — extended with `disposition: FlightDisposition`
-  and `new_return_tick: Option<Ticks>` (only `Some` for the Converted
-  case). Same per-flight broadcast filter as `FlightInfo`.
+  `flight_id`, `request_id`, `network_id`, `src` and `dst`
+  (`StationRef`), `direction: FlightDirection` (Push | Pull),
+  `transport_mode` (Local | Global energy-cost axis), `item_type`,
+  `quantity`, `src_slot`, `dst_slot`, `src_pos` and `dst_pos`
+  (`GlobalPosition`), `energy_cost`, and three tick fields:
+  `dispatch_tick`, `dst_arrival_tick`, `return_tick`. Defined in
+  `factory_core::drone::messages`.
+- **`DemandExpired`** — extended with `flight_id` (or
+  `FlightId::NONE` for `AgedOut`), `disposition:
+  FlightDisposition`, `apply_at_tick`, and `new_return_tick:
+  Option<Ticks>` (only `Some` for `Converted`). Stays segment-routed
+  via the `Vec<(SegmentId, DemandExpired)>` wire field (so AgedOut
+  has a demander address without a flight-side lookup).
 
 The previous `CargoPickup`, `DispatchNotification`, `CargoDelivery`,
 and `DroneReturn` wire kinds are removed entirely. Their effects are
-derived per-segment per-tick from the unified `FlightInfo`.
+derived per-segment per-tick from the unified `FlightInfo` via
+`Universe::enqueue_flight_events`.
 
 ### Owner-relative naming
 
 Owner is **always `src`** — the drone lives at `src` and returns
-there. `transport_mode` carries the cargo direction:
+there. `direction` carries the cargo direction:
 
-- **PUSH**: cargo flows src → dst. Drone leaves src with cargo,
+- **Push**: cargo flows src → dst. Drone leaves src with cargo,
   delivers at dst, returns empty.
-- **PULL**: cargo flows dst → src. Drone leaves src empty, picks up
+- **Pull**: cargo flows dst → src. Drone leaves src empty, picks up
   at dst, returns with cargo to src.
 
 Drone path is `src → dst → src` in both modes; only cargo direction
-differs.
+differs. Note: `FlightDirection` (Push / Pull) is the cargo-flow
+axis and is distinct from `TransportMode` (Local / Global), which
+parameterises energy cost and range — both fields ride on
+`FlightInfo`.
 
 ### Four event kinds + per-segment processor
 
-Each flight produces three timed events at three distinct ticks:
+Each flight produces timed events at three distinct ticks. The
+1.6B/C migration uses legacy-compatible event placement so
+server-and-client state hashes stay byte-identical across the
+migration window: **Pickup fires on the supplier side at
+`dispatch_tick`**, **Delivery fires on the demander side at
+`dst_arrival_tick`**, regardless of `direction`. Dispatch and Return
+are always on the owner (`src`).
 
-| Tick | Segment | PUSH events | PULL events |
+| Tick | Segment | Push events (src=supplier) | Pull events (src=demander) |
 |---|---|---|---|
-| `dispatch_tick` | `src.segment` (= owner) | Dispatch + Pickup | Dispatch |
-| `dst_arrival_tick` | `dst.segment` | Delivery | Pickup |
-| `return_tick` | `src.segment` (= owner) | Return | Return + Delivery |
+| `dispatch_tick` | `src.segment` | Dispatch + Pickup | Dispatch |
+| `dispatch_tick` | `dst.segment` | — | Pickup |
+| `dst_arrival_tick` | `dst.segment` | Delivery | — |
+| `dst_arrival_tick` | `src.segment` | — | Delivery |
+| `return_tick` | `src.segment` | Return | Return |
 
-Per-segment `Segment::process_drone_event(event_kind, &flight)`
-dispatches each event to its effect:
+`SegmentDroneState::process_drone_event(kind, &flight)` dispatches
+each event to its effect (mode-aware on `direction`):
 - **Dispatch**: drone count -- on `src` station; energy consume.
-- **Pickup**: cargo slot decrement (mode-dependent station).
-- **Delivery**: cargo slot increment (mode-dependent station).
+- **Pickup**: cargo slot decrement on the supplier side.
+- **Delivery**: cargo slot increment on the demander side + clear
+  matching `pending_request` reservation.
 - **Return**: drone count ++ on `src` station.
 
 ### Apply-at-tick discipline
 
-`drone_apply_delay` is a separate knob (smaller than segment-tier:
-only one-way latency, no RTT roundtrip), with floor `>= 1` (segment
-pre-phase drains drone events before scheduler outputs are produced;
-0 ticks would strand them). `dispatch_tick = T_decide +
-drone_apply_delay` minimum.
+`Universe::drone_apply_delay` is a separate knob (default 1, floor
+1 via `Universe::set_drone_apply_delay`). The scheduler stamps
+`dispatch_tick = T_decide + drone_apply_delay` on every `FlightInfo`,
+and `expire_old_demands` / `cleanup_for_removed_station` stamp
+`apply_at_tick = current_tick + drone_apply_delay` on every
+`DemandExpired`. Listen-host runs at the default 1 (shared universe,
+no wire propagation); multi-client dedicated servers should set it
+to ≥ worst-case one-way network latency in ticks.
 
-`TransportCostConfig.{local,global}_static_ticks > drone_apply_delay` (strictly greater — equality means flight is entirely in the no-rescind window)
-required for **mid-flight cancellation** to be possible; below-floor
-configs are accepted but their flights cannot be cancelled mid-flight
-(cleanup must wait for return).
+Floor of 1: a 0-tick budget would target the same tick the scheduler
+ran on, but the segment pre-phase drains the apply queue earlier in
+that very tick — the event would be stranded.
+
+`TransportCostConfig.{local,global}_static_ticks > drone_apply_delay`
+(strictly greater — equality means flight is entirely in the
+no-rescind window) is required for **mid-flight cancellation** to
+be possible. `Universe::add_transport_cost_config` /
+`Universe::set_transport_cost_config` soft-validate this and emit a
+`tracing::warn!` when violated; flights using a below-floor config
+cannot be cancelled mid-flight (cleanup must wait for return).
 
 ### Render registry on `Universe`
 
-New `Universe::active_flights: BTreeMap<FlightId, FlightInfo>`,
-`#[rkyv(with = Skip)]` (render-only, not in any state hash).
-Populated from `FlightInfo` wire receipt. Public read API:
+`Universe::active_flights: BTreeMap<(DroneNetworkId, FlightId),
+ActiveFlight>` is the render-only registry. Composite key because
+`FlightId` is network-local. Omitted from `UniverseSnapshot` and
+out of every per-world `state_hash` — render-only state stays
+outside the determinism oracle. Re-populated organically as the
+next tick's `FlightInfo` broadcasts arrive after a resync.
+
+Public read API:
 
 ```rust
-pub fn active_flights(&self) -> impl Iterator<Item = &FlightInfo>;
-pub fn flight(&self, id: FlightId) -> Option<&FlightInfo>;
+pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight>;
+pub fn flight(&self, network_id: DroneNetworkId, flight_id: FlightId)
+    -> Option<&ActiveFlight>;
 ```
 
-Auto-cleanup past `return_tick`. Renderer iterates and draws drones
-along the `src_pos → dst_pos → src_pos` round trip, interpolated by
+`ActiveFlight { flight: FlightInfo, status: FlightStatus }` carries
+the original broadcast plus a lifecycle status —
+`FlightStatus::{Active, ConvertedReturning { new_return_tick },
+Cancelled, DeliveryComplete}`. Auto-cleanup past `return_tick + 4`
+ticks (margin gives renderers grace for the trail to fade).
+Renderer iterates and draws drones along the
+`src_pos → dst_pos → src_pos` round trip, interpolated by
 `current_tick` against the three tick fields.
 
 ### Cancellation
 
-`DemandExpired` is emitted for **every** in-flight cancellation
-(per codex C2 fix) so destination-only / source-only clients update
-`active_flights` and segment-side queues consistently. Apply path
-branches on `disposition`:
+`DemandExpired` is emitted for **every** in-flight cancellation so
+destination-only / source-only clients update `active_flights` and
+segment-side queues consistently. Server queues each emission into
+`Universe::pending_demand_expired_applies` at `apply_at_tick`;
+clients route incoming wire entries through the same
+`Universe::queue_demand_expired_apply`. The segment pre-phase calls
+`Universe::apply_due_demand_expirations(current_tick)` before
+draining per-flight events, so cancellations sweep stale queued
+events ahead of any state mutation.
+
+Disposition matrix (`Universe::apply_demand_expired`):
 
 - **`OwnerKilledOutbound`** (`new_return_tick: None`): drop all
   queued events for `flight_id`; clear demander's `pending_request`;
   mark `active_flights` Cancelled.
-- **`OwnerKilledReturning`** (`new_return_tick: None`): cargo already
-  delivered, no demander reservation to release. Drop queued Return
-  event; mark `active_flights` DeliveryComplete.
+- **`OwnerKilledReturning`** (`new_return_tick: None`): cargo
+  already delivered, no demander reservation to release. Drop
+  queued Return event; mark `active_flights` DeliveryComplete.
 - **`Converted`** (`new_return_tick: Some(new_tick)`): drop queued
   Pickup/Delivery; clear demander's `pending_request`; re-queue
   Return at `new_tick` on `src.segment`; mark `active_flights`
   ConvertedReturning.
-- **pre-dispatch demander removed**: handled synchronously
-  server-side; no wire emission needed (no FlightInfo ever shipped).
+- **`AgedOut`** (`flight_id == FlightId::NONE`): pre-dispatch demand
+  expired without ever being matched. Clear demander's
+  `pending_request` reservation; no flight to look up.
 
 For `OwnerKilledReturning` specifically: a destination-only client
 (subscribed to dst world but not src) doesn't see the

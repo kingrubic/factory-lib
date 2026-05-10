@@ -55,13 +55,10 @@ The word "lockstep" appears in older comments and is colloquial; the doc-of-reco
 - **`ListenHost`** shares a single `Universe` between an in-process client and the server pipeline; subscribe-on-add keeps its local client tracking every world it owns segments in.
 
 ### What does not exist
-- **Apply-at-tick discipline on drone events.** Drone outputs apply on receipt; the client must lag the server by ~RTT/2 in wall-clock to be tick-aligned. Phase 1.6 closes this.
-- **`assigned_segments` cleanup.** Per-client filter currently uses a denormalized cache (`assigned_segments`) of "segments belonging to my assigned_worlds". Phase 1.55 removes the cache.
 - **Per-world snapshot wire shape.** Resync still ships full `UniverseSnapshot` regardless of how many worlds the client is subscribed to.
 - **`UniverseContext` welcome payload.** Universe-level state (configs, research, drone networks, world metadata) only reaches clients today via the resync snapshot — not at welcome, and not via dedicated lifecycle messages.
 - **Client-local `Universe` scoped to subscribed worlds.** Today the client rehydrates the full universe from `UniverseSnapshot` and runs all worlds locally (subscription is purely a broadcast filter).
 - **Wire ops for universe-level mutations** — slot/transport/stack-size configs, research, world lifecycle, drone-network add/remove. Audited at [`universe-mutation-audit.md`](universe-mutation-audit.md); per-slice ops land in subsequent PRs (research caps + bitmap land in Phase 2).
-- **Universe-level read-only `active_flights` registry** for renderers. Phase 1.6 introduces this.
 - **Bootstrap-grace state** for snapshot-loading clients (Phase 4, conditional).
 
 ## 4. Goals & invariants
@@ -100,26 +97,26 @@ Wire change: remove `ServerWelcome.assigned_segments`. Per-client filter sites m
 
 Exit criteria: no `assigned_segments` references in `factory-server` / `factory-client` / `factory-protocol`. All per-client routing goes through `assigned_worlds`. `PROTOCOL_VERSION` bump (the welcome shape changed).
 
-### Phase 1.6 — Drone subsystem refactor (Path B) 🛠 next
-Path B consolidates the drone wire surface and brings drone events into the apply-at-tick discipline.
+### Phase 1.6 — Drone subsystem refactor (Path B) ✅ landed
+Path B consolidated the drone wire surface and brought drone events into the apply-at-tick discipline. Landed in five staged commits — 1.6A foundation, 1.6B server emit + local apply, 1.6C client ingest, 1.6D test gates, 1.6E wire break + cleanup.
 
-**Wire shape**: 5 narrow segment-routed kinds (CargoPickup, DispatchNotification, CargoDelivery, DroneReturn, DemandExpired) collapse to **2 broadcast kinds** (FlightInfo, DemandExpired). Per-flight broadcast routing replaces per-segment routing for the consolidated kinds.
+**Wire shape**: 5 narrow segment-routed kinds (CargoPickup, DispatchNotification, CargoDelivery, DroneReturn, DemandExpired) collapsed to **2 kinds** (FlightInfo broadcast, DemandExpired demander-segment-routed). Per-flight broadcast routing replaced per-segment routing for the consolidated kinds; DemandExpired stayed segment-routed because the demander_segment is the only address an `AgedOut` cancellation can deduce without a flight-side lookup.
 
-**FlightInfo schema** uses owner-relative `[src, dst, transport_mode]` — owner is *always* `src` (drone lives there). PUSH = cargo flows src→dst; PULL = cargo flows dst→src. Drone path src→dst→src in both modes; cargo direction differs.
+**FlightInfo schema** uses owner-relative `[src, dst, direction, transport_mode]` — owner is *always* `src` (drone lives there). PUSH = cargo flows src→dst; PULL = cargo flows dst→src. Drone path src→dst→src in both modes; cargo direction differs. `FlightDirection` (Push / Pull) is distinct from `TransportMode` (Local / Global), which still parameterises energy cost / range.
 
 **Three tick fields**: `dispatch_tick` (drone leaves src), `dst_arrival_tick` (drone at dst), `return_tick` (drone home at src). All three carried explicitly per flight — segments stay mode-agnostic at apply time.
 
-**Four event kinds** (Dispatch / Pickup / Delivery / Return) drive per-segment effects via a single `Segment::process_drone_event` method. Mode determines which segment+tick gets which events; src.segment always gets Dispatch + Return (drone counter ±) and dst.segment always handles cargo at `dst_arrival_tick`.
+**Four event kinds** (Dispatch / Pickup / Delivery / Return) drive per-segment effects via `SegmentDroneState::process_drone_event`. Direction and target segment together resolve "which slot to mutate"; `Universe::enqueue_flight_events` does the per-flight routing once and writes events into each touched segment's apply queue.
 
-**Render registry**: new `Universe::active_flights: BTreeMap<FlightId, FlightInfo>` (skipped from rkyv, render-only). Public read API for the embedder/renderer. Auto-cleanup past `return_tick`.
+**Render registry**: `Universe::active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` (composite key because `FlightId` is network-local). Omitted from `UniverseSnapshot` and per-world `state_hash` so the registry stays out of the determinism oracle. Public read API: `Universe::active_flights()` / `Universe::flight()`. Auto-cleanup past `return_tick + small_margin`.
 
-**Cancellation**: extends `DemandExpired` with `disposition: FlightDisposition` and `new_return_tick: Option<Ticks>` (only `Some` for Converted). Apply path drops queued events for the flight, re-queues a new Return event if `Some`, and updates active_flights status for renderer reaction.
+**Cancellation**: extends `DemandExpired` with `flight_id`, `disposition: FlightDisposition` (`OwnerKilledOutbound` / `OwnerKilledReturning` / `Converted` / `AgedOut`), `apply_at_tick`, and `new_return_tick: Option<Ticks>` (only `Some` for Converted). Apply path drops disposition-specific kinds of queued events for the flight, re-queues a new Return event if `Some`, clears the demander reservation (except `OwnerKilledReturning`), and updates `active_flights` status.
 
-**Apply-delay floor**: drone events use a separate `drone_apply_delay` knob (smaller than segment-tier; only one-way latency, no RTT roundtrip). Floor is `>= 1` (segment pre-phase drains drone events before scheduler outputs are produced; 0 ticks of delay would strand them).
+**Apply-delay knob**: `Universe::drone_apply_delay` (default 1 tick, floor 1, configurable via `Universe::set_drone_apply_delay`). The scheduler stamps `dispatch_tick = T_decide + drone_apply_delay` on every FlightInfo, and `expire_old_demands` / `cleanup_for_removed_station` stamp `apply_at_tick = current_tick + drone_apply_delay` on every DemandExpired. Listen-host runs at the default 1; multi-client servers should set it to ≥ worst-case one-way latency.
 
-**Minimum flight time**: `TransportCostConfig.{local,global}_static_ticks > drone_apply_delay` (strictly greater) validated at registration. Equality means the flight's entire duration is in the no-rescind window — cancellation impossible. Configs at or below the floor are accepted but flagged; their flights cannot be cancelled mid-flight.
+**Minimum flight time**: `TransportCostConfig.{local,global}_static_ticks > drone_apply_delay` (strictly greater) soft-validated at registration via `Universe::warn_transport_cost_config_below_apply_delay`. Equality means the flight's entire duration is in the no-rescind window — cancellation impossible. Configs at or below the floor are accepted but flagged; their flights cannot be cancelled mid-flight.
 
-Exit criteria: 5 → 2 wire kinds; client wall-clock-parallel with server for drone-traffic worlds; per-world `state_hash` matches under sustained drone traffic with multi-tick RTT; renderer can draw drones in flight via the read-only `active_flights` API on any client subscribed to either endpoint world. `PROTOCOL_VERSION` bump.
+Wire bumps: `PROTOCOL_VERSION` 6 → 7 (1.6A additive schema), 7 → 8 (1.6E deletion).
 
 ### Phase 2 — Per-world snapshot + universe context + research-bitmap propagation 🛠 next
 Reduces per-client bandwidth at resync time, decouples universe-level state propagation from the per-world resync path, and lands the universe-tier mutation lifecycle so research state propagates deterministically to partial-subscription clients. Three coupled deliverables:
@@ -490,10 +487,10 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 - **broadcast-filter-by-world** (§6.2) — same predicate at every fan-out point; subscribe-then-resync auto-emit.
 - **universe-mutation-audit** (§6.4) — audit doc shipped; per-slice ops are subsequent issues.
 - **drone-server-authority** (Phase 1.5) — `DroneSegmentOutputs` envelope, bundle-level replay rejection, `DemandExpired` cleanup channel. `PROTOCOL_VERSION` 4→5. Design-of-record: [`drone-subsystem.md`](drone-subsystem.md).
+- **assigned-segments-cleanup** (Phase 1.55) — drop `assigned_segments`; per-world filter throughout. `PROTOCOL_VERSION` 5→6.
+- **drone-subsystem-path-b** (Phase 1.6) — `FlightInfo` unification (owner=src), 3 tick fields, 4-event-kind processor, broadcast routing, `active_flights` render registry, extended `DemandExpired`. Five-commit migration (1.6A foundation → 1.6E wire break). `PROTOCOL_VERSION` 6→7→8.
 
 ### Outstanding
-- **assigned-segments-cleanup** (Phase 1.55) — drop `assigned_segments`; per-world filter throughout. Wire break.
-- **drone-subsystem-path-b** (Phase 1.6) — `FlightInfo` unification (owner=src), 3 tick fields, 4-event-kind processor, broadcast routing, `active_flights` render registry, extended `DemandExpired`. Wire break.
 - **per-world-snapshot** (§6.5, Phase 2) — `WorldSnapshotBundle` + `SendWorldSnapshot` + `ResyncComplete` terminator + tick-buffering during resync.
 - **universe-context-channel** (§6.7, Phase 2) — `UniverseContext` welcome payload + `SendUniverseContext`. Boot-state only; not re-shipped on subscribe.
 - **universe-mutation-lifecycle-scaffolding** (§6.4, Phase 2) — `UniverseMutationScheduled`/`AppliedUniverseMutation` family (server-origin only; no Request/Rejected types). Server-tier scheduling/broadcast/apply.
@@ -515,8 +512,8 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 1. **Phase 0** ✅ — wire-break for the type-rename, bundled with cross-batch-ref source-segment plumb. `PROTOCOL_VERSION` 1→2.
 2. **Phase 1** ✅ — subscribe protocol → source-segment plumb → cross-segment enforcement → ListenHost world-tracking → broadcast filtering → audit doc → boot-path migration → welcome-semantics flip → `AssignClient` removal. Close-out review-fix PRs (cancel-recipient cleanup, subscribe-then-resync race, originator-unsubscribe contract, listen-host bypass cleanup, recipient-determinism, `Arc`-shared applied-mutation Vecs, polish). Interim partial-world-subscribe guard removed by Phase 1.5 sub-step H.
 3. **Phase 1.5** ✅ — drone server-authority. `DroneSegmentOutputs` wire envelope, `DroneNetwork::cleanup_for_removed_station` → `DemandExpired` channel, bundle-level replay rejection. `PROTOCOL_VERSION` 4→5.
-4. **Phase 1.55** 🛠 — drop `assigned_segments`. Per-world filter throughout. Wire break (welcome shape changed).
-5. **Phase 1.6** 🛠 — drone subsystem refactor (Path B). FlightInfo unification (owner=src), `[src, dst, transport_mode]` schema, 3 tick fields, 4-event-kind processor, broadcast wire routing, `Universe::active_flights` render registry, extended `DemandExpired` with disposition + new_return_tick, separate `drone_apply_delay` knob. Wire break.
+4. **Phase 1.55** ✅ — drop `assigned_segments`. Per-world filter throughout. `PROTOCOL_VERSION` 5→6.
+5. **Phase 1.6** ✅ — drone subsystem refactor (Path B). FlightInfo unification (owner=src), `[src, dst, direction, transport_mode]` schema, 3 tick fields, 4-event-kind processor, broadcast wire routing, `Universe::active_flights` render registry, extended `DemandExpired` with disposition + new_return_tick, separate `drone_apply_delay` knob. Five-commit migration. `PROTOCOL_VERSION` 6→7→8.
 6. **Phase 2** 🛠 — per-world snapshot + `UniverseContext` boot payload + universe-tier mutation lifecycle (§6.4 scaffolding) + research lifecycle (Approach A: cap-only set + public wake API + bitmap-driven wake + revalidate-at-apply, server-only origin) + cancel_at_tick on BroadcastCancelled + assigned_worlds in UniverseContext. Wire break.
 7. **Phase 3** ⏸ — per-world local sim scope. Decommission full-universe client rehydrate path; `Universe::remove_world_data` + `NetworkedClient::on_world_removed`; world auto-removed on `WorldUnsubscribed`. No wire break.
 8. **Phase 4** — UX hardening (conditional on observed need).

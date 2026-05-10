@@ -28,29 +28,27 @@
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────────────┐
-//! │                        Universe::run() Per Tick                            │
+//! │                        Universe::run() Per Tick                         │
 //! ├─────────────────────────────────────────────────────────────────────────┤
 //! │                                                                         │
-//! │  Phase 1: Network Processing (sequential)                               │
+//! │  Phase 1: Network Processing (sequential, server-mode only)             │
 //! │  ├── For each DroneNetwork:                                             │
-//! │  │   ├── Swap queue buffers (outgoing → pending)                        │
 //! │  │   ├── Ingest capacity updates from pending_capacity                  │
-//! │  │   ├── Ingest demand requests from pending_demand_requests            │
 //! │  │   ├── Handle dispatch failures from pending_dispatch_failures        │
-//! │  │   ├── Schedule trips (PULL then PUSH phases)                         │
-//! │  │   ├── Advance in-flight drones, process arrivals                     │
-//! │  │   └── Route notifications to segment incoming queues                 │
-//! │  └── Invalidate stale cache entries                                     │
+//! │  │   ├── Ingest demand requests + schedule trips → emit FlightInfo      │
+//! │  │   ├── Advance in-flight drones (state machine; no message emit)      │
+//! │  │   └── expire_old_demands → emit DemandExpired                        │
+//! │  └── Sync into segment apply queue: enqueue_flight_events +             │
+//! │      queue_demand_expired_apply on each touched segment / Universe.     │
 //! │                                                                         │
 //! │  ════════════════════ SYNC BARRIER ════════════════════                 │
 //! │                                                                         │
 //! │  Phase 2: Segment Processing (parallel)                                 │
-//! │  ├── For each Segment (can run in parallel):                            │
-//! │  │   ├── Swap incoming queue buffers (write → read)                     │
-//! │  │   ├── Process dispatch notifications (dispatch drones)               │
-//! │  │   ├── Process cargo pickups (decrement supplier inventory)           │
-//! │  │   ├── Process cargo deliveries (add items to demander)               │
-//! │  │   ├── Process drone returns (increment available drones)             │
+//! │  ├── Pre-phase (sequential): apply_due_demand_expirations(tick) +       │
+//! │  │   cleanup_completed_flights, then per-segment                        │
+//! │  │   drain_and_process_drone_events_at(tick).                           │
+//! │  ├── For each Segment (parallel):                                       │
+//! │  │   ├── Run factory / belt / router / fluid execution                  │
 //! │  │   ├── Generate capacity broadcasts (every N ticks)                   │
 //! │  │   ├── Generate new demand requests                                   │
 //! │  │   └── Write to outgoing queues (no locks needed)                     │
@@ -59,24 +57,36 @@
 //! │  ════════════════════ SYNC BARRIER ════════════════════                 │
 //! │                                                                         │
 //! │  Phase 3: Prepare for next tick                                         │
-//! │  └── Advance tick counters                                              │
+//! │  ├── swap_buffers on each segment (outgoing↔pending)                    │
+//! │  └── Advance current_tick                                               │
 //! │                                                                         │
 //! └─────────────────────────────────────────────────────────────────────────┘
 //! ```
 //!
 //! ## Queue Buffer Swapping
 //!
-//! [`DroneQueues`](crate::drone::queues::DroneQueues) uses double-buffered queues for lock-free parallel execution:
+//! [`DroneQueues`](crate::drone::queues::DroneQueues) double-buffers the
+//! segment-to-network outgoing direction:
 //!
 //! - **Outgoing buffers**: Segments write to `outgoing_*` during Phase 2
 //! - **Pending buffers**: Networks read from `pending_*` during Phase 1
-//! - **Incoming buffers**: Networks write to `incoming_*_write`, segments read from `incoming_*_read`
 //!
 //! At each sync barrier, `swap_buffers()` atomically exchanges:
 //! - `outgoing_capacity` ↔ `pending_capacity`
 //! - `outgoing_demand_requests` ↔ `pending_demand_requests`
 //! - `outgoing_dispatch_failures` ↔ `pending_dispatch_failures`
-//! - `incoming_*_write` ↔ `incoming_*_read`
+//!
+//! The reverse direction (network-to-segment per-flight side-effects)
+//! flows through the [`SegmentDroneState`](crate::drone::SegmentDroneState)-owned
+//! tick-keyed apply queue populated from
+//! [`messages::FlightInfo`](crate::drone::messages::FlightInfo)
+//! broadcasts — see
+//! [`SegmentDroneState::queue_drone_event`](crate::drone::SegmentDroneState::queue_drone_event)
+//! +
+//! [`SegmentDroneState::drain_drone_events_at`](crate::drone::SegmentDroneState::drain_drone_events_at)
+//! — and the universe-level
+//! [`Universe::queue_demand_expired_apply`](crate::world::Universe::queue_demand_expired_apply)
+//! cancellation queue.
 //!
 //! ## Stale Data Tolerance
 //!
