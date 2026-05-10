@@ -238,4 +238,137 @@ matches the design:
 - Phase 1 close-out 0A's partial-world rejection guard is removed;
   partial-world subscriptions work end-to-end.
 
-Working notes archived at [`.tmp/server-impl/phase-1.5-drone-server-authority.md`](../../.tmp/server-impl/phase-1.5-drone-server-authority.md).
+## Phase 1.6 (Path B) — drone subsystem refactor
+
+Phase 1.5 landed the **server-authority** half; Phase 1.6 (planned)
+refactors the **wire shape** to apply-at-tick discipline and
+consolidates the surface so it's easier to reason about. End state:
+
+### Wire surface
+
+Two wire kinds replace the previous five:
+
+- **`FlightInfo`** — broadcast per flight to every client whose
+  `assigned_worlds` contains the source or destination world. Carries
+  `flight_id`, `request_id`, `src` and `dst` (`StationRef`),
+  `transport_mode` (PUSH | PULL), `item_type`, `quantity`, `src_slot`,
+  `dst_slot`, `src_pos` and `dst_pos` (`GlobalPosition`),
+  `energy_cost`, and three tick fields: `dispatch_tick`,
+  `dst_arrival_tick`, `return_tick`.
+- **`DemandExpired`** — extended with `disposition: FlightDisposition`
+  and `new_return_tick: Option<Ticks>` (only `Some` for the Converted
+  case). Same per-flight broadcast filter as `FlightInfo`.
+
+The previous `CargoPickup`, `DispatchNotification`, `CargoDelivery`,
+and `DroneReturn` wire kinds are removed entirely. Their effects are
+derived per-segment per-tick from the unified `FlightInfo`.
+
+### Owner-relative naming
+
+Owner is **always `src`** — the drone lives at `src` and returns
+there. `transport_mode` carries the cargo direction:
+
+- **PUSH**: cargo flows src → dst. Drone leaves src with cargo,
+  delivers at dst, returns empty.
+- **PULL**: cargo flows dst → src. Drone leaves src empty, picks up
+  at dst, returns with cargo to src.
+
+Drone path is `src → dst → src` in both modes; only cargo direction
+differs.
+
+### Four event kinds + per-segment processor
+
+Each flight produces three timed events at three distinct ticks:
+
+| Tick | Segment | PUSH events | PULL events |
+|---|---|---|---|
+| `dispatch_tick` | `src.segment` (= owner) | Dispatch + Pickup | Dispatch |
+| `dst_arrival_tick` | `dst.segment` | Delivery | Pickup |
+| `return_tick` | `src.segment` (= owner) | Return | Return + Delivery |
+
+Per-segment `Segment::process_drone_event(event_kind, &flight)`
+dispatches each event to its effect:
+- **Dispatch**: drone count -- on `src` station; energy consume.
+- **Pickup**: cargo slot decrement (mode-dependent station).
+- **Delivery**: cargo slot increment (mode-dependent station).
+- **Return**: drone count ++ on `src` station.
+
+### Apply-at-tick discipline
+
+`drone_apply_delay` is a separate knob (smaller than segment-tier:
+only one-way latency, no RTT roundtrip), with floor `>= 1` (segment
+pre-phase drains drone events before scheduler outputs are produced;
+0 ticks would strand them). `dispatch_tick = T_decide +
+drone_apply_delay` minimum.
+
+`TransportCostConfig.{local,global}_static_ticks > drone_apply_delay` (strictly greater — equality means flight is entirely in the no-rescind window)
+required for **mid-flight cancellation** to be possible; below-floor
+configs are accepted but their flights cannot be cancelled mid-flight
+(cleanup must wait for return).
+
+### Render registry on `Universe`
+
+New `Universe::active_flights: BTreeMap<FlightId, FlightInfo>`,
+`#[rkyv(with = Skip)]` (render-only, not in any state hash).
+Populated from `FlightInfo` wire receipt. Public read API:
+
+```rust
+pub fn active_flights(&self) -> impl Iterator<Item = &FlightInfo>;
+pub fn flight(&self, id: FlightId) -> Option<&FlightInfo>;
+```
+
+Auto-cleanup past `return_tick`. Renderer iterates and draws drones
+along the `src_pos → dst_pos → src_pos` round trip, interpolated by
+`current_tick` against the three tick fields.
+
+### Cancellation
+
+`DemandExpired` is emitted for **every** in-flight cancellation
+(per codex C2 fix) so destination-only / source-only clients update
+`active_flights` and segment-side queues consistently. Apply path
+branches on `disposition`:
+
+- **`OwnerKilledOutbound`** (`new_return_tick: None`): drop all
+  queued events for `flight_id`; clear demander's `pending_request`;
+  mark `active_flights` Cancelled.
+- **`OwnerKilledReturning`** (`new_return_tick: None`): cargo already
+  delivered, no demander reservation to release. Drop queued Return
+  event; mark `active_flights` DeliveryComplete.
+- **`Converted`** (`new_return_tick: Some(new_tick)`): drop queued
+  Pickup/Delivery; clear demander's `pending_request`; re-queue
+  Return at `new_tick` on `src.segment`; mark `active_flights`
+  ConvertedReturning.
+- **pre-dispatch demander removed**: handled synchronously
+  server-side; no wire emission needed (no FlightInfo ever shipped).
+
+For `OwnerKilledReturning` specifically: a destination-only client
+(subscribed to dst world but not src) doesn't see the
+station-removal mutation that triggered the cleanup, so it would
+otherwise leak the `active_flights` entry. The `DemandExpired`
+broadcast over the per-flight filter (any client whose
+`assigned_worlds` contains src.world OR dst.world) closes this gap.
+
+## Outstanding test coverage
+
+Phase 1.5 landed without a multi-world / multi-client test harness, so
+four regression tests are deferred. None block further architectural
+work — the wire shape is settled — but they should land before any
+behaviour change in this area:
+
+- `multi_world_client_no_double_deliver` — a client subscribed to both
+  source and destination worlds of a cross-segment flight does not
+  observe the cargo twice.
+- `partial_world_subscriber_receives_only_owned_drone_outputs` —
+  per-flight broadcast filter rejects flights neither of whose
+  endpoint worlds is in `assigned_worlds`.
+- `pull_first_owner_local_in_flight_counter_decrements_via_wire` —
+  PULL-first deliveries that route the `DroneReturn` through the wire
+  decrement the owner station's local `in_flight_*_drones` counter
+  exactly once.
+- `multi_segment_drone_traffic_state_hash_matches_server` — sustained
+  cross-segment drone traffic across worlds A/B/C leaves
+  `client.world_state_hash(W) == server.world_state_hash(W)` for every
+  subscribed world at every checksum tick.
+
+Track under the `drone-multi-world-test-coverage` follow-up issue
+(`server-roadmap.md` §9).

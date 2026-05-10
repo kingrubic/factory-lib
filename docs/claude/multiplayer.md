@@ -51,6 +51,40 @@ Game-specific delay logic — construction-drone travel time, build progress, ti
 
 RTT-observed floor computation is deferred — greenfield work with no existing signal in the client tick-ack path. When it lands it will derive from `max_rtt_in_ticks` across healthy clients and replace the static default; the `set_min_apply_latency` API stays compatible (override still wins).
 
+### Design rule: every mutating wire event declares `apply_at_tick`
+
+The latency-window mechanism is not specific to player-driven `SegmentMutationRequest`. It is the **uniform discipline** for every wire event that mutates authoritative state on the receiving side, across every wire tier.
+
+**Why uniform discipline matters.** Without `apply_at_tick`, a client can only run tick T after receiving the per-tick envelope for tick T — i.e., it lags the server by ~RTT/2 in wall-clock. That's a determinism-correct but UX-degrading shape: the player's local sim feels permanently behind the server. With `apply_at_tick`, both server and client know about every tick-T event ahead of tick T, so both can run tick T at the same wall-clock instant. The latency budget absorbs RTT once, at scheduling time, not on every tick.
+
+**Compliance, by wire channel.**
+
+| Channel | Wire shape | Status |
+|---|---|---|
+| Segment-tier mutations (`SegmentMutationRequest` / `Scheduled` / `Applied`) | `apply_at_tick` field | ✅ |
+| World-tier mutations (`WorldMutationRequest` / `Scheduled` / `Applied`) | `apply_at_tick` field | ✅ |
+| Cancellation (`BroadcastCancelled`) | `cancel_at_tick` field — synchronizes cancel apply across clients (Phase 2) | 🛠 |
+| Universe-tier mutations (`UniverseMutationScheduled` / `Applied`, Phase 2) | `apply_at_tick` field — same scheduling discipline; **server-origin only** (no client request type; research caps, bitmap flips, config changes) | 🛠 |
+| Drone events (`DroneSegmentOutputs.flights`) — `FlightInfo` carries `dispatch_tick`, `dst_arrival_tick`, `return_tick` | Per-flight broadcast; Phase 1.6 (Path B) | ❌ → 🛠 |
+| Drone cancellation (`DroneSegmentOutputs.demand_expirations`) — extended `DemandExpired` carries `disposition`, `apply_at_tick`, optional `new_return_tick` | Per-flight broadcast; Phase 1.6 | ❌ → 🛠 |
+| Read-only / verification (`ServerTick.world_checksums`, `ServerTick.tick`) | Not mutating; verification only | N/A |
+| Boot/replace payloads (`UniverseContext`, `WorldSnapshotBundle`) | Out-of-band tick-barrier replacement state — `current_tick`/`at_tick` IS the apply tick; doesn't need `apply_at_tick` because the cursor is in the payload, not the envelope | N/A (special case) |
+
+**Drone-tier `apply_delay` knob.** Drone events are server-origin; they don't need RTT roundtrip absorption (no client→server→broadcast). Use a separate `drone_apply_delay` configurable that covers one-way latency only. Floor `>= 1` (segment pre-phase drains drone events before scheduler outputs are produced; 0 ticks would strand them).
+
+**`TransportCostConfig` minimum flight time.** For mid-flight cancellation to be possible, `travel_ticks` must be **strictly greater than** `drone_apply_delay`. With `cancel_at_tick < arrival_at_tick` and `cancel_at_tick = current + drone_apply_delay`, the constraint is `current + drone_apply_delay < arrival_tick = current + travel_ticks`, i.e., `travel_ticks > drone_apply_delay`. Validated at `add_transport_cost_config` / `set_transport_cost_config` against `min(local_static_ticks, global_static_ticks) > drone_apply_delay`. Configs where travel time *equals* `drone_apply_delay` produce flights that fall entirely within the no-rescind window and cannot be cancelled mid-flight; not blocked but flagged.
+
+**The negative rule.** Wire events that *don't* mutate authoritative state on the receiver — checksums, render-only metadata — don't need `apply_at_tick`. Boot/replace payloads (`UniverseContext`, `WorldSnapshotBundle`) carry their own embedded tick cursor and act as out-of-band tick barriers; they don't need an envelope-level `apply_at_tick`.
+
+### Eventually-consistent advisory state
+
+Mutating events use `apply_at_tick` for strict tick-aligned determinism. Some related state is intentionally **eventually-consistent** instead — used for UI gauges, progress reporting, and other non-determinism-critical surfaces:
+
+- **Research accumulator** (the universe-level point counter): **server-internal only**. Not on the wire. Server has the full-universe value (sum across all worlds' research-contributing factories). Partial-subscription clients don't track the accumulator at all — only the *bitmap flip* (the determinism-affecting derived state) reaches them via `UpdateResearchBlocked` with `apply_at_tick`. The per-world `state_hash` is the determinism oracle, not the accumulator. Embedder UI that wants to display a research-progress bar reads the value via a separate non-determinism-critical channel (out of scope for the wire protocol). **Spending** research (a mutation) goes through the normal server-side game-logic path; the resulting bitmap update propagates via the universe-mutation lifecycle.
+- **Render-overlay state** (per [`overlay.md`](overlay.md)): predicted values for ghost factories etc. — never authoritative.
+
+The pattern: **strict consistency via `apply_at_tick` for anything that affects the simulation; eventual consistency for read-only player feedback**. The two are separable.
+
 ### Rejections during the latency window
 
 The user-preferred policy: **schedule the mutation in the future, broadcast, all clients apply at the agreed tick. Rejections during the window are visible to the originator as a rollback of the constructing animation.**

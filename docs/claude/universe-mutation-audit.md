@@ -12,13 +12,26 @@ Read-only accessors and game-loop-driven internal mutators (e.g. `drain_research
 
 ## Default policy (Phase 0 sibling-family decision)
 
-Each candidate slice gets a `UniverseOp` variant under `UniverseMutationRequest`. Defaults:
+Each candidate slice gets a `UniverseOp` variant. The lifecycle is server-origin only: `schedule_server_universe_mutation(op)` → `UniverseMutationScheduled` (broadcast) → `AppliedUniverseMutation` (broadcast). No client-origin Request/Rejected types — players signal intent via embedder-specific channels first; server logic decides whether to fire the mutation. Defaults:
 
-- **Origin: server-only.** Universe-level mutations originate in game logic (research unlocks, world add/remove, config tweaks). They land via the universe-tier analog of `ServerSubsystem::schedule_server_mutation` — clients do not synthesize them.
+- **Origin: server-only.** Universe-level mutations originate in server-side game logic (research unlocks, world add/remove, config tweaks). They land via `ServerSubsystem::schedule_server_universe_mutation` — clients do not synthesize them. Player-facing UI (e.g., a research-tree screen) sends a player INTENT through embedder-specific channels; server validates and decides whether to fire the universe mutation. The wire-level universe-mutation lifecycle is uniformly server-originated.
 - **Generation tracking: no.** Universe-level IDs are insert-only monotonic by default. If a slice supports remove-and-reuse (only `drone_networks` today), escalate to the wire-ABA pattern with a generation sidecar mirrored on the wire (see [`id-generation.md`](id-generation.md) and [`wire-aba-validation.md`](wire-aba-validation.md)).
 - **Cross-batch refs: not yet.** No universe-level slice today produces IDs that other ops in the same batch reference. The `AppliedMappings::Universe { mappings: UniverseIdMappings }` arm exists as a Phase-0 placeholder but `UniverseIdMappings` is empty until a slice needs it.
+- **`apply_at_tick` discipline applies uniformly.** Universe-tier mutations follow the same scheduling rule as segment / world tiers ([`multiplayer.md`](multiplayer.md) §"Design rule"). Server picks `apply_at_tick = current_tick + max(delay, effective_floor())`; both server and client apply at the same tick.
 
 Per-slice deviations from the defaults are called out in the table.
+
+## Phase 2 deliverables
+
+Two ops land in Phase 2 as the first universe-mutation lifecycle proof-of-life:
+
+- **`UniverseOp::SetResearchCap { rt: ResearchTypeId, cap: Option<u64> }`** — server-origin only. Covers both `set_research_cap` and `remove_research_cap` (the latter as `cap = None`). Apply path updates the cap field only; **no wake side effect** (Approach A wake decoupling). The bitmap update + wake follow on the next tick via `UpdateResearchBlocked` detection.
+
+- **`UniverseOp::UpdateResearchBlocked { bitmap: PackedBitmap }`** — server-origin, derived. Server's start-of-tick detection: compute `proposed_research_blocked_bitmap()` (pure read of caps + accumulator). If proposed differs from currently-applied bitmap AND no pending `UpdateResearchBlocked` already targets the proposed value, schedule with `apply_at_tick = T + apply_delay`. Apply path **revalidates at apply** — recompute proposed bitmap; if bundled value matches, replace bitmap and call `wake_research_factories(rt)` for each newly-unblocked type (1→0 transitions). If stale (state changed during the window), drop the op as a no-op; server's next-tick detection schedules a fresh op. Soft-cap overshoot during the apply-delay window is deterministic on both sides (see [`server-roadmap.md`](server-roadmap.md) §6.7 and [`multiplayer.md`](multiplayer.md) §"Eventually-consistent advisory state").
+
+**Wake API (`Universe::wake_research_factories`)** is made public in Phase 2. Standalone callers explicitly invoke after raising caps (since `set_research_cap` no longer auto-wakes); server pipeline invokes from `UpdateResearchBlocked` apply path. Single source of truth for wake semantics.
+
+Subsequent slices land per-issue after Phase 2's scaffolding is in place.
 
 ## Audit table
 
@@ -30,8 +43,8 @@ Per-slice deviations from the defaults are called out in the table.
 | Transport-cost registry | `transport_cost_registry: TransportCostConfigRegistry` ([`L366`](../../crates/factory-core/src/world/orchestrator.rs#L366)) | `add_transport_cost_config` ([`L1324`](../../crates/factory-core/src/world/orchestrator.rs#L1324)), `set_transport_cost_config` ([`L1334`](../../crates/factory-core/src/world/orchestrator.rs#L1334)) | None | Server-only | No | Mirror of slot-limit registry shape. Updates are immediately visible to all networks referencing the config. |
 | Stack-size config | `stack_size_config: StackSizeConfig` ([`L351`](../../crates/factory-core/src/world/orchestrator.rs#L351)) | `set_stack_size_config` ([`L1551`](../../crates/factory-core/src/world/orchestrator.rs#L1551)) | None | Server-only | N/A (singular, not a registry) | One mutator, one slot. Wire form is a flat `SetStackSizeConfig { config }` op. |
 | Research accumulator | `research_accumulator: DenseMap<ResearchTypeId, u64>` ([`L371`](../../crates/factory-core/src/world/orchestrator.rs#L371)) | `drain_research` ([`L1434`](../../crates/factory-core/src/world/orchestrator.rs#L1434)) — game-loop only | None | **No wire op** | N/A | Game-loop driven: segments accumulate; the host drains. There is no externally-triggered mutation surface. |
-| Research caps | `research_caps: DenseMap<ResearchTypeId, u64>` ([`L376`](../../crates/factory-core/src/world/orchestrator.rs#L376)) | `set_research_cap` ([`L1477`](../../crates/factory-core/src/world/orchestrator.rs#L1477)), `remove_research_cap` ([`L1492`](../../crates/factory-core/src/world/orchestrator.rs#L1492)) | None | Server-only | No | Exposes `set_research_cap` and `remove_research_cap` on the wire as a single `SetResearchCap { rt, cap: Option<u64> }` (encoding remove as `None`). Each set/remove needs to wake research-blocked factories — the wake side-effects happen inside the existing impls; the wire op just queues the call. |
-| Research blocked bitmap | `research_blocked_bitmap: PackedBitmap` ([`L380`](../../crates/factory-core/src/world/orchestrator.rs#L380)) | None public; updated as a side-effect of `set_research_cap` / `drain_research` / segment ticks | None | **No wire op** | N/A | Pure derived state; not externally triggered. Replicated via per-tick simulation, not the wire. |
+| Research caps | `research_caps: DenseMap<ResearchTypeId, u64>` ([`L376`](../../crates/factory-core/src/world/orchestrator.rs#L376)) | `set_research_cap` ([`L1477`](../../crates/factory-core/src/world/orchestrator.rs#L1477)), `remove_research_cap` ([`L1492`](../../crates/factory-core/src/world/orchestrator.rs#L1492)) | **Phase 2** | Server-origin (game logic) | No | Wire op `SetResearchCap { rt, cap: Option<u64> }` (encoding remove as `None`). **Apply path is cap-only** — no wake side effect (Approach A). The bitmap update + factory wake follow via `UpdateResearchBlocked` detection on the next server tick. |
+| Research blocked bitmap | `research_blocked_bitmap: PackedBitmap` ([`L380`](../../crates/factory-core/src/world/orchestrator.rs#L380)) | Server-side detection via `Universe::proposed_research_blocked_bitmap()` (pure read of caps + accumulator); the in-`run` `compute_research_blocked` block at orchestrator.rs:2300 is **deleted** in Phase 2. The field is mutated only by `apply_universe_op` for `UpdateResearchBlocked`. | **Phase 2** | Server-origin | N/A | Wire op `UpdateResearchBlocked { bitmap }`. Server schedules when proposed differs from currently-applied bitmap with `apply_at_tick = T + apply_delay`. Apply path: server **revalidates** at apply (drop if proposed has changed); client **trust-mode** applies (no revalidation since partial-subscription clients lack full accumulator). Wake fires from this apply path for 1→0 transitions. |
 | Drone networks (lifecycle) | `drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` ([`L333`](../../crates/factory-core/src/world/orchestrator.rs#L333)) | `add_drone_network` ([`L1299`](../../crates/factory-core/src/world/orchestrator.rs#L1299)), `add_drone_network_with_config` ([`L1281`](../../crates/factory-core/src/world/orchestrator.rs#L1281)) | None for create; no remove path | Server-only | **Yes — sidecar present** ([`drone_network_generations: Vec<u16>`, L336](../../crates/factory-core/src/world/orchestrator.rs#L336)) | Add path uses `DroneNetAlloc` over `DenseMap::allocate` and bumps the generation sidecar on freelist reuse. No `remove_drone_network` yet — when it lands, it must use the wire-ABA pattern (validate generation on ingress). Today's add-only path still benefits from the sidecar so future remove ops slot in symmetrically with `power_networks`. |
 | Drone-network → cost-config mapping | `network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>` ([`L340`](../../crates/factory-core/src/world/orchestrator.rs#L340)) | `set_drone_network_transport_cost_config` ([`L1350`](../../crates/factory-core/src/world/orchestrator.rs#L1350)) | None | Server-only | No (the *network ID* tracks gen via the drone_networks sidecar; the cost-config ID is monotonic) | Coupled with the registry slice. |
 
@@ -42,13 +55,13 @@ Each follow-up issue should answer:
 1. **`UniverseOp` variant name and payload.** The wire form, including which IDs the op carries (with generation if §`Gen tracking` is yes).
 2. **Origin policy.** Defaults to server-only per the table; deviations need explicit justification.
 3. **Pre-apply validation.** What invariants the apply path must check (e.g. `AddWorldSegment` must check the world exists; `SetResearchCap` is unconditional).
-4. **Side-effect path.** Existing impl side-effects (e.g. `set_research_cap` → `wake_research_factories`) must be preserved when the wire op routes through `apply_pending_universe_mutations`.
+4. **Side-effect path.** With Approach A wake decoupling (Phase 2), per-API side effects are removed: `set_research_cap` / `remove_research_cap` / `drain_research` no longer wake. Wakes ride the `UpdateResearchBlocked` apply path (1→0 bit transitions). For other slices (e.g., config registries), document any side effects the apply path must preserve.
 5. **Test plan.** Snapshot round-trip if the slice ships in `UniverseSnapshot`; apply-time test for the new op variant; schedule → apply lifecycle test.
 6. **Per-tick cost.** Validate that the new op variant's apply work is cheap relative to the segment-tick budget.
 
 ## Slices intentionally not exposed
 
-- **`research_accumulator`, `research_blocked_bitmap`** — pure derived state, never externally triggered. Replicated via `WorldSnapshot` + per-tick simulation, not via op variants.
+- **`research_accumulator`** — eventually-consistent advisory state. Server-internal; not propagated on the wire. The bitmap derived from accumulator + caps is the determinism-critical thing, and it ships via the dedicated `UpdateResearchBlocked` op above. Embedder UI that wants a research-progress bar reads it via separate non-determinism-critical channels (out of scope).
 - **`current_tick`** — driven by `Universe::run`; ticks are not mutations.
 - **`pool: Arc<dyn SimulationPool>`** — runtime infrastructure, not game state.
 
@@ -57,4 +70,3 @@ Each follow-up issue should answer:
 - [`server-roadmap.md`](server-roadmap.md) §6.4 (this audit's design context).
 - [`id-generation.md`](id-generation.md) (sidecar pattern for IDs that need generation tracking).
 - [`wire-aba-validation.md`](wire-aba-validation.md) (apply-time validation contract for ID-bearing ops).
-- [`.tmp/server-impl/phase-1-impl-notes.md`](../../.tmp/server-impl/phase-1-impl-notes.md) §"Universe-mutation audit" (working-notes anchor for this PR).
