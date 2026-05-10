@@ -1631,42 +1631,64 @@ impl Universe {
         });
     }
 
-    /// Phase 1.6 — populates per-segment apply queues with the
-    /// per-flight events derived from `flight`, and inserts the
-    /// flight into [`Self::active_flights`]. Owner segment (`src`)
-    /// always receives Dispatch + Return events; cargo Pickup /
-    /// Delivery routing is mode-aware (see [`FlightDirection`]).
+    /// Populates per-segment apply queues with the per-flight events
+    /// derived from `flight`, and inserts the flight into
+    /// [`Self::active_flights`]. Owner segment (`src`) always
+    /// receives Dispatch + Return events; cargo Pickup / Delivery
+    /// routing and timing are mode-aware via [`FlightDirection`].
     ///
-    /// Called from sync_drone_queues on the server (Phase 1.6B) and
-    /// from `apply_drone_outputs` on clients (Phase 1.6C). Idempotent
-    /// for repeated calls with the same `(network_id, flight_id)` —
-    /// duplicate enqueues are not detected here, so callers must
-    /// only invoke this once per flight.
+    /// Called from sync_drone_queues on the server and from
+    /// `apply_drone_outputs` on clients. Idempotent against
+    /// duplicate calls only by virtue of `upsert_active_flight`'s
+    /// replace semantics; queue insertions are NOT deduped, so
+    /// callers must invoke this exactly once per flight.
     ///
-    /// **Phase 1.6B legacy-timing compat:** the cargo-side ticks
-    /// reproduce the legacy `drain_incoming_*` schedule so server
-    /// and client produce identical state hashes during the
-    /// migration window. Pickup fires on the supplier side at
-    /// `dispatch_tick` (legacy `CargoPickup` was emitted by
-    /// `fulfill_demand` and drained at the next tick); Delivery
-    /// fires on the demander side at `dst_arrival_tick` (legacy
-    /// `CargoDelivery` was emitted at outbound arrival regardless
-    /// of `Push`/`Pull` and drained at the next tick). Phase 1.7+
-    /// can split the schedule onto physically-correct ticks once
-    /// clients consume `FlightInfo` exclusively.
+    /// **Event-tick contract.**
+    ///
+    /// * **Pickup** always fires on the supplier side at
+    ///   `dispatch_tick`. This is the supply commitment: the moment
+    ///   the network's scheduler picks this supplier for this
+    ///   demand, the slot decrements so subsequent capacity
+    ///   broadcasts (and the network's supplier cache) reflect the
+    ///   reduced inventory and the scheduler can't over-match
+    ///   against the same items. For PUSH the drone physically
+    ///   leaves the supplier loaded at this tick; for PULL the
+    ///   drone hasn't reached the supplier yet — `dispatch_tick`
+    ///   here functions as a reservation tick rather than a
+    ///   physical pickup tick.
+    ///
+    /// * **Delivery** fires on the demander side at the tick the
+    ///   drone *physically arrives at the demander with cargo*:
+    ///   * `Push`: drone-with-cargo arrives at `dst` at
+    ///     `dst_arrival_tick`.
+    ///   * `Pull`: drone-with-cargo arrives home at `src` at
+    ///     `return_tick`. (For PULL, the drone reached the supplier
+    ///     at `dst_arrival_tick` — that's when Pickup logically
+    ///     materialised — and only then turns around for the
+    ///     return leg.)
+    ///
+    /// The split fixes a long-standing PULL-direction bug where
+    /// the demander appeared to receive cargo at one-way travel
+    /// time even though the drone was still flying back. Renderers
+    /// can now interpolate the drone's position correctly through
+    /// the full round trip on PULL flights.
     pub fn enqueue_flight_events(&mut self, flight: &FlightInfo) {
-        // Direction selects which endpoint is supplier vs
-        // demander; src is always owner. Pickup is always on the
-        // supplier side at dispatch_tick; Delivery is always on
-        // the demander side at dst_arrival_tick.
-        let (supplier_seg, demander_seg) = match flight.direction {
-            FlightDirection::Push => (flight.src.segment, flight.dst.segment),
-            FlightDirection::Pull => (flight.dst.segment, flight.src.segment),
+        // Direction selects which endpoint is supplier vs demander.
+        // Pickup tick is always `dispatch_tick` (supply commitment).
+        // Delivery tick is direction-dependent — see method docs.
+        let (supplier_seg, demander_seg, delivery_tick) = match flight.direction {
+            FlightDirection::Push => (
+                flight.src.segment,
+                flight.dst.segment,
+                flight.dst_arrival_tick,
+            ),
+            FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
         };
 
         // Owner segment (src): Dispatch at dispatch_tick, Return at
-        // return_tick. Plus cargo events on the demander or supplier
-        // side if those collide with src.
+        // return_tick. Cargo events on src land via the supplier /
+        // demander branches below — those handle the collision case
+        // when src is also the supplier (Push) or demander (Pull).
         if let Some(seg_arc) = self.segment_arc(flight.src.segment) {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let drone_state = seg.drone_state_mut();
@@ -1674,22 +1696,19 @@ impl Universe {
             drone_state.queue_drone_event(flight.return_tick, DroneEventKind::Return, *flight);
         }
 
-        // Supplier side: Pickup at dispatch_tick.
+        // Supplier side: Pickup at `dispatch_tick` (supply commitment).
         if let Some(seg_arc) = self.segment_arc(supplier_seg) {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let drone_state = seg.drone_state_mut();
             drone_state.queue_drone_event(flight.dispatch_tick, DroneEventKind::Pickup, *flight);
         }
 
-        // Demander side: Delivery at dst_arrival_tick.
+        // Demander side: Delivery when drone arrives at demander
+        // with cargo. Push: `dst_arrival_tick`. Pull: `return_tick`.
         if let Some(seg_arc) = self.segment_arc(demander_seg) {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let drone_state = seg.drone_state_mut();
-            drone_state.queue_drone_event(
-                flight.dst_arrival_tick,
-                DroneEventKind::Delivery,
-                *flight,
-            );
+            drone_state.queue_drone_event(delivery_tick, DroneEventKind::Delivery, *flight);
         }
 
         // Render registry.

@@ -848,22 +848,29 @@ fn flight_timing_verification() {
     }
 
     let first = first_delivery_tick.expect("Should have received delivery within 120 ticks");
-    // No delivery can happen before flight time; allow up to 25 ticks of
-    // scheduling overhead on top of the 35-tick flight.
+    // Both supplier and demander have drones, so PULL fires:
+    // demander dispatches and the drone fetches cargo, delivering on
+    // the return leg. Delivery lands at `return_tick = T_decide + 1
+    // + 2 * half_trip` — round-trip 70 + scheduling overhead. No
+    // delivery can happen before round-trip; allow up to 30 ticks
+    // of scheduling overhead.
     assert!(
-        (35..=60).contains(&first),
-        "First delivery must land in tick window [35, 60] (35-tick one-way + \
-         scheduling overhead), got tick {first}"
+        (70..=100).contains(&first),
+        "First delivery must land in tick window [70, 100] (70-tick PULL round-trip \
+         + scheduling overhead), got tick {first}"
     );
 
-    // Supplier drones must have returned and refilled the fleet within
-    // round-trip + scheduling: 70 + 30 = 100 ticks.
+    // Supplier fleet refills on the same return leg as delivery (PULL
+    // owns the drone at the demander; the supplier's drones are
+    // independent and refill via their own production cycle). The
+    // refilled-tick assertion here is a loose upper bound — give
+    // 30 ticks of slack past the delivery.
     let refilled = fleet_refilled_tick
         .expect("Supplier fleet should be back to 2 available drones within 120 ticks");
     assert!(
-        refilled <= first + 80,
-        "Supplier fleet should refill within 80 ticks of first delivery \
-         (≤70 round-trip + dispatch slack), got first={first}, refilled={refilled}"
+        refilled <= first + 30,
+        "Supplier fleet should refill within 30 ticks of first delivery \
+         (PULL drone returns home on delivery), got first={first}, refilled={refilled}"
     );
 
     // And actual items must have been moved off the supplier — proves a real
@@ -1261,9 +1268,13 @@ fn supplier_drains_through_drone_pipeline() {
     }
 
     let first = first_delivery_tick.expect("Should observe a delivery within 600 ticks");
+    // Demander has drones → PULL fires; cargo lands at
+    // `return_tick = T_decide + 1 + 2 * 40 = T_decide + 81` (distance
+    // 100, half-trip 40) + scheduling overhead. Window: round-trip
+    // 80 + ~30 overhead.
     assert!(
-        (40..=70).contains(&first),
-        "First delivery must land in tick window [40, 70] (40-tick one-way at \
+        (80..=120).contains(&first),
+        "First delivery must land in tick window [80, 120] (80-tick PULL round-trip at \
          distance 100 + scheduling overhead), got {first}"
     );
 
@@ -1521,8 +1532,12 @@ fn min_batch_size_threshold() {
         20,
     );
 
-    // Run more ticks
-    for _ in 0..50 {
+    // Run more ticks. Demander has drones → PULL fires, so cargo
+    // lands at `return_tick = T_decide + 1 + 2 * 35 = T_decide + 71`
+    // (distance 50, half-trip 35). T_decide for the post-refill
+    // batch is ~60-65 (next capacity broadcast tick after the
+    // bulk-add), so allow ~140 ticks total.
+    for _ in 0..120 {
         universe.run();
     }
 
@@ -1729,8 +1744,10 @@ fn production_to_drone_to_consumption_chain() {
         );
     }
 
-    // Continue running for drone transfers
-    for _ in 0..80 {
+    // Continue running for drone transfers. Demander has drones →
+    // PULL fires; cargo lands at `return_tick` (round-trip) — give
+    // it enough time for the round trip plus scheduling overhead.
+    for _ in 0..160 {
         universe.run();
     }
 
@@ -2106,8 +2123,10 @@ fn same_global_position_prefers_local_over_global() {
     );
     let seg_1_id = universe.add_segment(world, segment_1).unwrap();
 
-    // Run simulation - only a few ticks to see initial transfers
-    for _ in 0..50 {
+    // Run simulation long enough for a round-trip PULL delivery
+    // (demander has drones → PULL fires; cargo lands at
+    // `return_tick` = round-trip + scheduling overhead).
+    for _ in 0..120 {
         universe.run();
     }
 
@@ -2415,17 +2434,19 @@ fn global_fixed_travel_time() {
     ))
     .expect("far global trip should deliver within 120 ticks");
 
-    // Both should land in roughly the same tick window. A nonzero
-    // `global_distance_per_tick` regression at distance 1000 would push the
-    // far trip ≥100 ticks later than near, blowing past this bound.
+    // Both should land in roughly the same tick window. Demander
+    // has drones → PULL fires; cargo lands at `return_tick`
+    // (round-trip 60 + scheduling overhead). A nonzero
+    // `global_distance_per_tick` regression at distance 1000 would
+    // push the far trip much later than near, blowing past this bound.
     assert!(
-        (30..=60).contains(&near_tick),
-        "Near global delivery should land in tick window [30, 60] (30-tick \
-         flat one-way + scheduling overhead), got {near_tick}"
+        (60..=100).contains(&near_tick),
+        "Near global delivery should land in tick window [60, 100] (60-tick \
+         flat round-trip + scheduling overhead), got {near_tick}"
     );
     assert!(
-        (30..=60).contains(&far_tick),
-        "Far global delivery should land in tick window [30, 60] (fixed \
+        (60..=100).contains(&far_tick),
+        "Far global delivery should land in tick window [60, 100] (fixed \
          regardless of distance), got {far_tick}"
     );
     let diff = far_tick.abs_diff(near_tick);
@@ -2494,9 +2515,12 @@ fn global_drone_returns_to_global_pool() {
         assert_eq!(initial_local, 0, "Should have no local drones");
     }
 
-    // Run enough ticks for dispatch + round trip + return
-    // 5 ticks one way * 2 = 10 round trip + scheduling
-    for _ in 0..50 {
+    // Run enough ticks for dispatch + round trip + return + cleanup.
+    // PULL fires (demander has drones), so cargo lands at
+    // `return_tick = T_decide + 1 + 2 * 30 = T_decide + 61` (global
+    // static is 30 ticks one-way) plus scheduling overhead. 120
+    // ticks comfortably covers it.
+    for _ in 0..120 {
         universe.run();
     }
 

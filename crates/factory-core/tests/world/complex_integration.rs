@@ -173,8 +173,10 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         items_to_seed,
     );
 
-    // Run to allow drone transfers
-    for _ in 0..60 {
+    // Run to allow drone transfers. Demander has drones → PULL
+    // fires; cargo lands at `return_tick` (round-trip) — give it
+    // enough time for a full round trip plus scheduling overhead.
+    for _ in 0..120 {
         universe.run();
     }
 
@@ -1677,8 +1679,11 @@ fn three_segment_drone_relay_chain() {
         seed_count,
     );
 
-    // Phase 2: Run drones for first hop (seg0 → seg1)
-    for _ in 0..80 {
+    // Phase 2: Run drones for first hop (seg0 → seg1). Demander
+    // (seg1) has drones → PULL fires; cargo lands at `return_tick`
+    // (round-trip + scheduling) — give it 160 ticks for a full
+    // round trip plus overhead.
+    for _ in 0..160 {
         universe.run();
     }
 
@@ -1712,8 +1717,9 @@ fn three_segment_drone_relay_chain() {
         relay_count,
     );
 
-    // Phase 3: Run drones for second hop (seg1 → seg2)
-    for _ in 0..80 {
+    // Phase 3: Run drones for second hop (seg1 → seg2). Same PULL
+    // round-trip + scheduling-overhead budget as the first hop.
+    for _ in 0..160 {
         universe.run();
     }
 

@@ -300,24 +300,35 @@ parameterises energy cost and range — both fields ride on
 
 ### Four event kinds + per-segment processor
 
-Each flight produces timed events at three distinct ticks. The
-1.6B/C migration uses legacy-compatible event placement so
-server-and-client state hashes stay byte-identical across the
-migration window: **Pickup fires on the supplier side at
-`dispatch_tick`**, **Delivery fires on the demander side at
-`dst_arrival_tick`**, regardless of `direction`. Dispatch and Return
-are always on the owner (`src`).
+Each flight produces timed events at three distinct ticks:
 
-| Tick | Segment | Push events (src=supplier) | Pull events (src=demander) |
+* **Pickup** always fires on the supplier side at `dispatch_tick`.
+  This is the *supply commitment*: the moment the scheduler picks
+  this supplier for this demand, the slot decrements so subsequent
+  capacity broadcasts (and the network's supplier cache) reflect
+  the reduced inventory and the scheduler can't over-match against
+  the same items. For Push the drone physically leaves the supplier
+  loaded at this tick; for Pull the drone hasn't reached the
+  supplier yet — `dispatch_tick` functions as a reservation tick
+  rather than a physical pickup tick.
+* **Delivery** fires on the demander side at the tick the drone
+  *physically arrives at the demander with cargo*: `dst_arrival_tick`
+  for Push (drone reaches dst loaded), `return_tick` for Pull (drone
+  reaches src loaded after the return leg). This is the bug-fix
+  half of the post-1.6 split: legacy code fired Delivery at
+  outbound arrival regardless of direction, materialising cargo at
+  the demander before the drone had returned home on Pull flights.
+* **Dispatch / Return** always fire on the owner (`src`).
+
+| Tick | Segment | Push (src=supplier) | Pull (src=demander) |
 |---|---|---|---|
 | `dispatch_tick` | `src.segment` | Dispatch + Pickup | Dispatch |
 | `dispatch_tick` | `dst.segment` | — | Pickup |
 | `dst_arrival_tick` | `dst.segment` | Delivery | — |
-| `dst_arrival_tick` | `src.segment` | — | Delivery |
-| `return_tick` | `src.segment` | Return | Return |
+| `return_tick` | `src.segment` | Return | Return + Delivery |
 
 `SegmentDroneState::process_drone_event(kind, &flight)` dispatches
-each event to its effect (mode-aware on `direction`):
+each event to its effect (direction-aware slot selection):
 - **Dispatch**: drone count -- on `src` station; energy consume.
 - **Pickup**: cargo slot decrement on the supplier side.
 - **Delivery**: cargo slot increment on the demander side + clear
