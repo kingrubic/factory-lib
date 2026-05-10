@@ -20,19 +20,13 @@
 //! ```ignore
 //! let mut client = NetworkedClient::new();
 //!
-//! // Network layer provides welcome message
+//! // Network layer provides welcome message — initial world subscription
+//! // set + the server's current tick. World/segment state arrives via a
+//! // follow-up `UniverseSnapshot` (request via `ClientRequestResync`).
 //! let outputs = client.process(ClientInput::ReceiveWelcome {
-//!     assigned_segments: vec![SegmentId::new(0, 0)],
+//!     assigned_worlds: vec![],
 //!     initial_tick: 0,
 //! });
-//!
-//! // Load segments as requested
-//! for output in outputs {
-//!     if let ClientOutput::NeedSegment { segment_id } = output {
-//!         let segment = load_segment(segment_id);
-//!         client.process(ClientInput::LoadSegment { segment_id, segment });
-//!     }
-//! }
 //!
 //! // Per-tick loop
 //! for output in client.process(ClientInput::ReceiveTick { tick, incoming_flights }) {
@@ -205,9 +199,9 @@ pub enum ClientState {
 ///
 /// Note: Does not implement `Clone` or `Debug` because `Segment` doesn't.
 pub enum ClientInput {
-    /// Received welcome message from server with assigned segments.
+    /// Received welcome message from server: the client's initial world
+    /// subscription set and the current server tick.
     ReceiveWelcome {
-        assigned_segments: Vec<SegmentId>,
         assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
     },
@@ -931,10 +925,9 @@ impl NetworkedClient {
     pub fn process(&mut self, input: ClientInput) -> Vec<ClientOutput> {
         match input {
             ClientInput::ReceiveWelcome {
-                assigned_segments,
                 assigned_worlds,
                 initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
-            } => self.handle_welcome(assigned_segments, assigned_worlds),
+            } => self.handle_welcome(assigned_worlds),
             ClientInput::LoadSegment {
                 segment_id,
                 segment,
@@ -1159,15 +1152,10 @@ impl NetworkedClient {
         )
     }
 
-    fn handle_welcome(
-        &mut self,
-        assigned_segments: Vec<SegmentId>,
-        assigned_worlds: Vec<WorldId>,
-    ) -> Vec<ClientOutput> {
+    fn handle_welcome(&mut self, assigned_worlds: Vec<WorldId>) -> Vec<ClientOutput> {
         handle_welcome_inner(
             self.host.universe_mut(),
             &mut self.sim_state,
-            assigned_segments,
             assigned_worlds,
         )
     }
@@ -1828,35 +1816,24 @@ pub(crate) fn post_tick_sync(
 pub fn handle_welcome_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
-    assigned_segments: Vec<SegmentId>,
     assigned_worlds: Vec<WorldId>,
 ) -> Vec<ClientOutput> {
-    sim_state.pending_segments = assigned_segments;
     // Mirror the assigned worlds into the local universe with placeholder
-    // coords so subsequent `LoadSegment` inputs have somewhere to land. The
-    // authoritative `UniverseSnapshot` overwrites the universe on receipt,
-    // replacing these placeholders with real coords + state.
+    // coords so a subsequent `UniverseSnapshot` has the right world set
+    // to overwrite; the authoritative snapshot replaces these placeholders
+    // with real coords + state on receipt.
     for &world_id in &assigned_worlds {
         universe.ensure_world(world_id, factory_types::WorldCoords::default());
     }
     sim_state.assigned_worlds = assigned_worlds;
-    sim_state.state = ClientState::LoadingSegments {
-        loaded: 0,
-        total: sim_state.pending_segments.len(),
-    };
+    sim_state.state = ClientState::Running;
 
     info!(
-        "Received welcome with {} segments across {} assigned worlds",
-        sim_state.pending_segments.len(),
+        "Received welcome with {} assigned worlds",
         sim_state.assigned_worlds.len()
     );
 
-    if let Some(&segment_id) = sim_state.pending_segments.first() {
-        vec![ClientOutput::NeedSegment { segment_id }]
-    } else {
-        sim_state.state = ClientState::Running;
-        vec![ClientOutput::Ready]
-    }
+    vec![ClientOutput::Ready]
 }
 
 /// Free-fn body for [`ClientInput::ReceiveWorldSubscribed`]. Adds the

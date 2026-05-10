@@ -195,7 +195,6 @@ pub enum ServerOutput {
     /// Send welcome message to a newly assigned client.
     SendWelcome {
         client: ClientHandle,
-        assigned_segments: Vec<SegmentId>,
         assigned_worlds: Vec<WorldId>,
         initial_tick: Ticks,
     },
@@ -1649,7 +1648,6 @@ fn handle_client_connected_impl(
 
     vec![ServerOutput::SendWelcome {
         client,
-        assigned_segments: Vec::new(),
         assigned_worlds: Vec::new(),
         initial_tick: current,
     }]
@@ -2894,12 +2892,10 @@ mod tests {
         match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
             } => {
                 assert_eq!(*client, ClientHandle(1));
-                assert!(assigned_segments.is_empty());
                 assert!(assigned_worlds.is_empty());
                 assert_eq!(*initial_tick, 0);
             }

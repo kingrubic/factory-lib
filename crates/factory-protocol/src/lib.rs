@@ -167,8 +167,8 @@ pub struct ServerTick {
 }
 
 /// Per-tick segment-targeted drone outputs, filtered server-side per
-/// client to those whose `segment_id` is in the recipient's
-/// `assigned_segments`.
+/// client to those whose owning world is in the recipient's
+/// `assigned_worlds`.
 ///
 /// Each Vec carries one of the five drone-network output kinds —
 /// every message that the server's local `sync_drone_queues` would
@@ -205,12 +205,11 @@ pub struct DroneSegmentOutputs {
 
 /// Welcome message sent after successful connection.
 ///
-/// Contains the client's assigned segment graph and initial tick.
-/// Full universe state follows as a separate `UniverseSnapshot` message.
+/// Carries the client's initial world subscription set and the current
+/// server tick. Full universe state follows as a separate
+/// `UniverseSnapshot` message (issued by `ClientRequestResync`).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerWelcome {
-    /// Segments assigned to this client (connected graph via belt edges).
-    pub assigned_segments: Vec<SegmentId>,
     /// Worlds assigned to this client. Multi-tenant servers may give each
     /// client a subset of the universe's worlds; clients enumerate this list
     /// to render world-selection UI without having to introspect the full
@@ -283,11 +282,11 @@ pub struct ClientTickAck {
 
 /// Client request to start observing a world.
 ///
-/// On success the server appends `world_id` to the client's `assigned_worlds`
-/// (and recomputes `assigned_segments` from the world's segment set), then
-/// emits [`WorldSubscribed`]. On failure (world doesn't exist) it emits
-/// [`SubscribeRejected`]. Subsequent broadcast filtering at every fan-out
-/// point includes this client when the broadcast's owning world matches.
+/// On success the server appends `world_id` to the client's
+/// `assigned_worlds`, then emits [`WorldSubscribed`]. On failure (world
+/// doesn't exist) it emits [`SubscribeRejected`]. Subsequent broadcast
+/// filtering at every fan-out point includes this client when the
+/// broadcast's owning world matches.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct SubscribeWorld {
     pub request_id: ClientRequestId,
@@ -296,11 +295,10 @@ pub struct SubscribeWorld {
 
 /// Client request to stop observing a world.
 ///
-/// On success the server removes `world_id` from `assigned_worlds`,
-/// recomputes `assigned_segments`, and emits [`WorldUnsubscribed`]. The
-/// client stops receiving broadcasts for that world starting on the next
-/// tick. Unsubscribing from a world the client wasn't subscribed to is a
-/// no-op (still acked).
+/// On success the server removes `world_id` from `assigned_worlds` and
+/// emits [`WorldUnsubscribed`]. The client stops receiving broadcasts
+/// for that world starting on the next tick. Unsubscribing from a world
+/// the client wasn't subscribed to is a no-op (still acked).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct UnsubscribeWorld {
     pub request_id: ClientRequestId,
@@ -319,7 +317,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 5;
+pub const PROTOCOL_VERSION: u32 = 6;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

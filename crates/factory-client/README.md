@@ -18,15 +18,13 @@ use factory_protocol::ClientId;
 let mut client = NetworkedClient::new();
 
 // --- Handshake: transport delivers the welcome ---
-for out in client.process(ClientInput::ReceiveWelcome {
-    assigned_segments: welcome.assigned_segments,
+client.process(ClientInput::ReceiveWelcome {
+    assigned_worlds: welcome.assigned_worlds,
     initial_tick: welcome.initial_tick,
-}) {
-    if let ClientOutput::NeedSegment { segment_id } = out {
-        let segment = transport.fetch_segment(segment_id).await;
-        client.process(ClientInput::LoadSegment { segment_id, segment });
-    }
-}
+});
+// World/segment state arrives via a follow-up UniverseSnapshot —
+// trigger one via `ClientOutput::RequestResync` once subscriptions
+// are in place.
 client.set_client_id(ClientId(welcome.assigned_client_id));
 
 // --- Engine integration ---

@@ -70,38 +70,11 @@ fn listen_host_starts_at_tick_zero() {
 }
 
 #[test]
-fn receive_welcome_transitions_to_loading() {
+fn receive_welcome_transitions_to_running() {
     let mut client = NetworkedClient::new();
 
     let outputs = client.process(ClientInput::ReceiveWelcome {
-        assigned_segments: vec![SegmentId::new(0, 0), SegmentId::new(1, 0)],
         assigned_worlds: vec![factory_types::WorldId(0)],
-        initial_tick: 0,
-    });
-
-    assert_eq!(
-        client.state(),
-        ClientState::LoadingSegments {
-            loaded: 0,
-            total: 2
-        }
-    );
-    assert_eq!(outputs.len(), 1);
-    assert!(matches!(
-        outputs[0],
-        ClientOutput::NeedSegment {
-            segment_id: SegmentId { .. }
-        }
-    ));
-}
-
-#[test]
-fn receive_welcome_with_no_segments_transitions_to_running() {
-    let mut client = NetworkedClient::new();
-
-    let outputs = client.process(ClientInput::ReceiveWelcome {
-        assigned_segments: vec![],
-        assigned_worlds: vec![],
         initial_tick: 0,
     });
 
@@ -115,7 +88,6 @@ fn load_segment_updates_state() {
     let mut client = NetworkedClient::new();
 
     client.process(ClientInput::ReceiveWelcome {
-        assigned_segments: vec![SegmentId::new(0, 0)],
         assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
@@ -140,7 +112,6 @@ fn receive_tick_produces_ack_and_completed() {
     // Switch to networked-style tick handling
     let mut networked_client = NetworkedClient::new();
     networked_client.process(ClientInput::ReceiveWelcome {
-        assigned_segments: vec![SegmentId::new(0, 0)],
         assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });
@@ -1392,7 +1363,6 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
     let segment_id = SegmentId::new(0, 0);
 
     client.process(ClientInput::ReceiveWelcome {
-        assigned_segments: vec![segment_id],
         assigned_worlds: vec![factory_types::WorldId(0)],
         initial_tick: 0,
     });

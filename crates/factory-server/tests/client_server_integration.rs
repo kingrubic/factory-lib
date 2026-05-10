@@ -478,13 +478,11 @@ fn join_client_via_snapshot(
     for output in &outputs {
         match output {
             ServerOutput::SendWelcome {
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
                 ..
             } => {
                 client.process(ClientInput::ReceiveWelcome {
-                    assigned_segments: assigned_segments.clone(),
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
@@ -813,13 +811,11 @@ fn snapshot_rehydrates_subscribed_world() {
     for output in &outputs {
         match output {
             ServerOutput::SendWelcome {
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
                 ..
             } => {
                 client.process(ClientInput::ReceiveWelcome {
-                    assigned_segments: assigned_segments.clone(),
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
@@ -924,13 +920,11 @@ fn multiple_segments_snapshot_sync() {
     for output in &outputs {
         match output {
             ServerOutput::SendWelcome {
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
                 ..
             } => {
                 client.process(ClientInput::ReceiveWelcome {
-                    assigned_segments: assigned_segments.clone(),
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                 });
@@ -5186,11 +5180,9 @@ mod boot_migration_tests {
         let welcome = outputs.iter().find_map(|o| match o {
             ServerOutput::SendWelcome {
                 client,
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
             } if *client == client_handle => Some(ServerWelcome {
-                assigned_segments: assigned_segments.clone(),
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
             }),
@@ -5198,7 +5190,6 @@ mod boot_migration_tests {
         });
         let welcome = welcome.expect("ClientConnected must emit SendWelcome");
         assert!(welcome.assigned_worlds.is_empty());
-        assert!(welcome.assigned_segments.is_empty());
         let snapshot_emitted = outputs
             .iter()
             .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
@@ -5224,11 +5215,9 @@ mod boot_migration_tests {
         let welcome = outputs.iter().find_map(|o| match o {
             ServerOutput::SendWelcome {
                 client,
-                assigned_segments,
                 assigned_worlds,
                 initial_tick,
             } if *client == client_handle => Some(ServerWelcome {
-                assigned_segments: assigned_segments.clone(),
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
             }),
@@ -5239,7 +5228,6 @@ mod boot_migration_tests {
 
         let mut client = NetworkedClient::new();
         let _ = client.process(ClientInput::ReceiveWelcome {
-            assigned_segments: welcome.assigned_segments,
             assigned_worlds: welcome.assigned_worlds,
             initial_tick: welcome.initial_tick,
         });
