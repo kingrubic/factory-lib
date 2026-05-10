@@ -165,8 +165,9 @@ pub enum ServerOutput {
     SendTick {
         client: ClientHandle,
         tick: Ticks,
-        /// Per-tick segment-targeted drone outputs filtered to the
-        /// recipient's `assigned_segments`. The five Vecs hold
+        /// Per-tick segment-targeted drone outputs filtered to segments
+        /// whose owning world is in the recipient's `assigned_worlds`.
+        /// The five Vecs hold
         /// `(SegmentId, payload)` tuples — see [`DroneSegmentOutputs`]
         /// for the design doc and `docs/claude/drone-subsystem.md` §5
         /// for the per-tick wire contract. Replay rejection runs at
@@ -1924,8 +1925,8 @@ fn handle_client_request_resync_impl(
         return vec![];
     }
 
-    let assigned_segments = state.assigned_segments.clone();
     let assigned_worlds = state.assigned_worlds.clone();
+    let assigned_segments = recompute_assigned_segments(universe, &assigned_worlds);
     let bundle = build_snapshot_and_pending_mutations(
         universe,
         server,
@@ -1984,7 +1985,12 @@ fn handle_client_mutation_impl(
         }
     };
 
-    if !client_state.assigned_segments.contains(&request.segment_id) {
+    // World-level subscription is the source of truth for "client owns
+    // this segment": worlds are the unit of clone-closure. A segment with
+    // no owning world (orphan) fails closed.
+    let owning_world = universe.world_for_segment(request.segment_id);
+    let owns_segment = owning_world.is_some_and(|w| client_state.assigned_worlds.contains(&w));
+    if !owns_segment {
         return vec![ServerOutput::RejectMutation {
             client,
             rejection: SegmentMutationRejected {
@@ -2393,7 +2399,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // point is consistent (the §6.2 invariant).
     for (&client, state) in &server.clients {
         let drone_outputs =
-            filter_drone_outputs_for_client(&state.assigned_segments, &network_outputs);
+            filter_drone_outputs_for_client(universe, &state.assigned_worlds, &network_outputs);
 
         let world_checksums: Arc<[(WorldId, u64)]> = if world_hashes.is_empty() {
             Arc::from([])
@@ -2716,33 +2722,46 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 
 /// Builds a per-client [`DroneSegmentOutputs`] by filtering each kind
 /// in the global [`factory_core::world::NetworkOutputs`] to messages
-/// whose `segment_id` is in the client's `assigned_segments`. Mirrors
-/// §6.2's per-client broadcast filter shape (segment-scoped predicate,
+/// whose owning world is in the client's `assigned_worlds`. Mirrors
+/// §6.2's per-client broadcast filter shape (world-scoped predicate,
 /// fail-closed) and matches the per-segment ownership invariant — no
 /// message is delivered to two clients at once because no segment is
-/// in two clients' `assigned_segments`.
+/// in two clients' worlds simultaneously.
 ///
-/// `assigned_segments.contains(...)` is a linear scan; the slice is
-/// small per client.
+/// `world_for_segment` is a `BTreeMap` lookup; `assigned_worlds.contains`
+/// is a linear scan over the (small) world set per client.
 fn filter_drone_outputs_for_client(
-    assigned_segments: &[SegmentId],
+    universe: &Universe,
+    assigned_worlds: &[WorldId],
     network_outputs: &factory_core::world::NetworkOutputs,
 ) -> DroneSegmentOutputs {
-    if assigned_segments.is_empty() {
+    if assigned_worlds.is_empty() {
         return DroneSegmentOutputs::default();
     }
-    fn pick<T: Copy>(src: &[(SegmentId, T)], assigned: &[SegmentId]) -> Vec<(SegmentId, T)> {
+    fn pick<T: Copy>(
+        src: &[(SegmentId, T)],
+        universe: &Universe,
+        worlds: &[WorldId],
+    ) -> Vec<(SegmentId, T)> {
         src.iter()
-            .filter(|(seg, _)| assigned.contains(seg))
+            .filter(|(seg, _)| {
+                universe
+                    .world_for_segment(*seg)
+                    .is_some_and(|w| worlds.contains(&w))
+            })
             .copied()
             .collect()
     }
     DroneSegmentOutputs {
-        pickups: pick(&network_outputs.pickups, assigned_segments),
-        cargo: pick(&network_outputs.cargo, assigned_segments),
-        returns: pick(&network_outputs.returns, assigned_segments),
-        dispatches: pick(&network_outputs.dispatches, assigned_segments),
-        demand_expirations: pick(&network_outputs.demand_expirations, assigned_segments),
+        pickups: pick(&network_outputs.pickups, universe, assigned_worlds),
+        cargo: pick(&network_outputs.cargo, universe, assigned_worlds),
+        returns: pick(&network_outputs.returns, universe, assigned_worlds),
+        dispatches: pick(&network_outputs.dispatches, universe, assigned_worlds),
+        demand_expirations: pick(
+            &network_outputs.demand_expirations,
+            universe,
+            assigned_worlds,
+        ),
     }
 }
 
