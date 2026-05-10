@@ -73,9 +73,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
     current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
 }
 
-use factory_core::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn, FlightInfo,
-};
+use factory_core::drone::messages::{DemandExpired, FlightInfo};
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use mutation::{
@@ -188,26 +186,21 @@ pub struct ServerTick {
 /// (see §6).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
 pub struct DroneSegmentOutputs {
-    /// Cargo-pickup notifications targeting supplier segments.
-    pub pickups: Vec<(SegmentId, CargoPickup)>,
-    /// Cargo-delivery notifications targeting destination segments.
-    pub cargo: Vec<(SegmentId, CargoDelivery)>,
-    /// Drone-return notifications targeting owner segments.
-    pub returns: Vec<(SegmentId, DroneReturn)>,
-    /// Dispatch notifications targeting dispatcher segments.
-    pub dispatches: Vec<(SegmentId, DispatchNotification)>,
+    /// Phase 1.6 broadcast-per-flight payloads. One entry per
+    /// scheduled flight; delivered to every client whose
+    /// `assigned_worlds` covers either `flight.src.world` or
+    /// `flight.dst.world`. Server-local segments source per-segment
+    /// effects from this list via
+    /// `Universe::enqueue_flight_events`; clients consume through
+    /// the same entry-point in `apply_drone_outputs`. The legacy
+    /// `CargoPickup` / `DispatchNotification` / `CargoDelivery` /
+    /// `DroneReturn` quartet was removed in Phase 1.6E (this commit).
+    pub flights: Vec<FlightInfo>,
     /// Demand-expired notifications targeting originating-demander
-    /// segments. Sourced from both the scheduler's age-based
+    /// segments. Sourced from the scheduler's age-based
     /// `expire_old_demands` and from mutation-driven cleanup
     /// (`DroneNetwork::cleanup_for_removed_station`).
     pub demand_expirations: Vec<(SegmentId, DemandExpired)>,
-    /// Phase 1.6 broadcast-per-flight payloads. Populated by the
-    /// server's scheduler each tick; clients enqueue per-segment
-    /// events from each entry via
-    /// `Universe::enqueue_flight_events`. The legacy four
-    /// segment-routed kinds above remain populated during the
-    /// migration window (Phase 1.6B/C) and are removed in 1.6E.
-    pub flights: Vec<FlightInfo>,
 }
 
 /// Welcome message sent after successful connection.
@@ -324,7 +317,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 7;
+pub const PROTOCOL_VERSION: u32 = 8;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -436,46 +429,52 @@ mod tests {
         let archived = rkyv::access::<ArchivedServerTick, rkyv::rancor::Error>(&bytes).unwrap();
 
         assert_eq!(archived.tick, 100);
-        assert!(archived.drone_outputs.cargo.is_empty());
+        assert!(archived.drone_outputs.flights.is_empty());
     }
 
     /// Wire round-trip for the `DroneSegmentOutputs` bundle.
-    /// Validates that a `(SegmentId, payload)` tuple survives rkyv
+    /// Validates that the FlightInfo payload survives rkyv
     /// serialize/deserialize byte-for-byte. Catches schema regressions
-    /// on the wire shape.
+    /// on the post-Phase-1.6E wire shape.
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
-        use factory_core::drone::messages::CargoDelivery;
-        use factory_types::{RequestId, StationId, StationRef, StationSlotId};
+        use factory_core::drone::messages::{FlightDirection, FlightInfo};
+        use factory_types::{
+            DroneNetworkId, FlightId, GlobalPosition, RequestId, StationId, StationRef,
+            StationSlotId, TransportMode,
+        };
 
-        let dest_segment = SegmentId::new(7, 3);
-        let dest_station = StationRef::new(dest_segment, StationId(11));
-        let cargo = CargoDelivery {
+        let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
+        let dst = StationRef::new(SegmentId::new(8, 3), StationId(12));
+        let flight = FlightInfo {
+            flight_id: FlightId(99),
             request_id: RequestId::new(2, 5, 99),
-            dest_station,
-            dest_slot: StationSlotId(1),
+            network_id: DroneNetworkId(0),
+            src,
+            dst,
+            direction: FlightDirection::Push,
+            transport_mode: TransportMode::Local,
             item_type: 42,
             quantity: 13,
+            src_slot: StationSlotId(0),
+            dst_slot: StationSlotId(1),
+            src_pos: GlobalPosition::at_origin(0, 0),
+            dst_pos: GlobalPosition::at_origin(50, 0),
+            energy_cost: 100,
+            dispatch_tick: 5,
+            dst_arrival_tick: 10,
+            return_tick: 20,
         };
         let outputs = DroneSegmentOutputs {
-            cargo: vec![(dest_segment, cargo)],
-            ..DroneSegmentOutputs::default()
+            flights: vec![flight],
+            demand_expirations: vec![],
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
         let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
-        assert_eq!(rt.pickups.len(), 0);
-        assert_eq!(rt.cargo.len(), 1);
-        assert_eq!(rt.returns.len(), 0);
-        assert_eq!(rt.dispatches.len(), 0);
+        assert_eq!(rt.flights.len(), 1);
         assert_eq!(rt.demand_expirations.len(), 0);
-        let (seg, payload) = &rt.cargo[0];
-        assert_eq!(*seg, dest_segment);
-        assert_eq!(payload.request_id, RequestId::new(2, 5, 99));
-        assert_eq!(payload.dest_station, dest_station);
-        assert_eq!(payload.dest_slot, StationSlotId(1));
-        assert_eq!(payload.item_type, 42);
-        assert_eq!(payload.quantity, 13);
+        assert_eq!(rt.flights[0], flight);
     }
 
     #[test]

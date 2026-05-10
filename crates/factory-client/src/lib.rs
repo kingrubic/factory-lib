@@ -1371,52 +1371,20 @@ fn apply_drone_outputs(
 
     let universe = host.universe_mut();
 
-    // Phase 1.6C: ingest [`FlightInfo`] payloads through the same
-    // entry-point the server's local emit path uses. Each payload
-    // populates the touched segments' apply queues with their
-    // direction-aware Dispatch/Pickup/Delivery/Return events and
-    // upserts the universe's render-only `active_flights` registry.
+    // Ingest `FlightInfo` payloads through the same entry-point the
+    // server's local emit path uses. Each payload populates the
+    // touched segments' apply queues with their direction-aware
+    // Dispatch / Pickup / Delivery / Return events and upserts the
+    // universe's render-only `active_flights` registry.
     for flight in outputs.flights {
         universe.enqueue_flight_events(&flight);
     }
 
-    // Phase 1.6C: route [`DemandExpired`] entries through the same
-    // universe-level apply queue the server uses, so server and
-    // client apply at identical ticks (matched on
-    // `expired.apply_at_tick`). Replaces the legacy push into
-    // `incoming_demand_expirations` for the cancellation path.
+    // Route `DemandExpired` entries through the universe-level
+    // apply queue the server uses, so server and client apply at
+    // identical ticks (matched on `expired.apply_at_tick`).
     for (demander_segment, expired) in outputs.demand_expirations {
         universe.queue_demand_expired_apply(demander_segment, expired);
-    }
-
-    // Legacy 4-kind drains stay on the wire-ingest path during the
-    // 1.6 migration window so the segment pre-phase's
-    // `drain_incoming_*` siblings continue draining from the
-    // expected queues. Phase 1.6E removes both this client-side
-    // ingest and the matching server-side emission.
-    apply_kind(universe, outputs.pickups, "pickup");
-    apply_kind(universe, outputs.cargo, "cargo");
-    apply_kind(universe, outputs.returns, "return");
-    apply_kind(universe, outputs.dispatches, "dispatch");
-}
-
-/// Pushes each `(SegmentId, payload)` from `iter` into the target
-/// segment's drone queue via [`Universe::ingest_drone_message`]. Logs
-/// a warn when the routing layer rejects (segment doesn't exist).
-/// Generic over the five drone-message kinds via the
-/// [`factory_core::world::DroneIngestMessage`] trait.
-fn apply_kind<M: factory_core::world::DroneIngestMessage + Copy + std::fmt::Debug>(
-    universe: &mut Universe,
-    iter: Vec<(SegmentId, M)>,
-    kind_str: &'static str,
-) {
-    for (segment_id, payload) in iter {
-        if !universe.ingest_drone_message(segment_id, payload) {
-            warn!(
-                "Dropping drone {} for non-local segment {:?}",
-                kind_str, segment_id
-            );
-        }
     }
 }
 

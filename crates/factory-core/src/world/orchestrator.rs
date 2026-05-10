@@ -5,8 +5,7 @@
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneEventKind, DroneReturn,
-    FlightDirection, FlightDisposition, FlightInfo,
+    DemandExpired, DroneEventKind, FlightDirection, FlightDisposition, FlightInfo,
 };
 use crate::drone::station::StationSlotOps;
 use crate::drone::{DroneNetwork, StationInfo};
@@ -35,49 +34,8 @@ use tracing::info_span;
 
 use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
-use crate::drone::DroneQueues;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
-
-/// Trait for the five drone-network message kinds that can be ingested
-/// into a segment's `DroneQueues`. Implemented by [`CargoPickup`],
-/// [`CargoDelivery`], [`DroneReturn`], [`DispatchNotification`], and
-/// [`DemandExpired`]. Used by [`Universe::ingest_drone_message`] so a
-/// single generic entry point covers all five kinds.
-pub trait DroneIngestMessage {
-    /// Pushes `self` into the appropriate per-kind queue field.
-    fn push_into(self, queues: &mut DroneQueues);
-}
-
-impl DroneIngestMessage for CargoPickup {
-    fn push_into(self, queues: &mut DroneQueues) {
-        queues.push_pickup(self);
-    }
-}
-
-impl DroneIngestMessage for CargoDelivery {
-    fn push_into(self, queues: &mut DroneQueues) {
-        queues.push_cargo(self);
-    }
-}
-
-impl DroneIngestMessage for DroneReturn {
-    fn push_into(self, queues: &mut DroneQueues) {
-        queues.push_drone_return(self);
-    }
-}
-
-impl DroneIngestMessage for DispatchNotification {
-    fn push_into(self, queues: &mut DroneQueues) {
-        queues.push_dispatch(self);
-    }
-}
-
-impl DroneIngestMessage for DemandExpired {
-    fn push_into(self, queues: &mut DroneQueues) {
-        queues.push_demand_expiration(self);
-    }
-}
 
 // =============================================================================
 // Phase 1.6 — Universe::active_flights render registry
@@ -927,34 +885,6 @@ impl Universe {
     /// Returns the total number of segments across all worlds.
     pub fn segment_count(&self) -> usize {
         self.worlds.iter().map(|(_, w)| w.segments.len()).sum()
-    }
-
-    /// Pushes a drone-network message into the target segment's drone
-    /// queue. Generic over the five message kinds carried by
-    /// `factory_protocol::DroneSegmentOutputs` — pickups, cargo,
-    /// returns, dispatches, and demand expirations.
-    ///
-    /// Mirrors the server-side `sync_drone_queues` push that runs
-    /// after the scheduler produces output. Used by client-mode
-    /// universes to apply per-tick wire-delivered drone messages
-    /// before the segment's pre-phase drains them. The caller is
-    /// responsible for sequencing this before `Universe::run` (see
-    /// `handle_tick_sim_phase_inner` in `factory-client`).
-    ///
-    /// Returns `true` if the segment exists and the message was
-    /// queued; `false` if the segment doesn't exist (orphan /
-    /// tombstoned-then-reused index — the routing layer caught it).
-    pub fn ingest_drone_message<M: DroneIngestMessage>(
-        &self,
-        segment_id: SegmentId,
-        message: M,
-    ) -> bool {
-        let Some(arc) = self.segment_arc(segment_id) else {
-            return false;
-        };
-        let mut seg = arc.lock().expect("segment lock poisoned");
-        message.push_into(seg.drone_state_mut().drone_queues_mut());
-        true
     }
 
     /// Returns a reference to the segment arc (without cloning). Internal use.
@@ -2774,24 +2704,18 @@ impl Universe {
         const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
         self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
 
-        // Broadcast research-blocked bitmap, drain the per-segment
-        // apply queue (Phase 1.6 — server-source-of-truth on
-        // server, no-op for clients until 1.6C wires up wire
-        // ingest), and drain each segment's legacy incoming queues
-        // (clients still receive the legacy 4-kind drone messages
-        // via the wire and apply them through these drains until
-        // Phase 1.6E removes them).
+        // Broadcast research-blocked bitmap and drain the
+        // per-segment apply queue. Drone side-effects flow
+        // exclusively through the apply queue populated by each
+        // tick's `FlightInfo` broadcast (server-local and client
+        // wire-ingest); cancellations apply through
+        // `apply_due_demand_expirations` above.
         {
             let _span = info_span!("segment_pre_phase").entered();
             for segment_arc in self.all_segment_arcs() {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_research_blocked(&self.research_blocked_bitmap);
                 segment.drain_and_process_drone_events_at(current_tick);
-                segment.drain_incoming_dispatches();
-                segment.drain_incoming_pickups();
-                segment.drain_incoming_cargo();
-                segment.drain_drone_returns();
-                segment.drain_incoming_demand_expirations();
             }
         }
 

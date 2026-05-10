@@ -34,8 +34,7 @@ pub use mutation::{
     SegmentMutation, SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
 pub use orchestrator::{
-    ActiveFlight, AddSegmentError, DroneIngestMessage, FlightStatus, InsertError,
-    SegmentEntityError, Universe, World,
+    ActiveFlight, AddSegmentError, FlightStatus, InsertError, SegmentEntityError, Universe, World,
 };
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{

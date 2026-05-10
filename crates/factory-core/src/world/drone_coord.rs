@@ -5,12 +5,9 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
-use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn, FlightInfo,
-};
+use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
 use crate::drone::network::DemandExpiredBatch;
-use factory_types::{DroneNetworkId, SegmentId, Ticks};
+use factory_types::{DroneNetworkId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
@@ -54,28 +51,16 @@ pub struct NetworkOutputs {
     pub pending_demand_requests: Vec<DemandRequest>,
     /// Pending dispatch failures from segments.
     pub pending_dispatch_failures: Vec<DispatchFailure>,
-    /// Pickups from networks to route to supplier segments.
-    pub pickups: Vec<(SegmentId, CargoPickup)>,
-    /// Cargo deliveries from networks to route to destination segments.
-    pub cargo: Vec<(SegmentId, CargoDelivery)>,
-    /// Drone returns from networks to route to owner segments.
-    pub returns: Vec<(SegmentId, DroneReturn)>,
-    /// Dispatch notifications from networks to route to dispatcher segments.
-    pub dispatches: Vec<(SegmentId, DispatchNotification)>,
     /// Demand expirations from networks to route to originating segments.
     /// Sourced from both the scheduler's age-based `expire_old_demands`
     /// and from mutation-driven cleanup (e.g. station removal — see
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]).
     pub demand_expirations: DemandExpiredBatch,
-    /// Phase 1.6 broadcast-per-flight payloads. One entry per
-    /// scheduled flight; delivered to every client whose
-    /// `assigned_worlds` covers either `flight.src.world` or
-    /// `flight.dst.world`. Server-local segments source per-segment
-    /// effects from this list (via `enqueue_flight_events`); the
-    /// legacy `pickups` / `dispatches` / `cargo` / `returns` fields
-    /// continue to ride the wire to clients still on the legacy
-    /// drain path until [`FlightInfo`]-side ingest lands client-side
-    /// and the four legacy kinds are removed in Phase 1.6E.
+    /// Broadcast-per-flight payloads — the single source of truth for
+    /// per-flight side-effects post-Phase-1.6E. The server enqueues
+    /// per-segment events from each entry locally via
+    /// `Universe::enqueue_flight_events`; clients receive the same
+    /// payload on the wire and apply through the same entry-point.
     pub flights: Vec<FlightInfo>,
 }
 
@@ -175,10 +160,7 @@ impl Universe {
 
             // Ingest demand requests and run scheduling
             network.ingest_demand_requests(&network_demand_requests);
-            let (dispatches, new_pickups, new_flights) =
-                network.schedule_trips(cost_config, drone_apply_delay);
-            outputs.dispatches.extend(dispatches);
-            outputs.pickups.extend(new_pickups);
+            let new_flights = network.schedule_trips(cost_config, drone_apply_delay);
             outputs.flights.extend(new_flights);
 
             // Drop pending demands that aged past the network expiry and route a
@@ -193,11 +175,11 @@ impl Universe {
                 ),
             );
 
-            // Advance flights and collect deliveries/returns
-            let (cargo_deliveries, drone_returns) = network.advance_flights(current_tick);
-
-            outputs.cargo.extend(cargo_deliveries);
-            outputs.returns.extend(drone_returns);
+            // Advance flight state machine (Outbound → Returning → completed).
+            // No longer emits CargoDelivery / DroneReturn — those side-effects
+            // are driven entirely by the per-segment apply queue populated
+            // from each FlightInfo broadcast.
+            network.advance_flights(current_tick);
         }
 
         outputs

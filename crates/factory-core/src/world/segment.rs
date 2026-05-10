@@ -1204,33 +1204,6 @@ impl Segment {
     // Drone Logistics - Wrapper Methods
     // =========================================================================
 
-    /// Processes incoming cargo deliveries from the drone network.
-    pub fn drain_incoming_cargo(&mut self) {
-        self.drone_state.drain_incoming_cargo(self.id);
-    }
-
-    /// Processes cargo pickup notifications from the drone network.
-    pub fn drain_incoming_pickups(&mut self) {
-        self.drone_state
-            .drain_incoming_pickups(self.id, self.current_tick, &self.power_buffers);
-    }
-
-    /// Processes drone return notifications.
-    pub fn drain_drone_returns(&mut self) {
-        self.drone_state.drain_drone_returns(self.id);
-    }
-
-    /// Processes incoming dispatch notifications from the network.
-    pub fn drain_incoming_dispatches(&mut self) {
-        self.drone_state
-            .drain_incoming_dispatches(self.id, &mut self.power_buffers);
-    }
-
-    /// Processes demand-expiration notifications from drone networks.
-    pub fn drain_incoming_demand_expirations(&mut self) {
-        self.drone_state.drain_incoming_demand_expirations();
-    }
-
     /// Phase 1.6 — drains every drone event scheduled at exactly
     /// `tick` from this segment's apply queue and applies each one
     /// in turn via [`SegmentDroneState::process_drone_event`].

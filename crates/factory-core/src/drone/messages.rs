@@ -248,45 +248,7 @@ pub struct DemandRequest {
 }
 
 // =============================================================================
-// Dispatch Notification (Network → Dispatcher Segment) - NEW
-// =============================================================================
-
-/// Network tells a segment to dispatch a drone.
-///
-/// Sent after the network successfully matches a demand to a supplier.
-/// The dispatcher may be the demander (PULL) or supplier (PUSH).
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct DispatchNotification {
-    /// The request this dispatch fulfills.
-    pub request_id: RequestId,
-    /// Which station should dispatch the drone.
-    pub dispatcher: StationRef,
-    /// Exact energy cost for the round trip.
-    pub energy_cost: CompactEnergy,
-    /// The supplier station (pickup location).
-    pub supplier: StationRef,
-    /// Which slot to pick up from.
-    pub supplier_slot: StationSlotId,
-    /// The demander station (delivery location).
-    pub demander: StationRef,
-    /// Which slot to deliver to.
-    pub demander_slot: StationSlotId,
-    /// Type of item being transported.
-    pub item_type: ItemType,
-    /// Quantity being transported.
-    pub quantity: u16,
-    /// Tick when cargo will arrive at demander.
-    pub arrival_tick: Ticks,
-    /// Flight identifier for tracking.
-    pub flight_id: FlightId,
-    /// Where the drone returns after delivery.
-    pub drone_owner: StationRef,
-    /// Transport mode for this trip (Local or Global).
-    pub transport_mode: TransportMode,
-}
-
-// =============================================================================
-// Dispatch Failure (Dispatcher Segment → Network) - NEW
+// Dispatch Failure (Dispatcher Segment → Network)
 // =============================================================================
 
 /// Segment reports it cannot execute a dispatch.
@@ -366,83 +328,6 @@ pub struct DemandExpired {
     /// owner-→destination travel time, so the existing Return event
     /// is re-queued at this tick. `None` for every other disposition.
     pub new_return_tick: Option<Ticks>,
-}
-
-// =============================================================================
-// Cargo Pickup (Network → Supplier Segment)
-// =============================================================================
-
-/// Cargo pickup notification when a flight is scheduled.
-///
-/// This is sent immediately when the network creates a flight to reserve items
-/// from the supplier. The supplier segment should decrement its inventory.
-///
-/// `request_id` is the demand the pickup fulfills. The supplier-side action is
-/// not keyed off the request (the slot decrement only needs `slot_id` and
-/// `quantity`), but the field is carried so wire-ingest pending-request
-/// revalidation can run against the originating segment's pending set
-/// uniformly across all 5 drone-output message types — see
-/// `docs/claude/drone-subsystem.md` §6.
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct CargoPickup {
-    /// The request this pickup fulfills (for wire-ingest revalidation).
-    pub request_id: RequestId,
-    /// The supplier station to pick up from.
-    pub supplier: StationRef,
-    /// Which slot to pick up from.
-    pub slot_id: StationSlotId,
-    /// Type of item being picked up.
-    pub item_type: ItemType,
-    /// Quantity being picked up.
-    pub quantity: u16,
-}
-
-// =============================================================================
-// Cargo Delivery (Network → Destination Segment)
-// =============================================================================
-
-/// Cargo delivery notification when a drone arrives at its destination.
-///
-/// This is separate from `DispatchNotification` because:
-/// - DispatchNotification is immediate scheduling (drone starts flying)
-/// - CargoDelivery is actual arrival after flight time (triggers item addition)
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct CargoDelivery {
-    /// The request this delivery fulfills (for matching pending requests).
-    pub request_id: RequestId,
-    /// The destination station receiving cargo.
-    pub dest_station: StationRef,
-    /// Which slot receives the items.
-    pub dest_slot: StationSlotId,
-    /// Type of item being delivered.
-    pub item_type: ItemType,
-    /// Quantity being delivered.
-    pub quantity: u16,
-}
-
-// =============================================================================
-// Drone Return (Network → Owner Segment)
-// =============================================================================
-
-/// Notification that a drone has returned to its owner station.
-///
-/// Separate from cargo delivery because drones return to their owner,
-/// which may be different from the cargo destination.
-///
-/// `request_id` is the demand whose flight produced this return. The
-/// owner-side action is not keyed off the request (the available-drone
-/// increment only needs `owner_station` and `transport_mode`), but the
-/// field is carried so wire-ingest pending-request revalidation can
-/// run against pending state uniformly across all 5 drone-output
-/// message types — see `docs/claude/drone-subsystem.md` §6.
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct DroneReturn {
-    /// The request whose flight this return concludes (for wire-ingest revalidation).
-    pub request_id: RequestId,
-    /// The station that owns this drone.
-    pub owner_station: StationRef,
-    /// Transport mode of the returning drone (Local or Global).
-    pub transport_mode: TransportMode,
 }
 
 #[cfg(test)]

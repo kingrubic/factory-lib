@@ -1354,21 +1354,9 @@ fn client_universe_run_is_no_op_for_drone_networks() {
     // First tick exercises the gated path.
     let outputs = universe.run();
     assert!(
-        outputs.pickups.is_empty(),
-        "client mode must produce no pickups (got {})",
-        outputs.pickups.len()
-    );
-    assert!(
-        outputs.cargo.is_empty(),
-        "client mode must produce no cargo deliveries"
-    );
-    assert!(
-        outputs.returns.is_empty(),
-        "client mode must produce no drone returns"
-    );
-    assert!(
-        outputs.dispatches.is_empty(),
-        "client mode must produce no dispatches"
+        outputs.flights.is_empty(),
+        "client mode must produce no flights (got {})",
+        outputs.flights.len()
     );
     assert!(
         outputs.demand_expirations.is_empty(),

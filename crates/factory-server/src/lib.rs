@@ -2670,16 +2670,6 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 /// the per-client SendTick fan-out. Orphaned segments (no owning world)
 /// are dropped at bucket time — fail-closed.
 struct BucketedDroneOutputs {
-    pickups: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::CargoPickup)>>,
-    cargo: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::CargoDelivery)>>,
-    returns: BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DroneReturn)>>,
-    dispatches: BTreeMap<
-        WorldId,
-        Vec<(
-            SegmentId,
-            factory_core::drone::messages::DispatchNotification,
-        )>,
-    >,
     demand_expirations:
         BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DemandExpired)>>,
     /// Phase 1.6 per-world bucket of `FlightInfo` payloads. Each
@@ -2726,10 +2716,6 @@ fn bucket_drone_outputs_by_world(
         }
     }
     BucketedDroneOutputs {
-        pickups: bucket(universe, &network_outputs.pickups),
-        cargo: bucket(universe, &network_outputs.cargo),
-        returns: bucket(universe, &network_outputs.returns),
-        dispatches: bucket(universe, &network_outputs.dispatches),
         demand_expirations: bucket(universe, &network_outputs.demand_expirations),
         flights,
     }
@@ -2779,12 +2765,8 @@ fn filter_drone_outputs_for_client(
         }
     }
     DroneSegmentOutputs {
-        pickups: flatten(&buckets.pickups, assigned_worlds),
-        cargo: flatten(&buckets.cargo, assigned_worlds),
-        returns: flatten(&buckets.returns, assigned_worlds),
-        dispatches: flatten(&buckets.dispatches, assigned_worlds),
-        demand_expirations: flatten(&buckets.demand_expirations, assigned_worlds),
         flights,
+        demand_expirations: flatten(&buckets.demand_expirations, assigned_worlds),
     }
 }
 

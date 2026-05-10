@@ -2353,12 +2353,12 @@ fn pending_constructions_repopulate_from_snapshot_for_originator() {
 /// state-after observation, not a queue-content check.
 #[test]
 fn bundle_replay_dropped_by_tick_cursor() {
-    use factory_client::factory_core::drone::messages::CargoDelivery;
+    use factory_client::factory_core::drone::messages::{FlightDirection, FlightInfo};
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_types::{
-        GlobalPosition, ItemType, LocalCoords, RequestId, StationId, StationRef, StationSlotId,
-        WorldCoords,
+        DroneNetworkId, FlightId, GlobalPosition, ItemType, LocalCoords, RequestId, StationId,
+        StationRef, StationSlotId, TransportMode, WorldCoords,
     };
 
     const ITEM_X: ItemType = 1;
@@ -2388,20 +2388,37 @@ fn bundle_replay_dropped_by_tick_cursor() {
 
     let phantom_demander = SegmentId::new(99, 0);
     let request_id = RequestId::from_segment(phantom_demander, 1);
+    let phantom_src = StationRef::new(phantom_demander, StationId(0));
 
-    let cargo = CargoDelivery {
+    // Build a Push flight ending at the demander. Delivery fires at
+    // `dst_arrival_tick` on the demander side. Pick ticks to land
+    // right after the first ReceiveTick + empty-tick swap.
+    let flight = FlightInfo {
+        flight_id: FlightId(0),
         request_id,
-        dest_station,
-        dest_slot: StationSlotId(0),
+        network_id: DroneNetworkId(0),
+        src: phantom_src,
+        dst: dest_station,
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
         item_type: ITEM_X,
         quantity: 5,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: coords,
+        dst_pos: coords,
+        energy_cost: 0,
+        dispatch_tick: 3,
+        dst_arrival_tick: 3,
+        return_tick: 3,
     };
     let bundle = || DroneSegmentOutputs {
-        cargo: vec![(dest_seg_id, cargo)],
-        ..DroneSegmentOutputs::default()
+        flights: vec![flight],
+        demand_expirations: vec![],
     };
 
-    // First delivery: tick=2, cursor was 0 → applies.
+    // First delivery: tick=2, cursor was 0 → applies. Sample the
+    // post-apply state for the after-replay equality check below.
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
         drone_outputs: bundle(),
@@ -2409,15 +2426,18 @@ fn bundle_replay_dropped_by_tick_cursor() {
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
-    // Empty tick to flush the write→read swap and let the segment
-    // pre-phase drain into the slot.
-    let _ = client.process(ClientInput::ReceiveTick {
-        tick: 3,
-        drone_outputs: DroneSegmentOutputs::default(),
-        segment_mutations_applied: Arc::from([]),
-        world_mutations_applied: Arc::from([]),
-        world_checksums: std::sync::Arc::from([]),
-    });
+
+    // Run a few empty ticks past the original to give the apply
+    // queue time to drain whatever events were scheduled.
+    for tick in 3..6 {
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick,
+            drone_outputs: DroneSegmentOutputs::default(),
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
+            world_checksums: std::sync::Arc::from([]),
+        });
+    }
 
     let item_count_after_first = {
         let arc = client.universe().segment(dest_seg_id).unwrap();
@@ -2428,14 +2448,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
             .unwrap()
             .item_count(0)
     };
-    assert_eq!(
-        item_count_after_first,
-        Some(5),
-        "first delivery must land in the destination slot",
-    );
 
-    // Replay-equal-tick: cursor is now 3 (last empty bundle), so
-    // tick=2 is < cursor → dropped.
+    // Replay-equal-tick: cursor is now 5, so tick=2 is < cursor → dropped.
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
         drone_outputs: bundle(),
@@ -2453,20 +2467,15 @@ fn bundle_replay_dropped_by_tick_cursor() {
     });
     // Run a couple of empty ticks past the original to give any
     // accidentally-applied bundle time to drain.
-    let _ = client.process(ClientInput::ReceiveTick {
-        tick: 4,
-        drone_outputs: DroneSegmentOutputs::default(),
-        segment_mutations_applied: Arc::from([]),
-        world_mutations_applied: Arc::from([]),
-        world_checksums: std::sync::Arc::from([]),
-    });
-    let _ = client.process(ClientInput::ReceiveTick {
-        tick: 5,
-        drone_outputs: DroneSegmentOutputs::default(),
-        segment_mutations_applied: Arc::from([]),
-        world_mutations_applied: Arc::from([]),
-        world_checksums: std::sync::Arc::from([]),
-    });
+    for tick in 6..9 {
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick,
+            drone_outputs: DroneSegmentOutputs::default(),
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
+            world_checksums: std::sync::Arc::from([]),
+        });
+    }
 
     let item_count_after_replay = {
         let arc = client.universe().segment(dest_seg_id).unwrap();

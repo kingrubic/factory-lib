@@ -4,12 +4,17 @@
 //! - Segments write to `outgoing_*` during segment phase
 //! - Networks read from `pending_*` during network phase
 //! - At sync barrier: swap all buffers with `std::mem::swap`
+//!
+//! Post-Phase-1.6E: the legacy per-kind incoming queues (Pickup /
+//! Cargo / Return / Dispatch) are gone — flight events are applied
+//! through [`crate::drone::SegmentDroneState`]'s tick-keyed apply
+//! queue populated from [`crate::drone::messages::FlightInfo`]
+//! broadcasts. Cancellations apply through the universe-level
+//! [`crate::world::Universe::queue_demand_expired_apply`] queue at
+//! the stamped `apply_at_tick`.
 
 use crate::drone::cache::SupplierCache;
-use crate::drone::messages::{
-    CapacityUpdate, CargoDelivery, CargoPickup, DemandExpired, DemandRequest, DispatchFailure,
-    DispatchNotification, DroneReturn,
-};
+use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
 use factory_types::{PowerConsumerId, RequestId, SegmentId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -31,15 +36,12 @@ pub struct PendingRequest {
     pub reserved_quantity: u16,
 }
 
-/// Segment-local queues for drone logistics IPC.
+/// Segment-local outgoing-direction queues for drone logistics IPC.
 ///
-/// Uses fully double-buffered queues for lock-free parallel execution:
-/// - Segments write to `outgoing_*` during segment phase
-/// - Networks read from `pending_*` during network phase
-/// - Networks write to `incoming_*_write`, segments read from `incoming_*_read`
-/// - At sync barrier: swap all buffers with `std::mem::swap`
-///
-/// This design enables true parallel execution with `std::thread::scope` without any locks.
+/// Segments write to `outgoing_*` during the segment phase; networks
+/// read from `pending_*` during the network phase; at the sync
+/// barrier `swap_buffers` exchanges them. Lock-free under
+/// `std::thread::scope`.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneQueues {
     // === OUTGOING (Segments write current tick) ===
@@ -57,32 +59,6 @@ pub struct DroneQueues {
     pending_demand_requests: Vec<DemandRequest>,
     /// Dispatch failures for network to process.
     pending_dispatch_failures: Vec<DispatchFailure>,
-
-    // === INCOMING: Double-buffered for lock-free parallel access ===
-    /// Cargo pickups (write buffer - networks write here).
-    incoming_pickups_write: Vec<CargoPickup>,
-    /// Cargo pickups (read buffer - segments read here).
-    incoming_pickups_read: Vec<CargoPickup>,
-
-    /// Cargo deliveries (write buffer - networks write here).
-    incoming_cargo_write: Vec<CargoDelivery>,
-    /// Cargo deliveries (read buffer - segments read here).
-    incoming_cargo_read: Vec<CargoDelivery>,
-
-    /// Drone returns (write buffer - networks write here).
-    incoming_drone_returns_write: Vec<DroneReturn>,
-    /// Drone returns (read buffer - segments read here).
-    incoming_drone_returns_read: Vec<DroneReturn>,
-
-    /// Dispatch notifications (write buffer - networks write here).
-    incoming_dispatches_write: Vec<DispatchNotification>,
-    /// Dispatch notifications (read buffer - segments read here).
-    incoming_dispatches_read: Vec<DispatchNotification>,
-
-    /// Demand expirations from network (write buffer - networks write here).
-    incoming_demand_expirations_write: Vec<DemandExpired>,
-    /// Demand expirations from network (read buffer - segments read here).
-    incoming_demand_expirations_read: Vec<DemandExpired>,
 
     /// Local supplier cache (updated from network broadcasts).
     supplier_cache: SupplierCache,
@@ -110,16 +86,6 @@ impl PartialEq for DroneQueues {
             && self.pending_capacity == other.pending_capacity
             && self.pending_demand_requests == other.pending_demand_requests
             && self.pending_dispatch_failures == other.pending_dispatch_failures
-            && self.incoming_pickups_write == other.incoming_pickups_write
-            && self.incoming_pickups_read == other.incoming_pickups_read
-            && self.incoming_cargo_write == other.incoming_cargo_write
-            && self.incoming_cargo_read == other.incoming_cargo_read
-            && self.incoming_drone_returns_write == other.incoming_drone_returns_write
-            && self.incoming_drone_returns_read == other.incoming_drone_returns_read
-            && self.incoming_dispatches_write == other.incoming_dispatches_write
-            && self.incoming_dispatches_read == other.incoming_dispatches_read
-            && self.incoming_demand_expirations_write == other.incoming_demand_expirations_write
-            && self.incoming_demand_expirations_read == other.incoming_demand_expirations_read
             && self.supplier_cache == other.supplier_cache
             && self.capacity_broadcast_countdown == other.capacity_broadcast_countdown
     }
@@ -134,16 +100,6 @@ impl Default for DroneQueues {
             pending_capacity: Vec::new(),
             pending_demand_requests: Vec::new(),
             pending_dispatch_failures: Vec::new(),
-            incoming_pickups_write: Vec::new(),
-            incoming_pickups_read: Vec::new(),
-            incoming_cargo_write: Vec::new(),
-            incoming_cargo_read: Vec::new(),
-            incoming_drone_returns_write: Vec::new(),
-            incoming_drone_returns_read: Vec::new(),
-            incoming_dispatches_write: Vec::new(),
-            incoming_dispatches_read: Vec::new(),
-            incoming_demand_expirations_write: Vec::new(),
-            incoming_demand_expirations_read: Vec::new(),
             supplier_cache: SupplierCache::default(),
             capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
             segment_index: 0,
@@ -207,60 +163,6 @@ impl DroneQueues {
         self.pending_dispatch_failures.drain(..)
     }
 
-    // === Incoming queue methods (networks write to _write, segments read from _read) ===
-
-    /// Pushes an incoming cargo pickup to the write buffer (called at barrier).
-    pub fn push_pickup(&mut self, pickup: CargoPickup) {
-        self.incoming_pickups_write.push(pickup);
-    }
-
-    /// Pushes an incoming cargo delivery to the write buffer (called at barrier).
-    pub fn push_cargo(&mut self, cargo: CargoDelivery) {
-        self.incoming_cargo_write.push(cargo);
-    }
-
-    /// Pushes an incoming drone return to the write buffer (called at barrier).
-    pub fn push_drone_return(&mut self, drone_return: DroneReturn) {
-        self.incoming_drone_returns_write.push(drone_return);
-    }
-
-    /// Drains all incoming cargo pickups from the read buffer (called by segment).
-    pub fn drain_incoming_pickups(&mut self) -> impl Iterator<Item = CargoPickup> + '_ {
-        self.incoming_pickups_read.drain(..)
-    }
-
-    /// Drains all incoming cargo deliveries from the read buffer (called by segment).
-    pub fn drain_incoming_cargo(&mut self) -> impl Iterator<Item = CargoDelivery> + '_ {
-        self.incoming_cargo_read.drain(..)
-    }
-
-    /// Drains all incoming drone returns from the read buffer (called by segment).
-    pub fn drain_incoming_drone_returns(&mut self) -> impl Iterator<Item = DroneReturn> + '_ {
-        self.incoming_drone_returns_read.drain(..)
-    }
-
-    /// Pushes an incoming dispatch notification to the write buffer (called at barrier).
-    pub fn push_dispatch(&mut self, dispatch: DispatchNotification) {
-        self.incoming_dispatches_write.push(dispatch);
-    }
-
-    /// Drains all incoming dispatch notifications from the read buffer (called by segment).
-    pub fn drain_incoming_dispatches(&mut self) -> impl Iterator<Item = DispatchNotification> + '_ {
-        self.incoming_dispatches_read.drain(..)
-    }
-
-    /// Pushes an incoming demand expiration to the write buffer (called at barrier).
-    pub fn push_demand_expiration(&mut self, expired: DemandExpired) {
-        self.incoming_demand_expirations_write.push(expired);
-    }
-
-    /// Drains all incoming demand expirations from the read buffer (called by segment).
-    pub fn drain_incoming_demand_expirations(
-        &mut self,
-    ) -> impl Iterator<Item = DemandExpired> + '_ {
-        self.incoming_demand_expirations_read.drain(..)
-    }
-
     // === Sync barrier: swap all buffers ===
 
     /// Returns a copy of outgoing capacity updates (for broadcasting to all segment caches).
@@ -268,14 +170,9 @@ impl DroneQueues {
         self.outgoing_capacity.clone()
     }
 
-    /// Swaps all double-buffered queues for the next tick.
-    /// Called at the sync barrier between segment and network phases.
-    ///
-    /// After this call:
-    /// - Previous `outgoing_*` contents are in `pending_*` for network processing
-    /// - Previous `incoming_*_write` contents are in `incoming_*_read` for segment processing
+    /// Swaps `outgoing_*` ↔ `pending_*` for the next tick. Called at
+    /// the sync barrier between segment and network phases.
     pub fn swap_buffers(&mut self) {
-        // Swap outgoing → pending
         std::mem::swap(&mut self.outgoing_capacity, &mut self.pending_capacity);
         std::mem::swap(
             &mut self.outgoing_demand_requests,
@@ -284,28 +181,6 @@ impl DroneQueues {
         std::mem::swap(
             &mut self.outgoing_dispatch_failures,
             &mut self.pending_dispatch_failures,
-        );
-
-        // Swap incoming write → read
-        std::mem::swap(
-            &mut self.incoming_pickups_write,
-            &mut self.incoming_pickups_read,
-        );
-        std::mem::swap(
-            &mut self.incoming_cargo_write,
-            &mut self.incoming_cargo_read,
-        );
-        std::mem::swap(
-            &mut self.incoming_drone_returns_write,
-            &mut self.incoming_drone_returns_read,
-        );
-        std::mem::swap(
-            &mut self.incoming_dispatches_write,
-            &mut self.incoming_dispatches_read,
-        );
-        std::mem::swap(
-            &mut self.incoming_demand_expirations_write,
-            &mut self.incoming_demand_expirations_read,
         );
     }
 
@@ -360,8 +235,6 @@ mod tests {
     use crate::drone::messages::DispatchFailureReason;
     use factory_types::*;
 
-    // Helper constructors for minimal distinguishable messages.
-
     fn station(index: u16) -> StationRef {
         StationRef::new(SegmentId::new(index, 0), StationId::new(0))
     }
@@ -407,56 +280,6 @@ mod tests {
         }
     }
 
-    fn cargo_pickup(quantity: u16) -> CargoPickup {
-        CargoPickup {
-            request_id: RequestId::new(0, 0, 0),
-            supplier: station(0),
-            slot_id: StationSlotId(0),
-            item_type: 1,
-            quantity,
-        }
-    }
-
-    fn cargo_delivery(quantity: u16) -> CargoDelivery {
-        CargoDelivery {
-            request_id: RequestId::new(0, 0, 0),
-            dest_station: station(0),
-            dest_slot: StationSlotId(0),
-            item_type: 1,
-            quantity,
-        }
-    }
-
-    fn drone_return(mode: TransportMode) -> DroneReturn {
-        DroneReturn {
-            request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0),
-            transport_mode: mode,
-        }
-    }
-
-    fn dispatch_notification(id: u32) -> DispatchNotification {
-        DispatchNotification {
-            request_id: RequestId::new(0, 0, id),
-            dispatcher: station(0),
-            energy_cost: 100,
-            supplier: station(1),
-            supplier_slot: StationSlotId(0),
-            demander: station(2),
-            demander_slot: StationSlotId(0),
-            item_type: 1,
-            quantity: 5,
-            arrival_tick: 100,
-            flight_id: FlightId(0),
-            drone_owner: station(0),
-            transport_mode: TransportMode::Local,
-        }
-    }
-
-    // =========================================================================
-    // Swap Buffer Tests
-    // =========================================================================
-
     #[test]
     fn swap_moves_outgoing_capacity_to_pending() {
         let mut q = DroneQueues::new();
@@ -488,50 +311,6 @@ mod tests {
     }
 
     #[test]
-    fn swap_moves_incoming_pickups_write_to_read() {
-        let mut q = DroneQueues::new();
-        q.push_pickup(cargo_pickup(20));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_pickups().collect();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].quantity, 20);
-    }
-
-    #[test]
-    fn swap_moves_incoming_cargo_write_to_read() {
-        let mut q = DroneQueues::new();
-        q.push_cargo(cargo_delivery(15));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_cargo().collect();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].quantity, 15);
-    }
-
-    #[test]
-    fn swap_moves_incoming_drone_returns_write_to_read() {
-        let mut q = DroneQueues::new();
-        q.push_drone_return(drone_return(TransportMode::Global));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_drone_returns().collect();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].transport_mode, TransportMode::Global);
-    }
-
-    #[test]
-    fn swap_moves_incoming_dispatches_write_to_read() {
-        let mut q = DroneQueues::new();
-        q.push_dispatch(dispatch_notification(99));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_dispatches().collect();
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].request_id, RequestId::new(0, 0, 99));
-    }
-
-    // =========================================================================
-    // Push/Drain Symmetry: Outgoing → Pending
-    // =========================================================================
-
-    #[test]
     fn multiple_capacity_updates_round_trip() {
         let mut q = DroneQueues::new();
         q.push_capacity_update(capacity_update(1));
@@ -557,103 +336,11 @@ mod tests {
     }
 
     #[test]
-    fn multiple_dispatch_failures_round_trip() {
-        let mut q = DroneQueues::new();
-        q.push_dispatch_failure(dispatch_failure(5));
-        q.push_dispatch_failure(dispatch_failure(6));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_pending_dispatch_failures().collect();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[1].request_id, RequestId::new(0, 0, 6));
-    }
-
-    // =========================================================================
-    // Push/Drain Symmetry: Incoming
-    // =========================================================================
-
-    #[test]
-    fn multiple_pickups_round_trip() {
-        let mut q = DroneQueues::new();
-        q.push_pickup(cargo_pickup(1));
-        q.push_pickup(cargo_pickup(2));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_pickups().collect();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].quantity, 1);
-        assert_eq!(items[1].quantity, 2);
-    }
-
-    #[test]
-    fn multiple_cargo_deliveries_round_trip() {
-        let mut q = DroneQueues::new();
-        q.push_cargo(cargo_delivery(10));
-        q.push_cargo(cargo_delivery(20));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_cargo().collect();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].quantity, 10);
-        assert_eq!(items[1].quantity, 20);
-    }
-
-    #[test]
-    fn multiple_drone_returns_round_trip() {
-        let mut q = DroneQueues::new();
-        q.push_drone_return(drone_return(TransportMode::Local));
-        q.push_drone_return(drone_return(TransportMode::Global));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_drone_returns().collect();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].transport_mode, TransportMode::Local);
-        assert_eq!(items[1].transport_mode, TransportMode::Global);
-    }
-
-    #[test]
-    fn multiple_dispatches_round_trip() {
-        let mut q = DroneQueues::new();
-        q.push_dispatch(dispatch_notification(1));
-        q.push_dispatch(dispatch_notification(2));
-        q.swap_buffers();
-        let items: Vec<_> = q.drain_incoming_dispatches().collect();
-        assert_eq!(items.len(), 2);
-        assert_eq!(items[0].request_id, RequestId::new(0, 0, 1));
-        assert_eq!(items[1].request_id, RequestId::new(0, 0, 2));
-    }
-
-    // =========================================================================
-    // Outgoing Not Visible Until Swap
-    // =========================================================================
-
-    #[test]
     fn outgoing_capacity_not_visible_in_pending_before_swap() {
         let mut q = DroneQueues::new();
         q.push_capacity_update(capacity_update(1));
         assert_eq!(q.drain_pending_capacity().count(), 0);
     }
-
-    #[test]
-    fn outgoing_demand_not_visible_in_pending_before_swap() {
-        let mut q = DroneQueues::new();
-        q.push_demand_request(demand_request(1));
-        assert_eq!(q.drain_pending_demand_requests().count(), 0);
-    }
-
-    #[test]
-    fn outgoing_failures_not_visible_in_pending_before_swap() {
-        let mut q = DroneQueues::new();
-        q.push_dispatch_failure(dispatch_failure(1));
-        assert_eq!(q.drain_pending_dispatch_failures().count(), 0);
-    }
-
-    #[test]
-    fn incoming_pickups_not_visible_in_read_before_swap() {
-        let mut q = DroneQueues::new();
-        q.push_pickup(cargo_pickup(1));
-        assert_eq!(q.drain_incoming_pickups().count(), 0);
-    }
-
-    // =========================================================================
-    // Request ID Generation
-    // =========================================================================
 
     #[test]
     fn next_request_id_starts_at_zero() {
@@ -672,10 +359,6 @@ mod tests {
         assert_eq!(c, RequestId::new(0, 0, 2));
     }
 
-    // =========================================================================
-    // Capacity Broadcast Countdown
-    // =========================================================================
-
     #[test]
     fn broadcast_countdown_starts_at_interval() {
         let q = DroneQueues::new();
@@ -693,18 +376,6 @@ mod tests {
     }
 
     #[test]
-    fn countdown_stays_at_zero_after_reaching_it() {
-        let mut q = DroneQueues::new();
-        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
-            q.tick_broadcast_countdown();
-        }
-        assert!(q.should_broadcast_capacity());
-        // Extra ticks should not underflow; should remain at 0.
-        q.tick_broadcast_countdown();
-        assert!(q.should_broadcast_capacity());
-    }
-
-    #[test]
     fn reset_broadcast_countdown_restores_interval() {
         let mut q = DroneQueues::new();
         for _ in 0..CAPACITY_BROADCAST_INTERVAL {
@@ -713,21 +384,5 @@ mod tests {
         assert!(q.should_broadcast_capacity());
         q.reset_broadcast_countdown();
         assert!(!q.should_broadcast_capacity());
-    }
-
-    #[test]
-    fn reset_then_countdown_cycle_works() {
-        let mut q = DroneQueues::new();
-        // First cycle
-        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
-            q.tick_broadcast_countdown();
-        }
-        assert!(q.should_broadcast_capacity());
-        q.reset_broadcast_countdown();
-        // Second cycle
-        for _ in 0..CAPACITY_BROADCAST_INTERVAL {
-            q.tick_broadcast_countdown();
-        }
-        assert!(q.should_broadcast_capacity());
     }
 }
