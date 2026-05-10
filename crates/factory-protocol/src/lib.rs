@@ -74,7 +74,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 }
 
 use factory_core::drone::messages::{
-    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn,
+    CargoDelivery, CargoPickup, DemandExpired, DispatchNotification, DroneReturn, FlightInfo,
 };
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
@@ -201,6 +201,13 @@ pub struct DroneSegmentOutputs {
     /// `expire_old_demands` and from mutation-driven cleanup
     /// (`DroneNetwork::cleanup_for_removed_station`).
     pub demand_expirations: Vec<(SegmentId, DemandExpired)>,
+    /// Phase 1.6 broadcast-per-flight payloads. Populated by the
+    /// server's scheduler each tick; clients enqueue per-segment
+    /// events from each entry via
+    /// `Universe::enqueue_flight_events`. The legacy four
+    /// segment-routed kinds above remain populated during the
+    /// migration window (Phase 1.6B/C) and are removed in 1.6E.
+    pub flights: Vec<FlightInfo>,
 }
 
 /// Welcome message sent after successful connection.

@@ -1370,11 +1370,34 @@ fn apply_drone_outputs(
     sim_state.last_drone_apply_tick = server_tick;
 
     let universe = host.universe_mut();
+
+    // Phase 1.6C: ingest [`FlightInfo`] payloads through the same
+    // entry-point the server's local emit path uses. Each payload
+    // populates the touched segments' apply queues with their
+    // direction-aware Dispatch/Pickup/Delivery/Return events and
+    // upserts the universe's render-only `active_flights` registry.
+    for flight in outputs.flights {
+        universe.enqueue_flight_events(&flight);
+    }
+
+    // Phase 1.6C: route [`DemandExpired`] entries through the same
+    // universe-level apply queue the server uses, so server and
+    // client apply at identical ticks (matched on
+    // `expired.apply_at_tick`). Replaces the legacy push into
+    // `incoming_demand_expirations` for the cancellation path.
+    for (demander_segment, expired) in outputs.demand_expirations {
+        universe.queue_demand_expired_apply(demander_segment, expired);
+    }
+
+    // Legacy 4-kind drains stay on the wire-ingest path during the
+    // 1.6 migration window so the segment pre-phase's
+    // `drain_incoming_*` siblings continue draining from the
+    // expected queues. Phase 1.6E removes both this client-side
+    // ingest and the matching server-side emission.
     apply_kind(universe, outputs.pickups, "pickup");
     apply_kind(universe, outputs.cargo, "cargo");
     apply_kind(universe, outputs.returns, "return");
     apply_kind(universe, outputs.dispatches, "dispatch");
-    apply_kind(universe, outputs.demand_expirations, "demand-expiration");
 }
 
 /// Pushes each `(SegmentId, payload)` from `iter` into the target

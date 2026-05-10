@@ -2682,6 +2682,14 @@ struct BucketedDroneOutputs {
     >,
     demand_expirations:
         BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DemandExpired)>>,
+    /// Phase 1.6 per-world bucket of `FlightInfo` payloads. Each
+    /// entry is duplicated into both `src.world` and `dst.world`
+    /// buckets when those differ, so the per-client filter can union
+    /// over `assigned_worlds` without missing a flight whose only
+    /// matching endpoint is the dst side. Per-client flatten then
+    /// dedupes by `(network_id, flight_id)` so a client subscribed
+    /// to both endpoints sees each flight once.
+    flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>>,
 }
 
 /// Pre-buckets each of [`factory_core::world::NetworkOutputs`]'s five
@@ -2703,12 +2711,27 @@ fn bucket_drone_outputs_by_world(
         }
         out
     }
+    let mut flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>> =
+        BTreeMap::new();
+    for flight in &network_outputs.flights {
+        let src_world = universe.world_for_segment(flight.src.segment);
+        let dst_world = universe.world_for_segment(flight.dst.segment);
+        if let Some(w) = src_world {
+            flights.entry(w).or_default().push(*flight);
+        }
+        if let Some(w) = dst_world
+            && Some(w) != src_world
+        {
+            flights.entry(w).or_default().push(*flight);
+        }
+    }
     BucketedDroneOutputs {
         pickups: bucket(universe, &network_outputs.pickups),
         cargo: bucket(universe, &network_outputs.cargo),
         returns: bucket(universe, &network_outputs.returns),
         dispatches: bucket(universe, &network_outputs.dispatches),
         demand_expirations: bucket(universe, &network_outputs.demand_expirations),
+        flights,
     }
 }
 
@@ -2735,12 +2758,33 @@ fn filter_drone_outputs_for_client(
         }
         out
     }
+    // Phase 1.6 — flatten per-world `flights` buckets and dedupe
+    // by `(network_id, flight_id)` so a flight whose src and dst
+    // worlds are both in the client's `assigned_worlds` is delivered
+    // exactly once. Order across the union of buckets is stable
+    // because BTreeMap iterates in WorldId order and we walk
+    // `assigned_worlds` in caller-supplied order.
+    let mut flights: Vec<factory_core::drone::messages::FlightInfo> = Vec::new();
+    let mut seen: std::collections::BTreeSet<(
+        factory_types::DroneNetworkId,
+        factory_types::FlightId,
+    )> = std::collections::BTreeSet::new();
+    for w in assigned_worlds {
+        if let Some(b) = buckets.flights.get(w) {
+            for flight in b {
+                if seen.insert((flight.network_id, flight.flight_id)) {
+                    flights.push(*flight);
+                }
+            }
+        }
+    }
     DroneSegmentOutputs {
         pickups: flatten(&buckets.pickups, assigned_worlds),
         cargo: flatten(&buckets.cargo, assigned_worlds),
         returns: flatten(&buckets.returns, assigned_worlds),
         dispatches: flatten(&buckets.dispatches, assigned_worlds),
         demand_expirations: flatten(&buckets.demand_expirations, assigned_worlds),
+        flights,
     }
 }
 
