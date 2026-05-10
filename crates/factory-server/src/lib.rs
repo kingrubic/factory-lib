@@ -1997,12 +1997,24 @@ fn handle_client_power_topology_impl(
     client: ClientHandle,
     request: WorldMutationRequest,
 ) -> Vec<ServerOutput> {
-    if !server.clients.contains_key(&client) {
+    let Some(client_state) = server.clients.get(&client) else {
         warn!(
             "Power-topology request from unknown client {:?}, request_id={}",
             client, request.request_id
         );
         return vec![];
+    };
+
+    if !client_state.assigned_worlds.contains(&request.world_id) {
+        return vec![ServerOutput::RejectPowerTopology {
+            client,
+            rejection: WorldMutationRejected {
+                request_id: request.request_id,
+                error: WorldMutationErrorKind::WorldNotAssigned {
+                    world_id: request.world_id,
+                },
+            },
+        }];
     }
 
     if universe.world(request.world_id).is_none() {
@@ -3151,6 +3163,46 @@ mod tests {
                 ));
             }
             _ => panic!("Expected RejectMutation"),
+        }
+    }
+
+    #[test]
+    fn power_topology_on_unassigned_world_rejected() {
+        let mut universe = Universe::new_sequential();
+        let _world_a = universe.add_world(factory_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_types::WorldCoords::default());
+        let mut subsystem = DedicatedServer::new(universe);
+        // Subscribe client only to world_a; request targets world_b.
+        register_client(
+            &mut subsystem,
+            ClientHandle(1),
+            &[factory_types::WorldId(0)],
+        );
+
+        let outputs = subsystem.process(ServerInput::ClientPowerTopology {
+            client: ClientHandle(1),
+            request: WorldMutationRequest {
+                request_id: 1,
+                world_id: world_b,
+                ops: vec![],
+            },
+        });
+
+        assert_eq!(outputs.len(), 1);
+        match &outputs[0] {
+            ServerOutput::RejectPowerTopology { client, rejection } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(rejection.request_id, 1);
+                assert!(
+                    matches!(
+                        rejection.error,
+                        WorldMutationErrorKind::WorldNotAssigned { world_id } if world_id == world_b
+                    ),
+                    "expected WorldNotAssigned, got {:?}",
+                    rejection.error
+                );
+            }
+            other => panic!("expected RejectPowerTopology, got {:?}", other),
         }
     }
 
