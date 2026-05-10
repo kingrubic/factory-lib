@@ -448,7 +448,7 @@ pub struct DroneReturn {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{SegmentId, StationId};
+    use factory_types::{FlightId, SegmentId, StationId};
 
     #[test]
     fn capacity_update_creation() {
@@ -474,5 +474,77 @@ mod tests {
         assert!(update.push_enabled);
         assert_eq!(update.available_local_drones, 5);
         assert_eq!(update.available_global_drones, 2);
+    }
+
+    /// Phase 1.6D — wire round-trip for `FlightInfo`. Catches
+    /// schema-shape regressions when fields are added or reordered.
+    #[test]
+    fn flight_info_round_trip() {
+        let flight = FlightInfo {
+            flight_id: FlightId(7),
+            request_id: RequestId::from_segment(SegmentId::new(2, 0), 11),
+            network_id: DroneNetworkId(3),
+            src: StationRef {
+                segment: SegmentId::new(0, 0),
+                local: StationId::new(1),
+            },
+            dst: StationRef {
+                segment: SegmentId::new(1, 0),
+                local: StationId::new(2),
+            },
+            direction: FlightDirection::Pull,
+            transport_mode: TransportMode::Global,
+            item_type: 17,
+            quantity: 25,
+            src_slot: StationSlotId(0),
+            dst_slot: StationSlotId(1),
+            src_pos: GlobalPosition::at_origin(0, 0),
+            dst_pos: GlobalPosition::at_origin(50, 0),
+            energy_cost: 333,
+            dispatch_tick: 100,
+            dst_arrival_tick: 135,
+            return_tick: 170,
+        };
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&flight)
+            .expect("FlightInfo rkyv serialization should succeed");
+        let rt: FlightInfo = rkyv::from_bytes::<FlightInfo, rkyv::rancor::Error>(&bytes)
+            .expect("FlightInfo rkyv round-trip should succeed");
+        assert_eq!(flight, rt);
+    }
+
+    /// Phase 1.6D — wire round-trip for the extended `DemandExpired`,
+    /// covering `Some(new_return_tick)` (Converted) and the
+    /// `flight_id == NONE` AgedOut sentinel path.
+    #[test]
+    fn demand_expired_round_trip_converted_and_aged_out() {
+        let converted = DemandExpired {
+            request_id: RequestId::from_segment(SegmentId::new(0, 0), 1),
+            network_id: DroneNetworkId(0),
+            flight_id: FlightId(42),
+            disposition: FlightDisposition::Converted,
+            apply_at_tick: 200,
+            new_return_tick: Some(250),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&converted)
+            .expect("DemandExpired rkyv serialization should succeed");
+        let rt: DemandExpired = rkyv::from_bytes::<DemandExpired, rkyv::rancor::Error>(&bytes)
+            .expect("DemandExpired rkyv round-trip should succeed");
+        assert_eq!(converted, rt);
+
+        let aged_out = DemandExpired {
+            request_id: RequestId::from_segment(SegmentId::new(0, 0), 2),
+            network_id: DroneNetworkId(0),
+            flight_id: FlightId::NONE,
+            disposition: FlightDisposition::AgedOut,
+            apply_at_tick: 300,
+            new_return_tick: None,
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&aged_out)
+            .expect("DemandExpired (AgedOut) rkyv serialization should succeed");
+        let rt: DemandExpired = rkyv::from_bytes::<DemandExpired, rkyv::rancor::Error>(&bytes)
+            .expect("DemandExpired (AgedOut) rkyv round-trip should succeed");
+        assert_eq!(aged_out, rt);
+        assert!(rt.flight_id.is_none());
     }
 }

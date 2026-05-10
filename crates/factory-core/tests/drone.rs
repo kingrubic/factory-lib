@@ -6,6 +6,7 @@ mod common;
 mod drone {
     mod belt_station_integration;
     mod drone_coordinates;
+    mod flight_info_apply;
     mod inter_segment;
     mod sleep_scheduling;
     mod snapshot;
