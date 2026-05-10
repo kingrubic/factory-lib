@@ -281,7 +281,7 @@ impl ListenHost {
         // broadcast filter picks the local client up. Worlds added
         // *after* construction still flow through `add_segment` /
         // `insert_segment`, which extend the subscription via
-        // `append_client_segment`. Loopback observers (the local client)
+        // `append_client_world`. Loopback observers (the local client)
         // are also wildcard-included by the filter helpers as a
         // belt-and-suspenders, so this subscribe is for protocol
         // hygiene rather than load-bearing for filtering.
@@ -651,9 +651,9 @@ impl ListenHost {
     // go through `server_view().process(ClientMutation { ... })` instead.
 
     /// Adds a segment to the specified world with an auto-generated id.
-    /// Mirrors the new segment onto the in-process local client's
-    /// assigned-segment set so that `LocalClientRequest::Mutation`
-    /// submissions are accepted by the server's segment-ownership check.
+    /// Idempotently subscribes the in-process local client to `world_id`
+    /// so that `LocalClientRequest::Mutation` submissions targeting any
+    /// segment in this world pass the server's ownership check.
     pub fn add_segment(
         &mut self,
         world_id: WorldId,
@@ -661,12 +661,12 @@ impl ListenHost {
     ) -> Result<SegmentId, AddSegmentError> {
         let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
         self.server
-            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, world_id, id);
+            .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(id)
     }
 
     /// Inserts a segment with a caller-chosen id into the specified world.
-    /// Mirrors the segment onto the local client's ownership list (see
+    /// Idempotently subscribes the local client to `world_id` (see
     /// [`add_segment`](Self::add_segment)).
     pub fn insert_segment(
         &mut self,
@@ -677,13 +677,13 @@ impl ListenHost {
         self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
         self.server
-            .append_client_segment(LISTEN_HOST_LOCAL_CLIENT, world_id, id);
+            .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(())
     }
 
-    /// Removes a segment from the shared universe and mirrors the removal
-    /// onto the local client's assigned-segment set. Clears render caches
-    /// for the segment.
+    /// Removes a segment from the shared universe. Clears render caches
+    /// for the segment. The local client's `assigned_worlds` is not
+    /// touched — world subscription outlives individual segments.
     ///
     /// Returns `true` if the segment existed and was removed, `false` if
     /// it did not exist.
@@ -691,15 +691,8 @@ impl ListenHost {
         let Some(world_id) = self.client.universe().world_for_segment(segment_id) else {
             return false;
         };
-        if !self
-            .world_mut_unchecked(world_id)
+        self.world_mut_unchecked(world_id)
             .remove_segment(segment_id)
-        {
-            return false;
-        }
-        self.server
-            .remove_client_segment(LISTEN_HOST_LOCAL_CLIENT, segment_id);
-        true
     }
 
     /// Applies an owned [`SegmentMutationBatch`] to a segment by

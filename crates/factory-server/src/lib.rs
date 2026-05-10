@@ -140,8 +140,7 @@ pub enum ServerInput {
         local_checksum: Option<u64>,
     },
     /// Client requests to start observing a world. On success the server
-    /// extends `ClientState::assigned_worlds` (and recomputes
-    /// `assigned_segments` from the world's segment set), then emits
+    /// extends `ClientState::assigned_worlds`, then emits
     /// [`ServerOutput::SendWorldSubscribed`]. On failure (world not in
     /// the universe) it emits [`ServerOutput::SendSubscribeRejected`].
     ClientSubscribeWorld {
@@ -149,9 +148,9 @@ pub enum ServerInput {
         request: SubscribeWorld,
     },
     /// Client requests to stop observing a world. Removes `world_id`
-    /// from `assigned_worlds`, recomputes `assigned_segments`, and emits
-    /// [`ServerOutput::SendWorldUnsubscribed`]. Idempotent: unsubscribing
-    /// from a world the client wasn't subscribed to still acks.
+    /// from `assigned_worlds` and emits [`ServerOutput::SendWorldUnsubscribed`].
+    /// Idempotent: unsubscribing from a world the client wasn't subscribed
+    /// to still acks.
     ClientUnsubscribeWorld {
         client: ClientHandle,
         request: UnsubscribeWorld,
@@ -311,10 +310,7 @@ pub enum ClientSyncState {
 /// Internal state for a connected client.
 struct ClientState {
     /// Worlds this client is subscribed to.
-    #[allow(dead_code)] // Read when multi-World support is added
     assigned_worlds: Vec<WorldId>,
-    /// Segments derived from assigned worlds (cached for mutation validation).
-    assigned_segments: Vec<SegmentId>,
     /// Last tick this client acknowledged.
     acked_tick: Ticks,
     /// Drift detection sync state.
@@ -722,11 +718,6 @@ impl DedicatedServer {
     /// Returns the number of connected clients.
     pub fn client_count(&self) -> usize {
         self.server.client_count()
-    }
-
-    /// Returns the segments assigned to a client.
-    pub fn client_segments(&self, client: ClientHandle) -> Option<&[SegmentId]> {
-        self.server.client_segments(client)
     }
 
     /// Returns an iterator over all client handles.
@@ -1346,13 +1337,6 @@ impl ServerSubsystem {
         self.clients.len()
     }
 
-    /// Returns the segments assigned to a client.
-    pub fn client_segments(&self, client: ClientHandle) -> Option<&[SegmentId]> {
-        self.clients
-            .get(&client)
-            .map(|c| c.assigned_segments.as_slice())
-    }
-
     /// Returns an iterator over all client handles.
     pub fn clients(&self) -> impl Iterator<Item = ClientHandle> + '_ {
         self.clients.keys().copied()
@@ -1383,9 +1367,9 @@ impl ServerSubsystem {
 
     /// Registers the in-process local client for `factory_host::ListenHost`.
     /// Must be called exactly once, typically during `ListenHost::new()`.
-    /// Subsequent segment additions must be mirrored via
-    /// [`append_client_segment`](Self::append_client_segment) so the
-    /// local client's ownership set matches the shared universe.
+    /// Subsequent world subscriptions must be mirrored via
+    /// [`append_client_world`](Self::append_client_world) so the local
+    /// client's ownership set matches the shared universe.
     ///
     /// Does NOT emit welcome / snapshot outputs (those are pointless for
     /// loopback; the client already shares memory with the server).
@@ -1398,47 +1382,24 @@ impl ServerSubsystem {
             LISTEN_HOST_LOCAL_CLIENT,
             ClientState {
                 assigned_worlds: Vec::new(),
-                assigned_segments: Vec::new(),
                 acked_tick: current_tick,
                 sync_state: ClientSyncState::Healthy,
             },
         );
     }
 
-    /// Appends `segment` to a client's assigned-segment list if not
-    /// already present, and ensures `world_id` is in the client's
+    /// Idempotently inserts `world_id` into the client's
     /// `assigned_worlds`. Used by `factory_host::ListenHost::add_segment`
     /// to keep the local client's subscription set in sync with the
-    /// shared universe — both fields move together so broadcast
-    /// filtering (which keys on `assigned_worlds`) sees the segment as
-    /// owned. No-op for unknown clients.
-    pub fn append_client_segment(
-        &mut self,
-        client: ClientHandle,
-        world_id: WorldId,
-        segment: SegmentId,
-    ) {
+    /// shared universe so broadcast filtering (which keys on
+    /// `assigned_worlds`) sees segments in that world as owned. No-op
+    /// for unknown clients or worlds already subscribed.
+    pub fn append_client_world(&mut self, client: ClientHandle, world_id: WorldId) {
         let Some(state) = self.clients.get_mut(&client) else {
             return;
         };
-        // Sorted insertion so `assigned_segments` matches the
-        // `recompute_assigned_segments` shape (sorted) regardless of
-        // which mutator wrote it. Future-determinism guard for §6.2
-        // recipient lookups that may want to assume sortedness.
-        if let Err(idx) = state.assigned_segments.binary_search(&segment) {
-            state.assigned_segments.insert(idx, segment);
-        }
         if let Err(idx) = state.assigned_worlds.binary_search(&world_id) {
             state.assigned_worlds.insert(idx, world_id);
-        }
-    }
-
-    /// Removes `segment` from a client's assigned-segment list.
-    /// Symmetric counterpart to [`append_client_segment`](Self::append_client_segment).
-    /// No-op if the client is unknown or does not own the segment.
-    pub fn remove_client_segment(&mut self, client: ClientHandle, segment: SegmentId) {
-        if let Some(state) = self.clients.get_mut(&client) {
-            state.assigned_segments.retain(|&s| s != segment);
         }
     }
 
@@ -1591,25 +1552,27 @@ struct SnapshotBundle {
 }
 
 /// Builds a `UniverseSnapshot` + the subset of pending mutations that
-/// belong to `segments`, plus the handle-index entries those pending
-/// mutations reference via cross-batch refs. Used by the
+/// belong to a world in `worlds`, plus the handle-index entries those
+/// pending mutations reference via cross-batch refs. Used by the
 /// client-initiated resync path (`handle_client_request_resync_impl`)
 /// — connect-time snapshot ship was removed in PR-E along with
 /// `AssignClient`; clients now request snapshots on demand.
 fn build_snapshot_and_pending_mutations(
     universe: &Universe,
     server: &ServerSubsystem,
-    segments: &[SegmentId],
     worlds: &[WorldId],
 ) -> SnapshotBundle {
     let snapshot = universe.snapshot();
-    let segment_set: std::collections::HashSet<SegmentId> = segments.iter().copied().collect();
     let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
     let pending_segment_mutations: Vec<SegmentMutationScheduled> = server
         .pending_segment_mutations
         .values()
         .flat_map(|mutations| mutations.iter())
-        .filter(|m| segment_set.contains(&m.wire.segment_id))
+        .filter(|m| {
+            universe
+                .world_for_segment(m.wire.segment_id)
+                .is_some_and(|w| world_set.contains(&w))
+        })
         .map(|m| m.wire.clone())
         .collect();
     let pending_world_mutations: Vec<WorldMutationScheduled> = server
@@ -1679,7 +1642,6 @@ fn handle_client_connected_impl(
         client,
         ClientState {
             assigned_worlds: Vec::new(),
-            assigned_segments: Vec::new(),
             acked_tick: current,
             sync_state: ClientSyncState::Healthy,
         },
@@ -1693,31 +1655,9 @@ fn handle_client_connected_impl(
     }]
 }
 
-/// Recomputes a client's `assigned_segments` cache from the union of
-/// segments owned by every world in `assigned_worlds`. Called on every
-/// subscribe / unsubscribe to keep the segment cache in lockstep with
-/// the world subscription set — broadcast filtering and mutation
-/// validation both consult the cached segment list.
-fn recompute_assigned_segments(universe: &Universe, worlds: &[WorldId]) -> Vec<SegmentId> {
-    let mut segments: Vec<SegmentId> = worlds
-        .iter()
-        .flat_map(|&world_id| {
-            universe
-                .world(world_id)
-                .map(|w| w.segments().collect::<Vec<_>>())
-                .unwrap_or_default()
-        })
-        .collect();
-    // Per S8: keep `assigned_segments` sorted regardless of which
-    // mutator wrote it. `append_client_segment` already inserts in
-    // sorted order; this matches that contract for the recompute path.
-    segments.sort();
-    segments
-}
-
 /// Handles a [`ServerInput::ClientSubscribeWorld`]. On success extends
-/// the client's `assigned_worlds` (deduped) and refreshes `assigned_segments`,
-/// then acks via [`ServerOutput::SendWorldSubscribed`]. Unknown world →
+/// the client's `assigned_worlds` (deduped), then acks via
+/// [`ServerOutput::SendWorldSubscribed`]. Unknown world →
 /// [`ServerOutput::SendSubscribeRejected`] with [`SubscribeRejectionReason::WorldNotFound`].
 fn handle_client_subscribe_world_impl(
     universe: &Universe,
@@ -1764,7 +1704,6 @@ fn handle_client_subscribe_world_impl(
     if !already_owned {
         state.assigned_worlds.push(request.world_id);
         state.assigned_worlds.sort();
-        state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
     }
     debug!(
         "Client {:?} subscribed to world {:?} (request_id={:?})",
@@ -1780,10 +1719,9 @@ fn handle_client_subscribe_world_impl(
 }
 
 /// Handles a [`ServerInput::ClientUnsubscribeWorld`]. Removes the world
-/// from `assigned_worlds`, refreshes `assigned_segments`, and acks via
-/// [`ServerOutput::SendWorldUnsubscribed`]. Idempotent — unsubscribing
-/// from a world the client wasn't subscribed to still acks (no error
-/// surface for the harmless case).
+/// from `assigned_worlds` and acks via [`ServerOutput::SendWorldUnsubscribed`].
+/// Idempotent — unsubscribing from a world the client wasn't subscribed
+/// to still acks (no error surface for the harmless case).
 ///
 /// Phase 1 close-out 0F: before clearing the subscription, scan the
 /// segment- and world-mutation queues for still-pending entries this
@@ -1852,11 +1790,7 @@ fn handle_client_unsubscribe_world_impl(
         .clients
         .get_mut(&client)
         .expect("contains_key check above guarantees presence");
-    let prior_len = state.assigned_worlds.len();
     state.assigned_worlds.retain(|w| *w != request.world_id);
-    if state.assigned_worlds.len() != prior_len {
-        state.assigned_segments = recompute_assigned_segments(universe, &state.assigned_worlds);
-    }
     debug!(
         "Client {:?} unsubscribed from world {:?} (request_id={:?})",
         client, request.world_id, request.request_id
@@ -1926,13 +1860,7 @@ fn handle_client_request_resync_impl(
     }
 
     let assigned_worlds = state.assigned_worlds.clone();
-    let assigned_segments = recompute_assigned_segments(universe, &assigned_worlds);
-    let bundle = build_snapshot_and_pending_mutations(
-        universe,
-        server,
-        &assigned_segments,
-        &assigned_worlds,
-    );
+    let bundle = build_snapshot_and_pending_mutations(universe, server, &assigned_worlds);
 
     // Log after building the snapshot so we can hash the already-serialised
     // bytes cheaply, rather than calling state_hash() (which does a second
@@ -2693,7 +2621,7 @@ fn arc_for_assigned_worlds<T: Clone>(
 /// segment — should not happen in normal operation) or if no client
 /// subscribes to that world. The listen-host local client subscribes
 /// to every world it observes via `ListenHost::new()` /
-/// `append_client_segment`, so it lands in this list through the same
+/// `append_client_world`, so it lands in this list through the same
 /// filter as any other client.
 fn recipients_for_segment(
     universe: &Universe,
@@ -3116,42 +3044,6 @@ mod tests {
                 .count(),
             2
         );
-    }
-
-    #[test]
-    fn client_segments_returns_assigned() {
-        let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
-        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-        let seg0 = universe
-            .add_segment(
-                world,
-                SegmentBuilder::new()
-                    .storage(100, cfg)
-                    .build_for_world(&universe, world),
-            )
-            .unwrap();
-        let seg1 = universe
-            .add_segment(
-                world,
-                SegmentBuilder::new()
-                    .storage(100, cfg)
-                    .build_for_world(&universe, world),
-            )
-            .unwrap();
-        let segments = vec![seg0, seg1];
-        let mut subsystem = DedicatedServer::new(universe);
-        register_client(
-            &mut subsystem,
-            ClientHandle(1),
-            &[factory_types::WorldId(0)],
-        );
-
-        assert_eq!(
-            subsystem.client_segments(ClientHandle(1)),
-            Some(segments.as_slice())
-        );
-        assert_eq!(subsystem.client_segments(ClientHandle(99)), None);
     }
 
     #[test]
