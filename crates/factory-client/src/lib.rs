@@ -156,7 +156,7 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
-use factory_core::world::{Universe, UniverseSnapshot};
+use factory_core::world::{Universe, UniverseContext, UniverseSnapshot};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled,
@@ -237,6 +237,12 @@ pub enum ClientInput {
     /// request map. Surfaces to the game layer as
     /// [`ClientOutput::Cancelled`] for animation teardown.
     ReceiveCancelled(Cancelled),
+    /// Universe-tier boot/replace payload (Phase 2B). Arrives once
+    /// immediately after [`Self::ReceiveWelcome`] and (Phase 2J on)
+    /// at the start of every full-resync stream. Applied via
+    /// [`Universe::apply_universe_context`] (REPLACE semantics) so the
+    /// client universe-tier state lockstep with the server in one shot.
+    ReceiveUniverseContext { context: Box<UniverseContext> },
     /// Received a full universe snapshot from server (initial sync or resync).
     ReceiveUniverseSnapshot {
         snapshot: Box<UniverseSnapshot>,
@@ -936,6 +942,9 @@ impl NetworkedClient {
                 self.handle_world_mutation_rejected(rejected)
             }
             ClientInput::ReceiveCancelled(msg) => self.handle_cancelled(msg),
+            ClientInput::ReceiveUniverseContext { context } => {
+                self.handle_universe_context(*context)
+            }
             ClientInput::ReceiveUniverseSnapshot {
                 snapshot,
                 pending_segment_mutations,
@@ -1136,6 +1145,10 @@ impl NetworkedClient {
             &mut self.sim_state,
             assigned_worlds,
         )
+    }
+
+    fn handle_universe_context(&mut self, context: UniverseContext) -> Vec<ClientOutput> {
+        handle_universe_context_inner(self.host.universe_mut(), &mut self.sim_state, context)
     }
 
     /// Submits a world-subscribe request to the server. Allocates a
@@ -1799,6 +1812,45 @@ pub fn handle_welcome_inner(
     );
 
     vec![ClientOutput::Ready]
+}
+
+/// Free-fn body for [`ClientInput::ReceiveUniverseContext`] (Phase 2B).
+///
+/// Applies the universe-tier payload via REPLACE semantics on the local
+/// universe, then mirrors the two client-side fields the type carries
+/// but doesn't apply itself:
+///
+/// - `sim_state.assigned_worlds` is overwritten with
+///   `context.assigned_worlds` (codex C9). This is the sole subscription
+///   delivery channel post-Phase-1.55 — `ServerWelcome.assigned_worlds`
+///   stays empty in perpetuity (see the server-side comment in
+///   `handle_client_connected_impl` for the rationale).
+/// - `sim_state.last_drone_apply_tick` is set to
+///   `context.last_drone_apply_tick` so any subsequent buffered
+///   `ServerTick` whose `tick <= last_drone_apply_tick` is dropped as a
+///   replay (mirrors the cursor advance that `ReceiveUniverseSnapshot`
+///   does today at `lib.rs:2217`).
+///
+/// Does *not* flip `awaiting_resync`. At welcome time the flag is
+/// already `false`; Phase 2J wires the resync-driven version of this
+/// pathway separately.
+#[doc(hidden)]
+pub fn handle_universe_context_inner(
+    universe: &mut Universe,
+    sim_state: &mut SimState,
+    context: UniverseContext,
+) -> Vec<ClientOutput> {
+    let assigned = context.assigned_worlds.clone();
+    let last_drone_apply_tick = context.last_drone_apply_tick;
+    universe.apply_universe_context(context);
+    sim_state.assigned_worlds = assigned;
+    sim_state.last_drone_apply_tick = last_drone_apply_tick;
+    info!(
+        "Applied UniverseContext (tick={}, assigned_worlds={})",
+        universe.current_tick(),
+        sim_state.assigned_worlds.len()
+    );
+    vec![]
 }
 
 /// Free-fn body for [`ClientInput::ReceiveWorldSubscribed`]. Adds the

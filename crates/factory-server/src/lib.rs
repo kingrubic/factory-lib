@@ -51,7 +51,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{Universe, UniverseSnapshot, apply_world_ops};
+use factory_core::world::{
+    ActiveFlight, Universe, UniverseContext, UniverseSnapshot, apply_world_ops,
+};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -238,6 +240,23 @@ pub enum ServerOutput {
     SendWorldUnsubscribed {
         client: ClientHandle,
         ack: WorldUnsubscribed,
+    },
+    /// Universe-tier boot/replace payload for a single client (Phase 2B).
+    ///
+    /// Emitted once at welcome time immediately after [`Self::SendWelcome`]
+    /// — the ordering matters: the client first registers its initial
+    /// subscription set off the welcome, then [`UniverseContext`] arrives
+    /// to seed the universe-tier state and (per codex C9) re-stamp
+    /// `assigned_worlds` with the authoritative server-side value. From
+    /// Phase 2J on, this output is also emitted ahead of per-world
+    /// snapshots in the full-resync flow.
+    ///
+    /// `context` is boxed because [`UniverseContext`] is large
+    /// (drone networks ship inline) and the enum is matched on the hot
+    /// path.
+    SendUniverseContext {
+        client: ClientHandle,
+        context: Box<UniverseContext>,
     },
     /// Send a full universe snapshot to a client (initial sync or resync).
     SendUniverseSnapshot {
@@ -1556,6 +1575,49 @@ struct SnapshotBundle {
 /// client-initiated resync path (`handle_client_request_resync_impl`)
 /// — connect-time snapshot ship was removed in PR-E along with
 /// `AssignClient`; clients now request snapshots on demand.
+/// Phase 2B per-client wrapper around
+/// [`Universe::universe_context_snapshot`].
+///
+/// Walks the bare extractor to fill universe-tier state, then stamps two
+/// per-recipient fields:
+///
+/// - `assigned_worlds` is filled from the client's server-side
+///   subscription set (private `ClientState::assigned_worlds`) so the
+///   receiving side can replace its local mirror in one shot (codex C9
+///   — closes the "subscribe ack arrives during AwaitingResync" race).
+/// - `active_flights_projection` is filtered to flights whose `src.world`
+///   or `dst.world` lies in the recipient's `assigned_worlds`. Server-
+///   side resolution uses [`Universe::world_for_segment`] for each
+///   endpoint — clients never get unrestricted flight visibility (codex
+///   C3 / `docs/claude/drone-subsystem.md` §7).
+///
+/// Returns `None` when the client is unknown (no entry in
+/// `ServerSubsystem::clients`); this is the same defensive policy as
+/// the existing pending-mutation builders.
+pub fn build_universe_context_snapshot(
+    universe: &Universe,
+    server: &ServerSubsystem,
+    client: ClientHandle,
+) -> Option<UniverseContext> {
+    let state = server.clients.get(&client)?;
+    let assigned: std::collections::HashSet<WorldId> =
+        state.assigned_worlds.iter().copied().collect();
+
+    let mut ctx = universe.universe_context_snapshot();
+    ctx.assigned_worlds = state.assigned_worlds.clone();
+    ctx.active_flights_projection = universe
+        .active_flights()
+        .filter(|af| {
+            let src_w = universe.world_for_segment(af.flight.src.segment);
+            let dst_w = universe.world_for_segment(af.flight.dst.segment);
+            src_w.is_some_and(|w| assigned.contains(&w))
+                || dst_w.is_some_and(|w| assigned.contains(&w))
+        })
+        .cloned()
+        .collect::<Vec<ActiveFlight>>();
+    Some(ctx)
+}
+
 fn build_snapshot_and_pending_mutations(
     universe: &Universe,
     server: &ServerSubsystem,
@@ -1646,11 +1708,30 @@ fn handle_client_connected_impl(
         },
     );
 
-    vec![ServerOutput::SendWelcome {
-        client,
-        assigned_worlds: Vec::new(),
-        initial_tick: current,
-    }]
+    // Phase 2B: emit SendUniverseContext immediately after SendWelcome.
+    // Order matters: welcome registers the per-client baseline on the
+    // receiver, then UniverseContext seeds the universe-tier state
+    // (registries, drone networks, research caps, …) and re-stamps
+    // `assigned_worlds` with the authoritative value per codex C9.
+    //
+    // `ServerWelcome.assigned_worlds` stays empty in perpetuity
+    // (post-1.55 carry-forward, per `.tmp/server-impl/phase-2-impl-notes.md`
+    // §2B option (b)). UniverseContext is the sole subscription-delivery
+    // channel, so the welcome path stays minimal and the universe-context
+    // pass is what populates `sim_state.assigned_worlds` on the client.
+    let context = build_universe_context_snapshot(universe, server, client)
+        .expect("client was just inserted above");
+    vec![
+        ServerOutput::SendWelcome {
+            client,
+            assigned_worlds: Vec::new(),
+            initial_tick: current,
+        },
+        ServerOutput::SendUniverseContext {
+            client,
+            context: Box::new(context),
+        },
+    ]
 }
 
 /// Handles a [`ServerInput::ClientSubscribeWorld`]. On success extends
@@ -2979,10 +3060,10 @@ mod tests {
 
     #[test]
     fn connect_then_subscribe_produces_welcome_then_ack() {
-        // Post-PR-E: ClientConnected emits empty SendWelcome;
-        // ClientSubscribeWorld emits SendWorldSubscribed. Snapshot
-        // delivery is on-demand via ClientRequestResync, NOT bundled
-        // with the welcome.
+        // Phase 2B: ClientConnected emits SendWelcome + SendUniverseContext;
+        // ClientSubscribeWorld emits SendWorldSubscribed. The wire-stream
+        // resync (SendUniverseSnapshot) is on-demand via
+        // ClientRequestResync, NOT bundled with the welcome.
         let mut universe = Universe::new_sequential();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -3001,8 +3082,8 @@ mod tests {
             &[factory_types::WorldId(0)],
         );
 
-        // Expect exactly: SendWelcome (empty) + SendWorldSubscribed.
-        assert_eq!(outputs.len(), 2);
+        // Expect exactly: SendWelcome + SendUniverseContext + SendWorldSubscribed.
+        assert_eq!(outputs.len(), 3);
         match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,
@@ -3010,12 +3091,26 @@ mod tests {
                 initial_tick,
             } => {
                 assert_eq!(*client, ClientHandle(1));
-                assert!(assigned_worlds.is_empty());
+                assert!(
+                    assigned_worlds.is_empty(),
+                    "Phase 2B: SendWelcome.assigned_worlds stays empty in perpetuity; \
+                     UniverseContext is the sole subscription-delivery channel"
+                );
                 assert_eq!(*initial_tick, 0);
             }
             other => panic!("Expected SendWelcome, got {:?}", other),
         }
         match &outputs[1] {
+            ServerOutput::SendUniverseContext { client, context } => {
+                assert_eq!(*client, ClientHandle(1));
+                // assigned_worlds is empty at welcome (subscribe hasn't
+                // landed yet).
+                assert!(context.assigned_worlds.is_empty());
+                assert_eq!(context.current_tick, 0);
+            }
+            other => panic!("Expected SendUniverseContext, got {:?}", other),
+        }
+        match &outputs[2] {
             ServerOutput::SendWorldSubscribed { client, ack } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(ack.world_id, factory_types::WorldId(0));
@@ -3027,7 +3122,7 @@ mod tests {
             .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
         assert!(
             !snapshot_emitted,
-            "post-PR-E: connect+subscribe must NOT auto-emit a snapshot"
+            "connect+subscribe must NOT auto-emit a SendUniverseSnapshot (resync is on-demand)"
         );
     }
 
@@ -3065,6 +3160,134 @@ mod tests {
             })
             .collect();
         assert_eq!(acks, vec![world_a, world_b]);
+    }
+
+    #[test]
+    fn welcome_ships_universe_context() {
+        // Phase 2B: ClientConnected emits SendWelcome immediately
+        // followed by SendUniverseContext. The context carries the
+        // universe-tier state the client needs to boot — registries,
+        // research caps, drone networks, world metadata — so a fresh
+        // applier produces a universe whose universe-tier fields match
+        // the server's. Per-world simulation state is not in this
+        // payload (Phase 2I), so segment / power data is omitted from
+        // the round-trip assertions.
+        use factory_core::world::ActiveFlight;
+        use factory_protocol::ServerWelcome;
+
+        let mut universe = Universe::new_sequential();
+        let _world = universe.add_world(factory_types::WorldCoords::new(11, 22, 33));
+        universe.set_research_cap(factory_types::ResearchTypeId(3), 5_555);
+        let _net = universe.add_drone_network();
+
+        let mut subsystem = DedicatedServer::new(universe);
+        let outputs = subsystem.process(ServerInput::ClientConnected {
+            client: ClientHandle(1),
+        });
+
+        assert_eq!(outputs.len(), 2, "welcome + universe context");
+        let welcome = match &outputs[0] {
+            ServerOutput::SendWelcome {
+                client,
+                assigned_worlds,
+                initial_tick,
+            } => {
+                assert_eq!(*client, ClientHandle(1));
+                assert!(assigned_worlds.is_empty());
+                ServerWelcome {
+                    assigned_worlds: assigned_worlds.clone(),
+                    initial_tick: *initial_tick,
+                }
+            }
+            other => panic!("Expected SendWelcome, got {:?}", other),
+        };
+        let _ = welcome;
+
+        let context = match &outputs[1] {
+            ServerOutput::SendUniverseContext { client, context } => {
+                assert_eq!(*client, ClientHandle(1));
+                (**context).clone()
+            }
+            other => panic!("Expected SendUniverseContext, got {:?}", other),
+        };
+
+        // Apply to a fresh client universe and assert universe-tier
+        // fields landed.
+        let mut client_universe = Universe::new_client();
+        client_universe.apply_universe_context(context);
+        assert_eq!(
+            client_universe.research_cap(factory_types::ResearchTypeId(3)),
+            Some(5_555)
+        );
+        assert_eq!(client_universe.drone_network_count(), 1);
+        assert_eq!(client_universe.world_count(), 1);
+        let world_id = client_universe.worlds().next().unwrap();
+        assert_eq!(
+            client_universe.world(world_id).unwrap().coords(),
+            factory_types::WorldCoords::new(11, 22, 33),
+        );
+        // No flights existed → projection is empty.
+        let no_flights: Vec<&ActiveFlight> = client_universe.active_flights().collect();
+        assert!(no_flights.is_empty());
+    }
+
+    #[test]
+    fn welcome_universe_context_filters_active_flights_to_assigned_worlds() {
+        // Phase 2B: build_universe_context_snapshot must filter the
+        // active_flights projection to flights whose src.world or
+        // dst.world is in the recipient's assigned_worlds (codex C3).
+        // At welcome time the client has no subscriptions, so every
+        // flight is filtered out — even if the server has flights
+        // touching worlds the client *will* subscribe to later.
+        let mut universe = Universe::new_sequential();
+        let _w = universe.add_world(factory_types::WorldCoords::default());
+        let _net = universe.add_drone_network();
+        let mut subsystem = DedicatedServer::new(universe);
+
+        // Connect — at this point assigned_worlds is empty.
+        let outputs = subsystem.process(ServerInput::ClientConnected {
+            client: ClientHandle(1),
+        });
+        let context = outputs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::SendUniverseContext { context, .. } => Some((**context).clone()),
+                _ => None,
+            })
+            .expect("welcome should emit SendUniverseContext");
+
+        assert!(
+            context.active_flights_projection.is_empty(),
+            "client without subscriptions sees no flights"
+        );
+        assert!(
+            context.assigned_worlds.is_empty(),
+            "fresh welcome carries the empty subscription set"
+        );
+    }
+
+    #[test]
+    fn listen_host_local_client_does_not_emit_universe_context() {
+        // Phase 2B: SendUniverseContext only flows on the wire path for
+        // non-local clients. The listen-host's local client is registered
+        // out-of-band via `register_listen_host_local_client` (which
+        // emits nothing), and `handle_client_connected_impl` rejects the
+        // reserved LISTEN_HOST_LOCAL_CLIENT handle entirely — so the
+        // universe-context emit it added never fires for that handle.
+        // Belt-and-suspenders coverage to prevent a future "drop the
+        // reject branch" refactor from leaking universe-context onto
+        // the loopback.
+        let mut subsystem = DedicatedServer::empty();
+        subsystem.sidecar_mut().register_listen_host_local_client(0);
+        let outputs = subsystem.process(ServerInput::ClientConnected {
+            client: LISTEN_HOST_LOCAL_CLIENT,
+        });
+        assert!(
+            outputs
+                .iter()
+                .all(|o| !matches!(o, ServerOutput::SendUniverseContext { .. })),
+            "listen-host local client must not receive SendUniverseContext"
+        );
     }
 
     #[test]

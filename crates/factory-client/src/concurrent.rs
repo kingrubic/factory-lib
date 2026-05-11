@@ -49,10 +49,11 @@ use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
     handle_cancelled_inner, handle_disconnected_inner, handle_segment_mutation_rejected_inner,
     handle_segment_mutation_scheduled_inner, handle_subscribe_rejected_inner,
-    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_welcome_inner,
-    handle_world_mutation_rejected_inner, handle_world_mutation_scheduled_inner,
-    handle_world_snapshot_inner, handle_world_subscribed_inner, handle_world_unsubscribed_inner,
-    sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
+    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_universe_context_inner,
+    handle_welcome_inner, handle_world_mutation_rejected_inner,
+    handle_world_mutation_scheduled_inner, handle_world_snapshot_inner,
+    handle_world_subscribed_inner, handle_world_unsubscribed_inner, sync_render_caches_inner,
+    tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -214,6 +215,17 @@ impl ConcurrentNetworkedClient {
                 let mut sim = self.sim.lock();
                 let SimSlot { host, sim_state } = &mut *sim;
                 handle_welcome_inner(host.universe_mut(), sim_state, assigned_worlds)
+            }
+            ClientInput::ReceiveUniverseContext { context } => {
+                // Phase 2B: sim mutex only — universe-context apply is a
+                // bulk field-replace, the same kind of brief allocation-
+                // dominated work as ReceiveUniverseSnapshot, but it
+                // touches universe-tier state alone (no services-side
+                // caches yet to invalidate). Acquiring services-write
+                // would unnecessarily block render reads.
+                let mut sim = self.sim.lock();
+                let SimSlot { host, sim_state } = &mut *sim;
+                handle_universe_context_inner(host.universe_mut(), sim_state, *context)
             }
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 // Lock order: sim before services. Overlay lives on

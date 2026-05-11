@@ -84,6 +84,56 @@ fn receive_welcome_transitions_to_running() {
 }
 
 #[test]
+fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
+    // Phase 2B: ReceiveUniverseContext applies the universe-tier payload
+    // and OVERWRITES sim_state.assigned_worlds with ctx.assigned_worlds
+    // (codex C9 — the universe-context path is the sole subscription-
+    // delivery channel). Mirrors the server-side welcome flow: server
+    // emits SendUniverseContext with the authoritative subscription set;
+    // client's local mirror snaps to match.
+    use factory_client::factory_core::world::{ActiveFlight, Universe, UniverseContext};
+
+    let mut client = NetworkedClient::new();
+    let _ = client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![],
+        initial_tick: 0,
+    });
+
+    // Build a context "from the server" — sim a small universe with a
+    // research cap, then snapshot + stamp assigned_worlds the way
+    // build_universe_context_snapshot would.
+    let mut server = Universe::new_sequential();
+    let server_world = server.add_world(factory_types::WorldCoords::new(7, 0, 0));
+    server.set_research_cap(factory_types::ResearchTypeId(1), 99);
+
+    let mut ctx = server.universe_context_snapshot();
+    ctx.assigned_worlds = vec![server_world];
+
+    let outputs = client.process(ClientInput::ReceiveUniverseContext {
+        context: Box::new(ctx),
+    });
+    assert!(outputs.is_empty(), "context apply produces no ClientOutput");
+
+    // assigned_worlds overwritten (codex C9 — UniverseContext is the
+    // sole subscription-delivery channel post-Phase-1.55).
+    assert_eq!(
+        client.assigned_worlds(),
+        &[server_world],
+        "context.assigned_worlds overwrites sim_state.assigned_worlds",
+    );
+
+    // Universe-tier state landed.
+    let universe = client.universe();
+    assert_eq!(
+        universe.research_cap(factory_types::ResearchTypeId(1)),
+        Some(99),
+    );
+    assert_eq!(universe.world_count(), 1);
+    let _: Vec<&ActiveFlight> = universe.active_flights().collect();
+    let _ = UniverseContext::clone; // type is referenced via Box above
+}
+
+#[test]
 fn receive_tick_produces_ack_and_completed() {
     let mut networked_client = NetworkedClient::new();
     networked_client.process(ClientInput::ReceiveWelcome {

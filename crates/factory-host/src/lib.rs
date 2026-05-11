@@ -1187,14 +1187,20 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 );
             }
             // Boundary-invisible: listen-host shares memory with the
-            // server, so the welcome / snapshot / per-server TickCompleted
-            // signals have no analog on the local client side. Non-local-
-            // client `SendTick` / `RejectMutation` are outputs addressed
-            // to other registered clients (e.g. synthetic test handles)
-            // and are not observable at the local client boundary.
+            // server, so the welcome / snapshot / universe-context /
+            // per-server TickCompleted signals have no analog on the local
+            // client side. `SendUniverseContext` in particular would be a
+            // destructive replace if applied via the wire path (Phase 2A's
+            // REPLACE semantics overwrite world coords and clear drone
+            // networks before re-installing) — the shared universe is
+            // already correct, so silence is mandatory, not optional.
+            // Non-local-client `SendTick` / `RejectMutation` are outputs
+            // addressed to other registered clients (e.g. synthetic test
+            // handles) and are not observable at the local client boundary.
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseSnapshot { .. }
+            | ServerOutput::SendUniverseContext { .. }
             | ServerOutput::RejectMutation { .. }
             | ServerOutput::RejectPowerTopology { .. }
             | ServerOutput::TickCompleted { .. }
