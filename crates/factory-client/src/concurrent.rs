@@ -53,8 +53,8 @@ use crate::{
     handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
     handle_welcome_inner, handle_world_mutation_rejected_inner,
     handle_world_mutation_scheduled_inner, handle_world_snapshot_bundle_inner,
-    handle_world_snapshot_inner, handle_world_subscribed_inner, handle_world_unsubscribed_inner,
-    is_bufferable_during_resync, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
+    handle_world_subscribed_inner, handle_world_unsubscribed_inner, is_bufferable_during_resync,
+    sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -136,8 +136,6 @@ impl ConcurrentNetworkedClient {
     ///   for the brief `sync_render_caches_inner` window nested inside,
     ///   so render reads are unblocked for the long universe `run` and
     ///   for the post-sync wire bookkeeping.
-    /// - [`ClientInput::ReceiveUniverseSnapshot`]: both locks held for
-    ///   the duration (allocation, not simulation — brief by nature).
     /// - All other variants: sim mutex only.
     ///
     /// Lock order: **sim before services**, always.
@@ -199,25 +197,6 @@ impl ConcurrentNetworkedClient {
                     ));
                 }
                 outputs
-            }
-            ClientInput::ReceiveUniverseSnapshot {
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
-            } => {
-                let mut sim = self.sim.lock();
-                let mut services = self.services.write();
-                let SimSlot { host, sim_state } = &mut *sim;
-                handle_world_snapshot_inner(
-                    host,
-                    sim_state,
-                    &mut services,
-                    *snapshot,
-                    pending_segment_mutations,
-                    pending_world_mutations,
-                    handle_id_mappings,
-                )
             }
             ClientInput::ReceiveWelcome {
                 assigned_worlds,

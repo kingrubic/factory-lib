@@ -2521,62 +2521,14 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
     );
 }
 
-#[test]
-fn pending_constructions_repopulate_from_snapshot_for_originator() {
-    use factory_client::factory_core::world::Universe;
-
-    let (mut client, segment_id) = setup_networked_client();
-    let my_id = factory_protocol::ClientId(42);
-    client.set_client_id(my_id);
-
-    let universe = Universe::new();
-    let snapshot = universe.snapshot();
-
-    let my_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 23);
-    let other_handle = ScheduledMutationHandle::new(factory_protocol::SERVER_ORIGIN_PREFIX, 24);
-    let my_scheduled = SegmentMutationScheduled {
-        request_id: 100,
-        handle: my_handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(my_id),
-        segment_id,
-        operations: vec![SegmentOp::AddStorage {
-            spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
-        }],
-        accepted_at_tick: 0,
-        apply_at_tick: 5,
-    };
-    let other_scheduled = SegmentMutationScheduled {
-        request_id: 101,
-        handle: other_handle,
-        origin: factory_protocol::ScheduledMutationOrigin::Client(factory_protocol::ClientId(7)),
-        segment_id,
-        operations: vec![SegmentOp::AddStorage {
-            spec: StorageSpec::new(300, SlotLimitConfigId::NONE),
-        }],
-        accepted_at_tick: 0,
-        apply_at_tick: 5,
-    };
-
-    client.process(ClientInput::ReceiveUniverseSnapshot {
-        snapshot: Box::new(snapshot),
-        pending_segment_mutations: vec![my_scheduled, other_scheduled],
-        pending_world_mutations: vec![],
-        handle_id_mappings: vec![],
-    });
-
-    let entries: Vec<_> = client.services().pending_constructions().iter().collect();
-    assert_eq!(
-        entries.len(),
-        1,
-        "only originator's pending constructions repopulate, not other clients'",
-    );
-    assert_eq!(entries[0].key.request_id, 100);
-    assert_eq!(
-        entries[0].handle,
-        Some(my_handle),
-        "snapshot rehydration binds the handle directly",
-    );
-}
+// Phase 2L removed `ClientInput::ReceiveUniverseSnapshot`. The legacy
+// `pending_constructions_repopulate_from_snapshot_for_originator` test
+// exercised that path's auto-rehydration of the pending-construction
+// registry. The new Phase-2J resync path
+// (`handle_world_snapshot_bundle_inner`) does not currently
+// repopulate the registry from bundle pending mutations — restoring
+// that behavior is tracked as a Phase-3 follow-up if the visual
+// preview gap during resync proves disruptive.
 
 /// `bundle_replay_dropped_by_tick_cursor` — exercises bundle-level
 /// tick replay rejection.

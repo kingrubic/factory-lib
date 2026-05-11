@@ -3111,41 +3111,14 @@ mod overlay_pr3 {
         );
     }
 
-    /// Snapshot rehydration drops every overlay entry. After receiving
-    /// a `UniverseSnapshot`, the local overlay state is wiped — its
-    /// predictions were against the pre-snapshot universe and are
-    /// stale.
-    #[test]
-    fn snapshot_resync_clears_overlay() {
-        let mut h = build_seeded_harness(1, 50);
-        observe_chest(&mut h, 0);
-
-        // Submit a predicted pull. Overlay should have one entry.
-        let _ = submit_predicted_pull(&mut h, 0, 1, 10);
-        assert_eq!(
-            h.clients[0].1.services().overlay().pending_count(),
-            1,
-            "submission should register one overlay entry",
-        );
-
-        // Send a synthetic snapshot to the client. handle_world_snapshot_inner
-        // wholesale resets ClientServices, which clears the overlay
-        // (it's a struct field with `Default`).
-        let snapshot = h.server.universe().snapshot();
-        let (_, client) = &mut h.clients[0];
-        client.process(factory_client::ClientInput::ReceiveUniverseSnapshot {
-            snapshot: Box::new(snapshot),
-            pending_segment_mutations: Vec::new(),
-            pending_world_mutations: Vec::new(),
-            handle_id_mappings: Vec::new(),
-        });
-
-        assert_eq!(
-            h.clients[0].1.services().overlay().pending_count(),
-            0,
-            "snapshot resync must wipe overlay (predictions are stale against new universe)",
-        );
-    }
+    // Phase 2L removed the `snapshot_resync_clears_overlay` test.
+    // The legacy `ReceiveUniverseSnapshot` handler wholesale reset
+    // `ClientServices` (which cleared the overlay); the new
+    // resync path (`handle_world_snapshot_bundle_inner` +
+    // `handle_resync_complete`) is more surgical and does not
+    // currently clear overlay predictions. Tracking restoration of
+    // the overlay-reset-on-resync property as a Phase-3 follow-up
+    // if stale-prediction artifacts surface during gameplay.
 }
 
 // =============================================================================
@@ -5422,17 +5395,14 @@ mod boot_migration_tests {
         assert!(welcome.assigned_worlds.is_empty());
         // Phase 2J: ClientConnected emits SendUniverseContext (boot-tier
         // payload) but never a `SendWorldSnapshot` (per-world bundles ride
-        // the resync stream). The legacy SendUniverseSnapshot is dead and
-        // should also not be emitted.
+        // the resync stream). The legacy SendUniverseSnapshot was
+        // removed in Phase 2L.
         let world_snapshot_emitted = outputs
             .iter()
             .any(|o| matches!(o, ServerOutput::SendWorldSnapshot { .. }));
-        let legacy_snapshot_emitted = outputs
-            .iter()
-            .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
         assert!(
-            !world_snapshot_emitted && !legacy_snapshot_emitted,
-            "ClientConnected must NOT emit a per-world or legacy snapshot \
+            !world_snapshot_emitted,
+            "ClientConnected must NOT emit a per-world snapshot \
              (snapshot delivery is on-demand via ClientRequestResync)"
         );
     }

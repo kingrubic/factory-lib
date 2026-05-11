@@ -51,9 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{
-    ActiveFlight, Universe, UniverseContext, UniverseSnapshot, apply_world_ops,
-};
+use factory_core::world::{ActiveFlight, Universe, UniverseContext, apply_world_ops};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -120,9 +118,11 @@ pub enum ServerInput {
     /// Client requests a resync because its locally-computed state hash
     /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
     /// for any other reason the client considers its local universe
-    /// untrustworthy). The server responds with a [`ServerOutput::SendUniverseSnapshot`]
-    /// and marks the client [`ClientSyncState::AwaitingResync`] until
-    /// the next ack arrives. Snapshot delivery also resets
+    /// untrustworthy). The server responds with a Phase-2J resync
+    /// stream (`SendUniverseContext` for full resync + per-world
+    /// `SendWorldSnapshot` + `ResyncComplete`) and marks the client
+    /// [`ClientSyncState::AwaitingResync`] until the next ack
+    /// arrives. Snapshot delivery also resets
     /// `acked_tick` to the current tick so the client gets a fresh
     /// `LIVENESS_TIMEOUT_TICKS` window to process the snapshot
     /// before the unified drift check fires.
@@ -288,9 +288,7 @@ pub enum ServerOutput {
     /// Phase 2J — per-world snapshot for a single client. Emitted as
     /// part of the resync stream (`SendUniverseContext` first on full
     /// resync, then one `SendWorldSnapshot` per subscribed world,
-    /// terminated by `ResyncComplete`). Replaces the legacy
-    /// [`Self::SendUniverseSnapshot`] one-shot payload — the legacy
-    /// variant survives until Phase 2L cleans it up.
+    /// terminated by `ResyncComplete`).
     SendWorldSnapshot {
         client: ClientHandle,
         bundle: Box<WorldSnapshotBundle>,
@@ -307,28 +305,6 @@ pub enum ServerOutput {
         at_tick: Ticks,
         worlds: Vec<WorldId>,
         assigned_worlds: Vec<WorldId>,
-    },
-    /// Send a full universe snapshot to a client (initial sync or resync).
-    SendUniverseSnapshot {
-        client: ClientHandle,
-        snapshot: Box<UniverseSnapshot>,
-        /// Mutations scheduled but not yet applied. Client queues these
-        /// for future application at their `apply_at_tick`.
-        pending_segment_mutations: Vec<SegmentMutationScheduled>,
-        /// Power-topology requests scheduled but not yet applied,
-        /// filtered to worlds the target client is assigned to. Sibling
-        /// of `pending_segment_mutations` for the power-topology wire family.
-        pending_world_mutations: Vec<WorldMutationScheduled>,
-        /// Terminal `SegmentIdMappings` for handles that `pending_segment_mutations`
-        /// references via `PendingInScheduled { handle, op_index }`.
-        /// Without this, a late-join / resync client with a pending
-        /// cross-batch ref to a pre-snapshot handle would surface
-        /// `UnresolvedHandle` and drop the op while the server (which
-        /// still holds the mapping) applies it — a lockstep
-        /// divergence. Server scans `pending_segment_mutations` for
-        /// cross-batch refs and ships the reachable subset of its
-        /// handle index.
-        handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
     },
     /// Reject a mutation request (sent only to originating client).
     RejectMutation {
@@ -498,8 +474,9 @@ impl HandleIndexEntry {
 
 /// A power-topology request that has been accepted and is waiting to be applied.
 ///
-/// `accepted_at_tick` / `apply_at_tick` are reshipped in
-/// [`ServerOutput::SendUniverseSnapshot`]'s `pending_world_mutations`
+/// `accepted_at_tick` / `apply_at_tick` are reshipped in the
+/// per-world resync bundle's (`WorldSnapshotBundle`)
+/// `pending_world_mutations`
 /// so a late-joining or resyncing client rehydrates its scheduled queue
 /// at the same apply tick as the server.
 struct ScheduledPowerTopology {
@@ -1780,28 +1757,6 @@ impl<'a> ServerView<'a> {
     }
 }
 
-/// Shape returned by [`build_snapshot_and_pending_mutations`]. Grouped as
-/// a struct rather than a tuple so adding wire-companion fields
-/// (`handle_id_mappings`) doesn't require every call site to unpack +
-/// re-pack arms.
-///
-/// Phase 2J: unused after the resync handler switched to the per-world
-/// bundle path. The struct + builder survive until Phase 2L cleans up
-/// the legacy `SendUniverseSnapshot` variant.
-#[allow(dead_code)]
-struct SnapshotBundle {
-    snapshot: factory_core::world::UniverseSnapshot,
-    pending_segment_mutations: Vec<SegmentMutationScheduled>,
-    pending_world_mutations: Vec<WorldMutationScheduled>,
-    handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-}
-
-/// Builds a `UniverseSnapshot` + the subset of pending mutations that
-/// belong to a world in `worlds`, plus the handle-index entries those
-/// pending mutations reference via cross-batch refs. Used by the
-/// client-initiated resync path (`handle_client_request_resync_impl`)
-/// — connect-time snapshot ship was removed in PR-E along with
-/// `AssignClient`; clients now request snapshots on demand.
 /// Phase 2B per-client wrapper around
 /// [`Universe::universe_context_snapshot`].
 ///
@@ -1933,65 +1888,6 @@ pub fn build_world_snapshot_bundle(
         handle_id_mappings,
         active_flights_touching_world,
     })
-}
-
-// Phase 2J: unused after the resync handler switched to the per-world
-// bundle path. Kept until Phase 2L cleans up the legacy
-// `SendUniverseSnapshot` variant.
-#[allow(dead_code)]
-fn build_snapshot_and_pending_mutations(
-    universe: &Universe,
-    server: &ServerSubsystem,
-    worlds: &[WorldId],
-) -> SnapshotBundle {
-    let snapshot = universe.snapshot();
-    let world_set: std::collections::HashSet<WorldId> = worlds.iter().copied().collect();
-    let pending_segment_mutations: Vec<SegmentMutationScheduled> = server
-        .pending_segment_mutations
-        .values()
-        .flat_map(|mutations| mutations.iter())
-        .filter(|m| {
-            universe
-                .world_for_segment(m.wire.segment_id)
-                .is_some_and(|w| world_set.contains(&w))
-        })
-        .map(|m| m.wire.clone())
-        .collect();
-    let pending_world_mutations: Vec<WorldMutationScheduled> = server
-        .pending_world_mutations
-        .values()
-        .flat_map(|reqs| reqs.iter())
-        .filter(|r| world_set.contains(&r.wire.world_id))
-        .map(|r| r.wire.clone())
-        .collect();
-
-    // Collect the set of handles referenced via cross-batch refs by the
-    // pending mutations we're shipping. Ship their `Applied` mappings
-    // with the snapshot so a late-join / resync client can resolve
-    // those refs without the server having to pre-rewrite ops on the
-    // wire.
-    let mut referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
-    for m in &pending_segment_mutations {
-        collect_referenced_handles(&m.operations, &mut referenced_handles);
-    }
-    referenced_handles.sort();
-    referenced_handles.dedup();
-    let handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)> = referenced_handles
-        .into_iter()
-        .filter_map(|h| {
-            if let Some(HandleIndexEntry::Applied { mappings, .. }) = server.handle_index.get(&h) {
-                return Some((h, mappings.clone()));
-            }
-            None
-        })
-        .collect();
-
-    SnapshotBundle {
-        snapshot,
-        pending_segment_mutations,
-        pending_world_mutations,
-        handle_id_mappings,
-    }
 }
 
 /// Registers a newly-connected client with empty subscriptions and
@@ -3729,12 +3625,18 @@ mod tests {
             }
             other => panic!("Expected SendWorldSubscribed, got {:?}", other),
         }
-        let snapshot_emitted = outputs
-            .iter()
-            .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
+        // Phase 2L: SendUniverseSnapshot is gone; the new resync stream
+        // (SendWorldSnapshot + ResyncComplete) is the on-demand path.
+        // Connect+subscribe must not auto-emit either of those.
+        let resync_emitted = outputs.iter().any(|o| {
+            matches!(
+                o,
+                ServerOutput::SendWorldSnapshot { .. } | ServerOutput::ResyncComplete { .. }
+            )
+        });
         assert!(
-            !snapshot_emitted,
-            "connect+subscribe must NOT auto-emit a SendUniverseSnapshot (resync is on-demand)"
+            !resync_emitted,
+            "connect+subscribe must NOT auto-emit resync-stream outputs (resync is on-demand)"
         );
     }
 

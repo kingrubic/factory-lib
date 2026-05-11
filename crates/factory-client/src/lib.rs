@@ -171,7 +171,7 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
-use factory_core::world::{Universe, UniverseContext, UniverseSnapshot};
+use factory_core::world::{Universe, UniverseContext};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled,
@@ -288,29 +288,9 @@ pub enum ClientInput {
         worlds: Vec<WorldId>,
         assigned_worlds: Vec<WorldId>,
     },
-    /// Received a full universe snapshot from server (initial sync or resync).
-    ReceiveUniverseSnapshot {
-        snapshot: Box<UniverseSnapshot>,
-        /// Mutations scheduled but not yet applied. Client queues these
-        /// for future application at their `apply_at_tick`.
-        pending_segment_mutations: Vec<SegmentMutationScheduled>,
-        /// Power-topology requests scheduled but not yet applied,
-        /// filtered to this client's assigned worlds. Sibling of
-        /// `pending_segment_mutations` for the power-topology wire family.
-        pending_world_mutations: Vec<WorldMutationScheduled>,
-        /// Terminal `SegmentIdMappings` for pre-snapshot handles referenced by
-        /// `pending_segment_mutations`' cross-batch refs. Client restores these
-        /// into its local `handle_mappings` mirror so the resolver can
-        /// resolve those refs at apply time. Without this, a resync /
-        /// late-join client would drop those ops (`UnresolvedHandle`)
-        /// while the server's resolver still succeeds — producing
-        /// lockstep divergence for the first batch after
-        /// rehydration.
-        handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-    },
     /// Server confirmed a world subscription. Client mirrors the world
     /// into its local universe (with placeholder coords; the next
-    /// `ReceiveUniverseSnapshot` overwrites with real state) and adds it
+    /// `ReceiveWorldSnapshot` overwrites with real state) and adds it
     /// to `assigned_worlds` so subsequent broadcasts for this world are
     /// applied to the local sim.
     ReceiveWorldSubscribed(WorldSubscribed),
@@ -1042,17 +1022,6 @@ impl NetworkedClient {
             ClientInput::ReceiveUniverseContext { context } => {
                 self.handle_universe_context(*context)
             }
-            ClientInput::ReceiveUniverseSnapshot {
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
-            } => self.handle_world_snapshot(
-                *snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
-            ),
             ClientInput::ReceiveWorldSubscribed(ack) => {
                 handle_world_subscribed_inner(self.host.universe_mut(), &mut self.sim_state, ack)
             }
@@ -1268,24 +1237,6 @@ impl NetworkedClient {
         rejected: WorldMutationRejected,
     ) -> Vec<ClientOutput> {
         handle_world_mutation_rejected_inner(&mut self.sim_state, rejected)
-    }
-
-    fn handle_world_snapshot(
-        &mut self,
-        snapshot: UniverseSnapshot,
-        pending_segment_mutations: Vec<SegmentMutationScheduled>,
-        pending_world_mutations: Vec<WorldMutationScheduled>,
-        handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-    ) -> Vec<ClientOutput> {
-        handle_world_snapshot_inner(
-            &mut self.host,
-            &mut self.sim_state,
-            &mut self.services,
-            snapshot,
-            pending_segment_mutations,
-            pending_world_mutations,
-            handle_id_mappings,
-        )
     }
 
     fn handle_welcome(&mut self, assigned_worlds: Vec<WorldId>) -> Vec<ClientOutput> {
@@ -2050,10 +2001,6 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
         ClientInput::ReceiveUniverseContext { .. }
         | ClientInput::ReceiveWorldSnapshot { .. }
         | ClientInput::ReceiveResyncComplete { .. }
-        // Apply immediately — legacy whole-universe snapshot still
-        // routes through its handler in case any embedder hasn't
-        // migrated; Phase 2L removes this variant.
-        | ClientInput::ReceiveUniverseSnapshot { .. }
         // Apply immediately — pure-rejection has no state to race
         // with the resync apply.
         | ClientInput::ReceiveSegmentMutationRejected(_)
@@ -2694,145 +2641,6 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.requests.handle_mappings.clear();
     sim_state.requests.handle_mapping_apply_ticks.clear();
     vec![]
-}
-
-/// Free-fn body of [`NetworkedClient::handle_world_snapshot`].
-/// Destructive — replaces `host.universe()`, resets `sim_state.requests`,
-/// and clears `services` to a fresh [`ClientServices`].
-#[doc(hidden)]
-pub fn handle_world_snapshot_inner(
-    host: &mut factory_core::SimHost,
-    sim_state: &mut SimState,
-    services: &mut ClientServices,
-    snapshot: UniverseSnapshot,
-    pending_segment_mutations: Vec<SegmentMutationScheduled>,
-    pending_world_mutations: Vec<WorldMutationScheduled>,
-    handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-) -> Vec<ClientOutput> {
-    info!(
-        "Received universe snapshot at tick {} with {} segments",
-        snapshot.current_tick,
-        snapshot.segments.len()
-    );
-
-    // Reseed the drone-bundle replay cursor from the snapshot's tick
-    // so any `ServerTick.tick <= snapshot.current_tick` bundle is
-    // dropped (post-snapshot stale-emission catch — §7 of the
-    // drone-subsystem design).
-    sim_state.last_drone_apply_tick = snapshot.current_tick;
-
-    // Client-mode rehydrate: the resulting universe is a mirror of
-    // the server's, with the drone scheduler gated off in
-    // `Universe::run` (server-authoritative).
-    *host.universe_mut() = Universe::from_snapshot_client(snapshot);
-
-    sim_state.requests.scheduled_mutations.clear();
-    for mutation in pending_segment_mutations {
-        sim_state
-            .requests
-            .scheduled_mutations
-            .entry(mutation.apply_at_tick)
-            .or_default()
-            .push(mutation);
-    }
-    // Queue pending power-topology requests for future application,
-    // keyed by the server's `apply_at_tick` so client + server apply
-    // the same op batch at the same tick after resync.
-    sim_state.requests.scheduled_power_topology.clear();
-    for req in pending_world_mutations {
-        sim_state
-            .requests
-            .scheduled_power_topology
-            .entry(req.apply_at_tick)
-            .or_default()
-            .push(req);
-    }
-
-    // Clear in-flight requests (stale after snapshot). Both
-    // `pending` (pre-broadcast) and `request_to_handle` (post-broadcast)
-    // entries reference handles whose server-side state was rebuilt
-    // from scratch by the snapshot, so a later `cancel(request_id)`
-    // against a leftover entry would target a handle the snapshot
-    // intentionally discarded.
-    sim_state.requests.pending.clear();
-    sim_state.requests.request_to_handle.clear();
-    // Reset the cross-batch-ref mirror to exactly the handles the
-    // server ships as reachable from `pending_segment_mutations` — anything
-    // else is pre-snapshot and unreachable. Use the snapshot's tick
-    // as the `apply_at_tick` so every restored entry sits at the
-    // freshest edge of the liveness-timeout retention window (they
-    // get GC'd the same way post-apply entries do, no special-casing
-    // needed).
-    sim_state.requests.handle_mappings.clear();
-    sim_state.requests.handle_mapping_apply_ticks.clear();
-    let snapshot_tick = host.universe().current_tick();
-    for (handle, mappings) in handle_id_mappings {
-        sim_state.requests.handle_mappings.insert(handle, mappings);
-        sim_state
-            .requests
-            .handle_mapping_apply_ticks
-            .insert(handle, snapshot_tick);
-    }
-
-    // Snapshot delivery clears any in-flight resync request: the local
-    // universe is now authoritative and the next checksum comparison
-    // starts from a clean slate.
-    sim_state.awaiting_resync = false;
-
-    // Clear and rebuild render caches for the new universe state.
-    *services = ClientServices::new();
-
-    // Repopulate the pending-construction registry from the
-    // rehydrated `scheduled_mutations`. Filters by `origin ==
-    // Client(my_client_id)` (or, when `my_client_id` is unset,
-    // accepts every `Client(_)` origin — listen-host fallback,
-    // mirroring the same convention as
-    // `handle_segment_mutation_scheduled_inner`). Server-origin scheduled
-    // mutations don't get registry entries: those represent NPC /
-    // game-rule constructions, not the player's own in-flight
-    // requests. The handle is bound at this point because the
-    // snapshot's `pending_segment_mutations` already carry the server-
-    // allocated handles, so the registry skips the `handle: None`
-    // intermediate state.
-    let pending_constructions = services.pending_constructions_mut();
-    let mut rehydrated_constructions = 0usize;
-    for entries in sim_state.requests.scheduled_mutations.values() {
-        for entry in entries {
-            let is_ours = match (entry.origin, sim_state.my_client_id) {
-                (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
-                    sender == my_id
-                }
-                (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
-                (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
-            };
-            if !is_ours {
-                continue;
-            }
-            for (op_index, op) in entry.operations.iter().enumerate() {
-                if let Some(spec) = crate::pending_constructions::ConstructionSpec::from_op(op) {
-                    pending_constructions.push(crate::pending_constructions::PendingConstruction {
-                        key: crate::overlay::RequestKey {
-                            request_id: entry.request_id,
-                            op_index: op_index as u32,
-                        },
-                        segment_id: entry.segment_id,
-                        spec,
-                        handle: Some(entry.handle),
-                    });
-                    rehydrated_constructions += 1;
-                }
-            }
-        }
-    }
-    if rehydrated_constructions > 0 {
-        tracing::debug!(
-            rehydrated_constructions,
-            "Snapshot rehydration restored pending-construction entries",
-        );
-    }
-
-    sim_state.state = ClientState::Running;
-    vec![ClientOutput::Ready]
 }
 
 // Compile-time Send + Sync assertions for the types the future

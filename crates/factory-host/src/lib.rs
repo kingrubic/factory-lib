@@ -1204,7 +1204,6 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // handles) and are not observable at the local client boundary.
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
-            | ServerOutput::SendUniverseSnapshot { .. }
             | ServerOutput::SendUniverseContext { .. }
             // Phase 2J: per-world snapshot + resync terminator are
             // wire-only payloads. Same rationale as

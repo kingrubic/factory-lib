@@ -249,34 +249,27 @@ fn process_receive_tick_emits_mutation_applied() {
 }
 
 #[test]
-fn process_receive_universe_snapshot_resets_state() {
-    // Snapshot reset must replace universe + clear caches in both bare
-    // and wrapped. Send a snapshot of a fresh universe; both should
-    // end up with the same state_hash and emit Ready.
+fn process_receive_universe_context_resets_state() {
+    // Phase 2L: legacy ReceiveUniverseSnapshot is gone. The new
+    // resync stream sends ReceiveUniverseContext first; both bare
+    // and wrapped clients apply identically.
     let bare_initial = build_running_client();
-    let snapshot = bare_initial.universe().snapshot();
+    let context = bare_initial.universe().universe_context_snapshot();
 
     let mut bare = build_running_client();
     let wrapped = ConcurrentNetworkedClient::from_inner(build_running_client());
 
-    let bare_out = bare.process(ClientInput::ReceiveUniverseSnapshot {
-        snapshot: Box::new(snapshot.clone()),
-        pending_segment_mutations: vec![],
-        pending_world_mutations: vec![],
-        handle_id_mappings: vec![],
+    let _ = bare.process(ClientInput::ReceiveUniverseContext {
+        context: Box::new(context.clone()),
     });
-    let wrapped_out = wrapped.process(ClientInput::ReceiveUniverseSnapshot {
-        snapshot: Box::new(snapshot),
-        pending_segment_mutations: vec![],
-        pending_world_mutations: vec![],
-        handle_id_mappings: vec![],
+    let _ = wrapped.process(ClientInput::ReceiveUniverseContext {
+        context: Box::new(context),
     });
 
-    assert!(bare_out.iter().any(|o| matches!(o, ClientOutput::Ready)));
-    assert!(wrapped_out.iter().any(|o| matches!(o, ClientOutput::Ready)));
     assert_eq!(
         bare.universe().state_hash(),
-        wrapped.into_inner().universe().state_hash()
+        wrapped.into_inner().universe().state_hash(),
+        "bare and concurrent apply paths must produce identical universe state",
     );
 }
 
