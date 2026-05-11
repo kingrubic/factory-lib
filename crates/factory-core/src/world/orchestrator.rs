@@ -2145,6 +2145,48 @@ impl Universe {
         }
     }
 
+    /// Returns the authoritative research-blocked bitmap. Phase 2E:
+    /// this field is mutated *only* through
+    /// [`Self::replace_research_blocked_bitmap`] (driven by the
+    /// `UniverseOp::UpdateResearchBlocked` apply path); the inline
+    /// recompute in `run_phase2` has been removed.
+    pub fn research_blocked_bitmap(&self) -> &PackedBitmap {
+        &self.research_blocked_bitmap
+    }
+
+    /// Standalone convenience: replaces the authoritative
+    /// research-blocked bitmap with the freshly-computed
+    /// [`Self::proposed_research_blocked_bitmap`] value. Phase 2E
+    /// removed the per-tick inline recompute in `run_phase2`, so
+    /// standalone callers (test fixtures, single-player embedders
+    /// running `Universe::run` without a server pipeline) must drive
+    /// the bitmap update themselves after mutating
+    /// caps / accumulator.
+    ///
+    /// **Networked deployments must not use this** — the lockstep
+    /// contract requires the bitmap update to flow through
+    /// `UniverseOp::UpdateResearchBlocked` so every participant
+    /// updates at the same tick. Calling this on a server or client
+    /// directly would re-introduce the divergence Phase 2E moved
+    /// the bitmap update onto the wire to eliminate.
+    pub fn sync_research_blocked_bitmap(&mut self) {
+        let proposed = self.proposed_research_blocked_bitmap();
+        let _ = self.replace_research_blocked_bitmap(proposed);
+    }
+
+    /// Phase 2E — swap in a freshly-computed research-blocked bitmap
+    /// and return the previous value. Called from
+    /// `factory_protocol::mutation::apply_universe_op` on the
+    /// `UpdateResearchBlocked` arm; callers iterate the old vs new
+    /// pair to drive wake-on-unblock transitions.
+    ///
+    /// Universe-tier mutation only — direct callers should not exist
+    /// outside the apply path; the inline `run_phase2` recompute that
+    /// used to mutate this field is gone in 2E.
+    pub fn replace_research_blocked_bitmap(&mut self, bitmap: PackedBitmap) -> PackedBitmap {
+        std::mem::replace(&mut self.research_blocked_bitmap, bitmap)
+    }
+
     /// Phase 2D — pure-function reader: returns the
     /// research-blocked bitmap *that would be set* if the bitmap were
     /// recomputed right now from the current caps + accumulator. Used
@@ -2760,16 +2802,14 @@ impl Universe {
         let current_tick = self.current_tick;
         let world_count = self.worlds.capacity();
 
-        // Research blocked bitmap.
-        {
-            let _span = info_span!("compute_research_blocked").entered();
-            self.research_blocked_bitmap.clear();
-            for (rt, &cap) in &self.research_caps {
-                if self.research_accumulator.get(rt).copied().unwrap_or(0) >= cap {
-                    self.research_blocked_bitmap.set(rt.0 as usize);
-                }
-            }
-        }
+        // Phase 2E: the inline compute_research_blocked block has been
+        // removed. `research_blocked_bitmap` is now mutated only via
+        // the `UniverseOp::UpdateResearchBlocked` apply path
+        // (`factory_protocol::mutation::apply_universe_op`), which
+        // runs ahead of segment / world mutation applies in
+        // `factory_server::execute_tick_impl`. The segment broadcast
+        // below reads the *last-applied* bitmap, exactly mirroring
+        // what every participant sees on the wire.
 
         // Phase 1.6: apply due cancellations BEFORE flight events
         // so cancelled flights' queued events are swept ahead of

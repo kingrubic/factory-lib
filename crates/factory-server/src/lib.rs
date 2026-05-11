@@ -621,6 +621,15 @@ pub struct ServerSubsystem {
     /// per-tick tick-based retention window shared with the client's
     /// `handle_mappings` mirror, bounding memory for long-lived sessions.
     handle_index: HashMap<ScheduledMutationHandle, HandleIndexEntry>,
+    /// Phase 2E — bitmap target the server is currently waiting to apply
+    /// via an in-flight `UniverseOp::UpdateResearchBlocked` op.
+    /// Duplicate-suppression: while this matches
+    /// `universe.proposed_research_blocked_bitmap()`, the
+    /// `execute_tick_impl` detection skips scheduling another op.
+    /// Cleared after the scheduled op's apply (success or revalidation-
+    /// stale drop). `None` whenever no op is in flight (the steady
+    /// state).
+    pending_research_bitmap_target: Option<factory_core::utils::PackedBitmap>,
 }
 
 /// Transient bundle of disjoint `&mut` borrows into a `ServerSubsystem` plus a
@@ -661,6 +670,7 @@ impl DedicatedServer {
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
+                pending_research_bitmap_target: None,
             },
         }
     }
@@ -883,6 +893,7 @@ impl ServerSubsystem {
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
+            pending_research_bitmap_target: None,
         }
     }
 
@@ -1453,9 +1464,19 @@ impl ServerSubsystem {
                     .iter()
                     .position(|m| m.wire.handle == handle)
                     .expect("index says handle is in this queue");
-                queue.remove(idx);
+                let removed = queue.remove(idx);
                 if queue.is_empty() {
                     self.pending_universe_mutations.remove(&tick);
+                }
+                // Phase 2E: if the cancelled op was the in-flight
+                // bitmap update, clear the duplicate-suppression guard
+                // so the next-tick detection can re-schedule. Otherwise
+                // the bitmap would stay stuck on the old value.
+                if let factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap } =
+                    &removed.wire.op
+                    && self.pending_research_bitmap_target.as_ref() == Some(bitmap)
+                {
+                    self.pending_research_bitmap_target = None;
                 }
                 self.clients.keys().copied().collect()
             }
@@ -2504,7 +2525,17 @@ fn apply_pending_universe_mutations_impl(
     let mut applied = Vec::with_capacity(queue.len());
     for entry in queue {
         let handle = entry.wire.handle;
+        // Phase 2E: snapshot the op so we can clear the bitmap-target
+        // pending guard after the apply (the apply consumes the op
+        // value).
+        let op_for_detection = entry.wire.op.clone();
         let mappings = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
+        if let factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap } =
+            &op_for_detection
+            && server.pending_research_bitmap_target.as_ref() == Some(bitmap)
+        {
+            server.pending_research_bitmap_target = None;
+        }
         debug!(
             "Applied universe mutation handle={:?} at tick {}",
             handle, apply_tick
@@ -2557,6 +2588,14 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         rejections: power_topology_rejections,
     } = apply_pending_power_topology_impl(universe, server);
 
+    // Phase 2E scheduling output (a single
+    // BroadcastUniverseMutationScheduled when the bitmap-detection
+    // pass below fires). Stashed here and merged into `outputs` after
+    // the per-client `SendTick` fan-out so wire ordering is
+    // "tick payload → scheduled-mutation broadcast" — same shape as
+    // the segment / power-topology scheduling paths.
+    let mut bitmap_detection_outputs: Vec<ServerOutput> = Vec::new();
+
     // Run the simulation. Capture `NetworkOutputs` so the per-client
     // fan-out below can filter each drone-output message into the
     // recipient's `DroneSegmentOutputs` for `ServerTick.drone_outputs`
@@ -2566,6 +2605,56 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // so no per-message sequence is needed.
     let network_outputs = universe.run();
     let current = universe.current_tick();
+
+    // Phase 2E — research-blocked-bitmap detection. Runs *after*
+    // `universe.run()` so `current_tick` already advanced to the
+    // post-run value. The next `execute_tick_impl` drains entries
+    // at `current_tick + 1`, so scheduling here with delay 1 lands
+    // the apply on the next tick — not on a tick whose apply queue
+    // was already drained earlier in *this* call.
+    //
+    // Diff the pure-function proposed bitmap against the
+    // authoritative bitmap. If they differ *and* there is no already-
+    // in-flight `UpdateResearchBlocked` op for the same target,
+    // schedule one (server-origin, universally broadcast). The
+    // duplicate-suppression guard (`pending_research_bitmap_target`)
+    // is cleared at apply time (success or revalidation-stale) and on
+    // cancel — see `apply_pending_universe_mutations_impl` and the
+    // `HandleFamily::Universe` arm of `cancel_scheduled` respectively.
+    //
+    // `is_client_mirror` builds never run this detection: clients
+    // drive their bitmap state from the wire payload (trust-mode
+    // apply).
+    if !universe.is_client_mirror() {
+        let proposed = universe.proposed_research_blocked_bitmap();
+        let current_bitmap = universe.research_blocked_bitmap();
+        let target_matches_pending = server
+            .pending_research_bitmap_target
+            .as_ref()
+            .is_some_and(|t| t == &proposed);
+        if &proposed != current_bitmap && !target_matches_pending {
+            let delay = server.effective_floor();
+            match server.schedule_server_universe_mutation(
+                universe,
+                factory_protocol::mutation::UniverseOp::UpdateResearchBlocked {
+                    bitmap: proposed.clone(),
+                },
+                delay,
+            ) {
+                Ok((_handle, scheduled_outs)) => {
+                    server.pending_research_bitmap_target = Some(proposed);
+                    bitmap_detection_outputs = scheduled_outs;
+                }
+                Err(e) => {
+                    warn!(
+                        "Phase 2E bitmap-detection schedule failed: {:?}; \
+                         skipping until next tick",
+                        e
+                    );
+                }
+            }
+        }
+    }
 
     // Per-tick handle-index GC. One tick-based retention window
     // ([`factory_protocol::LIVENESS_TIMEOUT_TICKS`]) covers both
@@ -2666,6 +2755,9 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // future use (e.g., if a request targets a missing world at apply
     // time and we want to route that back to the originator).
     outputs.extend(power_topology_rejections);
+
+    // Phase 2E: bitmap-detection schedule output (if any).
+    outputs.extend(bitmap_detection_outputs);
 
     // Phase 2C: emit one BroadcastAppliedUniverseMutation per applied
     // universe op. Recipients are universal (every connected client) —
@@ -3687,6 +3779,240 @@ mod tests {
             proposed.get(0),
             "0-accumulator vs 0-cap should be flagged blocked"
         );
+    }
+
+    #[test]
+    fn bitmap_flip_detection_schedules_update_research_blocked() {
+        // Phase 2E — when a tick's apply pass changes the proposed
+        // bitmap (e.g. a SetResearchCap apply lands a cap that
+        // immediately makes accumulator >= cap), `execute_tick_impl`
+        // schedules a follow-up UpdateResearchBlocked op. Verify the
+        // broadcast fires.
+        use factory_core::utils::PackedBitmap;
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut subsystem = DedicatedServer::empty();
+        let _ = register_client(&mut subsystem, ClientHandle(1), &[]);
+
+        // Set a cap directly on the universe (bypassing the lifecycle
+        // so we don't need to chain two ticks). accumulator is 0, cap
+        // is 0 → 0 >= 0 → blocked. Proposed bitmap has bit 5 set.
+        subsystem
+            .view_mut()
+            .universe
+            .set_research_cap(factory_types::ResearchTypeId(5), 0);
+
+        // Ack so try_tick advances.
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Advance one tick. The detection at the end of
+        // execute_tick_impl should fire and schedule an
+        // UpdateResearchBlocked op for the next tick.
+        let outs = subsystem.try_tick();
+        let scheduled: Vec<_> = outs
+            .iter()
+            .filter_map(|o| match o {
+                ServerOutput::BroadcastUniverseMutationScheduled { scheduled, .. } => {
+                    Some(scheduled.clone())
+                }
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            scheduled.len(),
+            1,
+            "exactly one UpdateResearchBlocked queued"
+        );
+        match &scheduled[0].op {
+            UniverseOp::UpdateResearchBlocked { bitmap } => {
+                let mut expected = PackedBitmap::new(256);
+                expected.set(5);
+                assert_eq!(bitmap, &expected);
+            }
+            other => panic!("expected UpdateResearchBlocked, got {other:?}"),
+        }
+
+        // The pending-target guard is set.
+        assert!(
+            subsystem
+                .sidecar()
+                .pending_research_bitmap_target
+                .as_ref()
+                .is_some_and(|b| b.get(5)),
+        );
+    }
+
+    #[test]
+    fn bitmap_flip_lockstep_applies_on_both_sides() {
+        // Phase 2E — server schedules the bitmap update; both
+        // server-mode and client-mode universes apply it and end up
+        // with byte-identical bitmaps after the apply tick.
+        use factory_core::utils::PackedBitmap;
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut subsystem = DedicatedServer::empty();
+        let _ = register_client(&mut subsystem, ClientHandle(1), &[]);
+
+        // Trip the detection (cap 0 + accumulator 0 → blocked).
+        subsystem
+            .view_mut()
+            .universe
+            .set_research_cap(factory_types::ResearchTypeId(3), 0);
+        // Acks so we can tick freely.
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Tick 1: detection fires, schedules UpdateResearchBlocked.
+        let _ = subsystem.try_tick();
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Tick 2: apply pass fires, server-mode revalidates and applies.
+        let _ = subsystem.try_tick();
+
+        // Server bitmap reflects the cap.
+        let mut expected = PackedBitmap::new(256);
+        expected.set(3);
+        assert_eq!(subsystem.universe().research_blocked_bitmap(), &expected);
+
+        // Trust-mode apply on a client-mirror universe (no
+        // revalidation): just call apply_universe_op with the same
+        // bundled bitmap; assert bitmap matches.
+        let mut client_universe = Universe::new_client();
+        let _mappings = factory_protocol::mutation::apply_universe_op(
+            &mut client_universe,
+            UniverseOp::UpdateResearchBlocked {
+                bitmap: expected.clone(),
+            },
+        );
+        assert_eq!(
+            client_universe.research_blocked_bitmap(),
+            subsystem.universe().research_blocked_bitmap(),
+        );
+    }
+
+    #[test]
+    fn bitmap_flip_stale_op_dropped() {
+        // Phase 2E — server-side revalidation. If the proposed bitmap
+        // changes between schedule and apply (e.g. a drain landed
+        // first), the bundled bitmap is stale: apply drops it as a
+        // no-op. Construct the scenario by hand: set cap 0 to trip
+        // detection (bit set), then drain (clears blocked between
+        // schedule and apply).
+        use factory_core::utils::PackedBitmap;
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut subsystem = DedicatedServer::empty();
+        let _ = register_client(&mut subsystem, ClientHandle(1), &[]);
+
+        // Set cap 0 — proposed bitmap will have bit 4 set.
+        subsystem
+            .view_mut()
+            .universe
+            .set_research_cap(factory_types::ResearchTypeId(4), 0);
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Tick 1: detection schedules an UpdateResearchBlocked.
+        let outs = subsystem.try_tick();
+        let scheduled_handle = outs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::BroadcastUniverseMutationScheduled { scheduled, .. } => {
+                    Some(scheduled.handle)
+                }
+                _ => None,
+            })
+            .expect("schedule should have fired");
+        let _ = scheduled_handle;
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Between schedule (tick 1) and apply (tick 2), remove the cap.
+        // Proposed bitmap now diverges from the scheduled value.
+        subsystem
+            .view_mut()
+            .universe
+            .remove_research_cap(factory_types::ResearchTypeId(4));
+
+        // Tick 2: apply runs revalidation; proposed bitmap (empty)
+        // does NOT match the bundled value (bit 4 set), so the apply
+        // is a no-op. The bitmap stays empty.
+        let _ = subsystem.try_tick();
+        let empty = PackedBitmap::new(256);
+        assert_eq!(
+            subsystem.universe().research_blocked_bitmap(),
+            &empty,
+            "stale UpdateResearchBlocked must drop as no-op"
+        );
+
+        // The pending-target guard cleared so the next-tick detection
+        // can re-evaluate against the (still empty) proposed bitmap.
+        // (No fresh op should schedule because proposed already
+        // equals current — they're both empty.)
+        assert!(
+            subsystem.sidecar().pending_research_bitmap_target.is_none(),
+            "pending guard must clear after the stale-op apply"
+        );
+
+        // Re-running apply directly with the same stale bitmap also
+        // no-ops on the server-mode universe (proof the revalidation
+        // path is purely server-side).
+        let stale = {
+            let mut b = PackedBitmap::new(256);
+            b.set(4);
+            b
+        };
+        let view = subsystem.view_mut();
+        let _ = factory_protocol::mutation::apply_universe_op(
+            view.universe,
+            UniverseOp::UpdateResearchBlocked {
+                bitmap: stale.clone(),
+            },
+        );
+        assert_eq!(
+            view.universe.research_blocked_bitmap(),
+            &empty,
+            "direct stale-apply on server is still a no-op"
+        );
+
+        // But a client-mirror universe trusts the wire value — no
+        // revalidation. The same stale apply lands.
+        let mut client_universe = Universe::new_client();
+        let _ = factory_protocol::mutation::apply_universe_op(
+            &mut client_universe,
+            UniverseOp::UpdateResearchBlocked {
+                bitmap: stale.clone(),
+            },
+        );
+        assert_eq!(
+            client_universe.research_blocked_bitmap(),
+            &stale,
+            "client trust-mode applies without revalidation"
+        );
+    }
+
+    #[test]
+    fn wake_research_factories_public_api() {
+        // Phase 2D made wake_research_factories pub. Phase 2E adds it
+        // to the apply path. Belt-and-suspenders regression: a direct
+        // call from test code compiles + runs.
+        let mut universe = Universe::new();
+        let _w = universe.add_world(factory_types::WorldCoords::default());
+        universe.wake_research_factories(factory_types::ResearchTypeId(7));
+        // Idempotent for a universe with no segments.
+        universe.wake_research_factories(factory_types::ResearchTypeId(7));
     }
 
     #[test]

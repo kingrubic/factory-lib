@@ -57,7 +57,7 @@ fn source_factory_accumulates_research() {
     // Run enough ticks for multiple cycle completions
     // Cycle takes 5 ticks + pipeline startup
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -112,7 +112,7 @@ fn multiple_research_types_accumulate_independently() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);
@@ -159,7 +159,7 @@ fn drain_returns_points_and_resets() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let drained = universe.drain_research();
@@ -176,7 +176,7 @@ fn drain_returns_points_and_resets() {
 
     // Run more ticks — accumulates fresh
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
     assert!(universe.research_points(RESEARCH_RED) > 0);
 }
@@ -216,7 +216,7 @@ fn factory_without_research_does_not_contribute() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     assert!(
@@ -249,7 +249,7 @@ fn no_power_means_no_research() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     assert_eq!(
@@ -294,7 +294,7 @@ fn sink_factory_with_research_accumulates() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..60 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -354,7 +354,7 @@ fn multi_segment_research_merges() {
     universe.add_segment(world, seg2).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -369,6 +369,17 @@ fn multi_segment_research_merges() {
 // =========================================================================
 // Research Cap Tests
 // =========================================================================
+
+/// Phase 2E — single-player tests run universe.run() directly with no
+/// server pipeline. The inline `compute_research_blocked` in
+/// `run_phase2` is gone, so standalone callers must drive the bitmap
+/// update themselves (mirroring the per-tick auto-recompute the inline
+/// block used to perform). This helper syncs the bitmap then ticks
+/// once.
+fn tick_once_standalone(universe: &mut Universe) {
+    universe.sync_research_blocked_bitmap();
+    universe.run();
+}
 
 #[test]
 fn research_cap_blocks_production() {
@@ -407,7 +418,7 @@ fn research_cap_blocks_production() {
 
     // Run enough ticks for many cycles
     for _ in 0..100 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -468,7 +479,7 @@ fn research_cap_raise_resumes_production() {
 
     // Run until capped
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points_before = universe.research_points(RESEARCH_RED);
@@ -486,7 +497,7 @@ fn research_cap_raise_resumes_production() {
 
     // Run more ticks — should resume
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points_after = universe.research_points(RESEARCH_RED);
@@ -533,7 +544,7 @@ fn drain_unblocks_capped_research() {
 
     // Run until capped
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     assert!(universe.research_points(RESEARCH_RED) >= 10);
@@ -550,7 +561,7 @@ fn drain_unblocks_capped_research() {
 
     // Run more — should resume production
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -596,7 +607,7 @@ fn research_cap_zero_blocks_immediately() {
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -661,7 +672,7 @@ fn uncapped_types_unaffected() {
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     // RED should be blocked
@@ -719,7 +730,7 @@ fn remove_cap_unblocks() {
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     assert_eq!(universe.research_points(RESEARCH_RED), 0);
@@ -732,7 +743,7 @@ fn remove_cap_unblocks() {
     universe.wake_research_factories(RESEARCH_RED);
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -790,7 +801,7 @@ fn multi_segment_research_cap() {
     universe.set_research_cap(RESEARCH_RED, 20);
 
     for _ in 0..100 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -840,7 +851,7 @@ fn research_slightly_overshoots_cap() {
     universe.set_research_cap(RESEARCH_RED, 15);
 
     for _ in 0..100 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -929,7 +940,7 @@ fn set_recipe_with_research_generates_points() {
 
     // Run enough ticks for cycles to complete
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -965,7 +976,7 @@ fn change_recipe_changes_research_type() {
     .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let red_before = universe.research_points(RESEARCH_RED);
@@ -996,7 +1007,7 @@ fn change_recipe_changes_research_type() {
     .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let red_after = universe.research_points(RESEARCH_RED);
@@ -1037,7 +1048,7 @@ fn clear_recipe_stops_research() {
     .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points_before = universe.research_points(RESEARCH_RED);
@@ -1054,7 +1065,7 @@ fn clear_recipe_stops_research() {
     .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let points_after = universe.research_points(RESEARCH_RED);
@@ -1099,7 +1110,7 @@ fn multiple_research_contributions_per_recipe() {
     universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);
@@ -1151,7 +1162,7 @@ fn research_blocked_any_type_blocks_factory() {
     // Blue is uncapped
 
     for _ in 0..100 {
-        universe.run();
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);

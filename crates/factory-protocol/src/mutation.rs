@@ -596,6 +596,35 @@ pub enum UniverseOp {
         rt: factory_types::ResearchTypeId,
         cap: Option<u64>,
     },
+    /// Phase 2E — server-derived bitmap of research types whose caps
+    /// currently block production. Mutates
+    /// `Universe::research_blocked_bitmap` deterministically across
+    /// server + every client at the same apply tick.
+    ///
+    /// **Server-origin only.** The server detects bitmap-flip events
+    /// after each tick's mutation apply pass (cap changes from
+    /// [`Self::SetResearchCap`], accumulator changes from segment
+    /// production) by diffing
+    /// [`factory_core::world::Universe::proposed_research_blocked_bitmap`]
+    /// against the current authoritative bitmap; if they differ, the
+    /// server schedules this op with `apply_delay = effective_floor`.
+    ///
+    /// **Server-side revalidation** (codex C6 / F4): apply checks the
+    /// current proposed bitmap matches the bundled value and drops
+    /// the op as a no-op if state moved during the apply window
+    /// (e.g. a drain landed first). The next tick's detection
+    /// schedules a fresh op.
+    ///
+    /// **Client-side trust-mode**: clients with partial subscriptions
+    /// see only a subset of the accumulator (their assigned worlds'
+    /// contributions), so their locally-computed proposed bitmap may
+    /// not match the server's. Clients skip revalidation and apply
+    /// the bundled bitmap unconditionally — the per-world `state_hash`
+    /// still matches because the bitmap field is universe-tier (not
+    /// per-world state).
+    UpdateResearchBlocked {
+        bitmap: factory_core::utils::PackedBitmap,
+    },
 }
 
 /// A universe-mutation scheduled for future application. Universally
@@ -667,6 +696,51 @@ pub fn apply_universe_op(
             match cap {
                 Some(value) => universe.set_research_cap(rt, value),
                 None => universe.remove_research_cap(rt),
+            }
+            UniverseIdMappings::default()
+        }
+        // Phase 2E: blocked-bitmap update with split apply semantics.
+        //
+        // Server (`!is_client_mirror`): revalidate. If the current
+        // proposed bitmap doesn't match the bundled value, state
+        // moved during the apply window (typically a drain landed
+        // first) — drop the op as a no-op. The next tick's detection
+        // schedules a fresh op against the new proposed bitmap.
+        //
+        // Client (`is_client_mirror`): trust-mode. Partial-subscription
+        // clients only have a subset of the accumulator (their
+        // assigned worlds' contributions), so their locally-computed
+        // proposed bitmap may not match the server's. Skipping
+        // revalidation and applying the bundled bitmap unconditionally
+        // keeps the bitmap field in lockstep; the per-world
+        // `state_hash` still matches because the bitmap is
+        // universe-tier (not per-world state).
+        //
+        // After applying, wake research factories for newly-unblocked
+        // types (1→0 transitions in the bitmap). The wake is what
+        // brings factories that had hit their cap back into the active
+        // queue on the tick after the cap raise / drain.
+        UniverseOp::UpdateResearchBlocked { bitmap } => {
+            if !universe.is_client_mirror() {
+                let proposed = universe.proposed_research_blocked_bitmap();
+                if proposed != bitmap {
+                    // Stale: state moved during the apply window
+                    // (typically a drain landed first). Drop as no-op;
+                    // the next-tick detection reschedules.
+                    return UniverseIdMappings::default();
+                }
+            }
+            let old = universe.replace_research_blocked_bitmap(bitmap);
+            let new = universe.research_blocked_bitmap().clone();
+            // 1→0 transitions: rt was blocked, now unblocked. Wake the
+            // producers so they can re-enter the active queue.
+            // Bitmap length is up to 256 (ResearchTypeId u8 range);
+            // iterate the set bits in `old` and check if cleared in
+            // `new` — cheap O(blocked count) rather than 256 lookups.
+            for rt_idx in old.iter_set_bits() {
+                if !new.get(rt_idx) {
+                    universe.wake_research_factories(factory_types::ResearchTypeId(rt_idx as u8));
+                }
             }
             UniverseIdMappings::default()
         }
