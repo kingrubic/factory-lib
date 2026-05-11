@@ -1683,11 +1683,29 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
         1
     );
 
-    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
+    // Phase 2F — Cancelled now defers to `cancel_at_tick`. Receipt
+    // queues; the per-tick drain (sim phase + post-sync) removes the
+    // entry and emits ClientOutput::Cancelled at the queued tick.
+    let cancel_at_tick = client.current_tick() + 1;
+    let outputs_on_receipt = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle,
         reason: CancellationReason::ServerRequested,
+        cancel_at_tick,
     }));
+    assert!(
+        outputs_on_receipt.is_empty(),
+        "receipt-only: no Cancelled emit until cancel_at_tick drains; got {:?}",
+        outputs_on_receipt
+    );
 
+    // Drive a tick to the cancel_at_tick — the drain fires.
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: cancel_at_tick,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
     assert!(
         outputs.iter().any(|o| matches!(
             o,
@@ -1696,7 +1714,7 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
                 reason: CancellationReason::ServerRequested,
             } if *h == handle
         )),
-        "expected Cancelled output, got {:?}",
+        "expected Cancelled output after drain tick, got {:?}",
         outputs
     );
     assert_eq!(
@@ -1714,16 +1732,34 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
 fn mutation_cancelled_for_unknown_handle_drops_silently() {
     let (mut client, _segment_id) = setup_networked_client();
 
-    // Explicit cancels (ServerRequested / ClientRequested) for an unknown
-    // handle drop silently: the queue entry is gone, so there's nothing
-    // for the game layer to tear down.
-    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
+    // Phase 2F — Explicit cancels (ServerRequested / ClientRequested)
+    // for an unknown handle drop silently: receipt queues; drain at
+    // cancel_at_tick finds no handle; nothing surfaces. Verify both
+    // receipt-empty and drain-empty.
+    let cancel_at_tick = client.current_tick() + 1;
+    let outputs_on_receipt = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle: ScheduledMutationHandle(12345),
         reason: CancellationReason::ServerRequested,
+        cancel_at_tick,
     }));
     assert!(
-        outputs.is_empty(),
-        "unknown handle explicit cancel should emit nothing; got {:?}",
+        outputs_on_receipt.is_empty(),
+        "receipt-only: no emit; got {:?}",
+        outputs_on_receipt
+    );
+
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: cancel_at_tick,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert!(
+        outputs
+            .iter()
+            .all(|o| !matches!(o, ClientOutput::Cancelled { .. })),
+        "drain at cancel_at_tick: no Cancelled emit for unknown explicit handle; got {:?}",
         outputs
     );
 }
@@ -1738,10 +1774,28 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
     // unknown to the scheduled queue, but the signal is still useful
     // as a desync/debug breadcrumb — so the event surfaces to the game
     // layer regardless of whether the queue still carries the handle.
-    let outputs = client.process(ClientInput::ReceiveCancelled(Cancelled {
+    // Phase 2F — receipt queues; drain at cancel_at_tick fires the
+    // ApplyFailed event even when the handle was already drained
+    // locally.
+    let cancel_at_tick = client.current_tick() + 1;
+    let outputs_on_receipt = client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle: ScheduledMutationHandle(54321),
         reason: CancellationReason::ApplyFailed,
+        cancel_at_tick,
     }));
+    assert!(
+        outputs_on_receipt.is_empty(),
+        "receipt-only: no emit; got {:?}",
+        outputs_on_receipt
+    );
+
+    let outputs = client.process(ClientInput::ReceiveTick {
+        tick: cancel_at_tick,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
     assert!(
         outputs.iter().any(|o| matches!(
             o,
@@ -2319,10 +2373,22 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
         },
     ));
 
+    // Phase 2F — receipt queues; drain at cancel_at_tick removes
+    // both the scheduled entry and the pending-construction
+    // registration.
+    let cancel_at_tick = client.current_tick() + 1;
     client.process(ClientInput::ReceiveCancelled(Cancelled {
         handle,
         reason: CancellationReason::ClientRequested,
+        cancel_at_tick,
     }));
+    client.process(ClientInput::ReceiveTick {
+        tick: cancel_at_tick,
+        drone_outputs: DroneSegmentOutputs::default(),
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
 
     assert!(
         client.services().pending_constructions().is_empty(),

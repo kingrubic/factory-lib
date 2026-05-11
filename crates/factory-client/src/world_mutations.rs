@@ -151,6 +151,17 @@ pub enum CancelError {
     /// after one transport RTT or drop the cancel if the user's intent
     /// no longer applies.
     NotYetScheduled { request_id: u64 },
+    /// Phase 2F — the cancel arrived too late for a tick-aligned
+    /// fan-out. Computed locally as `local_current_tick + 1 >=
+    /// scheduled_apply_at_tick`; the server applies the same check
+    /// (with its own `current_tick + effective_floor()`) and silently
+    /// drops the wire cancel when it fails, so a passing local check
+    /// is necessary but not sufficient. The entry will apply on its
+    /// originally-scheduled tick.
+    TooLate {
+        request_id: u64,
+        apply_at_tick: factory_types::Ticks,
+    },
 }
 
 /// Errors produced by [`WorldMutator`] during local-side request
@@ -755,6 +766,27 @@ impl<'a> WorldMutator<'a> {
     ///   handle.
     pub fn cancel(&mut self, request_id: u64) -> Result<Vec<ClientOutput>, CancelError> {
         if let Some(&handle) = self.requests.request_to_handle.get(&request_id) {
+            // Phase 2F — conservative local pre-check. Walk the
+            // scheduled queues for this handle; if the apply tick is
+            // already too close (`current_tick + 1 >= apply_at_tick`),
+            // the server's matching check will reject too — surface
+            // the failure here so the caller can avoid sending a
+            // doomed wire cancel.
+            //
+            // Note: the local current_tick may lag the server by an
+            // RTT, so a *passing* local check is necessary but not
+            // sufficient. The server's silent drop on rejection is
+            // the authoritative gate.
+            let apply_at_tick = scheduled_apply_at_tick_for(self.requests, handle);
+            if let Some(apply_at_tick) = apply_at_tick {
+                let current_tick = self.universe.current_tick();
+                if current_tick + 1 >= apply_at_tick {
+                    return Err(CancelError::TooLate {
+                        request_id,
+                        apply_at_tick,
+                    });
+                }
+            }
             return Ok(vec![ClientOutput::SendCancelScheduledMutation(
                 CancelScheduledMutation { handle },
             )]);
@@ -787,4 +819,30 @@ impl<'a> WorldMutator<'a> {
             .map(|v| v.len())
             .sum()
     }
+}
+
+/// Phase 2F — locate the `apply_at_tick` for a [`ScheduledMutationHandle`]
+/// across all three scheduled-mutation queues. O(n) over pending
+/// entries; pending counts are bounded by the effective-floor window
+/// so the walk stays cheap.
+fn scheduled_apply_at_tick_for(
+    requests: &ClientRequestBookkeeping,
+    handle: ScheduledMutationHandle,
+) -> Option<factory_types::Ticks> {
+    for (&tick, entries) in &requests.scheduled_mutations {
+        if entries.iter().any(|m| m.handle == handle) {
+            return Some(tick);
+        }
+    }
+    for (&tick, entries) in &requests.scheduled_power_topology {
+        if entries.iter().any(|r| r.handle == handle) {
+            return Some(tick);
+        }
+    }
+    for (&tick, entries) in &requests.scheduled_universe_mutations {
+        if entries.iter().any(|m| m.handle == handle) {
+            return Some(tick);
+        }
+    }
+    None
 }

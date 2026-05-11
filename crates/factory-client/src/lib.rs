@@ -472,6 +472,22 @@ pub struct SimState {
     /// sequences would only catch object-reuse server bugs that are
     /// obvious in review. See `docs/claude/drone-subsystem.md` §6.
     pub(crate) last_drone_apply_tick: Ticks,
+    /// Phase 2F — cancellations queued by their `cancel_at_tick`.
+    /// Receipt of [`Cancelled`] queues an entry here; the per-tick
+    /// drain (mutation pump) removes the matching handle from the
+    /// scheduled queues at the queued tick. Synchronizes cancellation
+    /// fan-out across clients with different RTTs — every participant
+    /// drops the entry at the same simulation tick.
+    pub(crate) pending_cancellations:
+        std::collections::BTreeMap<Ticks, Vec<(ScheduledMutationHandle, CancellationReason)>>,
+    /// Phase 2F — transient handoff slot between the sim phase
+    /// ([`tick_sim_inner`]) and the post-sync phase
+    /// ([`handle_tick_post_sync_phase_inner`]). The sim phase drains
+    /// the queue and accumulates drained `(handle, reason)` pairs
+    /// here; the post-sync phase runs overlay + pending-construction
+    /// teardown and emits one [`ClientOutput::Cancelled`] per entry,
+    /// then clears the slot. Always empty between ticks.
+    pub(crate) drained_cancellations_this_tick: Vec<(ScheduledMutationHandle, CancellationReason)>,
 }
 
 impl SimState {
@@ -532,6 +548,8 @@ impl NetworkedClient {
                 assigned_worlds: Vec::new(),
                 next_client_request_id: 0,
                 last_drone_apply_tick: 0,
+                pending_cancellations: std::collections::BTreeMap::new(),
+                drained_cancellations_this_tick: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -565,6 +583,8 @@ impl NetworkedClient {
                 assigned_worlds: vec![world],
                 next_client_request_id: 0,
                 last_drone_apply_tick: 0,
+                pending_cancellations: std::collections::BTreeMap::new(),
+                drained_cancellations_this_tick: Vec::new(),
             },
             services: ClientServices::new(),
         }
@@ -1315,6 +1335,16 @@ pub fn tick_sim_inner(
         return vec![];
     }
 
+    // Phase 2F — drain cancellations whose `cancel_at_tick` matches
+    // the upcoming apply tick. Removes the matching handle from
+    // every scheduled queue *before* the mutation drains run so
+    // cancelled entries never apply. The drained (handle, reason)
+    // pairs land on `sim_state.drained_cancellations_this_tick` for
+    // the post-sync phase to surface as `ClientOutput::Cancelled`.
+    let apply_tick = host.universe().current_tick() + 1;
+    sim_state.drained_cancellations_this_tick =
+        drain_pending_cancellations_sim_inner(sim_state, apply_tick);
+
     // Phase 2D — universe-tier ops apply first so segment / world
     // apply and `Universe::run` observe the post-universe state.
     // Mirrors the server's ordering in `execute_tick_impl`.
@@ -1450,6 +1480,17 @@ pub fn handle_tick_post_sync_phase_inner(
     world_checksums: Arc<[(WorldId, u64)]>,
 ) -> Vec<ClientOutput> {
     let mut outputs: Vec<ClientOutput> = Vec::new();
+
+    // Phase 2F — emit cancellations the sim phase drained from the
+    // pending_cancellations queue. Overlay / pending-construction
+    // teardown runs here (under services-write); one
+    // `ClientOutput::Cancelled` event fires per drained handle.
+    let drained = std::mem::take(&mut sim_state.drained_cancellations_this_tick);
+    outputs.extend(drain_pending_cancellations_post_sync_inner(
+        overlay,
+        pending_constructions,
+        drained,
+    ));
 
     // Cross-check every authoritative `AppliedSegmentMutation.id_mappings`
     // against the entry the client locally built in `handle_mappings`
@@ -2208,114 +2249,170 @@ pub fn handle_world_mutation_rejected_inner(
 }
 
 /// Free-fn body of [`NetworkedClient::handle_cancelled`].
-/// Sim-only — touches `sim_state.requests` only.
+///
+/// **Phase 2F: queue, don't apply.** The cancel takes effect at the
+/// server-stamped [`Cancelled::cancel_at_tick`] on every participant's
+/// local clock; this handler does not touch the scheduled queues,
+/// overlay, or pending-construction registry — those drain later via
+/// [`drain_pending_cancellations_sim_inner`] (queue removal) and
+/// [`drain_pending_cancellations_post_sync_inner`] (overlay /
+/// pending-construction teardown). Synchronizes cancellation visuals
+/// across clients with different RTTs.
 #[doc(hidden)]
 pub fn handle_cancelled_inner(
     sim_state: &mut SimState,
-    overlay: &mut crate::overlay::OverlayService,
-    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    _overlay: &mut crate::overlay::OverlayService,
+    _pending_constructions: &mut crate::pending_constructions::PendingConstructions,
     msg: Cancelled,
 ) -> Vec<ClientOutput> {
-    let handle = msg.handle;
-    let reason = msg.reason;
-
-    // Drop the request_id → handle mapping so `cancel(request_id)`
-    // reports `UnknownRequestId` for an entry that's terminally
-    // cancelled.
     sim_state
-        .requests
-        .request_to_handle
-        .retain(|_, h| *h != handle);
-    // Drop the matching overlay entries (no-op if the cancelled
-    // request had no overlay-tracked ops). Existing
-    // `Cancelled` ClientOutput below conveys the cancel to
-    // the UI; per-op overlay teardown is silent.
-    let _dropped = overlay.drop_by_handle(handle);
-    // Same teardown for the pending-construction registry — its
-    // entries are keyed by handle for cancel symmetry.
-    let _dropped_constructions = pending_constructions.drop_by_handle(handle);
+        .pending_cancellations
+        .entry(msg.cancel_at_tick)
+        .or_default()
+        .push((msg.handle, msg.reason));
+    vec![]
+}
 
-    // Find the handle in the segment-scheduled queue and remove it.
-    let mutation_tick = sim_state
-        .requests
-        .scheduled_mutations
-        .iter()
-        .find_map(|(tick, entries)| entries.iter().any(|m| m.handle == handle).then_some(*tick));
-    if let Some(tick) = mutation_tick {
-        let entries = sim_state
+/// Phase 2F — drain cancellations whose `cancel_at_tick` matches the
+/// upcoming apply tick (= `current_tick + 1`). Removes the matching
+/// handle from every scheduled queue; returns the drained (handle,
+/// reason) pairs so the post-sync phase can run overlay + pending-
+/// construction teardown and emit [`ClientOutput::Cancelled`] events.
+///
+/// Runs as the *first* step of the sim phase so cancelled entries are
+/// gone before the mutation drains. Mirrors the server-side semantic
+/// where `cancel_scheduled` synchronously drops the queue entry on
+/// the cancel call and the broadcast tells clients to do the same at
+/// the stamped tick.
+#[doc(hidden)]
+pub fn drain_pending_cancellations_sim_inner(
+    sim_state: &mut SimState,
+    apply_tick: Ticks,
+) -> Vec<(ScheduledMutationHandle, CancellationReason)> {
+    let mut drained: Vec<(ScheduledMutationHandle, CancellationReason)> = Vec::new();
+    let queued = match sim_state.pending_cancellations.remove(&apply_tick) {
+        Some(v) => v,
+        None => return drained,
+    };
+    for (handle, reason) in queued {
+        // Drop the request_id → handle mapping so `cancel(request_id)`
+        // reports `UnknownRequestId` for an entry that's terminally
+        // cancelled.
+        sim_state
             .requests
-            .scheduled_mutations
-            .get_mut(&tick)
-            .unwrap();
-        entries.retain(|m| m.handle != handle);
-        if entries.is_empty() {
-            sim_state.requests.scheduled_mutations.remove(&tick);
-        }
-        return vec![ClientOutput::Cancelled { handle, reason }];
-    }
+            .request_to_handle
+            .retain(|_, h| *h != handle);
 
-    // Not in segment queue — scan power-topology queue.
-    let power_tick = sim_state
-        .requests
-        .scheduled_power_topology
-        .iter()
-        .find_map(|(tick, entries)| entries.iter().any(|r| r.handle == handle).then_some(*tick));
-    if let Some(tick) = power_tick {
-        let entries = sim_state
-            .requests
-            .scheduled_power_topology
-            .get_mut(&tick)
-            .unwrap();
-        entries.retain(|r| r.handle != handle);
-        if entries.is_empty() {
-            sim_state.requests.scheduled_power_topology.remove(&tick);
-        }
-        return vec![ClientOutput::Cancelled { handle, reason }];
-    }
-
-    // Phase 2C: scan universe-tier queue.
-    let universe_tick = sim_state
-        .requests
-        .scheduled_universe_mutations
-        .iter()
-        .find_map(|(tick, entries)| entries.iter().any(|m| m.handle == handle).then_some(*tick));
-    if let Some(tick) = universe_tick {
-        let entries = sim_state
-            .requests
-            .scheduled_universe_mutations
-            .get_mut(&tick)
-            .unwrap();
-        entries.retain(|m| m.handle != handle);
-        if entries.is_empty() {
+        // Remove from the segment-scheduled queue.
+        let mutation_tick =
             sim_state
                 .requests
-                .scheduled_universe_mutations
-                .remove(&tick);
+                .scheduled_mutations
+                .iter()
+                .find_map(|(tick, entries)| {
+                    entries.iter().any(|m| m.handle == handle).then_some(*tick)
+                });
+        if let Some(tick) = mutation_tick {
+            let entries = sim_state
+                .requests
+                .scheduled_mutations
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                sim_state.requests.scheduled_mutations.remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
         }
-        return vec![ClientOutput::Cancelled { handle, reason }];
-    }
 
-    // Never saw this handle (joined after schedule, already applied,
-    // duplicate cancel, or a late-arriving `ApplyFailed` broadcast for
-    // an entry the client already drained locally). For `ApplyFailed`
-    // still surface the event to the game layer — the local apply
-    // already ran, but the signal is useful for desync diagnostics
-    // and debug breadcrumbs. For explicit cancels (ServerRequested /
-    // ClientRequested) drop silently since the queue entry is gone
-    // and the game layer has nothing to tear down.
-    match reason {
-        CancellationReason::ApplyFailed => {
-            vec![ClientOutput::Cancelled { handle, reason }]
+        // Remove from the power-topology queue.
+        let power_tick =
+            sim_state
+                .requests
+                .scheduled_power_topology
+                .iter()
+                .find_map(|(tick, entries)| {
+                    entries.iter().any(|r| r.handle == handle).then_some(*tick)
+                });
+        if let Some(tick) = power_tick {
+            let entries = sim_state
+                .requests
+                .scheduled_power_topology
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|r| r.handle != handle);
+            if entries.is_empty() {
+                sim_state.requests.scheduled_power_topology.remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
         }
-        CancellationReason::ServerRequested | CancellationReason::ClientRequested => {
+
+        // Phase 2C: scan universe-tier queue.
+        let universe_tick = sim_state
+            .requests
+            .scheduled_universe_mutations
+            .iter()
+            .find_map(|(tick, entries)| {
+                entries.iter().any(|m| m.handle == handle).then_some(*tick)
+            });
+        if let Some(tick) = universe_tick {
+            let entries = sim_state
+                .requests
+                .scheduled_universe_mutations
+                .get_mut(&tick)
+                .unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                sim_state
+                    .requests
+                    .scheduled_universe_mutations
+                    .remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
+        }
+
+        // Handle wasn't in any queue (joined after schedule, already
+        // applied, or duplicate cancel). For `ApplyFailed` still
+        // surface the event to the game layer — the local apply
+        // already ran, but the signal is useful for desync
+        // diagnostics and debug breadcrumbs. For explicit cancels
+        // (ServerRequested / ClientRequested) drop silently since
+        // the queue entry is gone and the game layer has nothing
+        // to tear down.
+        if matches!(reason, CancellationReason::ApplyFailed) {
+            drained.push((handle, reason));
+        } else {
             tracing::debug!(
                 "Received Cancelled for unknown handle {:?} (reason {:?})",
                 handle,
                 reason
             );
-            vec![]
         }
     }
+    drained
+}
+
+/// Phase 2F — post-sync teardown of the cancellations drained from the
+/// sim phase. Runs overlay / pending-construction teardown for each
+/// drained handle and produces [`ClientOutput::Cancelled`] events.
+/// Split from the sim-phase drain so the brief services-write window
+/// remains a separate phase from the long sim phase.
+#[doc(hidden)]
+pub fn drain_pending_cancellations_post_sync_inner(
+    overlay: &mut crate::overlay::OverlayService,
+    pending_constructions: &mut crate::pending_constructions::PendingConstructions,
+    drained: Vec<(ScheduledMutationHandle, CancellationReason)>,
+) -> Vec<ClientOutput> {
+    let mut outputs = Vec::with_capacity(drained.len());
+    for (handle, reason) in drained {
+        let _dropped = overlay.drop_by_handle(handle);
+        let _dropped_constructions = pending_constructions.drop_by_handle(handle);
+        outputs.push(ClientOutput::Cancelled { handle, reason });
+    }
+    outputs
 }
 
 /// Free-fn body for the `Disconnected` arm of

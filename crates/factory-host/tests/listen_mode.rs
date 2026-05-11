@@ -248,6 +248,12 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
 
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
+    // Phase 2F: cancel_at_tick = current_tick + effective_floor() must
+    // be strictly less than apply_at_tick. With effective_floor = 3,
+    // schedule with delay 5 so the apply tick (= 5) lands strictly
+    // after the cancel tick (= 3). delay = floor would land
+    // cancel_at_tick == apply_at_tick == 3 and surface as
+    // CancelError::TooLate.
     let (handle, _) = listen
         .schedule_server_mutation(
             WorldId(0),
@@ -255,7 +261,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
             vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
-            3,
+            5,
         )
         .unwrap();
 

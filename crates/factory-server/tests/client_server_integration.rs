@@ -4544,6 +4544,13 @@ mod overlay_pr6 {
     #[test]
     fn cancel_unpredictable_only_batch_succeeds_with_empty_overlay() {
         let mut h = build_harness_with_station(1);
+        // Phase 2F: cancel requires `cancel_at_tick (= current+1) <
+        // apply_at_tick`. With the default `effective_floor` of 1,
+        // ClientMutation schedules at apply_at_tick = current+1,
+        // making immediate cancel fail with TooLate. Bump the floor
+        // so the schedule lands further out and immediate cancel
+        // has room to fan out.
+        h.server.set_min_apply_latency(Some(2));
         // No observe_station call — predict_one returns None for
         // every op; no overlay entries staged.
 

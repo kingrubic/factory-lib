@@ -534,6 +534,19 @@ pub enum CancelError {
     /// this handle. Either the handle was never valid, it already applied,
     /// or a previous cancel removed it.
     NotFound { handle: ScheduledMutationHandle },
+    /// Phase 2F: cancel arrived too close to the scheduled apply tick
+    /// to fan out tick-aligned cancellation across clients. The server
+    /// computes `cancel_at_tick = current_tick + effective_floor()`;
+    /// the cancel succeeds only when that value is strictly less than
+    /// the scheduled entry's `apply_at_tick`. When the math fails
+    /// (e.g. the entry applies next tick already), there's no room
+    /// for a synchronized cancel — the entry will apply on its
+    /// originally-scheduled tick.
+    TooLate {
+        handle: ScheduledMutationHandle,
+        cancel_at_tick: Ticks,
+        apply_at_tick: Ticks,
+    },
 }
 
 /// Reserved [`ClientHandle`] for `factory_host::ListenHost`'s in-process
@@ -1414,6 +1427,23 @@ impl ServerSubsystem {
                 return Err(CancelError::NotFound { handle });
             }
         };
+        // Phase 2F — tick-aligned cancellation: every participant
+        // drops the local entry at `current_tick + 1`. One tick is
+        // the minimum wire-fanout budget; using `effective_floor`
+        // here would prevent immediate cancels of minimum-delay
+        // schedules (`cancel_at_tick == apply_at_tick` always
+        // rejects) even when there *is* room. Validate the math: the
+        // cancel must land strictly before the scheduled apply tick
+        // — otherwise the apply would race the cancel teardown.
+        let current_tick = universe.current_tick();
+        let cancel_at_tick = current_tick + 1;
+        if cancel_at_tick >= tick {
+            return Err(CancelError::TooLate {
+                handle,
+                cancel_at_tick,
+                apply_at_tick: tick,
+            });
+        }
         // Pop the entry from its queue, then read the owning scope off
         // the popped wire payload. This is symmetric to the apply path
         // (recipients computed from the same struct that drives the
@@ -1488,7 +1518,11 @@ impl ServerSubsystem {
         );
         Ok(vec![ServerOutput::BroadcastCancelled {
             recipients,
-            cancelled: Cancelled { handle, reason },
+            cancelled: Cancelled {
+                handle,
+                reason,
+                cancel_at_tick,
+            },
         }])
     }
 
@@ -2383,6 +2417,24 @@ fn handle_client_cancel_scheduled_impl(
                     );
                     vec![]
                 }
+                // Phase 2F: cancel arrived too close to apply time for a
+                // synchronized fan-out. Drop the wire cancel silently
+                // (the entry will still apply on its scheduled tick).
+                // Symmetric with the existing best-effort policy on
+                // the wire-cancel path — no rejection variant exists
+                // for `ClientCancelScheduledMutation`.
+                Err(CancelError::TooLate {
+                    handle,
+                    cancel_at_tick,
+                    apply_at_tick,
+                }) => {
+                    debug!(
+                        "Cancel from {:?} for handle {:?}: too late \
+                         (cancel_at_tick={} >= apply_at_tick={})",
+                        client, handle, cancel_at_tick, apply_at_tick
+                    );
+                    vec![]
+                }
             }
         }
     }
@@ -2443,6 +2495,12 @@ fn apply_pending_power_topology_impl(
                     cancelled: Cancelled {
                         handle,
                         reason: CancellationReason::ApplyFailed,
+                        // ApplyFailed fires at the apply tick itself.
+                        // Clients applying the same tick deterministically
+                        // either already drained the entry (apply ran on
+                        // their side too — cancel becomes an idempotent
+                        // no-op) or pick up the cancel synchronously here.
+                        cancel_at_tick: apply_tick,
                     },
                 });
             }
@@ -2894,6 +2952,11 @@ fn apply_pending_mutations_impl(
                             cancelled: Cancelled {
                                 handle,
                                 reason: CancellationReason::ApplyFailed,
+                                // ApplyFailed fires at the apply tick.
+                                // Clients already drained the entry
+                                // deterministically; the cancel becomes
+                                // an idempotent no-op on their side.
+                                cancel_at_tick: apply_tick,
                             },
                         });
                     }
@@ -4502,7 +4565,8 @@ mod tests {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(5));
 
-        // Schedule a server-origin mutation.
+        // Phase 2F: schedule with delay > effective_floor so
+        // cancel_at_tick = current + floor < apply_at_tick.
         let (handle, _) = subsystem
             .schedule_server_mutation(
                 factory_types::WorldId(0),
@@ -4510,7 +4574,7 @@ mod tests {
                 vec![SegmentOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                5,
+                10,
             )
             .unwrap();
         assert_eq!(subsystem.pending_mutation_count(), 1);
@@ -4521,6 +4585,9 @@ mod tests {
             ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ServerRequested));
+                // Phase 2F: cancel_at_tick = current_tick + 1 (fixed
+                // one-tick wire-fanout budget, not the effective_floor).
+                assert_eq!(msg.cancel_at_tick, 1);
             }
             other => panic!("expected BroadcastCancelled, got {:?}", other),
         }
@@ -4529,6 +4596,70 @@ mod tests {
             0,
             "cancelled entry must leave the queue"
         );
+    }
+
+    #[test]
+    fn cancel_too_late_rejected() {
+        // Phase 2F: cancel_at_tick = current_tick + 1. If the
+        // scheduled entry applies at current+1 (the minimum schedule
+        // delay under floor=1), cancel_at_tick == apply_at_tick →
+        // TooLate.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        // Default floor = 1, schedule at delay 1 → apply_at = 1.
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                1,
+            )
+            .unwrap();
+        let err = subsystem.cancel_scheduled(handle).unwrap_err();
+        match err {
+            CancelError::TooLate {
+                handle: h,
+                cancel_at_tick,
+                apply_at_tick,
+            } => {
+                assert_eq!(h, handle);
+                assert_eq!(cancel_at_tick, 1);
+                assert_eq!(apply_at_tick, 1);
+            }
+            other => panic!("expected TooLate, got {:?}", other),
+        }
+        // The entry stays in the queue — apply will run normally.
+        assert_eq!(subsystem.pending_mutation_count(), 1);
+    }
+
+    #[test]
+    fn cancel_at_tick_carried_on_broadcast() {
+        // Phase 2F: BroadcastCancelled carries the server-stamped
+        // cancel_at_tick. Verifies the field round-trips through the
+        // server-side schedule + cancel path.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        subsystem.set_min_apply_latency(Some(5));
+        let (handle, _) = subsystem
+            .schedule_server_mutation(
+                factory_types::WorldId(0),
+                segment_id,
+                vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+                10,
+            )
+            .unwrap();
+        let outputs = subsystem.cancel_scheduled(handle).unwrap();
+        match &outputs[0] {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
+                assert_eq!(msg.handle, handle);
+                // current_tick = 0, +1 = 1. Independent of the
+                // effective_floor (which only affects apply_at_tick).
+                assert_eq!(msg.cancel_at_tick, 1);
+            }
+            other => panic!("expected BroadcastCancelled, got {:?}", other),
+        }
     }
 
     #[test]
@@ -4564,8 +4695,10 @@ mod tests {
     fn cancel_power_topology_removes_entry() {
         let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(3));
+        // Phase 2F: schedule with delay > effective_floor so
+        // cancel_at_tick < apply_at_tick.
         let (handle, _) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 3)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 6)
             .unwrap();
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         match &outputs[0] {
@@ -4614,6 +4747,7 @@ mod tests {
                     cancelled: Cancelled {
                         handle: h,
                         reason: CancellationReason::ApplyFailed,
+                        ..
                     },
                     ..
                 } if *h == handle

@@ -320,7 +320,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 14;
+pub const PROTOCOL_VERSION: u32 = 15;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -401,15 +401,33 @@ pub struct CancelScheduledMutation {
 }
 
 /// Broadcast notification that a scheduled mutation was cancelled before
-/// its `apply_at_tick`. Receivers search both their segment and power-
-/// topology scheduled queues by handle and drop the matching entry.
+/// its `apply_at_tick`. Receivers search their segment, power-topology,
+/// and universe-tier (Phase 2C) scheduled queues by handle and drop the
+/// matching entry.
 ///
-/// Unified across families (segment + power-topology) because handles are
-/// unique across both.
+/// Unified across families (segment + power-topology + universe-tier)
+/// because handles are unique across all three.
+///
+/// **Phase 2F: tick-aligned cancellation.** Clients queue the cancel by
+/// [`Self::cancel_at_tick`] and apply it at that tick on their local
+/// clock, *not* on receipt. Synchronizes cancellation visuals across
+/// clients with different RTTs: every participant tears down the entry
+/// at exactly the same tick.
+///
+/// **Server invariant**: `cancel_at_tick < scheduled.apply_at_tick`.
+/// The server-side [`Self::handle`] entry is drained immediately on
+/// the cancel call (existing behavior); the broadcast simply tells
+/// every client when their local entry should disappear too.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct Cancelled {
     pub handle: ScheduledMutationHandle,
     pub reason: CancellationReason,
+    /// Tick at which clients apply this cancellation. Always
+    /// strictly less than the scheduled entry's `apply_at_tick` (codex
+    /// F11 / Decision 5 — the server validates and rejects with
+    /// [`CancelError::TooLate`](../factory_server/enum.CancelError.html)
+    /// when the math doesn't hold).
+    pub cancel_at_tick: Ticks,
 }
 
 #[cfg(test)]
@@ -485,19 +503,23 @@ mod tests {
         let msg = Cancelled {
             handle: ScheduledMutationHandle(42),
             reason: CancellationReason::ClientRequested,
+            cancel_at_tick: 5,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&msg).unwrap();
         let rt = rkyv::from_bytes::<Cancelled, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(rt.handle.0, 42);
+        assert_eq!(rt.cancel_at_tick, 5);
         assert!(matches!(rt.reason, CancellationReason::ClientRequested));
 
         let msg2 = Cancelled {
             handle: ScheduledMutationHandle(7),
             reason: CancellationReason::ServerRequested,
+            cancel_at_tick: 11,
         };
         let bytes2 = rkyv::to_bytes::<rkyv::rancor::Error>(&msg2).unwrap();
         let rt2 = rkyv::from_bytes::<Cancelled, rkyv::rancor::Error>(&bytes2).unwrap();
         assert!(matches!(rt2.reason, CancellationReason::ServerRequested));
+        assert_eq!(rt2.cancel_at_tick, 11);
     }
 
     #[test]
