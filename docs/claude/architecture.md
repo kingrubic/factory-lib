@@ -129,7 +129,7 @@ Universe            ← global state: research, registries, power cycles, drone 
 ```
 
 - **`Universe`**: Top-level container holding worlds + global state.
-  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`).
+  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`), `drone_apply_delay: Ticks` (Phase 1.6 wire-propagation budget), `pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>` (Phase 1.6 universe-level apply queue for drone cancellations), and `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` (Phase 1.6 render-only registry; omitted from `UniverseSnapshot` and from every per-world `state_hash`).
   - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `commit_segment_batch()`, `state_hash()`, `snapshot()`.
   - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-world code. Forwarding lives inline in `world/orchestrator.rs` (the standalone `power_forwarding.rs` file was folded in; see commit `01f6c08`).
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
@@ -228,8 +228,10 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` (segment-owned) |
 | Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
 | Slot State | `SlotStateArrays` | `drone/station.rs` |
-| Flight | `FlightArrays` | `drone/flight.rs` |
-| Drone Queues | `DroneQueues` | `drone/queues.rs` |
+| Flight (server-side, per network) | `FlightArrays` | `drone/flight.rs` |
+| Drone Queues (segment-side outgoing IPC) | `DroneQueues` | `drone/queues.rs` |
+| Drone Apply Queue (per-segment, Phase 1.6) | `drone_apply_queue: BTreeMap<Ticks, Vec<(DroneEventKind, FlightInfo)>>` | `drone/mod.rs` (`SegmentDroneState`) |
+| Active Flight Registry (universe, render-only, Phase 1.6) | `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` | `world/orchestrator.rs` (`Universe`) |
 | Storage | `StorageId` | `logistics/storage.rs` |
 
 **`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
