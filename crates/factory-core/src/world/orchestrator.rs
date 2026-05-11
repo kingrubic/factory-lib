@@ -58,7 +58,13 @@ use super::segment::Segment;
 /// `UniverseSnapshot::snapshot` so render-only state stays out of
 /// per-world `state_hash`. Re-populated organically as the next
 /// tick's [`FlightInfo`] broadcasts arrive after a resync.
-#[derive(Debug, Clone)]
+///
+/// Phase 2: rkyv derives so the universe-context resync payload can
+/// ship a projection of in-flight drones to a newly-connected client
+/// — see `UniverseContext::active_flights_projection` in
+/// `factory-protocol` and the per-world filter on
+/// `WorldSnapshotBundle::active_flights_touching_world`.
+#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub struct ActiveFlight {
     /// Original [`FlightInfo`] broadcast that opened this entry.
     /// Renderers read coordinates / item type / quantity from here;
@@ -84,7 +90,7 @@ pub struct ActiveFlight {
 /// * `DeliveryComplete` — owner removed mid-Returning; cargo was
 ///   already delivered. Renderer can collapse the trail at the
 ///   destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
 pub enum FlightStatus {
     /// Flight is proceeding per the original `FlightInfo` schedule.
     Active,
@@ -3053,6 +3059,164 @@ impl Universe {
         }
     }
 
+    /// Builds a [`UniverseContext`] capturing every universe-tier
+    /// field. The bare extractor: leaves
+    /// [`UniverseContext::assigned_worlds`](super::snapshot::UniverseContext::assigned_worlds)
+    /// empty (per-recipient subscription is server-state, not universe-
+    /// state) and fills
+    /// [`UniverseContext::active_flights_projection`](super::snapshot::UniverseContext::active_flights_projection)
+    /// with the full `Universe::active_flights` registry. Per-client
+    /// filtering happens at the server boundary in Phase 2B's
+    /// `build_universe_context_snapshot` wrapper.
+    ///
+    /// `research_accumulator` is intentionally not carried — see the
+    /// type-level rustdoc on [`UniverseContext`] for the eventually-
+    /// consistent rationale.
+    ///
+    /// [`UniverseContext`]: super::snapshot::UniverseContext
+    pub fn universe_context_snapshot(&self) -> super::snapshot::UniverseContext {
+        let worlds: Vec<(WorldId, WorldCoords)> = self
+            .worlds
+            .iter()
+            .map(|(id, world)| (id, world.coords))
+            .collect();
+
+        let drone_networks: Vec<(DroneNetworkId, DroneNetwork)> = self
+            .drone_networks
+            .iter()
+            .map(|(id, arc)| (id, arc.lock().unwrap().clone()))
+            .collect();
+
+        let active_flights_projection: Vec<ActiveFlight> =
+            self.active_flights.values().cloned().collect();
+
+        super::snapshot::UniverseContext {
+            current_tick: self.current_tick,
+            last_drone_apply_tick: self.current_tick,
+            stack_size_config: self.stack_size_config.clone(),
+            slot_limit_registry: self.slot_limit_registry.clone(),
+            transport_cost_registry: self.transport_cost_registry.clone(),
+            research_caps: self.research_caps.clone(),
+            research_blocked_bitmap: self.research_blocked_bitmap.clone(),
+            worlds,
+            next_segment: self.next_segment,
+            drone_networks,
+            drone_network_generations: self.drone_network_generations.clone(),
+            drone_apply_delay: self.drone_apply_delay,
+            pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
+            pending_drone_demand_expirations: self.pending_drone_demand_expirations.clone(),
+            assigned_worlds: Vec::new(),
+            active_flights_projection,
+        }
+    }
+
+    /// REPLACE-semantics apply for a [`UniverseContext`] (Phase 2A, codex
+    /// F10). Overwrites every universe-tier field — including the coords
+    /// of every world named in `ctx.worlds`, which differs from
+    /// [`Self::ensure_world`] (which preserves existing coords). Worlds
+    /// present locally but absent from `ctx.worlds` are *not* removed:
+    /// world removal is a Phase 3 deliverable (see
+    /// `.tmp/server-impl/phase-2-impl-notes.md` §"Out of scope").
+    ///
+    /// Re-applying the same context is idempotent: the resulting state
+    /// matches what was applied, byte-for-byte.
+    ///
+    /// `research_accumulator` is intentionally left untouched — see the
+    /// type-level rustdoc on [`UniverseContext`].
+    ///
+    /// Per-world simulation state (segments, power networks) is *not*
+    /// here; apply it via the per-world bundle path in Phase 2I.
+    /// `active_flights` is populated from
+    /// `ctx.active_flights_projection` so the render registry is
+    /// immediately useful post-resync (it would otherwise rebuild only
+    /// as the next tick's [`FlightInfo`] broadcasts arrive).
+    ///
+    /// `ctx.assigned_worlds` and `ctx.last_drone_apply_tick` are
+    /// **client-only** concerns: they don't map onto fields of
+    /// `Universe`, so this method does not touch them. The caller (the
+    /// client's `handle_universe_context_inner` in Phase 2B) reads them
+    /// off the context and applies them to its `SimState`.
+    ///
+    /// [`UniverseContext`]: super::snapshot::UniverseContext
+    pub fn apply_universe_context(&mut self, ctx: super::snapshot::UniverseContext) {
+        self.current_tick = ctx.current_tick;
+        self.stack_size_config = ctx.stack_size_config;
+        self.slot_limit_registry = ctx.slot_limit_registry;
+        self.transport_cost_registry = ctx.transport_cost_registry;
+        self.research_caps = ctx.research_caps;
+        self.research_blocked_bitmap = ctx.research_blocked_bitmap;
+        self.next_segment = ctx.next_segment;
+        // Phase 1.6 floor: never let `drone_apply_delay` slip below 1
+        // (matches `Self::from_snapshot_with_mode` and
+        // `Self::set_drone_apply_delay`).
+        self.drone_apply_delay = ctx.drone_apply_delay.max(1);
+        self.pending_demand_expired_applies = ctx.pending_demand_expired_applies;
+        self.pending_drone_demand_expirations = ctx.pending_drone_demand_expirations;
+
+        // Worlds: REPLACE coords for each world in ctx; create a new
+        // World with empty per-world state if it's missing locally. The
+        // segments + power-tier state arrive separately via
+        // `WorldSnapshotBundle` (Phase 2I); leaving them empty here is
+        // intentional.
+        for (world_id, coords) in ctx.worlds {
+            if let Some(world) = self.worlds.get_mut(world_id) {
+                world.coords = coords;
+            } else {
+                self.worlds
+                    .insert(world_id, World::new_with_coords(world_id, coords));
+            }
+        }
+
+        // Drone networks: byte-for-byte rehydrate (mirrors
+        // `from_snapshot_with_mode`). Rebuilds the `network_config_ids`
+        // cache from each network's `transport_cost_config_id()` rather
+        // than carrying it on the wire (see the field-level rustdoc on
+        // `UniverseContext::drone_networks` for the rationale).
+        self.drone_networks.clear();
+        self.network_config_ids.clear();
+        let mut drone_network_generations = ctx.drone_network_generations;
+        for (id, network) in ctx.drone_networks {
+            self.network_config_ids
+                .insert(id, network.transport_cost_config_id());
+            self.drone_networks
+                .insert(id, Arc::new(Mutex::new(network)));
+            grow_generations_to_fit(&mut drone_network_generations, id.idx());
+        }
+        self.drone_network_generations = drone_network_generations;
+
+        // `active_flights` is render-only. Replace the registry so the
+        // post-resync renderer has every flight the server believed
+        // was in flight at snapshot time. The cancellation apply path
+        // tolerates a missing entry (see `apply_demand_expired`), so a
+        // partial projection from a per-client filter is safe.
+        self.active_flights.clear();
+        for entry in ctx.active_flights_projection {
+            self.active_flights
+                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
+        }
+
+        // Re-route `segment_to_world` for any segment whose owning
+        // world disappeared. With REPLACE semantics on coords (not
+        // world removal) this is currently a no-op — worlds are never
+        // dropped here — but the cleanup keeps the contract honest if
+        // a future Phase-3 deletion lands.
+        self.segment_to_world
+            .retain(|_, world_id| self.worlds.contains_key(*world_id));
+    }
+
+    /// Public setter for [`Self::current_tick`]. Used by the client
+    /// `ResyncComplete` apply path (Phase 2J, codex C1) to
+    /// unconditionally advance the universe cursor to `T_snap` once
+    /// the per-world bundles have landed; before then, the wire path
+    /// goes through [`Self::apply_universe_context`] (which sets
+    /// `current_tick` to `ctx.current_tick`) and per-tick
+    /// `Universe::run` calls. Server-side simulation **must not** use
+    /// this — `Universe::run` is the only legitimate advancer of the
+    /// tick cursor.
+    pub fn set_current_tick(&mut self, tick: Ticks) {
+        self.current_tick = tick;
+    }
+
     /// Returns a 64-bit hash of the canonical universe state.
     ///
     /// MVP implementation: serializes a [`UniverseSnapshot`] via rkyv and
@@ -5482,5 +5646,242 @@ mod world_power_sidecar_tests {
         assert_eq!(core::mem::size_of::<ActivePowerBufferId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveGeneratorId>(), 4);
         assert_eq!(core::mem::size_of::<CyclicGeneratorId>(), 4);
+    }
+}
+
+#[cfg(test)]
+mod universe_context_tests {
+    //! Phase 2A — `UniverseContext` extraction / apply round trip.
+    //!
+    //! Universe-tier state lifts cleanly off the server-mode `Universe`,
+    //! ships through rkyv, and reapplies onto a fresh client-mode
+    //! `Universe` with no observable difference. World per-segment /
+    //! power state is *not* covered here — that's the per-world bundle's
+    //! job (Phase 2I).
+    use super::*;
+    use crate::world::snapshot::UniverseContext;
+    use factory_types::{ResearchTypeId, WorldCoords};
+
+    fn seeded_server_universe() -> Universe {
+        let mut universe = Universe::new();
+        let w0 = universe.add_world(WorldCoords::new(1, 2, 3));
+        let _w1 = universe.add_world(WorldCoords::new(-4, 5, 6));
+        // Touch enough universe-tier state to differentiate from a
+        // freshly constructed client universe.
+        universe.set_research_cap(ResearchTypeId(0), 1_000);
+        universe.set_research_cap(ResearchTypeId(2), 42);
+        universe.set_drone_apply_delay(3);
+        let _net = universe.add_drone_network();
+        // Stash a flight in the active_flights registry so the
+        // projection round-trip has something to carry. Build the
+        // FlightInfo directly (bypassing the scheduler) — this test
+        // exercises the wire shape, not the simulation.
+        use crate::drone::messages::{FlightDirection, FlightInfo};
+        use factory_types::{
+            FlightId, GlobalPosition, RequestId, StationId, StationRef, StationSlotId,
+            TransportMode,
+        };
+        let src = StationRef::new(SegmentId::new(0, 0), StationId(1));
+        let dst = StationRef::new(SegmentId::new(1, 0), StationId(2));
+        let flight = FlightInfo {
+            flight_id: FlightId(1),
+            request_id: RequestId::new(0, 0, 1),
+            network_id: DroneNetworkId(0),
+            src,
+            dst,
+            direction: FlightDirection::Push,
+            transport_mode: TransportMode::Local,
+            item_type: 7,
+            quantity: 2,
+            src_slot: StationSlotId(0),
+            dst_slot: StationSlotId(0),
+            src_pos: GlobalPosition::at_origin(0, 0),
+            dst_pos: GlobalPosition::at_origin(10, 0),
+            energy_cost: 5,
+            dispatch_tick: 0,
+            dst_arrival_tick: 4,
+            return_tick: 8,
+        };
+        universe.active_flights.insert(
+            (flight.network_id, flight.flight_id),
+            ActiveFlight {
+                flight,
+                status: FlightStatus::Active,
+            },
+        );
+        // Force-advance the cursor to a non-zero tick so
+        // `last_drone_apply_tick` and `current_tick` come back equal.
+        universe.set_current_tick(17);
+        let _ = w0;
+        universe
+    }
+
+    /// Server universe → context → fresh client universe; assert
+    /// universe-tier fields match. Per-world simulation state is
+    /// intentionally not covered (Phase 2I).
+    #[test]
+    fn universe_context_round_trip() {
+        let server = seeded_server_universe();
+        let ctx = server.universe_context_snapshot();
+
+        // rkyv round-trip the payload — this is what'll happen over
+        // the wire in Phase 2B.
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ctx).unwrap();
+        let rt: UniverseContext =
+            rkyv::from_bytes::<UniverseContext, rkyv::rancor::Error>(&bytes).unwrap();
+
+        let mut client = Universe::new_client();
+        client.apply_universe_context(rt);
+
+        assert_eq!(client.current_tick, server.current_tick);
+        assert_eq!(
+            client.research_caps.get(ResearchTypeId(0)),
+            Some(&1_000),
+            "research caps must survive round-trip",
+        );
+        assert_eq!(client.research_caps.get(ResearchTypeId(2)), Some(&42));
+        assert_eq!(client.research_caps.get(ResearchTypeId(1)), None);
+        assert_eq!(client.drone_apply_delay, server.drone_apply_delay);
+        assert_eq!(client.next_segment, server.next_segment);
+        assert_eq!(
+            client.drone_networks.len(),
+            server.drone_networks.len(),
+            "drone networks rehydrate byte-for-byte",
+        );
+        assert_eq!(
+            client.network_config_ids.len(),
+            server.network_config_ids.len(),
+            "network_config_ids cache rebuilds from drone_networks on apply",
+        );
+        assert_eq!(
+            client.worlds.len(),
+            server.worlds.len(),
+            "world metadata round-trips",
+        );
+        for (id, server_world) in server.worlds.iter() {
+            let client_world = client.worlds.get(id).expect("world present after apply");
+            assert_eq!(
+                client_world.coords, server_world.coords,
+                "coords for world {:?} survive round-trip",
+                id,
+            );
+        }
+        assert_eq!(
+            client.active_flights.len(),
+            1,
+            "active_flights_projection rehydrates the render registry",
+        );
+        assert_eq!(
+            client.research_blocked_bitmap.count_ones(),
+            server.research_blocked_bitmap.count_ones(),
+        );
+    }
+
+    /// Re-applying the same context produces no observable change in
+    /// universe-tier fields (idempotence — codex F10).
+    #[test]
+    fn universe_context_idempotent_double_apply() {
+        let server = seeded_server_universe();
+        let ctx = server.universe_context_snapshot();
+
+        let mut client = Universe::new_client();
+        client.apply_universe_context(ctx.clone());
+        let tick_after_first = client.current_tick;
+        let networks_after_first = client.drone_networks.len();
+        let flights_after_first = client.active_flights.len();
+
+        client.apply_universe_context(ctx);
+        assert_eq!(client.current_tick, tick_after_first);
+        assert_eq!(client.drone_networks.len(), networks_after_first);
+        assert_eq!(client.active_flights.len(), flights_after_first);
+    }
+
+    /// REPLACE semantics: applying a context that names an existing
+    /// world with different coords overwrites the local coords. This
+    /// is the contract that differentiates `apply_universe_context`
+    /// from `ensure_world` (which preserves existing coords).
+    #[test]
+    fn universe_context_apply_replaces_world_coords() {
+        let mut client = Universe::new_client();
+        let w = client.add_world(WorldCoords::new(0, 0, 0));
+
+        let mut ctx = client.universe_context_snapshot();
+        // Mutate the world entry in the context to a different coord.
+        let coords_in = WorldCoords::new(99, -42, 7);
+        for entry in ctx.worlds.iter_mut() {
+            if entry.0 == w {
+                entry.1 = coords_in;
+            }
+        }
+
+        client.apply_universe_context(ctx);
+        assert_eq!(
+            client.worlds.get(w).unwrap().coords,
+            coords_in,
+            "apply must overwrite world coords (REPLACE, not ensure)",
+        );
+    }
+
+    /// Worlds present in the context but missing locally are minted
+    /// with empty per-world state. The per-world simulation slice
+    /// (segments, power networks) arrives later via
+    /// `WorldSnapshotBundle` in Phase 2I; the placeholder world is
+    /// just the metadata bucket.
+    #[test]
+    fn universe_context_apply_creates_missing_world() {
+        let server = seeded_server_universe();
+        let ctx = server.universe_context_snapshot();
+
+        let mut client = Universe::new_client();
+        assert_eq!(client.worlds.len(), 0);
+        client.apply_universe_context(ctx);
+        assert_eq!(client.worlds.len(), server.worlds.len());
+        for (id, server_world) in server.worlds.iter() {
+            assert_eq!(client.worlds.get(id).unwrap().coords, server_world.coords,);
+        }
+    }
+
+    /// `set_current_tick` advances the universe cursor unconditionally.
+    /// Used by the client `ResyncComplete` apply path (Phase 2J) once
+    /// the per-world bundles have landed.
+    #[test]
+    fn set_current_tick_advances_cursor() {
+        let mut client = Universe::new_client();
+        assert_eq!(client.current_tick, 0);
+        client.set_current_tick(123);
+        assert_eq!(client.current_tick, 123);
+    }
+
+    /// The bare extractor leaves `assigned_worlds` empty — that field
+    /// is filled per-recipient by Phase 2B's server-side wrapper.
+    #[test]
+    fn bare_extractor_leaves_assigned_worlds_empty() {
+        let server = seeded_server_universe();
+        let ctx = server.universe_context_snapshot();
+        assert!(ctx.assigned_worlds.is_empty());
+    }
+
+    /// `last_drone_apply_tick` is stamped equal to `current_tick` at
+    /// extraction time. The receiving client uses it to reject older
+    /// buffered drone outputs as replays.
+    #[test]
+    fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
+        let server = seeded_server_universe();
+        let ctx = server.universe_context_snapshot();
+        assert_eq!(ctx.last_drone_apply_tick, server.current_tick);
+    }
+
+    /// `drone_apply_delay` floors at 1 on apply, mirroring the floor
+    /// in `Universe::set_drone_apply_delay` and the rehydrate path in
+    /// `from_snapshot_with_mode`.
+    #[test]
+    fn apply_universe_context_floors_drone_apply_delay() {
+        let server = seeded_server_universe();
+        let mut ctx = server.universe_context_snapshot();
+        ctx.drone_apply_delay = 0;
+
+        let mut client = Universe::new_client();
+        client.apply_universe_context(ctx);
+        assert_eq!(client.drone_apply_delay, 1, "floor must clamp to 1");
     }
 }

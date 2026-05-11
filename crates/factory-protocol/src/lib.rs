@@ -82,6 +82,14 @@ use mutation::{
 use power_topology::{AppliedWorldMutation, WorldMutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
+/// Universe-tier boot/replace payload. Re-exported from
+/// [`factory_core`] because the inherent extractor and applier methods
+/// live on [`factory_core::world::Universe`] — the type must reside in
+/// `factory-core` to break the would-be cycle with `factory-protocol`.
+/// Wire-format consumers should continue importing it from
+/// `factory_protocol` for uniform naming.
+pub use factory_core::world::UniverseContext;
+
 // =============================================================================
 // Per-handle terminal mappings (scope-typed)
 // =============================================================================
@@ -312,7 +320,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 9;
+pub const PROTOCOL_VERSION: u32 = 10;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

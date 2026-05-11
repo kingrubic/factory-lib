@@ -44,7 +44,9 @@ pub use power_wire_ops::{
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 pub use ref_validation::StaleRefError;
 pub use segment::Segment;
-pub use snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseSnapshot, WorldSnapshot};
+pub use snapshot::{
+    SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseContext, UniverseSnapshot, WorldSnapshot,
+};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     validate_compilation_eligibility,

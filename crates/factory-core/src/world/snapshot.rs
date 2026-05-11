@@ -76,6 +76,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
+use super::orchestrator::ActiveFlight;
 use super::power_api::{
     ActivePowerBufferArrays, CyclicGeneratorArrays, EnergyBufferArrays, PassiveConsumerArrays,
     PassiveGeneratorArrays,
@@ -201,6 +202,154 @@ pub struct UniverseSnapshot {
     /// persisted defensively so any mid-run station-removal cleanup
     /// state survives a snapshot taken inside a paused embedder.
     pub pending_drone_demand_expirations: Vec<DemandExpired>,
+}
+
+/// Universe-tier boot/replace payload (Phase 2).
+///
+/// Shipped at welcome (Phase 2B) and on full resync (Phase 2J); covers
+/// every piece of state that is universe-scoped rather than per-world.
+/// Idempotent under [`Universe::apply_universe_context`] — re-applying
+/// the same context produces no observable change.
+///
+/// `research_accumulator` is **not** carried: it is eventually-
+/// consistent advisory state (see `docs/claude/multiplayer.md`
+/// §"Design rule"), so partial-subscription clients cannot keep it in
+/// lockstep with the server. Embedder UI reads it via a separate
+/// channel.
+///
+/// Per-world simulation state (segments, power networks) rides
+/// [`WorldSnapshotBundle`](super::orchestrator::Universe) in Phase 2I;
+/// this payload only contains world *metadata*
+/// (`worlds: Vec<(WorldId, WorldCoords)>`) so a resync client can mint
+/// placeholder worlds before per-world bundles arrive.
+///
+/// # Phase 2A scope
+///
+/// Type + extractor + REPLACE applier only. The `assigned_worlds` and
+/// `active_flights_projection` fields are caller-supplied: per-recipient
+/// filtering happens at the server boundary in Phase 2B's
+/// `build_universe_context_snapshot`. The bare
+/// [`Universe::universe_context_snapshot`] extractor leaves
+/// `assigned_worlds` empty and includes every entry from
+/// `Universe::active_flights` in `active_flights_projection`. The
+/// universe-mutation lifecycle fields described in
+/// `.tmp/server-impl/phase-2-impl-notes.md`
+/// (`pending_universe_mutations`, `universe_handle_id_mappings`) land
+/// in Phase 2C alongside the [`UniverseMutationScheduled`] type — they
+/// are *not* present in this version of the struct.
+///
+/// # Crate location
+///
+/// Lives in `factory-core` (next to [`UniverseSnapshot`]) rather than
+/// `factory-protocol` because the inherent extractor and applier
+/// methods are on [`Universe`](super::orchestrator::Universe), and a
+/// `factory-core → factory-protocol` dependency would cycle.
+/// `factory-protocol` re-exports it so wire-format consumers can keep
+/// using `factory_protocol::UniverseContext`.
+///
+/// [`UniverseMutationScheduled`]: Self
+/// [`Universe::apply_universe_context`]: super::orchestrator::Universe::apply_universe_context
+/// [`Universe::universe_context_snapshot`]: super::orchestrator::Universe::universe_context_snapshot
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct UniverseContext {
+    /// Universe tick at snapshot time.
+    pub current_tick: Ticks,
+
+    /// Cursor for the client-side drone-output replay-rejection check
+    /// in `ServerTick::tick`. Stamped at extraction time equal to
+    /// [`Self::current_tick`]; the receiving client resets its
+    /// `last_drone_apply_tick` to this value so any older buffered
+    /// `ServerTick` is dropped as a replay. The server-side
+    /// `Universe` does not carry a `last_drone_apply_tick` field —
+    /// this is a wire convenience for the client's SimState.
+    pub last_drone_apply_tick: Ticks,
+
+    /// Global output stack-size config.
+    pub stack_size_config: StackSizeConfig,
+    /// Storage-tier slot-limit registry.
+    pub slot_limit_registry: SlotLimitConfigRegistry,
+    /// Drone-network transport-cost registry.
+    pub transport_cost_registry: TransportCostConfigRegistry,
+
+    /// Per-research-type caps. Empty entries mean "no cap configured".
+    pub research_caps: DenseMap<ResearchTypeId, u64>,
+    /// Blocked-research bitmap mirrored from `Universe`. Maintained
+    /// authoritatively on the server (Phase 2E moves the compute out
+    /// of `run_phase2` and routes it through the universe-mutation
+    /// lifecycle); clients trust the wire value.
+    pub research_blocked_bitmap: PackedBitmap,
+
+    /// World metadata — `(WorldId, WorldCoords)` pairs in insertion
+    /// order. Per-world simulation state is *not* here; it rides the
+    /// per-world `WorldSnapshotBundle` payload (Phase 2I).
+    pub worlds: Vec<(WorldId, WorldCoords)>,
+
+    /// Universe-wide segment-ID allocator cursor. Restored so that
+    /// post-resync segment creation continues without ID collision
+    /// against entries the client may not have observed yet.
+    pub next_segment: usize,
+
+    /// All drone networks, ID-paired and serialized byte-for-byte.
+    /// `network_config_ids` (the cached `DroneNetworkId →
+    /// TransportCostConfigId` map on `Universe`) is *not* carried —
+    /// [`Universe::apply_universe_context`] derives it from
+    /// [`DroneNetwork::transport_cost_config_id`] the same way
+    /// [`Universe::from_snapshot`] does, keeping the cache and
+    /// underlying networks impossible to disagree.
+    ///
+    /// [`Universe::apply_universe_context`]: super::orchestrator::Universe::apply_universe_context
+    /// [`Universe::from_snapshot`]: super::orchestrator::Universe::from_snapshot
+    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
+    /// Per-slot generation sidecar for `DroneNetworkId`, paired with
+    /// `drone_networks` (#83 Part B).
+    pub drone_network_generations: Vec<u16>,
+
+    /// Phase 1.6 wire-propagation budget for drone-flight events.
+    /// Re-applied so multi-client deployments that bumped the default
+    /// preserve it across resync. Mirrors the field on
+    /// [`UniverseSnapshot`].
+    pub drone_apply_delay: Ticks,
+    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// stamped `apply_at_tick`. Carried in full (no per-world filter)
+    /// — these are universe-scoped, and resync mid-window must
+    /// preserve future-tick entries so the lockstep contract on
+    /// cancellation drop-ticks is maintained.
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+    /// Phase 1.6 — mutation-driven cleanup buffer for `DemandExpired`
+    /// entries not yet merged into `NetworkOutputs.demand_expirations`.
+    pub pending_drone_demand_expirations: Vec<DemandExpired>,
+
+    /// Authoritative subscription set for the recipient client (codex
+    /// C9). The client overwrites its local mirror on apply, closing
+    /// the "subscribe ack arrives during AwaitingResync" race. Filled
+    /// per-recipient by Phase 2B's `build_universe_context_snapshot`;
+    /// left empty by the bare extractor on [`Universe`].
+    ///
+    /// [`Universe`]: super::orchestrator::Universe
+    pub assigned_worlds: Vec<WorldId>,
+
+    /// Render-only projection of in-flight drones (codex C3). Phase 2B
+    /// filters per-client to flights where `src.world` or `dst.world`
+    /// lies in the recipient's [`Self::assigned_worlds`]; the bare
+    /// extractor populates this with every entry from
+    /// `Universe::active_flights` (the parent registry is otherwise
+    /// never serialized — see its rustdoc).
+    pub active_flights_projection: Vec<ActiveFlight>,
+}
+
+impl fmt::Debug for UniverseContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("UniverseContext")
+            .field("current_tick", &self.current_tick)
+            .field("worlds", &self.worlds.len())
+            .field("drone_networks", &self.drone_networks.len())
+            .field("assigned_worlds", &self.assigned_worlds.len())
+            .field(
+                "active_flights_projection",
+                &self.active_flights_projection.len(),
+            )
+            .finish()
+    }
 }
 
 /// Save file magic bytes. ASCII "FLIBSAVE".
