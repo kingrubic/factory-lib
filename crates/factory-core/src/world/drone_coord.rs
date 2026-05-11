@@ -187,18 +187,14 @@ impl Universe {
 
     /// Syncs drone state at the barrier between phases.
     ///
-    /// Phase 1.6B: server's local segments are sourced exclusively
-    /// from [`FlightInfo`] (via the per-segment apply queue) and
-    /// [`DemandExpired`] (via the universe-level apply queue). The
-    /// legacy `pickups` / `cargo` / `returns` / `dispatches` /
-    /// `demand_expirations` tuples in `outputs` continue to ride
-    /// the wire to clients still on the legacy drain path; they are
-    /// not pushed into the server's own segment queues to avoid
-    /// double-applying through both the new and legacy code paths.
-    ///
-    /// Phase 1.6E will delete the legacy fields entirely once
-    /// client-side ingest has migrated to the new path (1.6C) and
-    /// the gate-test coverage (1.6D) has landed.
+    /// Server's local segments are sourced exclusively from
+    /// [`FlightInfo`] (via the per-segment apply queue) and
+    /// [`DemandExpired`] (via the universe-level apply queue). Both
+    /// kinds also ride the wire to clients via the per-flight
+    /// broadcast filter; the client's `apply_drone_outputs` reaches
+    /// the same `Universe::enqueue_flight_events` /
+    /// `Universe::queue_demand_expired_apply` entry-points so server
+    /// and client apply on the same tick.
     ///
     /// Borrows `outputs` so the caller can keep ownership for
     /// downstream per-client wire fan-out — every payload field is
@@ -216,12 +212,10 @@ impl Universe {
 
         // Cancellation routing on the server's own segments: queue
         // each [`DemandExpired`] for application at its stamped
-        // `apply_at_tick`. The legacy push-into-incoming-queue path
-        // for cancellations is replaced by this universe-level
-        // apply queue; clients still drain the legacy queue until
-        // Phase 1.6C migrates them.
-        for &(demander_segment, expired) in &outputs.demand_expirations {
-            self.queue_demand_expired_apply(demander_segment, expired);
+        // `apply_at_tick`. The demander's segment is carried in
+        // `expired.demander_segment`.
+        for &expired in &outputs.demand_expirations {
+            self.queue_demand_expired_apply(expired);
         }
 
         // Capacity-broadcast bookkeeping (unchanged): pull

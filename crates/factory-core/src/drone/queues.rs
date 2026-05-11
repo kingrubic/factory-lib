@@ -266,8 +266,8 @@ mod tests {
             quantity: 5,
             min_batch: 1,
             tick: 0,
-            has_available_local_drone: false,
-            has_available_global_drone: false,
+            available_local_drones: 0,
+            available_global_drones: 0,
             available_energy: 0,
         }
     }

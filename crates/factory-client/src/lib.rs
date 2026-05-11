@@ -1316,15 +1316,17 @@ pub fn tick_sim_inner(
 /// phase's borrows so the concurrent wrapper can hold the sim mutex
 /// here and re-borrow for the post-sync phase without contention.
 ///
-/// Applies `drone_outputs` (per-tick segment-targeted drone messages
-/// from the server-authoritative scheduler) before `Universe::run`.
-/// Each surviving message is pushed into the destination segment's
-/// `incoming_*_write` queue via `Universe::ingest_drone_message`,
-/// mirroring the server-side `sync_drone_queues` push. The client's
-/// local `Universe` cannot produce these on its own — the scheduler is
-/// gated off in client-mirror mode (1.5B) and only the server runs it.
-/// See `docs/claude/drone-subsystem.md` §5a for the apply ordering
-/// contract.
+/// Applies `drone_outputs` (per-tick `FlightInfo` + `DemandExpired`
+/// payloads from the server-authoritative scheduler) before
+/// `Universe::run`. Each `FlightInfo` populates the touched segments'
+/// apply queues via `Universe::enqueue_flight_events`; each
+/// `DemandExpired` is queued via `Universe::queue_demand_expired_apply`
+/// keyed by `expired.apply_at_tick`. Both entry-points are shared with
+/// the server's local emit path, so server and client apply on the
+/// same tick. The client's local `Universe` cannot produce these on
+/// its own — the scheduler is gated off in client-mirror mode and
+/// only the server runs it. See `docs/claude/drone-subsystem.md`
+/// §"Phase 1.6 (Path B)" for the apply ordering contract.
 ///
 /// `server_tick` is `ServerTick.tick` and drives bundle-level replay
 /// rejection: if `server_tick <= sim_state.last_drone_apply_tick`, the
@@ -1343,17 +1345,19 @@ pub fn handle_tick_sim_phase_inner(
     tick_sim_inner(host, sim_state)
 }
 
-/// Bundle-level replay-rejection followed by per-kind dispatch into
-/// the destination segments' drone queues.
+/// Bundle-level replay-rejection followed by ingest into the
+/// universe's per-flight apply queue + per-cancellation queue.
 ///
 /// Drops the entire `outputs` bundle if `server_tick <=
 /// sim_state.last_drone_apply_tick` (the bundle has already been
-/// applied or is from before a snapshot). Otherwise iterates each
-/// per-kind Vec and pushes via the generic
-/// [`Universe::ingest_drone_message`]; per-segment routing ABA
-/// (tombstoned-then-reused index) is handled there via the generation
-/// field. The cursor advances even when the dispatched bundle is
-/// empty so a later stale ServerTick is still rejected.
+/// applied or is from before a snapshot). Otherwise routes each
+/// [`FlightInfo`] through [`Universe::enqueue_flight_events`] and
+/// each [`DemandExpired`] through
+/// [`Universe::queue_demand_expired_apply`] — the same entry-points
+/// the server uses locally, so server and client apply on the same
+/// `dispatch_tick` / `apply_at_tick`. The cursor advances even when
+/// the dispatched bundle is empty so a later stale ServerTick is
+/// still rejected.
 fn apply_drone_outputs(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
@@ -1371,20 +1375,20 @@ fn apply_drone_outputs(
 
     let universe = host.universe_mut();
 
-    // Ingest `FlightInfo` payloads through the same entry-point the
-    // server's local emit path uses. Each payload populates the
-    // touched segments' apply queues with their direction-aware
-    // Dispatch / Pickup / Delivery / Return events and upserts the
-    // universe's render-only `active_flights` registry.
+    // Ingest `FlightInfo` payloads. Each populates touched segments'
+    // apply queues with direction-aware Dispatch / Pickup / Delivery
+    // / Return events and upserts the render-only `active_flights`
+    // registry.
     for flight in outputs.flights {
         universe.enqueue_flight_events(&flight);
     }
 
-    // Route `DemandExpired` entries through the universe-level
-    // apply queue the server uses, so server and client apply at
-    // identical ticks (matched on `expired.apply_at_tick`).
-    for (demander_segment, expired) in outputs.demand_expirations {
-        universe.queue_demand_expired_apply(demander_segment, expired);
+    // Route `DemandExpired` entries through the universe-level apply
+    // queue the server uses, matched on `expired.apply_at_tick`.
+    // Both sides apply on the same tick — lockstep determinism for
+    // cancellations.
+    for expired in outputs.demand_expirations {
+        universe.queue_demand_expired_apply(expired);
     }
 }
 

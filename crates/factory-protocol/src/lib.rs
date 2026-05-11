@@ -121,9 +121,10 @@ pub enum AppliedMappings {
 /// Per-tick synchronization message from server to client.
 ///
 /// Contains data the client cannot compute locally:
-/// - Per-tick segment-targeted drone outputs (cargo, returns, dispatches,
-///   pickups, demand_expirations) — the server-authoritative drone
-///   subsystem's wire payload (`docs/claude/drone-subsystem.md` §5).
+/// - Per-tick drone outputs (broadcast-per-flight `FlightInfo` +
+///   broadcast-per-flight `DemandExpired`) — the server-authoritative
+///   drone subsystem's wire payload (`docs/claude/drone-subsystem.md`
+///   §"Phase 1.6 (Path B)").
 /// - Mutations scheduled and applied this tick.
 /// - Periodic universe-state checksum for desync detection.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
@@ -135,12 +136,14 @@ pub struct ServerTick {
     /// replay protection; no separate per-message sequence is needed
     /// (see `docs/claude/drone-subsystem.md` §6).
     pub tick: Ticks,
-    /// Per-tick segment-targeted drone outputs filtered to the client's
-    /// owned segments. Carries the five drone-network output kinds
-    /// (pickups, cargo, returns, dispatches, demand_expirations) as
-    /// `(SegmentId, payload)` tuples — the routing target sits next to
-    /// the payload and replay rejection runs at the bundle level via
-    /// [`Self::tick`]. See `docs/claude/drone-subsystem.md` §5.
+    /// Per-tick drone outputs filtered to the client's
+    /// `assigned_worlds`. Carries two kinds: `flights: Vec<FlightInfo>`
+    /// (broadcast per flight, derived per-segment locally) and
+    /// `demand_expirations: Vec<DemandExpired>` (cancellation /
+    /// conversion / age-out signals, broadcast per flight via both
+    /// endpoint worlds). Replay rejection runs at the bundle level via
+    /// [`Self::tick`]. See `docs/claude/drone-subsystem.md` §"Phase
+    /// 1.6 (Path B)".
     pub drone_outputs: DroneSegmentOutputs,
     /// Mutations that completed (were applied) at this tick.
     /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
@@ -164,43 +167,35 @@ pub struct ServerTick {
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 
-/// Per-tick segment-targeted drone outputs, filtered server-side per
-/// client to those whose owning world is in the recipient's
-/// `assigned_worlds`.
+/// Per-tick drone outputs, filtered server-side per client by
+/// `assigned_worlds`. Two broadcast-per-flight kinds, both routed via
+/// the same per-flight broadcast filter (`assigned_worlds` covers
+/// `flight.src.world` or `flight.dst.world`).
 ///
-/// Each Vec carries one of the five drone-network output kinds —
-/// every message that the server's local `sync_drone_queues` would
-/// push to a `Segment.drone_queues` reaches the client owning that
-/// segment via the matching field here.
+/// Server-local segments source per-segment effects from `flights` via
+/// `Universe::enqueue_flight_events`; clients consume through the same
+/// entry-point in `apply_drone_outputs`. Cancellations apply through
+/// `Universe::queue_demand_expired_apply` at `expired.apply_at_tick`,
+/// stamped by the server at emit time with `T_decide + drone_apply_delay`.
 ///
-/// Each entry is a `(SegmentId, payload)` tuple: the segment is the
-/// routing target, the payload is the drone-network message. Replay
-/// rejection runs at the bundle level via [`ServerTick::tick`] — see
-/// `docs/claude/drone-subsystem.md` §5 for the design contract and §8
-/// for the determinism invariant the filter must preserve.
-///
-/// Mutation-driven cleanup (e.g. station removal) emits through
-/// `demand_expirations` so the demander's `pending_requests`
-/// reservation is released by the same code path as the scheduler's
-/// age-based expirations — there is no separate cancellation channel
-/// (see §6).
+/// Replay rejection runs at the bundle level via [`ServerTick::tick`].
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
 pub struct DroneSegmentOutputs {
-    /// Phase 1.6 broadcast-per-flight payloads. One entry per
-    /// scheduled flight; delivered to every client whose
-    /// `assigned_worlds` covers either `flight.src.world` or
+    /// One entry per scheduled flight; delivered to every client
+    /// whose `assigned_worlds` covers either `flight.src.world` or
     /// `flight.dst.world`. Server-local segments source per-segment
-    /// effects from this list via
-    /// `Universe::enqueue_flight_events`; clients consume through
-    /// the same entry-point in `apply_drone_outputs`. The legacy
-    /// `CargoPickup` / `DispatchNotification` / `CargoDelivery` /
-    /// `DroneReturn` quartet was removed in Phase 1.6E (this commit).
+    /// effects from this list via `Universe::enqueue_flight_events`.
     pub flights: Vec<FlightInfo>,
-    /// Demand-expired notifications targeting originating-demander
-    /// segments. Sourced from the scheduler's age-based
-    /// `expire_old_demands` and from mutation-driven cleanup
-    /// (`DroneNetwork::cleanup_for_removed_station`).
-    pub demand_expirations: Vec<(SegmentId, DemandExpired)>,
+    /// Cancellation / conversion / age-out signals. Sourced from the
+    /// scheduler's `expire_old_demands` (AgedOut) and from
+    /// mutation-driven cleanup (`DroneNetwork::cleanup_for_removed_station`
+    /// — OwnerKilledOutbound / OwnerKilledReturning / Converted).
+    /// Broadcast per-flight: each entry reaches clients whose
+    /// `assigned_worlds` covers either endpoint world (resolved from
+    /// the server's `active_flights` registry), with AgedOut entries
+    /// falling back to `demander_segment.world`. Clients dedupe by
+    /// `(network_id, flight_id, disposition)`.
+    pub demand_expirations: Vec<DemandExpired>,
 }
 
 /// Welcome message sent after successful connection.
@@ -317,7 +312,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 8;
+pub const PROTOCOL_VERSION: u32 = 9;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

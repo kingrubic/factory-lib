@@ -264,11 +264,13 @@ pub struct SegmentDroneState {
     /// * the symmetric server-side ingest after the scheduler emits a
     ///   flight (server's own segments queue identically to clients).
     ///
-    /// Drained at the segment pre-phase by [`Segment::drain_drone_events_at`]
-    /// (TODO Phase 1.6B/C) and consumed by [`Self::process_drone_event`].
-    /// Cancellations apply through [`Self::drop_drone_events_for_flight`]
+    /// Drained at the segment pre-phase by
+    /// [`crate::world::Segment::drain_and_process_drone_events_at`]
+    /// and consumed by [`Self::process_drone_event`]. Cancellations
+    /// apply through [`Self::drop_drone_event_kinds_for_flight`]
     /// before the next pre-phase, with optional re-queue at
-    /// `new_return_tick` for [`FlightDisposition::Converted`].
+    /// `new_return_tick` for the
+    /// [`FlightDisposition::Converted`] disposition.
     ///
     /// **BTreeMap** for deterministic iteration order across server
     /// and client mirrors. Inner `Vec` order is retained — within a
@@ -365,32 +367,19 @@ impl SegmentDroneState {
         self.drone_apply_queue.remove(&tick).unwrap_or_default()
     }
 
-    /// Drops every queued event whose flight matches the given
-    /// `(network_id, flight_id)` composite key, regardless of
-    /// scheduled tick. Used by [`FlightDisposition::OwnerKilledOutbound`]
-    /// and by the pickup-and-delivery sweep that precedes a
-    /// [`FlightDisposition::Converted`] re-queue.
+    /// Drops queued events of the given kinds for `(network_id,
+    /// flight_id)`. Used by every cancellation disposition in
+    /// [`crate::world::Universe::apply_demand_expired`] — the kind
+    /// filter narrows to the events the disposition wants to sweep
+    /// (`OwnerKilledOutbound` passes all four kinds;
+    /// `OwnerKilledReturning` passes only `Return`; `Converted`
+    /// passes Pickup/Delivery/Return and re-queues a new Return at
+    /// `new_return_tick`).
     ///
     /// `FlightId` is network-local in this codebase (see
     /// [`crate::drone::flight::FlightArrays`]), so callers must pass
     /// `network_id` to disambiguate against the same `FlightId` used
     /// in a different network.
-    pub fn drop_drone_events_for_flight(
-        &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
-    ) {
-        for events in self.drone_apply_queue.values_mut() {
-            events.retain(|(_, f)| !(f.network_id == network_id && f.flight_id == flight_id));
-        }
-        self.drone_apply_queue.retain(|_, v| !v.is_empty());
-    }
-
-    /// Drops only queued events of the given kinds for `(network_id,
-    /// flight_id)`. Used by the [`FlightDisposition::Converted`]
-    /// apply path which needs to drop pending Pickup/Delivery while
-    /// preserving the flight identity for a re-queued Return at
-    /// `new_return_tick`.
     pub fn drop_drone_event_kinds_for_flight(
         &mut self,
         network_id: DroneNetworkId,
@@ -407,18 +396,21 @@ impl SegmentDroneState {
 
     /// Applies a single drone event against this segment's drone
     /// state. The caller is responsible for routing — events whose
-    /// target segment doesn't match `segment` are silently no-ops to
-    /// match the defensive routing pattern used by the legacy
-    /// `drain_incoming_*` siblings (replaced by this method in
-    /// Phase 1.6B/C).
+    /// target segment doesn't match `segment` are silently no-ops
+    /// (defensive guard against misrouted enqueues).
     ///
-    /// Mirrors the existing per-kind drains:
-    /// * `Dispatch` — `drain_incoming_dispatches` minus the
-    ///   feasibility re-check (server-authoritative),
-    /// * `Pickup` — `drain_incoming_pickups` plus immediate
-    ///   capacity rebroadcast,
-    /// * `Delivery` — `drain_incoming_cargo`,
-    /// * `Return` — `drain_drone_returns`.
+    /// Per-kind effects:
+    /// * `Dispatch` — decrement drone count + consume `flight.energy_cost`.
+    ///   Infallible because the scheduler reserves both at match
+    ///   time (`fulfill_demand` calls
+    ///   `supplier_cache.decrement_drone_availability` /
+    ///   `decrement_energy_reserve` for PUSH; per-pass demander
+    ///   budget tracks PULL).
+    /// * `Pickup` — decrement supplier slot + immediate capacity
+    ///   rebroadcast to keep the cache fresh.
+    /// * `Delivery` — increment demander slot + clear matching
+    ///   `pending_request` reservation + wake station.
+    /// * `Return` — increment drone count at `flight.src` + wake.
     pub fn process_drone_event(
         &mut self,
         segment: SegmentId,
@@ -594,13 +586,16 @@ impl SegmentDroneState {
 
     /// Generates demand requests for all demanding stations.
     ///
-    /// This does NOT dispatch drones - the network decides who dispatches
-    /// and notifies via DispatchNotification.
+    /// This does NOT dispatch drones — the network decides who
+    /// dispatches and emits a `FlightInfo` for matched demands;
+    /// per-segment effects derive from `FlightInfo` via the apply
+    /// queue.
     ///
     /// For each awake station with demand slots needing items:
-    /// 1. Collects demand information (item type, quantity, min_batch)
-    /// 2. Reports drone/energy availability (for PULL vs PUSH decision)
-    /// 3. Submits DemandRequest to network
+    /// 1. Collects demand information (item type, quantity, min_batch).
+    /// 2. Reports drone counts + energy (for PULL/PUSH decision and
+    ///    per-pass scheduler reservation).
+    /// 3. Submits DemandRequest to network.
     pub fn generate_demand_requests(
         &mut self,
         segment: SegmentId,
@@ -614,8 +609,9 @@ impl SegmentDroneState {
     ) {
         // Sweep stale pending requests to prevent reservation leaks. The
         // primary cancellation path is the network → segment `DemandExpired`
-        // route processed in `drain_incoming_demand_expirations`; that path
-        // fires at `NETWORK_DEMAND_EXPIRY_TICKS`, well before this safety-net
+        // route, applied via `Universe::apply_demand_expired` at
+        // `expired.apply_at_tick` — that path fires at
+        // `NETWORK_DEMAND_EXPIRY_TICKS`, well before this safety-net
         // threshold. If we land here it means the network either never
         // received the original `DemandRequest` or the `DemandExpired`
         // notification was dropped on the way back — both genuine
@@ -705,12 +701,14 @@ impl SegmentDroneState {
         let demander_coords = self.station_arrays.coordinates(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
 
-        // Check drone availability for both modes
-        let has_available_local_drone = self.station_arrays.available_drones(station_id) > 0;
-        let has_available_global_drone = self
+        // Drone availability for both modes. Counts (not flags) so the
+        // network's `schedule_pull_trips` can reserve drones across
+        // multiple matched demands from this demander in a single
+        // scheduling pass.
+        let available_local_drones = self.station_arrays.available_drones(station_id);
+        let available_global_drones = self
             .station_arrays
-            .available_drones_for_mode(station_id, TransportMode::Global)
-            > 0;
+            .available_drones_for_mode(station_id, TransportMode::Global);
         let available_energy = power_buffers.buffer_level(consumer_id);
 
         // Get demand slots needing items (with min_batch from slot config)
@@ -764,8 +762,8 @@ impl SegmentDroneState {
                     quantity: batch,
                     min_batch: info.min_batch_size,
                     tick,
-                    has_available_local_drone,
-                    has_available_global_drone,
+                    available_local_drones,
+                    available_global_drones,
                     available_energy,
                 };
 

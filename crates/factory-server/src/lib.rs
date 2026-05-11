@@ -2665,42 +2665,36 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 
 /// Per-tick pre-bucketed drone outputs keyed by owning [`WorldId`].
 /// Built once per tick from [`factory_core::world::NetworkOutputs`] so
-/// each `(SegmentId, payload)` tuple's owning world is resolved once
-/// (via [`Universe::world_for_segment`]) rather than N_clients times in
-/// the per-client SendTick fan-out. Orphaned segments (no owning world)
-/// are dropped at bucket time — fail-closed.
+/// the owning world for each entry is resolved once (via
+/// [`Universe::world_for_segment`] / [`Universe::flight`]) rather than
+/// N_clients times in the per-client SendTick fan-out. Both kinds are
+/// broadcast-per-flight: each is duplicated into both `src.world` and
+/// `dst.world` buckets when those differ, so the per-client filter can
+/// union over `assigned_worlds` without missing an endpoint-only
+/// subscription. Per-client flatten then dedupes by
+/// `(network_id, flight_id)` (for flights) and
+/// `(network_id, flight_id, disposition)` (for demand expirations) so a
+/// client subscribed to both endpoints sees each entry once. Orphaned
+/// flights (neither endpoint world resolves) are dropped at bucket
+/// time — fail-closed.
 struct BucketedDroneOutputs {
-    demand_expirations:
-        BTreeMap<WorldId, Vec<(SegmentId, factory_core::drone::messages::DemandExpired)>>,
-    /// Phase 1.6 per-world bucket of `FlightInfo` payloads. Each
-    /// entry is duplicated into both `src.world` and `dst.world`
-    /// buckets when those differ, so the per-client filter can union
-    /// over `assigned_worlds` without missing a flight whose only
-    /// matching endpoint is the dst side. Per-client flatten then
-    /// dedupes by `(network_id, flight_id)` so a client subscribed
-    /// to both endpoints sees each flight once.
+    /// Phase 1.6 broadcast-per-flight `DemandExpired` payloads. For
+    /// non-`AgedOut` dispositions we look up the flight in
+    /// `universe.active_flights` to derive both endpoint worlds. For
+    /// `AgedOut` (no flight) we fall back to `demander_segment`'s
+    /// world.
+    demand_expirations: BTreeMap<WorldId, Vec<factory_core::drone::messages::DemandExpired>>,
+    /// Phase 1.6 broadcast-per-flight `FlightInfo` payloads.
     flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>>,
 }
 
-/// Pre-buckets each of [`factory_core::world::NetworkOutputs`]'s five
-/// kinds by owning world. Run once per tick; consumed by
+/// Pre-buckets [`factory_core::world::NetworkOutputs`] by owning
+/// world. Run once per tick; consumed by
 /// [`filter_drone_outputs_for_client`] for every client.
 fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &factory_core::world::NetworkOutputs,
 ) -> BucketedDroneOutputs {
-    fn bucket<T: Copy>(
-        universe: &Universe,
-        src: &[(SegmentId, T)],
-    ) -> BTreeMap<WorldId, Vec<(SegmentId, T)>> {
-        let mut out: BTreeMap<WorldId, Vec<(SegmentId, T)>> = BTreeMap::new();
-        for &(seg, payload) in src {
-            if let Some(w) = universe.world_for_segment(seg) {
-                out.entry(w).or_default().push((seg, payload));
-            }
-        }
-        out
-    }
     let mut flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>> =
         BTreeMap::new();
     for flight in &network_outputs.flights {
@@ -2715,16 +2709,49 @@ fn bucket_drone_outputs_by_world(
             flights.entry(w).or_default().push(*flight);
         }
     }
+
+    let mut demand_expirations: BTreeMap<
+        WorldId,
+        Vec<factory_core::drone::messages::DemandExpired>,
+    > = BTreeMap::new();
+    for expired in &network_outputs.demand_expirations {
+        // Try the active-flight registry first to fan out to both
+        // endpoint worlds. For AgedOut (FlightId::NONE) and for
+        // post-snapshot mirrors that already cleaned up locally,
+        // fall back to the demander_segment's world.
+        let routed_via_flight = if expired.flight_id.is_none() {
+            false
+        } else if let Some(active) = universe.flight(expired.network_id, expired.flight_id) {
+            let src_world = universe.world_for_segment(active.flight.src.segment);
+            let dst_world = universe.world_for_segment(active.flight.dst.segment);
+            if let Some(w) = src_world {
+                demand_expirations.entry(w).or_default().push(*expired);
+            }
+            if let Some(w) = dst_world
+                && Some(w) != src_world
+            {
+                demand_expirations.entry(w).or_default().push(*expired);
+            }
+            src_world.is_some() || dst_world.is_some()
+        } else {
+            false
+        };
+        if !routed_via_flight && let Some(w) = universe.world_for_segment(expired.demander_segment)
+        {
+            demand_expirations.entry(w).or_default().push(*expired);
+        }
+    }
+
     BucketedDroneOutputs {
-        demand_expirations: bucket(universe, &network_outputs.demand_expirations),
+        demand_expirations,
         flights,
     }
 }
 
 /// Builds a per-client [`DroneSegmentOutputs`] by flattening the
-/// per-world buckets for each of the client's `assigned_worlds`. Mirrors
-/// the per-segment ownership invariant — each segment has exactly one
-/// owning world, so no tuple appears in more than one bucket.
+/// per-world buckets for each of the client's `assigned_worlds`.
+/// Dedupes per-flight broadcasts so a client subscribed to both src
+/// and dst worlds sees each payload exactly once.
 fn filter_drone_outputs_for_client(
     buckets: &BucketedDroneOutputs,
     assigned_worlds: &[WorldId],
@@ -2732,41 +2759,49 @@ fn filter_drone_outputs_for_client(
     if assigned_worlds.is_empty() {
         return DroneSegmentOutputs::default();
     }
-    fn flatten<T: Copy>(
-        buckets: &BTreeMap<WorldId, Vec<(SegmentId, T)>>,
-        worlds: &[WorldId],
-    ) -> Vec<(SegmentId, T)> {
-        let mut out = Vec::new();
-        for w in worlds {
-            if let Some(b) = buckets.get(w) {
-                out.extend_from_slice(b);
-            }
-        }
-        out
-    }
-    // Phase 1.6 — flatten per-world `flights` buckets and dedupe
-    // by `(network_id, flight_id)` so a flight whose src and dst
-    // worlds are both in the client's `assigned_worlds` is delivered
-    // exactly once. Order across the union of buckets is stable
-    // because BTreeMap iterates in WorldId order and we walk
+    // Flatten per-world `flights` buckets and dedupe by
+    // `(network_id, flight_id)` so a flight whose src and dst worlds
+    // are both in the client's `assigned_worlds` is delivered exactly
+    // once. Order across the union of buckets is stable because
+    // BTreeMap iterates in WorldId order and we walk
     // `assigned_worlds` in caller-supplied order.
     let mut flights: Vec<factory_core::drone::messages::FlightInfo> = Vec::new();
-    let mut seen: std::collections::BTreeSet<(
+    let mut seen_flights: std::collections::BTreeSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
     )> = std::collections::BTreeSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.flights.get(w) {
             for flight in b {
-                if seen.insert((flight.network_id, flight.flight_id)) {
+                if seen_flights.insert((flight.network_id, flight.flight_id)) {
                     flights.push(*flight);
+                }
+            }
+        }
+    }
+    // Same broadcast/dedup pattern for DemandExpired. Dedupe key
+    // includes disposition because a single flight could legally
+    // produce different DemandExpired events at different ticks
+    // (extremely rare in practice but cheap to dedup).
+    let mut demand_expirations: Vec<factory_core::drone::messages::DemandExpired> = Vec::new();
+    let mut seen_expirations: std::collections::HashSet<(
+        factory_types::DroneNetworkId,
+        factory_types::FlightId,
+        factory_core::drone::messages::FlightDisposition,
+    )> = std::collections::HashSet::new();
+    for w in assigned_worlds {
+        if let Some(b) = buckets.demand_expirations.get(w) {
+            for expired in b {
+                let key = (expired.network_id, expired.flight_id, expired.disposition);
+                if seen_expirations.insert(key) {
+                    demand_expirations.push(*expired);
                 }
             }
         }
     }
     DroneSegmentOutputs {
         flights,
-        demand_expirations: flatten(&buckets.demand_expirations, assigned_worlds),
+        demand_expirations,
     }
 }
 

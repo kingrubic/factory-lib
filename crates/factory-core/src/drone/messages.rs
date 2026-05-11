@@ -4,8 +4,8 @@
 //! by decoupling communication through MPMC queues.
 
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, RequestId, StationRef,
-    StationSlotId, Ticks, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, RequestId, SegmentId,
+    StationRef, StationSlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -24,12 +24,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// In both modes the **owner** is `src` and the drone returns to `src`
 /// after the round trip — `Push` vs `Pull` selects which endpoint is
 /// the dispatcher and where cargo is picked up vs delivered.
-#[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Archive, RkyvDeserialize, RkyvSerialize,
-)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum FlightDirection {
     /// Supplier-dispatched, cargo src → dst.
-    #[default]
     Push,
     /// Demander-dispatched, cargo dst → src.
     Pull,
@@ -48,12 +45,17 @@ pub enum FlightDirection {
 /// Disposition matrix (from `docs/claude/drone-subsystem.md` §"Phase
 /// 1.6 (Path B)"):
 ///
-/// | Variant | When emitted | `new_return_tick` | Apply effects |
-/// |---|---|---|---|
-/// | `OwnerKilledOutbound` | Owner=src removed during Outbound | `None` | Drop all queued events for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
-/// | `OwnerKilledReturning` | Owner=src removed during Returning | `None` | Drop queued Return event for `flight_id`; mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
-/// | `Converted` | Other endpoint removed during Outbound | `Some(new_tick)` | Drop queued Pickup/Delivery for `flight_id`; clear demander `pending_request`; re-queue Return at `new_tick`; mark `active_flights` ConvertedReturning |
-/// | `AgedOut` | `pending_demands` aged past expiry without being scheduled | `None` | Clear demander `pending_request`; no flight ever existed |
+/// | Variant | When emitted | Apply effects |
+/// |---|---|---|
+/// | `OwnerKilledOutbound` | Owner=src removed during Outbound | Drop all queued events for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
+/// | `OwnerKilledReturning` | Owner=src removed during Returning | Drop queued Return event for `flight_id`; mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
+/// | `Converted { new_return_tick }` | Other endpoint removed during Outbound | Drop queued Pickup/Delivery for `flight_id`; clear demander `pending_request`; re-queue Return at `new_return_tick`; mark `active_flights` ConvertedReturning |
+/// | `AgedOut` | `pending_demands` aged past expiry without being scheduled | Clear demander `pending_request`; no flight ever existed |
+///
+/// `Converted` carries `new_return_tick` as a payload field so the
+/// invariant "Converted requires a re-queue tick" is enforced by the
+/// type system — it's impossible to construct a `Converted` without
+/// the tick. Other variants are unit-only.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum FlightDisposition {
     /// Owner=src station removed while flight was Outbound. Cargo lost,
@@ -65,7 +67,10 @@ pub enum FlightDisposition {
     /// Non-owner endpoint removed mid-Outbound. Flight converts to
     /// Returning and the drone goes home empty; demander reservation
     /// released and a new Return event re-queued at `new_return_tick`.
-    Converted,
+    Converted {
+        /// Tick at which the empty drone arrives home at the owner.
+        new_return_tick: Ticks,
+    },
     /// `pending_demands` aged past the network's expiry threshold
     /// without being matched. No flight was ever dispatched, so no
     /// flight-side cleanup is needed; `flight_id` is
@@ -211,7 +216,7 @@ pub struct CapacityUpdate {
 ///
 /// This does NOT imply drone dispatch - it's a declaration of need.
 /// The network decides who dispatches (demander for PULL, supplier for PUSH)
-/// and notifies the appropriate segment via `DispatchNotification`.
+/// and emits a `FlightInfo` for matched demands.
 ///
 /// Cost parameters (energy per distance) are per-network via
 /// `TransportCostConfig`, not per-station.
@@ -219,6 +224,13 @@ pub struct CapacityUpdate {
 /// Priority model:
 /// 1. PULL: If demander has available drones, demander dispatches
 /// 2. PUSH: If demander has no drones, push-enabled supplier dispatches
+///
+/// `available_local_drones` / `available_global_drones` carry the
+/// demander's actual drone count so the network's `schedule_pull_trips`
+/// can reserve drones across multiple matched demands from the same
+/// demander in a single scheduling pass — preventing the over-scheduling
+/// race that the pre-1.6 `DispatchFailure` recovery path used to clean
+/// up.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DemandRequest {
     /// Unique identifier for tracking this request.
@@ -239,10 +251,13 @@ pub struct DemandRequest {
     pub min_batch: u16,
     /// Tick when this request was submitted.
     pub tick: Ticks,
-    /// Whether demander has available local drones.
-    pub has_available_local_drone: bool,
-    /// Whether demander has available global drones.
-    pub has_available_global_drone: bool,
+    /// Number of local drones available at the demander at submit time.
+    /// Used by `schedule_pull_trips` to reserve drones per-pass and avoid
+    /// over-matching when the demander has multiple pending demands.
+    pub available_local_drones: u16,
+    /// Number of global drones available at the demander at submit time.
+    /// Mirrors `available_local_drones` for the global-drone channel.
+    pub available_global_drones: u16,
     /// Available energy in demander's power buffer.
     pub available_energy: CompactEnergy,
 }
@@ -253,8 +268,13 @@ pub struct DemandRequest {
 
 /// Segment reports it cannot execute a dispatch.
 ///
-/// Sent when a segment receives a `DispatchNotification` but cannot dispatch
-/// (no drone available or insufficient energy). Network will re-schedule.
+/// **Inert post-Phase-1.6.** The reservation-based scheduler (`fulfill_demand`)
+/// pre-decrements supplier drones+energy in the `SupplierCache` and tracks
+/// PULL-side demander drones in a per-pass map, so `process_drone_event::Dispatch`
+/// is infallible. No callsite emits `DispatchFailure` today; the type and the
+/// `DroneNetwork::handle_dispatch_failures` path are kept to preserve the IPC
+/// channel shape and ease re-introduction if a runtime recovery loop is ever
+/// needed.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DispatchFailure {
     /// The request that failed to dispatch.
@@ -275,35 +295,34 @@ pub enum DispatchFailureReason {
 }
 
 // =============================================================================
-// Demand Expired (Network → Demander Segment)
+// Demand Expired (Network → Demander Segment + flight endpoints)
 // =============================================================================
 
-/// Network informs a demander segment that a `DemandRequest` has been
-/// dropped from `pending_demands` without being scheduled.
+/// Network informs the segments touching a flight (or a never-dispatched
+/// demand) that the demand has been cancelled or converted.
 ///
-/// Emitted when a request has aged past the network's expiry threshold
-/// without any supplier being matched (typically: supplier slot empty,
-/// supplier offline, or item unavailable on the network). The originating
-/// segment uses this to drop its `pending_requests` entry and release the
-/// slot's incoming reservation so the station can re-issue when items can
-/// flow again.
+/// Post-Phase-1.6E this is a **broadcast-per-flight** payload: the
+/// server fans it out to every client whose `assigned_worlds` covers
+/// either `flight.src.world` or `flight.dst.world` (resolved from the
+/// universe's `active_flights` registry at bucketing time). For the
+/// pre-dispatch [`FlightDisposition::AgedOut`] case there is no flight
+/// to look up, so the routing falls back to `demander_segment.world`.
 ///
-/// This is the network → segment counterpart to the segment-side timeout
-/// sweep in `mod.rs`, and is the primary cancellation path. The segment's
-/// own timeout sweep (`DEMAND_REQUEST_TIMEOUT`) is a strictly later safety
-/// net for true pipeline message loss.
+/// Emitted in three situations:
+/// * `expire_old_demands` — a `pending_demand` aged past the network's
+///   threshold without being matched (disposition `AgedOut`).
+/// * `cleanup_for_removed_station` — owner removed during Outbound
+///   (`OwnerKilledOutbound`), owner removed during Returning
+///   (`OwnerKilledReturning`), or the other endpoint removed mid-Outbound
+///   (`Converted`).
 ///
-/// Unlike `CargoDelivery` / `CargoPickup` / `DroneReturn` /
-/// `DispatchNotification`, this message intentionally carries no
-/// `StationRef`: a `RequestId` is uniquely identifying on its own, and the
-/// orchestrator's `expire_old_demands` already buckets each entry by the
-/// originating `SegmentId` (read from `pending_demands[id].demander.segment`)
-/// before pushing to that segment's queue. Consequently
-/// `drain_incoming_demand_expirations` does not need the defensive
-/// "drop messages routed to the wrong segment" filter that its peers run.
+/// The segment-side timeout sweep (`DEMAND_REQUEST_TIMEOUT`) is a
+/// strictly later safety net for true pipeline message loss; this
+/// channel is the primary cancellation path.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DemandExpired {
-    /// The request that was dropped without dispatch.
+    /// The request that was dropped without dispatch (or whose flight
+    /// is being cancelled).
     pub request_id: RequestId,
     /// Drone network the request was submitted to.
     pub network_id: DroneNetworkId,
@@ -313,9 +332,14 @@ pub struct DemandExpired {
     /// can drop queued events keyed by `flight_id` without a
     /// per-disposition branch.
     pub flight_id: FlightId,
-    /// Which kind of cancellation this is. Drives the apply-time
-    /// branch (drop-all vs drop-pickup-only-and-requeue-return vs
-    /// pre-dispatch reservation release). See
+    /// The demander's segment. Always set so the apply path can
+    /// release the slot reservation without needing an
+    /// `active_flights` lookup (and so `AgedOut` — which has no flight
+    /// — has a routing address for the server's wire-emit filter).
+    pub demander_segment: SegmentId,
+    /// Which kind of cancellation this is. For `Converted`, carries
+    /// `new_return_tick` as a payload field — the invariant "Converted
+    /// requires a re-queue tick" is type-enforced. See
     /// [`FlightDisposition`].
     pub disposition: FlightDisposition,
     /// Tick at which the apply path runs. Server emits at
@@ -323,17 +347,12 @@ pub struct DemandExpired {
     /// receive and schedule before the per-segment pre-phase drains
     /// the event.
     pub apply_at_tick: Ticks,
-    /// New return tick for [`FlightDisposition::Converted`] — the
-    /// converted flight's drone goes home empty along the original
-    /// owner-→destination travel time, so the existing Return event
-    /// is re-queued at this tick. `None` for every other disposition.
-    pub new_return_tick: Option<Ticks>,
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{FlightId, SegmentId, StationId};
+    use factory_types::{FlightId, StationId};
 
     #[test]
     fn capacity_update_creation() {
@@ -399,7 +418,7 @@ mod tests {
     }
 
     /// Phase 1.6D — wire round-trip for the extended `DemandExpired`,
-    /// covering `Some(new_return_tick)` (Converted) and the
+    /// covering `Converted { new_return_tick }` and the
     /// `flight_id == NONE` AgedOut sentinel path.
     #[test]
     fn demand_expired_round_trip_converted_and_aged_out() {
@@ -407,9 +426,11 @@ mod tests {
             request_id: RequestId::from_segment(SegmentId::new(0, 0), 1),
             network_id: DroneNetworkId(0),
             flight_id: FlightId(42),
-            disposition: FlightDisposition::Converted,
+            demander_segment: SegmentId::new(1, 0),
+            disposition: FlightDisposition::Converted {
+                new_return_tick: 250,
+            },
             apply_at_tick: 200,
-            new_return_tick: Some(250),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&converted)
             .expect("DemandExpired rkyv serialization should succeed");
@@ -421,9 +442,9 @@ mod tests {
             request_id: RequestId::from_segment(SegmentId::new(0, 0), 2),
             network_id: DroneNetworkId(0),
             flight_id: FlightId::NONE,
+            demander_segment: SegmentId::new(0, 0),
             disposition: FlightDisposition::AgedOut,
             apply_at_tick: 300,
-            new_return_tick: None,
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&aged_out)
             .expect("DemandExpired (AgedOut) rkyv serialization should succeed");

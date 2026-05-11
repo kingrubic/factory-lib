@@ -270,12 +270,17 @@ Two wire kinds:
   (`GlobalPosition`), `energy_cost`, and three tick fields:
   `dispatch_tick`, `dst_arrival_tick`, `return_tick`. Defined in
   `factory_core::drone::messages`.
-- **`DemandExpired`** — extended with `flight_id` (or
-  `FlightId::NONE` for `AgedOut`), `disposition:
-  FlightDisposition`, `apply_at_tick`, and `new_return_tick:
-  Option<Ticks>` (only `Some` for `Converted`). Stays segment-routed
-  via the `Vec<(SegmentId, DemandExpired)>` wire field (so AgedOut
-  has a demander address without a flight-side lookup).
+- **`DemandExpired`** — broadcast-per-flight (same routing filter as
+  `FlightInfo`). Carries `flight_id` (or `FlightId::NONE` for
+  `AgedOut`), `network_id`, `demander_segment: SegmentId`,
+  `disposition: FlightDisposition`, and `apply_at_tick: Ticks`. The
+  Converted re-queue tick lives inside `FlightDisposition::Converted
+  { new_return_tick }` so the "Converted requires a tick" invariant
+  is type-enforced. Wire field on `DroneSegmentOutputs` is
+  `Vec<DemandExpired>` (no segment tuple); the server's bucketing
+  layer fans each entry out to both endpoint worlds via
+  `Universe::active_flights` lookup, with `AgedOut` falling back to
+  `demander_segment.world`.
 
 The previous `CargoPickup`, `DispatchNotification`, `CargoDelivery`,
 and `DroneReturn` wire kinds are removed entirely. Their effects are
@@ -398,16 +403,18 @@ events ahead of any state mutation.
 
 Disposition matrix (`Universe::apply_demand_expired`):
 
-- **`OwnerKilledOutbound`** (`new_return_tick: None`): drop all
-  queued events for `flight_id`; clear demander's `pending_request`;
-  mark `active_flights` Cancelled.
-- **`OwnerKilledReturning`** (`new_return_tick: None`): cargo
-  already delivered, no demander reservation to release. Drop
-  queued Return event; mark `active_flights` DeliveryComplete.
-- **`Converted`** (`new_return_tick: Some(new_tick)`): drop queued
-  Pickup/Delivery; clear demander's `pending_request`; re-queue
-  Return at `new_tick` on `src.segment`; mark `active_flights`
-  ConvertedReturning.
+- **`OwnerKilledOutbound`** (unit variant): drop all queued events
+  for `flight_id`; clear demander's `pending_request`; mark
+  `active_flights` Cancelled.
+- **`OwnerKilledReturning`** (unit variant): cargo already delivered,
+  no demander reservation to release. Drop queued Return event;
+  mark `active_flights` DeliveryComplete.
+- **`Converted { new_return_tick }`** (payload variant): drop queued
+  Pickup/Delivery/Return; clear demander's `pending_request`;
+  re-queue Return at `new_return_tick` on `src.segment`; mark
+  `active_flights` ConvertedReturning. The tick is part of the
+  enum variant so it's structurally impossible to construct a
+  Converted without it.
 - **`AgedOut`** (`flight_id == FlightId::NONE`): pre-dispatch demand
   expired without ever being matched. Clear demander's
   `pending_request` reservation; no flight to look up.

@@ -22,8 +22,8 @@ use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
 use crate::utils::DenseMap;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
-    Ticks, TransportCostConfigId,
+    CompactEnergy, DroneNetworkId, FlightId, RequestId, StationRef, StationSlotId, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -81,8 +81,11 @@ impl<'a> DroneNetAlloc<'a> {
     }
 }
 
-/// Batch of demand-expiration notifications to route to demander segments.
-pub type DemandExpiredBatch = Vec<(SegmentId, DemandExpired)>;
+/// Batch of demand-expiration notifications. Post-Phase-1.6, each
+/// `DemandExpired` carries its own `demander_segment`; the wire-emit
+/// phase fans these out to both endpoint worlds via the per-flight
+/// broadcast filter (see `factory-server::bucket_drone_outputs_by_world`).
+pub type DemandExpiredBatch = Vec<DemandExpired>;
 
 /// Batch of [`FlightInfo`] payloads emitted by the scheduler. One
 /// entry per scheduled flight — broadcast to every client whose
@@ -232,23 +235,21 @@ impl DroneNetwork {
     ///   `FlightArrays::cleanup_for_removed_station`.
     /// * `supplier_cache` entries where the supplier matches.
     ///
-    /// Returns `(SegmentId, DemandExpired)` entries that the orchestrator
-    /// pushes onto `NetworkOutputs.demand_expirations` so both the
-    /// server's local `sync_drone_queues` and each subscribed client
-    /// receive them. The demander's `drain_incoming_demand_expirations`
-    /// then clears the `pending_request` entry and releases the slot's
-    /// `reserved_incoming` reservation — the same code path used for
-    /// the scheduler's age-based expiries, just with cleanup as the
-    /// trigger source.
+    /// Returns a [`DemandExpired`] entry per affected flight. Each entry
+    /// carries its own `demander_segment` and is broadcast per-flight
+    /// at the wire-emit phase: clients whose `assigned_worlds` covers
+    /// either endpoint world receive a copy and apply through
+    /// `Universe::queue_demand_expired_apply`.
     ///
-    /// Narrow-routing matrix (per `docs/claude/drone-subsystem.md` §6):
+    /// Disposition matrix (per `docs/claude/drone-subsystem.md` §"Phase
+    /// 1.6 (Path B)"):
     ///
-    /// | Case | DemandExpired routed to |
+    /// | Case | Emitted disposition |
     /// |---|---|
-    /// | Pre-dispatch demand, demander==removed | (none — the segment-mutation pipeline already cleared the demander's `pending_requests` synchronously via `apply_removal`) |
-    /// | Owner-removed Outbound flight | demander.segment (cargo will not arrive; reservation must release) |
-    /// | Owner-removed Returning flight | (none — cargo already delivered, reservation already cleared) |
-    /// | Outbound flight converted (from/to removed) | demander.segment (cargo will not arrive; reservation must release) |
+    /// | Pre-dispatch demand, demander==removed | (none — the segment-mutation pipeline already cleared `pending_requests` synchronously via `apply_removal`) |
+    /// | Owner-removed Outbound flight | `OwnerKilledOutbound` |
+    /// | Owner-removed Returning flight | `OwnerKilledReturning` |
+    /// | Outbound flight converted (from/to removed) | `Converted { new_return_tick }` |
     ///
     /// `current_tick` is used to compute the new `arrival_tick` for
     /// converted flights (one full one-way travel back to the owner —
@@ -259,69 +260,54 @@ impl DroneNetwork {
         removed: StationRef,
         current_tick: Ticks,
         drone_apply_delay: Ticks,
-    ) -> Vec<(SegmentId, DemandExpired)> {
-        let mut demand_expirations: Vec<(SegmentId, DemandExpired)> = Vec::new();
+    ) -> Vec<DemandExpired> {
+        let mut demand_expirations: Vec<DemandExpired> = Vec::new();
 
         // 1. Drop pending demands the removed station originated. No
         //    DemandExpired emission — the segment-mutation pipeline
         //    has already cleared the demander's `pending_requests`
         //    synchronously (`apply_removal` retains by station_id),
         //    and no wire events for these requests can be in flight
-        //    (no DispatchNotification has been emitted yet — the
-        //    scheduler runs after this cleanup).
+        //    (the scheduler hasn't run to emit any FlightInfo yet).
         self.pending_demands
             .retain(|_, demand| demand.demander != removed);
 
         // 2. Walk in-flight drones, kill or convert per the contract,
-        //    and emit DemandExpired for the dispositions whose
-        //    demander reservations are still live. The flight layer
-        //    has already chosen kill-vs-convert; we only consume the
-        //    disposition here.
+        //    and emit DemandExpired for every disposition so
+        //    destination-only / source-only clients can update their
+        //    local `active_flights` registry and segment apply queues.
+        //    The flight layer has already chosen kill-vs-convert; we
+        //    only consume the disposition here.
         let flight_cleanup = self
             .flight_arrays
             .cleanup_for_removed_station(removed, current_tick);
-        // Phase 1.6: stamp apply_at_tick offset by drone_apply_delay
-        // so the universe-level apply queue drains the cancellation
-        // on a future segment pre-phase rather than the same tick
-        // the cleanup ran on.
+        // Stamp apply_at_tick offset by drone_apply_delay so the
+        // universe-level apply queue drains the cancellation on a
+        // future segment pre-phase rather than the same tick the
+        // cleanup ran on.
         let apply_tick = current_tick.wrapping_add(drone_apply_delay);
 
         for entry in &flight_cleanup {
             self.pending_dispatches.remove(&entry.request_id);
-            match entry.disposition {
-                FlightCleanupDisposition::OwnerKilledOutbound
-                | FlightCleanupDisposition::Converted => {
-                    let (disposition, new_return_tick) = match entry.disposition {
-                        FlightCleanupDisposition::OwnerKilledOutbound => {
-                            (FlightDisposition::OwnerKilledOutbound, None)
-                        }
-                        FlightCleanupDisposition::Converted => {
-                            (FlightDisposition::Converted, Some(entry.new_return_tick))
-                        }
-                        FlightCleanupDisposition::OwnerKilledReturning => unreachable!(),
-                    };
-                    demand_expirations.push((
-                        entry.demander_segment,
-                        DemandExpired {
-                            request_id: entry.request_id,
-                            network_id: entry.network_id,
-                            flight_id: entry.flight_id,
-                            disposition,
-                            apply_at_tick: apply_tick,
-                            new_return_tick,
-                        },
-                    ));
+            let disposition = match entry.disposition {
+                FlightCleanupDisposition::OwnerKilledOutbound => {
+                    FlightDisposition::OwnerKilledOutbound
                 }
-                // Cargo already delivered before owner removal; the
-                // demander's pending entry was cleared by the prior
-                // tick's drain_incoming_cargo. No reservation to
-                // release. Phase 1.6 will broaden this to emit
-                // DemandExpired with `OwnerKilledReturning` so
-                // destination-only clients can sweep their queued
-                // Return event — see docs/claude/drone-subsystem.md
-                // §"Phase 1.6 (Path B)" disposition matrix.
-                FlightCleanupDisposition::OwnerKilledReturning => {}
-            }
+                FlightCleanupDisposition::OwnerKilledReturning => {
+                    FlightDisposition::OwnerKilledReturning
+                }
+                FlightCleanupDisposition::Converted => FlightDisposition::Converted {
+                    new_return_tick: entry.new_return_tick,
+                },
+            };
+            demand_expirations.push(DemandExpired {
+                request_id: entry.request_id,
+                network_id: entry.network_id,
+                flight_id: entry.flight_id,
+                demander_segment: entry.demander_segment,
+                disposition,
+                apply_at_tick: apply_tick,
+            });
         }
 
         // 3. Defensive sweep: any pending_dispatches with the removed
@@ -397,17 +383,14 @@ impl DroneNetwork {
         let apply_tick = current.wrapping_add(drone_apply_delay);
         self.pending_demands.retain(|&request_id, request| {
             if current.wrapping_sub(request.tick) > expiry_ticks {
-                expired.push((
-                    request.demander.segment,
-                    DemandExpired {
-                        request_id,
-                        network_id: net,
-                        flight_id: FlightId::NONE,
-                        disposition: FlightDisposition::AgedOut,
-                        apply_at_tick: apply_tick,
-                        new_return_tick: None,
-                    },
-                ));
+                expired.push(DemandExpired {
+                    request_id,
+                    network_id: net,
+                    flight_id: FlightId::NONE,
+                    demander_segment: request.demander.segment,
+                    disposition: FlightDisposition::AgedOut,
+                    apply_at_tick: apply_tick,
+                });
                 false
             } else {
                 true
@@ -449,6 +432,14 @@ impl DroneNetwork {
     /// Considers both Local and Global transport modes. Local is preferred for
     /// same-global-position trips (lower energy cost). Global is required for cross-global-position
     /// trips or when no local drone is available.
+    ///
+    /// Per-pass demander reservation: `DemandRequest.available_*_drones`
+    /// and `available_energy` carry counts (not flags). We track a
+    /// per-demander running balance across the pass so the same
+    /// demander can't be matched against more drones / more energy
+    /// than it physically has. This replaces the legacy
+    /// `DispatchFailure` recovery path which used to clean up
+    /// over-scheduling after the fact.
     fn schedule_pull_trips(
         &mut self,
         cost_config: &TransportCostConfig,
@@ -456,6 +447,11 @@ impl DroneNetwork {
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
+        // Per-demander remaining (local_drones, global_drones, energy)
+        // for this scheduling pass. Initialized on first encounter from
+        // the demand request's reported counts; decremented at each
+        // match.
+        let mut demander_budget: BTreeMap<StationRef, (u16, u16, CompactEnergy)> = BTreeMap::new();
 
         // Collect candidate keys and sort by RequestId for deterministic processing order.
         // This is important because supplier_cache.decrement_capacity mutates state between
@@ -463,7 +459,7 @@ impl DroneNetwork {
         let mut candidates: Vec<_> = self
             .pending_demands
             .iter()
-            .filter(|(_, r)| r.has_available_local_drone || r.has_available_global_drone)
+            .filter(|(_, r)| r.available_local_drones > 0 || r.available_global_drones > 0)
             .map(|(key, _)| *key)
             .collect();
         candidates.sort_unstable();
@@ -484,16 +480,23 @@ impl DroneNetwork {
             let distance =
                 TransportDistance::between(&request.demander_coords, &capacity.coordinates);
 
-            let Some(transport_mode) = cost_config.determine_transport_mode(
-                distance,
-                request.has_available_local_drone,
-                request.has_available_global_drone,
+            // Read the demander's current per-pass budget.
+            let budget = demander_budget.entry(request.demander).or_insert((
+                request.available_local_drones,
+                request.available_global_drones,
                 request.available_energy,
-            ) else {
+            ));
+            let has_local = budget.0 > 0;
+            let has_global = budget.1 > 0;
+            let avail_energy = budget.2;
+
+            let Some(transport_mode) =
+                cost_config.determine_transport_mode(distance, has_local, has_global, avail_energy)
+            else {
                 continue;
             };
 
-            // PULL: demander dispatches and owns the drone
+            // PULL: demander dispatches and owns the drone.
             if let Some(request_id) = Self::fulfill_demand(
                 &mut self.flight_arrays,
                 &mut self.supplier_cache,
@@ -511,6 +514,17 @@ impl DroneNetwork {
                 &mut flights,
             ) {
                 fulfilled_keys.push(request_id);
+                // Decrement the demander's running budget by exactly
+                // what fulfill_demand booked.
+                let energy_cost = cost_config
+                    .cost_for_distance(distance)
+                    .round_trip()
+                    .energy_cost;
+                match transport_mode {
+                    TransportMode::Local => budget.0 = budget.0.saturating_sub(1),
+                    TransportMode::Global => budget.1 = budget.1.saturating_sub(1),
+                }
+                budget.2 = budget.2.saturating_sub(energy_cost);
             }
         }
 
@@ -545,7 +559,7 @@ impl DroneNetwork {
         let mut candidates: Vec<_> = self
             .pending_demands
             .iter()
-            .filter(|(_, r)| !r.has_available_local_drone && !r.has_available_global_drone)
+            .filter(|(_, r)| r.available_local_drones == 0 && r.available_global_drones == 0)
             .map(|(key, _)| *key)
             .collect();
         candidates.sort_unstable();
@@ -632,6 +646,12 @@ impl DroneNetwork {
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
         let energy_cost = trip_cost.energy_cost;
         let travel_ticks = trip_cost.travel_ticks / 2;
+        // `Ticks` is `u32` (~4.25 years at 32 TPS); wrap never fires in
+        // practice. `wrapping_*` matches the surrounding drone-module
+        // convention (cf. `set_tick`, `expire_old_demands` aging math)
+        // — wrap on add/sub for time-delta arithmetic. Keep these
+        // consistent so a future audit doesn't have to reason about
+        // mixed wrap/saturate semantics across the scheduler.
         let dispatch_tick = current_tick.wrapping_add(drone_apply_delay);
         let dst_arrival_tick = dispatch_tick.wrapping_add(travel_ticks);
         let return_tick = dispatch_tick.wrapping_add(travel_ticks.wrapping_mul(2));
@@ -706,6 +726,18 @@ impl DroneNetwork {
         });
 
         supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
+
+        // Phase 1.6 reservation: for PUSH (dispatcher_and_owner ==
+        // supplier_id) the supplier provides the drone and energy.
+        // Decrement the cache so subsequent matches in this pass —
+        // and the next pre-broadcast pass — can't over-commit the
+        // same supplier. For PULL the demander provides both; the
+        // caller (`schedule_pull_trips`) tracks per-pass demander
+        // budgets locally and does not touch the cache.
+        if dispatcher_and_owner == supplier_id {
+            supplier_cache.decrement_drone_availability(supplier_id, transport_mode);
+            supplier_cache.decrement_energy_reserve(supplier_id, energy_cost);
+        }
 
         Some(request.request_id)
     }

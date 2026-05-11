@@ -1483,11 +1483,11 @@ fn setup_supplier_demander() -> (
 /// stayed live until the 200-tick safety-net hit, panicking under
 /// `--features sanity-check`.
 ///
-/// Post-fix: cleanup emits `DemandExpired` to the demander.segment.
-/// `sync_drone_queues` pushes it into the demander's
-/// `incoming_demand_expirations` queue, and
-/// `drain_incoming_demand_expirations` clears the reservation
-/// before the safety-net threshold.
+/// Post-fix: cleanup emits a `DemandExpired` carrying the demander's
+/// segment. `sync_drone_queues` enqueues it into
+/// `pending_demand_expired_applies` keyed by `apply_at_tick`, and
+/// `apply_due_demand_expirations` clears the reservation before the
+/// safety-net threshold.
 #[test]
 fn supplier_removal_releases_demander_reservation_no_panic() {
     let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();
@@ -1559,17 +1559,17 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
 }
 
 /// C2 regression — owner-survives, mid-Outbound from-removed flights
-/// convert to Returning and the legitimate `DroneReturn` decrements
+/// convert to Returning and the legitimate Return event decrements
 /// the owner's `in_flight` counter. Pre-fix, a `RequestCancelled`
 /// envelope routed to the owner segment caused the client to drop
-/// the matching `DroneReturn`, leaking the in-flight count. With
-/// the cancellation channel removed, the return is processed
-/// normally on both server and client.
+/// the matching Return event, leaking the in-flight count. With
+/// the post-1.6 disposition matrix, `Converted` drops Pickup/
+/// Delivery/Return and re-queues a Return at `new_return_tick`; the
+/// re-queued Return decrements `in_flight_*_drones` on both sides.
 ///
 /// Server-only test (single Universe). The C2 bug was server-and-client
-/// divergence; with no cancellation set the return path is just
-/// "scheduler emits DroneReturn → drain_drone_returns runs", which
-/// decrements `in_flight_*_drones`.
+/// divergence; with the apply-at-tick discipline the re-queued Return
+/// fires identically on server and client.
 #[test]
 fn supplier_removal_drone_return_decrements_owner_in_flight() {
     let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();

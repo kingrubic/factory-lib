@@ -62,6 +62,7 @@
 
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
+use crate::drone::messages::DemandExpired;
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
@@ -178,6 +179,28 @@ pub struct UniverseSnapshot {
     /// lockstep with `drone_networks` and is consulted only at wire
     /// ingress via `Universe::validate_drone_network_ref` (#83 Part B).
     pub drone_network_generations: Vec<u16>,
+
+    /// Phase 1.6 wire-propagation budget for drone-flight events.
+    /// Persisted so multi-client deployments that configured a
+    /// non-default value preserve it across save/load and resync.
+    pub drone_apply_delay: Ticks,
+
+    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// stamped `apply_at_tick`. Persisted because the per-segment
+    /// drone-apply queue (which holds the events these cancellations
+    /// need to drop) IS serialized, and re-emitting the cancellation
+    /// inside the snapshot keeps the lockstep contract — both sides
+    /// drop the queued events at the same tick. Empty whenever the
+    /// snapshot is taken between ticks with no pending cancellations.
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+
+    /// Phase 1.6 — mutation-driven cleanup buffer for
+    /// [`DemandExpired`] entries that haven't yet been merged into
+    /// `NetworkOutputs.demand_expirations` (drained at the end of
+    /// every `run_phase2`). Typically empty between ticks, but
+    /// persisted defensively so any mid-run station-removal cleanup
+    /// state survives a snapshot taken inside a paused embedder.
+    pub pending_drone_demand_expirations: Vec<DemandExpired>,
 }
 
 /// Save file magic bytes. ASCII "FLIBSAVE".

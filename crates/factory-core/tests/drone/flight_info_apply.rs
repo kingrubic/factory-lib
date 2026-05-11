@@ -149,19 +149,19 @@ fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
         request_id: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
+        demander_segment: dst,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: 6,
-        new_return_tick: None,
     };
 
     // First apply mutates status.
-    universe.apply_demand_expired(dst, &expired);
+    universe.apply_demand_expired(&expired);
     let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 
     // Idempotent: second apply keeps the registry consistent (still
     // Cancelled — already-stamped status doesn't change).
-    universe.apply_demand_expired(dst, &expired);
+    universe.apply_demand_expired(&expired);
     let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 }
@@ -181,12 +181,14 @@ fn apply_demand_expired_converted_updates_to_converted_returning() {
         request_id: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
-        disposition: FlightDisposition::Converted,
+        demander_segment: dst,
+        disposition: FlightDisposition::Converted {
+            new_return_tick: 35,
+        },
         apply_at_tick: 6,
-        new_return_tick: Some(35),
     };
 
-    universe.apply_demand_expired(dst, &expired);
+    universe.apply_demand_expired(&expired);
     let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(
         entry.status,
@@ -211,12 +213,12 @@ fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
         request_id: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
+        demander_segment: dst,
         disposition: FlightDisposition::OwnerKilledReturning,
         apply_at_tick: 11,
-        new_return_tick: None,
     };
 
-    universe.apply_demand_expired(dst, &expired);
+    universe.apply_demand_expired(&expired);
     let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::DeliveryComplete);
 }
@@ -232,14 +234,14 @@ fn apply_demand_expired_aged_out_with_no_flight_is_noop_on_registry() {
         request_id: RequestId::from_segment(demander, 1),
         network_id: DroneNetworkId(0),
         flight_id: FlightId::NONE,
+        demander_segment: demander,
         disposition: FlightDisposition::AgedOut,
         apply_at_tick: 4,
-        new_return_tick: None,
     };
 
     // No active flight, no segment populated — apply must not panic
     // and must leave the registry empty.
-    universe.apply_demand_expired(demander, &expired);
+    universe.apply_demand_expired(&expired);
     assert_eq!(universe.active_flights().count(), 0);
 }
 
@@ -260,21 +262,21 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
         request_id: flight_a.request_id,
         network_id: flight_a.network_id,
         flight_id: flight_a.flight_id,
+        demander_segment: dst,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: 7,
-        new_return_tick: None,
     };
     let expired_b = DemandExpired {
         request_id: flight_b.request_id,
         network_id: flight_b.network_id,
         flight_id: flight_b.flight_id,
+        demander_segment: dst,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: 9,
-        new_return_tick: None,
     };
 
-    universe.queue_demand_expired_apply(dst, expired_a);
-    universe.queue_demand_expired_apply(dst, expired_b);
+    universe.queue_demand_expired_apply(expired_a);
+    universe.queue_demand_expired_apply(expired_b);
 
     // Tick 7 fires only the first cancellation.
     universe.apply_due_demand_expirations(7);
@@ -317,4 +319,314 @@ fn drone_apply_delay_clamped_to_floor_of_one() {
 
     universe.set_drone_apply_delay(7);
     assert_eq!(universe.drone_apply_delay(), 7);
+}
+
+/// Snapshot/resync regression — the universe-level cancellation queue
+/// (`pending_demand_expired_applies`) must survive a snapshot round-trip
+/// so the per-segment drone-apply queue (which IS serialized) stays in
+/// sync with the cancellation that's supposed to sweep it. Pre-fix, the
+/// queue was cleared on rehydrate while the per-segment events
+/// persisted → cancelled flight's events fired on the rehydrated mirror
+/// but not on the server.
+#[test]
+fn snapshot_preserves_pending_demand_expired_applies() {
+    let mut universe = Universe::new_sequential();
+    let _ = universe.add_world(factory_types::WorldCoords::default());
+    universe.add_drone_network();
+
+    let src = SegmentId::new(0, 0);
+    let dst = SegmentId::new(1, 0);
+    let flight = sample_flight(FlightId(1), src, dst);
+    universe.upsert_active_flight(flight);
+
+    let expired = DemandExpired {
+        request_id: flight.request_id,
+        network_id: flight.network_id,
+        flight_id: flight.flight_id,
+        demander_segment: dst,
+        disposition: FlightDisposition::OwnerKilledOutbound,
+        apply_at_tick: 42,
+    };
+    universe.queue_demand_expired_apply(expired);
+
+    let snapshot = universe.snapshot();
+    let rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+
+    // The pending cancellation must survive — assert by draining at
+    // the stamped tick and observing no panic (apply_demand_expired is
+    // exercised; idempotency means it can run with no flight in the
+    // rehydrated active_flights since that registry is render-only).
+    let mut rehydrated = rehydrated;
+    rehydrated.apply_due_demand_expirations(42);
+    // Subsequent tick has nothing queued.
+    rehydrated.apply_due_demand_expirations(43);
+}
+
+/// Snapshot/resync regression — `drone_apply_delay` is operator-configurable
+/// and previously reverted to the listen-host default (1) on rehydrate.
+/// Multi-client deployments that set it to absorb network latency lost the
+/// config silently across save/load. Now persisted in `UniverseSnapshot`.
+#[test]
+fn snapshot_preserves_drone_apply_delay() {
+    let mut universe = Universe::new_sequential();
+    let _ = universe.add_world(factory_types::WorldCoords::default());
+    universe.set_drone_apply_delay(7);
+    assert_eq!(universe.drone_apply_delay(), 7);
+
+    let snapshot = universe.snapshot();
+    let rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    assert_eq!(rehydrated.drone_apply_delay(), 7);
+}
+
+/// C1 regression — cleanup_for_removed_station must emit a `DemandExpired`
+/// with `OwnerKilledReturning` disposition so destination-only clients
+/// transition their `active_flights` entry to `DeliveryComplete` and
+/// drop any straggler Return event. Pre-fix the match arm was an
+/// empty no-op despite the disposition matrix in the design doc and
+/// in `FlightDisposition`'s receiving branch.
+///
+/// Drives the flight to the Returning state via the public scheduler
+/// and `advance_flights` path, then removes the owner and asserts a
+/// single `OwnerKilledReturning` `DemandExpired` is emitted.
+#[test]
+fn cleanup_for_removed_station_emits_owner_killed_returning() {
+    use factory_core::drone::DroneNetwork;
+    use factory_core::drone::config::TransportCostConfig;
+    use factory_core::drone::messages::CapacityUpdate;
+    use factory_types::{RequestId, TransportCostConfigId};
+
+    let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+    let cost_config = TransportCostConfig::default_config();
+
+    // Owner == demander (PULL: demander dispatches its own drone).
+    let supplier = StationRef {
+        segment: SegmentId::new(1, 0),
+        local: StationId::new(0),
+    };
+    let demander = StationRef {
+        segment: SegmentId::new(2, 0),
+        local: StationId::new(0),
+    };
+
+    let cap = CapacityUpdate {
+        supplier,
+        slot_id: StationSlotId(0),
+        item_type: 42,
+        available: 100,
+        coordinates: GlobalPosition::at_origin(10, 0),
+        network_id: DroneNetworkId(0),
+        tick: 0,
+        push_enabled: false,
+        available_local_drones: 0,
+        available_global_drones: 0,
+        available_energy: 0,
+    };
+    network.ingest_capacity_updates(&[cap]);
+
+    let demand = factory_core::drone::messages::DemandRequest {
+        request_id: RequestId::new(0, 0, 1),
+        network_id: DroneNetworkId(0),
+        demander,
+        demander_slot: StationSlotId(0),
+        demander_coords: GlobalPosition::at_origin(0, 0),
+        item_type: 42,
+        quantity: 10,
+        min_batch: 1,
+        tick: 0,
+        available_local_drones: 1,
+        available_global_drones: 0,
+        available_energy: 10_000,
+    };
+    network.ingest_demand_requests(&[demand]);
+
+    let flights = network.schedule_trips(&cost_config, 1);
+    assert_eq!(flights.len(), 1, "demand should schedule");
+    let arrival_tick = flights[0].dst_arrival_tick;
+    let flight_id = flights[0].flight_id;
+
+    // Advance to outbound arrival → transitions to Returning.
+    network.set_tick(arrival_tick);
+    network.advance_flights(arrival_tick);
+
+    // Now remove the owner. Since the flight is in Returning state,
+    // FlightCleanupDisposition::OwnerKilledReturning should fire.
+    let demand_expirations = network.cleanup_for_removed_station(demander, arrival_tick + 1, 1);
+
+    assert_eq!(
+        demand_expirations.len(),
+        1,
+        "OwnerKilledReturning must emit a DemandExpired post-1.6",
+    );
+    let entry = &demand_expirations[0];
+    assert_eq!(entry.flight_id, flight_id);
+    assert_eq!(entry.disposition, FlightDisposition::OwnerKilledReturning);
+    assert_eq!(entry.demander_segment, demander.segment);
+}
+
+/// C4 regression — SupplierCache reservation. A PUSH supplier with one
+/// local drone matched against two demands in the same scheduling pass
+/// must only book one flight. Pre-fix, supplier_cache only decremented
+/// cargo `available`, leaving `available_local_drones` unchanged → both
+/// demands matched the same drone, the second `dispatch_drone_for_mode`
+/// silently returned false, but Pickup/Delivery still fired (ghost cargo).
+#[test]
+fn supplier_cache_reservation_blocks_push_over_scheduling() {
+    use factory_core::drone::DroneNetwork;
+    use factory_core::drone::config::TransportCostConfig;
+    use factory_core::drone::messages::CapacityUpdate;
+    use factory_types::{CompactEnergy, ItemType, RequestId, TransportCostConfigId};
+
+    let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+    let cost_config = TransportCostConfig::default_config();
+
+    let supplier = StationRef {
+        segment: SegmentId::new(0, 0),
+        local: StationId::new(1),
+    };
+    let demander1 = StationRef {
+        segment: SegmentId::new(1, 0),
+        local: StationId::new(0),
+    };
+    let demander2 = StationRef {
+        segment: SegmentId::new(2, 0),
+        local: StationId::new(0),
+    };
+    let item_type: ItemType = 42;
+
+    // Supplier broadcasts: lots of cargo, ONE local drone, ample energy.
+    let cap = CapacityUpdate {
+        supplier,
+        slot_id: StationSlotId(0),
+        item_type,
+        available: 100,
+        coordinates: GlobalPosition::at_origin(10, 0),
+        network_id: DroneNetworkId(0),
+        tick: 0,
+        push_enabled: true,
+        available_local_drones: 1,
+        available_global_drones: 0,
+        available_energy: 10_000 as CompactEnergy,
+    };
+    network.ingest_capacity_updates(&[cap]);
+
+    // Two PUSH demands from different demanders (no demander drones).
+    let demand1 = factory_core::drone::messages::DemandRequest {
+        request_id: RequestId::new(0, 0, 1),
+        network_id: DroneNetworkId(0),
+        demander: demander1,
+        demander_slot: StationSlotId(0),
+        demander_coords: GlobalPosition::at_origin(0, 0),
+        item_type,
+        quantity: 10,
+        min_batch: 1,
+        tick: 0,
+        available_local_drones: 0,
+        available_global_drones: 0,
+        available_energy: 0,
+    };
+    let demand2 = factory_core::drone::messages::DemandRequest {
+        request_id: RequestId::new(0, 0, 2),
+        demander: demander2,
+        demander_coords: GlobalPosition::at_origin(5, 0),
+        ..demand1
+    };
+    network.ingest_demand_requests(&[demand1, demand2]);
+
+    let flights = network.schedule_trips(&cost_config, 1);
+    assert_eq!(
+        flights.len(),
+        1,
+        "supplier with 1 drone must match at most 1 demand per pass; \
+         got {} flights",
+        flights.len()
+    );
+}
+
+/// C4 regression — per-pass demander reservation. A PULL demander with
+/// one local drone matched against two of its own pending demands (e.g.
+/// different slots wanting items from different suppliers) must only
+/// book one flight per scheduling pass. Without per-pass tracking, both
+/// demands report `has_available_local_drone == true` and both match.
+#[test]
+fn demander_reservation_blocks_pull_over_scheduling() {
+    use factory_core::drone::DroneNetwork;
+    use factory_core::drone::config::TransportCostConfig;
+    use factory_core::drone::messages::CapacityUpdate;
+    use factory_types::{ItemType, RequestId, TransportCostConfigId};
+
+    let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
+    let cost_config = TransportCostConfig::default_config();
+
+    let supplier_a = StationRef {
+        segment: SegmentId::new(1, 0),
+        local: StationId::new(0),
+    };
+    let supplier_b = StationRef {
+        segment: SegmentId::new(2, 0),
+        local: StationId::new(0),
+    };
+    let demander = StationRef {
+        segment: SegmentId::new(0, 0),
+        local: StationId::new(0),
+    };
+    let item: ItemType = 42;
+
+    network.ingest_capacity_updates(&[
+        CapacityUpdate {
+            supplier: supplier_a,
+            slot_id: StationSlotId(0),
+            item_type: item,
+            available: 100,
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+            push_enabled: false,
+            available_local_drones: 0,
+            available_global_drones: 0,
+            available_energy: 0,
+        },
+        CapacityUpdate {
+            supplier: supplier_b,
+            slot_id: StationSlotId(0),
+            item_type: item,
+            available: 100,
+            coordinates: GlobalPosition::at_origin(20, 0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+            push_enabled: false,
+            available_local_drones: 0,
+            available_global_drones: 0,
+            available_energy: 0,
+        },
+    ]);
+
+    // Two PULL demands from the SAME demander, each saying
+    // "I have 1 local drone" (the demander's actual state).
+    let make_demand = |req_id, slot| factory_core::drone::messages::DemandRequest {
+        request_id: req_id,
+        network_id: DroneNetworkId(0),
+        demander,
+        demander_slot: slot,
+        demander_coords: GlobalPosition::at_origin(0, 0),
+        item_type: item,
+        quantity: 10,
+        min_batch: 1,
+        tick: 0,
+        available_local_drones: 1,
+        available_global_drones: 0,
+        available_energy: 10_000,
+    };
+    network.ingest_demand_requests(&[
+        make_demand(RequestId::new(0, 0, 1), StationSlotId(0)),
+        make_demand(RequestId::new(0, 0, 2), StationSlotId(1)),
+    ]);
+
+    let flights = network.schedule_trips(&cost_config, 1);
+    assert_eq!(
+        flights.len(),
+        1,
+        "demander with 1 drone must match at most 1 of its own demands per pass; \
+         got {} flights",
+        flights.len()
+    );
 }

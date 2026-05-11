@@ -467,12 +467,14 @@ pub struct Universe {
     /// [`Universe::run_drone_networks_with_pending`] — the drone
     /// scheduler is server-authoritative under the Phase 1.5 design
     /// (see `docs/claude/drone-subsystem.md` §2). Clients receive
-    /// per-tick segment-targeted drone outputs on the wire and apply
-    /// them through `Universe::ingest_*` siblings before
-    /// `Universe::run` is called; the scheduler being a no-op on the
-    /// client is what makes the wire-applied state and the
+    /// per-tick `FlightInfo` + `DemandExpired` payloads on the wire
+    /// and apply them through
+    /// [`Universe::enqueue_flight_events`] +
+    /// [`Universe::queue_demand_expired_apply`] before
+    /// `Universe::run` is called; the scheduler being a no-op on
+    /// the client is what makes the wire-applied state and the
     /// server-locally-emitted state byte-identical at the next sync
-    /// barrier (§5a).
+    /// barrier.
     ///
     /// See `Universe::run` for the call-time gating; the segment-side
     /// pre-phase, parallel ticks, segment post-phase (demand
@@ -498,7 +500,7 @@ pub struct Universe {
     /// state, and the segment-side `pending_requests` is also
     /// snapshotted, so resync converges without replaying these
     /// cleanup-driven expirations.
-    pending_drone_demand_expirations: Vec<(SegmentId, crate::drone::messages::DemandExpired)>,
+    pending_drone_demand_expirations: Vec<crate::drone::messages::DemandExpired>,
 
     /// Phase 1.6 wire-propagation budget for drone-flight events,
     /// in ticks. The scheduler stamps `dispatch_tick = T_decide +
@@ -525,19 +527,17 @@ pub struct Universe {
     /// drone events fire, so cancellations always sweep stale
     /// queued events ahead of would-be-stale state mutations.
     ///
-    /// Each entry pairs the demander's segment (carried so the
-    /// `pending_request` reservation can be released without a
-    /// flight-side lookup, including the [`FlightDisposition::AgedOut`]
-    /// case which has no flight) with the wire payload itself.
+    /// Each entry's `demander_segment` field is the segment whose
+    /// `pending_request` reservation gets released (always carried
+    /// so the [`FlightDisposition::AgedOut`] case — which has no
+    /// flight — has a target without a flight-registry lookup).
     ///
     /// On the server, populated by `sync_drone_queues` for every
     /// scheduler-emitted or mutation-driven cancellation. On the
-    /// client (Phase 1.6C), populated by the wire-ingest path.
-    /// Server-side replaces the legacy push-into-incoming-queue path
-    /// for owned segments — the wire still ships the same payload
-    /// to clients during the migration window.
-    pending_demand_expired_applies:
-        BTreeMap<Ticks, Vec<(SegmentId, crate::drone::messages::DemandExpired)>>,
+    /// client, populated by the wire-ingest path. Both sides apply
+    /// at the same `apply_at_tick` — this is the lockstep
+    /// determinism contract for cancellations.
+    pending_demand_expired_applies: BTreeMap<Ticks, Vec<crate::drone::messages::DemandExpired>>,
 
     /// Phase 1.6 render-only registry of currently active flights.
     ///
@@ -1685,30 +1685,33 @@ impl Universe {
             FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
         };
 
-        // Owner segment (src): Dispatch at dispatch_tick, Return at
-        // return_tick. Cargo events on src land via the supplier /
-        // demander branches below — those handle the collision case
-        // when src is also the supplier (Push) or demander (Pull).
-        if let Some(seg_arc) = self.segment_arc(flight.src.segment) {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            let drone_state = seg.drone_state_mut();
-            drone_state.queue_drone_event(flight.dispatch_tick, DroneEventKind::Dispatch, *flight);
-            drone_state.queue_drone_event(flight.return_tick, DroneEventKind::Return, *flight);
-        }
+        // Pre-aggregate per-segment events so each distinct segment
+        // takes its `Mutex<Segment>` exactly once. Order within a
+        // segment is preserved by the insertion order below. Common
+        // intra-segment flights (src == dst, or supplier == owner)
+        // collapse into a single lock acquisition.
+        let mut per_segment: BTreeMap<SegmentId, Vec<(Ticks, DroneEventKind)>> = BTreeMap::new();
+        per_segment.entry(flight.src.segment).or_default().extend([
+            (flight.dispatch_tick, DroneEventKind::Dispatch),
+            (flight.return_tick, DroneEventKind::Return),
+        ]);
+        per_segment
+            .entry(supplier_seg)
+            .or_default()
+            .push((flight.dispatch_tick, DroneEventKind::Pickup));
+        per_segment
+            .entry(demander_seg)
+            .or_default()
+            .push((delivery_tick, DroneEventKind::Delivery));
 
-        // Supplier side: Pickup at `dispatch_tick` (supply commitment).
-        if let Some(seg_arc) = self.segment_arc(supplier_seg) {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            let drone_state = seg.drone_state_mut();
-            drone_state.queue_drone_event(flight.dispatch_tick, DroneEventKind::Pickup, *flight);
-        }
-
-        // Demander side: Delivery when drone arrives at demander
-        // with cargo. Push: `dst_arrival_tick`. Pull: `return_tick`.
-        if let Some(seg_arc) = self.segment_arc(demander_seg) {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            let drone_state = seg.drone_state_mut();
-            drone_state.queue_drone_event(delivery_tick, DroneEventKind::Delivery, *flight);
+        for (seg_id, events) in per_segment {
+            if let Some(seg_arc) = self.segment_arc(seg_id) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                let drone_state = seg.drone_state_mut();
+                for (tick, kind) in events {
+                    drone_state.queue_drone_event(tick, kind, *flight);
+                }
+            }
         }
 
         // Render registry.
@@ -1716,20 +1719,13 @@ impl Universe {
     }
 
     /// Phase 1.6 — schedules a [`DemandExpired`] for application at
-    /// `expired.apply_at_tick`. The `demander_segment` is the
-    /// segment whose `pending_requests` reservation needs to be
-    /// released — for the [`FlightDisposition::AgedOut`] disposition
-    /// it's carried separately because there is no flight to
-    /// resolve src/dst from.
-    pub fn queue_demand_expired_apply(
-        &mut self,
-        demander_segment: SegmentId,
-        expired: DemandExpired,
-    ) {
+    /// `expired.apply_at_tick`. The demander's segment is carried
+    /// inside the payload (`expired.demander_segment`).
+    pub fn queue_demand_expired_apply(&mut self, expired: DemandExpired) {
         self.pending_demand_expired_applies
             .entry(expired.apply_at_tick)
             .or_default()
-            .push((demander_segment, expired));
+            .push(expired);
     }
 
     /// Phase 1.6 — drains and applies every queued [`DemandExpired`]
@@ -1741,20 +1737,21 @@ impl Universe {
             .pending_demand_expired_applies
             .remove(&current_tick)
             .unwrap_or_default();
-        for (demander_segment, expired) in due {
-            self.apply_demand_expired(demander_segment, &expired);
+        for expired in due {
+            self.apply_demand_expired(&expired);
         }
     }
 
     /// Phase 1.6 — single-event cancellation apply path. Idempotent
     /// against missing flight-registry entries (the receiver may
-    /// have already cleaned up locally).
-    pub fn apply_demand_expired(&mut self, demander_segment: SegmentId, expired: &DemandExpired) {
+    /// have already cleaned up locally; entries also disappear from
+    /// `active_flights` after a snapshot resync).
+    pub fn apply_demand_expired(&mut self, expired: &DemandExpired) {
         // 1. Clear demander pending_request reservation. Always run
         //    except for `OwnerKilledReturning` where cargo was
         //    already delivered before the kill.
         if expired.disposition != FlightDisposition::OwnerKilledReturning
-            && let Some(seg_arc) = self.segment_arc(demander_segment)
+            && let Some(seg_arc) = self.segment_arc(expired.demander_segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let drone_state = seg.drone_state_mut();
@@ -1780,16 +1777,27 @@ impl Universe {
             return;
         }
 
-        // 3. Look up the active flight to identify touched segments.
+        // 3. Determine which segments to sweep. Prefer the active-flight
+        //    registry's src/dst; fall back to demander_segment alone
+        //    when the registry was cleared (e.g. post-resync) so
+        //    `drop_drone_event_kinds_for_flight` still runs against
+        //    at least one endpoint.
         let flight_opt = self
             .active_flights
             .get(&(expired.network_id, expired.flight_id))
             .map(|af| af.flight);
+        let sweep_segments: Vec<SegmentId> = match flight_opt {
+            Some(f) if f.src.segment != f.dst.segment => vec![f.src.segment, f.dst.segment],
+            Some(f) => vec![f.src.segment],
+            None => vec![expired.demander_segment],
+        };
 
-        // 4. Drop queued events of the relevant kinds from each
-        //    touched segment. Disposition-specific kind lists per
-        //    `docs/claude/drone-subsystem.md` §"Phase 1.6 (Path B)"
-        //    disposition matrix.
+        // 4. Drop queued events of the relevant kinds. The kind filter
+        //    is the actual safety net — even without an active-flight
+        //    entry, walking the demander_segment's apply queue with
+        //    the right (network_id, flight_id, kinds) tuple is
+        //    correct (any spurious match would have to share all
+        //    three).
         let kinds_to_drop: &[DroneEventKind] = match expired.disposition {
             FlightDisposition::OwnerKilledOutbound => &[
                 DroneEventKind::Dispatch,
@@ -1798,45 +1806,49 @@ impl Universe {
                 DroneEventKind::Return,
             ],
             FlightDisposition::OwnerKilledReturning => &[DroneEventKind::Return],
-            FlightDisposition::Converted => &[
+            FlightDisposition::Converted { .. } => &[
                 DroneEventKind::Pickup,
                 DroneEventKind::Delivery,
                 DroneEventKind::Return,
             ],
             FlightDisposition::AgedOut => &[],
         };
-        if let Some(flight) = flight_opt {
-            for &seg_id in &[flight.src.segment, flight.dst.segment] {
-                if let Some(seg_arc) = self.segment_arc(seg_id) {
-                    let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                    seg.drone_state_mut().drop_drone_event_kinds_for_flight(
-                        expired.network_id,
-                        expired.flight_id,
-                        kinds_to_drop,
-                    );
-                }
+        for seg_id in &sweep_segments {
+            if let Some(seg_arc) = self.segment_arc(*seg_id) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                seg.drone_state_mut().drop_drone_event_kinds_for_flight(
+                    expired.network_id,
+                    expired.flight_id,
+                    kinds_to_drop,
+                );
             }
         }
 
         // 5. Re-queue Return event for Converted at the new tick.
-        if expired.disposition == FlightDisposition::Converted
-            && let (Some(flight), Some(new_return)) = (flight_opt, expired.new_return_tick)
+        //    Requires the flight in active_flights to know src.segment;
+        //    post-resync this is a no-op (renderer rebuilds on next
+        //    FlightInfo).
+        if let FlightDisposition::Converted { new_return_tick } = expired.disposition
+            && let Some(flight) = flight_opt
             && let Some(seg_arc) = self.segment_arc(flight.src.segment)
         {
             let mut updated = flight;
-            updated.return_tick = new_return;
+            updated.return_tick = new_return_tick;
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            seg.drone_state_mut()
-                .queue_drone_event(new_return, DroneEventKind::Return, updated);
+            seg.drone_state_mut().queue_drone_event(
+                new_return_tick,
+                DroneEventKind::Return,
+                updated,
+            );
         }
 
         // 6. Update render-registry status.
         let new_status = match expired.disposition {
             FlightDisposition::OwnerKilledOutbound => FlightStatus::Cancelled,
             FlightDisposition::OwnerKilledReturning => FlightStatus::DeliveryComplete,
-            FlightDisposition::Converted => FlightStatus::ConvertedReturning {
-                new_return_tick: expired.new_return_tick.unwrap_or(0),
-            },
+            FlightDisposition::Converted { new_return_tick } => {
+                FlightStatus::ConvertedReturning { new_return_tick }
+            }
             FlightDisposition::AgedOut => return,
         };
         self.update_flight_status(expired.network_id, expired.flight_id, new_status);
@@ -1849,16 +1861,17 @@ impl Universe {
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]
     /// for the contract.
     ///
-    /// Stamps the cleanup's `(SegmentId, DemandExpired)` entries onto
+    /// Stamps the cleanup's [`DemandExpired`] entries onto
     /// [`Self::pending_drone_demand_expirations`] so the next
     /// `run_phase2` merges them into `NetworkOutputs.demand_expirations`
     /// alongside the scheduler's age-based expiries. From there
-    /// `sync_drone_queues` pushes each into the demander's queue
-    /// server-side and the wire-emit phase ships per-client copies for
-    /// the client's symmetric cleanup. The demander's
-    /// `drain_incoming_demand_expirations` releases the slot
-    /// reservation on both sides — same code path used by the
-    /// scheduler's age-based path.
+    /// `sync_drone_queues` enqueues each into
+    /// `pending_demand_expired_applies` keyed by
+    /// `expired.apply_at_tick`, and the wire-emit phase ships per-client
+    /// copies via the per-flight broadcast filter for the client's
+    /// symmetric cleanup. The shared apply path
+    /// (`apply_due_demand_expirations` →  `apply_demand_expired`)
+    /// releases the slot reservation on both sides.
     ///
     /// Silently no-ops if `network_id` is unknown (the station's
     /// network was removed in the same mutation, or the id is stale).
@@ -1938,8 +1951,25 @@ impl Universe {
     /// Sets the wire-propagation budget for drone flight events.
     /// Clamped to the floor of 1 — a 0-tick budget would strand
     /// events at the same tick the scheduler ran.
+    ///
+    /// Re-validates every registered [`TransportCostConfig`] so the
+    /// soft warning fires for any config whose static-tick floor is
+    /// now below the new delay — the failure mode would otherwise be
+    /// silent (cancellations land in the no-rescind window from the
+    /// next scheduling pass forward without operator notice).
     pub fn set_drone_apply_delay(&mut self, ticks: Ticks) {
         self.drone_apply_delay = ticks.max(1);
+        // Re-validate every existing TransportCostConfig against the
+        // new delay; cloning the registry view keeps the borrow
+        // checker happy across the helper call.
+        let configs: Vec<_> = self
+            .transport_cost_registry
+            .iter()
+            .map(|(_, c)| c.clone())
+            .collect();
+        for config in &configs {
+            self.warn_transport_cost_config_below_apply_delay(config);
+        }
     }
 
     /// Sets the transport cost config ID for a drone network.
@@ -2915,17 +2945,17 @@ impl Universe {
         // since the previous tick (today: station-removal cleanup
         // populates these via `cleanup_drone_network_for_removed_station`).
         // Merged into the existing `demand_expirations` channel so
-        // `sync_drone_queues` pushes them into demanders' queues
-        // server-side AND the wire-emit phase ships per-client copies
-        // for the client's symmetric cleanup. Drained unconditionally
-        // — both server-mode and client-mirror universes accumulate
+        // `sync_drone_queues` enqueues them into
+        // `pending_demand_expired_applies` (keyed by `apply_at_tick`)
+        // AND the wire-emit phase ships per-client copies via the
+        // per-flight broadcast filter. Drained unconditionally —
+        // both server-mode and client-mirror universes accumulate
         // entries during mutation apply, but only the server ships
-        // them on the wire (the client's local entries from its own
-        // mutation apply are correct cleanup signals; they reach the
-        // segment via `sync_drone_queues` and the corresponding wire
-        // entry from the server is then a redundant re-cleanup that
-        // `drain_incoming_demand_expirations` no-ops on the
-        // already-cleared `pending_request`).
+        // them on the wire. The client's own local mutation-apply
+        // entries are correct cleanup signals on their own; the
+        // matching wire copy is a redundant `apply_demand_expired`
+        // call that idempotently no-ops on the already-cleared
+        // `pending_request`.
         outputs
             .demand_expirations
             .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
@@ -3017,6 +3047,9 @@ impl Universe {
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             next_segment: self.next_segment,
             drone_network_generations: self.drone_network_generations.clone(),
+            drone_apply_delay: self.drone_apply_delay,
+            pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
+            pending_drone_demand_expirations: self.pending_drone_demand_expirations.clone(),
         }
     }
 
@@ -3168,10 +3201,15 @@ impl Universe {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror,
-            pending_drone_demand_expirations: Vec::new(),
+            pending_drone_demand_expirations: snapshot.pending_drone_demand_expirations,
+            // `active_flights` is render-only; it's omitted from
+            // `UniverseSnapshot` and rebuilds organically from the
+            // next `FlightInfo` broadcast. Post-resync, the cancellation
+            // apply path tolerates a missing registry entry by walking
+            // `expired.demander_segment` (see `apply_demand_expired`).
             active_flights: BTreeMap::new(),
-            drone_apply_delay: 1,
-            pending_demand_expired_applies: BTreeMap::new(),
+            drone_apply_delay: snapshot.drone_apply_delay.max(1),
+            pending_demand_expired_applies: snapshot.pending_demand_expired_applies,
         }
     }
 

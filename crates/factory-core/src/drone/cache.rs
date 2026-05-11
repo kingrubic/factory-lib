@@ -11,7 +11,9 @@ use std::collections::BTreeMap;
 
 use crate::drone::messages::CapacityUpdate;
 use crate::drone::transport::TransportDistance;
-use factory_types::{CompactEnergy, GlobalPosition, ItemType, StationRef, StationSlotId, Ticks};
+use factory_types::{
+    CompactEnergy, GlobalPosition, ItemType, StationRef, StationSlotId, Ticks, TransportMode,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Cached capacity information for a supplier slot.
@@ -340,6 +342,46 @@ impl SupplierCache {
             capacity.available = capacity.available.saturating_sub(quantity);
             if capacity.available == 0 {
                 self.entries.remove(&key);
+            }
+        }
+    }
+
+    /// Decrements the cached drone availability for `supplier`'s
+    /// `mode` channel across every cache entry that names this
+    /// supplier. Walks all slots because every entry shares the
+    /// supplier-level drone counters; saturating-sub guards against
+    /// double-decrement if the cache is stale.
+    ///
+    /// Used by `fulfill_demand` (PUSH path) at schedule time so a
+    /// supplier with one drone can match at most one demand per
+    /// scheduling pass — preventing the over-scheduling race that
+    /// the pre-1.6 `DispatchFailure` recovery path used to clean up.
+    pub fn decrement_drone_availability(&mut self, supplier: StationRef, mode: TransportMode) {
+        for ((_, sup, _), capacity) in self.entries.iter_mut() {
+            if *sup == supplier {
+                match mode {
+                    TransportMode::Local => {
+                        capacity.available_local_drones =
+                            capacity.available_local_drones.saturating_sub(1);
+                    }
+                    TransportMode::Global => {
+                        capacity.available_global_drones =
+                            capacity.available_global_drones.saturating_sub(1);
+                    }
+                }
+            }
+        }
+    }
+
+    /// Decrements the cached energy reserve for `supplier` across
+    /// every cache entry that names this supplier. Same rationale as
+    /// `decrement_drone_availability` — prevents the scheduler from
+    /// matching against energy that's already been booked in the
+    /// same pass.
+    pub fn decrement_energy_reserve(&mut self, supplier: StationRef, amount: CompactEnergy) {
+        for ((_, sup, _), capacity) in self.entries.iter_mut() {
+            if *sup == supplier {
+                capacity.available_energy = capacity.available_energy.saturating_sub(amount);
             }
         }
     }
