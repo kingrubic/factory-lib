@@ -555,30 +555,9 @@ pub struct UniverseIdMappings {}
 /// Cancellation: server-origin universe ops can be cancelled via
 /// [`crate::CancelScheduledMutation`] like the segment / power-topology
 /// tiers; the [`crate::Cancelled`] broadcast carries the same handle.
-///
-/// # Phase 2C placeholder
-///
-/// The enum currently carries one variant — [`Self::Stub`] — purely to
-/// keep the lifecycle plumbing exercisable before 2D / 2E land real
-/// ops. `Stub` is `#[doc(hidden)]` and applies as a no-op on every
-/// participant. Phase 2D adds `SetResearchCap`; Phase 2L (or whenever
-/// the test-only Stub is no longer needed) removes the placeholder.
-///
-/// rkyv requires at least one variant on enums that derive
-/// `Archive` / `Serialize` / `Deserialize`, so a literally-empty enum
-/// is not an option until rkyv grows zero-variant support.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UniverseOp {
-    /// Phase 2C placeholder. The apply path is a deterministic no-op
-    /// on every participant so the lifecycle plumbing (schedule /
-    /// broadcast / cancel / apply / handle-index transitions) can be
-    /// exercised before any real universe-tier op exists. Production
-    /// schedule paths never construct this — `Stub` only appears in
-    /// unit tests for the universe-mutation lifecycle. Tracked for
-    /// removal once Phase 2D / 2E land their real variants.
-    #[doc(hidden)]
-    Stub,
     /// Phase 2D — sets or removes the cap for a research type.
     /// `Some(cap)` sets to that value; `None` removes the cap entirely.
     ///
@@ -687,9 +666,6 @@ pub fn apply_universe_op(
     // exhaustive — the compiler will force a new arm here on every
     // future variant, which is what we want.
     match op {
-        // Stub is a deterministic no-op on every participant. Phase 2C
-        // placeholder; remove once Phase 2L cleans up legacy types.
-        UniverseOp::Stub => UniverseIdMappings::default(),
         // Phase 2D: cap-only update. No wake — see method-level doc on
         // `set_research_cap` for the Approach A rationale.
         UniverseOp::SetResearchCap { rt, cap } => {
@@ -730,17 +706,25 @@ pub fn apply_universe_op(
                     return UniverseIdMappings::default();
                 }
             }
-            let old = universe.replace_research_blocked_bitmap(bitmap);
-            let new = universe.research_blocked_bitmap().clone();
+            // Compute the wake list against the OLD bitmap before
+            // replacing — avoids a separate clone of the new bitmap.
+            let mut to_wake: Vec<factory_types::ResearchTypeId> = Vec::new();
+            for rt_idx in universe.research_blocked_bitmap().iter_set_bits() {
+                // ResearchTypeId is u8; the bitmap is bounded at 256
+                // entries. Skip-on-overflow defensively so a malformed
+                // wire payload never silently aliases via `as u8`.
+                if rt_idx > u8::MAX as usize {
+                    continue;
+                }
+                if !bitmap.get(rt_idx) {
+                    to_wake.push(factory_types::ResearchTypeId(rt_idx as u8));
+                }
+            }
+            universe.replace_research_blocked_bitmap(bitmap);
             // 1→0 transitions: rt was blocked, now unblocked. Wake the
             // producers so they can re-enter the active queue.
-            // Bitmap length is up to 256 (ResearchTypeId u8 range);
-            // iterate the set bits in `old` and check if cleared in
-            // `new` — cheap O(blocked count) rather than 256 lookups.
-            for rt_idx in old.iter_set_bits() {
-                if !new.get(rt_idx) {
-                    universe.wake_research_factories(factory_types::ResearchTypeId(rt_idx as u8));
-                }
+            for rt in to_wake {
+                universe.wake_research_factories(rt);
             }
             UniverseIdMappings::default()
         }

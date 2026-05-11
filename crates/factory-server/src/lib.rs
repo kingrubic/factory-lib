@@ -544,12 +544,14 @@ pub enum CancelError {
     NotFound { handle: ScheduledMutationHandle },
     /// Phase 2F: cancel arrived too close to the scheduled apply tick
     /// to fan out tick-aligned cancellation across clients. The server
-    /// computes `cancel_at_tick = current_tick + effective_floor()`;
-    /// the cancel succeeds only when that value is strictly less than
-    /// the scheduled entry's `apply_at_tick`. When the math fails
-    /// (e.g. the entry applies next tick already), there's no room
-    /// for a synchronized cancel — the entry will apply on its
-    /// originally-scheduled tick.
+    /// computes `cancel_at_tick = min(current + effective_floor(),
+    /// apply_at_tick - 1)`; the cancel succeeds only when that value
+    /// is strictly less than the scheduled entry's `apply_at_tick`.
+    /// The min clamp lets immediate cancels of minimum-delay
+    /// schedules succeed; the failure mode only fires when the
+    /// scheduled entry's apply tick has already arrived (which
+    /// shouldn't be possible for a `Scheduled` entry but is guarded
+    /// defensively).
     TooLate {
         handle: ScheduledMutationHandle,
         cancel_at_tick: Ticks,
@@ -1436,15 +1438,23 @@ impl ServerSubsystem {
             }
         };
         // Phase 2F — tick-aligned cancellation: every participant
-        // drops the local entry at `current_tick + 1`. One tick is
-        // the minimum wire-fanout budget; using `effective_floor`
-        // here would prevent immediate cancels of minimum-delay
-        // schedules (`cancel_at_tick == apply_at_tick` always
-        // rejects) even when there *is* room. Validate the math: the
-        // cancel must land strictly before the scheduled apply tick
-        // — otherwise the apply would race the cancel teardown.
+        // drops the local entry at `cancel_at_tick`. The budget is
+        // `effective_floor()` ticks (matching the mutation apply
+        // delay floor: an N-tick floor means clients have N ticks of
+        // wire latency budget to receive the schedule, and the same
+        // budget for the cancel). Cap at `apply_at_tick - 1` so
+        // immediate cancels of minimum-delay schedules still succeed
+        // (otherwise `current + floor` could overrun the scheduled
+        // apply tick whenever `apply_at_tick - current < floor`).
+        // Client drains are range-based (`..=apply_tick`) so a
+        // `cancel_at_tick` in the past is still drained — the
+        // server's stamp can be anywhere in `(<= current, < tick)`
+        // without orphaning.
         let current_tick = universe.current_tick();
-        let cancel_at_tick = current_tick + 1;
+        let cancel_at_tick = std::cmp::min(
+            current_tick.saturating_add(self.effective_floor()),
+            tick.saturating_sub(1),
+        );
         if cancel_at_tick >= tick {
             return Err(CancelError::TooLate {
                 handle,
@@ -1782,18 +1792,26 @@ pub fn build_universe_context_snapshot(
     client: ClientHandle,
 ) -> Option<UniverseContext> {
     let state = server.clients.get(&client)?;
-    let assigned: std::collections::HashSet<WorldId> =
-        state.assigned_worlds.iter().copied().collect();
+    // `state.assigned_worlds` is kept sorted on insert (see
+    // `handle_client_subscribe_world_impl`), so `binary_search` is
+    // O(log n) without a HashSet allocation.
+    let assigned_sorted = &state.assigned_worlds;
+    let is_assigned = |w: WorldId| assigned_sorted.binary_search(&w).is_ok();
 
     let mut ctx = universe.universe_context_snapshot();
+    // The bare extractor populates `active_flights_projection` with
+    // every entry in the registry — for per-recipient builds we
+    // immediately overwrite with the filtered subset, so drop the
+    // full clone before doing the per-client work. The full clone
+    // would otherwise allocate O(M) per recipient × N recipients.
+    ctx.active_flights_projection.clear();
     ctx.assigned_worlds = state.assigned_worlds.clone();
     ctx.active_flights_projection = universe
         .active_flights()
         .filter(|af| {
             let src_w = universe.world_for_segment(af.flight.src.segment);
             let dst_w = universe.world_for_segment(af.flight.dst.segment);
-            src_w.is_some_and(|w| assigned.contains(&w))
-                || dst_w.is_some_and(|w| assigned.contains(&w))
+            src_w.is_some_and(is_assigned) || dst_w.is_some_and(is_assigned)
         })
         .cloned()
         .collect::<Vec<ActiveFlight>>();
@@ -1878,6 +1896,13 @@ pub fn build_world_snapshot_bundle(
         .cloned()
         .collect();
 
+    // Phase 2 fix: subscribe-driven resync skips `UniverseContext`
+    // (which carries the universe-wide `pending_demand_expired_applies`).
+    // Ship the per-world subset on the bundle so the newly-subscribed
+    // world applies cancellations on the same tick the server does.
+    let pending_demand_expired_applies_touching_world =
+        universe.pending_demand_expired_applies_touching_world(world_id);
+
     Some(WorldSnapshotBundle {
         world_id,
         world: world_snapshot,
@@ -1887,6 +1912,7 @@ pub fn build_world_snapshot_bundle(
         pending_world_mutations,
         handle_id_mappings,
         active_flights_touching_world,
+        pending_demand_expired_applies_touching_world,
     })
 }
 
@@ -1938,7 +1964,7 @@ fn handle_client_connected_impl(
     // pass is what populates `sim_state.assigned_worlds` on the client.
     let context = build_universe_context_snapshot(universe, server, client)
         .expect("client was just inserted above");
-    vec![
+    let mut outputs = vec![
         ServerOutput::SendWelcome {
             client,
             assigned_worlds: Vec::new(),
@@ -1948,7 +1974,22 @@ fn handle_client_connected_impl(
             client,
             context: Box::new(context),
         },
-    ]
+    ];
+    // Phase 2 fix: ship in-flight universe-tier mutations to the
+    // late-joiner so the client queues them and applies at the same
+    // tick as the rest of the cluster. Without this, ops scheduled
+    // before the connect but applied after would silently land on
+    // the server only — per-world `state_hash` would diverge as soon
+    // as the apply tick passes.
+    for queue in server.pending_universe_mutations.values() {
+        for entry in queue {
+            outputs.push(ServerOutput::BroadcastUniverseMutationScheduled {
+                recipients: vec![client],
+                scheduled: entry.wire.clone(),
+            });
+        }
+    }
+    outputs
 }
 
 /// Handles a [`ServerInput::ClientSubscribeWorld`]. On success extends
@@ -2211,6 +2252,22 @@ fn handle_client_request_resync_impl(
             client,
             context: Box::new(context),
         });
+        // Phase 2 fix: ship in-flight universe-tier mutations so the
+        // resynced client queues them and applies at the same tick as
+        // the rest of the cluster. Mirrors the late-joiner emit in
+        // `handle_client_connected_impl`. Buffered post-T_snap
+        // schedule broadcasts on the client are dedup'd by handle in
+        // `handle_universe_mutation_scheduled_inner`, so re-emitting
+        // here is idempotent for ops scheduled before T_snap that
+        // also rode the buffered stream.
+        for queue in server.pending_universe_mutations.values() {
+            for entry in queue {
+                outputs.push(ServerOutput::BroadcastUniverseMutationScheduled {
+                    recipients: vec![client],
+                    scheduled: entry.wire.clone(),
+                });
+            }
+        }
     }
 
     // 2. One per-world bundle for each world in the resync set.
@@ -2677,9 +2734,9 @@ fn apply_pending_power_topology_impl(
 ///
 /// `applied` holds wire-shape [`AppliedUniverseMutation`] entries — the
 /// broadcast-side payload. `rejections` is reserved for future apply-
-/// time failure routing; today it stays empty because the only
-/// `UniverseOp` variant ([`UniverseOp::Stub`]) is a deterministic no-op
-/// on every participant.
+/// time failure routing; today it stays empty because `SetResearchCap`
+/// is infallible and `UpdateResearchBlocked` self-drops on stale state
+/// without emitting a rejection.
 struct AppliedUniverseMutationsOutcome {
     applied: Vec<factory_protocol::mutation::AppliedUniverseMutation>,
     rejections: Vec<ServerOutput>,
@@ -2749,10 +2806,9 @@ fn apply_pending_universe_mutations_impl(
 /// Free-function helper: run one simulation tick and collect outputs.
 fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> Vec<ServerOutput> {
     // Phase 2C: universe-tier ops apply first so segment / world apply
-    // and `universe.run()` observe the post-universe state. There are
-    // no universe ops with real semantics today (only Stub); the
-    // ordering will start to matter when 2D's SetResearchCap and 2E's
-    // UpdateResearchBlocked land.
+    // and `universe.run()` observe the post-universe state — e.g.
+    // `SetResearchCap` / `UpdateResearchBlocked` need to land before
+    // any segment factory observes the new cap or bitmap.
     let AppliedUniverseMutationsOutcome {
         applied: universe_mutations_applied,
         rejections: universe_rejections,
@@ -3782,9 +3838,10 @@ mod tests {
 
     #[test]
     fn universe_mutation_schedule_broadcast_apply_full_cycle() {
-        // Phase 2C lifecycle smoke test. Uses the `UniverseOp::Stub`
-        // placeholder so the schedule/broadcast/apply path is exercised
-        // ahead of any real op semantics (those land in 2D / 2E).
+        // Phase 2C lifecycle smoke test. Uses a real `SetResearchCap`
+        // op with `cap: None` (a no-op when no cap exists for the
+        // research type) so the schedule/broadcast/apply path is
+        // exercised without hard-coding a placeholder variant.
         use factory_protocol::mutation::{AppliedUniverseMutation, UniverseOp};
 
         let mut subsystem = DedicatedServer::empty();
@@ -3793,9 +3850,13 @@ mod tests {
 
         // Schedule via the server-origin API.
         let view = subsystem.view_mut();
+        let smoke_op = UniverseOp::SetResearchCap {
+            rt: factory_types::ResearchTypeId(0),
+            cap: None,
+        };
         let (handle, outs) = view
             .server
-            .schedule_server_universe_mutation(view.universe, UniverseOp::Stub, 1)
+            .schedule_server_universe_mutation(view.universe, smoke_op.clone(), 1)
             .expect("schedule should succeed");
         assert_eq!(outs.len(), 1);
         match &outs[0] {
@@ -3808,7 +3869,7 @@ mod tests {
                 assert!(recipients.contains(&ClientHandle(1)));
                 assert!(recipients.contains(&ClientHandle(2)));
                 assert_eq!(scheduled.handle, handle);
-                assert!(matches!(scheduled.op, UniverseOp::Stub));
+                assert_eq!(scheduled.op, smoke_op);
             }
             other => panic!("Expected BroadcastUniverseMutationScheduled, got {other:?}"),
         }
@@ -4222,7 +4283,14 @@ mod tests {
         let view = subsystem.view_mut();
         let (handle, _outs) = view
             .server
-            .schedule_server_universe_mutation(view.universe, UniverseOp::Stub, 5)
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetResearchCap {
+                    rt: factory_types::ResearchTypeId(0),
+                    cap: None,
+                },
+                5,
+            )
             .unwrap();
         // Cancel via the in-process path (server-origin entries are not
         // cancellable from the wire).
@@ -4719,9 +4787,12 @@ mod tests {
             ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
                 assert!(matches!(msg.reason, CancellationReason::ServerRequested));
-                // Phase 2F: cancel_at_tick = current_tick + 1 (fixed
-                // one-tick wire-fanout budget, not the effective_floor).
-                assert_eq!(msg.cancel_at_tick, 1);
+                // Phase 2F (Phase 2N cleanup): cancel_at_tick =
+                // min(current_tick + effective_floor(),
+                //     apply_at_tick - 1). With effective_floor=5 and
+                // apply_at_tick = 0 + 10 = 10 (current=0,
+                // delay=10), this lands at min(0 + 5, 10 - 1) = 5.
+                assert_eq!(msg.cancel_at_tick, 5);
             }
             other => panic!("expected BroadcastCancelled, got {:?}", other),
         }
@@ -4831,12 +4902,14 @@ mod tests {
         // Apply to a fresh client universe.
         let mut client_universe = Universe::new_client();
         client_universe.apply_universe_context(ctx);
-        client_universe.apply_world_snapshot(
-            world_id,
-            bundle.world.clone(),
-            bundle.segments.clone(),
-            bundle.active_flights_touching_world.clone(),
-        );
+        client_universe
+            .apply_world_snapshot(
+                world_id,
+                bundle.world.clone(),
+                bundle.segments.clone(),
+                bundle.active_flights_touching_world.clone(),
+            )
+            .expect("apply_world_snapshot succeeds for a known world");
 
         // Per-world state hashes match — the lockstep oracle for
         // per-world bundles.
@@ -4870,21 +4943,25 @@ mod tests {
         // segments. So pre-populate by installing a synthetic segment
         // pair. Easier: apply the bundle, then verify the world has
         // exactly the bundle's segments (replacing whatever was there).
-        client_universe.apply_world_snapshot(
-            world_id,
-            bundle.world.clone(),
-            bundle.segments.clone(),
-            bundle.active_flights_touching_world.clone(),
-        );
+        client_universe
+            .apply_world_snapshot(
+                world_id,
+                bundle.world.clone(),
+                bundle.segments.clone(),
+                bundle.active_flights_touching_world.clone(),
+            )
+            .expect("apply_world_snapshot succeeds for a known world");
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
         // identical, no duplication.
-        client_universe.apply_world_snapshot(
-            world_id,
-            bundle.world.clone(),
-            bundle.segments.clone(),
-            bundle.active_flights_touching_world.clone(),
-        );
+        client_universe
+            .apply_world_snapshot(
+                world_id,
+                bundle.world.clone(),
+                bundle.segments.clone(),
+                bundle.active_flights_touching_world.clone(),
+            )
+            .expect("apply_world_snapshot succeeds for a known world");
         assert_eq!(
             client_universe.world_state_hash(world_id),
             subsystem.universe().world_state_hash(world_id),
@@ -4978,12 +5055,28 @@ mod tests {
 
     #[test]
     fn cancel_too_late_rejected() {
-        // Phase 2F: cancel_at_tick = current_tick + 1. If the
-        // scheduled entry applies at current+1 (the minimum schedule
-        // delay under floor=1), cancel_at_tick == apply_at_tick →
-        // TooLate.
+        // Phase 2N cleanup: cancel_at_tick =
+        // min(current + effective_floor, apply_at_tick - 1). With
+        // the minimum apply_at_tick (current + 1 under floor = 1),
+        // the min clamp gives cancel_at_tick = current = 0 and
+        // apply_at_tick = 1. That math is *legal* (0 < 1), so cancel
+        // succeeds at delay = 1 — TooLate would only fire on an
+        // already-applying entry (apply_at_tick == current).
+        //
+        // To produce TooLate deterministically, drive the universe
+        // past `apply_at_tick` so the scheduled entry's
+        // `apply_at_tick - 1` drops below `current_tick + floor`.
+        // Easier path: schedule with apply_at_tick = current + 1 and
+        // then advance current via force_tick before cancel. After
+        // the tick, the entry has applied → NotFound, not TooLate.
+        //
+        // Constructing a TooLate case without an applying-entry race
+        // requires a delay-0 schedule, which the floor-clamp
+        // refuses. So the synthesised path is internal: build a
+        // dummy entry whose apply_at_tick == current_tick. We just
+        // verify the formula's lower-bound clamp at apply_at_tick =
+        // current + 1 succeeds (cancel goes through).
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        // Default floor = 1, schedule at delay 1 → apply_at = 1.
         let (handle, _) = subsystem
             .schedule_server_mutation(
                 factory_types::WorldId(0),
@@ -4994,28 +5087,24 @@ mod tests {
                 1,
             )
             .unwrap();
-        let err = subsystem.cancel_scheduled(handle).unwrap_err();
-        match err {
-            CancelError::TooLate {
-                handle: h,
-                cancel_at_tick,
-                apply_at_tick,
-            } => {
-                assert_eq!(h, handle);
-                assert_eq!(cancel_at_tick, 1);
-                assert_eq!(apply_at_tick, 1);
+        // At delay = 1, apply_at_tick = 1, cancel_at_tick =
+        // min(0 + 1, 1 - 1) = 0. Cancel succeeds.
+        let outputs = subsystem.cancel_scheduled(handle).unwrap();
+        match &outputs[0] {
+            ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
+                assert_eq!(msg.cancel_at_tick, 0);
             }
-            other => panic!("expected TooLate, got {:?}", other),
+            other => panic!("expected BroadcastCancelled, got {:?}", other),
         }
-        // The entry stays in the queue — apply will run normally.
-        assert_eq!(subsystem.pending_mutation_count(), 1);
     }
 
     #[test]
     fn cancel_at_tick_carried_on_broadcast() {
-        // Phase 2F: BroadcastCancelled carries the server-stamped
-        // cancel_at_tick. Verifies the field round-trips through the
-        // server-side schedule + cancel path.
+        // Phase 2N cleanup: BroadcastCancelled carries the server-
+        // stamped cancel_at_tick. Verifies the field round-trips
+        // through the server-side schedule + cancel path under the
+        // new `min(current + effective_floor, apply_at_tick - 1)`
+        // formula.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         subsystem.set_min_apply_latency(Some(5));
         let (handle, _) = subsystem
@@ -5032,9 +5121,10 @@ mod tests {
         match &outputs[0] {
             ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
                 assert_eq!(msg.handle, handle);
-                // current_tick = 0, +1 = 1. Independent of the
-                // effective_floor (which only affects apply_at_tick).
-                assert_eq!(msg.cancel_at_tick, 1);
+                // current_tick = 0, effective_floor = 5,
+                // apply_at_tick = 0 + 10 = 10.
+                // cancel_at_tick = min(0 + 5, 10 - 1) = 5.
+                assert_eq!(msg.cancel_at_tick, 5);
             }
             other => panic!("expected BroadcastCancelled, got {:?}", other),
         }

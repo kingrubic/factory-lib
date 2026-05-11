@@ -278,11 +278,18 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveWorldSnapshot { bundle } => {
                 // Phase 2J — universe-side apply touches universe
-                // state; no services-write needed. Same lock cadence
-                // as `ReceiveUniverseContext`.
+                // state AND clears ClientServices observations for
+                // the segments being REPLACE'd, so this takes both
+                // locks (sim then services).
                 let mut sim = self.sim.lock();
                 let SimSlot { host, sim_state } = &mut *sim;
-                handle_world_snapshot_bundle_inner(host.universe_mut(), sim_state, *bundle)
+                let mut services = self.services.write();
+                handle_world_snapshot_bundle_inner(
+                    host.universe_mut(),
+                    sim_state,
+                    &mut services,
+                    *bundle,
+                )
             }
             ClientInput::ReceiveResyncComplete {
                 at_tick,

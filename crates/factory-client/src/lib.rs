@@ -255,8 +255,8 @@ pub enum ClientInput {
     ReceiveUniverseMutationScheduled(factory_protocol::mutation::UniverseMutationScheduled),
     /// Phase 2C: server-applied universe-tier mutation at the named
     /// tick. Carries id mappings the local apply path uses to mirror
-    /// the server's mintings (today: empty — only `UniverseOp::Stub`
-    /// applies as a no-op).
+    /// the server's mintings (today empty — neither `SetResearchCap`
+    /// nor `UpdateResearchBlocked` mints IDs).
     ReceiveUniverseMutationApplied(factory_protocol::mutation::AppliedUniverseMutation),
     /// Received a cancel-broadcast from the server. Client drops the
     /// matching handle from its scheduled-mutation queue (either family)
@@ -1047,7 +1047,12 @@ impl NetworkedClient {
         &mut self,
         bundle: factory_protocol::WorldSnapshotBundle,
     ) -> Vec<ClientOutput> {
-        handle_world_snapshot_bundle_inner(self.host.universe_mut(), &mut self.sim_state, bundle)
+        handle_world_snapshot_bundle_inner(
+            self.host.universe_mut(),
+            &mut self.sim_state,
+            &mut self.services,
+            bundle,
+        )
     }
 
     fn handle_resync_complete(
@@ -1066,9 +1071,14 @@ impl NetworkedClient {
         //      authoritative wire value (codex C9).
         //   4. Clear `awaiting_resync` BEFORE draining so the recursive
         //      `process()` calls don't re-buffer.
-        //   5. Drain the buffer in FIFO order, discarding ServerTicks
-        //      whose `tick <= at_tick` (already covered by the
-        //      snapshot).
+        //   5. Drain the buffer in FIFO order, discarding any input
+        //      whose effective tick is `<= at_tick` (already covered
+        //      by the snapshot): ServerTicks, scheduled/applied
+        //      mutation broadcasts (all tiers), and cancellations.
+        //      Re-applying them would race the bundle — e.g. a
+        //      mutation applied on the server before `T_snap` would
+        //      be re-queued from a buffered `Scheduled` broadcast
+        //      and double-apply on top of bundle state.
         self.host.universe_mut().set_current_tick(at_tick);
         self.sim_state.last_drone_apply_tick = at_tick;
         self.sim_state.assigned_worlds = assigned_worlds;
@@ -1077,9 +1087,7 @@ impl NetworkedClient {
         let buffered = std::mem::take(&mut self.sim_state.buffered_inputs);
         let mut outputs: Vec<ClientOutput> = Vec::new();
         for input in buffered {
-            if let ClientInput::ReceiveTick { tick, .. } = &input
-                && *tick <= at_tick
-            {
+            if is_stale_buffered_input(&input, at_tick) {
                 continue;
             }
             outputs.extend(self.process(input));
@@ -1995,6 +2003,37 @@ pub fn handle_welcome_inner(
 /// ([`ClientInput::ReceiveUniverseContext`], `ReceiveWorldSnapshot`,
 /// `ReceiveResyncComplete`), pure-rejection inputs, and `Disconnected`
 /// apply immediately.
+/// Returns whether a buffered input is "stale" relative to `at_tick`
+/// (the resync snapshot tick) and should be discarded on `ResyncComplete`
+/// drain. An input is stale when its effective apply tick is `<= at_tick`,
+/// because the bundle already reflects that effect:
+///
+/// - `ReceiveTick { tick }`: the tick is at-or-before `T_snap`; the
+///   bundle is start-of-`T_snap` state.
+/// - `Receive*MutationScheduled { apply_at_tick }`: the mutation either
+///   already applied (excluded from bundle, effects baked into state)
+///   or was cancelled (likewise excluded). Re-queueing it would
+///   double-apply.
+/// - `ReceiveCancelled { cancel_at_tick }`: the cancel applies in the
+///   past; the bundle excluded the cancelled mutation. Replaying the
+///   cancel against the post-bundle queue is a no-op at best and
+///   orphans the entry in the worst case.
+/// - `ReceiveUniverseMutationApplied { apply_at_tick }`: the apply
+///   already landed on the server; bundle reflects post-apply state.
+///   Handle mappings are universe-tier and currently empty
+///   (`UniverseIdMappings::default()`), so no information is lost.
+pub(crate) fn is_stale_buffered_input(input: &ClientInput, at_tick: Ticks) -> bool {
+    match input {
+        ClientInput::ReceiveTick { tick, .. } => *tick <= at_tick,
+        ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
+        ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
+        ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
+        ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
+        ClientInput::ReceiveCancelled(c) => c.cancel_at_tick <= at_tick,
+        _ => false,
+    }
+}
+
 pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
     match input {
         // Apply immediately — resync-bundle stream.
@@ -2032,11 +2071,16 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
 /// rehydrates pending scheduled mutations (segment + world) and
 /// handle-mapping mirror entries from the bundle so the cross-batch
 /// resolver can resolve refs at apply time without the server having
-/// to pre-rewrite ops.
+/// to pre-rewrite ops. ClientServices-side: clears render-cache
+/// observations keyed by the (old) segment IDs of this world so the
+/// next sync_entities pass rebuilds fresh from the bundle's segment
+/// state — without this the renderer reads stale entries for
+/// SegmentIds reused by the new segments.
 #[doc(hidden)]
 pub fn handle_world_snapshot_bundle_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
     bundle: factory_protocol::WorldSnapshotBundle,
 ) -> Vec<ClientOutput> {
     let world_id = bundle.world_id;
@@ -2066,13 +2110,62 @@ pub fn handle_world_snapshot_bundle_inner(
         sim_state.requests.scheduled_power_topology.remove(&tick);
     }
 
-    // Apply the universe-side slice.
-    universe.apply_world_snapshot(
+    // Clear ClientServices observations for (old) segments in this
+    // world AND for the (new) bundle's segments. Both sets — the
+    // intersection (segments reused with the same SegmentId across
+    // REPLACE) is the dangerous case: cache entries keyed by
+    // SegmentId would observe state from the pre-REPLACE segment
+    // even though that segment was wiped. Removing both sets gives
+    // a clean slate; the next `sync_entities` pass rebuilds caches
+    // from the post-REPLACE segment state.
+    //
+    // Capture pre-REPLACE segments first; the post-apply universe
+    // no longer has them in `world(world_id)`.
+    let pre_replace_segments: Vec<SegmentId> = universe
+        .world(world_id)
+        .map(|w| w.segments().collect())
+        .unwrap_or_default();
+    for seg_id in &pre_replace_segments {
+        services.remove_segment(*seg_id);
+    }
+    // Note bundle.segments' IDs before apply consumes the Vec.
+    let post_replace_segments: Vec<SegmentId> = bundle.segments.iter().map(|(id, _)| *id).collect();
+    for seg_id in &post_replace_segments {
+        services.remove_segment(*seg_id);
+    }
+    // TODO(Phase 3): rebuild overlay + pending_constructions from
+    // bundle.pending_segment_mutations the way the deleted
+    // `handle_world_snapshot_inner` did for full resync. Tracking
+    // separately as a Phase-3 follow-up so this fix stays scoped.
+
+    // Apply the universe-side slice. The world bucket is minted
+    // either by `apply_universe_context` (full resync) or by
+    // `ensure_world` on the prior `ReceiveWorldSubscribed`
+    // (subscribe-driven). A `WorldNotFound` here means a misordered
+    // or replayed wire stream — log and drop; the surrounding
+    // checksum-mismatch loop will trigger a fresh full resync.
+    let pending_demand_expired_applies_touching_world =
+        bundle.pending_demand_expired_applies_touching_world;
+    if let Err(err) = universe.apply_world_snapshot(
         world_id,
         bundle.world,
         bundle.segments,
         bundle.active_flights_touching_world,
-    );
+    ) {
+        tracing::warn!(
+            "Dropping WorldSnapshotBundle for {:?}: {} — a full resync should recover",
+            world_id,
+            err,
+        );
+        return vec![];
+    }
+    // Merge the bundle's filtered DemandExpired queue into the
+    // client's universe. Each entry's apply_at_tick is preserved;
+    // the per-tick `apply_due_demand_expirations` pass picks them up
+    // when the universe reaches the named tick.
+    for expired in pending_demand_expired_applies_touching_world {
+        universe.queue_demand_expired_apply(expired);
+    }
 
     // Install bundle's pending mutations.
     for s in bundle.pending_segment_mutations {
@@ -2103,12 +2196,15 @@ pub fn handle_world_snapshot_bundle_inner(
     vec![]
 }
 
+#[doc(hidden)]
 pub fn handle_universe_context_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
-    context: UniverseContext,
+    mut context: UniverseContext,
 ) -> Vec<ClientOutput> {
-    let assigned = context.assigned_worlds.clone();
+    // Move `assigned_worlds` out before `apply_universe_context`
+    // consumes the rest of the context; the applier never reads it.
+    let assigned = std::mem::take(&mut context.assigned_worlds);
     let last_drone_apply_tick = context.last_drone_apply_tick;
     universe.apply_universe_context(context);
     sim_state.assigned_worlds = assigned;
@@ -2123,7 +2219,8 @@ pub fn handle_universe_context_inner(
 
 /// Free-fn body for [`ClientInput::ReceiveWorldSubscribed`]. Adds the
 /// new world to the local universe (with placeholder coords; a
-/// follow-up `ReceiveUniverseSnapshot` overwrites with real state) and
+/// follow-up `ReceiveWorldSnapshot` from the subscribe-driven resync
+/// stream overwrites with real state) and
 /// extends `sim_state.assigned_worlds`. Idempotent: re-subscribing to
 /// a world the client already tracks is a no-op (sorted insert with
 /// dedup).
@@ -2497,10 +2594,31 @@ pub fn drain_pending_cancellations_sim_inner(
     apply_tick: Ticks,
 ) -> Vec<(ScheduledMutationHandle, CancellationReason)> {
     let mut drained: Vec<(ScheduledMutationHandle, CancellationReason)> = Vec::new();
-    let queued = match sim_state.pending_cancellations.remove(&apply_tick) {
-        Some(v) => v,
-        None => return drained,
-    };
+    // Range-drain (..=apply_tick) so a Cancelled whose `cancel_at_tick`
+    // arrived in the past (post-resync replay, or under wire latency
+    // ≥ 1 tick when the server stamped `cancel_at_tick` ahead of the
+    // client's clock) still fires. Mirrors the `drain_due_scheduled`
+    // pattern in mutation_pump.rs.
+    let due_ticks: Vec<Ticks> = sim_state
+        .pending_cancellations
+        .range(..=apply_tick)
+        .map(|(&t, _)| t)
+        .collect();
+    let mut queued: Vec<(ScheduledMutationHandle, CancellationReason)> = Vec::new();
+    for t in due_ticks {
+        if let Some(v) = sim_state.pending_cancellations.remove(&t) {
+            if t < apply_tick {
+                tracing::warn!(
+                    "Client draining stale cancellation planted at tick {t} (now applying at {apply_tick}); \
+                     likely a snapshot-rehydration or wire-latency race",
+                );
+            }
+            queued.extend(v);
+        }
+    }
+    if queued.is_empty() {
+        return drained;
+    }
     for (handle, reason) in queued {
         // Drop the request_id → handle mapping so `cancel(request_id)`
         // reports `UnknownRequestId` for an entry that's terminally

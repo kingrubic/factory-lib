@@ -137,6 +137,18 @@ pub struct WorldSnapshotBundle {
     /// from this; full-resync paths use the universe-wide
     /// `UniverseContext.active_flights_projection` instead.
     pub active_flights_touching_world: Vec<factory_core::world::ActiveFlight>,
+    /// Pending `DemandExpired` applies whose effect touches this
+    /// world (demander_segment.world == world_id, OR src.world /
+    /// dst.world == world_id for entries that reference an active
+    /// flight). Subscribe-driven resync needs these so the newly-
+    /// subscribed world's segments apply cancellations on the same
+    /// tick the server does — without them, segment state would
+    /// diverge for flights cancelled before the subscribe but
+    /// applying after. Full-resync paths carry the universe-wide
+    /// map on `UniverseContext.pending_demand_expired_applies`; the
+    /// per-world subset here is the parallel for subscribe-driven.
+    pub pending_demand_expired_applies_touching_world:
+        Vec<factory_core::drone::messages::DemandExpired>,
 }
 
 impl std::fmt::Debug for WorldSnapshotBundle {
@@ -399,7 +411,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 19;
+pub const PROTOCOL_VERSION: u32 = 20;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

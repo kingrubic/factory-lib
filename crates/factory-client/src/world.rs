@@ -193,6 +193,17 @@ impl<'a> std::ops::Deref for ClientWorldRef<'a> {
 /// Every core mutation is exposed as an explicit inherent method rather than
 /// through `DerefMut`, so adding a cache-sync requirement to a core method
 /// forces a matching change here at compile time.
+///
+/// **AwaitingResync contract.** The wire-submission path
+/// ([`Self::mutations`]) is gated against `awaiting_resync` and returns
+/// [`crate::WorldMutationError::AwaitingResync`] for player-input
+/// methods. The direct-mutation methods on this facade
+/// (`add_segment`, `remove_segment`, fluid ops, …) bypass the wire
+/// and so don't surface a structured error; they `debug_assert!` on
+/// `awaiting_resync` to catch misuse in development. Listen-host
+/// embedders never set `awaiting_resync = true` (the local client
+/// short-circuits the resync stream entirely), so the assert is
+/// harmless there.
 pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
@@ -252,11 +263,29 @@ impl<'a> ClientWorldMut<'a> {
         )
     }
 
+    /// Debug-mode guard fired by every direct-mutation method on this
+    /// facade. Bypassing the wire path during resync would corrupt
+    /// state that the bundle is about to REPLACE; the assert catches
+    /// misuse in dev/test. Listen-host never trips this (the local
+    /// client short-circuits the resync stream).
+    #[inline]
+    fn assert_not_resyncing(&self, method: &'static str) {
+        debug_assert!(
+            !self.awaiting_resync,
+            "ClientWorldMut::{} called during AwaitingResync — \
+             direct mutations bypass the wire-path gate and corrupt state that \
+             the upcoming WorldSnapshotBundle will REPLACE. \
+             Use `mutations().request_*` for player input.",
+            method
+        );
+    }
+
     // -------------------------------------------------------------------------
     // Segment lifecycle.
     // -------------------------------------------------------------------------
 
     pub fn add_segment(&mut self, segment: Segment) -> Result<SegmentId, AddSegmentError> {
+        self.assert_not_resyncing("add_segment");
         self.core.add_segment(segment)
     }
 
@@ -265,6 +294,7 @@ impl<'a> ClientWorldMut<'a> {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
+        self.assert_not_resyncing("insert_segment");
         self.core.insert_segment(id, segment)
     }
 
@@ -272,6 +302,7 @@ impl<'a> ClientWorldMut<'a> {
     ///
     /// Returns `false` if the segment does not belong to this world.
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
+        self.assert_not_resyncing("remove_segment");
         let removed = self.core.remove_segment(segment);
         if removed {
             self.services.remove_segment(segment);
@@ -295,6 +326,7 @@ impl<'a> ClientWorldMut<'a> {
         segment: SegmentId,
         batch: SegmentMutationBatch,
     ) -> Option<Result<CommitResult, CommitFailures>> {
+        self.assert_not_resyncing("commit_segment_batch");
         let result = self.core.commit_segment_batch(segment, batch);
         self.pump_cache_for_commit(segment, &result);
         result
@@ -338,6 +370,7 @@ impl<'a> ClientWorldMut<'a> {
         &mut self,
         network: FluidNetworkRef,
     ) -> Result<FluidFlushResult, FluidNetworkError> {
+        self.assert_not_resyncing("flush_fluid_network");
         self.core.flush_fluid_network(network)
     }
 
@@ -345,6 +378,7 @@ impl<'a> ClientWorldMut<'a> {
         &mut self,
         segment_id: SegmentId,
     ) -> Result<(FluidNodeRef, FluidNetworkRef), FluidNodeError> {
+        self.assert_not_resyncing("add_fluid_node");
         self.core.add_fluid_node(segment_id)
     }
 
@@ -352,6 +386,7 @@ impl<'a> ClientWorldMut<'a> {
         &mut self,
         node: FluidNodeRef,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        self.assert_not_resyncing("remove_fluid_node");
         let result = self.core.remove_fluid_node(node)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(
@@ -367,6 +402,7 @@ impl<'a> ClientWorldMut<'a> {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        self.assert_not_resyncing("connect_fluid_nodes");
         let result = self.core.connect_fluid_nodes(a, b)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(
@@ -382,6 +418,7 @@ impl<'a> ClientWorldMut<'a> {
         a: FluidNodeRef,
         b: FluidNodeRef,
     ) -> Result<FluidDisconnectionMutationResult, FluidNodeError> {
+        self.assert_not_resyncing("disconnect_fluid_nodes");
         let result = self.core.disconnect_fluid_nodes(a, b)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(
@@ -397,6 +434,7 @@ impl<'a> ClientWorldMut<'a> {
         node: FluidNodeRef,
         capacity: FluidVolume,
     ) -> Result<FluidTankId, FluidNodeError> {
+        self.assert_not_resyncing("add_tank");
         self.core.add_tank(node, capacity)
     }
 
@@ -405,6 +443,7 @@ impl<'a> ClientWorldMut<'a> {
         segment_id: SegmentId,
         tank_id: FluidTankId,
     ) -> Result<FluidVolume, FluidNodeError> {
+        self.assert_not_resyncing("remove_tank");
         let result = self.core.remove_tank(segment_id, tank_id)?;
         // Drop the tank ref from observation — `FluidTankId` slots are
         // tombstoned and reused, so a stale ref would silently observe
@@ -423,6 +462,7 @@ impl<'a> ClientWorldMut<'a> {
         segment_id: SegmentId,
         rate: FluidRate,
     ) -> Result<PassiveFluidSourceId, FluidNodeError> {
+        self.assert_not_resyncing("add_passive_fluid_source");
         self.core.add_passive_fluid_source(segment_id, rate)
     }
 
@@ -431,6 +471,7 @@ impl<'a> ClientWorldMut<'a> {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<FluidRate, PassiveFluidSourceError> {
+        self.assert_not_resyncing("remove_passive_fluid_source");
         self.core.remove_passive_fluid_source(segment_id, source_id)
     }
 
@@ -440,6 +481,7 @@ impl<'a> ClientWorldMut<'a> {
         source_id: PassiveFluidSourceId,
         node: FluidNodeId,
     ) -> Result<(), FluidNodeError> {
+        self.assert_not_resyncing("attach_passive_fluid_source");
         self.core
             .attach_passive_fluid_source(segment_id, source_id, node)
     }
@@ -449,6 +491,7 @@ impl<'a> ClientWorldMut<'a> {
         segment_id: SegmentId,
         source_id: PassiveFluidSourceId,
     ) -> Result<(), PassiveFluidSourceError> {
+        self.assert_not_resyncing("detach_passive_fluid_source");
         self.core.detach_passive_fluid_source(segment_id, source_id)
     }
 
@@ -458,6 +501,7 @@ impl<'a> ClientWorldMut<'a> {
         input_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        self.assert_not_resyncing("connect_fluid_input");
         let result = self
             .core
             .connect_fluid_input(factory, input_index, junction)?;
@@ -475,6 +519,7 @@ impl<'a> ClientWorldMut<'a> {
         factory: FactoryRef,
         input_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        self.assert_not_resyncing("disconnect_fluid_input");
         let result = self.core.disconnect_fluid_input(factory, input_index)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(
@@ -491,6 +536,7 @@ impl<'a> ClientWorldMut<'a> {
         output_index: usize,
         junction: FluidNodeRef,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        self.assert_not_resyncing("connect_fluid_output");
         let result = self
             .core
             .connect_fluid_output(factory, output_index, junction)?;
@@ -508,6 +554,7 @@ impl<'a> ClientWorldMut<'a> {
         factory: FactoryRef,
         output_index: usize,
     ) -> Result<FluidNodeRemovalResult, FluidNodeError> {
+        self.assert_not_resyncing("disconnect_fluid_output");
         let result = self.core.disconnect_fluid_output(factory, output_index)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(
@@ -523,6 +570,7 @@ impl<'a> ClientWorldMut<'a> {
         port_a: FactoryFluidPort,
         port_b: FactoryFluidPort,
     ) -> Result<FluidConnectionMutationResult, FluidNodeError> {
+        self.assert_not_resyncing("connect_factory_fluid_ports");
         let result = self.core.connect_factory_fluid_ports(port_a, port_b)?;
         let world_id = self.core.id();
         self.services.sync_factory_caches_batch(

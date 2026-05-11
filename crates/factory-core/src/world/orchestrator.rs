@@ -190,6 +190,34 @@ impl std::fmt::Display for AddSegmentError {
 
 impl std::error::Error for AddSegmentError {}
 
+/// Error returned when [`Universe::apply_world_snapshot`] cannot apply
+/// the bundle.
+#[derive(Debug, Clone)]
+pub enum ApplyWorldSnapshotError {
+    /// The world bucket has not been minted yet. Expected order:
+    /// `apply_universe_context` (full resync) or `ensure_world` (via
+    /// `handle_world_subscribed_inner` on subscribe-driven resync)
+    /// must run before the bundle apply for this `world_id`.
+    WorldNotFound { world_id: WorldId },
+}
+
+impl std::fmt::Display for ApplyWorldSnapshotError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            ApplyWorldSnapshotError::WorldNotFound { world_id } => {
+                write!(
+                    f,
+                    "apply_world_snapshot: world {:?} does not exist; \
+                     apply_universe_context or ensure_world must run first",
+                    world_id
+                )
+            }
+        }
+    }
+}
+
+impl std::error::Error for ApplyWorldSnapshotError {}
+
 /// A power-closed segment group. All segments within a World share
 /// power networks and can contain stations in the same drone networks.
 /// Cross-World power connections are a type error.
@@ -353,7 +381,7 @@ impl World {
         let segments: Vec<(SegmentId, super::segment::Segment)> = self
             .segments
             .iter()
-            .map(|(&id, seg_arc)| (id, seg_arc.lock().unwrap().clone()))
+            .map(|(&id, seg_arc)| (id, seg_arc.lock().expect("segment lock poisoned").clone()))
             .collect();
         let repr = WorldHashRepr {
             snapshot: self.snapshot(),
@@ -501,11 +529,11 @@ pub struct Universe {
     /// the demander's `incoming_demand_expirations` queue, releasing
     /// the slot reservation symmetrically on server and client.
     ///
-    /// Cleared every tick after `run_phase2` consumes it. Not
-    /// snapshotted — the snapshot includes the post-cleanup network
-    /// state, and the segment-side `pending_requests` is also
-    /// snapshotted, so resync converges without replaying these
-    /// cleanup-driven expirations.
+    /// Cleared every tick after `run_phase2` consumes it. Persisted
+    /// defensively in [`super::snapshot::UniverseSnapshot`] /
+    /// [`super::snapshot::UniverseContext`] so a resync mid-tick
+    /// preserves entries that haven't yet rolled into
+    /// `NetworkOutputs.demand_expirations`.
     pending_drone_demand_expirations: Vec<crate::drone::messages::DemandExpired>,
 
     /// Phase 1.6 wire-propagation budget for drone-flight events,
@@ -1722,6 +1750,45 @@ impl Universe {
 
         // Render registry.
         self.upsert_active_flight(*flight);
+    }
+
+    /// Phase 2 — returns every pending `DemandExpired` whose apply
+    /// will touch `world_id`'s segments. Used by the per-world
+    /// resync path: subscribe-driven resync skips
+    /// `SendUniverseContext` (which carries the universe-wide map),
+    /// so the per-world subset rides `WorldSnapshotBundle` instead.
+    ///
+    /// An entry "touches" `world_id` when:
+    ///   - `demander_segment.world == world_id`, OR
+    ///   - the entry references an active flight whose `src.segment`
+    ///     or `dst.segment` belongs to `world_id` (the apply path
+    ///     sweeps both endpoints; both clients need the entry).
+    pub fn pending_demand_expired_applies_touching_world(
+        &self,
+        world_id: WorldId,
+    ) -> Vec<DemandExpired> {
+        let mut out: Vec<DemandExpired> = Vec::new();
+        for entries in self.pending_demand_expired_applies.values() {
+            for expired in entries {
+                let demander_world = self
+                    .segment_to_world
+                    .get(&expired.demander_segment)
+                    .copied();
+                let touches_via_demander = demander_world == Some(world_id);
+                let touches_via_flight = self
+                    .active_flights
+                    .get(&(expired.network_id, expired.flight_id))
+                    .is_some_and(|af| {
+                        self.segment_to_world.get(&af.flight.src.segment).copied() == Some(world_id)
+                            || self.segment_to_world.get(&af.flight.dst.segment).copied()
+                                == Some(world_id)
+                    });
+                if touches_via_demander || touches_via_flight {
+                    out.push(*expired);
+                }
+            }
+        }
+        out
     }
 
     /// Phase 1.6 — schedules a [`DemandExpired`] for application at
@@ -3099,7 +3166,7 @@ impl Universe {
             .drone_networks
             .iter()
             .map(|(id, arc)| {
-                let net = arc.lock().unwrap().clone();
+                let net = arc.lock().expect("drone network lock poisoned").clone();
                 (id, net)
             })
             .collect();
@@ -3149,7 +3216,7 @@ impl Universe {
         let drone_networks: Vec<(DroneNetworkId, DroneNetwork)> = self
             .drone_networks
             .iter()
-            .map(|(id, arc)| (id, arc.lock().unwrap().clone()))
+            .map(|(id, arc)| (id, arc.lock().expect("drone network lock poisoned").clone()))
             .collect();
 
         let active_flights_projection: Vec<ActiveFlight> =
@@ -3332,7 +3399,17 @@ impl Universe {
         world_snapshot: super::snapshot::WorldSnapshot,
         segments: Vec<(SegmentId, super::segment::Segment)>,
         active_flights_touching_world: Vec<ActiveFlight>,
-    ) {
+    ) -> Result<(), ApplyWorldSnapshotError> {
+        // Verify the world exists up front so we can return a typed
+        // error instead of panicking. Subscribe-driven resync minted
+        // the bucket via `ensure_world` on the prior
+        // `ReceiveWorldSubscribed`; full resync minted it via
+        // `apply_universe_context`. A bundle for an unknown world
+        // means a misordered or replayed wire stream.
+        if !self.worlds.contains_key(world_id) {
+            return Err(ApplyWorldSnapshotError::WorldNotFound { world_id });
+        }
+
         // Drop the segment_to_world index entries for the segments
         // currently routed to this world. Iterate-then-drain to avoid
         // a simultaneous read+write on `worlds` / `segment_to_world`.
@@ -3345,10 +3422,17 @@ impl Universe {
             self.segment_to_world.remove(seg_id);
         }
 
-        let world = self.worlds.get_mut(world_id).expect(
-            "apply_world_snapshot requires the world to already exist \
-             (apply_universe_context must run first to mint the bucket)",
-        );
+        // Update `segment_to_world` for the bundle's segments first
+        // so the subsequent `&mut World` borrow stays disjoint from
+        // the index for the rest of the function.
+        for (id, _) in &segments {
+            self.segment_to_world.insert(*id, world_id);
+        }
+
+        let world = self
+            .worlds
+            .get_mut(world_id)
+            .expect("checked above via contains_key");
         world.segments.clear();
         world.segment_ids_cache.clear();
 
@@ -3375,22 +3459,46 @@ impl Universe {
         world.power_cycles = world_snapshot.power_cycles;
         world.coords = world_snapshot.coords;
 
-        // Install bundle segments fresh.
+        // Install bundle segments fresh. World borrow stays alive
+        // for the whole loop — no inner re-fetch / unwrap needed.
         for (id, mut segment) in segments {
             segment.rebuild_derived_state();
-            self.segment_to_world.insert(id, world_id);
-            let world = self.worlds.get_mut(world_id).unwrap();
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
         }
 
-        // Upsert per-world render-only flight entries. Other
-        // worlds' projections (already in `active_flights`) are
-        // preserved — this apply is per-world.
+        // Evict pre-existing flight entries touching this world
+        // before upsert. Without this, flights that ended /
+        // cancelled on the server between snapshot windows persist
+        // as ghost entries (renderer iterates `active_flights` and
+        // draws drones that no longer exist server-side). Other
+        // worlds' projections are intentionally preserved — this
+        // apply is per-world, and full-resync uses
+        // `apply_universe_context` which `clear()`s the registry.
+        //
+        // Test membership against the union of (old segments removed
+        // from this world) and (new segments installed by the
+        // bundle). Old segments are gone from `segment_to_world` by
+        // now, so we need the explicit set captured up front.
+        let mut world_segments: std::collections::BTreeSet<SegmentId> =
+            existing_segments.iter().copied().collect();
+        // The new segment IDs were inserted into `segment_to_world`
+        // earlier in this fn pointing to `world_id`; collect them
+        // back out for membership testing.
+        for (&seg_id, &assigned) in &self.segment_to_world {
+            if assigned == world_id {
+                world_segments.insert(seg_id);
+            }
+        }
+        self.active_flights.retain(|_, af| {
+            !world_segments.contains(&af.flight.src.segment)
+                && !world_segments.contains(&af.flight.dst.segment)
+        });
         for entry in active_flights_touching_world {
             self.active_flights
                 .insert((entry.flight.network_id, entry.flight.flight_id), entry);
         }
+        Ok(())
     }
 
     /// Returns a 64-bit hash of the canonical universe state.
