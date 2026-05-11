@@ -162,6 +162,9 @@ pub enum CancelError {
         request_id: u64,
         apply_at_tick: factory_types::Ticks,
     },
+    /// Phase 2H — the client is in AwaitingResync. The local gate
+    /// rejects player-initiated cancels before they hit the wire.
+    AwaitingResync { request_id: u64 },
 }
 
 /// Errors produced by [`WorldMutator`] during local-side request
@@ -201,6 +204,12 @@ pub enum WorldMutationError {
         /// would have added.
         attempted: usize,
     },
+    /// Phase 2H — the client is in AwaitingResync. The local gate
+    /// rejects player input before it hits the wire so the UI can
+    /// grey out controls during the resync window. The server's
+    /// matching gate (Phase 2G) covers the path for clients that
+    /// bypass this check.
+    AwaitingResync,
 }
 
 /// World-scoped wire-submission facade.
@@ -217,6 +226,12 @@ pub struct WorldMutator<'a> {
     overlay: &'a mut OverlayService,
     pending_constructions: &'a mut PendingConstructions,
     cache_view: OverlayCacheView<'a>,
+    /// Phase 2H — snapshot of `SimState.awaiting_resync` at WorldMutator
+    /// construction. The top-of-method gates check this flag and reject
+    /// player input before the wire pipeline runs. The constructor
+    /// snapshots the value to avoid re-borrowing `SimState` past the
+    /// disjoint-field split that yields the WorldMutator.
+    awaiting_resync: bool,
 }
 
 impl<'a> WorldMutator<'a> {
@@ -227,6 +242,7 @@ impl<'a> WorldMutator<'a> {
         overlay: &'a mut OverlayService,
         pending_constructions: &'a mut PendingConstructions,
         cache_view: OverlayCacheView<'a>,
+        awaiting_resync: bool,
     ) -> Self {
         Self {
             world_id,
@@ -235,6 +251,7 @@ impl<'a> WorldMutator<'a> {
             overlay,
             pending_constructions,
             cache_view,
+            awaiting_resync,
         }
     }
 
@@ -274,6 +291,12 @@ impl<'a> WorldMutator<'a> {
         segment: SegmentId,
         operations: Vec<SegmentOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
+        // Phase 2H — local gate. Reject player input before it hits
+        // the wire so the UI can grey out controls during the resync
+        // window. Server-side (Phase 2G) covers the bypass path.
+        if self.awaiting_resync {
+            return Err(WorldMutationError::AwaitingResync);
+        }
         match self.universe.world_for_segment(segment) {
             None => return Err(WorldMutationError::SegmentNotFound { segment }),
             Some(w) if w != self.world_id => {
@@ -703,6 +726,10 @@ impl<'a> WorldMutator<'a> {
         &mut self,
         ops: Vec<PowerTopologyOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
+        // Phase 2H — local gate. See request_segment for rationale.
+        if self.awaiting_resync {
+            return Err(WorldMutationError::AwaitingResync);
+        }
         // World existence is guaranteed by `ClientWorldMut` construction,
         // but we re-check through `universe.world()` so the early-validator
         // path is self-contained.
@@ -765,6 +792,10 @@ impl<'a> WorldMutator<'a> {
     ///   awaiting the `SegmentMutationScheduled` broadcast that carries the
     ///   handle.
     pub fn cancel(&mut self, request_id: u64) -> Result<Vec<ClientOutput>, CancelError> {
+        // Phase 2H — local gate. See request_segment for rationale.
+        if self.awaiting_resync {
+            return Err(CancelError::AwaitingResync { request_id });
+        }
         if let Some(&handle) = self.requests.request_to_handle.get(&request_id) {
             // Phase 2F — conservative local pre-check. Walk the
             // scheduled queues for this handle; if the apply tick is

@@ -1398,6 +1398,57 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
 }
 
 #[test]
+fn awaiting_resync_rejects_player_mutation_client_side() {
+    // Phase 2H — the local gate blocks `request_segment` while the
+    // client is in `AwaitingResync`. Use the existing D1-era
+    // auto-resync-on-fresh-subscribe path to flip the flag, then
+    // assert the gate fires.
+    use factory_client::{SubscribeError, WorldMutationError};
+
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+    let new_world = factory_types::WorldId(99);
+
+    // Subscribe to a fresh world — server acks → handle_world_subscribed_inner
+    // auto-sets `awaiting_resync = true` and emits a RequestResync.
+    let ack_outputs = client.process(ClientInput::ReceiveWorldSubscribed(
+        factory_protocol::WorldSubscribed {
+            request_id: factory_types::ClientRequestId(1),
+            world_id: new_world,
+        },
+    ));
+    assert!(
+        ack_outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::RequestResync { local_checksum, .. } if local_checksum.is_none()
+        )),
+        "fresh subscribe must auto-emit RequestResync",
+    );
+
+    // Now the awaiting_resync flag is set. request_segment must fail.
+    let err = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        )
+        .unwrap_err();
+    assert!(matches!(err, WorldMutationError::AwaitingResync));
+
+    // Subscribe gate fires too.
+    let subscribe_err = client.subscribe_world(new_world).unwrap_err();
+    assert!(matches!(subscribe_err, SubscribeError::AwaitingResync));
+
+    // Unsubscribe gate also fires.
+    let unsubscribe_err = client.unsubscribe_world(new_world).unwrap_err();
+    assert!(matches!(unsubscribe_err, SubscribeError::AwaitingResync));
+}
+
+#[test]
 fn request_mutation_emits_send_request() {
     let (mut client, segment_id) = setup_networked_client();
     let world_id = WorldId(0);

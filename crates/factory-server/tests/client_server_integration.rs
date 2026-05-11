@@ -5244,7 +5244,7 @@ mod boot_migration_tests {
         );
 
         // Client subscribes — produces SendSubscribeWorld output.
-        let (request_id, client_outs) = client.subscribe_world(world);
+        let (request_id, client_outs) = client.subscribe_world(world).unwrap();
         assert_eq!(client_outs.len(), 1);
         let subscribe_request = match &client_outs[0] {
             factory_client::ClientOutput::SendSubscribeWorld(req) => req.clone(),
@@ -5295,7 +5295,7 @@ mod boot_migration_tests {
     fn subscribe_rejected_surfaces_as_client_output() {
         let mut client = NetworkedClient::new();
         let bogus = WorldId(999);
-        let (req_id, _) = client.subscribe_world(bogus);
+        let (req_id, _) = client.subscribe_world(bogus).unwrap();
 
         let outputs = client.process(ClientInput::ReceiveSubscribeRejected(
             factory_protocol::SubscribeRejected {

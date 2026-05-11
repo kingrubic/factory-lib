@@ -197,6 +197,11 @@ pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
     requests: &'a mut ClientRequestBookkeeping,
+    /// Phase 2H — snapshot of `SimState.awaiting_resync` at the
+    /// `world_mut()` entry point. Forwarded to [`WorldMutator`] so
+    /// player-input gates can fire without a fresh `SimState`
+    /// reborrow.
+    awaiting_resync: bool,
 }
 
 impl<'a> ClientWorldMut<'a> {
@@ -204,11 +209,13 @@ impl<'a> ClientWorldMut<'a> {
         core: WorldMut<'a>,
         services: &'a mut ClientServices,
         requests: &'a mut ClientRequestBookkeeping,
+        awaiting_resync: bool,
     ) -> Self {
         Self {
             core,
             services,
             requests,
+            awaiting_resync,
         }
     }
 
@@ -241,6 +248,7 @@ impl<'a> ClientWorldMut<'a> {
             overlay,
             pending_constructions,
             cache_view,
+            self.awaiting_resync,
         )
     }
 

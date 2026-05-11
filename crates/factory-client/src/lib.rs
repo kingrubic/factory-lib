@@ -122,6 +122,21 @@ pub use world::{ClientWorldMut, ClientWorldRef, ObservationMut, ObservationRef, 
 use world_mutations::ClientRequestBookkeeping;
 pub use world_mutations::{CancelError, SubmissionAck, WorldMutationError, WorldMutator};
 
+/// Errors produced by [`NetworkedClient::subscribe_world`] /
+/// [`NetworkedClient::unsubscribe_world`] before the wire request is
+/// emitted (Phase 2H). The server-side gate (Phase 2G) covers the
+/// bypass path with the same shape; this type is the local-API
+/// surface so the embedder can grey out subscription controls.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SubscribeError {
+    /// The client is in `AwaitingResync` — a resync bundle is in
+    /// flight. Subscription state will reconcile via the resync's
+    /// authoritative `assigned_worlds`; the caller can retry after
+    /// the resync clears.
+    AwaitingResync,
+}
+
 // Full crate re-exports — game clients should depend only on factory-client
 pub use factory_core;
 pub use factory_types;
@@ -717,11 +732,13 @@ impl NetworkedClient {
     /// can submit segment mutations and power-topology requests for this
     /// world.
     pub fn world_mut(&mut self, id: WorldId) -> Option<ClientWorldMut<'_>> {
+        let awaiting_resync = self.sim_state.awaiting_resync;
         let core = self.host.universe_mut().world_mut(id)?;
         Some(ClientWorldMut::new(
             core,
             &mut self.services,
             &mut self.sim_state.requests,
+            awaiting_resync,
         ))
     }
 
@@ -1195,28 +1212,49 @@ impl NetworkedClient {
     /// the caller can correlate with the eventual
     /// [`ClientInput::ReceiveWorldSubscribed`] /
     /// [`ClientInput::ReceiveSubscribeRejected`].
-    pub fn subscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
+    ///
+    /// Phase 2H — returns [`SubscribeError::AwaitingResync`] if the
+    /// client is currently in `AwaitingResync`. The server-side gate
+    /// (Phase 2G) covers the bypass path with the same rejection.
+    pub fn subscribe_world(
+        &mut self,
+        world_id: WorldId,
+    ) -> Result<(ClientRequestId, Vec<ClientOutput>), SubscribeError> {
+        if self.sim_state.awaiting_resync {
+            return Err(SubscribeError::AwaitingResync);
+        }
         let request_id = self.sim_state.alloc_client_request_id();
         let request = SubscribeWorld {
             request_id,
             world_id,
         };
-        (request_id, vec![ClientOutput::SendSubscribeWorld(request)])
+        Ok((request_id, vec![ClientOutput::SendSubscribeWorld(request)]))
     }
 
     /// Sibling of [`Self::subscribe_world`] for unsubscribing. Returns
     /// the [`ClientRequestId`] for correlation with the eventual
     /// [`ClientInput::ReceiveWorldUnsubscribed`].
-    pub fn unsubscribe_world(&mut self, world_id: WorldId) -> (ClientRequestId, Vec<ClientOutput>) {
+    ///
+    /// Phase 2H — returns [`SubscribeError::AwaitingResync`] while the
+    /// client is in AwaitingResync; the resync bundle reconciles
+    /// `assigned_worlds` authoritatively so submitting mid-resync
+    /// would race the install.
+    pub fn unsubscribe_world(
+        &mut self,
+        world_id: WorldId,
+    ) -> Result<(ClientRequestId, Vec<ClientOutput>), SubscribeError> {
+        if self.sim_state.awaiting_resync {
+            return Err(SubscribeError::AwaitingResync);
+        }
         let request_id = self.sim_state.alloc_client_request_id();
         let request = UnsubscribeWorld {
             request_id,
             world_id,
         };
-        (
+        Ok((
             request_id,
             vec![ClientOutput::SendUnsubscribeWorld(request)],
-        )
+        ))
     }
 
     fn handle_tick(
