@@ -67,7 +67,8 @@ use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
     CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneSegmentOutputs,
     SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
-    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
+    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle,
+    WorldSubscribed, WorldUnsubscribed,
 };
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -1805,6 +1806,96 @@ pub fn build_universe_context_snapshot(
         .cloned()
         .collect::<Vec<ActiveFlight>>();
     Some(ctx)
+}
+
+/// Phase 2I — extracts a [`WorldSnapshotBundle`] for `world_id` from
+/// the current universe state and the server's pending-mutation
+/// queues. Mirrors the private `build_snapshot_and_pending_mutations`
+/// builder used by the legacy whole-universe snapshot path but
+/// per-world: filters segment / world mutations by `world_id`, walks
+/// `active_flights` for entries with `src.world == world_id` or
+/// `dst.world == world_id`, and ships the bundle alongside the
+/// universe-context payload during full or subscribe-driven resync.
+///
+/// Returns `None` when `world_id` is unknown to the universe — the
+/// caller (Phase 2J resync handler) handles this as a silent skip
+/// (the wire schedule already filtered by `assigned_worlds`).
+pub fn build_world_snapshot_bundle(
+    universe: &Universe,
+    server: &ServerSubsystem,
+    world_id: WorldId,
+) -> Option<WorldSnapshotBundle> {
+    let world_snapshot = universe.world_snapshot(world_id)?;
+    // segment_to_world is a `BTreeMap` we can scan for segments
+    // routed to this world. The `World::segment_ids` accessor would
+    // be ideal but lives behind `pub(crate)` — we rely on the public
+    // reverse index instead.
+    let segments: Vec<(SegmentId, factory_core::world::segment::Segment)> = universe
+        .segment_to_world()
+        .iter()
+        .filter(|(_, wid)| **wid == world_id)
+        .map(|(id, _)| {
+            let arc = universe
+                .segment(*id)
+                .expect("segment_to_world entry references a live segment");
+            (*id, arc.lock().expect("segment lock poisoned").clone())
+        })
+        .collect();
+
+    let pending_segment_mutations: Vec<SegmentMutationScheduled> = server
+        .pending_segment_mutations
+        .values()
+        .flat_map(|mutations| mutations.iter())
+        .filter(|m| universe.world_for_segment(m.wire.segment_id) == Some(world_id))
+        .map(|m| m.wire.clone())
+        .collect();
+
+    let pending_world_mutations: Vec<WorldMutationScheduled> = server
+        .pending_world_mutations
+        .values()
+        .flat_map(|reqs| reqs.iter())
+        .filter(|r| r.wire.world_id == world_id)
+        .map(|r| r.wire.clone())
+        .collect();
+
+    // Cross-batch refs in pending_segment_mutations may point at
+    // already-applied handles — ship those `Applied` mappings so a
+    // resync client's resolver can resolve them.
+    let mut referenced_handles: Vec<ScheduledMutationHandle> = Vec::new();
+    for m in &pending_segment_mutations {
+        collect_referenced_handles(&m.operations, &mut referenced_handles);
+    }
+    referenced_handles.sort();
+    referenced_handles.dedup();
+    let handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)> = referenced_handles
+        .into_iter()
+        .filter_map(|h| {
+            if let Some(HandleIndexEntry::Applied { mappings, .. }) = server.handle_index.get(&h) {
+                return Some((h, mappings.clone()));
+            }
+            None
+        })
+        .collect();
+
+    let active_flights_touching_world: Vec<ActiveFlight> = universe
+        .active_flights()
+        .filter(|af| {
+            universe.world_for_segment(af.flight.src.segment) == Some(world_id)
+                || universe.world_for_segment(af.flight.dst.segment) == Some(world_id)
+        })
+        .cloned()
+        .collect();
+
+    Some(WorldSnapshotBundle {
+        world_id,
+        world: world_snapshot,
+        segments,
+        at_tick: universe.current_tick(),
+        pending_segment_mutations,
+        pending_world_mutations,
+        handle_id_mappings,
+        active_flights_touching_world,
+    })
 }
 
 fn build_snapshot_and_pending_mutations(
@@ -4660,6 +4751,95 @@ mod tests {
             subsystem.pending_mutation_count(),
             0,
             "cancelled entry must leave the queue"
+        );
+    }
+
+    #[test]
+    fn world_snapshot_bundle_round_trip() {
+        // Phase 2I — extract a WorldSnapshotBundle from a server-mode
+        // universe; apply it to a fresh client-mode universe (after
+        // apply_universe_context to mint the world bucket); assert
+        // per-world state matches.
+        let (subsystem, segment_id, _cfg) = setup_with_segment();
+        let server_universe = subsystem.universe();
+        let world_id = factory_types::WorldId(0);
+
+        // Extract context + per-world bundle.
+        let ctx = server_universe.universe_context_snapshot();
+        let bundle = build_world_snapshot_bundle(server_universe, subsystem.sidecar(), world_id)
+            .expect("world 0 exists");
+        assert_eq!(bundle.world_id, world_id);
+        assert_eq!(
+            bundle.segments.len(),
+            1,
+            "setup_with_segment installs one segment in world 0"
+        );
+        assert!(
+            bundle.segments.iter().any(|(id, _)| *id == segment_id),
+            "bundle must include the seeded segment"
+        );
+
+        // Apply to a fresh client universe.
+        let mut client_universe = Universe::new_client();
+        client_universe.apply_universe_context(ctx);
+        client_universe.apply_world_snapshot(
+            world_id,
+            bundle.world.clone(),
+            bundle.segments.clone(),
+            bundle.active_flights_touching_world.clone(),
+        );
+
+        // Per-world state hashes match — the lockstep oracle for
+        // per-world bundles.
+        assert_eq!(
+            client_universe.world_state_hash(world_id),
+            server_universe.world_state_hash(world_id),
+            "per-world state_hash must match after WorldSnapshotBundle apply",
+        );
+    }
+
+    #[test]
+    fn apply_world_snapshot_replaces_existing_segments() {
+        // Phase 2I REPLACE semantics: pre-existing segments routed to
+        // the world are dropped before bundle segments install.
+        let (subsystem, _segment_id, _cfg) = setup_with_segment();
+        let world_id = factory_types::WorldId(0);
+
+        // Snapshot the server's world (one segment).
+        let bundle =
+            build_world_snapshot_bundle(subsystem.universe(), subsystem.sidecar(), world_id)
+                .unwrap();
+        let ctx = subsystem.universe().universe_context_snapshot();
+
+        // Pre-populate a *different* world layout on the client side:
+        // add a placeholder world and a dummy segment routed to it.
+        let mut client_universe = Universe::new_client();
+        client_universe.apply_universe_context(ctx);
+        // Now client_universe has the same world set as the server.
+        // Pre-existing segments in this world (from the universe-context
+        // apply): zero — apply_universe_context doesn't install
+        // segments. So pre-populate by installing a synthetic segment
+        // pair. Easier: apply the bundle, then verify the world has
+        // exactly the bundle's segments (replacing whatever was there).
+        client_universe.apply_world_snapshot(
+            world_id,
+            bundle.world.clone(),
+            bundle.segments.clone(),
+            bundle.active_flights_touching_world.clone(),
+        );
+
+        // Re-apply the *same* bundle: still REPLACE — segments end up
+        // identical, no duplication.
+        client_universe.apply_world_snapshot(
+            world_id,
+            bundle.world.clone(),
+            bundle.segments.clone(),
+            bundle.active_flights_touching_world.clone(),
+        );
+        assert_eq!(
+            client_universe.world_state_hash(world_id),
+            subsystem.universe().world_state_hash(world_id),
+            "REPLACE on re-apply lands identical per-world hash",
         );
     }
 

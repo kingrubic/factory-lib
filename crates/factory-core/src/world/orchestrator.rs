@@ -3282,6 +3282,117 @@ impl Universe {
         self.current_tick = tick;
     }
 
+    /// Returns the reverse-index map `SegmentId → owning WorldId`.
+    /// Used by Phase 2I's per-world bundle builder to find every
+    /// segment routed to a given world.
+    pub fn segment_to_world(&self) -> &BTreeMap<SegmentId, WorldId> {
+        &self.segment_to_world
+    }
+
+    /// Phase 2I — extracts the per-world snapshot slice for
+    /// `world_id`. Returns `None` if the world doesn't exist.
+    /// Mirrors [`Self::universe_context_snapshot`] for the per-world
+    /// payload — the segments and `active_flights` filter are the
+    /// caller's job (Phase 2I's `build_world_snapshot_bundle` in
+    /// `factory-server`).
+    pub fn world_snapshot(&self, world_id: WorldId) -> Option<super::snapshot::WorldSnapshot> {
+        Some(self.worlds.get(world_id)?.snapshot())
+    }
+
+    /// Phase 2I REPLACE-style applier for one world's per-world
+    /// snapshot slice. Mirrors the per-world fan-out in
+    /// [`Self::from_snapshot`] but addresses a single `world_id`:
+    /// drops every segment currently routed to this world, swaps in
+    /// the bundle's power-half state, and installs the bundle's
+    /// segments fresh (with `rebuild_derived_state` so transient
+    /// scratch fields are reconstructed).
+    ///
+    /// `world_id` must already exist on the universe (the matching
+    /// [`Self::apply_universe_context`] call is the prerequisite — the
+    /// universe-context apply mints the world bucket; this apply
+    /// fills it). Panics if the world is absent: a Phase-2J resync
+    /// stream is expected to deliver the universe-context payload
+    /// *before* any per-world bundle.
+    ///
+    /// **`active_flights_touching_world`**: Phase 2I-specific render
+    /// projection — flights whose `src.world` or `dst.world` matches
+    /// the bundle's world. The apply path upserts each entry into
+    /// `Universe::active_flights`, mirroring the per-recipient filter
+    /// from `apply_universe_context`. Idempotent on re-apply.
+    ///
+    /// **Pending mutations and handle mappings (wire payload only)**:
+    /// `WorldSnapshotBundle` carries `pending_segment_mutations`,
+    /// `pending_world_mutations`, and `handle_id_mappings`. Those are
+    /// SimState concerns and the client applies them to its own
+    /// bookkeeping; this method consumes only the Universe-side
+    /// slice. Phase 2J wires the SimState side.
+    pub fn apply_world_snapshot(
+        &mut self,
+        world_id: WorldId,
+        world_snapshot: super::snapshot::WorldSnapshot,
+        segments: Vec<(SegmentId, super::segment::Segment)>,
+        active_flights_touching_world: Vec<ActiveFlight>,
+    ) {
+        // Drop the segment_to_world index entries for the segments
+        // currently routed to this world. Iterate-then-drain to avoid
+        // a simultaneous read+write on `worlds` / `segment_to_world`.
+        let existing_segments: Vec<SegmentId> = self
+            .worlds
+            .get(world_id)
+            .map(|w| w.segment_ids_cache.iter().copied().collect())
+            .unwrap_or_default();
+        for seg_id in &existing_segments {
+            self.segment_to_world.remove(seg_id);
+        }
+
+        let world = self.worlds.get_mut(world_id).expect(
+            "apply_world_snapshot requires the world to already exist \
+             (apply_universe_context must run first to mint the bucket)",
+        );
+        world.segments.clear();
+        world.segment_ids_cache.clear();
+
+        // Replace power half from the bundle (mirrors
+        // `from_snapshot_with_mode`'s per-world block).
+        let mut power_network_generations = world_snapshot.power_network_generations;
+        world.power_networks = DenseMap::new();
+        for (id, network) in world_snapshot.power_networks {
+            world.power_networks.insert(id, network);
+            grow_generations_to_fit(&mut power_network_generations, id.idx());
+        }
+        world.power_network_generations = power_network_generations;
+        world.power_node_graph = world_snapshot.power_node_graph;
+        world.energy_buffer_arrays = world_snapshot.energy_buffer_arrays;
+        world.node_buffers = world_snapshot.node_buffers;
+        world.passive_consumer_arrays = world_snapshot.passive_consumer_arrays;
+        world.node_passive_consumers = world_snapshot.node_passive_consumers;
+        world.active_power_buffer_arrays = world_snapshot.active_power_buffer_arrays;
+        world.node_active_buffers = world_snapshot.node_active_buffers;
+        world.passive_generator_arrays = world_snapshot.passive_generator_arrays;
+        world.node_passive_generators = world_snapshot.node_passive_generators;
+        world.cyclic_generator_arrays = world_snapshot.cyclic_generator_arrays;
+        world.node_cyclic_generators = world_snapshot.node_cyclic_generators;
+        world.power_cycles = world_snapshot.power_cycles;
+        world.coords = world_snapshot.coords;
+
+        // Install bundle segments fresh.
+        for (id, mut segment) in segments {
+            segment.rebuild_derived_state();
+            self.segment_to_world.insert(id, world_id);
+            let world = self.worlds.get_mut(world_id).unwrap();
+            world.segments.insert(id, Arc::new(Mutex::new(segment)));
+            world.segment_ids_cache.insert(id);
+        }
+
+        // Upsert per-world render-only flight entries. Other
+        // worlds' projections (already in `active_flights`) are
+        // preserved — this apply is per-world.
+        for entry in active_flights_touching_world {
+            self.active_flights
+                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
+        }
+    }
+
     /// Returns a 64-bit hash of the canonical universe state.
     ///
     /// MVP implementation: serializes a [`UniverseSnapshot`] via rkyv and

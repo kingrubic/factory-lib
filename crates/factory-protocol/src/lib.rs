@@ -90,6 +90,81 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// `factory_protocol` for uniform naming.
 pub use factory_core::world::UniverseContext;
 
+/// Phase 2I — per-world snapshot payload. Shipped per subscribed world
+/// during full resync (Phase 2J) and subscribe-driven resync flows.
+/// Carries the per-world simulation state (power half + segments) plus
+/// the wire-format pending-mutation reshipments and pre-snapshot
+/// handle mappings so the client can rehydrate its bookkeeping
+/// alongside the universe-side state.
+///
+/// **Universe-side application** uses
+/// [`factory_core::world::Universe::apply_world_snapshot`] with the
+/// `world_id`, `world`, `segments`, and `active_flights_touching_world`
+/// fields. **SimState-side application** consumes the
+/// `pending_segment_mutations`, `pending_world_mutations`, and
+/// `handle_id_mappings` fields — those decompose into the client's
+/// `ClientRequestBookkeeping`. The Phase-2J wire-receive path performs
+/// both steps in `handle_world_snapshot_inner`.
+///
+/// **REPLACE semantics on apply**: every previously-installed segment
+/// for the bundle's `world_id` is dropped, the power half is
+/// overwritten, and bundle segments install fresh. Coords come from
+/// the bundle's `world.coords`, overwriting any placeholder coords
+/// from the universe-context apply.
+#[derive(Archive, Deserialize, Serialize, Clone)]
+pub struct WorldSnapshotBundle {
+    pub world_id: WorldId,
+    pub world: factory_core::world::WorldSnapshot,
+    pub segments: Vec<(SegmentId, factory_core::world::segment::Segment)>,
+    /// Universe tick the bundle was extracted at. Phase-2J uses this
+    /// to discard buffered `ServerTick`s with `tick <= at_tick`
+    /// (already covered by the snapshot).
+    pub at_tick: Ticks,
+    /// Mutations scheduled for this world but not yet applied. Client
+    /// rehydrates its segment-scheduled queue from this list.
+    pub pending_segment_mutations: Vec<SegmentMutationScheduled>,
+    /// Power-topology requests scheduled for this world but not yet
+    /// applied. Client rehydrates its power-topology scheduled queue.
+    pub pending_world_mutations: Vec<WorldMutationScheduled>,
+    /// Terminal `AppliedMappings` for pre-snapshot handles referenced
+    /// by cross-batch refs in [`Self::pending_segment_mutations`].
+    /// Client restores these into its local `handle_mappings` mirror
+    /// so the resolver can resolve those refs at apply time.
+    pub handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
+    /// Render-only projection of in-flight drones touching this
+    /// world (`src.world == world_id` or `dst.world == world_id`).
+    /// Subscribe-driven resync populates `Universe::active_flights`
+    /// from this; full-resync paths use the universe-wide
+    /// `UniverseContext.active_flights_projection` instead.
+    pub active_flights_touching_world: Vec<factory_core::world::ActiveFlight>,
+}
+
+impl std::fmt::Debug for WorldSnapshotBundle {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        // Segment doesn't implement Debug; project the bundle's
+        // metadata so the wire payload still produces useful Debug
+        // output without dragging Debug onto Segment.
+        f.debug_struct("WorldSnapshotBundle")
+            .field("world_id", &self.world_id)
+            .field("at_tick", &self.at_tick)
+            .field("segments", &self.segments.len())
+            .field(
+                "pending_segment_mutations",
+                &self.pending_segment_mutations.len(),
+            )
+            .field(
+                "pending_world_mutations",
+                &self.pending_world_mutations.len(),
+            )
+            .field("handle_id_mappings", &self.handle_id_mappings.len())
+            .field(
+                "active_flights_touching_world",
+                &self.active_flights_touching_world.len(),
+            )
+            .finish()
+    }
+}
+
 // =============================================================================
 // Per-handle terminal mappings (scope-typed)
 // =============================================================================
@@ -324,7 +399,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 16;
+pub const PROTOCOL_VERSION: u32 = 17;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
