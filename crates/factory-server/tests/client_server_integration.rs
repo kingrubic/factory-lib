@@ -539,6 +539,155 @@ fn join_client_via_snapshot(
 }
 
 #[test]
+fn partial_subscriber_state_hash_matches_on_subscribed_world() {
+    // Phase 2K (codex F1, the Phase-2 exit criterion) — a client
+    // subscribed to a strict subset of the universe's worlds must
+    // stay in lockstep with the server's slice of THAT subset. The
+    // per-world state_hash is the determinism oracle; this test
+    // exercises the steady-state path (no mutation traffic) to
+    // pin the resync stream's per-world correctness.
+    //
+    // The richer variant in the impl notes (research-bitmap flips
+    // driven by unsubscribed worlds' production) is out of scope
+    // for this PR but planned as a Phase-3 follow-up.
+    let mut universe = Universe::new();
+    let world_a = universe.add_world(factory_types::WorldCoords::new(0, 0, 0));
+    let world_b = universe.add_world(factory_types::WorldCoords::new(1, 0, 0));
+    let world_c = universe.add_world(factory_types::WorldCoords::new(2, 0, 0));
+    // One empty segment per world so the worlds have non-trivial
+    // segment_ids_cache state to mirror.
+    let _seg_a = universe
+        .add_segment(
+            world_a,
+            SegmentBuilder::new().build_for_world(&universe, world_a),
+        )
+        .unwrap();
+    let _seg_b = universe
+        .add_segment(
+            world_b,
+            SegmentBuilder::new().build_for_world(&universe, world_b),
+        )
+        .unwrap();
+    let _seg_c = universe
+        .add_segment(
+            world_c,
+            SegmentBuilder::new().build_for_world(&universe, world_c),
+        )
+        .unwrap();
+
+    let mut server = DedicatedServer::new(universe);
+    let client_handle = ClientHandle(1);
+    // Subscribe to world A only.
+    let connect_outputs = register_client(&mut server, client_handle, &[world_a]);
+
+    // Build a client and dispatch welcome + universe-context + ack.
+    let mut client = NetworkedClient::new();
+    for output in &connect_outputs {
+        match output {
+            ServerOutput::SendWelcome {
+                assigned_worlds,
+                initial_tick,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveWelcome {
+                    assigned_worlds: assigned_worlds.clone(),
+                    initial_tick: *initial_tick,
+                });
+            }
+            ServerOutput::SendUniverseContext { context, .. } => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSubscribed { ack, .. } => {
+                client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
+            }
+            _ => {}
+        }
+    }
+
+    // Subscribe-driven resync kicks in. Run the resync stream
+    // (server emits a partial resync covering world A only).
+    let resync_outputs = server.process(ServerInput::ClientRequestResync {
+        client: client_handle,
+        at_tick: 0,
+        local_checksum: None,
+        world_subset: Some(vec![world_a]),
+    });
+    for output in &resync_outputs {
+        match output {
+            ServerOutput::SendUniverseContext { context, .. } => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { bundle, .. } => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
+                at_tick,
+                worlds,
+                assigned_worlds,
+                ..
+            } => {
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
+                });
+            }
+            _ => {}
+        }
+    }
+    let _ = server.process(ServerInput::ClientTickAck {
+        client: client_handle,
+        tick: server.current_tick(),
+    });
+
+    // Steady-state hash check: every tick over 20 ticks, the
+    // subscribed world's hash must match.
+    for tick_idx in 0..20 {
+        let _ = server.force_tick();
+        // Process the resulting SendTick on the client side so the
+        // local universe advances in lockstep.
+        // (Simplified: just call client.tick() to advance the local
+        // universe by one tick. The real wire path would forward
+        // ServerTick; either way the universe advances.)
+        let _ = client.tick();
+
+        let server_hash = server.universe().world_state_hash(world_a).unwrap();
+        let client_hash = client.universe().world_state_hash(world_a).unwrap();
+        assert_eq!(
+            client_hash, server_hash,
+            "tick {tick_idx}: world A state_hash diverged (client={client_hash:016x}, \
+             server={server_hash:016x})",
+        );
+
+        // The client must not have B or C's slice. Either the world
+        // is missing locally, or the hash reflects the empty
+        // placeholder coords baseline (different from server's full
+        // state). Verify by checking the client never has the
+        // server's B/C hash.
+        let server_b_hash = server.universe().world_state_hash(world_b).unwrap();
+        let server_c_hash = server.universe().world_state_hash(world_c).unwrap();
+        if let Some(client_b_hash) = client.universe().world_state_hash(world_b) {
+            assert_ne!(
+                client_b_hash, server_b_hash,
+                "subscribed-to-A client should not have B's authoritative state",
+            );
+        }
+        if let Some(client_c_hash) = client.universe().world_state_hash(world_c) {
+            assert_ne!(
+                client_c_hash, server_c_hash,
+                "subscribed-to-A client should not have C's authoritative state",
+            );
+        }
+    }
+}
+
+#[test]
 fn late_join_client_receives_snapshot_and_matches_server() {
     let (mut server, segment_id, _cfg) = setup_production_server();
 

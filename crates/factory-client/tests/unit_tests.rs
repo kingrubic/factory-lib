@@ -1398,6 +1398,80 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
 }
 
 #[test]
+fn resync_complete_terminator_clears_awaiting_resync() {
+    // Phase 2K (codex F4) — `ReceiveResyncComplete` is the terminator
+    // that flips `awaiting_resync` back to false. After it lands, the
+    // 2H player-input gate no longer rejects.
+    use factory_client::WorldMutationError;
+    use factory_client::factory_core::world::Universe;
+
+    let (mut client, segment_id) = setup_networked_client();
+    let world_id = WorldId(0);
+    // setup_networked_client pre-assigns world 0; subscribe to a
+    // *new* world to trip awaiting_resync via the auto-RequestResync
+    // path (handle_world_subscribed_inner only fires when newly_subscribed).
+    let extra_world = factory_types::WorldId(99);
+
+    let ack_outputs = client.process(ClientInput::ReceiveWorldSubscribed(
+        factory_protocol::WorldSubscribed {
+            request_id: factory_types::ClientRequestId(1),
+            world_id: extra_world,
+        },
+    ));
+    assert!(
+        ack_outputs.iter().any(|o| matches!(
+            o,
+            ClientOutput::RequestResync {
+                world_subset: Some(_),
+                ..
+            }
+        )),
+        "subscribe-driven path must auto-emit RequestResync",
+    );
+
+    // Before terminator: 2H gate blocks player input.
+    let blocked = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(segment_id, vec![]);
+    assert!(matches!(blocked, Err(WorldMutationError::AwaitingResync)));
+
+    // Send a UniverseContext from a fresh server universe so the
+    // client has something to apply.
+    let mut server = Universe::new_sequential();
+    let _w = server.add_world(factory_types::WorldCoords::default());
+    let ctx = server.universe_context_snapshot();
+    let _ = client.process(ClientInput::ReceiveUniverseContext {
+        context: Box::new(ctx),
+    });
+
+    // ResyncComplete: drains buffer + clears the flag.
+    let _ = client.process(ClientInput::ReceiveResyncComplete {
+        at_tick: 0,
+        worlds: vec![world_id],
+        assigned_worlds: vec![world_id],
+    });
+
+    // After the terminator: 2H gate releases. The mutation goes
+    // through (or hits some other error, but NOT AwaitingResync).
+    let after = client
+        .world_mut(world_id)
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::AddStorage {
+                spec: StorageSpec::new(500, SlotLimitConfigId::NONE),
+            }],
+        );
+    assert!(
+        !matches!(after, Err(WorldMutationError::AwaitingResync)),
+        "after ResyncComplete the AwaitingResync gate must release; got {after:?}",
+    );
+}
+
+#[test]
 fn awaiting_resync_rejects_player_mutation_client_side() {
     // Phase 2H — the local gate blocks `request_segment` while the
     // client is in `AwaitingResync`. Use the existing D1-era
