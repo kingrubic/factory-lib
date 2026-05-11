@@ -1940,7 +1940,7 @@ fn handle_client_subscribe_world_impl(
     // remote client. The asymmetry is one-sided — `ClientConnected`
     // refuses the reserved handle, but subscribe accepts it because by
     // that point the client is already registered.
-    if !server.clients.contains_key(&client) {
+    let Some(client_state) = server.clients.get(&client) else {
         warn!(
             "Subscribe from unknown client {:?}, world={:?}",
             client, request.world_id
@@ -1951,6 +1951,20 @@ fn handle_client_subscribe_world_impl(
                 request_id: request.request_id,
                 world_id: request.world_id,
                 reason: SubscribeRejectionReason::UnknownClient,
+            },
+        }];
+    };
+    // Phase 2G — reject subscribe while AwaitingResync. The resync
+    // bundle's `assigned_worlds` is the authoritative subscription
+    // set; an in-flight subscribe arriving mid-resync would race the
+    // resync's installation. Clients should retry once resync clears.
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        return vec![ServerOutput::SendSubscribeRejected {
+            client,
+            rejection: SubscribeRejected {
+                request_id: request.request_id,
+                world_id: request.world_id,
+                reason: SubscribeRejectionReason::AwaitingResync,
             },
         }];
     }
@@ -2007,9 +2021,23 @@ fn handle_client_unsubscribe_world_impl(
     client: ClientHandle,
     request: UnsubscribeWorld,
 ) -> Vec<ServerOutput> {
-    if !server.clients.contains_key(&client) {
+    let Some(client_state) = server.clients.get(&client) else {
         warn!(
             "Unsubscribe from unknown client {:?}, world={:?}",
+            client, request.world_id
+        );
+        return vec![];
+    };
+    // Phase 2G — silently drop unsubscribe while AwaitingResync. The
+    // resync bundle's `assigned_worlds` is authoritative; if the
+    // unsubscribe corresponds to a world the resync drops, the
+    // resync handles it; if it corresponds to a world the resync
+    // keeps, the client will reconcile post-resync. WorldUnsubscribed
+    // is currently a wire ack with no rejection variant (best-effort
+    // by design — symmetric with the cancel-during-resync drop).
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        debug!(
+            "Unsubscribe from {:?} for world {:?} dropped: client AwaitingResync",
             client, request.world_id
         );
         return vec![];
@@ -2181,6 +2209,20 @@ fn handle_client_mutation_impl(
         }
     };
 
+    // Phase 2G — reject every ingress while the client is
+    // AwaitingResync. The client-side gate (Phase 2H) catches the
+    // well-behaved case; this is belt-and-suspenders for clients that
+    // bypass the local gate (race, misbehavior, third-party tooling).
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        return vec![ServerOutput::RejectMutation {
+            client,
+            rejection: SegmentMutationRejected {
+                request_id: request.request_id,
+                error: SegmentMutationErrorKind::AwaitingResync,
+            },
+        }];
+    }
+
     // World-level subscription is the source of truth for "client owns
     // this segment": worlds are the unit of clone-closure. A segment with
     // no owning world (orphan) fails closed.
@@ -2275,6 +2317,18 @@ fn handle_client_power_topology_impl(
         return vec![];
     };
 
+    // Phase 2G — reject every ingress while the client is
+    // AwaitingResync. See handle_client_mutation_impl for rationale.
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        return vec![ServerOutput::RejectPowerTopology {
+            client,
+            rejection: WorldMutationRejected {
+                request_id: request.request_id,
+                error: WorldMutationErrorKind::AwaitingResync,
+            },
+        }];
+    }
+
     if !client_state.assigned_worlds.contains(&request.world_id) {
         return vec![ServerOutput::RejectPowerTopology {
             client,
@@ -2366,9 +2420,20 @@ fn handle_client_cancel_scheduled_impl(
     client: ClientHandle,
     cancel: CancelScheduledMutation,
 ) -> Vec<ServerOutput> {
-    if !server.clients.contains_key(&client) {
+    let Some(client_state) = server.clients.get(&client) else {
         warn!(
             "Cancel from unknown client {:?}, handle={:?}",
+            client, cancel.handle
+        );
+        return vec![];
+    };
+    // Phase 2G — silently drop cancels arriving while the client is
+    // AwaitingResync. Cancel has no rejection wire variant (best-
+    // effort by design), so a debug log is the only externally-
+    // observable signal.
+    if client_state.sync_state == ClientSyncState::AwaitingResync {
+        debug!(
+            "Cancel from {:?} for handle {:?} dropped: client AwaitingResync",
             client, cancel.handle
         );
         return vec![];
@@ -4596,6 +4661,88 @@ mod tests {
             0,
             "cancelled entry must leave the queue"
         );
+    }
+
+    #[test]
+    fn awaiting_resync_blocks_segment_mutation_server_side() {
+        // Phase 2G: belt-and-suspenders gate. The client-side check
+        // (Phase 2H) catches well-behaved clients before the wire;
+        // this test exercises the server-side rejection for a client
+        // that bypasses it (race, third-party tooling, …).
+        let (mut subsystem, segment_id, cfg) = setup_with_segment();
+        // Force the client into AwaitingResync by issuing a resync
+        // request — the existing handler transitions the state and
+        // emits SendUniverseSnapshot.
+        let _ = subsystem.process(ServerInput::ClientRequestResync {
+            client: ClientHandle(1),
+            at_tick: 0,
+            local_checksum: None,
+        });
+        assert_eq!(
+            subsystem
+                .sidecar()
+                .clients
+                .get(&ClientHandle(1))
+                .map(|s| s.sync_state),
+            Some(ClientSyncState::AwaitingResync),
+        );
+        // Submit a mutation — server-side gate rejects with AwaitingResync.
+        let outs = subsystem.process(ServerInput::ClientMutation {
+            client: ClientHandle(1),
+            request: SegmentMutationRequest {
+                request_id: 42,
+                segment_id,
+                operations: vec![SegmentOp::AddStorage {
+                    spec: StorageSpec::new(500, cfg),
+                }],
+            },
+        });
+        match outs.first() {
+            Some(ServerOutput::RejectMutation { client, rejection }) => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(rejection.request_id, 42);
+                assert!(matches!(
+                    rejection.error,
+                    SegmentMutationErrorKind::AwaitingResync
+                ));
+            }
+            other => panic!("expected RejectMutation(AwaitingResync), got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn awaiting_resync_blocks_subscribe_server_side() {
+        // Phase 2G: SubscribeWorld arriving while AwaitingResync rejects
+        // with SubscribeRejectionReason::AwaitingResync. The resync
+        // bundle's `assigned_worlds` is authoritative — mid-resync
+        // subscribes would race the install.
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let _ = subsystem.process(ServerInput::ClientRequestResync {
+            client: ClientHandle(1),
+            at_tick: 0,
+            local_checksum: None,
+        });
+        let outs = subsystem.process(ServerInput::ClientSubscribeWorld {
+            client: ClientHandle(1),
+            request: SubscribeWorld {
+                request_id: factory_types::ClientRequestId(7),
+                world_id: factory_types::WorldId(0),
+            },
+        });
+        match outs.first() {
+            Some(ServerOutput::SendSubscribeRejected { client, rejection }) => {
+                assert_eq!(*client, ClientHandle(1));
+                assert_eq!(rejection.request_id, factory_types::ClientRequestId(7));
+                assert!(matches!(
+                    rejection.reason,
+                    SubscribeRejectionReason::AwaitingResync
+                ));
+            }
+            other => panic!(
+                "expected SendSubscribeRejected(AwaitingResync), got {:?}",
+                other
+            ),
+        }
     }
 
     #[test]

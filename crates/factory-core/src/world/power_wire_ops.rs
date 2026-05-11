@@ -348,4 +348,11 @@ pub enum WorldMutationErrorKind {
     ApplyFailed { op_index: u32, reason: String },
     /// Client is not subscribed to the target world.
     WorldNotAssigned { world_id: WorldId },
+    /// Phase 2G — the client is in `AwaitingResync` and the server
+    /// rejects any ingress until a `ResyncComplete` resets the sync
+    /// state. The client-side gate (Phase 2H) blocks well-behaved
+    /// clients before the wire; this variant covers the
+    /// belt-and-suspenders path for clients that bypass the local
+    /// gate (race, misbehavior, third-party tooling).
+    AwaitingResync,
 }

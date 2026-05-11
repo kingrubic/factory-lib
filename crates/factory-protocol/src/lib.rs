@@ -241,6 +241,10 @@ pub enum SubscribeRejectionReason {
     /// explicit rejection rather than a silent drop so the embedder /
     /// upstream client can observe the contract.
     UnknownClient,
+    /// Phase 2G — the client is in `AwaitingResync` and the server
+    /// rejects any ingress until a `ResyncComplete` resets the sync
+    /// state. Clients should retry after the resync clears.
+    AwaitingResync,
 }
 
 /// Negative acknowledgment for a [`SubscribeWorld`] request.
@@ -320,7 +324,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 15;
+pub const PROTOCOL_VERSION: u32 = 16;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

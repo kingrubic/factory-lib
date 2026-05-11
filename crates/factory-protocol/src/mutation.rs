@@ -859,6 +859,13 @@ pub enum SegmentMutationErrorKind {
     },
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
+    /// Phase 2G — the client is in `AwaitingResync` and the server
+    /// rejects any ingress until a `ResyncComplete` resets the sync
+    /// state. The client-side gate (Phase 2H) blocks well-behaved
+    /// clients before the wire; this variant covers the
+    /// belt-and-suspenders path for clients that bypass the local
+    /// gate (race, misbehavior, third-party tooling).
+    AwaitingResync,
 }
 
 // `apply_ops_to_mutation` lives in `factory_core::world::wire_ops`;
