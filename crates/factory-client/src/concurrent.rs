@@ -52,9 +52,9 @@ use crate::{
     handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_universe_context_inner,
     handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
     handle_welcome_inner, handle_world_mutation_rejected_inner,
-    handle_world_mutation_scheduled_inner, handle_world_snapshot_inner,
-    handle_world_subscribed_inner, handle_world_unsubscribed_inner, sync_render_caches_inner,
-    tick_sim_inner, world::ObservationMut,
+    handle_world_mutation_scheduled_inner, handle_world_snapshot_bundle_inner,
+    handle_world_snapshot_inner, handle_world_subscribed_inner, handle_world_unsubscribed_inner,
+    is_bufferable_during_resync, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -142,6 +142,16 @@ impl ConcurrentNetworkedClient {
     ///
     /// Lock order: **sim before services**, always.
     pub fn process(&self, input: ClientInput) -> Vec<ClientOutput> {
+        // Phase 2J: while AwaitingResync, state-mutating ClientInputs
+        // are buffered for FIFO drain on `ReceiveResyncComplete`.
+        // Mirrors `NetworkedClient::process`.
+        {
+            let mut sim = self.sim.lock();
+            if sim.sim_state.awaiting_resync && is_bufferable_during_resync(&input) {
+                sim.sim_state.buffered_inputs.push_back(input);
+                return vec![];
+            }
+        }
         match input {
             ClientInput::ReceiveTick {
                 tick,
@@ -286,6 +296,42 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveWorldUnsubscribed(ack) => {
                 let mut sim = self.sim.lock();
                 handle_world_unsubscribed_inner(&mut sim.sim_state, ack)
+            }
+            ClientInput::ReceiveWorldSnapshot { bundle } => {
+                // Phase 2J — universe-side apply touches universe
+                // state; no services-write needed. Same lock cadence
+                // as `ReceiveUniverseContext`.
+                let mut sim = self.sim.lock();
+                let SimSlot { host, sim_state } = &mut *sim;
+                handle_world_snapshot_bundle_inner(host.universe_mut(), sim_state, *bundle)
+            }
+            ClientInput::ReceiveResyncComplete {
+                at_tick,
+                worlds: _,
+                assigned_worlds,
+            } => {
+                // Phase 2J — drain the buffer. The recursive
+                // `self.process(input)` calls re-acquire locks per
+                // entry, which is fine in the cold post-resync path.
+                let buffered = {
+                    let mut sim = self.sim.lock();
+                    let SimSlot { host, sim_state } = &mut *sim;
+                    host.universe_mut().set_current_tick(at_tick);
+                    sim_state.last_drone_apply_tick = at_tick;
+                    sim_state.assigned_worlds = assigned_worlds;
+                    sim_state.awaiting_resync = false;
+                    std::mem::take(&mut sim_state.buffered_inputs)
+                };
+                let mut outputs: Vec<ClientOutput> = Vec::new();
+                for input in buffered {
+                    if let ClientInput::ReceiveTick { tick, .. } = &input
+                        && *tick <= at_tick
+                    {
+                        continue;
+                    }
+                    outputs.extend(self.process(input));
+                }
+                outputs
             }
             ClientInput::Disconnected => {
                 let mut sim = self.sim.lock();

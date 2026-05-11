@@ -141,6 +141,13 @@ pub enum ServerInput {
         client: ClientHandle,
         at_tick: Ticks,
         local_checksum: Option<u64>,
+        /// Phase 2J resync-flavor discriminator. `None` requests a
+        /// full resync (server emits `SendUniverseContext` + all
+        /// assigned worlds' bundles + `ResyncComplete`).
+        /// `Some(ws)` is subscribe-driven (server skips
+        /// `SendUniverseContext`, emits only the named worlds'
+        /// bundles + `ResyncComplete`).
+        world_subset: Option<Vec<WorldId>>,
     },
     /// Client requests to start observing a world. On success the server
     /// extends `ClientState::assigned_worlds`, then emits
@@ -277,6 +284,29 @@ pub enum ServerOutput {
     SendUniverseContext {
         client: ClientHandle,
         context: Box<UniverseContext>,
+    },
+    /// Phase 2J — per-world snapshot for a single client. Emitted as
+    /// part of the resync stream (`SendUniverseContext` first on full
+    /// resync, then one `SendWorldSnapshot` per subscribed world,
+    /// terminated by `ResyncComplete`). Replaces the legacy
+    /// [`Self::SendUniverseSnapshot`] one-shot payload — the legacy
+    /// variant survives until Phase 2L cleans it up.
+    SendWorldSnapshot {
+        client: ClientHandle,
+        bundle: Box<WorldSnapshotBundle>,
+    },
+    /// Phase 2J — resync stream terminator. Tells the client to
+    /// unconditionally advance the universe cursor to `at_tick`,
+    /// drain its buffered inputs, and reset
+    /// `sim_state.assigned_worlds` (client-side state) from
+    /// `assigned_worlds` (the authoritative server-side
+    /// subscription set; closes the codex C9 race where a
+    /// subscribe-ack arrives mid-resync).
+    ResyncComplete {
+        client: ClientHandle,
+        at_tick: Ticks,
+        worlds: Vec<WorldId>,
+        assigned_worlds: Vec<WorldId>,
     },
     /// Send a full universe snapshot to a client (initial sync or resync).
     SendUniverseSnapshot {
@@ -1711,12 +1741,14 @@ impl<'a> ServerView<'a> {
                 client,
                 at_tick,
                 local_checksum,
+                world_subset,
             } => handle_client_request_resync_impl(
                 self.universe,
                 self.server,
                 client,
                 at_tick,
                 local_checksum,
+                world_subset,
             ),
             ServerInput::ClientSubscribeWorld { client, request } => {
                 handle_client_subscribe_world_impl(self.universe, self.server, client, request)
@@ -1752,6 +1784,11 @@ impl<'a> ServerView<'a> {
 /// a struct rather than a tuple so adding wire-companion fields
 /// (`handle_id_mappings`) doesn't require every call site to unpack +
 /// re-pack arms.
+///
+/// Phase 2J: unused after the resync handler switched to the per-world
+/// bundle path. The struct + builder survive until Phase 2L cleans up
+/// the legacy `SendUniverseSnapshot` variant.
+#[allow(dead_code)]
 struct SnapshotBundle {
     snapshot: factory_core::world::UniverseSnapshot,
     pending_segment_mutations: Vec<SegmentMutationScheduled>,
@@ -1898,6 +1935,10 @@ pub fn build_world_snapshot_bundle(
     })
 }
 
+// Phase 2J: unused after the resync handler switched to the per-world
+// bundle path. Kept until Phase 2L cleans up the legacy
+// `SendUniverseSnapshot` variant.
+#[allow(dead_code)]
 fn build_snapshot_and_pending_mutations(
     universe: &Universe,
     server: &ServerSubsystem,
@@ -2212,6 +2253,7 @@ fn handle_client_request_resync_impl(
     client: ClientHandle,
     at_tick: Ticks,
     local_checksum: Option<u64>,
+    world_subset: Option<Vec<WorldId>>,
 ) -> Vec<ServerOutput> {
     let current = universe.current_tick();
     let checksum_str = match local_checksum {
@@ -2237,34 +2279,74 @@ fn handle_client_request_resync_impl(
 
     // Listen-host's in-process local client shares memory with the
     // server, so its checksum always matches and a "resync" is
-    // meaningless — building a UniverseSnapshot just to throw it away in
-    // the loopback translator is pure waste. Short-circuit: log and
-    // return empty. Tests that exercise the resync protocol should use
-    // a real remote ClientHandle via the `server_view()` escape hatch.
+    // meaningless. Short-circuit: log and return empty.
     if client == LISTEN_HOST_LOCAL_CLIENT {
         debug!("Ignoring resync request from listen-host local client (shared memory)");
         return vec![];
     }
 
     let assigned_worlds = state.assigned_worlds.clone();
-    let bundle = build_snapshot_and_pending_mutations(universe, server, &assigned_worlds);
+    // Phase 2J: subscribe-driven resync covers `world_subset`; full
+    // resync covers every assigned world.
+    let is_full_resync = world_subset.is_none();
+    let worlds_to_ship: Vec<WorldId> = world_subset.unwrap_or_else(|| assigned_worlds.clone());
 
-    // Log after building the snapshot so we can hash the already-serialised
-    // bytes cheaply, rather than calling state_hash() (which does a second
-    // full snapshot + xxh3) just for a log line.
     warn!(
         "Client {:?} requested resync: client_tick={}, client_checksum={}, \
-         server_tick={}",
-        client, at_tick, checksum_str, current,
+         server_tick={}, full={} ({} worlds)",
+        client,
+        at_tick,
+        checksum_str,
+        current,
+        is_full_resync,
+        worlds_to_ship.len(),
     );
 
-    // Transition to AwaitingResync after the snapshot is built. Reset
-    // `acked_tick` to `current` so the unified drift check
-    // (`check_client_drift_impl`) gives the client a fresh
-    // `LIVENESS_TIMEOUT_TICKS` window to process the snapshot and ack
-    // a post-snapshot tick. One drift formula handles both Healthy and
-    // AwaitingResync — the "client is silent for too long" semantic is
-    // the same in both states; only the time-of-reset differs.
+    let mut outputs: Vec<ServerOutput> = Vec::with_capacity(1 + worlds_to_ship.len() + 1);
+
+    // 1. Full resync only: emit the universe-tier payload first so
+    //    the client has world buckets minted before per-world bundles
+    //    install. Subscribe-driven skips because the universe-tier
+    //    state is unchanged from the client's existing view.
+    if is_full_resync {
+        let context = build_universe_context_snapshot(universe, server, client)
+            .expect("client liveness rechecked above");
+        outputs.push(ServerOutput::SendUniverseContext {
+            client,
+            context: Box::new(context),
+        });
+    }
+
+    // 2. One per-world bundle for each world in the resync set.
+    for world_id in &worlds_to_ship {
+        let Some(bundle) = build_world_snapshot_bundle(universe, server, *world_id) else {
+            warn!(
+                "Resync for client {:?}: world {:?} not present in universe; \
+                 skipping",
+                client, world_id
+            );
+            continue;
+        };
+        outputs.push(ServerOutput::SendWorldSnapshot {
+            client,
+            bundle: Box::new(bundle),
+        });
+    }
+
+    // 3. ResyncComplete terminator. Carries the authoritative
+    //    subscription set so the client's local mirror snaps to
+    //    match (codex C9).
+    outputs.push(ServerOutput::ResyncComplete {
+        client,
+        at_tick: current,
+        worlds: worlds_to_ship,
+        assigned_worlds: assigned_worlds.clone(),
+    });
+
+    // Transition to AwaitingResync after the stream is built. Reset
+    // `acked_tick` to `current` so the unified drift check gives the
+    // client a fresh `LIVENESS_TIMEOUT_TICKS` window to apply the
+    // stream and catch up.
     let state = server
         .clients
         .get_mut(&client)
@@ -2272,13 +2354,7 @@ fn handle_client_request_resync_impl(
     state.sync_state = ClientSyncState::AwaitingResync;
     state.acked_tick = current;
 
-    vec![ServerOutput::SendUniverseSnapshot {
-        client,
-        snapshot: Box::new(bundle.snapshot),
-        pending_segment_mutations: bundle.pending_segment_mutations,
-        pending_world_mutations: bundle.pending_world_mutations,
-        handle_id_mappings: bundle.handle_id_mappings,
-    }]
+    outputs
 }
 
 /// Free-function helper: validate and schedule a client mutation.
@@ -4755,6 +4831,77 @@ mod tests {
     }
 
     #[test]
+    fn full_resync_emits_context_then_bundle_then_complete() {
+        // Phase 2J: full resync (world_subset = None) emits the
+        // SendUniverseContext head, one SendWorldSnapshot per
+        // assigned world, and a ResyncComplete terminator. Order is
+        // load-bearing: clients install context before per-world
+        // bundles, and ResyncComplete kicks off the buffer drain.
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let outs = subsystem.process(ServerInput::ClientRequestResync {
+            client: ClientHandle(1),
+            at_tick: 0,
+            local_checksum: None,
+            world_subset: None,
+        });
+        // First non-default: context. Then bundles. Then ResyncComplete
+        // (last for the assigned-world set).
+        let context_idx = outs
+            .iter()
+            .position(|o| matches!(o, ServerOutput::SendUniverseContext { .. }))
+            .expect("full resync must emit SendUniverseContext");
+        let bundle_idx = outs
+            .iter()
+            .position(|o| matches!(o, ServerOutput::SendWorldSnapshot { .. }))
+            .expect("full resync must emit at least one SendWorldSnapshot");
+        let complete_idx = outs
+            .iter()
+            .position(|o| matches!(o, ServerOutput::ResyncComplete { .. }))
+            .expect("full resync must emit ResyncComplete");
+        assert!(
+            context_idx < bundle_idx,
+            "SendUniverseContext must precede SendWorldSnapshot"
+        );
+        assert!(
+            bundle_idx < complete_idx,
+            "SendWorldSnapshot must precede ResyncComplete"
+        );
+    }
+
+    #[test]
+    fn subscribe_driven_resync_skips_universe_context() {
+        // Phase 2J: subscribe-driven resync (world_subset = Some(ws))
+        // skips SendUniverseContext — the client already has the
+        // universe-tier state. Emits only per-world bundles for `ws`
+        // plus ResyncComplete.
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
+        let outs = subsystem.process(ServerInput::ClientRequestResync {
+            client: ClientHandle(1),
+            at_tick: 0,
+            local_checksum: None,
+            world_subset: Some(vec![factory_types::WorldId(0)]),
+        });
+        assert!(
+            !outs
+                .iter()
+                .any(|o| matches!(o, ServerOutput::SendUniverseContext { .. })),
+            "subscribe-driven resync must NOT emit SendUniverseContext"
+        );
+        let bundle_count = outs
+            .iter()
+            .filter(|o| matches!(o, ServerOutput::SendWorldSnapshot { .. }))
+            .count();
+        assert_eq!(
+            bundle_count, 1,
+            "subscribe-driven resync ships one bundle per subset entry"
+        );
+        let complete_present = outs
+            .iter()
+            .any(|o| matches!(o, ServerOutput::ResyncComplete { .. }));
+        assert!(complete_present, "ResyncComplete must terminate the stream");
+    }
+
+    #[test]
     fn world_snapshot_bundle_round_trip() {
         // Phase 2I — extract a WorldSnapshotBundle from a server-mode
         // universe; apply it to a fresh client-mode universe (after
@@ -4857,6 +5004,7 @@ mod tests {
             client: ClientHandle(1),
             at_tick: 0,
             local_checksum: None,
+            world_subset: None,
         });
         assert_eq!(
             subsystem
@@ -4901,6 +5049,7 @@ mod tests {
             client: ClientHandle(1),
             at_tick: 0,
             local_checksum: None,
+            world_subset: None,
         });
         let outs = subsystem.process(ServerInput::ClientSubscribeWorld {
             client: ClientHandle(1),

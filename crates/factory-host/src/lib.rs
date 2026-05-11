@@ -1061,6 +1061,11 @@ pub(crate) fn tick_sim_inner(
                     client: LISTEN_HOST_LOCAL_CLIENT,
                     at_tick,
                     local_checksum,
+                    // Listen-host resyncs always short-circuit
+                    // server-side; the world_subset value is moot,
+                    // pass full resync for symmetry with the
+                    // dedicated-server default.
+                    world_subset: None,
                 },
             ),
         };
@@ -1201,6 +1206,14 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseSnapshot { .. }
             | ServerOutput::SendUniverseContext { .. }
+            // Phase 2J: per-world snapshot + resync terminator are
+            // wire-only payloads. Same rationale as
+            // `SendUniverseContext` — the shared universe is already
+            // correct, so the listen-host's local client never gets a
+            // resync stream (its `ClientRequestResync` short-circuits
+            // server-side before this code runs).
+            | ServerOutput::SendWorldSnapshot { .. }
+            | ServerOutput::ResyncComplete { .. }
             | ServerOutput::RejectMutation { .. }
             | ServerOutput::RejectPowerTopology { .. }
             | ServerOutput::TickCompleted { .. }

@@ -270,6 +270,24 @@ pub enum ClientInput {
     /// [`Universe::apply_universe_context`] (REPLACE semantics) so the
     /// client universe-tier state lockstep with the server in one shot.
     ReceiveUniverseContext { context: Box<UniverseContext> },
+    /// Phase 2J — per-world snapshot bundle. Arrives one per
+    /// subscribed world during a resync stream (after
+    /// `SendUniverseContext` on full resync, by itself on
+    /// subscribe-driven resync). Applied via
+    /// [`Universe::apply_world_snapshot`] (REPLACE) and the SimState
+    /// pending-mutation rehydrate path.
+    ReceiveWorldSnapshot {
+        bundle: Box<factory_protocol::WorldSnapshotBundle>,
+    },
+    /// Phase 2J — resync stream terminator. Drains the buffered-
+    /// inputs queue (catch-up), advances `current_tick` to `at_tick`,
+    /// resets `sim_state.assigned_worlds` from the bundled
+    /// authoritative subscription set, and clears `awaiting_resync`.
+    ReceiveResyncComplete {
+        at_tick: Ticks,
+        worlds: Vec<WorldId>,
+        assigned_worlds: Vec<WorldId>,
+    },
     /// Received a full universe snapshot from server (initial sync or resync).
     ReceiveUniverseSnapshot {
         snapshot: Box<UniverseSnapshot>,
@@ -367,15 +385,21 @@ pub enum ClientOutput {
     /// broadcast in `ServerTick::world_checksums`, or the client did not
     /// recognize a world the server checksummed. Game layer should
     /// forward this to the server as `ServerInput::ClientRequestResync
-    /// { at_tick, local_checksum }` so the server ships a fresh
-    /// `UniverseSnapshot`. `local_checksum` is `Some(hash)` on a hash
+    /// { at_tick, local_checksum, world_subset }` so the server ships a
+    /// fresh resync stream. `local_checksum` is `Some(hash)` on a hash
     /// mismatch and `None` on structural divergence (the client doesn't
     /// know about the world at all). The client auto-rate-limits: no
     /// further `RequestResync` outputs fire until the snapshot arrives
     /// and clears the in-flight flag.
+    ///
+    /// **Phase 2J: `world_subset`** discriminates the resync flavor.
+    /// `None` requests a full resync (server emits SendUniverseContext +
+    /// per-world bundles); `Some(ws)` is subscribe-driven (server emits
+    /// per-world bundles for `ws` only, no SendUniverseContext).
     RequestResync {
         at_tick: Ticks,
         local_checksum: Option<u64>,
+        world_subset: Option<Vec<WorldId>>,
     },
     /// A render-overlay-tracked op's predicted result didn't match the
     /// authoritative `OpResult` from `AppliedSegmentMutation.op_results`.
@@ -503,6 +527,14 @@ pub struct SimState {
     /// teardown and emits one [`ClientOutput::Cancelled`] per entry,
     /// then clears the slot. Always empty between ticks.
     pub(crate) drained_cancellations_this_tick: Vec<(ScheduledMutationHandle, CancellationReason)>,
+    /// Phase 2J — wire-input buffer for state-mutating ClientInputs
+    /// arriving while `awaiting_resync == true`. Resync-bundle inputs
+    /// (`ReceiveUniverseContext`, `ReceiveWorldSnapshot`,
+    /// `ReceiveResyncComplete`) and pure-rejection inputs apply
+    /// immediately; everything else queues here and drains on
+    /// `ReceiveResyncComplete` in FIFO order. Pre-snapshot ServerTicks
+    /// (`tick <= T_snap`) are discarded during drain.
+    pub(crate) buffered_inputs: std::collections::VecDeque<ClientInput>,
 }
 
 impl SimState {
@@ -565,6 +597,7 @@ impl NetworkedClient {
                 last_drone_apply_tick: 0,
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
+                buffered_inputs: std::collections::VecDeque::new(),
             },
             services: ClientServices::new(),
         }
@@ -600,6 +633,7 @@ impl NetworkedClient {
                 last_drone_apply_tick: 0,
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
+                buffered_inputs: std::collections::VecDeque::new(),
             },
             services: ClientServices::new(),
         }
@@ -960,6 +994,14 @@ impl NetworkedClient {
 
     /// Processes an input event and returns output events.
     pub fn process(&mut self, input: ClientInput) -> Vec<ClientOutput> {
+        // Phase 2J: while AwaitingResync, state-mutating ClientInputs
+        // are buffered for FIFO drain on `ReceiveResyncComplete`.
+        // Resync-bundle inputs and pure-rejection inputs bypass and
+        // apply immediately. See `is_bufferable_during_resync`.
+        if self.sim_state.awaiting_resync && is_bufferable_during_resync(&input) {
+            self.sim_state.buffered_inputs.push_back(input);
+            return vec![];
+        }
         match input {
             ClientInput::ReceiveWelcome {
                 assigned_worlds,
@@ -1020,8 +1062,60 @@ impl NetworkedClient {
             ClientInput::ReceiveWorldUnsubscribed(ack) => {
                 handle_world_unsubscribed_inner(&mut self.sim_state, ack)
             }
+            ClientInput::ReceiveWorldSnapshot { bundle } => {
+                self.handle_world_snapshot_bundle(*bundle)
+            }
+            ClientInput::ReceiveResyncComplete {
+                at_tick,
+                worlds: _,
+                assigned_worlds,
+            } => self.handle_resync_complete(at_tick, assigned_worlds),
             ClientInput::Disconnected => handle_disconnected_inner(&mut self.sim_state),
         }
+    }
+
+    fn handle_world_snapshot_bundle(
+        &mut self,
+        bundle: factory_protocol::WorldSnapshotBundle,
+    ) -> Vec<ClientOutput> {
+        handle_world_snapshot_bundle_inner(self.host.universe_mut(), &mut self.sim_state, bundle)
+    }
+
+    fn handle_resync_complete(
+        &mut self,
+        at_tick: Ticks,
+        assigned_worlds: Vec<WorldId>,
+    ) -> Vec<ClientOutput> {
+        // Phase 2J — drain the buffered inputs in receipt order. The
+        // resync-bundle ahead of this terminator has already advanced
+        // universe-tier state and per-world state; we now:
+        //   1. Re-stamp `current_tick` to `at_tick` (the snapshot's
+        //      T_snap).
+        //   2. Reset `last_drone_apply_tick` so any pre-snapshot drone
+        //      bundle in the buffer is rejected.
+        //   3. Reset `sim_state.assigned_worlds` from the
+        //      authoritative wire value (codex C9).
+        //   4. Clear `awaiting_resync` BEFORE draining so the recursive
+        //      `process()` calls don't re-buffer.
+        //   5. Drain the buffer in FIFO order, discarding ServerTicks
+        //      whose `tick <= at_tick` (already covered by the
+        //      snapshot).
+        self.host.universe_mut().set_current_tick(at_tick);
+        self.sim_state.last_drone_apply_tick = at_tick;
+        self.sim_state.assigned_worlds = assigned_worlds;
+        self.sim_state.awaiting_resync = false;
+
+        let buffered = std::mem::take(&mut self.sim_state.buffered_inputs);
+        let mut outputs: Vec<ClientOutput> = Vec::new();
+        for input in buffered {
+            if let ClientInput::ReceiveTick { tick, .. } = &input
+                && *tick <= at_tick
+            {
+                continue;
+            }
+            outputs.extend(self.process(input));
+        }
+        outputs
     }
 
     /// Runs a tick locally without server input (offline/self-hosted mode).
@@ -1573,9 +1667,12 @@ pub fn handle_tick_post_sync_phase_inner(
         let at_tick = host.universe().current_tick();
         let local_checksum = Some(host.universe().state_hash());
         sim_state.awaiting_resync = true;
+        // Phase 2J: id-mapping drift is a full-resync signal — the
+        // mismatch could span any subscribed world.
         outputs.push(ClientOutput::RequestResync {
             at_tick,
             local_checksum,
+            world_subset: None,
         });
     }
 
@@ -1656,9 +1753,11 @@ pub fn handle_tick_post_sync_phase_inner(
                     ),
                 }
                 sim_state.awaiting_resync = true;
+                // Phase 2J: checksum mismatch is a full-resync signal.
                 outputs.push(ClientOutput::RequestResync {
                     at_tick,
                     local_checksum: local_hash,
+                    world_subset: None,
                 });
                 break; // one resync request per tick
             }
@@ -1939,6 +2038,124 @@ pub fn handle_welcome_inner(
 /// already `false`; Phase 2J wires the resync-driven version of this
 /// pathway separately.
 #[doc(hidden)]
+/// Phase 2J classifier: returns `true` for state-mutating
+/// [`ClientInput`] variants that must be buffered while
+/// `awaiting_resync` is set. Resync-bundle inputs
+/// ([`ClientInput::ReceiveUniverseContext`], `ReceiveWorldSnapshot`,
+/// `ReceiveResyncComplete`), pure-rejection inputs, and `Disconnected`
+/// apply immediately.
+pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
+    match input {
+        // Apply immediately — resync-bundle stream.
+        ClientInput::ReceiveUniverseContext { .. }
+        | ClientInput::ReceiveWorldSnapshot { .. }
+        | ClientInput::ReceiveResyncComplete { .. }
+        // Apply immediately — legacy whole-universe snapshot still
+        // routes through its handler in case any embedder hasn't
+        // migrated; Phase 2L removes this variant.
+        | ClientInput::ReceiveUniverseSnapshot { .. }
+        // Apply immediately — pure-rejection has no state to race
+        // with the resync apply.
+        | ClientInput::ReceiveSegmentMutationRejected(_)
+        | ClientInput::ReceiveWorldMutationRejected(_)
+        | ClientInput::ReceiveSubscribeRejected(_)
+        // Connection-shutdown signals are processed regardless of
+        // sync state.
+        | ClientInput::Disconnected
+        // Welcome wouldn't normally arrive while AwaitingResync (the
+        // flag isn't set yet pre-welcome) but defense-in-depth: apply.
+        | ClientInput::ReceiveWelcome { .. } => false,
+
+        // Buffer everything else — these mutate state that the
+        // resync stream is rewriting.
+        ClientInput::ReceiveTick { .. }
+        | ClientInput::ReceiveSegmentMutationScheduled(_)
+        | ClientInput::ReceiveWorldMutationScheduled(_)
+        | ClientInput::ReceiveUniverseMutationScheduled(_)
+        | ClientInput::ReceiveUniverseMutationApplied(_)
+        | ClientInput::ReceiveCancelled(_)
+        | ClientInput::ReceiveWorldSubscribed(_)
+        | ClientInput::ReceiveWorldUnsubscribed(_) => true,
+    }
+}
+
+/// Phase 2J — applies a per-world bundle to the universe AND to the
+/// client SimState. Universe-side: [`Universe::apply_world_snapshot`]
+/// REPLACE-installs the world's per-world state. SimState-side:
+/// rehydrates pending scheduled mutations (segment + world) and
+/// handle-mapping mirror entries from the bundle so the cross-batch
+/// resolver can resolve refs at apply time without the server having
+/// to pre-rewrite ops.
+#[doc(hidden)]
+pub fn handle_world_snapshot_bundle_inner(
+    universe: &mut Universe,
+    sim_state: &mut SimState,
+    bundle: factory_protocol::WorldSnapshotBundle,
+) -> Vec<ClientOutput> {
+    let world_id = bundle.world_id;
+
+    // Drop any prior scheduled entries for this world from the local
+    // queues — the bundle's `pending_*_mutations` is the
+    // authoritative set. Walk every tick-bucket, retain only entries
+    // *not* in this world; collect ticks that emptied for removal.
+    let mut empty_segment_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_mutations.iter_mut() {
+        entries.retain(|m| universe.world_for_segment(m.segment_id) != Some(world_id));
+        if entries.is_empty() {
+            empty_segment_ticks.push(*tick);
+        }
+    }
+    for tick in empty_segment_ticks {
+        sim_state.requests.scheduled_mutations.remove(&tick);
+    }
+    let mut empty_world_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_power_topology.iter_mut() {
+        entries.retain(|r| r.world_id != world_id);
+        if entries.is_empty() {
+            empty_world_ticks.push(*tick);
+        }
+    }
+    for tick in empty_world_ticks {
+        sim_state.requests.scheduled_power_topology.remove(&tick);
+    }
+
+    // Apply the universe-side slice.
+    universe.apply_world_snapshot(
+        world_id,
+        bundle.world,
+        bundle.segments,
+        bundle.active_flights_touching_world,
+    );
+
+    // Install bundle's pending mutations.
+    for s in bundle.pending_segment_mutations {
+        let apply_at_tick = s.apply_at_tick;
+        sim_state
+            .requests
+            .scheduled_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(s);
+    }
+    for r in bundle.pending_world_mutations {
+        let apply_at_tick = r.apply_at_tick;
+        sim_state
+            .requests
+            .scheduled_power_topology
+            .entry(apply_at_tick)
+            .or_default()
+            .push(r);
+    }
+
+    // Install handle mappings (terminal Applied entries for
+    // pre-snapshot handles referenced by cross-batch refs).
+    for (handle, mappings) in bundle.handle_id_mappings {
+        sim_state.requests.handle_mappings.insert(handle, mappings);
+    }
+
+    vec![]
+}
+
 pub fn handle_universe_context_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
@@ -1990,9 +2207,14 @@ pub fn handle_world_subscribed_inner(
     );
     if newly_subscribed && !sim_state.awaiting_resync {
         sim_state.awaiting_resync = true;
+        // Phase 2J: subscribe-driven resync. Server sees
+        // `world_subset = Some(vec![ack.world_id])`, skips
+        // `SendUniverseContext`, and ships only this world's bundle
+        // before terminating with `ResyncComplete`.
         return vec![ClientOutput::RequestResync {
             at_tick: universe.current_tick(),
             local_checksum: None,
+            world_subset: Some(vec![ack.world_id]),
         }];
     }
     vec![]

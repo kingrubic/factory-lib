@@ -182,19 +182,34 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                ServerOutput::SendUniverseSnapshot {
+                // Phase 2J resync stream variants.
+                ServerOutput::SendUniverseContext { client, context } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveUniverseContext {
+                            context: context.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                ServerOutput::SendWorldSnapshot { client, bundle } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveWorldSnapshot {
+                            bundle: bundle.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                ServerOutput::ResyncComplete {
                     client,
-                    snapshot,
-                    pending_segment_mutations,
-                    pending_world_mutations,
-                    handle_id_mappings,
+                    at_tick,
+                    worlds,
+                    assigned_worlds,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
-                        let co = c.process(ClientInput::ReceiveUniverseSnapshot {
-                            snapshot: snapshot.clone(),
-                            pending_segment_mutations: pending_segment_mutations.clone(),
-                            pending_world_mutations: pending_world_mutations.clone(),
-                            handle_id_mappings: handle_id_mappings.clone(),
+                        let co = c.process(ClientInput::ReceiveResyncComplete {
+                            at_tick: *at_tick,
+                            worlds: worlds.clone(),
+                            assigned_worlds: assigned_worlds.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -459,6 +474,7 @@ fn join_client_via_snapshot(
         client: client_handle,
         at_tick: 0,
         local_checksum: None,
+        world_subset: None,
     }));
     // The resync put the client into AwaitingResync. Ack the
     // current tick so subsequent test expectations of a Healthy
@@ -490,26 +506,30 @@ fn join_client_via_snapshot(
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            ServerOutput::SendUniverseSnapshot {
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
+            // Phase 2J resync stream: context + per-world bundles +
+            // terminator. The client's process() applies each in
+            // sequence; ResyncComplete drains any buffered inputs.
+            ServerOutput::SendUniverseContext { context, .. } => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { bundle, .. } => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
+                at_tick,
+                worlds,
+                assigned_worlds,
                 ..
             } => {
-                let client_outputs = client.process(ClientInput::ReceiveUniverseSnapshot {
-                    snapshot: snapshot.clone(),
-                    pending_segment_mutations: pending_segment_mutations.clone(),
-                    pending_world_mutations: pending_world_mutations.clone(),
-                    handle_id_mappings: handle_id_mappings.clone(),
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                 });
-                // Should emit Ready
-                assert!(
-                    client_outputs
-                        .iter()
-                        .any(|o| matches!(o, ClientOutput::Ready)),
-                    "expected Ready output after universe snapshot"
-                );
             }
             _ => {}
         }
@@ -806,6 +826,7 @@ fn snapshot_rehydrates_subscribed_world() {
         client: ClientHandle(1),
         at_tick: 0,
         local_checksum: None,
+        world_subset: None,
     }));
 
     for output in &outputs {
@@ -825,18 +846,27 @@ fn snapshot_rehydrates_subscribed_world() {
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            ServerOutput::SendUniverseSnapshot {
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
+            // Phase 2J resync stream variants.
+            ServerOutput::SendUniverseContext { context, .. } => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { bundle, .. } => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
+                at_tick,
+                worlds,
+                assigned_worlds,
                 ..
             } => {
-                client.process(ClientInput::ReceiveUniverseSnapshot {
-                    snapshot: snapshot.clone(),
-                    pending_segment_mutations: pending_segment_mutations.clone(),
-                    pending_world_mutations: pending_world_mutations.clone(),
-                    handle_id_mappings: handle_id_mappings.clone(),
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                 });
             }
             _ => {}
@@ -909,6 +939,7 @@ fn multiple_segments_snapshot_sync() {
         client: handle,
         at_tick: 0,
         local_checksum: None,
+        world_subset: None,
     }));
     let current = server.current_tick();
     let _ = server.process(ServerInput::ClientTickAck {
@@ -932,18 +963,27 @@ fn multiple_segments_snapshot_sync() {
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            ServerOutput::SendUniverseSnapshot {
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
+            // Phase 2J resync stream variants.
+            ServerOutput::SendUniverseContext { context, .. } => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { bundle, .. } => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
+                at_tick,
+                worlds,
+                assigned_worlds,
                 ..
             } => {
-                client.process(ClientInput::ReceiveUniverseSnapshot {
-                    snapshot: snapshot.clone(),
-                    pending_segment_mutations: pending_segment_mutations.clone(),
-                    pending_world_mutations: pending_world_mutations.clone(),
-                    handle_id_mappings: handle_id_mappings.clone(),
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                 });
             }
             _ => {}
@@ -1095,18 +1135,27 @@ fn dispatch_to_client_no_ack(
                     scheduled.clone(),
                 ));
             }
-            ServerOutput::SendUniverseSnapshot {
+            // Phase 2J resync stream variants.
+            ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
                 client: c,
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
+                at_tick,
+                worlds,
+                assigned_worlds,
             } if *c == handle => {
-                client.process(ClientInput::ReceiveUniverseSnapshot {
-                    snapshot: snapshot.clone(),
-                    pending_segment_mutations: pending_segment_mutations.clone(),
-                    pending_world_mutations: pending_world_mutations.clone(),
-                    handle_id_mappings: handle_id_mappings.clone(),
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                 });
             }
             _ => {}
@@ -1160,18 +1209,27 @@ fn dispatch_to_client(
                     rejection.clone(),
                 ));
             }
-            ServerOutput::SendUniverseSnapshot {
+            // Phase 2J resync stream variants.
+            ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                client.process(ClientInput::ReceiveUniverseContext {
+                    context: context.clone(),
+                });
+            }
+            ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                client.process(ClientInput::ReceiveWorldSnapshot {
+                    bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::ResyncComplete {
                 client: c,
-                snapshot,
-                pending_segment_mutations,
-                pending_world_mutations,
-                handle_id_mappings,
+                at_tick,
+                worlds,
+                assigned_worlds,
             } if *c == handle => {
-                client.process(ClientInput::ReceiveUniverseSnapshot {
-                    snapshot: snapshot.clone(),
-                    pending_segment_mutations: pending_segment_mutations.clone(),
-                    pending_world_mutations: pending_world_mutations.clone(),
-                    handle_id_mappings: handle_id_mappings.clone(),
+                client.process(ClientInput::ReceiveResyncComplete {
+                    at_tick: *at_tick,
+                    worlds: worlds.clone(),
+                    assigned_worlds: assigned_worlds.clone(),
                 });
             }
             _ => {}
@@ -1230,22 +1288,31 @@ fn client_request_resync_emits_snapshot() {
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: Some(0xDEADBEEF),
+        world_subset: None,
     });
 
-    let saw_snapshot = outputs.iter().any(|o| {
+    // Phase 2J: resync stream emits SendUniverseContext +
+    // SendWorldSnapshot per world + ResyncComplete (terminator).
+    let saw_context = outputs.iter().any(|o| {
         matches!(
             o,
-            ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
+            ServerOutput::SendUniverseContext { client: c, .. } if *c == handle
+        )
+    });
+    let saw_complete = outputs.iter().any(|o| {
+        matches!(
+            o,
+            ServerOutput::ResyncComplete { client: c, .. } if *c == handle
         )
     });
     assert!(
-        saw_snapshot,
-        "ClientRequestResync should produce a SendUniverseSnapshot for the requesting client"
+        saw_context && saw_complete,
+        "ClientRequestResync should produce SendUniverseContext + ResyncComplete, got {outputs:?}"
     );
     assert_eq!(
         server.client_sync_state(handle),
         Some(ClientSyncState::AwaitingResync),
-        "client should be AwaitingResync after receiving snapshot"
+        "client should be AwaitingResync after receiving resync stream"
     );
 }
 
@@ -1264,10 +1331,13 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
         client: handle,
         at_tick: 0,
         local_checksum: Some(0),
+        world_subset: None,
     });
+    // Phase 2J: SendUniverseContext is the universe-tier head of the
+    // resync stream (replaces the legacy SendUniverseSnapshot).
     assert!(first.iter().any(|o| matches!(
         o,
-        ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
+        ServerOutput::SendUniverseContext { client: c, .. } if *c == handle
     )));
     assert_eq!(
         server.client_sync_state(handle),
@@ -1279,13 +1349,14 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
         client: handle,
         at_tick: 0,
         local_checksum: Some(0),
+        world_subset: None,
     });
     assert!(
         !second.iter().any(|o| matches!(
             o,
-            ServerOutput::SendUniverseSnapshot { client: c, .. } if *c == handle
+            ServerOutput::SendUniverseContext { client: c, .. } if *c == handle
         )),
-        "duplicate resync request should not produce a second snapshot"
+        "duplicate resync request should not produce a second resync stream"
     );
 }
 
@@ -1309,6 +1380,7 @@ fn resync_recovers_client_to_healthy() {
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: Some(0),
+        world_subset: None,
     });
     dispatch_to_client_no_ack(&outputs, handle, &mut client);
 
@@ -1343,6 +1415,7 @@ fn resync_timeout_disconnects_client() {
         client: handle,
         at_tick: 0,
         local_checksum: Some(0),
+        world_subset: None,
     });
     assert_eq!(
         server.client_sync_state(handle),
@@ -1395,6 +1468,7 @@ fn resync_state_correctness_after_recovery() {
         client: handle,
         at_tick: server.current_tick(),
         local_checksum: Some(0),
+        world_subset: None,
     });
     dispatch_to_client_no_ack(&outputs, handle, &mut client);
     assert_eq!(
@@ -5197,12 +5271,19 @@ mod boot_migration_tests {
         });
         let welcome = welcome.expect("ClientConnected must emit SendWelcome");
         assert!(welcome.assigned_worlds.is_empty());
-        let snapshot_emitted = outputs
+        // Phase 2J: ClientConnected emits SendUniverseContext (boot-tier
+        // payload) but never a `SendWorldSnapshot` (per-world bundles ride
+        // the resync stream). The legacy SendUniverseSnapshot is dead and
+        // should also not be emitted.
+        let world_snapshot_emitted = outputs
+            .iter()
+            .any(|o| matches!(o, ServerOutput::SendWorldSnapshot { .. }));
+        let legacy_snapshot_emitted = outputs
             .iter()
             .any(|o| matches!(o, ServerOutput::SendUniverseSnapshot { .. }));
         assert!(
-            !snapshot_emitted,
-            "ClientConnected must NOT emit a snapshot \
+            !world_snapshot_emitted && !legacy_snapshot_emitted,
+            "ClientConnected must NOT emit a per-world or legacy snapshot \
              (snapshot delivery is on-demand via ClientRequestResync)"
         );
     }
