@@ -63,8 +63,8 @@ The latency-window mechanism is not specific to player-driven `SegmentMutationRe
 |---|---|---|
 | Segment-tier mutations (`SegmentMutationRequest` / `Scheduled` / `Applied`) | `apply_at_tick` field | ✅ |
 | World-tier mutations (`WorldMutationRequest` / `Scheduled` / `Applied`) | `apply_at_tick` field | ✅ |
-| Cancellation (`BroadcastCancelled`) | `cancel_at_tick` field — synchronizes cancel apply across clients (Phase 2) | 🛠 |
-| Universe-tier mutations (`UniverseMutationScheduled` / `Applied`, Phase 2) | `apply_at_tick` field — same scheduling discipline; **server-origin only** (no client request type; research caps, bitmap flips, config changes) | 🛠 |
+| Cancellation (`BroadcastCancelled`) | `cancel_at_tick` field — synchronizes cancel apply across clients (Phase 2F) | ✅ |
+| Universe-tier mutations (`UniverseMutationScheduled` / `Applied`, Phase 2C-2E) | `apply_at_tick` field — same scheduling discipline; **server-origin only** (no client request type). Op variants: `SetResearchCap` (2D), `UpdateResearchBlocked` (2E). | ✅ |
 | Drone events (`DroneSegmentOutputs.flights`) — `FlightInfo` carries `dispatch_tick`, `dst_arrival_tick`, `return_tick` | Per-flight broadcast; Phase 1.6 (Path B) | ✅ |
 | Drone cancellation (`DroneSegmentOutputs.demand_expirations`) — extended `DemandExpired` carries `flight_id`, `demander_segment`, `disposition` (with `Converted { new_return_tick }` payload variant), `apply_at_tick` | Per-flight broadcast (fans to both endpoint worlds via `active_flights` lookup; AgedOut falls back to `demander.world`); Phase 1.6 | ✅ |
 | Read-only / verification (`ServerTick.world_checksums`, `ServerTick.tick`) | Not mutating; verification only | N/A |
