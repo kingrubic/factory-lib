@@ -579,6 +579,23 @@ pub enum UniverseOp {
     /// removal once Phase 2D / 2E land their real variants.
     #[doc(hidden)]
     Stub,
+    /// Phase 2D — sets or removes the cap for a research type.
+    /// `Some(cap)` sets to that value; `None` removes the cap entirely.
+    ///
+    /// **Approach A wake decoupling**: the apply path calls
+    /// [`factory_core::world::Universe::set_research_cap`] /
+    /// [`factory_core::world::Universe::remove_research_cap`] for the
+    /// cap update only — it does *not* wake research factories. The
+    /// follow-up wake fires in Phase 2E's
+    /// `Self::UpdateResearchBlocked` apply after the server's pure-
+    /// function `proposed_research_blocked_bitmap` detection picks up
+    /// the cap change. See
+    /// `.tmp/server-impl/phase-2-impl-notes.md` §2D for the full
+    /// rationale.
+    SetResearchCap {
+        rt: factory_types::ResearchTypeId,
+        cap: Option<u64>,
+    },
 }
 
 /// A universe-mutation scheduled for future application. Universally
@@ -613,6 +630,47 @@ pub struct AppliedUniverseMutation {
     /// mints ids — but reserved so future ops (e.g. `AddWorld`,
     /// `AddDroneNetwork`) can carry mintings without a wire break.
     pub mappings: UniverseIdMappings,
+}
+
+/// Apply one [`UniverseOp`] against `universe` and return the
+/// `UniverseIdMappings` minted during apply.
+///
+/// **Determinism contract**: every participant (server + every client)
+/// must produce byte-identical universe-tier state after applying the
+/// same op at the same tick. The body lives in `factory-protocol` so
+/// both the server-side [`apply_pending_universe_mutations_impl`] and
+/// the client-side mutation pump share one source of truth.
+///
+/// **Approach A wake decoupling** (Phase 2D): the cap setters
+/// ([`factory_core::world::Universe::set_research_cap`] et al.) no
+/// longer wake factories internally. `apply_universe_op` mirrors that
+/// contract — `SetResearchCap` is cap-update only; the follow-up wake
+/// fires in Phase 2E's `UniverseOp::UpdateResearchBlocked` apply
+/// after the proposed-bitmap detection picks up the cap change.
+///
+/// [`apply_pending_universe_mutations_impl`]: ../../factory_server/index.html
+pub fn apply_universe_op(
+    universe: &mut factory_core::world::Universe,
+    op: UniverseOp,
+) -> UniverseIdMappings {
+    // `UniverseOp` is `#[non_exhaustive]` for downstream consumers,
+    // but this match is *inside* the defining crate so it can stay
+    // exhaustive — the compiler will force a new arm here on every
+    // future variant, which is what we want.
+    match op {
+        // Stub is a deterministic no-op on every participant. Phase 2C
+        // placeholder; remove once Phase 2L cleans up legacy types.
+        UniverseOp::Stub => UniverseIdMappings::default(),
+        // Phase 2D: cap-only update. No wake — see method-level doc on
+        // `set_research_cap` for the Approach A rationale.
+        UniverseOp::SetResearchCap { rt, cap } => {
+            match cap {
+                Some(value) => universe.set_research_cap(rt, value),
+                None => universe.remove_research_cap(rt),
+            }
+            UniverseIdMappings::default()
+        }
+    }
 }
 
 // =============================================================================

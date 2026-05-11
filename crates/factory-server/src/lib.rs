@@ -2478,35 +2478,6 @@ struct AppliedUniverseMutationsOutcome {
     rejections: Vec<ServerOutput>,
 }
 
-/// Phase 2C: apply one [`UniverseOp`] against `universe` and return the
-/// `UniverseIdMappings` minted during apply. The empty enum (post-Stub)
-/// has no real cases yet — [`UniverseOp::Stub`] is a deterministic no-op
-/// across server + every client.
-///
-/// Phase 2D adds `SetResearchCap`; Phase 2E adds `UpdateResearchBlocked`.
-fn apply_universe_op(
-    _universe: &mut Universe,
-    op: factory_protocol::mutation::UniverseOp,
-) -> factory_protocol::mutation::UniverseIdMappings {
-    match op {
-        // Stub is a deterministic no-op across every participant. Returns
-        // an empty mapping table — no IDs minted. Future variants will
-        // populate this.
-        factory_protocol::mutation::UniverseOp::Stub => {
-            factory_protocol::mutation::UniverseIdMappings::default()
-        }
-        // Forward-compat: UniverseOp is `#[non_exhaustive]`. A future
-        // variant added in factory-protocol but not yet handled here is
-        // a programmer error in this crate; debug builds shout, release
-        // builds drop with empty mappings (apply is a no-op for the
-        // unknown variant).
-        _ => {
-            debug_assert!(false, "apply_universe_op: unhandled non_exhaustive variant");
-            factory_protocol::mutation::UniverseIdMappings::default()
-        }
-    }
-}
-
 /// Phase 2C: drain `pending_universe_mutations[apply_tick]` and apply
 /// each entry deterministically. Sibling to
 /// [`apply_pending_mutations_impl`] and
@@ -2533,7 +2504,7 @@ fn apply_pending_universe_mutations_impl(
     let mut applied = Vec::with_capacity(queue.len());
     for entry in queue {
         let handle = entry.wire.handle;
-        let mappings = apply_universe_op(universe, entry.wire.op);
+        let mappings = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
         debug!(
             "Applied universe mutation handle={:?} at tick {}",
             handle, apply_tick
@@ -3596,6 +3567,125 @@ mod tests {
                 .sidecar()
                 .pending_universe_mutations
                 .contains_key(&apply_at_tick)
+        );
+    }
+
+    #[test]
+    fn set_research_cap_via_wire_lockstep() {
+        // Phase 2D — server schedules a SetResearchCap op; both server
+        // and client apply at the same tick and the cap matches on
+        // both sides. Validates the wire-format SetResearchCap variant
+        // + apply_universe_op + the shared apply path.
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut server = DedicatedServer::empty();
+        let _ = register_client(&mut server, ClientHandle(1), &[]);
+
+        // Schedule on the server.
+        let view = server.view_mut();
+        let (handle, outs) = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::SetResearchCap {
+                    rt: factory_types::ResearchTypeId(5),
+                    cap: Some(777),
+                },
+                1,
+            )
+            .expect("schedule should succeed");
+
+        // Sanity: cap is not yet applied.
+        assert_eq!(
+            server
+                .universe()
+                .research_cap(factory_types::ResearchTypeId(5)),
+            None
+        );
+
+        // Ack the welcome tick so try_tick advances.
+        server.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: server.current_tick(),
+        });
+
+        // Apply the broadcast on a fresh "client" universe (a separate
+        // Universe instance constructed from the same context — that
+        // mirrors what a networked client does end-to-end). Using a
+        // bare Universe rather than NetworkedClient keeps this test
+        // focused on the shared apply_universe_op body.
+        let mut client_universe = Universe::new_client();
+        // Initial-state parity: empty caps on both sides.
+        assert_eq!(
+            client_universe.research_cap(factory_types::ResearchTypeId(5)),
+            None
+        );
+
+        // Advance the server one tick — apply fires.
+        let _tick_outs = server.try_tick();
+
+        let applied_handle = match outs.into_iter().next().unwrap() {
+            ServerOutput::BroadcastUniverseMutationScheduled { scheduled, .. } => scheduled.handle,
+            _ => unreachable!(),
+        };
+        assert_eq!(applied_handle, handle);
+
+        // Server applied the cap.
+        assert_eq!(
+            server
+                .universe()
+                .research_cap(factory_types::ResearchTypeId(5)),
+            Some(777),
+        );
+
+        // Client applies the same op through the shared apply body.
+        let _mappings = factory_protocol::mutation::apply_universe_op(
+            &mut client_universe,
+            UniverseOp::SetResearchCap {
+                rt: factory_types::ResearchTypeId(5),
+                cap: Some(777),
+            },
+        );
+
+        // Both sides agree on the cap value — Approach A's lockstep
+        // determinism check.
+        assert_eq!(
+            client_universe.research_cap(factory_types::ResearchTypeId(5)),
+            server
+                .universe()
+                .research_cap(factory_types::ResearchTypeId(5)),
+        );
+    }
+
+    #[test]
+    fn standalone_set_research_cap_no_wake_documented() {
+        // Phase 2D Approach A behavior change: standalone
+        // Universe::set_research_cap no longer auto-wakes
+        // factories. This is documented and the standalone caller
+        // is expected to call wake_research_factories explicitly.
+        //
+        // This is a minimal regression test: we set a cap on a
+        // universe with no segments and assert no panic. The richer
+        // research-tests file already exercises the "wake explicitly"
+        // pattern (see drain_unblocks_capped_research et al.).
+        let mut universe = Universe::new();
+        let _w = universe.add_world(factory_types::WorldCoords::default());
+        universe.set_research_cap(factory_types::ResearchTypeId(0), 100);
+        // The proposed-bitmap reader sees an "above cap when accumulator
+        // is zero" check — accumulator is 0, cap is 100, so type 0 is
+        // NOT capped (accumulator < cap).
+        let proposed = universe.proposed_research_blocked_bitmap();
+        assert!(
+            !proposed.get(0),
+            "0-accumulator vs 100-cap should not be flagged blocked"
+        );
+        // Now set cap to 0 — accumulator (0) >= cap (0), so type 0 IS
+        // flagged blocked.
+        universe.set_research_cap(factory_types::ResearchTypeId(0), 0);
+        let proposed = universe.proposed_research_blocked_bitmap();
+        assert!(
+            proposed.get(0),
+            "0-accumulator vs 0-cap should be flagged blocked"
         );
     }
 

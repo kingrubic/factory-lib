@@ -265,6 +265,36 @@ pub(crate) fn apply_scheduled_power_topology_impl(
     }
 }
 
+/// Phase 2D — drain universe-tier mutations scheduled to apply at the
+/// next tick boundary. Sibling to [`apply_scheduled_mutations_impl`]
+/// and [`apply_scheduled_power_topology_impl`] for the universe wire
+/// family.
+///
+/// Runs *first* in the per-tick apply order: universe-tier state
+/// (research caps, blocked-research bitmap, …) must be settled before
+/// per-segment / per-world apply paths read it. Mirrors the server's
+/// `apply_pending_universe_mutations_impl` ordering exactly so the
+/// lockstep contract holds.
+///
+/// All ops route through [`factory_protocol::mutation::apply_universe_op`]
+/// — one shared body keeps server-side and client-side applies
+/// bit-identical.
+pub(crate) fn apply_scheduled_universe_mutations_impl(
+    universe: &mut Universe,
+    scheduled: &mut BTreeMap<Ticks, Vec<factory_protocol::mutation::UniverseMutationScheduled>>,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let entries = drain_due_scheduled(scheduled, apply_tick, "universe mutations");
+    for entry in entries {
+        let _mappings = factory_protocol::mutation::apply_universe_op(universe, entry.op);
+        tracing::debug!(
+            "Client applied universe mutation handle={:?} at tick {}",
+            entry.handle,
+            apply_tick,
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

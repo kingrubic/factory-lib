@@ -2069,26 +2069,17 @@ impl Universe {
     /// Drains all accumulated research points, resetting the accumulator.
     ///
     /// Returns the accumulated points per research type since the last drain.
-    /// If any drained types were at cap, wakes their factories.
+    ///
+    /// **Phase 2D — Approach A wake decoupling**: this method no longer
+    /// wakes research-producing factories when a drain unblocks
+    /// previously-capped types. Callers that need a wake (direct test
+    /// invocations, upper-layer game rules with no server pipeline)
+    /// must call [`Self::wake_research_factories`] explicitly. The
+    /// server-driven flow handles the wake via Phase 2E's
+    /// `UniverseOp::UpdateResearchBlocked`
+    /// apply path on the tick after the drain.
     pub fn drain_research(&mut self) -> DenseMap<ResearchTypeId, u64> {
-        // Collect types that were at cap before draining
-        let mut types_to_wake: Vec<ResearchTypeId> = Vec::new();
-        for (rt, &accumulated) in &self.research_accumulator {
-            if let Some(&cap) = self.research_caps.get(rt)
-                && accumulated >= cap
-            {
-                types_to_wake.push(rt);
-            }
-        }
-
-        let drained = std::mem::take(&mut self.research_accumulator);
-
-        // Wake factories for types that were at cap (now at 0)
-        for rt in types_to_wake {
-            self.wake_research_factories(rt);
-        }
-
-        drained
+        std::mem::take(&mut self.research_accumulator)
     }
 
     /// Returns the current accumulated research points without draining.
@@ -2112,28 +2103,27 @@ impl Universe {
     /// producing that type are output-blocked until the cap is raised or
     /// accumulated research is drained.
     ///
-    /// If the new cap is above accumulated, wakes factories for that type.
+    /// **Phase 2D — Approach A wake decoupling**: this method no longer
+    /// wakes factories when the cap transitions from blocked to
+    /// unblocked. Callers that need a wake (direct test invocations,
+    /// upper-layer game rules with no server pipeline) must call
+    /// [`Self::wake_research_factories`] explicitly. The server-driven
+    /// flow handles the wake via Phase 2E's
+    /// `UniverseOp::UpdateResearchBlocked`
+    /// apply path on the tick after the cap change, after the pure-
+    /// function `proposed_research_blocked_bitmap` detection picks up
+    /// the cap-driven bitmap flip.
     pub fn set_research_cap(&mut self, rt: ResearchTypeId, cap: u64) {
-        let accumulated = self.research_points(rt);
-        let was_blocked = self
-            .research_caps
-            .get(rt)
-            .is_some_and(|&old_cap| accumulated >= old_cap);
         self.research_caps.insert(rt, cap);
-        let now_unblocked = accumulated < cap;
-        if was_blocked && now_unblocked {
-            self.wake_research_factories(rt);
-        }
     }
 
-    /// Removes a cap for a research type. If the type was blocked, wakes
-    /// factories producing that type.
+    /// Removes a cap for a research type.
+    ///
+    /// **Phase 2D — Approach A wake decoupling**: this method no longer
+    /// wakes factories when the cap removal unblocks a previously-
+    /// capped type. See [`Self::set_research_cap`] for the contract.
     pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
-        let was_blocked = self.is_research_capped(rt);
         self.research_caps.remove(rt);
-        if was_blocked {
-            self.wake_research_factories(rt);
-        }
     }
 
     /// Returns the cap for a research type, or None if uncapped.
@@ -2155,8 +2145,43 @@ impl Universe {
         }
     }
 
-    /// Wakes all factories across all segments that produce a specific research type.
-    fn wake_research_factories(&mut self, rt: ResearchTypeId) {
+    /// Phase 2D — pure-function reader: returns the
+    /// research-blocked bitmap *that would be set* if the bitmap were
+    /// recomputed right now from the current caps + accumulator. Used
+    /// by Phase 2E's server-side detection to decide whether to
+    /// schedule a `UniverseOp::UpdateResearchBlocked` op (lives in
+    /// `factory-protocol`, named here without a link because
+    /// factory-core can't depend on factory-protocol), and by Phase
+    /// 2E's apply-time revalidation to check whether the bundled
+    /// bitmap still matches the current proposed value (codex C6 /
+    /// F4 — drop stale ops).
+    ///
+    /// Does not mutate the universe and does not touch the
+    /// authoritative private `research_blocked_bitmap` field — that
+    /// field is only mutated via the `UpdateResearchBlocked` apply
+    /// path post-2E. The inline recompute in `run_phase2` survives
+    /// for now (removed in 2E).
+    pub fn proposed_research_blocked_bitmap(&self) -> PackedBitmap {
+        let mut bitmap = PackedBitmap::new(256);
+        for (rt, &cap) in &self.research_caps {
+            if self.research_accumulator.get(rt).copied().unwrap_or(0) >= cap {
+                bitmap.set(rt.0 as usize);
+            }
+        }
+        bitmap
+    }
+
+    /// Wakes all factories across all segments that produce a specific
+    /// research type.
+    ///
+    /// **Phase 2D — Approach A wake decoupling**: the cap setters and
+    /// [`Self::drain_research`] no longer call this internally. Callers
+    /// invoke it explicitly when they need to bring previously-blocked
+    /// factories back into the active queue (e.g. after a cap raise on
+    /// a standalone universe with no server pipeline; or, on the
+    /// server, from Phase 2E's `UpdateResearchBlocked` apply path
+    /// after the proposed-bitmap diff fires).
+    pub fn wake_research_factories(&mut self, rt: ResearchTypeId) {
         let _span = info_span!("wake_research_factories").entered();
         let next_tick = self.current_tick + 1;
         for segment_arc in self.all_segment_arcs() {

@@ -477,8 +477,12 @@ fn research_cap_raise_resumes_production() {
         "Should have hit the cap, got {points_before}"
     );
 
-    // Raise cap
+    // Raise cap. Phase 2D Approach A: the raise no longer auto-wakes
+    // the previously-capped factories; standalone callers must wake
+    // explicitly. (Production server pipeline gets the wake via the
+    // Phase-2E UpdateResearchBlocked op.)
     universe.set_research_cap(RESEARCH_RED, 100);
+    universe.wake_research_factories(RESEARCH_RED);
 
     // Run more ticks — should resume
     for _ in 0..50 {
@@ -534,10 +538,15 @@ fn drain_unblocks_capped_research() {
 
     assert!(universe.research_points(RESEARCH_RED) >= 10);
 
-    // Drain — should unblock
+    // Drain — should unblock the cap, but per Phase 2D Approach A the
+    // drain no longer auto-wakes the factory. Standalone callers must
+    // wake explicitly. (In production, the server's universe-mutation
+    // lifecycle handles this via the Phase-2E UpdateResearchBlocked
+    // op fired on the next tick.)
     let drained = universe.drain_research();
     assert!(drained.get(RESEARCH_RED).copied().unwrap_or(0) >= 10);
     assert_eq!(universe.research_points(RESEARCH_RED), 0);
+    universe.wake_research_factories(RESEARCH_RED);
 
     // Run more — should resume production
     for _ in 0..50 {
@@ -715,8 +724,12 @@ fn remove_cap_unblocks() {
 
     assert_eq!(universe.research_points(RESEARCH_RED), 0);
 
-    // Remove cap entirely
+    // Remove cap entirely. Phase 2D Approach A: cap removal no longer
+    // auto-wakes; the standalone caller wakes explicitly (production
+    // server pipeline gets the wake via the Phase-2E
+    // UpdateResearchBlocked op).
     universe.remove_research_cap(RESEARCH_RED);
+    universe.wake_research_factories(RESEARCH_RED);
 
     for _ in 0..30 {
         universe.run();

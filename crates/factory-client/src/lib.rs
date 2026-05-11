@@ -1315,6 +1315,13 @@ pub fn tick_sim_inner(
         return vec![];
     }
 
+    // Phase 2D — universe-tier ops apply first so segment / world
+    // apply and `Universe::run` observe the post-universe state.
+    // Mirrors the server's ordering in `execute_tick_impl`.
+    mutation_pump::apply_scheduled_universe_mutations_impl(
+        host.universe_mut(),
+        &mut sim_state.requests.scheduled_universe_mutations,
+    );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
         &mut sim_state.requests.scheduled_mutations,
