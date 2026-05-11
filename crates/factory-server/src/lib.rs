@@ -217,6 +217,25 @@ pub enum ServerOutput {
         recipients: Vec<ClientHandle>,
         scheduled: WorldMutationScheduled,
     },
+    /// Phase 2C: broadcast a scheduled universe-tier mutation. Universally
+    /// addressed to every connected client (universe ops affect the
+    /// shared universe; no per-world filter applies). Decision per
+    /// `.tmp/server-impl/phase-2-impl-notes.md` Open Question #1 — the
+    /// universe tier rides separate broadcasts rather than fields on the
+    /// per-tick wire `ServerTick`.
+    BroadcastUniverseMutationScheduled {
+        recipients: Vec<ClientHandle>,
+        scheduled: factory_protocol::mutation::UniverseMutationScheduled,
+    },
+    /// Phase 2C: broadcast an applied universe-tier mutation. Same
+    /// universal recipient policy as
+    /// [`Self::BroadcastUniverseMutationScheduled`]. Carries the wire
+    /// `AppliedUniverseMutation` payload (handle + apply_at_tick +
+    /// id mappings).
+    BroadcastAppliedUniverseMutation {
+        recipients: Vec<ClientHandle>,
+        applied: factory_protocol::mutation::AppliedUniverseMutation,
+    },
     /// Broadcast a cancellation of a scheduled entry. Clients search
     /// their scheduled queues by handle and drop the matching entry.
     /// `recipients` is pre-filtered by the cancelled handle's owning
@@ -382,6 +401,10 @@ enum HandleLookup {
 enum HandleFamily {
     Segment,
     PowerTopology,
+    /// Phase 2C: universe-tier mutation lifecycle (server-origin only).
+    /// Holds the handle for entries in `pending_universe_mutations` and
+    /// the corresponding cancel / apply transitions in the handle index.
+    Universe,
 }
 
 // `AppliedMappings` lives in `factory_protocol` (wire-visible) since
@@ -454,6 +477,18 @@ struct ScheduledPowerTopology {
     /// See [`ScheduledMutation::originator`]. Same wire-cancel ownership
     /// gate applies to power-topology entries.
     originator: Option<ClientHandle>,
+}
+
+/// Phase 2C: a universe-tier mutation accepted by the server and awaiting
+/// apply. Universe ops are server-origin only — there is no `originator`
+/// field. The wire payload is reshipped verbatim in
+/// [`ServerOutput::BroadcastUniverseMutationScheduled`] and again in the
+/// Phase-2A `UniverseContext.pending_universe_mutations` field when 2A
+/// gains that field (currently 2C scope omits it; see the impl notes).
+struct ScheduledUniverseMutation {
+    /// Wire payload reshipped on broadcast and re-applied at
+    /// `apply_at_tick`. Sole owner of the op until drain.
+    wire: factory_protocol::mutation::UniverseMutationScheduled,
 }
 
 /// Failures when the upper layer injects a server-origin scheduled
@@ -539,6 +574,17 @@ pub struct ServerSubsystem {
     /// [`Self::pending_segment_mutations`] so both families apply deterministically
     /// at `apply_at_tick` before `universe.run()`.
     pending_world_mutations: BTreeMap<Ticks, Vec<ScheduledPowerTopology>>,
+    /// Phase 2C: universe-tier mutations queued for future application,
+    /// keyed by apply tick. Server-origin only — no client request /
+    /// reject path. Drained in the same pre-tick slot as the segment
+    /// and power-topology queues so universe ops apply deterministically
+    /// at `apply_at_tick` before `universe.run()`. Per the universe-tier
+    /// broadcast rule (every connected client observes universe ops),
+    /// schedule + apply emit
+    /// [`ServerOutput::BroadcastUniverseMutationScheduled`] and
+    /// [`ServerOutput::BroadcastAppliedUniverseMutation`] to *every*
+    /// client — no per-world filter.
+    pending_universe_mutations: BTreeMap<Ticks, Vec<ScheduledUniverseMutation>>,
     /// Minimum latency floor applied to every scheduled mutation, in ticks.
     ///
     /// `None` = auto (today: effective floor of 1 tick; future: RTT-observed
@@ -610,6 +656,7 @@ impl DedicatedServer {
                 clients: BTreeMap::new(),
                 pending_segment_mutations: BTreeMap::new(),
                 pending_world_mutations: BTreeMap::new(),
+                pending_universe_mutations: BTreeMap::new(),
                 min_apply_latency: None,
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
@@ -831,6 +878,7 @@ impl ServerSubsystem {
             clients: BTreeMap::new(),
             pending_segment_mutations: BTreeMap::new(),
             pending_world_mutations: BTreeMap::new(),
+            pending_universe_mutations: BTreeMap::new(),
             min_apply_latency: None,
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
@@ -1040,6 +1088,73 @@ impl ServerSubsystem {
         Ok((
             handle,
             vec![ServerOutput::BroadcastWorldMutationScheduled {
+                recipients,
+                scheduled: broadcast,
+            }],
+        ))
+    }
+
+    /// Phase 2C — universe-tier sibling of [`Self::schedule_server_mutation`].
+    ///
+    /// Server-origin only: there is no client-request path because the
+    /// upper-layer game rules own when a universe-tier op fires
+    /// (research-cap changes, derived bitmap flips, …). Apply runs at
+    /// `current + max(delay, effective_floor())` deterministically on
+    /// every participant. Broadcast targets every connected client —
+    /// universe ops affect the shared universe, so no per-world filter
+    /// applies.
+    ///
+    /// Returns the freshly-allocated handle and a single
+    /// [`ServerOutput::BroadcastUniverseMutationScheduled`] addressed
+    /// to every current client. Callers can then `cancel_scheduled`
+    /// the handle before its apply tick exactly like the segment /
+    /// power-topology siblings.
+    pub fn schedule_server_universe_mutation(
+        &mut self,
+        universe: &Universe,
+        op: factory_protocol::mutation::UniverseOp,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        let current = universe.current_tick();
+        let floor = self.effective_floor();
+        let effective_delay = delay.max(floor);
+        if delay < floor {
+            debug!(
+                "schedule_server_universe_mutation: delay {} below floor {}, clamping up",
+                delay, floor
+            );
+        }
+        let apply_at_tick =
+            current
+                .checked_add(effective_delay)
+                .ok_or(ScheduleError::DelayOverflow {
+                    current_tick: current,
+                    requested_delay: effective_delay,
+                })?;
+        let handle = self.allocate_handle();
+
+        let wire = factory_protocol::mutation::UniverseMutationScheduled {
+            handle,
+            apply_at_tick,
+            op,
+        };
+        let broadcast = wire.clone();
+
+        self.pending_universe_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(ScheduledUniverseMutation { wire });
+        self.index_scheduled(handle, HandleFamily::Universe, apply_at_tick, None);
+
+        debug!(
+            "Server-origin universe mutation handle={:?} scheduled for tick {} (delay={})",
+            handle, apply_at_tick, effective_delay
+        );
+
+        let recipients: Vec<ClientHandle> = self.clients.keys().copied().collect();
+        Ok((
+            handle,
+            vec![ServerOutput::BroadcastUniverseMutationScheduled {
                 recipients,
                 scheduled: broadcast,
             }],
@@ -1324,6 +1439,25 @@ impl ServerSubsystem {
                     self.pending_world_mutations.remove(&tick);
                 }
                 recipients_for_world(self, entry.wire.world_id)
+            }
+            HandleFamily::Universe => {
+                // Phase 2C: universe-tier cancellation. Every connected
+                // client observes universe ops, so the cancel broadcast
+                // fans out universally too — same recipient policy as
+                // the schedule path.
+                let queue = self
+                    .pending_universe_mutations
+                    .get_mut(&tick)
+                    .expect("index says handle is scheduled at this tick");
+                let idx = queue
+                    .iter()
+                    .position(|m| m.wire.handle == handle)
+                    .expect("index says handle is in this queue");
+                queue.remove(idx);
+                if queue.is_empty() {
+                    self.pending_universe_mutations.remove(&tick);
+                }
+                self.clients.keys().copied().collect()
             }
         };
         self.handle_index.remove(&handle);
@@ -2331,8 +2465,111 @@ fn apply_pending_power_topology_impl(
     }
 }
 
+/// Phase 2C — outcome of the universe-tier apply pass. Mirrors the
+/// segment / power-topology sibling shapes.
+///
+/// `applied` holds wire-shape [`AppliedUniverseMutation`] entries — the
+/// broadcast-side payload. `rejections` is reserved for future apply-
+/// time failure routing; today it stays empty because the only
+/// `UniverseOp` variant ([`UniverseOp::Stub`]) is a deterministic no-op
+/// on every participant.
+struct AppliedUniverseMutationsOutcome {
+    applied: Vec<factory_protocol::mutation::AppliedUniverseMutation>,
+    rejections: Vec<ServerOutput>,
+}
+
+/// Phase 2C: apply one [`UniverseOp`] against `universe` and return the
+/// `UniverseIdMappings` minted during apply. The empty enum (post-Stub)
+/// has no real cases yet — [`UniverseOp::Stub`] is a deterministic no-op
+/// across server + every client.
+///
+/// Phase 2D adds `SetResearchCap`; Phase 2E adds `UpdateResearchBlocked`.
+fn apply_universe_op(
+    _universe: &mut Universe,
+    op: factory_protocol::mutation::UniverseOp,
+) -> factory_protocol::mutation::UniverseIdMappings {
+    match op {
+        // Stub is a deterministic no-op across every participant. Returns
+        // an empty mapping table — no IDs minted. Future variants will
+        // populate this.
+        factory_protocol::mutation::UniverseOp::Stub => {
+            factory_protocol::mutation::UniverseIdMappings::default()
+        }
+        // Forward-compat: UniverseOp is `#[non_exhaustive]`. A future
+        // variant added in factory-protocol but not yet handled here is
+        // a programmer error in this crate; debug builds shout, release
+        // builds drop with empty mappings (apply is a no-op for the
+        // unknown variant).
+        _ => {
+            debug_assert!(false, "apply_universe_op: unhandled non_exhaustive variant");
+            factory_protocol::mutation::UniverseIdMappings::default()
+        }
+    }
+}
+
+/// Phase 2C: drain `pending_universe_mutations[apply_tick]` and apply
+/// each entry deterministically. Sibling to
+/// [`apply_pending_mutations_impl`] and
+/// [`apply_pending_power_topology_impl`]; ordered identically (universe
+/// first, then segments, then power-topology) so universe-tier state
+/// changes are visible to per-segment / per-world apply paths in the
+/// same tick.
+fn apply_pending_universe_mutations_impl(
+    universe: &mut Universe,
+    server: &mut ServerSubsystem,
+) -> AppliedUniverseMutationsOutcome {
+    let apply_tick = universe.current_tick() + 1;
+
+    let queue = match server.pending_universe_mutations.remove(&apply_tick) {
+        Some(q) => q,
+        None => {
+            return AppliedUniverseMutationsOutcome {
+                applied: vec![],
+                rejections: vec![],
+            };
+        }
+    };
+
+    let mut applied = Vec::with_capacity(queue.len());
+    for entry in queue {
+        let handle = entry.wire.handle;
+        let mappings = apply_universe_op(universe, entry.wire.op);
+        debug!(
+            "Applied universe mutation handle={:?} at tick {}",
+            handle, apply_tick
+        );
+        server.index_transition_applied(
+            handle,
+            AppliedMappings::Universe {
+                mappings: mappings.clone(),
+            },
+            apply_tick,
+        );
+        applied.push(factory_protocol::mutation::AppliedUniverseMutation {
+            handle,
+            apply_at_tick: apply_tick,
+            mappings,
+        });
+    }
+
+    AppliedUniverseMutationsOutcome {
+        applied,
+        rejections: vec![],
+    }
+}
+
 /// Free-function helper: run one simulation tick and collect outputs.
 fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> Vec<ServerOutput> {
+    // Phase 2C: universe-tier ops apply first so segment / world apply
+    // and `universe.run()` observe the post-universe state. There are
+    // no universe ops with real semantics today (only Stub); the
+    // ordering will start to matter when 2D's SetResearchCap and 2E's
+    // UpdateResearchBlocked land.
+    let AppliedUniverseMutationsOutcome {
+        applied: universe_mutations_applied,
+        rejections: universe_rejections,
+    } = apply_pending_universe_mutations_impl(universe, server);
+
     // Apply pending mutations before running the simulation
     let AppliedSegmentMutationsOutcome {
         applied,
@@ -2458,6 +2695,23 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // future use (e.g., if a request targets a missing world at apply
     // time and we want to route that back to the originator).
     outputs.extend(power_topology_rejections);
+
+    // Phase 2C: emit one BroadcastAppliedUniverseMutation per applied
+    // universe op. Recipients are universal (every connected client) —
+    // universe ops affect the shared universe, so no per-world filter
+    // applies. Order: after per-client SendTick so a client receiving
+    // both observes per-tick ordering identical to the broadcast tier
+    // it knows.
+    if !universe_mutations_applied.is_empty() {
+        let recipients: Vec<ClientHandle> = server.clients.keys().copied().collect();
+        for applied in universe_mutations_applied {
+            outputs.push(ServerOutput::BroadcastAppliedUniverseMutation {
+                recipients: recipients.clone(),
+                applied,
+            });
+        }
+    }
+    outputs.extend(universe_rejections);
 
     // Drift detection — check after building tick outputs
     let drift_outputs = check_client_drift_impl(universe, server, current);
@@ -3264,6 +3518,124 @@ mod tests {
             context.assigned_worlds.is_empty(),
             "fresh welcome carries the empty subscription set"
         );
+    }
+
+    #[test]
+    fn universe_mutation_schedule_broadcast_apply_full_cycle() {
+        // Phase 2C lifecycle smoke test. Uses the `UniverseOp::Stub`
+        // placeholder so the schedule/broadcast/apply path is exercised
+        // ahead of any real op semantics (those land in 2D / 2E).
+        use factory_protocol::mutation::{AppliedUniverseMutation, UniverseOp};
+
+        let mut subsystem = DedicatedServer::empty();
+        let _ = register_client(&mut subsystem, ClientHandle(1), &[]);
+        let _ = register_client(&mut subsystem, ClientHandle(2), &[]);
+
+        // Schedule via the server-origin API.
+        let view = subsystem.view_mut();
+        let (handle, outs) = view
+            .server
+            .schedule_server_universe_mutation(view.universe, UniverseOp::Stub, 1)
+            .expect("schedule should succeed");
+        assert_eq!(outs.len(), 1);
+        match &outs[0] {
+            ServerOutput::BroadcastUniverseMutationScheduled {
+                recipients,
+                scheduled,
+            } => {
+                // Universal recipients — every registered client sees universe ops.
+                assert_eq!(recipients.len(), 2);
+                assert!(recipients.contains(&ClientHandle(1)));
+                assert!(recipients.contains(&ClientHandle(2)));
+                assert_eq!(scheduled.handle, handle);
+                assert!(matches!(scheduled.op, UniverseOp::Stub));
+            }
+            other => panic!("Expected BroadcastUniverseMutationScheduled, got {other:?}"),
+        }
+
+        // Sidecar invariant: the entry sits in the pending queue at the
+        // computed apply_at_tick.
+        let apply_at_tick = match &outs[0] {
+            ServerOutput::BroadcastUniverseMutationScheduled { scheduled, .. } => {
+                scheduled.apply_at_tick
+            }
+            _ => unreachable!(),
+        };
+        assert!(
+            subsystem
+                .sidecar()
+                .pending_universe_mutations
+                .get(&apply_at_tick)
+                .is_some_and(|v| v.iter().any(|m| m.wire.handle == handle))
+        );
+
+        // Ack the welcome tick so try_tick can advance.
+        for client in [ClientHandle(1), ClientHandle(2)] {
+            subsystem.process(ServerInput::ClientTickAck {
+                client,
+                tick: subsystem.current_tick(),
+            });
+        }
+
+        // Advance one tick — the universe-mutation apply should fire.
+        let tick_outs = subsystem.try_tick();
+        let applied: Vec<&AppliedUniverseMutation> = tick_outs
+            .iter()
+            .filter_map(|o| match o {
+                ServerOutput::BroadcastAppliedUniverseMutation { applied, .. } => Some(applied),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(applied.len(), 1, "exactly one universe-mutation applies");
+        assert_eq!(applied[0].handle, handle);
+        assert_eq!(applied[0].apply_at_tick, apply_at_tick);
+
+        // Queue drained.
+        assert!(
+            !subsystem
+                .sidecar()
+                .pending_universe_mutations
+                .contains_key(&apply_at_tick)
+        );
+    }
+
+    #[test]
+    fn universe_mutation_cancel_drops_pending_and_broadcasts_cancelled() {
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut subsystem = DedicatedServer::empty();
+        let _ = register_client(&mut subsystem, ClientHandle(1), &[]);
+
+        let view = subsystem.view_mut();
+        let (handle, _outs) = view
+            .server
+            .schedule_server_universe_mutation(view.universe, UniverseOp::Stub, 5)
+            .unwrap();
+        // Cancel via the in-process path (server-origin entries are not
+        // cancellable from the wire).
+        let view = subsystem.view_mut();
+        let cancels = view
+            .server
+            .cancel_scheduled(view.universe, handle, CancellationReason::ServerRequested)
+            .expect("cancel should succeed");
+        assert_eq!(cancels.len(), 1);
+        match &cancels[0] {
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } => {
+                assert_eq!(recipients, &vec![ClientHandle(1)]);
+                assert_eq!(cancelled.handle, handle);
+                assert!(matches!(
+                    cancelled.reason,
+                    CancellationReason::ServerRequested
+                ));
+            }
+            other => panic!("Expected BroadcastCancelled, got {other:?}"),
+        }
+
+        // Queue empty.
+        assert!(subsystem.sidecar().pending_universe_mutations.is_empty());
     }
 
     #[test]

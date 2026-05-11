@@ -1206,7 +1206,14 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::TickCompleted { .. }
             | ServerOutput::SendWorldSubscribed { .. }
             | ServerOutput::SendSubscribeRejected { .. }
-            | ServerOutput::SendWorldUnsubscribed { .. } => {}
+            | ServerOutput::SendWorldUnsubscribed { .. }
+            // Phase 2C: universe-tier mutations are server-origin only —
+            // the local-client side has no submitter to ack and no separate
+            // wire mirror to apply against (shared universe). Schedule and
+            // apply have already taken effect in shared memory by the time
+            // these broadcasts surface.
+            | ServerOutput::BroadcastUniverseMutationScheduled { .. }
+            | ServerOutput::BroadcastAppliedUniverseMutation { .. } => {}
         }
     }
     events

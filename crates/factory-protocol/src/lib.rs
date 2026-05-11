@@ -320,7 +320,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 11;
+pub const PROTOCOL_VERSION: u32 = 12;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

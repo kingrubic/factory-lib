@@ -50,6 +50,7 @@ use crate::{
     handle_cancelled_inner, handle_disconnected_inner, handle_segment_mutation_rejected_inner,
     handle_segment_mutation_scheduled_inner, handle_subscribe_rejected_inner,
     handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_universe_context_inner,
+    handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
     handle_welcome_inner, handle_world_mutation_rejected_inner,
     handle_world_mutation_scheduled_inner, handle_world_snapshot_inner,
     handle_world_subscribed_inner, handle_world_unsubscribed_inner, sync_render_caches_inner,
@@ -258,6 +259,14 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
                 handle_world_mutation_rejected_inner(&mut sim.sim_state, rejected)
+            }
+            ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
+                let mut sim = self.sim.lock();
+                handle_universe_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+            }
+            ClientInput::ReceiveUniverseMutationApplied(applied) => {
+                let mut sim = self.sim.lock();
+                handle_universe_mutation_applied_inner(&mut sim.sim_state, applied)
             }
             ClientInput::ReceiveCancelled(msg) => {
                 let mut sim = self.sim.lock();

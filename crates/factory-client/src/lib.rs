@@ -231,6 +231,18 @@ pub enum ClientInput {
     ReceiveWorldMutationScheduled(WorldMutationScheduled),
     /// Received a power-topology rejection from server (for our request).
     ReceiveWorldMutationRejected(WorldMutationRejected),
+    /// Phase 2C: server-origin universe-tier mutation scheduled for a
+    /// future tick. Universally broadcast — every connected client
+    /// queues the entry by its `apply_at_tick` and applies
+    /// deterministically when the local sim reaches that tick. No
+    /// originator field is carried on the wire; universe ops are
+    /// server-origin only.
+    ReceiveUniverseMutationScheduled(factory_protocol::mutation::UniverseMutationScheduled),
+    /// Phase 2C: server-applied universe-tier mutation at the named
+    /// tick. Carries id mappings the local apply path uses to mirror
+    /// the server's mintings (today: empty — only `UniverseOp::Stub`
+    /// applies as a no-op).
+    ReceiveUniverseMutationApplied(factory_protocol::mutation::AppliedUniverseMutation),
     /// Received a cancel-broadcast from the server. Client drops the
     /// matching handle from its scheduled-mutation queue (either family)
     /// and, if it was the originator, clears the entry from its pending
@@ -940,6 +952,12 @@ impl NetworkedClient {
             }
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 self.handle_world_mutation_rejected(rejected)
+            }
+            ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
+                handle_universe_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+            }
+            ClientInput::ReceiveUniverseMutationApplied(applied) => {
+                handle_universe_mutation_applied_inner(&mut self.sim_state, applied)
             }
             ClientInput::ReceiveCancelled(msg) => self.handle_cancelled(msg),
             ClientInput::ReceiveUniverseContext { context } => {
@@ -2105,6 +2123,55 @@ pub fn handle_world_mutation_scheduled_inner(
     }
 }
 
+/// Phase 2C — free-fn body for
+/// [`ClientInput::ReceiveUniverseMutationScheduled`].
+///
+/// Queues the entry by `apply_at_tick` so the client's mutation pump
+/// drains it deterministically at the matching local tick. Universe ops
+/// are server-origin only — there is no originator-ack path, so this
+/// handler produces no [`ClientOutput`]. Idempotent: a re-delivered
+/// entry with the same handle is skipped (handle-based dedupe matches
+/// the segment / power-topology sibling pattern).
+#[doc(hidden)]
+pub fn handle_universe_mutation_scheduled_inner(
+    sim_state: &mut SimState,
+    scheduled: factory_protocol::mutation::UniverseMutationScheduled,
+) -> Vec<ClientOutput> {
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+    let already_queued = sim_state
+        .requests
+        .scheduled_universe_mutations
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_universe_mutations
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+    vec![]
+}
+
+/// Phase 2C — free-fn body for
+/// [`ClientInput::ReceiveUniverseMutationApplied`].
+///
+/// Today's applied broadcast carries only the handle + `apply_at_tick`
+/// + an empty `UniverseIdMappings` (no IDs are minted yet — see
+/// [`factory_protocol::mutation::UniverseOp`] for the Phase-2C
+/// placeholder semantics). The local apply happens at the mutation
+/// pump's drain at the same tick; the wire broadcast acts as a
+/// sanity-check beacon. Produces no [`ClientOutput`].
+#[doc(hidden)]
+pub fn handle_universe_mutation_applied_inner(
+    _sim_state: &mut SimState,
+    _applied: factory_protocol::mutation::AppliedUniverseMutation,
+) -> Vec<ClientOutput> {
+    vec![]
+}
+
 /// Free-fn body of [`NetworkedClient::handle_world_mutation_rejected`].
 /// Sim-only — touches `sim_state.requests` only.
 #[doc(hidden)]
@@ -2195,6 +2262,28 @@ pub fn handle_cancelled_inner(
         entries.retain(|r| r.handle != handle);
         if entries.is_empty() {
             sim_state.requests.scheduled_power_topology.remove(&tick);
+        }
+        return vec![ClientOutput::Cancelled { handle, reason }];
+    }
+
+    // Phase 2C: scan universe-tier queue.
+    let universe_tick = sim_state
+        .requests
+        .scheduled_universe_mutations
+        .iter()
+        .find_map(|(tick, entries)| entries.iter().any(|m| m.handle == handle).then_some(*tick));
+    if let Some(tick) = universe_tick {
+        let entries = sim_state
+            .requests
+            .scheduled_universe_mutations
+            .get_mut(&tick)
+            .unwrap();
+        entries.retain(|m| m.handle != handle);
+        if entries.is_empty() {
+            sim_state
+                .requests
+                .scheduled_universe_mutations
+                .remove(&tick);
         }
         return vec![ClientOutput::Cancelled { handle, reason }];
     }

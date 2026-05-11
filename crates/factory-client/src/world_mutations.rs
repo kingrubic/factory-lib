@@ -49,6 +49,13 @@ pub(crate) struct ClientRequestBookkeeping {
     /// Power-topology requests scheduled for future application, keyed by
     /// `apply_at_tick`.
     pub scheduled_power_topology: BTreeMap<Ticks, Vec<WorldMutationScheduled>>,
+    /// Phase 2C: universe-tier mutations scheduled for future application,
+    /// keyed by `apply_at_tick`. Server-origin only — the only insert site
+    /// is [`crate::handle_universe_mutation_scheduled_inner`]. Drained at
+    /// the matching apply tick by
+    /// [`crate::mutation_pump::apply_scheduled_universe_mutations_impl`].
+    pub scheduled_universe_mutations:
+        BTreeMap<Ticks, Vec<factory_protocol::mutation::UniverseMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
     /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
     /// receipt. Used by [`WorldMutator::cancel`] to look up the

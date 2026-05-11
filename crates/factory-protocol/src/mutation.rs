@@ -531,6 +531,91 @@ pub struct SegmentIdMappings {
 pub struct UniverseIdMappings {}
 
 // =============================================================================
+// Phase 2C — Universe-tier mutation lifecycle (server-origin only)
+// =============================================================================
+
+/// Universe-scoped operations applied at universe granularity (not
+/// per-world, not per-segment). Server-origin only — there is no client
+/// request/reject path because the upper-layer game logic owns when a
+/// universe op fires.
+///
+/// **Phase 2C**: the enum is empty. Lifecycle plumbing (schedule, queue,
+/// broadcast, apply) exists ahead of any concrete op so 2D / 2E can drop
+/// variants in without re-touching the wire ABI:
+///
+/// - **Phase 2D** lands `SetResearchCap { rt, cap }`.
+/// - **Phase 2E** lands `UpdateResearchBlocked { bitmap }`.
+///
+/// Both are server-origin and apply at a future tick deterministically
+/// across server + every client (the lockstep contract). See
+/// [`docs/claude/server-roadmap.md`](../../../docs/claude/server-roadmap.md)
+/// §6.4 and [`docs/claude/universe-mutation-audit.md`](../../../docs/claude/universe-mutation-audit.md)
+/// for the per-slice op inventory.
+///
+/// Cancellation: server-origin universe ops can be cancelled via
+/// [`crate::CancelScheduledMutation`] like the segment / power-topology
+/// tiers; the [`crate::Cancelled`] broadcast carries the same handle.
+///
+/// # Phase 2C placeholder
+///
+/// The enum currently carries one variant — [`Self::Stub`] — purely to
+/// keep the lifecycle plumbing exercisable before 2D / 2E land real
+/// ops. `Stub` is `#[doc(hidden)]` and applies as a no-op on every
+/// participant. Phase 2D adds `SetResearchCap`; Phase 2L (or whenever
+/// the test-only Stub is no longer needed) removes the placeholder.
+///
+/// rkyv requires at least one variant on enums that derive
+/// `Archive` / `Serialize` / `Deserialize`, so a literally-empty enum
+/// is not an option until rkyv grows zero-variant support.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum UniverseOp {
+    /// Phase 2C placeholder. The apply path is a deterministic no-op
+    /// on every participant so the lifecycle plumbing (schedule /
+    /// broadcast / cancel / apply / handle-index transitions) can be
+    /// exercised before any real universe-tier op exists. Production
+    /// schedule paths never construct this — `Stub` only appears in
+    /// unit tests for the universe-mutation lifecycle. Tracked for
+    /// removal once Phase 2D / 2E land their real variants.
+    #[doc(hidden)]
+    Stub,
+}
+
+/// A universe-mutation scheduled for future application. Universally
+/// broadcast (no per-world filter — universe ops affect every client).
+///
+/// Mirrors [`SegmentMutationScheduled`] / [`WorldMutationScheduled`](crate::power_topology::WorldMutationScheduled)
+/// for the universe tier. Origin is implicitly
+/// [`crate::ScheduledMutationOrigin::Server`] — universe ops are server-
+/// origin only, so no `origin` field is carried on the wire.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct UniverseMutationScheduled {
+    /// Unique identifier for this scheduled entry. Allocated by the
+    /// server's monotonic counter, shared with the segment / power-
+    /// topology tiers under [`crate::SERVER_ORIGIN_PREFIX`].
+    pub handle: crate::ScheduledMutationHandle,
+    /// Tick at which every participant applies this op deterministically.
+    pub apply_at_tick: factory_types::Ticks,
+    /// The op to apply.
+    pub op: UniverseOp,
+}
+
+/// A universe-mutation that has been applied at the current tick.
+/// Universally broadcast.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct AppliedUniverseMutation {
+    /// Echoed from the matching [`UniverseMutationScheduled::handle`].
+    pub handle: crate::ScheduledMutationHandle,
+    /// Tick at which this op applied.
+    pub apply_at_tick: factory_types::Ticks,
+    /// Pending→real id mappings minted during apply. Empty today —
+    /// neither 2D's `SetResearchCap` nor 2E's `UpdateResearchBlocked`
+    /// mints ids — but reserved so future ops (e.g. `AddWorld`,
+    /// `AddDroneNetwork`) can carry mintings without a wire break.
+    pub mappings: UniverseIdMappings,
+}
+
+// =============================================================================
 // Server → Originating Client Only
 // =============================================================================
 
