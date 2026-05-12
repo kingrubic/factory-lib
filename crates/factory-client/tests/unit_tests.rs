@@ -2685,3 +2685,91 @@ fn bundle_replay_dropped_by_tick_cursor() {
         "replayed bundles (same tick or older) must be dropped by the tick cursor",
     );
 }
+
+#[test]
+fn receive_world_unsubscribed_drops_world_from_local_universe() {
+    // Phase 3C: `WorldUnsubscribed` now drops the world from the
+    // client's local `Universe` (was previously a metadata-only
+    // update of `assigned_worlds`). Sibling-world data is left
+    // untouched. The mechanism is `Universe::remove_world_cache` +
+    // `on_world_removed_inner`.
+    use factory_client::factory_core::world::Universe;
+
+    let mut client = NetworkedClient::new();
+    let _ = client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![],
+        initial_tick: 0,
+    });
+
+    // Build a context from a 2-world server universe and ship it
+    // through ReceiveUniverseContext so the client has both worlds
+    // locally.
+    let mut server = Universe::new_sequential();
+    let world_a = server.add_world(factory_types::WorldCoords::new(0, 0, 0));
+    let world_b = server.add_world(factory_types::WorldCoords::new(1, 0, 0));
+    let mut ctx = server.universe_context_snapshot();
+    ctx.assigned_worlds = vec![world_a, world_b];
+
+    let _ = client.process(ClientInput::ReceiveUniverseContext {
+        context: Box::new(ctx),
+    });
+    assert_eq!(client.universe().world_count(), 2);
+    assert_eq!(client.assigned_worlds(), &[world_a, world_b]);
+
+    // Unsubscribe from world B.
+    let _ = client.process(ClientInput::ReceiveWorldUnsubscribed(
+        factory_protocol::WorldUnsubscribed {
+            request_id: factory_types::ClientRequestId(7),
+            world_id: world_b,
+        },
+    ));
+
+    // World B is gone; world A intact.
+    let universe = client.universe();
+    assert_eq!(
+        universe.world_count(),
+        1,
+        "world B should be removed from the local universe",
+    );
+    assert!(
+        universe.world(world_a).is_some(),
+        "sibling world A must survive an unrelated unsubscribe"
+    );
+    assert!(
+        universe.world(world_b).is_none(),
+        "unsubscribed world B should be gone from worlds"
+    );
+    assert_eq!(
+        client.assigned_worlds(),
+        &[world_a],
+        "assigned_worlds should drop only the unsubscribed entry"
+    );
+}
+
+#[test]
+fn receive_world_unsubscribed_is_idempotent_for_unknown_world() {
+    // Phase 3C: an Unsubscribed ack for a world the client never
+    // tracked must be a quiet no-op. Covers the re-subscribe race
+    // and the (impossible-but-defensive) double-unsubscribe case.
+    let mut client = NetworkedClient::new();
+    let _ = client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![],
+        initial_tick: 0,
+    });
+    let bogus_world = factory_types::WorldId(123);
+
+    let outputs = client.process(ClientInput::ReceiveWorldUnsubscribed(
+        factory_protocol::WorldUnsubscribed {
+            request_id: factory_types::ClientRequestId(1),
+            world_id: bogus_world,
+        },
+    ));
+    assert!(
+        outputs.is_empty(),
+        "unsubscribe of an unknown world must not emit any outputs"
+    );
+    assert!(
+        !client.assigned_worlds().contains(&bogus_world),
+        "assigned_worlds stays unchanged (bogus was never in it)"
+    );
+}

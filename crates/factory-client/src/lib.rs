@@ -1043,9 +1043,12 @@ impl NetworkedClient {
             ClientInput::ReceiveSubscribeRejected(rej) => {
                 handle_subscribe_rejected_inner(&mut self.sim_state, rej)
             }
-            ClientInput::ReceiveWorldUnsubscribed(ack) => {
-                handle_world_unsubscribed_inner(&mut self.sim_state, ack)
-            }
+            ClientInput::ReceiveWorldUnsubscribed(ack) => handle_world_unsubscribed_inner(
+                self.host.universe_mut(),
+                &mut self.sim_state,
+                &mut self.services,
+                ack,
+            ),
             ClientInput::ReceiveWorldSnapshot { bundle } => {
                 self.handle_world_snapshot_bundle(*bundle)
             }
@@ -2447,20 +2450,137 @@ pub fn handle_subscribe_rejected_inner(
     }]
 }
 
-/// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`]. Drops the
-/// world from `sim_state.assigned_worlds`. The world stays in the local
-/// universe (re-subscribing later would resync via snapshot), but no
-/// further broadcasts for that world are observed.
+/// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`]. Phase
+/// 3C: now drops the world from the local universe entirely via
+/// [`Universe::remove_world_cache`] and runs [`on_world_removed_inner`]
+/// to scrub every client-side bookkeeping slice (scheduled mutations,
+/// handle mappings, overlay, pending constructions, services caches,
+/// `assigned_worlds`). Re-subscribing later resyncs from scratch via
+/// the per-world snapshot path.
+///
+/// Idempotent: an `Unsubscribed` ack for a world we never tracked (or
+/// already removed) is a no-op.
 #[doc(hidden)]
 pub fn handle_world_unsubscribed_inner(
+    universe: &mut Universe,
     sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
     ack: WorldUnsubscribed,
 ) -> Vec<ClientOutput> {
-    sim_state.assigned_worlds.retain(|w| *w != ack.world_id);
+    let outputs = match universe.remove_world_cache(ack.world_id) {
+        Some(removed) => on_world_removed_inner(sim_state, services, removed),
+        None => {
+            // Idempotent: the universe didn't have this world locally
+            // (re-subscribe race, or never subscribed). Still scrub
+            // `assigned_worlds` in case the local mirror got out of
+            // sync with the universe.
+            sim_state.assigned_worlds.retain(|w| *w != ack.world_id);
+            vec![]
+        }
+    };
     info!(
         "Client unsubscribed from world {:?} (request_id={:?})",
         ack.world_id, ack.request_id
     );
+    outputs
+}
+
+/// Phase 3C: client-side bookkeeping cleanup for a world that just
+/// left the local universe. Shared between user-initiated unsubscribe
+/// (via [`handle_world_unsubscribed_inner`]) and server-driven world
+/// destruction (the `UniverseOp::RemoveWorld` apply path; landing in
+/// Phase 3E). Caller is responsible for calling
+/// [`Universe::remove_world_cache`] first and passing the returned
+/// `RemovedWorldCache` here.
+///
+/// Drops, in order:
+/// 1. `sim_state.assigned_worlds` membership for the removed world.
+/// 2. `sim_state.requests.scheduled_mutations` entries whose target
+///    segment was in the removed world.
+/// 3. `sim_state.requests.scheduled_power_topology` entries whose
+///    `world_id` is the removed world.
+/// 4. `sim_state.requests.handle_mappings` (and parallel
+///    `handle_mapping_apply_ticks`) entries whose scope is the
+///    removed world (Segment in our segments, or World with our
+///    world_id; Universe entries are world-irrelevant and stay).
+/// 5. `services.overlay` entries for the removed world's segments.
+/// 6. `services.pending_constructions` entries for the removed
+///    world's segments.
+/// 7. Per-segment `ClientServices` caches (factory / belt / storage /
+///    station / etc.) for every removed segment.
+///
+/// Does NOT touch `scheduled_universe_mutations` (universe-scoped)
+/// or `request_to_handle` (forward index, GC'd by liveness sweep).
+#[doc(hidden)]
+pub fn on_world_removed_inner(
+    sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
+    removed: factory_core::world::RemovedWorldCache,
+) -> Vec<ClientOutput> {
+    let world_id = removed.world_id;
+    let removed_segments: std::collections::BTreeSet<SegmentId> =
+        removed.segments.iter().copied().collect();
+
+    // 1. assigned_worlds membership.
+    sim_state.assigned_worlds.retain(|w| *w != world_id);
+
+    // 2. scheduled_mutations — segment-keyed, filter by membership.
+    let mut empty_segment_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_mutations.iter_mut() {
+        entries.retain(|m| !removed_segments.contains(&m.segment_id));
+        if entries.is_empty() {
+            empty_segment_ticks.push(*tick);
+        }
+    }
+    for tick in empty_segment_ticks {
+        sim_state.requests.scheduled_mutations.remove(&tick);
+    }
+
+    // 3. scheduled_power_topology — world-keyed.
+    let mut empty_world_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_power_topology.iter_mut() {
+        entries.retain(|r| r.world_id != world_id);
+        if entries.is_empty() {
+            empty_world_ticks.push(*tick);
+        }
+    }
+    for tick in empty_world_ticks {
+        sim_state.requests.scheduled_power_topology.remove(&tick);
+    }
+
+    // 4. handle_mappings + parallel apply-tick index.
+    let stale_handles: Vec<factory_protocol::ScheduledMutationHandle> = sim_state
+        .requests
+        .handle_mappings
+        .iter()
+        .filter_map(|(handle, m)| match m {
+            factory_protocol::AppliedMappings::Segment { segment_id, .. }
+                if removed_segments.contains(segment_id) =>
+            {
+                Some(*handle)
+            }
+            factory_protocol::AppliedMappings::World { world_id: wid, .. } if *wid == world_id => {
+                Some(*handle)
+            }
+            _ => None,
+        })
+        .collect();
+    for h in &stale_handles {
+        sim_state.requests.handle_mappings.remove(h);
+        sim_state.requests.handle_mapping_apply_ticks.remove(h);
+    }
+
+    // 5 + 6. Overlay + pending-construction registries — drop entries
+    // targeting any segment in the removed world.
+    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    overlay.drop_for_segments(&removed_segments);
+    pending_constructions.drop_for_segments(&removed_segments);
+
+    // 7. Per-segment caches inside ClientServices.
+    for seg_id in &removed.segments {
+        services.remove_segment(*seg_id);
+    }
+
     vec![]
 }
 

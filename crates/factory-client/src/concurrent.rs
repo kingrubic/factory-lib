@@ -293,8 +293,13 @@ impl ConcurrentNetworkedClient {
                 handle_subscribe_rejected_inner(&mut sim.sim_state, rejection)
             }
             ClientInput::ReceiveWorldUnsubscribed(ack) => {
+                // Phase 3C: drop the world from the local universe
+                // and scrub every services-side bookkeeping slice —
+                // both sim and services need write access.
                 let mut sim = self.sim.lock();
-                handle_world_unsubscribed_inner(&mut sim.sim_state, ack)
+                let SimSlot { host, sim_state } = &mut *sim;
+                let mut services = self.services.write();
+                handle_world_unsubscribed_inner(host.universe_mut(), sim_state, &mut services, ack)
             }
             ClientInput::ReceiveWorldSnapshot { bundle } => {
                 // Phase 2J — universe-side apply touches universe
