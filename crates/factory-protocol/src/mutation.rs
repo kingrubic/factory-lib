@@ -604,6 +604,34 @@ pub enum UniverseOp {
     UpdateResearchBlocked {
         bitmap: factory_core::utils::PackedBitmap,
     },
+    /// Phase 3D — destructively remove a world from the universe.
+    /// Runs the station-removal cascade for every station in every
+    /// segment of the world (emits [`DemandExpired`] events for
+    /// in-flight flights touching those stations) and then drops the
+    /// world via
+    /// [`factory_core::world::Universe::remove_world_cache`]. Drone
+    /// networks survive (universe-scoped; some networks may still
+    /// serve stations in remaining worlds); `active_flights` entries
+    /// that touched the removed world's segments are left intact
+    /// (render-only registry; readers no-op on missing segments).
+    ///
+    /// Cross-world flights cascade per disposition: src ∈ removed
+    /// world becomes `OwnerKilledOutbound` (drone gone); dst ∈
+    /// removed world becomes `Converted` (drone returns home empty).
+    /// Intra-world `DemandExpired` events (demander segment ∈
+    /// removed world) are filtered before queue insertion since
+    /// their target segment is about to be dropped.
+    ///
+    /// **Server-origin only.** Embedder game logic invokes
+    /// `ServerSubsystem::schedule_server_universe_mutation` (defined
+    /// in `factory-server`) when a world is destroyed in game state.
+    /// The server's apply path additionally scrubs every client's
+    /// `assigned_worlds` and emits a [`crate::WorldUnsubscribed`]
+    /// with [`crate::UnsubscribeReason::WorldRemoved`] per affected
+    /// client.
+    ///
+    /// [`DemandExpired`]: factory_core::drone::messages::DemandExpired
+    RemoveWorld { world_id: factory_types::WorldId },
 }
 
 /// A universe-mutation scheduled for future application. Universally
@@ -726,6 +754,24 @@ pub fn apply_universe_op(
             for rt in to_wake {
                 universe.wake_research_factories(rt);
             }
+            UniverseIdMappings::default()
+        }
+        // Phase 3D: destructive world removal. Both server and client
+        // run the same cascade so the drone-network bookkeeping
+        // (pending_demands / pending_dispatches / supplier_cache) stays
+        // byte-identical post-apply. Server emits the resulting
+        // DemandExpired entries via the normal wire path; client
+        // dedupes against its locally-generated entries by
+        // `(network_id, flight_id, disposition)` (per
+        // `docs/claude/drone-subsystem.md` §"Apply-side dedupe").
+        //
+        // The cascade method on Universe filters intra-W DemandExpired
+        // entries (demander_segment ∈ removed world's segments) since
+        // those would apply against segments that the subsequent
+        // `remove_world_cache` is about to drop.
+        UniverseOp::RemoveWorld { world_id } => {
+            universe.cascade_drone_state_for_removed_world(world_id);
+            let _ = universe.remove_world_cache(world_id);
             UniverseIdMappings::default()
         }
     }

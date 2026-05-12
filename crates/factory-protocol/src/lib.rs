@@ -367,12 +367,32 @@ pub struct SubscribeRejected {
     pub reason: SubscribeRejectionReason,
 }
 
-/// Acknowledgment that an [`UnsubscribeWorld`] request landed: the client
-/// no longer observes the named world.
+/// Why a [`WorldUnsubscribed`] message was emitted. Disambiguates
+/// user-initiated unsubscribe (the client sent
+/// [`UnsubscribeWorld`]) from server-driven world destruction (the
+/// server applied a `UniverseOp::RemoveWorld`). Embedders can hook on
+/// the reason to surface the right UI affordance.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnsubscribeReason {
+    /// The client's [`UnsubscribeWorld`] request was acknowledged.
+    /// `request_id` matches the client's submission.
+    UserRequested,
+    /// The world was destroyed server-side via
+    /// `UniverseOp::RemoveWorld`. The client did not initiate this;
+    /// `request_id` is a server-allocated sentinel
+    /// ([`ClientRequestId::NONE`]).
+    WorldRemoved,
+}
+
+/// Acknowledgment that an [`UnsubscribeWorld`] request landed (or
+/// the server destroyed the world): the client no longer observes
+/// the named world. The `reason` discriminator tells embedders which
+/// case applies.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub struct WorldUnsubscribed {
     pub request_id: ClientRequestId,
     pub world_id: WorldId,
+    pub reason: UnsubscribeReason,
 }
 
 // =============================================================================
@@ -436,7 +456,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 21;
+pub const PROTOCOL_VERSION: u32 = 22;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

@@ -2721,6 +2721,7 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
         factory_protocol::WorldUnsubscribed {
             request_id: factory_types::ClientRequestId(7),
             world_id: world_b,
+            reason: factory_protocol::UnsubscribeReason::UserRequested,
         },
     ));
 
@@ -2762,6 +2763,7 @@ fn receive_world_unsubscribed_is_idempotent_for_unknown_world() {
         factory_protocol::WorldUnsubscribed {
             request_id: factory_types::ClientRequestId(1),
             world_id: bogus_world,
+            reason: factory_protocol::UnsubscribeReason::UserRequested,
         },
     ));
     assert!(

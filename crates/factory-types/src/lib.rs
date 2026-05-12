@@ -1214,6 +1214,14 @@ impl RequestId {
 pub struct ClientRequestId(pub u64);
 
 impl ClientRequestId {
+    /// Sentinel for server-originated messages that carry a
+    /// [`ClientRequestId`] field structurally but have no client
+    /// request to echo back. Used by `UnsubscribeReason::WorldRemoved`
+    /// `WorldUnsubscribed` emissions (defined in `factory-protocol`),
+    /// which are server-driven (`UniverseOp::RemoveWorld`) and not
+    /// paired with a client submission.
+    pub const NONE: Self = Self(u64::MAX);
+
     #[inline]
     pub const fn new(value: u64) -> Self {
         Self(value)

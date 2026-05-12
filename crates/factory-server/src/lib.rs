@@ -2197,6 +2197,7 @@ fn handle_client_unsubscribe_world_impl(
         ack: WorldUnsubscribed {
             request_id: request.request_id,
             world_id: request.world_id,
+            reason: factory_protocol::UnsubscribeReason::UserRequested,
         },
     });
     outputs
@@ -2785,9 +2786,16 @@ fn apply_pending_power_topology_impl(
 /// time failure routing; today it stays empty because `SetResearchCap`
 /// is infallible and `UpdateResearchBlocked` self-drops on stale state
 /// without emitting a rejection.
+///
+/// `side_effect_outputs` (Phase 3D) carries server-driven outputs
+/// produced as a downstream effect of an op's apply that aren't
+/// rejections — e.g. `UniverseOp::RemoveWorld` scrubs every affected
+/// client's `assigned_worlds` and emits a [`crate::WorldUnsubscribed`]
+/// per client with [`factory_protocol::UnsubscribeReason::WorldRemoved`].
 struct AppliedUniverseMutationsOutcome {
     applied: Vec<factory_protocol::mutation::AppliedUniverseMutation>,
     rejections: Vec<ServerOutput>,
+    side_effect_outputs: Vec<ServerOutput>,
 }
 
 /// Phase 2C: drain `pending_universe_mutations[apply_tick]` and apply
@@ -2809,11 +2817,13 @@ fn apply_pending_universe_mutations_impl(
             return AppliedUniverseMutationsOutcome {
                 applied: vec![],
                 rejections: vec![],
+                side_effect_outputs: vec![],
             };
         }
     };
 
     let mut applied = Vec::with_capacity(queue.len());
+    let mut side_effect_outputs: Vec<ServerOutput> = Vec::new();
     for entry in queue {
         let handle = entry.wire.handle;
         // Phase 2E: peek at the op pre-apply to decide whether to
@@ -2827,9 +2837,37 @@ fn apply_pending_universe_mutations_impl(
             factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap }
                 if server.pending_research_bitmap_target.as_ref() == Some(bitmap)
         );
+        // Phase 3D: peek at the op pre-apply to capture the world id
+        // for the post-apply assigned_worlds scrub + WorldUnsubscribed
+        // emit. The apply consumes the op next so we record `Option<WorldId>` here.
+        let remove_world_target: Option<WorldId> = match &entry.wire.op {
+            factory_protocol::mutation::UniverseOp::RemoveWorld { world_id } => Some(*world_id),
+            _ => None,
+        };
         let mappings = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
         if should_clear_target {
             server.pending_research_bitmap_target = None;
+        }
+        // Phase 3D: after a RemoveWorld apply, scrub every client's
+        // assigned_worlds and emit WorldUnsubscribed(reason=WorldRemoved).
+        // The cascade has already run (inside apply_universe_op) and
+        // any cross-world DemandExpired entries flow through the
+        // normal `run`-side broadcast / apply pipeline.
+        if let Some(world_id) = remove_world_target {
+            for (client, state) in server.clients.iter_mut() {
+                if !state.assigned_worlds.contains(&world_id) {
+                    continue;
+                }
+                state.assigned_worlds.retain(|w| *w != world_id);
+                side_effect_outputs.push(ServerOutput::SendWorldUnsubscribed {
+                    client: *client,
+                    ack: factory_protocol::WorldUnsubscribed {
+                        request_id: factory_types::ClientRequestId::NONE,
+                        world_id,
+                        reason: factory_protocol::UnsubscribeReason::WorldRemoved,
+                    },
+                });
+            }
         }
         debug!(
             "Applied universe mutation handle={:?} at tick {}",
@@ -2852,6 +2890,7 @@ fn apply_pending_universe_mutations_impl(
     AppliedUniverseMutationsOutcome {
         applied,
         rejections: vec![],
+        side_effect_outputs,
     }
 }
 
@@ -2864,6 +2903,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     let AppliedUniverseMutationsOutcome {
         applied: universe_mutations_applied,
         rejections: universe_rejections,
+        side_effect_outputs: universe_side_effect_outputs,
     } = apply_pending_universe_mutations_impl(universe, server);
 
     // Apply pending mutations before running the simulation
@@ -3069,6 +3109,12 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         }
     }
     outputs.extend(universe_rejections);
+    // Phase 3D: WorldUnsubscribed(reason=WorldRemoved) emissions
+    // produced as a side effect of `UniverseOp::RemoveWorld` apply.
+    // Emitted after BroadcastAppliedUniverseMutation so each client
+    // observes the universe-tier state change first, then the
+    // per-client subscription update.
+    outputs.extend(universe_side_effect_outputs);
 
     // Drift detection — check after building tick outputs
     let drift_outputs = check_client_drift_impl(universe, server, current);
@@ -6183,6 +6229,148 @@ mod tests {
                 .1
                 .reason
                 .contains("UnresolvedHandle"),
+        );
+    }
+
+    // =========================================================================
+    // Phase 3D — UniverseOp::RemoveWorld
+    // =========================================================================
+
+    #[test]
+    fn remove_world_op_drops_world_and_emits_world_unsubscribed() {
+        // Schedule a `UniverseOp::RemoveWorld` against a 2-world universe.
+        // After the apply tick:
+        //   - The world is gone from `Universe.worlds` (cascade ran +
+        //     `remove_world_cache` dropped it).
+        //   - Every subscribed client received a `WorldUnsubscribed`
+        //     output with `reason = WorldRemoved` and
+        //     `request_id = ClientRequestId::NONE`.
+        //   - Each client's server-side `assigned_worlds` lost the
+        //     destroyed world.
+        //   - The surviving world remains intact.
+        use factory_protocol::mutation::UniverseOp;
+        use factory_protocol::{UnsubscribeReason, WorldUnsubscribed};
+
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(factory_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_types::WorldCoords::new(1, 0, 0));
+        let mut server = DedicatedServer::new(universe);
+        let client = ClientHandle(1);
+        let _ = register_client(&mut server, client, &[world_a, world_b]);
+
+        // Schedule the destructive op.
+        let view = server.view_mut();
+        let (handle, _outs) = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::RemoveWorld { world_id: world_b },
+                1,
+            )
+            .expect("schedule should succeed");
+
+        // Ack the boot tick so try_tick can advance.
+        server.process(ServerInput::ClientTickAck {
+            client,
+            tick: server.current_tick(),
+        });
+
+        let tick_outs = server.try_tick();
+
+        // World B gone from the server's universe; A intact.
+        assert!(
+            server.universe().world(world_b).is_none(),
+            "world_b should be removed from the universe post-apply"
+        );
+        assert!(
+            server.universe().world(world_a).is_some(),
+            "sibling world_a must survive"
+        );
+
+        // The applied broadcast went out for the right handle.
+        let applied_world_remove = tick_outs.iter().any(|o| {
+            matches!(o,
+                ServerOutput::BroadcastAppliedUniverseMutation { applied, .. }
+                    if applied.handle == handle
+            )
+        });
+        assert!(
+            applied_world_remove,
+            "BroadcastAppliedUniverseMutation for RemoveWorld must fire"
+        );
+
+        // SendWorldUnsubscribed(WorldRemoved) emitted for the subscribed client.
+        let unsub: Vec<&WorldUnsubscribed> = tick_outs
+            .iter()
+            .filter_map(|o| match o {
+                ServerOutput::SendWorldUnsubscribed { client: c, ack } if *c == client => Some(ack),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            unsub.len(),
+            1,
+            "exactly one WorldUnsubscribed for the client"
+        );
+        assert_eq!(unsub[0].world_id, world_b);
+        assert_eq!(unsub[0].reason, UnsubscribeReason::WorldRemoved);
+        assert_eq!(
+            unsub[0].request_id,
+            factory_types::ClientRequestId::NONE,
+            "server-driven unsubscribes use the NONE sentinel"
+        );
+    }
+
+    #[test]
+    fn remove_world_op_does_not_unsubscribe_clients_who_did_not_subscribe() {
+        // A client that never subscribed to W gets no `WorldUnsubscribed`
+        // when W is destroyed. Asymmetric vs. the subscribed-client case
+        // — the assigned_worlds membership predicate filters emissions.
+        use factory_protocol::mutation::UniverseOp;
+
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(factory_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_types::WorldCoords::new(1, 0, 0));
+        let mut server = DedicatedServer::new(universe);
+        let subscribed = ClientHandle(1);
+        let bystander = ClientHandle(2);
+        let _ = register_client(&mut server, subscribed, &[world_a, world_b]);
+        let _ = register_client(&mut server, bystander, &[world_a]);
+
+        let view = server.view_mut();
+        let _ = view
+            .server
+            .schedule_server_universe_mutation(
+                view.universe,
+                UniverseOp::RemoveWorld { world_id: world_b },
+                1,
+            )
+            .expect("schedule should succeed");
+
+        for c in [subscribed, bystander] {
+            server.process(ServerInput::ClientTickAck {
+                client: c,
+                tick: server.current_tick(),
+            });
+        }
+
+        let tick_outs = server.try_tick();
+
+        let unsub_for = |target: ClientHandle| -> usize {
+            tick_outs
+                .iter()
+                .filter(|o| {
+                    matches!(o,
+                        ServerOutput::SendWorldUnsubscribed { client: c, .. } if *c == target
+                    )
+                })
+                .count()
+        };
+        assert_eq!(unsub_for(subscribed), 1, "subscribed client gets one unsub");
+        assert_eq!(
+            unsub_for(bystander),
+            0,
+            "client without world_b in assigned_worlds gets no unsub"
         );
     }
 

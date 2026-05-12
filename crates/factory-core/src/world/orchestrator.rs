@@ -25,8 +25,8 @@ use factory_types::{
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
     GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef, Ticks,
-    TransportCostConfigId, TransportMode, WorldCoords, WorldId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -2022,6 +2022,75 @@ impl Universe {
         };
         self.pending_drone_demand_expirations
             .extend(demand_expirations);
+    }
+
+    /// Phase 3D: drives the station-removal cascade for every station
+    /// in every segment of `world_id`. For each alive station, this
+    /// calls the private `cleanup_drone_network_for_removed_station`
+    /// helper which drops the station's pending demands / dispatches /
+    /// supplier-cache entries from its drone network and emits
+    /// [`DemandExpired`] events for in-flight flights touching the
+    /// station (`OwnerKilledOutbound` / `OwnerKilledReturning` /
+    /// `Converted`, per the disposition contract in `flight.rs`).
+    ///
+    /// After the cascade, filters out any newly-emitted
+    /// `DemandExpired` entries whose `demander_segment` is in the
+    /// removed world — those would apply against segments that
+    /// [`Self::remove_world_cache`] is about to drop. Cross-world
+    /// entries (demander in a still-alive world) pass through to
+    /// `pending_drone_demand_expirations` for the normal
+    /// `run`-side drain / broadcast / apply pipeline.
+    ///
+    /// No-ops if `world_id` is unknown. Used by the
+    /// `UniverseOp::RemoveWorld` apply path; runs on both server
+    /// and client so drone-network state stays byte-identical
+    /// across participants.
+    ///
+    /// [`DemandExpired`]: crate::drone::messages::DemandExpired
+    pub fn cascade_drone_state_for_removed_world(&mut self, world_id: WorldId) {
+        let Some(world) = self.worlds.get(world_id) else {
+            return;
+        };
+
+        // Snapshot (station_ref, network_id) pairs and the segment
+        // set in one pass while holding immutable borrows; release
+        // before invoking the mut-self cleanup helper.
+        let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
+        let mut removed_segments: std::collections::BTreeSet<SegmentId> =
+            std::collections::BTreeSet::new();
+        for (seg_id, segment_arc) in &world.segments {
+            removed_segments.insert(*seg_id);
+            let segment = segment_arc.lock().expect("segment lock poisoned");
+            let stations = segment.drone_state().station_arrays();
+            use crate::utils::soa_lifecycle::TombstonedArrays;
+            for idx in stations.is_alive().iter_set_bits() {
+                let sid = StationId::new(idx as u16);
+                let Some(station_ref) = stations.global_id(sid) else {
+                    continue;
+                };
+                let network_id = stations.network_id(sid);
+                to_clean.push((station_ref, network_id));
+            }
+        }
+
+        let pre_cascade_len = self.pending_drone_demand_expirations.len();
+        for (station_ref, network_id) in to_clean {
+            self.cleanup_drone_network_for_removed_station(network_id, station_ref);
+        }
+
+        // Filter intra-world DemandExpired entries from the newly-
+        // emitted suffix. Pre-cascade entries from earlier in this
+        // tick are untouched (they may legitimately target segments
+        // in this world if a separate mutation queued them, but the
+        // cascade itself owns its emissions).
+        if self.pending_drone_demand_expirations.len() > pre_cascade_len {
+            let removed = &removed_segments;
+            let mut emitted = self
+                .pending_drone_demand_expirations
+                .split_off(pre_cascade_len);
+            emitted.retain(|d| !removed.contains(&d.demander_segment));
+            self.pending_drone_demand_expirations.extend(emitted);
+        }
     }
 
     // === Transport Cost Configuration ===
