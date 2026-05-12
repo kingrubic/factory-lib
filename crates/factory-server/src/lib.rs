@@ -910,6 +910,22 @@ impl DedicatedServer {
             .schedule_server_power_topology(self.host.universe(), world_id, ops, delay)
     }
 
+    /// Injects a server-origin scheduled universe-tier mutation
+    /// ([`UniverseOp::SetResearchCap`] / `UpdateResearchBlocked` /
+    /// `RemoveWorld`, etc.). Forwards to
+    /// [`ServerSubsystem::schedule_server_universe_mutation`]; see
+    /// there for the full contract.
+    ///
+    /// [`UniverseOp::SetResearchCap`]: factory_protocol::mutation::UniverseOp::SetResearchCap
+    pub fn schedule_server_universe_mutation(
+        &mut self,
+        op: factory_protocol::mutation::UniverseOp,
+        delay: Ticks,
+    ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
+        self.server
+            .schedule_server_universe_mutation(self.host.universe(), op, delay)
+    }
+
     /// Cancels a scheduled mutation or power-topology request by handle.
     /// Forwards to [`ServerSubsystem::cancel_scheduled`] with
     /// `CancellationReason::ServerRequested`.

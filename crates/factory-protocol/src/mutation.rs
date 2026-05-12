@@ -756,21 +756,31 @@ pub fn apply_universe_op(
             }
             UniverseIdMappings::default()
         }
-        // Phase 3D: destructive world removal. Both server and client
-        // run the same cascade so the drone-network bookkeeping
-        // (pending_demands / pending_dispatches / supplier_cache) stays
-        // byte-identical post-apply. Server emits the resulting
-        // DemandExpired entries via the normal wire path; client
-        // dedupes against its locally-generated entries by
-        // `(network_id, flight_id, disposition)` (per
-        // `docs/claude/drone-subsystem.md` §"Apply-side dedupe").
+        // Phase 3D: destructive world removal. The station-removal
+        // cascade is server-only (consistent with Phase 1.5: the
+        // drone subsystem is server-authoritative; clients are pure
+        // mirrors). The server's cascade emits DemandExpired entries
+        // for in-flight flights touching the removed world's
+        // stations; those events flow to clients via the normal
+        // `DemandExpired` wire path. The client's apply here just
+        // calls `remove_world_cache` to drop the local mirror.
         //
         // The cascade method on Universe filters intra-W DemandExpired
         // entries (demander_segment ∈ removed world's segments) since
         // those would apply against segments that the subsequent
         // `remove_world_cache` is about to drop.
+        //
+        // Known limitation: the client's `drone_networks` state may
+        // retain stale `pending_demands` / `pending_dispatches` /
+        // `supplier_cache` entries referencing the removed world's
+        // stations. These never get acted upon (clients don't run
+        // the scheduler) and a future full resync rebuilds the
+        // network state from scratch via `UniverseContext`. Tracked
+        // as a Phase-4 follow-up if observed memory pressure surfaces.
         UniverseOp::RemoveWorld { world_id } => {
-            universe.cascade_drone_state_for_removed_world(world_id);
+            if !universe.is_client_mirror() {
+                universe.cascade_drone_state_for_removed_world(world_id);
+            }
             let _ = universe.remove_world_cache(world_id);
             UniverseIdMappings::default()
         }

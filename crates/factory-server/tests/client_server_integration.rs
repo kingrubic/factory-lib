@@ -5239,6 +5239,133 @@ mod subscribe_protocol_tests {
         });
         assert!(acked, "subscribing again must ack, not error");
     }
+
+    // -----------------------------------------------------------------------------
+    // Phase 3D/3E — `UniverseOp::RemoveWorld` end-to-end with a real client
+    // -----------------------------------------------------------------------------
+
+    /// Phase 3D + 3E: a server-driven `UniverseOp::RemoveWorld` reaches the
+    /// client through the universe-mutation lifecycle. The client's
+    /// `WorldUnsubscribed { reason: WorldRemoved }` handler arrives in
+    /// the same tick and runs `handle_world_unsubscribed_inner` (3C),
+    /// which calls `Universe::remove_world_cache` + `on_world_removed_inner`
+    /// to drop both the world data and the client-side bookkeeping. A
+    /// subsequent `tick_sim`-time `apply_universe_op(RemoveWorld)` runs
+    /// as a graceful no-op (idempotent).
+    #[test]
+    fn remove_world_op_destroys_world_end_to_end_on_client() {
+        use factory_protocol::UnsubscribeReason;
+        use factory_protocol::mutation::UniverseOp;
+
+        let (universe, world_a, world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let _ = register_client(&mut server, client_handle, &[world_a, world_b]);
+
+        // Build a real client; ship the welcome handshake so it can
+        // process subsequent broadcasts. Welcome carries no worlds —
+        // sim_state.assigned_worlds is populated by the SendUniverseContext
+        // that follows in the initial setup.
+        let mut client = factory_client::NetworkedClient::new();
+        let _ = client.process(factory_client::ClientInput::ReceiveWelcome {
+            assigned_worlds: vec![],
+            initial_tick: 0,
+        });
+        // Ship a UniverseContext snapshot from the server so the client
+        // mirrors the universe + assigned_worlds.
+        let mut ctx = server.universe().universe_context_snapshot();
+        ctx.assigned_worlds = vec![world_a, world_b];
+        let _ = client.process(factory_client::ClientInput::ReceiveUniverseContext {
+            context: Box::new(ctx),
+        });
+        assert!(client.universe().world(world_b).is_some());
+
+        // Server schedules RemoveWorld(B).
+        let _ = server
+            .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
+            .expect("schedule");
+
+        // Ack so try_tick can advance.
+        server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: server.current_tick(),
+        });
+        let server_outs = server.try_tick();
+
+        // Dispatch the server's outputs to the client.
+        let mut saw_world_unsubscribed_remove = false;
+        for out in &server_outs {
+            match out {
+                ServerOutput::SendTick {
+                    client: c,
+                    tick,
+                    drone_outputs,
+                    segment_mutations_applied,
+                    world_mutations_applied,
+                    world_checksums,
+                    ..
+                } if *c == client_handle => {
+                    let _ = client.process(factory_client::ClientInput::ReceiveTick {
+                        tick: *tick,
+                        drone_outputs: drone_outputs.clone(),
+                        segment_mutations_applied: segment_mutations_applied.clone(),
+                        world_mutations_applied: world_mutations_applied.clone(),
+                        world_checksums: world_checksums.clone(),
+                    });
+                }
+                ServerOutput::BroadcastUniverseMutationScheduled {
+                    recipients,
+                    scheduled,
+                } if recipients.contains(&client_handle) => {
+                    let _ = client.process(
+                        factory_client::ClientInput::ReceiveUniverseMutationScheduled(
+                            scheduled.clone(),
+                        ),
+                    );
+                }
+                ServerOutput::BroadcastAppliedUniverseMutation {
+                    recipients,
+                    applied,
+                } if recipients.contains(&client_handle) => {
+                    let _ = client.process(
+                        factory_client::ClientInput::ReceiveUniverseMutationApplied(
+                            applied.clone(),
+                        ),
+                    );
+                }
+                ServerOutput::SendWorldUnsubscribed { client: c, ack }
+                    if *c == client_handle && ack.reason == UnsubscribeReason::WorldRemoved =>
+                {
+                    saw_world_unsubscribed_remove = true;
+                    let _ = client.process(factory_client::ClientInput::ReceiveWorldUnsubscribed(
+                        ack.clone(),
+                    ));
+                }
+                _ => {}
+            }
+        }
+        assert!(
+            saw_world_unsubscribed_remove,
+            "server must emit SendWorldUnsubscribed(WorldRemoved) for the subscribed client",
+        );
+
+        // World B is gone from the client's local universe; A intact.
+        assert!(
+            client.universe().world(world_b).is_none(),
+            "client must drop world_b from its local universe after RemoveWorld",
+        );
+        assert!(client.universe().world(world_a).is_some());
+        // assigned_worlds scrubbed on the client side.
+        assert_eq!(client.assigned_worlds(), &[world_a]);
+
+        // Drive a tick_sim on the client so the queued universe-op apply
+        // (scheduled before the WorldUnsubscribed arrived) fires as a
+        // graceful no-op against the already-removed world. Must not
+        // panic; world A should still be intact afterwards.
+        let _ = client.tick_sim();
+        assert!(client.universe().world(world_a).is_some());
+        assert!(client.universe().world(world_b).is_none());
+    }
 }
 
 #[cfg(test)]
