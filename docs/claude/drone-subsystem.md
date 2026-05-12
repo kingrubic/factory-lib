@@ -163,6 +163,31 @@ There is no separate `RequestCancelled` wire channel. The narrow-routing matrix 
 
 For the converted case, the legitimate `DroneReturn` at the new `arrival_tick` still fires — owner accounting stays consistent because no cancellation channel suppresses it. (Earlier iterations had a `RequestCancelled` set keyed by `request_id` that incorrectly dropped this return; the bug was the motivating reason for the narrow-routing rewrite.)
 
+### World-removal cascade (Phase 3D)
+
+Server-driven world destruction via `UniverseOp::RemoveWorld { world_id }` fans the per-station cascade described above across every station in every segment of the removed world. `Universe::cascade_drone_state_for_removed_world(world_id)`:
+
+1. Snapshots the `(StationRef, DroneNetworkId)` pair for every alive station in every segment of the world.
+2. Calls `cleanup_drone_network_for_removed_station` for each pair — emits one `DemandExpired` per affected flight via the same `pending_drone_demand_expirations` queue station removal uses.
+3. **Filters intra-W entries**: drops any emitted `DemandExpired` whose `demander_segment` is in the world being destroyed. The subsequent `remove_world_cache` is about to drop those segments, so a queued apply against them would target gone state.
+
+Cross-world flight disposition matrix (where ★ = the removed world):
+
+| Flight | src ∈ ★ | dst ∈ ★ | Disposition | Demander reservation released? |
+|---|---|---|---|---|
+| Intra-W | ✅ | ✅ | OwnerKilledOutbound (any in-flight) | n/a (demander gone) |
+| Cross-world (src in ★) | ✅ | — | OwnerKilledOutbound | yes (demander in alive world) |
+| Cross-world (dst in ★) | — | ✅ | Converted (drone returns home empty; `DroneReturn` fires at new `return_tick`) | yes (demander in alive world) |
+| Untouched | — | — | (no cascade) | n/a |
+
+`apply_universe_op(RemoveWorld)` is `is_client_mirror`-gated: the cascade runs server-only, consistent with Phase 1.5's server-authoritative drone subsystem. Clients receive cross-world `DemandExpired` events via the normal wire path (broadcast per affected flight, filtered to recipients whose `demander_segment` is in `assigned_worlds`). The client's `apply_universe_op(RemoveWorld)` arm just calls `remove_world_cache`; cleanup of client-side `scheduled_mutations` / `handle_mappings` / overlay / pending-construction / services entries flows from the paired `SendWorldUnsubscribed { reason: WorldRemoved }` via `on_world_removed_inner`.
+
+Known limitation: the client's `drone_networks` retains stale `pending_demands` / `pending_dispatches` / `supplier_cache` entries for stations in the removed world. Harmless (client never runs the scheduler) and rebuilt fresh on the next full resync via `UniverseContext`. Tracked under the "client-drone-network-scrub-on-remove-world" outstanding item.
+
+### Cross-world flight `active_flights` handling on client unsubscribe
+
+When a client unsubscribes from world W via `UnsubscribeWorld` (user-initiated, not destructive), in-flight cross-world drones may have one endpoint in W and one in a still-subscribed world. `Universe::remove_world_cache` does **not** evict matching `active_flights` entries — readers iterate `(network_id, flight_id) → ActiveFlight` and must no-op gracefully on missing `world_for_segment` lookups for either endpoint. Option (iii) in the Phase-3 design notes; this is the cheapest correct option because flights aren't part of any world's `state_hash` and server is still authoritatively ticking the flight for clients that remain subscribed to both endpoints.
+
 ### Threat / coverage table
 
 | Threat | Tick cursor | DemandExpired channel |
