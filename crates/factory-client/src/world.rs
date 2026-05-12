@@ -340,16 +340,11 @@ impl<'a> ClientWorldMut<'a> {
         segment: SegmentId,
         result: &Option<Result<CommitResult, CommitFailures>>,
     ) {
-        if let Some(inner) = result.as_ref() {
-            let commit: &CommitResult = match inner {
-                Ok(r) => r,
-                Err(cf) => &cf.partial_result,
-            };
+        if result.is_some() {
             crate::mutation_pump::apply_commit_cache_effects_impl(
                 self.core.universe_mut(),
                 self.services,
                 segment,
-                commit,
             );
         }
     }

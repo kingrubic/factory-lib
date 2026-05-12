@@ -25,7 +25,7 @@
 //! sim-only, opens a brief services-write window for the cache sync,
 //! then closes it before running the post-sync wire bookkeeping —
 //! services-write is held only across `sync_render_caches_inner`, not
-//! across the long universe `run`. `ReceiveUniverseSnapshot` holds both
+//! across the long universe `run`. `ReceiveWorldSnapshot` holds both
 //! locks for the duration (it's allocation, not simulation). All other
 //! variants are sim-only.
 //!
@@ -224,7 +224,7 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveUniverseContext { context } => {
                 // Phase 2B: sim mutex only — universe-context apply is a
                 // bulk field-replace, the same kind of brief allocation-
-                // dominated work as ReceiveUniverseSnapshot, but it
+                // dominated work as ReceiveWorldSnapshot, but it
                 // touches universe-tier state alone (no services-side
                 // caches yet to invalidate). Acquiring services-write
                 // would unnecessarily block render reads.

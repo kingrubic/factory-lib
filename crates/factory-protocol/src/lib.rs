@@ -318,9 +318,11 @@ pub struct DroneSegmentOutputs {
 
 /// Welcome message sent after successful connection.
 ///
-/// Carries the client's initial world subscription set and the current
-/// server tick. Full universe state follows as a separate
-/// `UniverseSnapshot` message (issued by `ClientRequestResync`).
+/// Carries the current server tick. Per Phase 2B, `assigned_worlds`
+/// ships empty in perpetuity — the client drives subscription explicitly
+/// via `SubscribeWorld`, and the resync stream (`SendUniverseContext` +
+/// per-world `SendWorldSnapshot` + `ResyncComplete`) delivers state on
+/// demand.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerWelcome {
     /// Worlds assigned to this client. Multi-tenant servers may give each

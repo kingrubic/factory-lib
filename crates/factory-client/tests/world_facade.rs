@@ -1673,8 +1673,8 @@ fn removed_tank_is_unobserved_so_slot_reuse_does_not_transfer_observation() {
     );
 
     // Remove t_a. `remove_tank` routes through commit_segment_batch →
-    // apply_commit_cache_effects → bitmap-driven `apply_dirty_caches`
-    // (reads `cache_tracking.tank_removed`).
+    // bitmap-driven `apply_dirty_caches` (reads
+    // `cache_tracking.tank_removed`).
     client
         .world_mut(world)
         .unwrap()

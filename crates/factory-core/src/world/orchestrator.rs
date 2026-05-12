@@ -3291,7 +3291,7 @@ impl Universe {
         self.research_blocked_bitmap = ctx.research_blocked_bitmap;
         self.next_segment = ctx.next_segment;
         // Phase 1.6 floor: never let `drone_apply_delay` slip below 1
-        // (matches `Self::from_snapshot_with_mode` and
+        // (matches `Self::from_snapshot` and
         // `Self::set_drone_apply_delay`).
         self.drone_apply_delay = ctx.drone_apply_delay.max(1);
         self.pending_demand_expired_applies = ctx.pending_demand_expired_applies;
@@ -3312,7 +3312,7 @@ impl Universe {
         }
 
         // Drone networks: byte-for-byte rehydrate (mirrors
-        // `from_snapshot_with_mode`). Rebuilds the `network_config_ids`
+        // `from_snapshot`). Rebuilds the `network_config_ids`
         // cache from each network's `transport_cost_config_id()` rather
         // than carrying it on the wire (see the field-level rustdoc on
         // `UniverseContext::drone_networks` for the rationale).
@@ -3449,7 +3449,7 @@ impl Universe {
         world.segment_ids_cache.clear();
 
         // Replace power half from the bundle (mirrors
-        // `from_snapshot_with_mode`'s per-world block).
+        // `from_snapshot`'s per-world block).
         let mut power_network_generations = world_snapshot.power_network_generations;
         world.power_networks = DenseMap::new();
         for (id, network) in world_snapshot.power_networks {
@@ -3544,11 +3544,10 @@ impl Universe {
     }
 
     /// Reconstructs a server-mode `Universe` from a deserialized
-    /// snapshot. Convenience wrapper for the common path; clients
-    /// rehydrating a snapshot from a server should use
-    /// [`Self::from_snapshot_client`] instead so the resulting
-    /// universe is a client-mirror (no scheduler advance, see
-    /// `docs/claude/drone-subsystem.md` §7).
+    /// snapshot. Used for save/load and listen-host single-shared-universe
+    /// boot; client-side full-universe rehydrate was decommissioned in
+    /// Phase 2L (resync now ships `UniverseContext` + per-world
+    /// `WorldSnapshotBundle`s via the Phase-2J stream).
     ///
     /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /
     /// `Arc<Mutex<_>>`, and calls `rebuild_derived_state()` on each segment
@@ -3559,28 +3558,6 @@ impl Universe {
     /// [`Universe::new_with_threads`] or [`Universe::new_with_pool`]
     /// afterwards if parallel execution is needed.
     pub fn from_snapshot(snapshot: super::snapshot::UniverseSnapshot) -> Self {
-        Self::from_snapshot_with_mode(snapshot, false)
-    }
-
-    /// Client-mode counterpart to [`Self::from_snapshot`]. Sets
-    /// `is_client_mirror`, so the rehydrated universe's
-    /// [`Self::run`] does not advance drone-network scheduler state.
-    /// The drone networks themselves are still restored byte-for-byte
-    /// (so station→network grouping and resync continuity work);
-    /// downstream client code may only read `network_id` past the
-    /// opacity boundary (`docs/claude/drone-subsystem.md` §7).
-    pub fn from_snapshot_client(snapshot: super::snapshot::UniverseSnapshot) -> Self {
-        Self::from_snapshot_with_mode(snapshot, true)
-    }
-
-    /// Internal: reconstructs a `Universe` with an explicit
-    /// `is_client_mirror` mode. Both [`Self::from_snapshot`] and
-    /// [`Self::from_snapshot_client`] dispatch through here so the
-    /// rehydrate body stays in one place.
-    fn from_snapshot_with_mode(
-        snapshot: super::snapshot::UniverseSnapshot,
-        is_client_mirror: bool,
-    ) -> Self {
         let mut worlds: DenseMap<WorldId, World> = DenseMap::new();
 
         // Restore each world at its original `WorldId`. `DenseMap::insert`
@@ -3660,7 +3637,7 @@ impl Universe {
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
-            is_client_mirror,
+            is_client_mirror: false,
             pending_drone_demand_expirations: snapshot.pending_drone_demand_expirations,
             // `active_flights` is render-only; it's omitted from
             // `UniverseSnapshot` and rebuilds organically from the
@@ -6169,7 +6146,7 @@ mod universe_context_tests {
 
     /// `drone_apply_delay` floors at 1 on apply, mirroring the floor
     /// in `Universe::set_drone_apply_delay` and the rehydrate path in
-    /// `from_snapshot_with_mode`.
+    /// `from_snapshot`.
     #[test]
     fn apply_universe_context_floors_drone_apply_delay() {
         let server = seeded_server_universe();

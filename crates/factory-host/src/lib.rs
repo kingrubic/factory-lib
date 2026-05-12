@@ -21,11 +21,11 @@
 //! self`, they cannot coexist — exactly one side holds `&mut Universe` at any
 //! instant, enforced at compile time.
 //!
-//! Every successful per-segment commit produced by the server tick is routed
-//! back into the client's cache layer via `ClientView::apply_commit_cache_effects`,
-//! so a mutation submitted through the loopback (or through `server_view()`
-//! directly) immediately appears in client-side caches via the bitmap-driven
-//! sync wired through `ListenHost::tick`.
+//! Every successful per-segment commit produced by the server tick flips bits
+//! on `Segment::cache_tracking`; `ListenHost::sync_render_caches` walks those
+//! bitmaps once per tick (see [`ListenHost::tick`] step 4), so a mutation
+//! submitted through the loopback (or through `server_view()` directly)
+//! appears in client-side caches by the time `tick()` returns.
 //!
 //! # The loopback boundary
 //!
@@ -42,7 +42,7 @@
 //!
 //! `ClientInput` is NOT reused here: its variants (`ReceiveWelcome`,
 //! `ReceiveTick`, `ReceiveSegmentMutationScheduled`,
-//! `ReceiveUniverseSnapshot`, `Disconnected`) are all "the server sent me
+//! `ReceiveWorldSnapshot`, `Disconnected`) are all "the server sent me
 //! something", which is meaningless in a single-process loopback. A
 //! `ClientInput::ReceiveTick` hypothetically routed through listen-host
 //! would double-tick the universe.
@@ -117,7 +117,7 @@ use std::sync::{Arc, Mutex};
 /// gameplay.
 ///
 /// `ClientInput` (which includes `ReceiveWelcome`, `ReceiveTick`,
-/// `ReceiveSegmentMutationScheduled`, `ReceiveUniverseSnapshot`,
+/// `ReceiveSegmentMutationScheduled`, `ReceiveWorldSnapshot`,
 /// `Disconnected`) is deliberately NOT reused here: those variants are
 /// all "the server sent me something," which is meaningless in a
 /// single-process loopback where the server's output feeds directly
@@ -498,8 +498,9 @@ impl ListenHost {
     ///    `LocalClientRequest` maps 1:1 onto a `ServerInput` variant
     ///    under the `LISTEN_HOST_LOCAL_CLIENT` handle. Outputs from
     ///    `process()` (e.g. `BroadcastSegmentMutationScheduled`,
-    ///    `RejectMutation`, `SendUniverseSnapshot` for resync requests)
-    ///    are collected into the same buffer as the tick outputs.
+    ///    `RejectMutation`, the `SendUniverseContext` + per-world
+    ///    `SendWorldSnapshot` + `ResyncComplete` stream for resync
+    ///    requests) are collected into the same buffer as the tick outputs.
     /// 3. **Run the server tick** via `ServerView::force_tick` —
     ///    render-cache sync is bitmap-driven (each commit sets bits in
     ///    `segment.sync_dirty_*` / `sync_removed_*`, which Phase 2 reads).
@@ -514,11 +515,11 @@ impl ListenHost {
     /// Returns a flat `Vec<LocalClientEvent>`. `TickCompleted` fires
     /// exactly once per tick; `SegmentMutationAccepted` / `SegmentMutationRejected` /
     /// `SegmentMutationApplied` fire as produced by the server during this
-    /// tick. `SendUniverseSnapshot` responses (from resync requests) are
-    /// intentionally swallowed: listen-host shares memory with the
-    /// server, so the snapshot would be identical to the in-memory
-    /// universe. Tests that need to observe resync flow should use
-    /// [`server_view`](Self::server_view) directly.
+    /// tick. `SendUniverseContext` / `SendWorldSnapshot` / `ResyncComplete`
+    /// responses (from resync requests) are intentionally swallowed:
+    /// listen-host shares memory with the server, so the snapshot would
+    /// be identical to the in-memory universe. Tests that need to observe
+    /// resync flow should use [`server_view`](Self::server_view) directly.
     pub fn tick(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
         let mut outputs = self.tick_sim(inputs);
         // Phase 1.5: overlay symmetry. The bare `tick_sim_inner` runs

@@ -554,8 +554,7 @@ pub struct NetworkedClient {
 
 /// Transient bundle of `&mut Universe + &mut ClientServices` for the few
 /// remaining single-segment cache-sync paths (e.g.
-/// [`ClientView::commit_segment_batch`] and
-/// [`ClientView::apply_commit_cache_effects`]).
+/// [`ClientView::commit_segment_batch`]).
 ///
 /// The full three-phase tick path lives on [`NetworkedClient::tick_sim`] /
 /// [`NetworkedClient::sync_render_caches`] and bypasses `ClientView` entirely.
@@ -1438,36 +1437,20 @@ impl<'a> ClientView<'a> {
     /// Post-commit cache pump for [`Self::commit_segment_batch`]. Walks
     /// the segment's `CacheTracking` bitmaps so any dirty / removed /
     /// buffer-IDs-changed signals from the just-applied commit propagate
-    /// same-frame.
+    /// same-frame. No-op if `commit_segment_batch` short-circuited
+    /// (returned `None`).
     fn pump_cache_for_commit(
         &mut self,
         segment_id: SegmentId,
         result: &Option<Result<CommitResult, CommitFailures>>,
     ) {
-        if let Some(inner) = result.as_ref() {
-            let commit: &CommitResult = match inner {
-                Ok(r) => r,
-                Err(cf) => &cf.partial_result,
-            };
+        if result.is_some() {
             mutation_pump::apply_commit_cache_effects_impl(
                 self.universe,
                 self.services,
                 segment_id,
-                commit,
             );
         }
-    }
-
-    /// Apply cache-effect consequences of a `CommitResult`. Public so the
-    /// listen-host path can route server-originated commits back into the
-    /// client cache without duplicating the logic here.
-    pub fn apply_commit_cache_effects(&mut self, segment_id: SegmentId, commit: &CommitResult) {
-        mutation_pump::apply_commit_cache_effects_impl(
-            self.universe,
-            self.services,
-            segment_id,
-            commit,
-        );
     }
 }
 

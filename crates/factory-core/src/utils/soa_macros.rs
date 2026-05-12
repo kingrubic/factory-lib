@@ -109,8 +109,6 @@ macro_rules! impl_tombstoned_arrays {
 ///   `shrink_to_fit()`.
 /// - `flat(name)` — `FlatVecMap` field, truncated via
 ///   `truncate_entities(new_len)`.
-/// - `custom(name)` — bespoke inherent method named `truncate_<name>` on the
-///   container that accepts `new_len: usize`.
 macro_rules! truncate_column_list {
     // Terminal: no more columns.
     ($self:ident, $new_len:ident $(,)?) => {};
@@ -124,13 +122,6 @@ macro_rules! truncate_column_list {
     // bitmap(name) — PackedBitmap field, truncated via `resize`.
     ($self:ident, $new_len:ident, bitmap($field:ident) $(, $($rest:tt)*)?) => {
         $self.$field.resize($new_len);
-        $crate::utils::soa_macros::truncate_column_list!($self, $new_len $(, $($rest)*)?);
-    };
-
-    // custom(name) — dispatch to an inherent method `truncate_<name>` on
-    // the container.
-    ($self:ident, $new_len:ident, custom($method:ident) $(, $($rest:tt)*)?) => {
-        $self.$method($new_len);
         $crate::utils::soa_macros::truncate_column_list!($self, $new_len $(, $($rest)*)?);
     };
 
@@ -151,7 +142,6 @@ macro_rules! truncate_column_list {
 /// - `name` — plain `Vec`-backed field, checked via `.len()`.
 /// - `bitmap(name)` — `PackedBitmap` field, checked via `.len()`.
 /// - `flat(name)` — `FlatVecMap` field, checked via `.entity_count()`.
-/// - `custom(name)` — skipped (bespoke columns own their own invariants).
 #[cfg(feature = "sanity-check")]
 macro_rules! check_column_list {
     // Terminal: no more columns.
@@ -174,13 +164,6 @@ macro_rules! check_column_list {
             $expected,
             concat!(stringify!($field), " (bitmap) length drift")
         );
-        $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
-    };
-
-    // custom(name) — skipped; bespoke columns own their own invariants.
-    ($self:ident, $expected:ident, custom($field:ident) $(, $($rest:tt)*)?) => {
-        let _ = &$self.$field;
-        let _ = $expected;
         $crate::utils::soa_macros::check_column_list!($self, $expected $(, $($rest)*)?);
     };
 

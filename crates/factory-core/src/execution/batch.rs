@@ -265,46 +265,6 @@ impl BatchExecutionMetrics {
         }
     }
 
-    /// Fraction of components that fell back to scalar execution.
-    pub fn scalar_fallback_rate(&self) -> f64 {
-        if self.components_executed == 0 {
-            0.0
-        } else {
-            self.scalar_fallbacks as f64 / self.components_executed as f64
-        }
-    }
-
-    /// Fraction of SCC components that were batched (vs scalar).
-    pub fn scc_batch_rate(&self) -> f64 {
-        if self.scc_components_total == 0 {
-            0.0
-        } else {
-            self.scc_components_batched as f64 / self.scc_components_total as f64
-        }
-    }
-
-    /// Average belt can_advance batch size across all invocations.
-    /// Returns 0.0 if no batches were executed.
-    pub fn avg_belt_can_advance_batch_size(&self) -> f64 {
-        if self.belts_can_advance_batch_invocations == 0 {
-            0.0
-        } else {
-            self.belts_can_advance_batch_size_sum as f64
-                / self.belts_can_advance_batch_invocations as f64
-        }
-    }
-
-    /// Fraction of can_advance belts that are freely flowing (SIMD-batchable).
-    /// Returns 0.0 if no belts have been classified.
-    pub fn belt_freely_flowing_rate(&self) -> f64 {
-        let total = self.belts_freely_flowing + self.belts_group_colliding;
-        if total == 0 {
-            0.0
-        } else {
-            self.belts_freely_flowing as f64 / total as f64
-        }
-    }
-
     /// Resets all metrics to zero.
     pub fn reset(&mut self) {
         *self = Self::default();

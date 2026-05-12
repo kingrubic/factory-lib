@@ -118,7 +118,7 @@ pub fn has_cross_batch_refs(ops: &[SegmentOp]) -> bool {
 /// server's snapshot path to determine which terminal handle-index
 /// entries need to be shipped so a resync / late-join client can
 /// resolve its pending cross-batch refs locally — see
-/// `SendUniverseSnapshot::handle_id_mappings`.
+/// `WorldSnapshotBundle::handle_id_mappings`.
 pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMutationHandle>) {
     fn push_factory(r: &FactoryIdRef, out: &mut Vec<ScheduledMutationHandle>) {
         if let FactoryIdRef::PendingInScheduled { handle, .. } = r {

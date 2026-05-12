@@ -1439,7 +1439,8 @@ fn healthy_client_stays_healthy() {
 // process the snapshot before the same drift check fires.
 // -----------------------------------------------------------------------------
 
-/// Submitting a `ClientRequestResync` triggers a `SendUniverseSnapshot` for that
+/// Submitting a `ClientRequestResync` triggers the Phase-2J resync stream
+/// (`SendUniverseContext` + `SendWorldSnapshot` + `ResyncComplete`) for that
 /// client and transitions it to `AwaitingResync`.
 #[test]
 fn client_request_resync_emits_snapshot() {

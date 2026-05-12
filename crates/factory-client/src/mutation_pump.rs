@@ -9,14 +9,12 @@
 //! substruct that bundles every dirty / removed / buffer-ids-changed
 //! signal). Single-mutation cache-sync flows go through
 //! [`apply_commit_cache_effects_impl`] for same-frame coherency outside
-//! the tick pipeline; that helper now ignores the `CommitResult` and
-//! routes through the same bitmap walk.
+//! the tick pipeline; that helper drives the same bitmap walk.
 
 use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::Universe;
 use factory_core::world::apply_world_ops;
-use factory_core::world::mutation::CommitResult;
 use factory_protocol::mutation::SegmentMutationScheduled;
 use factory_protocol::power_topology::WorldMutationScheduled;
 use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
@@ -33,17 +31,10 @@ use crate::services::ClientServices;
 /// direct `commit_segment_batch` path. The full tick path (`tick_sim`
 /// → `sync_render_caches`) doesn't use this — `post_tick_sync` walks
 /// the same bitmaps once per segment for every tick.
-///
-/// `_commit` is unused: every cache-relevant signal is now bitmap-driven
-/// (removals, dirty marks, buffer-ID changes). Kept in the signature so
-/// the public `ClientView::apply_commit_cache_effects` API stays
-/// backwards-compatible — callers who already have a `&CommitResult` in
-/// hand don't have to change their call sites.
 pub(crate) fn apply_commit_cache_effects_impl(
     universe: &Universe,
     services: &mut ClientServices,
     segment_id: SegmentId,
-    _commit: &CommitResult,
 ) {
     apply_dirty_segment_effects(universe, services, segment_id);
 }

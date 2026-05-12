@@ -2204,17 +2204,18 @@ fn handle_client_unsubscribe_world_impl(
 
 /// Free-function helper: handle a [`ServerInput::ClientRequestResync`].
 ///
-/// Ships a fresh `UniverseSnapshot` for the client's assigned segments
-/// plus the subset of `pending_segment_mutations` that target those segments,
-/// and marks the client [`ClientSyncState::AwaitingResync`]. The next
-/// ack from the client clears the flag (handled in
-/// [`ServerSubsystem::handle_tick_ack`]); if the client never acks,
-/// [`check_client_drift_impl`] disconnects it after the snapshot's
-/// `LIVENESS_TIMEOUT_TICKS` window (snapshot delivery resets
-/// `acked_tick = current` so the client gets a fresh window).
+/// Ships the Phase-2J resync stream — `SendUniverseContext` (full
+/// resync only) + per-world `SendWorldSnapshot`s for each assigned
+/// world + a terminating `ResyncComplete` — and marks the client
+/// [`ClientSyncState::AwaitingResync`]. The next ack from the client
+/// clears the flag (handled in [`ServerSubsystem::handle_tick_ack`]);
+/// if the client never acks, [`check_client_drift_impl`] disconnects
+/// it after the snapshot's `LIVENESS_TIMEOUT_TICKS` window (snapshot
+/// delivery resets `acked_tick = current` so the client gets a fresh
+/// window).
 ///
 /// Requests from clients already in `AwaitingResync` are rate-limited:
-/// we do not ship another snapshot until the current one is acked or
+/// we do not ship another stream until the current one is acked or
 /// times out. Requests from unknown clients are dropped with a warning.
 fn handle_client_request_resync_impl(
     universe: &Universe,
@@ -3682,9 +3683,10 @@ mod tests {
     #[test]
     fn connect_then_subscribe_produces_welcome_then_ack() {
         // Phase 2B: ClientConnected emits SendWelcome + SendUniverseContext;
-        // ClientSubscribeWorld emits SendWorldSubscribed. The wire-stream
-        // resync (SendUniverseSnapshot) is on-demand via
-        // ClientRequestResync, NOT bundled with the welcome.
+        // ClientSubscribeWorld emits SendWorldSubscribed. The Phase-2J
+        // resync stream (SendUniverseContext + SendWorldSnapshot +
+        // ResyncComplete) is on-demand via ClientRequestResync, NOT
+        // bundled with the welcome.
         let mut universe = Universe::new_sequential();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -5032,7 +5034,7 @@ mod tests {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         // Force the client into AwaitingResync by issuing a resync
         // request — the existing handler transitions the state and
-        // emits SendUniverseSnapshot.
+        // emits the Phase-2J resync stream.
         let _ = subsystem.process(ServerInput::ClientRequestResync {
             client: ClientHandle(1),
             at_tick: 0,
