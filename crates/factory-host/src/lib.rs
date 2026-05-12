@@ -254,17 +254,19 @@ impl ListenHost {
     /// [`with_min_apply_latency`](Self::with_min_apply_latency) for tests
     /// that want larger delays or queued-mutation behavior.
     pub fn new() -> Self {
-        Self::with_min_apply_latency(None)
+        Self::with_min_apply_latency(1)
     }
 
-    /// Constructs a new `ListenHost` with an explicit minimum apply-latency
-    /// floor. `None` selects the default (1 tick). `Some(n)` forces every
-    /// scheduled mutation (both segment and power-topology) to apply at
-    /// least `n` ticks after submission.
-    pub fn with_min_apply_latency(floor: Option<Ticks>) -> Self {
+    /// Constructs a new `ListenHost` with an explicit minimum
+    /// apply-latency floor. Forces every scheduled mutation (segment,
+    /// power-topology, universe) to apply at least `min_apply_latency`
+    /// ticks after submission. Construction-only — no runtime setter;
+    /// rationale on
+    /// [`factory_server::DedicatedServer::with_min_apply_latency`].
+    /// Panics on `0`.
+    pub fn with_min_apply_latency(min_apply_latency: Ticks) -> Self {
         let mut client = NetworkedClient::new_standalone();
-        let mut server = ServerSubsystem::new_bare();
-        server.set_min_apply_latency(floor);
+        let mut server = ServerSubsystem::new_bare_with_min_apply_latency(min_apply_latency);
         // Register the in-process local client. The handle is a reserved
         // const (`u64::MAX`) so it cannot collide with sequential test
         // handles. Empty segment list at construction; `add_segment` /
@@ -361,12 +363,9 @@ impl ListenHost {
         &mut self.server
     }
 
-    /// Sets the minimum apply-latency floor on the embedded server
-    /// sidecar. See [`ServerSubsystem::set_min_apply_latency`] for the
-    /// full contract.
-    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
-        self.server.set_min_apply_latency(floor);
-    }
+    // Note: `min_apply_latency` is construction-only — set via
+    // `with_min_apply_latency`. No runtime setter; see the field-level
+    // doc on `ServerSubsystem::effective_floor` for rationale.
 
     /// Returns a reference to the underlying `Universe`.
     pub fn universe(&self) -> &Universe {

@@ -53,7 +53,7 @@ fn upper_layer_intercept_cross_batch_ref_resolves_in_schedule_window() {
     // Floor=5 gives a wide submit→apply window: a mutation submitted
     // at tick T schedules at apply_at_tick T+5, so we can interleave a
     // pending batch 1 (longer delay) with a later-submitted batch 2.
-    let mut listen = ListenHost::with_min_apply_latency(Some(5));
+    let mut listen = ListenHost::with_min_apply_latency(5);
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 

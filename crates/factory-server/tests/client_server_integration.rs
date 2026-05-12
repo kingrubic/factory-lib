@@ -39,6 +39,13 @@ struct TestHarness {
 impl TestHarness {
     /// Creates a harness with one server segment and N clients assigned to it.
     fn new(num_clients: usize) -> Self {
+        Self::with_min_apply_latency(num_clients, 1)
+    }
+
+    /// Same as [`Self::new`] but with an explicit construction-time
+    /// floor on the server's `min_apply_latency`. Used by tests that
+    /// need a multi-tick apply-latency window.
+    fn with_min_apply_latency(num_clients: usize, min_apply_latency: factory_types::Ticks) -> Self {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
@@ -62,7 +69,7 @@ impl TestHarness {
             .build_for_world(&universe, world);
         let segment_id = universe.add_segment(world, segment).unwrap();
 
-        let mut server = DedicatedServer::new(universe);
+        let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -204,12 +211,14 @@ impl TestHarness {
                     at_tick,
                     worlds,
                     assigned_worlds,
+                    kind,
                 } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveResyncComplete {
                             at_tick: *at_tick,
                             worlds: worlds.clone(),
                             assigned_worlds: assigned_worlds.clone(),
+                            kind: *kind,
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -351,10 +360,8 @@ fn two_clients_mutate_same_segment_both_succeed() {
 
 #[test]
 fn custom_delay_applies_at_correct_tick() {
-    let mut h = TestHarness::new(1);
-
-    // Set a 3-tick apply-latency floor
-    h.server.set_min_apply_latency(Some(3));
+    // 3-tick apply-latency floor — construction-only.
+    let mut h = TestHarness::with_min_apply_latency(1, 3);
 
     h.submit_mutation(
         0,
@@ -431,6 +438,12 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
+    setup_production_server_with_floor(1)
+}
+
+fn setup_production_server_with_floor(
+    min_apply_latency: factory_types::Ticks,
+) -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
     let mut universe = Universe::new();
     let world = universe.add_world(factory_types::WorldCoords::default());
     let power_node = factory_types::PowerNodeRef::new(
@@ -457,7 +470,7 @@ fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) 
         .build_for_world(&universe, world);
     let segment_id = universe.add_segment(world, segment).unwrap();
 
-    let server = DedicatedServer::new(universe);
+    let server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
     (server, segment_id, cfg)
 }
 
@@ -529,6 +542,7 @@ fn join_client_via_snapshot(
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: factory_protocol::ResyncKind::Full,
                 });
             }
             _ => {}
@@ -636,6 +650,7 @@ fn partial_subscriber_state_hash_matches_on_subscribed_world() {
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: factory_protocol::ResyncKind::Full,
                 });
             }
             _ => {}
@@ -767,10 +782,9 @@ fn late_join_client_runs_in_sync_after_snapshot() {
 
 #[test]
 fn snapshot_includes_pending_mutations() {
-    let (mut server, segment_id, cfg) = setup_production_server();
+    let (mut server, segment_id, cfg) = setup_production_server_with_floor(5);
 
     // Set a 5-tick apply-latency floor
-    server.set_min_apply_latency(Some(5));
 
     // Client A joins
     let handle_a = ClientHandle(1);
@@ -1016,6 +1030,7 @@ fn snapshot_rehydrates_subscribed_world() {
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: factory_protocol::ResyncKind::Full,
                 });
             }
             _ => {}
@@ -1133,6 +1148,7 @@ fn multiple_segments_snapshot_sync() {
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: factory_protocol::ResyncKind::Full,
                 });
             }
             _ => {}
@@ -1300,11 +1316,13 @@ fn dispatch_to_client_no_ack(
                 at_tick,
                 worlds,
                 assigned_worlds,
+                kind,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveResyncComplete {
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: *kind,
                 });
             }
             _ => {}
@@ -1374,11 +1392,13 @@ fn dispatch_to_client(
                 at_tick,
                 worlds,
                 assigned_worlds,
+                kind,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveResyncComplete {
                     at_tick: *at_tick,
                     worlds: worlds.clone(),
                     assigned_worlds: assigned_worlds.clone(),
+                    kind: *kind,
                 });
             }
             _ => {}
@@ -2086,14 +2106,13 @@ fn cross_batch_refs_resolve_on_networked_clients() {
     use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
 
-    let (mut server, segment_id, cfg) = setup_production_server();
+    let (mut server, segment_id, cfg) = setup_production_server_with_floor(4);
     // Bump the apply-latency floor so batch1 and batch2 are both
     // pending when batch2 is submitted — otherwise batch1 would apply
     // at tick 1 and batch2 at tick 2, and the "cross-batch" ref
     // degenerates into "cross-tick" with batch1's handle already
     // `Applied` when batch2 reaches the resolver (nothing new
     // exercised).
-    server.set_min_apply_latency(Some(4));
 
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
@@ -2393,8 +2412,7 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
     };
     use factory_protocol::ScheduledMutationHandle;
 
-    let (mut server, segment_id, cfg) = setup_production_server();
-    server.set_min_apply_latency(Some(4));
+    let (mut server, segment_id, cfg) = setup_production_server_with_floor(4);
 
     let handle_a = ClientHandle(1);
     let handle_b = ClientHandle(2);
@@ -2524,10 +2542,9 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     use factory_core::world::SegmentOp as CoreSegmentOp;
     use factory_core::world::mutation::FactorySpec;
 
-    let (mut server, segment_id, cfg) = setup_production_server();
+    let (mut server, segment_id, cfg) = setup_production_server_with_floor(4);
     // 4-tick floor so batch1 and batch2 can both be submitted before
     // batch1 applies.
-    server.set_min_apply_latency(Some(4));
 
     let handle_a = ClientHandle(1);
     let mut client_a = join_client_via_snapshot(&mut server, handle_a, segment_id);
@@ -2567,9 +2584,9 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     }
 
     // Now submit batch 2 citing the applied handle via cross-batch ref.
-    // Bump min_apply_latency further so batch2 stays pending long
-    // enough for client B's late-join snapshot to include it.
-    server.set_min_apply_latency(Some(20));
+    // The construction-time floor of 4 keeps batch2 pending for 4 ticks
+    // after submit — enough for client B's late-join snapshot to
+    // include it.
     let recipe = Recipe {
         input_requirements: vec![],
         output_products: vec![],
@@ -4281,6 +4298,13 @@ mod overlay_pr6 {
     /// across participants. The station is added via `commit_segment_batch`
     /// after segment insertion (SegmentBuilder doesn't support stations).
     fn build_harness_with_station(num_clients: usize) -> TestHarness {
+        build_harness_with_station_floor(num_clients, 1)
+    }
+
+    fn build_harness_with_station_floor(
+        num_clients: usize,
+        min_apply_latency: factory_types::Ticks,
+    ) -> TestHarness {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
@@ -4314,7 +4338,7 @@ mod overlay_pr6 {
         // below).
         add_station(&mut universe, segment_id, drone_net, power_node, cfg);
 
-        let mut server = DedicatedServer::new(universe);
+        let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -4739,14 +4763,11 @@ mod overlay_pr6 {
     /// (review-handoff Gap 2).
     #[test]
     fn cancel_unpredictable_only_batch_succeeds_with_empty_overlay() {
-        let mut h = build_harness_with_station(1);
-        // Phase 2F: cancel requires `cancel_at_tick (= current+1) <
-        // apply_at_tick`. With the default `effective_floor` of 1,
-        // ClientMutation schedules at apply_at_tick = current+1,
-        // making immediate cancel fail with TooLate. Bump the floor
-        // so the schedule lands further out and immediate cancel
-        // has room to fan out.
-        h.server.set_min_apply_latency(Some(2));
+        // Phase 2F: cancel requires `cancel_at_tick < apply_at_tick`.
+        // Floor of 2 schedules at apply_at_tick = current+2, leaving
+        // a 1-tick window for the cancel broadcast. Floor is
+        // construction-only.
+        let mut h = build_harness_with_station_floor(1, 2);
         // No observe_station call — predict_one returns None for
         // every op; no overlay entries staged.
 
@@ -5086,10 +5107,10 @@ mod subscribe_protocol_tests {
 
         let (universe, world, seg_id) = build_single_world_universe();
         let cfg = SlotLimitConfigId(0);
-        let mut server = DedicatedServer::new(universe);
         // 5-tick apply latency so the submitted mutation stays pending
-        // long enough for the unsubscribe to find it.
-        server.set_min_apply_latency(Some(5));
+        // long enough for the unsubscribe to find it. Floor is
+        // construction-only.
+        let mut server = DedicatedServer::with_min_apply_latency(universe, 5);
         let client = ClientHandle(1);
         let _ = register_client(&mut server, client, &[world]);
 

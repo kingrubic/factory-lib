@@ -293,18 +293,26 @@ pub enum ServerOutput {
         client: ClientHandle,
         bundle: Box<WorldSnapshotBundle>,
     },
-    /// Phase 2J — resync stream terminator. Tells the client to
-    /// unconditionally advance the universe cursor to `at_tick`,
-    /// drain its buffered inputs, and reset
-    /// `sim_state.assigned_worlds` (client-side state) from
-    /// `assigned_worlds` (the authoritative server-side
-    /// subscription set; closes the codex C9 race where a
-    /// subscribe-ack arrives mid-resync).
+    /// Phase 2J — resync stream terminator. Drives the client's drain
+    /// of buffered inputs and resets `sim_state.assigned_worlds`
+    /// (closes the codex C9 race where a subscribe-ack arrives
+    /// mid-resync).
+    ///
+    /// `kind` discriminates **full** resync (all bundles for every
+    /// subscribed world; preceded by `SendUniverseContext`) from
+    /// **subscribe-driven** resync (only the newly-subscribed world's
+    /// bundle; no `SendUniverseContext`). The client uses `kind` to
+    /// branch the drain filter: full resync discards every buffered
+    /// input with effective tick ≤ `at_tick` (already in bundles);
+    /// subscribe-driven keeps buffered ticks so already-subscribed
+    /// worlds catch up via the normal tick pipeline (their segments
+    /// are otherwise stranded at the pre-resync clock — Phase 2O).
     ResyncComplete {
         client: ClientHandle,
         at_tick: Ticks,
         worlds: Vec<WorldId>,
         assigned_worlds: Vec<WorldId>,
+        kind: factory_protocol::ResyncKind,
     },
     /// Reject a mutation request (sent only to originating client).
     RejectMutation {
@@ -608,17 +616,26 @@ pub struct ServerSubsystem {
     /// [`ServerOutput::BroadcastAppliedUniverseMutation`] to *every*
     /// client — no per-world filter.
     pending_universe_mutations: BTreeMap<Ticks, Vec<ScheduledUniverseMutation>>,
-    /// Minimum latency floor applied to every scheduled mutation, in ticks.
+    /// Minimum latency floor applied to every scheduled mutation, in
+    /// ticks. Construction-only: set on [`DedicatedServer::new`] /
+    /// [`DedicatedServer::with_min_apply_latency`] /
+    /// [`ServerSubsystem::new_bare_with_min_apply_latency`] /
+    /// `ListenHost::new*` and immutable for the lifetime of the
+    /// subsystem. Operators tune between sessions; no setter.
     ///
-    /// `None` = auto (today: effective floor of 1 tick; future: RTT-observed
-    /// when that machinery lands). `Some(n)` = explicit override for tests /
-    /// single-player / tuning. See [`Self::effective_floor`].
+    /// Invariant: `>= 1`. A floor of 0 would strand scheduled
+    /// mutations because the `apply_pending_mutations_impl` drain
+    /// expects `apply_at_tick >= current_tick + 1`. Constructors
+    /// panic on `0`.
     ///
-    /// Invariant: the effective floor is always `>= 1` so scheduled mutations
-    /// are strictly future (the `apply_pending_mutations_impl` drain expects
-    /// `apply_at_tick == current_tick + 1` or later — a floor of 0 would
-    /// strand entries scheduled "at now" forever).
-    min_apply_latency: Option<Ticks>,
+    /// **Why immutable**: lockstep correctness for
+    /// `UpdateResearchBlocked` relies on the single-slot
+    /// `pending_research_bitmap_target` guard, which holds because
+    /// schedule order = apply order under a fixed floor. Variable
+    /// floors within a session would violate that and require a
+    /// deeper redesign (multi-slot target queue, RTT-observed
+    /// per-batch floors — multiplayer.md open question #2).
+    min_apply_latency: Ticks,
     /// Monotonic sequence counter for server-origin
     /// [`ScheduledMutationHandle`] allocation. Combined with
     /// [`SERVER_ORIGIN_PREFIX`](factory_protocol::SERVER_ORIGIN_PREFIX) at
@@ -680,8 +697,40 @@ pub struct DedicatedServer {
 }
 
 impl DedicatedServer {
-    /// Creates a new dedicated server with the given universe.
+    /// Creates a new dedicated server with the given universe and the
+    /// default min-apply-latency floor of 1 tick.
     pub fn new(universe: Universe) -> Self {
+        Self::with_min_apply_latency(universe, 1)
+    }
+
+    /// Creates a new dedicated server with an explicit min-apply-latency
+    /// floor. The floor is the lower bound on every scheduled mutation's
+    /// `apply_at_tick - schedule_tick` gap (segment, world-power-topology,
+    /// and server-origin universe families uniformly), and the cancel
+    /// budget on [`ServerSubsystem::cancel_scheduled`]. Multi-client
+    /// dedicated servers should set this to at least the worst-case
+    /// one-way network latency in ticks.
+    ///
+    /// **Construction-only.** The floor is immutable for the lifetime of
+    /// the server; there is no `set_min_apply_latency` setter. The
+    /// design rationale (factory-lib memory entry
+    /// `feedback_immutable_construction_only_config.md`): variable
+    /// floors within a session would invalidate the single-slot
+    /// `pending_research_bitmap_target` guard (schedule order = apply
+    /// order is no longer guaranteed) and require a deeper redesign.
+    /// Operators tune the floor between sessions instead.
+    ///
+    /// Panics if `min_apply_latency == 0`: the drain at `current_tick + 1`
+    /// would never revisit `current_tick`, stranding scheduled mutations
+    /// forever.
+    pub fn with_min_apply_latency(universe: Universe, min_apply_latency: Ticks) -> Self {
+        assert!(
+            min_apply_latency >= 1,
+            "DedicatedServer::with_min_apply_latency: floor must be >= 1 \
+             (got {min_apply_latency}); a zero floor strands scheduled \
+             mutations because the drain runs at current_tick + 1 and \
+             never revisits current_tick"
+        );
         Self {
             host: factory_core::SimHost::new(universe),
             server: ServerSubsystem {
@@ -689,7 +738,7 @@ impl DedicatedServer {
                 pending_segment_mutations: BTreeMap::new(),
                 pending_world_mutations: BTreeMap::new(),
                 pending_universe_mutations: BTreeMap::new(),
-                min_apply_latency: None,
+                min_apply_latency,
                 next_server_handle_seq: 0,
                 unauthorized_cancel_count: 0,
                 handle_index: HashMap::new(),
@@ -698,9 +747,16 @@ impl DedicatedServer {
         }
     }
 
-    /// Creates an empty dedicated server with a new universe.
+    /// Creates an empty dedicated server with a new universe and the
+    /// default min-apply-latency floor of 1 tick.
     pub fn empty() -> Self {
         Self::new(Universe::new())
+    }
+
+    /// Creates an empty dedicated server with a new universe and an
+    /// explicit min-apply-latency floor.
+    pub fn empty_with_min_apply_latency(min_apply_latency: Ticks) -> Self {
+        Self::with_min_apply_latency(Universe::new(), min_apply_latency)
     }
 
     /// Returns a transient `ServerView` bundling `&mut Universe` with the sidecar.
@@ -760,33 +816,10 @@ impl DedicatedServer {
         all
     }
 
-    /// Sets the minimum latency floor applied to every scheduled mutation,
-    /// in ticks. `None` selects auto (today: effective floor of 1 tick);
-    /// `Some(n)` forces an explicit override with `n >= 1`.
-    ///
-    /// The floor applies to both the segment [`SegmentMutationRequest`] family and
-    /// the world-scoped power-topology family uniformly, and is also the
-    /// lower bound that clamps server-origin
-    /// [`ServerSubsystem::schedule_server_mutation`] delays. A
-    /// per-request content-aware construction delay is not exposed at
-    /// this layer — upper layers that need one intercept at their own
-    /// protocol layer and inject the resulting mutation through the
-    /// server-origin scheduling primitive with a caller-chosen delay.
-    ///
-    /// Passing `Some(0)` is a caller bug — a floor of 0 would schedule at
-    /// `current_tick`, which the drain (at `current_tick + 1`) never
-    /// revisits, so the mutation would strand forever. Debug builds
-    /// `debug_assert!` on this; release builds coerce up to 1 via
-    /// [`ServerSubsystem::effective_floor`].
-    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
-        debug_assert!(
-            floor != Some(0),
-            "set_min_apply_latency(Some(0)) — a zero floor schedules at \
-             current_tick which the drain skips, stranding the mutation; \
-             pass Some(1) or higher"
-        );
-        self.server.min_apply_latency = floor;
-    }
+    // Note: `min_apply_latency` is construction-only — set via
+    // `new` / `with_min_apply_latency` / `empty_with_min_apply_latency`.
+    // No runtime setter; see the field-level doc on `ServerSubsystem`
+    // for the design rationale.
 
     /// Processes an input event and returns output events.
     pub fn process(&mut self, input: ServerInput) -> Vec<ServerOutput> {
@@ -893,26 +926,34 @@ impl DedicatedServer {
 }
 
 impl ServerSubsystem {
-    /// Constructs a bare `ServerSubsystem` sidecar (no `Universe` ownership).
-    /// Used by `factory-host::ListenHost` which owns the shared `SimHost`
-    /// externally.
+    /// Constructs a bare `ServerSubsystem` sidecar (no `Universe`
+    /// ownership) with the default min-apply-latency floor of 1 tick.
+    /// Used by `factory-host::ListenHost` which owns the shared
+    /// `SimHost` externally.
     ///
-    /// The minimum apply latency floor defaults to `None` (auto —
-    /// effective floor of 1 tick). `execute_tick_impl` drains the
-    /// pending-mutations queue at `current_tick + 1`, so a floor of 1
-    /// is the smallest value that causes the mutation to apply during
-    /// the very next `tick()` call (a floor of 0 would land at
-    /// `current_tick` which the drain never revisits, stranding the
-    /// mutation forever). Preserves the synchronous-mutation feel
-    /// single-player code expects. Override via
-    /// [`Self::set_min_apply_latency`].
+    /// Override the floor via
+    /// [`Self::new_bare_with_min_apply_latency`].
     pub fn new_bare() -> Self {
+        Self::new_bare_with_min_apply_latency(1)
+    }
+
+    /// Bare-sidecar constructor with an explicit min-apply-latency
+    /// floor. Construction-only — see the field-level doc on
+    /// [`Self::effective_floor`] and the
+    /// [`DedicatedServer::with_min_apply_latency`] rationale.
+    /// Panics on `0`.
+    pub fn new_bare_with_min_apply_latency(min_apply_latency: Ticks) -> Self {
+        assert!(
+            min_apply_latency >= 1,
+            "ServerSubsystem::new_bare_with_min_apply_latency: floor must \
+             be >= 1 (got {min_apply_latency})"
+        );
         Self {
             clients: BTreeMap::new(),
             pending_segment_mutations: BTreeMap::new(),
             pending_world_mutations: BTreeMap::new(),
             pending_universe_mutations: BTreeMap::new(),
-            min_apply_latency: None,
+            min_apply_latency,
             next_server_handle_seq: 0,
             unauthorized_cancel_count: 0,
             handle_index: HashMap::new(),
@@ -936,20 +977,11 @@ impl ServerSubsystem {
         handle
     }
 
-    /// Sets the minimum latency floor. See
-    /// [`DedicatedServer::set_min_apply_latency`] for the full contract
-    /// (including the `Some(0)` debug-assert).
-    pub fn set_min_apply_latency(&mut self, floor: Option<Ticks>) {
-        debug_assert!(
-            floor != Some(0),
-            "set_min_apply_latency(Some(0)) — see DedicatedServer::set_min_apply_latency"
-        );
-        self.min_apply_latency = floor;
-    }
-
-    /// Returns the effective latency floor in ticks. Always `>= 1`.
+    /// Returns the latency floor in ticks. Always `>= 1` by
+    /// construction-time invariant — `new_bare` defaults to 1;
+    /// `new_bare_with_min_apply_latency` panics on `0`.
     pub fn effective_floor(&self) -> Ticks {
-        self.min_apply_latency.unwrap_or(1).max(1)
+        self.min_apply_latency
     }
 
     /// Injects a server-origin scheduled mutation targeting `segment` in
@@ -2222,11 +2254,18 @@ fn handle_client_request_resync_impl(
         return vec![];
     }
 
+    // Clone the subscription set once — used twice below: as the
+    // optional `worlds_to_ship` fallback (full resync) and as
+    // ResyncComplete's `assigned_worlds` field (moved at the end so
+    // the trailing emit doesn't re-clone).
     let assigned_worlds = state.assigned_worlds.clone();
     // Phase 2J: subscribe-driven resync covers `world_subset`; full
     // resync covers every assigned world.
     let is_full_resync = world_subset.is_none();
-    let worlds_to_ship: Vec<WorldId> = world_subset.unwrap_or_else(|| assigned_worlds.clone());
+    let worlds_to_ship: Vec<WorldId> = match world_subset {
+        Some(ws) => ws,
+        None => assigned_worlds.clone(),
+    };
 
     warn!(
         "Client {:?} requested resync: client_tick={}, client_checksum={}, \
@@ -2288,12 +2327,20 @@ fn handle_client_request_resync_impl(
 
     // 3. ResyncComplete terminator. Carries the authoritative
     //    subscription set so the client's local mirror snaps to
-    //    match (codex C9).
+    //    match (codex C9), plus `kind` so the client branches its
+    //    drain filter (full discards pre-T_snap inputs; subscribe-
+    //    driven keeps buffered ticks for already-subscribed worlds).
+    let resync_kind = if is_full_resync {
+        factory_protocol::ResyncKind::Full
+    } else {
+        factory_protocol::ResyncKind::SubscribeDriven
+    };
     outputs.push(ServerOutput::ResyncComplete {
         client,
         at_tick: current,
         worlds: worlds_to_ship,
-        assigned_worlds: assigned_worlds.clone(),
+        assigned_worlds,
+        kind: resync_kind,
     });
 
     // Transition to AwaitingResync after the stream is built. Reset
@@ -2768,15 +2815,19 @@ fn apply_pending_universe_mutations_impl(
     let mut applied = Vec::with_capacity(queue.len());
     for entry in queue {
         let handle = entry.wire.handle;
-        // Phase 2E: snapshot the op so we can clear the bitmap-target
-        // pending guard after the apply (the apply consumes the op
-        // value).
-        let op_for_detection = entry.wire.op.clone();
+        // Phase 2E: peek at the op pre-apply to decide whether to
+        // clear the bitmap-target pending guard. No clone of the op
+        // (or the bitmap): borrow the variant payload, compare
+        // against the guard, and record only a `bool` — the apply
+        // consumes the op next, but the clear-decision is already
+        // made.
+        let should_clear_target = matches!(
+            &entry.wire.op,
+            factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap }
+                if server.pending_research_bitmap_target.as_ref() == Some(bitmap)
+        );
         let mappings = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
-        if let factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap } =
-            &op_for_detection
-            && server.pending_research_bitmap_target.as_ref() == Some(bitmap)
-        {
+        if should_clear_target {
             server.pending_research_bitmap_target = None;
         }
         debug!(
@@ -3570,6 +3621,12 @@ mod tests {
     }
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
+        setup_with_segment_floor(1)
+    }
+
+    fn setup_with_segment_floor(
+        min_apply_latency: Ticks,
+    ) -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
         let world = universe.add_world(factory_types::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
@@ -3593,7 +3650,7 @@ mod tests {
             .build_for_world(&universe, world);
         let segment_id = universe.add_segment(world, segment).unwrap();
 
-        let mut subsystem = DedicatedServer::new(universe);
+        let mut subsystem = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
 
         // Assign client 1 to this segment
         register_client(
@@ -4618,8 +4675,7 @@ mod tests {
 
     #[test]
     fn min_apply_latency_floor_affects_both_families() {
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(4));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(4);
 
         let mutation_outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -4712,8 +4768,7 @@ mod tests {
 
     #[test]
     fn server_origin_below_floor_delay_clamps_up() {
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
         let current = subsystem.current_tick();
 
         let (_handle, outputs) = subsystem
@@ -4764,8 +4819,7 @@ mod tests {
 
     #[test]
     fn cancel_scheduled_removes_entry_and_broadcasts() {
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
 
         // Phase 2F: schedule with delay > effective_floor so
         // cancel_at_tick = current + floor < apply_at_tick.
@@ -5105,8 +5159,7 @@ mod tests {
         // through the server-side schedule + cancel path under the
         // new `min(current + effective_floor, apply_at_tick - 1)`
         // formula.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
         let (handle, _) = subsystem
             .schedule_server_mutation(
                 factory_types::WorldId(0),
@@ -5161,8 +5214,7 @@ mod tests {
 
     #[test]
     fn cancel_power_topology_removes_entry() {
-        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(3));
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment_floor(3);
         // Phase 2F: schedule with delay > effective_floor so
         // cancel_at_tick < apply_at_tick.
         let (handle, _) = subsystem
@@ -5234,8 +5286,7 @@ mod tests {
         // drop branch (server-origin handles are not wire-cancellable).
         // Updated to a client-origin schedule so this remains a positive
         // routing test for the originator-match branch.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
 
         let scheduled_outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -5276,8 +5327,7 @@ mod tests {
         // Client A schedules a mutation; client B attempts to cancel
         // it via the wire. The ownership gate rejects: empty outputs,
         // entry retained, diagnostic counter bumped.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
         // setup_with_segment registers ClientHandle(1); add a second client.
         register_client(
             &mut subsystem,
@@ -5328,8 +5378,7 @@ mod tests {
         // when the requester is a registered client. The in-process
         // ServerSubsystem::cancel_scheduled path remains the only way to
         // cancel them.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(5);
 
         let (handle, _) = subsystem
             .schedule_server_mutation(
@@ -5383,8 +5432,7 @@ mod tests {
     fn wire_cancel_power_topology_unauthorized() {
         // Symmetric to wire_cancel_from_non_originator_silently_drops, but
         // for the power-topology scheduled queue.
-        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment_floor(5);
         register_client(
             &mut subsystem,
             ClientHandle(2),
@@ -5428,8 +5476,7 @@ mod tests {
         // Symmetric positive case for the power-topology family —
         // client_cancel_input_routes_through_server_input covers the
         // mutation family, this covers power-topology.
-        let (mut subsystem, _segment_id, _cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, _segment_id, _cfg) = setup_with_segment_floor(5);
 
         let scheduled_outputs = subsystem.process(ServerInput::ClientPowerTopology {
             client: ClientHandle(1),
@@ -5551,10 +5598,8 @@ mod tests {
 
     #[test]
     fn min_apply_latency_floor_delays_apply() {
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-
-        // Set a 3-tick apply-latency floor
-        subsystem.set_min_apply_latency(Some(3));
+        // 3-tick apply-latency floor — construction-only.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(3);
 
         subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -5693,8 +5738,7 @@ mod tests {
 
     #[test]
     fn handle_index_drops_entry_on_cancel() {
-        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment_floor(5);
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -5771,8 +5815,7 @@ mod tests {
 
     #[test]
     fn handle_index_dropped_on_disconnect() {
-        let (mut subsystem, segment_id, _cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(10));
+        let (mut subsystem, segment_id, _cfg) = setup_with_segment_floor(10);
 
         // Three handles in flight for client 1.
         let mut handles = Vec::new();
@@ -6083,8 +6126,11 @@ mod tests {
         use factory_core::production::Recipe;
         use factory_core::world::FactoryIdRef;
 
-        let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        subsystem.set_min_apply_latency(Some(5));
+        // floor = 1 for both batches: batch 1 schedules at apply_at_tick = 1,
+        // cancel at current = 0 stamps cancel_at_tick = min(0+1, 1-1) = 0
+        // (< apply_at_tick — valid). Batch 2 also schedules at
+        // apply_at_tick = 1 and applies in the following force_tick.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(1);
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -6107,9 +6153,8 @@ mod tests {
         };
         let _ = subsystem.cancel_scheduled(batch1).expect("cancel");
 
-        // Batch 2 references the cancelled handle. Use a smaller latency
-        // for the second batch so it actually applies in this test.
-        subsystem.set_min_apply_latency(Some(1));
+        // Batch 2 references the cancelled handle. Same floor (1)
+        // already applied to the subsystem; no runtime override.
         subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: SegmentMutationRequest {

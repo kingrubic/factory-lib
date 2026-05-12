@@ -47,14 +47,15 @@ use factory_types::WorldId;
 
 use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
-    handle_cancelled_inner, handle_disconnected_inner, handle_segment_mutation_rejected_inner,
-    handle_segment_mutation_scheduled_inner, handle_subscribe_rejected_inner,
-    handle_tick_post_sync_phase_inner, handle_tick_sim_phase_inner, handle_universe_context_inner,
+    apply_deferred_world_bundles_inner, handle_cancelled_inner, handle_disconnected_inner,
+    handle_segment_mutation_rejected_inner, handle_segment_mutation_scheduled_inner,
+    handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
+    handle_tick_sim_phase_inner, handle_universe_context_inner,
     handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
     handle_welcome_inner, handle_world_mutation_rejected_inner,
     handle_world_mutation_scheduled_inner, handle_world_snapshot_bundle_inner,
     handle_world_subscribed_inner, handle_world_unsubscribed_inner, is_bufferable_during_resync,
-    sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
+    is_stale_buffered_input, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
@@ -168,6 +169,20 @@ impl ConcurrentNetworkedClient {
 
                 // Sim phase (long) — services free for render reads.
                 let mut outputs = handle_tick_sim_phase_inner(host, sim_state, tick, drone_outputs);
+
+                // Phase 2O: drain deferred bundles whose `at_tick`
+                // matches the post-sim cursor. Subscribe-driven
+                // resync stashes the new world's bundle until the
+                // universe catches up. Drain takes the services-
+                // write lock for the ClientServices clear.
+                {
+                    let mut services = self.services.write();
+                    outputs.extend(apply_deferred_world_bundles_inner(
+                        host.universe_mut(),
+                        sim_state,
+                        &mut services,
+                    ));
+                }
 
                 // Sync phase (brief) — services-write window. Nested
                 // scope drops the write guard before the post-sync phase
@@ -295,27 +310,48 @@ impl ConcurrentNetworkedClient {
                 at_tick,
                 worlds: _,
                 assigned_worlds,
+                kind,
             } => {
-                // Phase 2J — drain the buffer. The recursive
+                // Phase 2J + 2O — drain the buffer. See
+                // `NetworkedClient::handle_resync_complete` for the
+                // full vs subscribe-driven semantics. The recursive
                 // `self.process(input)` calls re-acquire locks per
                 // entry, which is fine in the cold post-resync path.
                 let buffered = {
                     let mut sim = self.sim.lock();
                     let SimSlot { host, sim_state } = &mut *sim;
-                    host.universe_mut().set_current_tick(at_tick);
-                    sim_state.last_drone_apply_tick = at_tick;
+                    match kind {
+                        factory_protocol::ResyncKind::Full => {
+                            host.universe_mut().set_current_tick(at_tick);
+                            sim_state.last_drone_apply_tick = at_tick;
+                        }
+                        factory_protocol::ResyncKind::SubscribeDriven => {
+                            // No cursor jump — buffered ticks
+                            // advance the universe naturally.
+                        }
+                    }
                     sim_state.assigned_worlds = assigned_worlds;
                     sim_state.awaiting_resync = false;
                     std::mem::take(&mut sim_state.buffered_inputs)
                 };
                 let mut outputs: Vec<ClientOutput> = Vec::new();
                 for input in buffered {
-                    if let ClientInput::ReceiveTick { tick, .. } = &input
-                        && *tick <= at_tick
-                    {
+                    if is_stale_buffered_input(&input, at_tick, kind) {
                         continue;
                     }
                     outputs.extend(self.process(input));
+                }
+                // Apply any deferred bundle whose at_tick matches the
+                // post-drain cursor.
+                {
+                    let mut sim = self.sim.lock();
+                    let SimSlot { host, sim_state } = &mut *sim;
+                    let mut services = self.services.write();
+                    outputs.extend(apply_deferred_world_bundles_inner(
+                        host.universe_mut(),
+                        sim_state,
+                        &mut services,
+                    ));
                 }
                 outputs
             }

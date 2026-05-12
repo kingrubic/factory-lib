@@ -172,8 +172,7 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
 /// (d) factory count reflects the mutation in the shared universe
 #[test]
 fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
-    let mut listen = ListenHost::new();
-    listen.set_min_apply_latency(Some(2));
+    let mut listen = ListenHost::with_min_apply_latency(2);
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
@@ -242,8 +241,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
 /// ticking past the original `apply_at_tick` does NOT emit `SegmentMutationApplied`.
 #[test]
 fn listen_mode_cancel_scheduled_prevents_apply() {
-    let mut listen = ListenHost::new();
-    listen.set_min_apply_latency(Some(3));
+    let mut listen = ListenHost::with_min_apply_latency(3);
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();

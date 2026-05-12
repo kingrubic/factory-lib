@@ -279,14 +279,17 @@ pub enum ClientInput {
     ReceiveWorldSnapshot {
         bundle: Box<factory_protocol::WorldSnapshotBundle>,
     },
-    /// Phase 2J — resync stream terminator. Drains the buffered-
-    /// inputs queue (catch-up), advances `current_tick` to `at_tick`,
-    /// resets `sim_state.assigned_worlds` from the bundled
-    /// authoritative subscription set, and clears `awaiting_resync`.
+    /// Phase 2J — resync stream terminator. Drains the buffered-inputs
+    /// queue (catch-up), resets `sim_state.assigned_worlds` from the
+    /// bundled authoritative subscription set, and clears
+    /// `awaiting_resync`. `kind` branches the drain filter (full vs
+    /// subscribe-driven); see
+    /// [`factory_protocol::ResyncKind`] for the semantic split.
     ReceiveResyncComplete {
         at_tick: Ticks,
         worlds: Vec<WorldId>,
         assigned_worlds: Vec<WorldId>,
+        kind: factory_protocol::ResyncKind,
     },
     /// Server confirmed a world subscription. Client mirrors the world
     /// into its local universe (with placeholder coords; the next
@@ -515,6 +518,17 @@ pub struct SimState {
     /// `ReceiveResyncComplete` in FIFO order. Pre-snapshot ServerTicks
     /// (`tick <= T_snap`) are discarded during drain.
     pub(crate) buffered_inputs: std::collections::VecDeque<ClientInput>,
+    /// Phase 2O — bundles whose `at_tick` is ahead of
+    /// `universe.current_tick()` at receive time. Applied when the
+    /// universe cursor reaches the named tick (in
+    /// [`NetworkedClient::handle_tick`] after the sim phase
+    /// advances). Subscribe-driven resync pushes here so old-world
+    /// segments aren't stranded behind a `set_current_tick` jump.
+    /// Full resync applies bundles immediately because
+    /// `apply_universe_context` advanced the cursor to the bundle's
+    /// `at_tick` first.
+    pub(crate) deferred_world_bundles:
+        std::collections::BTreeMap<Ticks, Vec<factory_protocol::WorldSnapshotBundle>>,
 }
 
 impl SimState {
@@ -578,6 +592,7 @@ impl NetworkedClient {
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
                 buffered_inputs: std::collections::VecDeque::new(),
+                deferred_world_bundles: std::collections::BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -614,6 +629,7 @@ impl NetworkedClient {
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
                 buffered_inputs: std::collections::VecDeque::new(),
+                deferred_world_bundles: std::collections::BTreeMap::new(),
             },
             services: ClientServices::new(),
         }
@@ -1038,7 +1054,8 @@ impl NetworkedClient {
                 at_tick,
                 worlds: _,
                 assigned_worlds,
-            } => self.handle_resync_complete(at_tick, assigned_worlds),
+                kind,
+            } => self.handle_resync_complete(at_tick, assigned_worlds, kind),
             ClientInput::Disconnected => handle_disconnected_inner(&mut self.sim_state),
         }
     }
@@ -1059,39 +1076,76 @@ impl NetworkedClient {
         &mut self,
         at_tick: Ticks,
         assigned_worlds: Vec<WorldId>,
+        kind: factory_protocol::ResyncKind,
     ) -> Vec<ClientOutput> {
-        // Phase 2J — drain the buffered inputs in receipt order. The
-        // resync-bundle ahead of this terminator has already advanced
-        // universe-tier state and per-world state; we now:
-        //   1. Re-stamp `current_tick` to `at_tick` (the snapshot's
-        //      T_snap).
-        //   2. Reset `last_drone_apply_tick` so any pre-snapshot drone
-        //      bundle in the buffer is rejected.
-        //   3. Reset `sim_state.assigned_worlds` from the
-        //      authoritative wire value (codex C9).
-        //   4. Clear `awaiting_resync` BEFORE draining so the recursive
-        //      `process()` calls don't re-buffer.
-        //   5. Drain the buffer in FIFO order, discarding any input
-        //      whose effective tick is `<= at_tick` (already covered
-        //      by the snapshot): ServerTicks, scheduled/applied
-        //      mutation broadcasts (all tiers), and cancellations.
-        //      Re-applying them would race the bundle — e.g. a
-        //      mutation applied on the server before `T_snap` would
-        //      be re-queued from a buffered `Scheduled` broadcast
-        //      and double-apply on top of bundle state.
-        self.host.universe_mut().set_current_tick(at_tick);
-        self.sim_state.last_drone_apply_tick = at_tick;
+        // Phase 2J + 2O — drain the buffered inputs in receipt order.
+        // The resync stream ahead of this terminator has already
+        // applied universe-tier state (full only) and per-world
+        // state (full: applied immediately; subscribe-driven:
+        // deferred to its `at_tick` via
+        // `apply_deferred_world_bundles_inner`).
+        //
+        // Full vs subscribe-driven branching:
+        //   - **Full**: `apply_universe_context` already advanced
+        //     `universe.current_tick` to `at_tick`. Every buffered
+        //     input with effective tick ≤ `at_tick` is redundant
+        //     (covered by the bundles) and must be discarded —
+        //     re-queueing a Scheduled whose mutation was already
+        //     applied or cancelled before `T_snap` would double-apply
+        //     atop bundle state.
+        //   - **SubscribeDriven**: do NOT jump `current_tick`.
+        //     Old-world segments are at the pre-resync cursor and
+        //     need buffered `ServerTick`s to advance. Don't filter
+        //     by `at_tick` — Scheduled/Cancelled broadcasts for OLD
+        //     worlds during the resync window are *new* events that
+        //     must apply. Just process every buffered input; the
+        //     handler-level dedupe-by-handle catches duplicates.
+        //     The deferred new-world bundle applies when the
+        //     universe cursor reaches its `at_tick`.
+        //
+        // Bookkeeping common to both flavors: reset
+        // `last_drone_apply_tick`, snap `assigned_worlds` to the
+        // wire value (codex C9), clear `awaiting_resync` so recursive
+        // `process()` calls don't re-buffer.
+        match kind {
+            factory_protocol::ResyncKind::Full => {
+                // Full resync: `apply_universe_context` set
+                // `current_tick` to `at_tick`; this assignment is
+                // belt-and-suspenders for the case where the
+                // server-built context's `current_tick` somehow lags
+                // (it shouldn't — both reads come from the same
+                // server-side snapshot pass).
+                self.host.universe_mut().set_current_tick(at_tick);
+                self.sim_state.last_drone_apply_tick = at_tick;
+            }
+            factory_protocol::ResyncKind::SubscribeDriven => {
+                // Subscribe-driven: universe cursor stays where it
+                // was. Buffered ticks advance it during the drain.
+                // `last_drone_apply_tick` is also untouched —
+                // subscribe-driven doesn't reshape universe-tier
+                // drone state.
+            }
+        }
         self.sim_state.assigned_worlds = assigned_worlds;
         self.sim_state.awaiting_resync = false;
 
         let buffered = std::mem::take(&mut self.sim_state.buffered_inputs);
         let mut outputs: Vec<ClientOutput> = Vec::new();
         for input in buffered {
-            if is_stale_buffered_input(&input, at_tick) {
+            if is_stale_buffered_input(&input, at_tick, kind) {
                 continue;
             }
             outputs.extend(self.process(input));
         }
+        // Defensive: if a deferred bundle's `at_tick` matches the
+        // post-drain cursor (e.g. there were no buffered ticks at
+        // all), apply it now. The handle_tick path covers in-flight
+        // ticks, but the empty-buffer case lands here.
+        outputs.extend(apply_deferred_world_bundles_inner(
+            self.host.universe_mut(),
+            &mut self.sim_state,
+            &mut self.services,
+        ));
         outputs
     }
 
@@ -1324,6 +1378,15 @@ impl NetworkedClient {
 
         let mut outputs =
             handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, tick, drone_outputs);
+        // Phase 2O: subscribe-driven resync defers a bundle until its
+        // `at_tick` matches the universe cursor. Drain after every
+        // sim-phase advance so deferred bundles install on the same
+        // tick they would have on the server.
+        outputs.extend(apply_deferred_world_bundles_inner(
+            self.host.universe_mut(),
+            &mut self.sim_state,
+            &mut self.services,
+        ));
         sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
@@ -2022,15 +2085,28 @@ pub fn handle_welcome_inner(
 ///   already landed on the server; bundle reflects post-apply state.
 ///   Handle mappings are universe-tier and currently empty
 ///   (`UniverseIdMappings::default()`), so no information is lost.
-pub(crate) fn is_stale_buffered_input(input: &ClientInput, at_tick: Ticks) -> bool {
-    match input {
-        ClientInput::ReceiveTick { tick, .. } => *tick <= at_tick,
-        ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
-        ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
-        ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
-        ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
-        ClientInput::ReceiveCancelled(c) => c.cancel_at_tick <= at_tick,
-        _ => false,
+pub(crate) fn is_stale_buffered_input(
+    input: &ClientInput,
+    at_tick: Ticks,
+    kind: factory_protocol::ResyncKind,
+) -> bool {
+    match kind {
+        factory_protocol::ResyncKind::Full => match input {
+            ClientInput::ReceiveTick { tick, .. } => *tick <= at_tick,
+            ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
+            ClientInput::ReceiveCancelled(c) => c.cancel_at_tick <= at_tick,
+            _ => false,
+        },
+        // Subscribe-driven: no at_tick-based filter — the deferred
+        // bundle apply waits for the cursor to reach its `at_tick`,
+        // and Scheduled/Cancelled broadcasts for old worlds during
+        // the resync window are new events that must apply.
+        // Handler-level dedupe-by-handle catches new-world entries
+        // that the bundle already accounted for.
+        factory_protocol::ResyncKind::SubscribeDriven => false,
     }
 }
 
@@ -2076,8 +2152,54 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
 /// next sync_entities pass rebuilds fresh from the bundle's segment
 /// state — without this the renderer reads stale entries for
 /// SegmentIds reused by the new segments.
+///
+/// **Deferred apply (Phase 2O)**: if `bundle.at_tick >
+/// universe.current_tick()` (subscribe-driven resync, where the
+/// universe cursor is still behind the snapshot tick because we
+/// didn't `set_current_tick` on the resync stream), the bundle is
+/// stashed in `sim_state.deferred_world_bundles` and applied later by
+/// [`apply_deferred_world_bundles_inner`] once the universe advances
+/// via buffered `ServerTick`s. Otherwise (full resync — universe
+/// already at `at_tick` from `apply_universe_context`), apply
+/// immediately.
 #[doc(hidden)]
 pub fn handle_world_snapshot_bundle_inner(
+    universe: &mut Universe,
+    sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
+    bundle: factory_protocol::WorldSnapshotBundle,
+) -> Vec<ClientOutput> {
+    let current = universe.current_tick();
+    let at_tick = bundle.at_tick;
+    if at_tick > current {
+        // Subscribe-driven: defer until catch-up drain advances
+        // universe to bundle.at_tick. Old-world segments would be
+        // stranded behind a `set_current_tick` jump, so we let
+        // buffered ticks drive the cursor naturally.
+        sim_state
+            .deferred_world_bundles
+            .entry(at_tick)
+            .or_default()
+            .push(bundle);
+        return vec![];
+    }
+    if at_tick < current {
+        tracing::warn!(
+            "Dropping stale WorldSnapshotBundle at_tick={at_tick} (universe \
+             already at {current}); a fresh full resync should follow",
+        );
+        return vec![];
+    }
+    apply_world_snapshot_bundle_immediate_inner(universe, sim_state, services, bundle)
+}
+
+/// Phase 2J — applies a `WorldSnapshotBundle` whose `at_tick` matches
+/// `universe.current_tick()`. Split out from
+/// [`handle_world_snapshot_bundle_inner`] so the deferred-apply path
+/// in [`apply_deferred_world_bundles_inner`] can reuse the same body
+/// without re-checking the `at_tick > current` branch.
+#[doc(hidden)]
+pub fn apply_world_snapshot_bundle_immediate_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
@@ -2194,6 +2316,35 @@ pub fn handle_world_snapshot_bundle_inner(
     }
 
     vec![]
+}
+
+/// Phase 2O — drains every deferred bundle whose `at_tick` matches
+/// `universe.current_tick()` and applies it. Called after the sim
+/// phase advances the universe via `handle_tick_sim_phase_inner` so
+/// catch-up drains of subscribe-driven resyncs install the new
+/// world's bundle exactly when its `at_tick` arrives. Idempotent: if
+/// no deferred bundle matches the current tick, this is a no-op.
+///
+/// Multiple bundles can share an `at_tick` if the server-side
+/// subscribe-driven resync ships more than one world (today: at most
+/// one, but the `Vec` shape is forward-compatible).
+#[doc(hidden)]
+pub fn apply_deferred_world_bundles_inner(
+    universe: &mut Universe,
+    sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
+) -> Vec<ClientOutput> {
+    let current = universe.current_tick();
+    let Some(bundles) = sim_state.deferred_world_bundles.remove(&current) else {
+        return vec![];
+    };
+    let mut outputs: Vec<ClientOutput> = Vec::new();
+    for bundle in bundles {
+        outputs.extend(apply_world_snapshot_bundle_immediate_inner(
+            universe, sim_state, services, bundle,
+        ));
+    }
+    outputs
 }
 
 #[doc(hidden)]

@@ -1451,6 +1451,7 @@ fn resync_complete_terminator_clears_awaiting_resync() {
         at_tick: 0,
         worlds: vec![world_id],
         assigned_worlds: vec![world_id],
+        kind: factory_protocol::ResyncKind::Full,
     });
 
     // After the terminator: 2H gate releases. The mutation goes
@@ -1940,7 +1941,7 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
 /// the old client-side `scheduled_mutations` path).
 #[test]
 fn scheduled_mutation_applied_at_correct_tick() {
-    let mut client = ListenHost::with_min_apply_latency(Some(2));
+    let mut client = ListenHost::with_min_apply_latency(2);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)

@@ -2230,13 +2230,25 @@ impl Universe {
     /// the bitmap update themselves after mutating
     /// caps / accumulator.
     ///
-    /// **Networked deployments must not use this** — the lockstep
-    /// contract requires the bitmap update to flow through
-    /// `UniverseOp::UpdateResearchBlocked` so every participant
-    /// updates at the same tick. Calling this on a server or client
-    /// directly would re-introduce the divergence Phase 2E moved
-    /// the bitmap update onto the wire to eliminate.
+    /// # Panics
+    ///
+    /// Panics on a client-mirror universe (`is_client_mirror() ==
+    /// true`). Networked clients receive bitmap updates from the
+    /// server via `UniverseOp::UpdateResearchBlocked`; calling this
+    /// method directly would replace the wire-driven value with a
+    /// locally-computed one, diverging from server-side state.
+    /// Listen-host and dedicated-server universes
+    /// (`is_client_mirror() == false`) are the only legitimate
+    /// callers.
     pub fn sync_research_blocked_bitmap(&mut self) {
+        assert!(
+            !self.is_client_mirror,
+            "Universe::sync_research_blocked_bitmap called on a \
+             client-mirror universe. Networked clients receive \
+             bitmap updates via UniverseOp::UpdateResearchBlocked; \
+             calling this directly diverges from server state. \
+             Use a server-side or single-player universe instead."
+        );
         let proposed = self.proposed_research_blocked_bitmap();
         let _ = self.replace_research_blocked_bitmap(proposed);
     }

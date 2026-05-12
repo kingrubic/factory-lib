@@ -92,6 +92,29 @@ pub use factory_core::world::UniverseContext;
 
 /// Phase 2I — per-world snapshot payload. Shipped per subscribed world
 /// during full resync (Phase 2J) and subscribe-driven resync flows.
+/// Discriminator on `ServerOutput::ResyncComplete` /
+/// `ClientInput::ReceiveResyncComplete` (both live in
+/// `factory-server` and `factory-client` respectively, downstream of
+/// this crate) for the two resync flavors:
+///
+/// - **Full**: server emitted `SendUniverseContext` followed by a
+///   bundle per assigned world. The client jumps `universe.current_tick`
+///   to `at_tick` (already done by `apply_universe_context`) and
+///   discards every buffered input with effective tick ≤ `at_tick`
+///   (already covered by the bundles).
+/// - **SubscribeDriven**: server emitted a bundle for the
+///   newly-subscribed world only (no `SendUniverseContext`). The
+///   client does **not** jump `current_tick` — already-subscribed
+///   worlds' segments would be stranded behind the cursor. Instead,
+///   buffered `ServerTick`s drain naturally and advance the universe
+///   up to `at_tick`; the new world's bundle defers application until
+///   `current_tick` reaches `bundle.at_tick`.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResyncKind {
+    Full,
+    SubscribeDriven,
+}
+
 /// Carries the per-world simulation state (power half + segments) plus
 /// the wire-format pending-mutation reshipments and pre-snapshot
 /// handle mappings so the client can rehydrate its bookkeeping
@@ -411,7 +434,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 20;
+pub const PROTOCOL_VERSION: u32 = 21;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
