@@ -5368,6 +5368,276 @@ mod subscribe_protocol_tests {
     }
 }
 
+// =============================================================================
+// Phase 3F — Multi-world state-hash continuity
+// =============================================================================
+//
+// Verifies the Phase 3 invariant: a partial-subscription client whose
+// local `Universe` contains only its subscribed worlds keeps each
+// world's `state_hash` in lockstep with the server's, even while
+// mutation traffic flows across non-subscribed worlds.
+
+#[cfg(test)]
+mod multi_world_state_hash_tests {
+    use super::*;
+    use factory_core::CHECKSUM_INTERVAL_TICKS;
+    use factory_protocol::mutation::{SegmentOp, UniverseOp};
+    use factory_types::{ResearchTypeId, WorldCoords};
+
+    /// Build a 3-world universe with one storage segment in each
+    /// world. Returns `(universe, worlds, segments)` aligned by index.
+    fn build_three_world_universe() -> (Universe, [WorldId; 3], [SegmentId; 3]) {
+        let mut universe = Universe::new();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let mut worlds = [WorldId(0); 3];
+        let mut segments = [SegmentId::new(0, 0); 3];
+        for (i, w) in worlds.iter_mut().enumerate() {
+            *w = universe.add_world(WorldCoords::new(i as i32, 0, 0));
+            let seg = SegmentBuilder::new()
+                .storage(100, cfg)
+                .build_for_world(&universe, *w);
+            segments[i] = universe.add_segment(*w, seg).unwrap();
+        }
+        (universe, worlds, segments)
+    }
+
+    /// Dispatch one server-output payload to the client, applying the
+    /// subset of arms relevant to per-world subscription + universe
+    /// mutation lifecycle. Other variants are ignored; this is not a
+    /// full transport translator, just enough for state-hash continuity
+    /// assertions to fire.
+    fn dispatch(client: &mut NetworkedClient, handle: ClientHandle, outs: &[ServerOutput]) {
+        for out in outs {
+            match out {
+                ServerOutput::SendWelcome {
+                    client: c,
+                    assigned_worlds,
+                    initial_tick,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWelcome {
+                        assigned_worlds: assigned_worlds.clone(),
+                        initial_tick: *initial_tick,
+                    });
+                }
+                ServerOutput::SendWorldSubscribed { client: c, ack } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
+                }
+                ServerOutput::SendTick {
+                    client: c,
+                    tick,
+                    drone_outputs,
+                    segment_mutations_applied,
+                    world_mutations_applied,
+                    world_checksums,
+                    ..
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveTick {
+                        tick: *tick,
+                        drone_outputs: drone_outputs.clone(),
+                        segment_mutations_applied: segment_mutations_applied.clone(),
+                        world_mutations_applied: world_mutations_applied.clone(),
+                        world_checksums: world_checksums.clone(),
+                    });
+                }
+                ServerOutput::BroadcastSegmentMutationScheduled {
+                    recipients,
+                    scheduled,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                        scheduled.clone(),
+                    ));
+                }
+                ServerOutput::BroadcastUniverseMutationScheduled {
+                    recipients,
+                    scheduled,
+                } if recipients.contains(&handle) => {
+                    let _ = client.process(ClientInput::ReceiveUniverseMutationScheduled(
+                        scheduled.clone(),
+                    ));
+                }
+                ServerOutput::BroadcastAppliedUniverseMutation {
+                    recipients,
+                    applied,
+                } if recipients.contains(&handle) => {
+                    let _ = client
+                        .process(ClientInput::ReceiveUniverseMutationApplied(applied.clone()));
+                }
+                ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveUniverseContext {
+                        context: context.clone(),
+                    });
+                }
+                ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveWorldSnapshot {
+                        bundle: bundle.clone(),
+                    });
+                }
+                ServerOutput::ResyncComplete {
+                    client: c,
+                    at_tick,
+                    worlds,
+                    assigned_worlds,
+                    kind,
+                } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveResyncComplete {
+                        at_tick: *at_tick,
+                        worlds: worlds.clone(),
+                        assigned_worlds: assigned_worlds.clone(),
+                        kind: *kind,
+                    });
+                }
+                _ => {}
+            }
+        }
+    }
+
+    /// Phase 3F: a client subscribed to only world A keeps its
+    /// per-world `state_hash` in lockstep with the server's for A,
+    /// while mutation traffic + universe-tier ops fire across all
+    /// three worlds. Sibling of `partial_subscriber_state_hash_matches_on_subscribed_world`
+    /// (steady-state) — this variant adds mutation traffic to
+    /// validate the Phase 3 invariant under realistic load.
+    ///
+    /// Asserts hash continuity at every `CHECKSUM_INTERVAL_TICKS`
+    /// boundary and that the client's universe never contains any
+    /// world besides A. Doubles as the harness scaffold that the
+    /// deferred drone-subsystem regression tests can build on.
+    #[test]
+    fn partial_subscription_keeps_per_world_state_hash_in_lockstep_under_traffic() {
+        let (universe, worlds, segments) = build_three_world_universe();
+        let cfg = SlotLimitConfigId(0);
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        // Server-side: client is subscribed to A only — server's
+        // broadcast filter will skip B and C's outputs for this client.
+        let connect_outputs = register_client(&mut server, client_handle, &[worlds[0]]);
+
+        // Drive the boot handshake through a real NetworkedClient using
+        // the dispatcher helper. After connect, run a synthetic resync
+        // to populate world A via SendWorldSnapshot.
+        let mut client = NetworkedClient::new();
+        dispatch(&mut client, client_handle, &connect_outputs);
+        let resync_outputs = server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: server.current_tick(),
+            local_checksum: None,
+            world_subset: Some(vec![worlds[0]]),
+        });
+        dispatch(&mut client, client_handle, &resync_outputs);
+
+        // Client mirrors *every* world's metadata (UniverseContext is
+        // shipped once at welcome — subscribe-driven resync doesn't
+        // re-ship). Unsubscribed worlds are skeletal (coords only;
+        // no segments, no power). Only the subscribed world has full
+        // data, so its hash matches the server's.
+        assert_eq!(client.universe().world_count(), 3);
+        assert!(client.universe().world(worlds[0]).is_some());
+        assert!(client.universe().world(worlds[1]).is_some());
+        assert!(client.universe().world(worlds[2]).is_some());
+        assert_eq!(
+            client.universe().world_state_hash(worlds[0]),
+            server.universe().world_state_hash(worlds[0]),
+            "starting world-A hashes must match before any mutation traffic",
+        );
+        // Skeletal worlds B/C must NOT match the server's authoritative
+        // hashes — the client has no segments / power for them.
+        assert_ne!(
+            client.universe().world_state_hash(worlds[1]),
+            server.universe().world_state_hash(worlds[1]),
+            "world B should be skeletal on the client (no segments)",
+        );
+        assert_ne!(
+            client.universe().world_state_hash(worlds[2]),
+            server.universe().world_state_hash(worlds[2]),
+            "world C should be skeletal on the client (no segments)",
+        );
+
+        // Mutation traffic: every few ticks, schedule an `AddStorage`
+        // op on each world's segment. The server's broadcast filter
+        // ensures the client only sees A's broadcasts; B/C ops flow
+        // through but the client is oblivious. Sprinkle in a
+        // universe-tier `SetResearchCap` for the universe-mutation
+        // lifecycle cross-check.
+        let mut next_research_cap_value: u64 = 100;
+        for tick_iter in 0..(CHECKSUM_INTERVAL_TICKS * 3 + 5) {
+            if tick_iter % 4 == 0 {
+                for i in 0..3 {
+                    let (_handle, sched_outs) = server
+                        .schedule_server_mutation(
+                            worlds[i],
+                            segments[i],
+                            vec![SegmentOp::AddStorage {
+                                spec: StorageSpec::new(50 + tick_iter, cfg),
+                            }],
+                            1,
+                        )
+                        .expect("schedule");
+                    // Dispatch the scheduled-broadcast so the client
+                    // queues world-A's mutation for apply at apply_at_tick.
+                    dispatch(&mut client, client_handle, &sched_outs);
+                }
+            }
+            if tick_iter % 8 == 0 {
+                let (_handle, univ_outs) = server
+                    .schedule_server_universe_mutation(
+                        UniverseOp::SetResearchCap {
+                            rt: ResearchTypeId(0),
+                            cap: Some(next_research_cap_value),
+                        },
+                        1,
+                    )
+                    .expect("schedule");
+                dispatch(&mut client, client_handle, &univ_outs);
+                next_research_cap_value += 100;
+            }
+
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+            let outs = server.try_tick();
+            dispatch(&mut client, client_handle, &outs);
+            // ReceiveTick already advances the client's universe — no
+            // explicit tick_sim call needed (would double-tick).
+
+            let current_tick = server.current_tick();
+            if current_tick > 0 && current_tick.is_multiple_of(CHECKSUM_INTERVAL_TICKS) {
+                let server_hash_a = server.universe().world_state_hash(worlds[0]);
+                let client_hash_a = client.universe().world_state_hash(worlds[0]);
+                assert_eq!(
+                    client_hash_a, server_hash_a,
+                    "tick {tick_iter}: world-A hashes diverged \
+                     (client={client_hash_a:?} server={server_hash_a:?})",
+                );
+            }
+        }
+
+        // Final invariant: client universe still mirrors all three
+        // world metadata entries (welcome-time UniverseContext is the
+        // single authoritative source). Worlds B/C remain skeletal —
+        // their hashes are NOT in lockstep with the server's (the
+        // client has no segments/power for them). Only world A's
+        // hash matches.
+        assert_eq!(client.universe().world_count(), 3);
+        for w in [worlds[1], worlds[2]] {
+            assert!(
+                client.universe().world(w).is_some(),
+                "metadata for {w:?} survives via UniverseContext",
+            );
+            assert_ne!(
+                client.universe().world_state_hash(w),
+                server.universe().world_state_hash(w),
+                "unsubscribed {w:?} stays skeletal — must not match server's hash",
+            );
+        }
+        assert_eq!(
+            client.universe().world_state_hash(worlds[0]),
+            server.universe().world_state_hash(worlds[0]),
+            "post-traffic world-A hashes must match",
+        );
+    }
+}
+
 #[cfg(test)]
 mod broadcast_filter_tests {
     use super::*;

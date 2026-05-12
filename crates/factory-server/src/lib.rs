@@ -1854,6 +1854,13 @@ pub fn build_universe_context_snapshot(
     // would otherwise allocate O(M) per recipient × N recipients.
     ctx.active_flights_projection.clear();
     ctx.assigned_worlds = state.assigned_worlds.clone();
+    // Note: `ctx.worlds` carries metadata for *every* world in the
+    // universe, not just the recipient's assigned set. Subscribe-
+    // driven resync does not re-ship `SendUniverseContext` (§6.5),
+    // so a single welcome-time ship is the only authoritative
+    // source for the topology. Per-world `WorldSnapshotBundle`s
+    // carry the full per-world data on subscribe; unsubscribed
+    // worlds remain skeletal entries (coords only) on the client.
     ctx.active_flights_projection = universe
         .active_flights()
         .filter(|af| {
