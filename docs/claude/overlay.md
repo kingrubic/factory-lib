@@ -6,7 +6,9 @@ Two distinct client-side subsystems sharing a lifecycle but with separate concer
 
 - **`PendingConstructions`** ([`crates/factory-client/src/pending_constructions.rs`](../../crates/factory-client/src/pending_constructions.rs)) — query-only registry of in-flight `SegmentOp::Add*` ops. Captured at submit time so the embedder can render placeholders without maintaining a parallel "what did I just submit" cache. Pure query interface; embedders read `services.pending_constructions().iter()` each frame and decide what to draw (ghosts, hover tooltips, build-cost panels, cancel buttons). The registry itself does not render and does not emit events — lifecycle is observable through the existing `ClientOutput` stream.
 
-Both live on `ClientServices` as siblings; both are reset on `UniverseSnapshot` rehydration; both sit entirely render-side and never feed the deterministic sim. The lockstep `state_hash` cross-check holds with both active.
+Both live on `ClientServices` as siblings; both sit entirely render-side and never feed the deterministic sim. The lockstep `state_hash` cross-check holds with both active.
+
+**Resync lifecycle (Phase-3 follow-up).** Both subsystems were previously reset/rehydrated via the legacy full-universe `ReceiveUniverseSnapshot` path, which Phase 2L deleted. The replacement hooks into the Phase-2J resync stream (`SendUniverseContext` + per-world `SendWorldSnapshot` + `ResyncComplete`) are tracked as Phase-3 follow-ups (`overlay-reset-on-resync` and `pending-constructions-rehydration` in [`server-roadmap.md`](server-roadmap.md) §9). Until they land, an `AwaitingResync` cycle leaves both registries untouched; the per-world REPLACE applier clears `ClientServices` observations but does not currently clear overlay entries or pending constructions.
 
 The wire side has no awareness of either subsystem — server delivers `SegmentMutationScheduled` / `AppliedSegmentMutation` / `SegmentMutationRejected` / `Cancelled` exactly as it does for clients without overlays, and these subsystems consume those broadcasts to drive their lifecycle.
 
@@ -16,7 +18,7 @@ The wire side has no awareness of either subsystem — server delivers `SegmentM
 
 - `OverlayService::push` and `PendingConstructions::push` only run on the originator's local client (the submit path); broadcasts arriving from other clients never produce entries.
 - `predict_one()` reads cached entity state but never mutates it — predictions feed stack-local temp `Storage` instances, mutations to those temps never escape into sim or caches.
-- Snapshot rehydration rebuilds both from the snapshot's `pending_segment_mutations`, filtered to `origin == Client(my_client_id)` (or, for listen-host with no client id set, every `Client(_)` origin), so the rehydrated state matches what the originator's submit-time captures would have produced.
+- Submit-time captures are the only authoritative source of overlay/pending-construction state. Resync-time rehydration is a Phase-3 follow-up (`overlay-reset-on-resync` / `pending-constructions-rehydration`); after Phase 2L deleted the legacy full-snapshot wire op, both registries are simply preserved across an `AwaitingResync` cycle. Filtering on `origin == Client(my_client_id)` (the legacy rehydrate's filter) returns when those follow-ups land against the Phase-2J `WorldSnapshotBundle.pending_segment_mutations`.
 
 Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
 
@@ -34,7 +36,9 @@ Submit → Schedule → Apply
 
 Reject → drop_request (drops every entry sharing request_id, no per-op signal)
 Cancel → drop_by_handle (drops every entry whose bound handle matches)
-Resync → wholesale clear via *services = ClientServices::new()
+Resync → no-op today (Phase-3 follow-up `overlay-reset-on-resync`; the legacy
+         wholesale-clear on `ReceiveUniverseSnapshot` was removed in 2L when
+         that wire op was deleted)
 ```
 
 Lifecycle hook sites in [`crates/factory-client/src/lib.rs`](../../crates/factory-client/src/lib.rs):
@@ -46,7 +50,7 @@ Lifecycle hook sites in [`crates/factory-client/src/lib.rs`](../../crates/factor
 | `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` → `reconcile_overlay_with_applied` | `drop_entry` per op_index after structural compare |
 | `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
 | `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
-| `ReceiveUniverseSnapshot` | `handle_world_snapshot_inner` | wholesale clear via fresh `ClientServices` |
+| Phase-2J resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | _no hook_ — Phase-3 follow-up `overlay-reset-on-resync`; legacy wholesale-clear on `ReceiveUniverseSnapshot` removed in 2L |
 | Listen-host (in-process server outputs) | `dispatch_overlay_events` in `factory-host/src/lib.rs` | mirrors apply/reject/cancel paths |
 
 ## Domain composition
@@ -111,7 +115,9 @@ Submit → Schedule → Apply / Reject / Cancel → entry gone
   |        └── rebind_to_handle (for cancel-by-handle teardown)
   └── push (handle: None until broadcast)
 
-Resync → clear + repopulate from pending_segment_mutations filtered to originator
+Resync → no-op today (Phase-3 follow-up `pending-constructions-rehydration`;
+         the legacy clear+repopulate ran on `ReceiveUniverseSnapshot` and was
+         removed in 2L when that wire op was deleted)
 ```
 
 Lifecycle hook sites:
@@ -123,7 +129,7 @@ Lifecycle hook sites:
 | `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` | `drop_request` per applied batch |
 | `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
 | `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
-| `ReceiveUniverseSnapshot` | `handle_world_snapshot_inner` | clear, then re-push from `pending_segment_mutations` filtered by `origin == Client(my_client_id)` (handle bound directly from the snapshot) |
+| Phase-2J resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | _no hook_ — Phase-3 follow-up `pending-constructions-rehydration`; legacy `ReceiveUniverseSnapshot` clear+repopulate removed in 2L |
 | Listen-host | `dispatch_overlay_events` | mirrors apply/reject/cancel paths |
 
 Eight construction op kinds covered — the full set of `SegmentOp::Add*`:

@@ -122,7 +122,7 @@ So a `CargoDelivery` produced by the network at tick N **applies at tick N+1's**
 
 **Lockstep, not "later".** "Tick N" is a logical step. Both sides advance through it; the wire envelope from server's tick N is the input to client's tick N. Wall-clock latency is the embedder's transport concern — at the logical-tick level both sides converge at the same moment. There is no client-side delay buffer beyond the existing 1-tick double-buffer that *both sides already have*.
 
-**Latency floors apply elsewhere.** Mutation requests have a `min_apply_latency` floor (default 1 tick); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
+**Latency floors apply elsewhere.** Mutation requests have a construction-only `min_apply_latency` floor (Phase 2O — default 1 tick, baked at `with_min_apply_latency`); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
 
 ## 6. Defense in depth at wire ingest
 
@@ -177,10 +177,15 @@ What the tick cursor does *not* catch: a server-side bug that emits the same log
 
 ## 7. Snapshot policy
 
-`UniverseSnapshot` is uniform across clients (no per-client filtering). Drone networks are included. On rehydrate:
+After Phase 2, drone-network state ships on two distinct wire channels (and `UniverseSnapshot` is retained as a server-side save/load type — not emitted on the wire anymore):
 
-- **Server**: `Universe::from_snapshot` constructs a server-mode universe; `Universe::run` advances networks normally.
-- **Client**: `Universe::from_snapshot` constructs a client-mode universe; `Universe::run` skips `run_drone_networks_with_pending`. The drone-network state is present (for station→network grouping in UI, for resync continuity) but not advanced.
+- **`UniverseContext.drone_networks` / `.drone_network_generations` / `.network_config_ids` / `.active_flights_projection`** — the universe-tier boot/replace payload (Phase 2B/2J). One per recipient; `active_flights_projection` filtered to the recipient's `assigned_worlds`. Applied via `Universe::apply_universe_context` (REPLACE).
+- **`WorldSnapshotBundle.active_flights_touching_world`** — per-world resync top-up so a newly-subscribed world's render registry rehydrates before the next `FlightInfo` arrives.
+
+On rehydrate:
+
+- **Server**: `Universe::from_snapshot` constructs a server-mode universe (save/load and listen-host paths); `Universe::run` advances networks normally.
+- **Client**: `Universe::new_client()` constructs an empty client-mirror universe; `apply_universe_context` then `apply_world_snapshot` populate it incrementally. `Universe::run` skips `run_drone_networks_with_pending` because `is_client_mirror` is set. Drone-network state is present (for station→network grouping in UI, for resync continuity) but not advanced.
 
 **Why uniform, not per-client filtered.** Per-client snapshot filtering was attempted in Phase 1 close-out v2 and produced a flawed plan — the right boundary turned out to be "who runs the scheduler", not "what's in the snapshot." Uniform snapshot is simpler at the wire layer, and the client-mode `Universe::run` is the load-bearing flag.
 
@@ -190,7 +195,7 @@ What the tick cursor does *not* catch: a server-side bug that emits the same log
 
 Enforced by demoting the relevant `pub` fields on `DroneNetwork` to `pub(crate)` (or `pub(in factory_core::drone)`) so factory-client code physically can't reach them. Network-level UI features that need internal state ("total demand on network X", "active flight count across network") become explicit wire emissions in a later phase, out of scope for the per-tick `DroneSegmentOutputs` envelope.
 
-**Replay cursor on snapshot.** `SimState::last_drone_apply_tick` reseeds from `UniverseSnapshot.current_tick` on rehydrate (already part of the snapshot). Future bundles must have `tick > snapshot.current_tick` to apply. See §6.
+**Replay cursor on snapshot.** `SimState::last_drone_apply_tick` reseeds from `UniverseContext.last_drone_apply_tick` on full resync (and `WorldSnapshotBundle.at_tick` for subscribe-driven). Future bundles must have `tick > cursor` to apply. See §6.
 
 ## 8. Determinism contract
 
@@ -227,7 +232,8 @@ matches the design:
   per-tick segment-targeted output kinds as `(SegmentId, payload)`
   tuples. Legacy wire shape (`incoming_drone_flights` /
   `DroneFlightSchedule`) and the intermediate `EnvelopedMessage<T>` /
-  per-message `wire_seq` are both gone; `PROTOCOL_VERSION = 5`.
+  per-message `wire_seq` are both gone; `PROTOCOL_VERSION` was bumped to
+  5 at this step (and has since advanced to 21 via Phases 1.55/1.6/2).
 - `CargoPickup` and `DroneReturn` carry `request_id` for log
   correlation. `Universe::ingest_drone_message<M: DroneIngestMessage>`
   handles the five wire-applied kinds via a single generic.
@@ -240,11 +246,16 @@ matches the design:
   `NetworkOutputs.demand_expirations` channel the scheduler uses for
   age-based expiries — server- and client-side cleanup both flow
   through `drain_incoming_demand_expirations`.
-- `Universe::from_snapshot_client` rehydrates in client-mirror mode;
-  `last_drone_apply_tick` reseeds from `UniverseSnapshot.current_tick`
-  on rehydrate. Network opacity contract enforced by removing the
-  public `flight_arrays` / `supplier_cache` accessors; internal
-  fields stay private.
+- Client universe is built incrementally (Phase 2 + post-Phase-2
+  dead-code sweep): empty `Universe::new_client()` → `apply_universe_context`
+  (welcome) → `apply_world_snapshot(W)` (per subscribe).
+  `last_drone_apply_tick` reseeds from `UniverseContext.last_drone_apply_tick`
+  (full resync) or `WorldSnapshotBundle.at_tick` (subscribe-driven).
+  The legacy `Universe::from_snapshot_client` was deleted in the
+  post-Phase-2 dead-code sweep along with `from_snapshot_with_mode`.
+  Network opacity contract enforced by removing the public
+  `flight_arrays` / `supplier_cache` accessors; internal fields stay
+  private.
 - Phase 1 close-out 0A's partial-world rejection guard is removed;
   partial-world subscriptions work end-to-end.
 
@@ -367,10 +378,13 @@ cannot be cancelled mid-flight (cleanup must wait for return).
 
 `Universe::active_flights: BTreeMap<(DroneNetworkId, FlightId),
 ActiveFlight>` is the render-only registry. Composite key because
-`FlightId` is network-local. Omitted from `UniverseSnapshot` and
-out of every per-world `state_hash` — render-only state stays
-outside the determinism oracle. Re-populated organically as the
-next tick's `FlightInfo` broadcasts arrive after a resync.
+`FlightId` is network-local. Out of every per-world `state_hash` —
+render-only state stays outside the determinism oracle. After Phase 2,
+ships on the wire via `UniverseContext.active_flights_projection`
+(filtered to the recipient's `assigned_worlds`) at full resync and
+via `WorldSnapshotBundle.active_flights_touching_world` for
+subscribe-driven resync, so the registry has the right entries
+before the next `FlightInfo` broadcast lands.
 
 Public read API:
 

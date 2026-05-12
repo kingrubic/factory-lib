@@ -31,7 +31,7 @@ Two ops shipped in Phase 2 as the first universe-mutation lifecycle proof-of-lif
 
 **Wake API (`Universe::wake_research_factories`)** is now `pub`. Standalone callers explicitly invoke after raising caps (since `set_research_cap` no longer auto-wakes); server pipeline invokes from `UpdateResearchBlocked` apply path. Single source of truth for wake semantics.
 
-**Single-player helper (`Universe::sync_research_blocked_bitmap`)** — recomputes the bitmap from current caps + accumulator. Phase 2E removed the inline recompute in `run_phase2`, so standalone test fixtures / single-player embedders running `universe.run()` directly (no server pipeline) must drive the bitmap update themselves. Networked deployments must *not* use this — the lockstep contract requires the bitmap update to flow through `UniverseOp::UpdateResearchBlocked`.
+**Single-player helper (`Universe::sync_research_blocked_bitmap`)** — recomputes the bitmap from current caps + accumulator. Phase 2E removed the inline recompute in `run_phase2`, so standalone test fixtures / single-player embedders running `universe.run()` directly (no server pipeline) must drive the bitmap update themselves. Phase 2O **upgraded enforcement from doc-warning to runtime panic** — the method panics if called on a client-mirror `Universe` (`is_client_mirror == true`). Networked clients receive bitmap updates exclusively via `UniverseOp::UpdateResearchBlocked`.
 
 Subsequent slices land per-issue.
 

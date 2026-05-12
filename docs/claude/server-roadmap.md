@@ -2,7 +2,7 @@
 
 High-level architecture and roadmap for the authoritative simulation server in `factory-server`. **Design doc** — the WHY and HIGH-LEVEL WHAT. Per-phase implementation plans (PR sequencing, file:line citations) live in `.tmp/server-impl/` as gitignored working notes that get rewritten when each phase begins; this doc is the durable spec.
 
-**Date drafted:** 2026-05-01. **Last revision:** 2026-05-09.
+**Date drafted:** 2026-05-01. **Last revision:** 2026-05-12.
 **Owners (decision-of-record):** Richard Cho.
 **Adversarial review:** codex (high reasoning), two passes; revisions integrated 2026-05-02.
 
@@ -119,20 +119,24 @@ Path B consolidated the drone wire surface and brought drone events into the app
 Wire bumps: `PROTOCOL_VERSION` 6 → 7 (1.6A additive schema), 7 → 8 (1.6E deletion).
 
 ### Phase 2 — Per-world snapshot + universe context + research-bitmap propagation ✅ landed
-13 PRs (2A–2M) shipped between PROTOCOL_VERSION 9 and 19. Reduces per-client bandwidth at resync time, decouples universe-level state propagation from the per-world resync path, and lands the universe-tier mutation lifecycle so research state propagates deterministically to partial-subscription clients.
+15 PRs (2A–2O) plus a post-merge dead-code sweep shipped between `PROTOCOL_VERSION` 9 and 21. Reduces per-client bandwidth at resync time, decouples universe-level state propagation from the per-world resync path, and lands the universe-tier mutation lifecycle so research state propagates deterministically to partial-subscription clients.
 
-- **§6.5 per-world snapshot ✅** — `WorldSnapshotBundle` ships via `ServerOutput::SendWorldSnapshot`. `Universe::apply_world_snapshot` is the REPLACE applier. Legacy `SendUniverseSnapshot` was deleted in 2L (final wire bump 18 → 19).
-- **§6.7 `UniverseContext` ✅** — `factory_core::world::UniverseContext` carries universe-level state (registries, research caps, drone-network roster, world metadata, `current_tick`, drone-apply queues, `assigned_worlds`, `active_flights_projection`). `Universe::universe_context_snapshot` is the bare extractor; `factory_server::build_universe_context_snapshot` adds the per-recipient filter. `Universe::apply_universe_context` is the REPLACE applier. **`ServerWelcome.assigned_worlds` ships empty in perpetuity** per the preferred 2B shape — `SendUniverseContext` is the sole subscription-delivery channel.
-- **§6.4 universe-tier mutation lifecycle ✅** — `UniverseOp` (server-origin only), `UniverseMutationScheduled` / `AppliedUniverseMutation`, `pending_universe_mutations` queue on `ServerSubsystem`, broadcast/apply paths. Op variants:
+- **§6.5 per-world snapshot ✅** — `WorldSnapshotBundle` ships via `ServerOutput::SendWorldSnapshot`. `Universe::apply_world_snapshot` is the REPLACE applier and returns `Result<(), ApplyWorldSnapshotError>` (2N — no longer panics on a missing world bucket). REPLACE clears `ClientServices` observations for both pre-REPLACE *and* bundle segments (2N — was a regression vs. the deleted full-resync path's `*services = ClientServices::new()`). `active_flights` evicts stale entries touching the replaced world before upsert. Legacy `SendUniverseSnapshot` deleted in 2L (wire bump 18 → 19).
+- **§6.7 `UniverseContext` ✅** — `factory_core::world::UniverseContext` carries universe-level state (registries, research caps, drone-network roster, world metadata, `current_tick`, drone-apply queues, `assigned_worlds`, `active_flights_projection`, `pending_universe_mutations`). `Universe::universe_context_snapshot` is the bare extractor; `factory_server::build_universe_context_snapshot` adds the per-recipient filter (sorted-`assigned_worlds` `binary_search` membership, no per-recipient HashSet). `Universe::apply_universe_context` is the REPLACE applier. **`ServerWelcome.assigned_worlds` ships empty in perpetuity** per the preferred 2B shape — `SendUniverseContext` is the sole subscription-delivery channel. Late-joiners and full-resync clients additionally receive every in-flight `BroadcastUniverseMutationScheduled` immediately after `SendUniverseContext` (2N — closes a window where universe ops scheduled before the connect were applied server-only).
+- **§6.4 universe-tier mutation lifecycle ✅** — `UniverseOp` (server-origin only), `UniverseMutationScheduled` / `AppliedUniverseMutation`, `pending_universe_mutations` queue on `ServerSubsystem`, broadcast/apply paths. Apply path uses a `matches!` peek to derive `should_clear_target: bool` (avoids cloning the `PackedBitmap`-carrying op on the hot path; 2N). Op variants:
   - `UniverseOp::SetResearchCap { rt, cap }` (2D) — Approach A wake decoupling: `Universe::set_research_cap` / `remove_research_cap` / `drain_research` no longer auto-wake; the wake fires from 2E's apply path.
-  - `UniverseOp::UpdateResearchBlocked { bitmap }` (2E) — server-side detection in `execute_tick_impl` schedules an op when `proposed_research_blocked_bitmap()` diverges from current. Apply runs revalidate-at-apply on the server (`!is_client_mirror`); client trusts the wire value. Both sides wake factories for 1→0 bitmap transitions.
-- **Phase 2F `cancel_at_tick`** — `Cancelled` carries `cancel_at_tick: Ticks`. Server stamps `min(current + effective_floor(), apply_at_tick - 1)` (Phase 2N revision; the Phase 2F initial shape was `current + 1`, but that left no wire-fanout budget for floors ≥ 2). Both sides drop the entry at the same simulation tick. Client drain is range-based (`..=apply_tick`) so a Cancelled queued at a past tick (post-resync replay or wire-latency race) still fires.
-- **Phase 2G/2H AwaitingResync gating** — server rejects ingress (`MutationErrorKind::AwaitingResync` etc); client `WorldMutator` / `subscribe_world` short-circuit before the wire.
-- **Phase 2J resync stream** — `SendUniverseContext` + per-world `SendWorldSnapshot` + `ResyncComplete` terminator. `ResyncComplete.kind: ResyncKind { Full, SubscribeDriven }` discriminates the two flavors (Phase 2O — was inferred positionally before). Client buffers state-mutating inputs during AwaitingResync; FIFO drain on `ResyncComplete` filters by `kind`:
-  - **Full resync**: discards every buffered input whose effective tick ≤ `at_tick` (bundles cover this state).
-  - **Subscribe-driven**: keeps buffered ticks so already-subscribed worlds advance their segment-local clocks via the normal tick pipeline. The new world's bundle defers application until `universe.current_tick` reaches `bundle.at_tick` (Phase 2O `deferred_world_bundles` registry).
-- **Subscribe-vs-full-resync discrimination** — `ClientOutput::RequestResync.world_subset: Option<Vec<WorldId>>` (None = full, Some(ws) = subscribe-driven, skips `SendUniverseContext`).
-- **`min_apply_latency` is construction-only** — `DedicatedServer::with_min_apply_latency(universe, floor)` / `ListenHost::with_min_apply_latency(floor)` / `ServerSubsystem::new_bare_with_min_apply_latency(floor)`. Tuned between sessions, immutable within a session. Variable per-session floors are out of scope; the single-slot `pending_research_bitmap_target` guard relies on schedule order = apply order, which a runtime-mutable floor would violate.
+  - `UniverseOp::UpdateResearchBlocked { bitmap }` (2E) — server-side detection in `execute_tick_impl` *after* `universe.run()` schedules an op when `proposed_research_blocked_bitmap()` diverges from current. Apply runs revalidate-at-apply on the server (`!is_client_mirror`); client trusts the wire value. Both sides wake factories for 1→0 bitmap transitions, computing the wake list *before* the bitmap replace so the new bitmap doesn't need a separate clone (2N).
+  - (`UniverseOp::Stub` placeholder used in 2C scaffolding was deleted in 2N once the two real variants provided lifecycle test surface.)
+- **Phase 2F `cancel_at_tick`** — `Cancelled` carries `cancel_at_tick: Ticks`. Server stamps `min(current + effective_floor(), apply_at_tick - 1)` (2N — the 2F initial shape was `current + 1`, which left no wire-fanout budget for floors ≥ 2). Both sides drop the entry at the same simulation tick. Client drain is range-based (`..=apply_tick`) so a Cancelled queued at a past tick (post-resync replay or wire-latency race) still fires.
+- **Phase 2G/2H AwaitingResync gating** — server rejects ingress (`MutationErrorKind::AwaitingResync` etc); client `WorldMutator` / `subscribe_world` short-circuit before the wire. `ClientWorldMut` direct-mutation methods debug_assert on `awaiting_resync` to catch embedder misuse symmetric with the player-input gate (2N).
+- **Phase 2J resync stream** — `SendUniverseContext` + per-world `SendWorldSnapshot` + `ResyncComplete` terminator. `ResyncComplete.kind: ResyncKind { Full, SubscribeDriven }` (2O, PV 20 → 21) discriminates the two flavors — replaces the positional "did UniverseContext arrive ahead?" inference. Client buffers state-mutating inputs during AwaitingResync; FIFO drain on `ResyncComplete` filters by `kind`:
+  - **Full resync**: discards *every* buffered input whose effective tick ≤ `at_tick` (2N — was previously narrower than `ReceiveTick`, which could re-insert a mutation the bundle had already excluded).
+  - **Subscribe-driven**: applies no filter — buffered Scheduled/Cancelled for old worlds are new events that must apply; dedupe-by-handle catches new-world duplicates. The new world's bundle is queued into `SimState.deferred_world_bundles` if `bundle.at_tick > universe.current_tick()` and applied via `apply_deferred_world_bundles_inner` once the cursor catches up via the normal tick pipeline (2O — subscribe-driven `ResyncComplete` no longer `set_current_tick`-jumps the cursor; buffered `ServerTick`s drive old-world segments forward naturally).
+  - Subscribe-driven bundles also ship `pending_demand_expired_applies_touching_world` (2N, PV 19 → 20) so a newly-subscribed world applies queued drone cancellations on the same tick as the server.
+- **Subscribe-vs-full-resync discrimination** — `ClientOutput::RequestResync.world_subset: Option<Vec<WorldId>>` (`None` = full, `Some(ws)` = subscribe-driven, skips `SendUniverseContext`).
+- **`min_apply_latency` is construction-only** (2O) — `DedicatedServer::with_min_apply_latency` / `ListenHost::with_min_apply_latency` / `ServerSubsystem::new_bare_with_min_apply_latency` / `empty_with_min_apply_latency`. Field is `Ticks` (was `Option<Ticks>`); constructors assert `>= 1`. Setters deleted. Rationale: variable floors within a session would invalidate the single-slot `pending_research_bitmap_target` guard (schedule order = apply order).
+- **`sync_research_blocked_bitmap` is single-player-only** (2O) — panics if called on a client-mirror `Universe`. Networked clients receive bitmap updates exclusively via `UniverseOp::UpdateResearchBlocked`; doc-warning was upgraded to runtime enforcement.
+- **Post-Phase-2 dead-code sweep** (commit `7836c3b`) — `Universe::from_snapshot_client` removed (the wire feed `ReceiveUniverseSnapshot` was deleted in 2L); `from_snapshot_with_mode` helper folded back into `from_snapshot`. Closes the first bullet of Phase 3 (§6.6) ahead of schedule. Also drops four unused `BatchExecutionMetrics` getters, two unused `custom(name)` macro rules, and `ClientView::apply_commit_cache_effects` (no callers).
 
 Exit criteria met: a partial-subscription client resyncs via `UniverseContext` + one `WorldSnapshot` per subscribed world; per-world `state_hash` matches under steady-state mutation traffic. The richer impl-notes variant — bitmap-flip events driven by unsubscribed worlds' research production — is a Phase-3 follow-up that requires production-capable segments + cap-tuning + segment broadcast wiring.
 
@@ -304,7 +308,7 @@ The user-facing aspiration ("client runs only its subscribed worlds in parallel"
 
 **What Phase 3 lands.**
 
-1. **Decommission the full-universe rehydrate path on the client.** `Universe::from_snapshot_client` is removed from the `factory-client` ingest surface (Phase 2 already deleted the wire op). Client universe is built incrementally and stays that way: empty `Universe::new_client()` → `apply_universe_context` (welcome) → `apply_world_snapshot(W)` (each subscribe). `Universe::from_snapshot` is retained for save/load and listen-host. No wire break — Phase 2 already shipped the protocol change.
+1. ~~**Decommission the full-universe rehydrate path on the client.**~~ ✅ Closed by the post-Phase-2 dead-code sweep (commit `7836c3b`). `Universe::from_snapshot_client` was removed once the wire feed `ReceiveUniverseSnapshot` was deleted in 2L; `from_snapshot_with_mode` collapsed back into `from_snapshot`. Client universe is built incrementally: empty `Universe::new_client()` → `apply_universe_context` (welcome) → `apply_world_snapshot(W)` (each subscribe). `Universe::from_snapshot` is retained for save/load and listen-host.
 
 2. **World removal API split across `Universe` and `NetworkedClient`** (codex F9). Pending queues, handle mappings, render overlays, pending constructions, and cache services live in client-side bookkeeping, not `Universe`. The cleanup is therefore two separate APIs:
    - **`Universe::remove_world_data(world_id)`** — the universe slice. Removes `worlds[world_id]` (the `World` struct + its segments), `segment_to_world` entries for those segments. **Drone networks survive** (universe-scoped; some may have stations in remaining worlds).
@@ -326,7 +330,7 @@ The user-facing aspiration ("client runs only its subscribed worlds in parallel"
 
 **Phase 3 exit criteria.**
 - Integration test above passes.
-- `factory-client` no longer references `SendUniverseSnapshot` or `from_snapshot_client`.
+- ~~`factory-client` no longer references `SendUniverseSnapshot` or `from_snapshot_client`.~~ ✅ Met by the post-Phase-2 dead-code sweep (commit `7836c3b`).
 - `cargo nextest run --features sanity-check` passes with the partial-subscription client.
 - Per-world `state_hash` matches across server and client for every subscribed world after sustained mutation traffic.
 
@@ -424,7 +428,7 @@ Listen-host shares a `Universe` between in-process client and server. The wire p
 
 For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-circuit. The mutation lifecycle runs end-to-end and both sides apply at `apply_at_tick` — even in shared-universe mode this is fine because the listen-host's "client" reads the universe through shared memory, doesn't re-apply.
 
-**Single-player apply_delay tunability.** The listen-host can configure `effective_floor()` to 0 or 1 tick (no network to mask) so research bitmap flips feel snappy. Per `set_min_apply_latency` in [`multiplayer.md`](multiplayer.md). Multi-player dedicated server uses the regular RTT-derived floor.
+**Single-player apply_delay tunability.** The listen-host can configure `effective_floor()` at construction (Phase 2O — `ListenHost::with_min_apply_latency`) so research bitmap flips feel snappy. Floor is `Ticks` (>= 1); 1 is the default and the minimum. Multi-player dedicated server constructs with the regular RTT-derived floor. See [`multiplayer.md`](multiplayer.md) §"Where does `apply_at_tick` get computed".
 
 #### Wire-ABA on universe IDs
 
@@ -489,7 +493,7 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 
 ## 9. GitHub issues to file
 
-### Landed (Phase 0 / 1 / 1.5)
+### Landed (Phase 0 / 1 / 1.5 / 1.55 / 1.6 / 2)
 - **tiered-mutation-types** (§6.0) — rename + scope-typed `AppliedMappings`, `PROTOCOL_VERSION` 1→2.
 - **cross-batch-ref-source-segment** (§6.3) — runtime same-segment / same-scope check, `SegmentMutationErrorKind::{CrossSegmentRef, CrossScopeRef}`.
 - **subscribe-protocol** (§6.1) — `SubscribeWorld` / `UnsubscribeWorld` + ack/reject family.
@@ -498,17 +502,23 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 - **drone-server-authority** (Phase 1.5) — `DroneSegmentOutputs` envelope, bundle-level replay rejection, `DemandExpired` cleanup channel. `PROTOCOL_VERSION` 4→5. Design-of-record: [`drone-subsystem.md`](drone-subsystem.md).
 - **assigned-segments-cleanup** (Phase 1.55) — drop `assigned_segments`; per-world filter throughout. `PROTOCOL_VERSION` 5→6.
 - **drone-subsystem-path-b** (Phase 1.6) — `FlightInfo` unification (owner=src), 3 tick fields, 4-event-kind processor, broadcast routing, `active_flights` render registry, extended `DemandExpired`. Five-commit migration (1.6A foundation → 1.6E wire break). `PROTOCOL_VERSION` 6→7→8.
+- **per-world-snapshot** (§6.5, Phase 2) — `WorldSnapshotBundle` + `SendWorldSnapshot` + `ResyncComplete` terminator + tick-buffering during resync; deferred-world-bundle architecture (2O) for subscribe-driven cursor lag.
+- **universe-context-channel** (§6.7, Phase 2) — `UniverseContext` welcome payload + `SendUniverseContext`. Boot-state only; not re-shipped on subscribe. Late-joiner in-flight `BroadcastUniverseMutationScheduled` replay (2N).
+- **universe-mutation-lifecycle-scaffolding** (§6.4, Phase 2) — `UniverseMutationScheduled`/`AppliedUniverseMutation` family (server-origin only; no Request/Rejected types). Server-tier scheduling/broadcast/apply.
+- **set-research-cap-op** (§6.4 / §6.7, Phase 2D) — first universe-mutation op variant; server-origin via game logic. Approach A wake decoupling.
+- **update-research-blocked-op** (§6.4 / §6.7, Phase 2E) — second variant; server-origin; soft-cap overshoot semantics; detection runs after `universe.run()`.
+- **resync-kind-discriminator** (§6.5, Phase 2O) — `ResyncKind { Full, SubscribeDriven }` on `ResyncComplete`; replaces positional inference. `PROTOCOL_VERSION` 20→21.
+- **construction-only-min-apply-latency** (§6.7, Phase 2O) — setters removed; floor baked at construction. Rationale: schedule-order = apply-order invariant for `pending_research_bitmap_target`.
+- **client-from-snapshot-client-decommission** (§6.6 first bullet, post-Phase-2 dead-code sweep) — Phase 3's first item closed early.
 
 ### Outstanding
-- **per-world-snapshot** (§6.5, Phase 2) — `WorldSnapshotBundle` + `SendWorldSnapshot` + `ResyncComplete` terminator + tick-buffering during resync.
-- **universe-context-channel** (§6.7, Phase 2) — `UniverseContext` welcome payload + `SendUniverseContext`. Boot-state only; not re-shipped on subscribe.
-- **universe-mutation-lifecycle-scaffolding** (§6.4, Phase 2) — `UniverseMutationScheduled`/`AppliedUniverseMutation` family (server-origin only; no Request/Rejected types). Server-tier scheduling/broadcast/apply.
-- **set-research-cap-op** (§6.4 / §6.7, Phase 2) — first universe-mutation op variant; server-origin via game logic.
-- **update-research-blocked-op** (§6.4 / §6.7, Phase 2) — second variant; server-origin; soft-cap overshoot semantics.
-- **client-local-universe-scope** (§6.6, Phase 3) — decommission full-universe rehydrate path; `Universe::remove_world_data` + `NetworkedClient::on_world_removed`.
+- **client-local-universe-scope, remaining** (§6.6, Phase 3) — `Universe::remove_world_data` + `NetworkedClient::on_world_removed`; world auto-removed on `WorldUnsubscribed`.
 - **universe-mutation-ops, remaining slices** (§6.4 children) — slot-limit / transport-cost / stack-size / world lifecycle / drone-network lifecycle ops. Per-slice issues in [`universe-mutation-audit.md`](universe-mutation-audit.md). Land after Phase 2's scaffolding is in.
 - **segment-id-aba-audit** (§6.3 adjacent) — are `SegmentId`s reusable inside the handle-index GC window?
 - **drone-multi-world-test-coverage** (Phase 1.5 follow-up) — four deferred regression tests; needs multi-world test harness. Listed in [`drone-subsystem.md`](drone-subsystem.md) "Outstanding test coverage".
+- **research-bitmap-cross-world-production-test** (Phase 2 follow-up) — bitmap-flip event driven by accumulator hits in an *unsubscribed* world; requires production-capable segments + cap-tuning + segment broadcast wiring.
+- **overlay-reset-on-resync** (Phase 2 follow-up) — was implicit in the deleted legacy `ReceiveUniverseSnapshot` handler; needs a fresh hook into the per-world bundle path.
+- **pending-constructions-rehydration** (Phase 2 follow-up) — restore from per-world bundle (legacy path rehydrated from full snapshot).
 - **bootstrap-grace-state** (§6.8, Phase 4 conditional).
 - **spectator-demotion** (Phase 4).
 
@@ -523,6 +533,6 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 3. **Phase 1.5** ✅ — drone server-authority. `DroneSegmentOutputs` wire envelope, `DroneNetwork::cleanup_for_removed_station` → `DemandExpired` channel, bundle-level replay rejection. `PROTOCOL_VERSION` 4→5.
 4. **Phase 1.55** ✅ — drop `assigned_segments`. Per-world filter throughout. `PROTOCOL_VERSION` 5→6.
 5. **Phase 1.6** ✅ — drone subsystem refactor (Path B). FlightInfo unification (owner=src), `[src, dst, direction, transport_mode]` schema, 3 tick fields, 4-event-kind processor, broadcast wire routing, `Universe::active_flights` render registry, extended `DemandExpired` with disposition + new_return_tick, separate `drone_apply_delay` knob. Five-commit migration. `PROTOCOL_VERSION` 6→7→8.
-6. **Phase 2** 🛠 — per-world snapshot + `UniverseContext` boot payload + universe-tier mutation lifecycle (§6.4 scaffolding) + research lifecycle (Approach A: cap-only set + public wake API + bitmap-driven wake + revalidate-at-apply, server-only origin) + cancel_at_tick on BroadcastCancelled + assigned_worlds in UniverseContext. Wire break.
-7. **Phase 3** ⏸ — per-world local sim scope. Decommission full-universe client rehydrate path; `Universe::remove_world_data` + `NetworkedClient::on_world_removed`; world auto-removed on `WorldUnsubscribed`. No wire break.
+6. **Phase 2** ✅ — per-world snapshot + `UniverseContext` boot payload + universe-tier mutation lifecycle (§6.4 scaffolding) + research lifecycle (Approach A: cap-only set + public wake API + bitmap-driven wake + revalidate-at-apply, server-only origin) + `cancel_at_tick` on `BroadcastCancelled` + `assigned_worlds` in `UniverseContext` + `ResyncKind` discriminator + deferred-world-bundle architecture + construction-only `min_apply_latency`. 15 PRs (2A–2O) plus post-Phase-2 dead-code sweep. `PROTOCOL_VERSION` 9 → 21.
+7. **Phase 3** ⏸ — per-world local sim scope. First bullet (decommission `from_snapshot_client`) was closed early by the post-Phase-2 dead-code sweep; remaining work is `Universe::remove_world_data` + `NetworkedClient::on_world_removed` (auto-fired on `WorldUnsubscribed`). No wire break.
 8. **Phase 4** — UX hardening (conditional on observed need).

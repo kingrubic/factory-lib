@@ -170,7 +170,9 @@ Additional `Running`-state transitions driven by broadcasts (all produce matchin
 | `ReceiveWorldMutationScheduled(m)` | `WorldMutationAccepted { .. }` |
 | `ReceiveWorldMutationRejected(r)` | `WorldMutationRejected { .. }` |
 | `ReceiveCancelled(m)` | `Cancelled { handle, reason }` |
-| `ReceiveUniverseSnapshot { snapshot, pending_segment_mutations, pending_world_mutations, handle_id_mappings }` | none directly; rehydrates the local universe and re-queues pending entries |
+| `ReceiveUniverseContext { context }` | none directly; REPLACE-applies universe-tier state (registries, research, drone networks, world metadata) |
+| `ReceiveWorldSnapshot { bundle }` | none directly; REPLACE-applies one world's segments + power half + pending mutations + handle mappings |
+| `ReceiveResyncComplete { at_tick, worlds, assigned_worlds, kind }` | drains buffered inputs (filter branches on `kind: ResyncKind`), reconciles `assigned_worlds`, clears `awaiting_resync` |
 
 ### End-to-end flow
 
@@ -220,9 +222,10 @@ fn pump_transport(client: &mut NetworkedClient, transport: &mut Transport) {
         for output in ack.outputs { transport.send(output); }
     }
 
-    // Inbound: ReceiveTick / ReceiveMutation*/ ReceiveUniverseSnapshot land
-    // here. `process(...)` returns events the game layer routes back to
-    // the wire (SendTickAck, …) or surfaces (SegmentMutationApplied, …).
+    // Inbound: ReceiveTick / ReceiveMutation* / ReceiveUniverseContext /
+    // ReceiveWorldSnapshot / ReceiveResyncComplete land here.
+    // `process(...)` returns events the game layer routes back to the wire
+    // (SendTickAck, …) or surfaces (SegmentMutationApplied, …).
     for input in transport.drain_inbound() {
         for output in client.process(input) {
             route_client_output(output, transport);
@@ -304,7 +307,7 @@ Cancellation is best-effort. The server silently drops the cancel if the handle 
 
 ### Checksum resync
 
-Every `CHECKSUM_INTERVAL_TICKS = 32` ticks the server broadcasts `world_checksums`. The client compares its own post-tick `state_hash`; on mismatch it emits `ClientOutput::RequestResync { at_tick, local_checksum }`. Forward that to the server (`ServerInput::ClientRequestResync`); the server responds with a fresh `UniverseSnapshot` which you deliver as `ClientInput::ReceiveUniverseSnapshot`. The client auto-rate-limits — no further resync requests fire until a snapshot arrives.
+Every `CHECKSUM_INTERVAL_TICKS = 32` ticks the server broadcasts `world_checksums`. The client compares its own post-tick `state_hash`; on mismatch it emits `ClientOutput::RequestResync { at_tick, local_checksum, world_subset: None }` (full resync). Forward that to the server (`ServerInput::ClientRequestResync`); the server responds with the Phase-2J resync stream: `SendUniverseContext` (full resync only) + one `SendWorldSnapshot` per subscribed world + a `ResyncComplete` terminator. Deliver each in order as the matching `ClientInput::ReceiveUniverseContext` / `ReceiveWorldSnapshot` / `ReceiveResyncComplete`. The client buffers state-mutating inputs (ticks, broadcasts, subscribe acks) during `AwaitingResync` and drains them on `ReceiveResyncComplete`; the drain filter branches on `kind: ResyncKind { Full, SubscribeDriven }`. The client auto-rate-limits — no further resync requests fire until `ReceiveResyncComplete` clears `awaiting_resync`.
 
 ## Mode 2 — Listen host
 
@@ -391,7 +394,7 @@ The engine wires `fixed_step` into its fixed-rate slot and `render_frame` into i
 
 ### Default apply latency
 
-`ListenHost::new()` sets a minimum apply latency of **1 tick**, so a mutation submitted in frame N takes effect at frame N+1 — the synchronous feel single-player code expects. Use `ListenHost::with_min_apply_latency(Some(n))` for tests that want to exercise deeper scheduling queues.
+`ListenHost::new()` sets a minimum apply latency of **1 tick**, so a mutation submitted in frame N takes effect at frame N+1 — the synchronous feel single-player code expects. Use `ListenHost::with_min_apply_latency(n)` for tests that want to exercise deeper scheduling queues. The floor is construction-only (Phase 2O) — `n: Ticks` (>= 1 asserted); setters were removed.
 
 ## Rendering (both modes)
 
@@ -431,7 +434,7 @@ Cache sync is automatic during `process(ReceiveTick)` / `tick()`. Queries never 
 | `SegmentMutationRejected { request_id, error }` / `WorldMutationRejected` | Request failed (ingress or apply-time validation). Unicast to the originator only. | Roll back any optimistic UI; surface `error` to the player. |
 | `Cancelled { handle, reason }` | Scheduled entry withdrawn before `apply_at_tick`. Broadcast to everyone. `reason` distinguishes `ServerRequested` / `ClientRequested` / `ApplyFailed`. | Tear down ghosts / pre-apply animations keyed by `handle`. |
 | `TickCompleted { tick }` | Local tick advanced. | Hook for per-tick audio, camera updates, cache reads. |
-| `RequestResync { at_tick, local_checksum }` (`NetworkedClient` only) | Determinism divergence detected. | Forward to the server; when the `UniverseSnapshot` arrives, deliver it as `ReceiveUniverseSnapshot`. |
+| `RequestResync { at_tick, local_checksum, world_subset }` (`NetworkedClient` only) | Determinism divergence (`world_subset: None`) or subscribe-driven (`Some(ws)`). | Forward to the server; deliver the resync stream (`SendUniverseContext` head for full + per-world `SendWorldSnapshot` + `ResyncComplete`) as `ReceiveUniverseContext` / `ReceiveWorldSnapshot` / `ReceiveResyncComplete`. |
 | `SendTickAck` / `SendSegmentMutationRequest` / `SendWorldMutationRequest` / `SendCancelScheduledMutation` / `NeedSegment` / `Ready` (`NetworkedClient` only) | Transport traffic. | Route to the wire. |
 
 There is **no client-side prediction layer**. Ghost placement, rollback on rejection, and UI animation between `SegmentMutationAccepted` and `SegmentMutationApplied` are game-engine concerns — the library supplies the events but not the rendering (see [`multiplayer.md` § Prediction as overlay, not simulation](multiplayer.md)).
@@ -509,10 +512,11 @@ the brief services-write window for sync, and the post-sync wire
 bookkeeping (id-mapping drift, applied-mutation emission, checksum
 desync, `SendTickAck`); services-write is **not** held across the long
 universe `run` or the post-sync work, so render reads are unblocked
-except for the brief sync window. `ReceiveUniverseSnapshot` holds both
-locks for the duration (allocation, brief by nature). All other
-variants are sim-only. See `client-facades.md` for the per-variant
-table.
+except for the brief sync window. The Phase-2J resync-stream variants
+(`ReceiveUniverseContext` / `ReceiveWorldSnapshot` / `ReceiveResyncComplete`)
+hold both locks for their duration (allocation + REPLACE, brief by
+nature). All other variants are sim-only. See `client-facades.md` for
+the per-variant table.
 
 ## What the library does NOT provide
 

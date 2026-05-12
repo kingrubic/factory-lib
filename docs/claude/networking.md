@@ -25,11 +25,11 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 ## Design Principles
 
 1. **Server never waits on clients** — ticks regardless of client state. A client that can't keep up asks for a resync; a client that goes silent gets disconnected by the liveness timeout.
-2. **Min-apply-latency floor absorbs latency** — server-wide `set_min_apply_latency(Option<Ticks>)`. Floor applies uniformly to both wire families; upper layers that want per-mutation variable delays (construction drones, timed events) inject via the server-origin primitive `schedule_server_mutation` with their own delay.
+2. **Min-apply-latency floor absorbs latency** — construction-only `with_min_apply_latency(floor)` (Phase 2O; setters were removed). Floor applies uniformly to all three wire families; upper layers that want per-mutation variable delays (construction drones, timed events) inject via the server-origin primitive `schedule_server_mutation` with their own delay.
 3. **Drone flights mask inter-segment latency** — flights take many ticks, arrival is deterministic. Drones are the only cross-segment traffic the server has to stream each tick.
 4. **Unified broadcast** — server broadcasts `SegmentMutationScheduled` to all clients with an `origin: Client(ClientId) | Server` tag. Originator matches by `request_id` and treats it as its own ack; other clients queue the entry by `handle` for deterministic apply at `apply_at_tick`. Server-origin entries have no `request_id` to ack.
 5. **Deterministic local simulation** — clients simulate their assigned segments locally. The per-tick stream carries drone arrivals, mutation broadcasts, and the periodic checksum — not per-entity state deltas.
-6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with a fresh `UniverseSnapshot`.
+6. **Client-initiated resync** — the server never speculates about drift-based snapshot delivery. Clients notice a checksum mismatch against the server's broadcast, emit `RequestResync`, and the server responds with the Phase-2J resync stream (`SendUniverseContext` head for full resync + per-world `SendWorldSnapshot` + `ResyncComplete` terminator).
 7. **Liveness is a single hard timeout** (`LIVENESS_TIMEOUT_TICKS`, defined in `factory-protocol`, currently 480 ticks = 15s @ 32 TPS). Healthy and AwaitingResync clients share the same drift check; snapshot delivery resets `acked_tick = current` so the resyncing client gets a fresh window.
 
 ## Protocol Messages (`factory-protocol`)
@@ -52,7 +52,7 @@ This is the classical lockstep/RTS model: both sides compute the same sequence o
 | `ServerWelcome` | Assigns segments and initial tick. Phase 2B: `assigned_worlds` ships empty in perpetuity — `SendUniverseContext` is the sole subscription-delivery channel. |
 | `SendUniverseContext` | Phase 2B/2J: universe-tier boot/replace payload (`UniverseContext`). Emitted once at welcome and once at the head of every full-resync stream. Carries the per-recipient `assigned_worlds` + `active_flights_projection`. |
 | `SendWorldSnapshot` | Phase 2J: per-world snapshot bundle (`WorldSnapshotBundle`) — segments + power half + pending mutations + handle mappings. One per subscribed world in a resync stream. |
-| `ResyncComplete` | Phase 2J: resync stream terminator. Carries `at_tick`, `worlds`, and `assigned_worlds` (authoritative subscription set). Clients drain their buffered inputs and clear `awaiting_resync` on receipt. |
+| `ResyncComplete` | Phase 2J: resync stream terminator. Carries `at_tick`, `worlds`, `assigned_worlds` (authoritative subscription set), and (Phase 2O) `kind: ResyncKind { Full, SubscribeDriven }` discriminating the two flavors. Clients drain their buffered inputs (filter branches on `kind`) and clear `awaiting_resync` on receipt. |
 | `ServerTick` | Per-tick sync: `drone_outputs` (post-Phase-1.6: `flights: Vec<FlightInfo>` broadcast-per-flight to clients whose `assigned_worlds` contains either endpoint world, plus `demand_expirations: Vec<DemandExpired>` broadcast-per-flight via both endpoint worlds — see [`drone-subsystem.md`](drone-subsystem.md) "Phase 1.6 (Path B)"; replay rejection runs at the bundle level via `ServerTick.tick`), `segment_mutations_applied`, `segment_mutations_scheduled`, power-topology mirrors, and `world_checksums: Vec<(WorldId, u64)>` (populated every `CHECKSUM_INTERVAL_TICKS` ticks, empty otherwise). Cancels are NOT bundled into the per-tick envelope — they ride on the standalone `Cancelled` broadcast (one wire path, no risk of producer/consumer drift). |
 | `SegmentMutationScheduled` | Broadcast: mutation accepted (or server-origin-injected), apply at `apply_at_tick`. Carries `handle: ScheduledMutationHandle` (unique across all three wire families: segment + power-topology + universe) and `origin: ScheduledMutationOrigin::{Client(ClientId), Server}`. |
 | `WorldMutationScheduled` | World-scoped sibling of `SegmentMutationScheduled`. Same `handle` + `origin` fields. |
@@ -118,7 +118,7 @@ Recovery flows ship a **stream** rather than a one-shot snapshot:
 
 1. **`SendUniverseContext`** (full resync only — `world_subset.is_none()`). Universe-tier boot/replace payload (`factory_core::world::UniverseContext`): registries, research caps, drone networks, world metadata, `assigned_worlds`, and an active-flights projection filtered to the recipient's subscribed worlds.
 2. **`SendWorldSnapshot`** — one per world in the resync set (or per-subscribed-world for full resync; just the subset for subscribe-driven). Carries `WorldSnapshotBundle { world_id, world: WorldSnapshot, segments, at_tick, pending_segment_mutations, pending_world_mutations, handle_id_mappings, active_flights_touching_world }`.
-3. **`ResyncComplete`** — terminator. Carries `at_tick: Ticks` (server's `current_tick` at snapshot time), `worlds: Vec<WorldId>` (the resync set), and `assigned_worlds: Vec<WorldId>` (authoritative subscription set per codex C9).
+3. **`ResyncComplete`** — terminator. Carries `at_tick: Ticks` (server's `current_tick` at snapshot time), `worlds: Vec<WorldId>` (the resync set), `assigned_worlds: Vec<WorldId>` (authoritative subscription set per codex C9), and `kind: ResyncKind { Full, SubscribeDriven }` (Phase 2O — drives the drain-filter branch on the client).
 
 The resync stream is shipped in response to `ClientRequestResync`. **`ClientHello` does NOT trigger a resync stream** — universe-tier state lands via `SendUniverseContext` emitted by `handle_client_connected_impl`, and per-world bundles arrive on-demand via subscribe-driven resync (when the client emits `RequestResync { world_subset: Some(vec![ack.world_id]), ... }` from the auto-resync path inside `handle_world_subscribed_inner`).
 
@@ -126,7 +126,9 @@ The resync stream is shipped in response to `ClientRequestResync`. **`ClientHell
 
 **Full resync** (`world_subset: None`): server emits `SendUniverseContext` head + one `SendWorldSnapshot` per assigned world + `ResyncComplete`.
 
-**Client buffering during the resync window** (Phase 2J): while `awaiting_resync == true`, the client buffers every state-mutating `ClientInput` (ticks, mutation broadcasts, subscribe acks) into `SimState.buffered_inputs`. `ReceiveResyncComplete` drains the buffer in FIFO order; pre-snapshot `ServerTick`s (`tick <= at_tick`) are discarded.
+**Client buffering during the resync window** (Phase 2J): while `awaiting_resync == true`, the client buffers every state-mutating `ClientInput` (ticks, mutation broadcasts, subscribe acks) into `SimState.buffered_inputs`. `ReceiveResyncComplete` drains the buffer in FIFO order with a filter that branches on `ResyncKind` (Phase 2O):
+- **Full**: discards *every* buffered timed input whose effective tick ≤ `at_tick` (2N — the bundle's REPLACE semantics cover this state, so re-applying would duplicate). Subscribe-driven late-comers that race in are still kept by tick.
+- **SubscribeDriven**: applies no filter — buffered Scheduled/Cancelled for *already*-subscribed worlds are new events that must apply against the running sim; dedupe-by-handle catches duplicates targeting the newly-subscribed world. The new world's bundle is queued into `SimState.deferred_world_bundles` if `bundle.at_tick > universe.current_tick()` and applied via `apply_deferred_world_bundles_inner` once the cursor catches up via the normal tick pipeline (2O — `ResyncComplete` no longer `set_current_tick`-jumps the cursor on subscribe-driven; buffered `ServerTick`s drive old-world segments forward naturally).
 
 **`is_client_mirror` mode** on the client universe (set by `Universe::new_client`) gates the drone scheduler off, so the client's `Universe::run` is a no-op for drone state — the per-tick `FlightInfo` / `DemandExpired` broadcast is the only source of drone updates.
 
@@ -150,8 +152,8 @@ Synchronous state machine. `DedicatedServer { host: SimHost, server: ServerSubsy
 - `DedicatedServer::new(universe)` / `empty()` — standard authoritative server
 - `ServerSubsystem::new_bare()` — bare sidecar for `ListenHost` to drive against an externally-owned `Universe`
 
-**Config:**
-- `DedicatedServer::set_min_apply_latency(floor)` / `ServerSubsystem::set_min_apply_latency(floor)` — server-wide apply-latency floor (default: `None` → auto, today meaning 1 tick; future RTT-observed). Applies uniformly to both wire families.
+**Config (construction-only, Phase 2O):**
+- `DedicatedServer::with_min_apply_latency(universe, floor)` / `ListenHost::with_min_apply_latency(floor)` / `ServerSubsystem::new_bare_with_min_apply_latency(floor)` / `empty_with_min_apply_latency(floor)`. Floor is `Ticks` (constructors assert `>= 1`); applies uniformly to all three wire families (segment / world / universe). Setters were removed because a runtime-mutable floor would invalidate the single-slot `pending_research_bitmap_target` guard (schedule order = apply order).
 
 **Server-origin scheduling:**
 - `DedicatedServer::schedule_server_mutation(world_id, segment, ops, delay)` → `Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError>` — inject a scheduled mutation with caller-chosen delay (clamped up against the floor). Upper-layer game rules (construction drones, NPC actions, timed events) use this instead of routing through a synthetic client. Returns a handle the caller can later pass to `cancel_scheduled`.
@@ -224,14 +226,14 @@ Upper layer                Server                          All Clients
 Two orthogonal concerns share the `ClientSyncState` enum for API shape, but are independent fields internally on `ClientState`:
 
 - **`acked_tick: Ticks`** — monotonic liveness counter. The last tick the client has acknowledged. Any `ClientTickAck` advances it.
-- **`awaiting_resync: bool`** (modelled as `ClientSyncState::AwaitingResync`) — transient recovery flag set when the server has shipped a snapshot in response to a `ClientRequestResync`. Cleared on the next ack post-snapshot.
+- **`awaiting_resync: bool`** (modelled as `ClientSyncState::AwaitingResync`) — transient recovery flag set when the client emits `RequestResync`. Cleared by `ReceiveResyncComplete` (Phase 2J) after the resync stream's bundles have been applied and the buffered-inputs queue drained.
 
 The state enum has exactly two variants:
 
 | State | Condition | Action |
 |-------|-----------|--------|
 | `Healthy` | No resync in flight | Normal operation. Disconnect if `current - acked_tick > LIVENESS_TIMEOUT_TICKS`. |
-| `AwaitingResync` | Server shipped a snapshot in response to `ClientRequestResync` | Wait for any ack → `Healthy`. Disconnect under the same `LIVENESS_TIMEOUT_TICKS` drift formula — snapshot send reset `acked_tick = current`, so the grace window restarts at snapshot time. |
+| `AwaitingResync` | Client emitted `RequestResync`; server is shipping the Phase-2J resync stream | `ReceiveResyncComplete` clears the flag → `Healthy`. Disconnect under the same `LIVENESS_TIMEOUT_TICKS` drift formula — stream emission resets `acked_tick = current`, so the grace window restarts at snapshot time. |
 
 The server does not speculate about when a client needs resync. The client knows better — only the client has the actual local state to hash — and signals via `ClientRequestResync`.
 
@@ -393,7 +395,7 @@ pub enum LocalClientEvent {
 
 Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved `LISTEN_HOST_LOCAL_CLIENT` handle. The returned events are the translation of server outputs addressed to the local client.
 
-`ClientInput` is **deliberately NOT reused** at the listen-host boundary. Its variants (`ReceiveTick`, `ReceiveWelcome`, `ReceiveSegmentMutationScheduled`, `ReceiveUniverseSnapshot`, `LoadSegment`, `Disconnected`) all model "the server sent me something" — meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the universe.
+`ClientInput` is **deliberately NOT reused** at the listen-host boundary. Its variants (`ReceiveTick`, `ReceiveWelcome`, `ReceiveSegmentMutationScheduled`, `ReceiveUniverseContext`, `ReceiveWorldSnapshot`, `ReceiveResyncComplete`, …) all model "the server sent me something" — meaningless in a single-process loopback where the server's output feeds directly back in. Routing `ClientInput::ReceiveTick` through listen-host would double-tick the universe.
 
 ### `ListenHost::tick` sequence
 
@@ -405,7 +407,7 @@ Each `LocalClientRequest` variant maps 1:1 to a `ServerInput` under the reserved
 
 The in-process local client is registered under `factory_server::LISTEN_HOST_LOCAL_CLIENT = ClientHandle(u64::MAX)` — a reserved constant far from sequential test handles. `ListenHost::add_segment` / `insert_segment` mirror new segments onto the local client's assigned-segment list so gameplay `SegmentMutationRequest`s pass the server's ownership check without any explicit `AssignClient` plumbing.
 
-Since listen-host shares memory between the server path and the client sidecar, checksum comparison always matches and `RequestResync` is only exercised by tests. The resync code path still flows through the loopback for parity with networked mode — the shipped `UniverseSnapshot` from the server is swallowed by the translator because applying it against identical memory would be a no-op.
+Since listen-host shares memory between the server path and the client sidecar, checksum comparison always matches and `RequestResync` is only exercised by tests. The resync code path still flows through the loopback for parity with networked mode — the Phase-2J resync stream (`SendUniverseContext` / `SendWorldSnapshot` / `ResyncComplete`) emitted by the server is short-circuited at the translator for `LISTEN_HOST_LOCAL_CLIENT` because applying REPLACE against identical shared memory would be a no-op (and destructive in the universe-context case).
 
 ### Setup-time vs gameplay mutations
 

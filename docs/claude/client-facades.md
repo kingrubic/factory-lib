@@ -136,8 +136,9 @@ held by `tick_sim` / `sync_render_caches`, so the borrow checker statically
 prevents rendering from racing with sim advance or cache sync.
 
 `ClientView` is now used only by single-segment cache-sync paths
-(`commit_segment_batch`, `apply_commit_cache_effects`).
-The full three-phase tick path bypasses it.
+(`commit_segment_batch`; same-frame cache sync flows through the free
+`apply_commit_cache_effects_impl` in `mutation_pump`). The full
+three-phase tick path bypasses it.
 
 ## When to use which
 
@@ -191,12 +192,17 @@ per-variant lock cadence:
   `WorldMutationApplied` emission, checksum desync, `SendTickAck`). The
   long universe `run` and the post-sync work do **not** hold
   services-write — render reads block only for the brief sync window.
-- `ReceiveUniverseSnapshot`: both locks held for the duration. It's
-  allocation, not simulation, so the window is brief by nature.
+- Phase-2J resync-stream variants (`ReceiveUniverseContext`,
+  `ReceiveWorldSnapshot`, `ReceiveResyncComplete`): both locks held for
+  the duration. The first two are allocation + REPLACE; the third
+  drains buffered inputs (and may recursively `process` each one under
+  the same lock acquisition). All brief by nature.
 - All other variants (`ReceiveWelcome`, `LoadSegment`,
   `ReceiveSegmentMutationScheduled` / `Rejected` / `Cancelled`,
-  `ReceiveWorldMutationScheduled` / `Rejected`, `Disconnected`):
-  sim mutex only.
+  `ReceiveWorldMutationScheduled` / `Rejected`,
+  `ReceiveUniverseMutationScheduled` / `Applied`,
+  `ReceiveWorldSubscribed` / `WorldUnsubscribed` / `SubscribeRejected`,
+  `Disconnected`): sim mutex only.
 
 Setup-time mutations stay on the bare type — build a `NetworkedClient` /
 `ListenHost`, configure it, then `ConcurrentX::from_inner(bare)` to wrap.

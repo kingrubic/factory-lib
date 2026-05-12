@@ -10,7 +10,7 @@ This is **not** classical lockstep (the kind where the server pauses each tick u
 - Every **client** holds a local copy of its assigned `World`(s) and ticks them forward independently using the same deterministic simulation.
 - All gameplay changes flow through **mutations**: clients submit `SegmentMutationRequest`, the server validates and assigns an `apply_at_tick` strictly in the future, and broadcasts `SegmentMutationScheduled` so every peer applies the same mutation at the same agreed tick.
 - Per-tick traffic the server streams is the payload a client cannot derive locally: cross-segment drone arrivals, mutation broadcasts, and periodic `world_checksums: Vec<(WorldId, u64)>` for desync detection (every `CHECKSUM_INTERVAL_TICKS`).
-- A client whose state diverges from the broadcast checksum emits `RequestResync` and the server ships a fresh `UniverseSnapshot`. A client that goes silent gets dropped by the liveness timeout.
+- A client whose state diverges from the broadcast checksum emits `RequestResync` and the server ships the Phase-2J resync stream (`SendUniverseContext` head for full resync + per-world `SendWorldSnapshot` + `ResyncComplete` terminator). A client that goes silent gets dropped by the liveness timeout.
 
 This is closer to "deterministic state replication with input ordering by an authoritative server" than to true lockstep. The factory simulation's determinism is a hard prerequisite (every peer must produce bit-identical state from the same input stream), but the server is *not* gated on client acks — it ticks at its own clock and clients are responsible for keeping up.
 
@@ -44,12 +44,12 @@ The "constructing" animation is the player-visible artifact of the latency windo
 
 The server owns `apply_at_tick` computation. Two surfaces:
 
-- **Client-origin mutations** (player submits `SegmentMutationRequest` / `WorldMutationRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value configured via `ServerSubsystem::set_min_apply_latency(Option<Ticks>)` — `None` = auto (today: 1 tick; future: RTT-observed once that machinery lands), `Some(n)` = test/tuning override. The floor applies uniformly to both wire families.
+- **Client-origin mutations** (player submits `SegmentMutationRequest` / `WorldMutationRequest`): server schedules at `current_tick + effective_floor()`. The floor is a single tick value baked at construction via `DedicatedServer::with_min_apply_latency` / `ListenHost::with_min_apply_latency` / `ServerSubsystem::new_bare_with_min_apply_latency` (Phase 2O — setters were removed; default is 1 tick). Floor is `Ticks` (>= 1 asserted); applies uniformly to all three wire families (segment / world / universe). Future RTT-observed derivation will replace the default once that machinery lands; the construction parameter stays compatible (override still wins).
 - **Server-origin mutations** (upper-layer game rules inject via `ServerSubsystem::schedule_server_mutation` / `schedule_server_power_topology`): caller passes a relative `delay: Ticks`; server schedules at `current_tick + max(delay, effective_floor())`. Below-floor delays are silently clamped up (network-propagation invariant applies even to server-origin, since `SegmentMutationScheduled` still broadcasts to all clients).
 
 Game-specific delay logic — construction-drone travel time, build progress, timed reservations — lives in the upper layer. The upper layer owns the state it needs (drone positions, player inventory, recipe state), computes the target tick, and invokes `schedule_server_mutation` with the resulting delay. Factory-lib never inspects mutation content to decide scheduling.
 
-RTT-observed floor computation is deferred — greenfield work with no existing signal in the client tick-ack path. When it lands it will derive from `max_rtt_in_ticks` across healthy clients and replace the static default; the `set_min_apply_latency` API stays compatible (override still wins).
+RTT-observed floor computation is deferred — greenfield work with no existing signal in the client tick-ack path. When it lands it will derive from `max_rtt_in_ticks` across healthy clients and replace the static default; since the floor is now construction-only (Phase 2O), the derivation would need a per-session-startup `effective_floor` parameter rather than a runtime setter. Rationale for the immutable shape: a runtime-mutable floor would invalidate the single-slot `pending_research_bitmap_target` guard (schedule order = apply order).
 
 ### Design rule: every mutating wire event declares `apply_at_tick`
 
@@ -167,7 +167,7 @@ An incremental cached hash with per-subsystem dirty tracking (the follow-up trac
 ## Open questions
 
 1. **Factory tickrate**: 16 TPS or 8 TPS? Pick before first multiplayer playtest.
-2. **RTT-observed floor** (folds into the existing `min_apply_latency` knob): land when a consumer needs it. Today `set_min_apply_latency(None)` means a 1-tick default; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work. Not blocking initial multiplayer.
+2. **RTT-observed floor** (folds into the existing `min_apply_latency` knob): land when a consumer needs it. Today the floor is construction-only (Phase 2O) and defaults to 1 tick; auto-derivation from `max_rtt_in_ticks` across healthy clients is deferred greenfield work — it will need a session-bootstrap measurement window since the floor is immutable after construction. Not blocking initial multiplayer.
 3. **Liveness timeout tuning**: current `LIVENESS_TIMEOUT_TICKS = 480` (15s @ 32 TPS) is a placeholder. Calibrate against measured residential RTT distributions before first playtest. Single timeout covers both Healthy and AwaitingResync drift (snapshot delivery resets `acked_tick` so the resync grace window flows through the same check).
 4. **Spectator demotion as a softer fallback before disconnect**: nice-to-have hardening pass.
 5. **Combat subsystem architecture**: not yet designed. Probably a sibling crate (`factory-combat`?) that owns its own state, ticks at 64 Hz, and uses the same `SegmentMutationRequest` channel to deliver settlement events into the factory `World`.
