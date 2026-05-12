@@ -1309,7 +1309,12 @@ impl NetworkedClient {
     }
 
     fn handle_universe_context(&mut self, context: UniverseContext) -> Vec<ClientOutput> {
-        handle_universe_context_inner(self.host.universe_mut(), &mut self.sim_state, context)
+        handle_universe_context_inner(
+            self.host.universe_mut(),
+            &mut self.sim_state,
+            &mut self.services,
+            context,
+        )
     }
 
     /// Submits a world-subscribe request to the server. Allocates a
@@ -2238,10 +2243,21 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for seg_id in &post_replace_segments {
         services.remove_segment(*seg_id);
     }
-    // TODO(Phase 3): rebuild overlay + pending_constructions from
-    // bundle.pending_segment_mutations the way the deleted
-    // `handle_world_snapshot_inner` did for full resync. Tracking
-    // separately as a Phase-3 follow-up so this fix stays scoped.
+
+    // Phase 3B: drop overlay + pending-construction entries whose
+    // target segment lives in this world. The REPLACE invalidates
+    // every prediction we made against the pre-snapshot state of W;
+    // entries for other still-live worlds stay intact. Combine
+    // pre/post sets so we cover both "old segment got wiped" and
+    // "new bundle reuses the same SegmentId" cases.
+    let affected_segments: std::collections::BTreeSet<SegmentId> = pre_replace_segments
+        .iter()
+        .copied()
+        .chain(post_replace_segments.iter().copied())
+        .collect();
+    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    overlay.drop_for_segments(&affected_segments);
+    pending_constructions.drop_for_segments(&affected_segments);
 
     // Apply the universe-side slice. The world bucket is minted
     // either by `apply_universe_context` (full resync) or by
@@ -2334,6 +2350,7 @@ pub fn apply_deferred_world_bundles_inner(
 pub fn handle_universe_context_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
     mut context: UniverseContext,
 ) -> Vec<ClientOutput> {
     // Move `assigned_worlds` out before `apply_universe_context`
@@ -2343,6 +2360,19 @@ pub fn handle_universe_context_inner(
     universe.apply_universe_context(context);
     sim_state.assigned_worlds = assigned;
     sim_state.last_drone_apply_tick = last_drone_apply_tick;
+    // Phase 3B: wholesale-clear overlay + pending constructions on a
+    // full-resync context apply. The applier rebuilt the universe's
+    // world set from scratch; every in-flight prediction was made
+    // against the pre-apply state and is now stale. Per-world bundle
+    // applies that follow re-establish each subscribed world's data,
+    // but entries for worlds that were dropped from `assigned_worlds`
+    // (or whose segments don't appear in any incoming bundle) would
+    // otherwise persist as dangling references. Matches the legacy
+    // `ReceiveUniverseSnapshot` semantics (pre-Phase-2L) which did a
+    // wholesale `ClientServices::new()` reset.
+    let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
+    overlay.clear();
+    pending_constructions.clear();
     info!(
         "Applied UniverseContext (tick={}, assigned_worlds={})",
         universe.current_tick(),

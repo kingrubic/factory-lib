@@ -51,12 +51,12 @@
 //! client; server and remote clients see no overlay. The lockstep
 //! `state_hash` cross-check still must pass with overlay active.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use factory_core::logistics::{MultiStack, ObservedStorageState, SlotLimitConfigRegistry, Stack};
 use factory_core::production::FactoryBufferPort;
 use factory_protocol::ScheduledMutationHandle;
-use factory_types::{FactoryId, StationId, StationSlotId, StorageId};
+use factory_types::{FactoryId, SegmentId, StationId, StationSlotId, StorageId};
 
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 
@@ -196,9 +196,14 @@ pub enum PendingOpInputs {
 /// - `op_inputs` is the resolved input parameters used at submit
 ///   time, retained so later predictions on the same domain can
 ///   replay this op deterministically against a temp Storage.
+/// - `segment_id` is the target segment of the submitted op. Carried
+///   so per-world cleanup paths (per-world snapshot REPLACE,
+///   `NetworkedClient::on_world_removed`) can drop the right entries
+///   via [`OverlayService::drop_for_segments`].
 #[derive(Debug, Clone)]
 pub struct PendingOp {
     pub key: RequestKey,
+    pub segment_id: SegmentId,
     pub domain: DomainKey,
     pub predicted: OpPrediction,
     pub op_inputs: PendingOpInputs,
@@ -391,6 +396,27 @@ impl OverlayService {
         self.pending.clear();
         self.per_domain.clear();
         self.request_to_handle.clear();
+    }
+
+    /// Drops every in-flight entry whose `segment_id` is in `segments`.
+    /// Used by per-world resync paths (per-world snapshot REPLACE,
+    /// world removal) to invalidate just the affected world's
+    /// predictions without disturbing entries for other still-live
+    /// worlds. Returns the dropped entries in submission order so
+    /// callers can emit per-entry cancellation events if needed.
+    pub fn drop_for_segments(&mut self, segments: &BTreeSet<SegmentId>) -> Vec<PendingOp> {
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<RequestKey> = self
+            .pending
+            .iter()
+            .filter(|(_, op)| segments.contains(&op.segment_id))
+            .map(|(k, _)| *k)
+            .collect();
+        keys.into_iter()
+            .filter_map(|k| self.drop_entry(k))
+            .collect()
     }
 }
 
@@ -724,4 +750,55 @@ pub fn predict_station_slot_remove_items(
 ) -> u16 {
     let count = replayed_station_slot_count(cached_count, priors);
     quantity.min(count)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_core::logistics::Stack;
+    use factory_core::production::FactoryBufferPort;
+
+    fn entry(request_id: u64, op_index: u32, segment_id: SegmentId) -> PendingOp {
+        let factory = FactoryId(0);
+        let port = FactoryBufferPort::Output(0);
+        PendingOp {
+            key: RequestKey {
+                request_id,
+                op_index,
+            },
+            segment_id,
+            domain: DomainKey::FactoryItemBuffer(factory, port),
+            predicted: OpPrediction::FactoryBufferPush(0),
+            op_inputs: PendingOpInputs::FactoryBufferPush {
+                factory_id: factory,
+                port,
+                stack: Stack::new(0, 0),
+            },
+        }
+    }
+
+    #[test]
+    fn drop_for_segments_removes_only_matching_segments() {
+        let seg_a = SegmentId::new(0, 0);
+        let seg_b = SegmentId::new(1, 0);
+        let mut overlay = OverlayService::with_capacity(16);
+        overlay.push(entry(0, 0, seg_a));
+        overlay.push(entry(1, 0, seg_b));
+        overlay.push(entry(2, 0, seg_a));
+
+        let affected: BTreeSet<SegmentId> = [seg_a].into_iter().collect();
+        let dropped = overlay.drop_for_segments(&affected);
+
+        assert_eq!(dropped.len(), 2, "two seg_a entries match");
+        assert_eq!(overlay.pending_count(), 1, "seg_b entry survives");
+    }
+
+    #[test]
+    fn drop_for_segments_empty_set_is_noop() {
+        let mut overlay = OverlayService::with_capacity(16);
+        overlay.push(entry(0, 0, SegmentId::new(0, 0)));
+        let dropped = overlay.drop_for_segments(&BTreeSet::new());
+        assert!(dropped.is_empty());
+        assert_eq!(overlay.pending_count(), 1);
+    }
 }

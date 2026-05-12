@@ -312,6 +312,39 @@ impl PendingConstructions {
         }
         self.entries.clear();
     }
+
+    /// Drop every entry whose `segment_id` is in `segments`. Used by
+    /// per-world resync paths (per-world snapshot REPLACE, world
+    /// removal) to invalidate just the affected world's pending
+    /// constructions without disturbing entries for other still-live
+    /// worlds. Returns the dropped entries in submission order.
+    pub fn drop_for_segments(
+        &mut self,
+        segments: &std::collections::BTreeSet<SegmentId>,
+    ) -> Vec<PendingConstruction> {
+        if segments.is_empty() {
+            return Vec::new();
+        }
+        let keys: Vec<RequestKey> = self
+            .entries
+            .iter()
+            .filter(|(_, e)| segments.contains(&e.segment_id))
+            .map(|(k, _)| *k)
+            .collect();
+        let mut dropped = Vec::with_capacity(keys.len());
+        for k in keys {
+            if let Some(entry) = self.entries.remove(&k) {
+                dropped.push(entry);
+            }
+        }
+        if !dropped.is_empty() {
+            tracing::trace!(
+                count = dropped.len(),
+                "PendingConstructions::drop_for_segments",
+            );
+        }
+        dropped
+    }
 }
 
 #[cfg(test)]
@@ -327,9 +360,17 @@ mod tests {
     }
 
     fn entry(request_id: u64, op_index: u32) -> PendingConstruction {
+        entry_for_segment(request_id, op_index, SegmentId::new(0, 0))
+    }
+
+    fn entry_for_segment(
+        request_id: u64,
+        op_index: u32,
+        segment_id: SegmentId,
+    ) -> PendingConstruction {
         PendingConstruction {
             key: key(request_id, op_index),
-            segment_id: SegmentId::new(0, 0),
+            segment_id,
             spec: ConstructionSpec::Storage(StorageSpec::new(100, SlotLimitConfigId::NONE)),
             handle: None,
         }
@@ -381,6 +422,33 @@ mod tests {
         assert_eq!(dropped.len(), 1);
         assert_eq!(reg.len(), 1);
         assert!(reg.get(key(1, 0)).is_some());
+    }
+
+    #[test]
+    fn drop_for_segments_removes_only_matching_segments() {
+        let seg_a = SegmentId::new(0, 0);
+        let seg_b = SegmentId::new(1, 0);
+        let seg_c = SegmentId::new(2, 0);
+        let mut reg = PendingConstructions::new();
+        reg.push(entry_for_segment(0, 0, seg_a));
+        reg.push(entry_for_segment(0, 1, seg_b));
+        reg.push(entry_for_segment(1, 0, seg_c));
+
+        let affected: std::collections::BTreeSet<SegmentId> = [seg_a, seg_b].into_iter().collect();
+        let dropped = reg.drop_for_segments(&affected);
+
+        assert_eq!(dropped.len(), 2, "two entries match seg_a/seg_b");
+        assert_eq!(reg.len(), 1, "seg_c entry survives");
+        assert!(reg.get(key(1, 0)).is_some());
+    }
+
+    #[test]
+    fn drop_for_segments_empty_set_is_noop() {
+        let mut reg = PendingConstructions::new();
+        reg.push(entry(0, 0));
+        let dropped = reg.drop_for_segments(&std::collections::BTreeSet::new());
+        assert!(dropped.is_empty());
+        assert_eq!(reg.len(), 1);
     }
 
     #[test]

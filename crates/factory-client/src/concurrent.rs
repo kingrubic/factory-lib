@@ -222,15 +222,20 @@ impl ConcurrentNetworkedClient {
                 handle_welcome_inner(host.universe_mut(), sim_state, assigned_worlds)
             }
             ClientInput::ReceiveUniverseContext { context } => {
-                // Phase 2B: sim mutex only — universe-context apply is a
-                // bulk field-replace, the same kind of brief allocation-
-                // dominated work as ReceiveWorldSnapshot, but it
-                // touches universe-tier state alone (no services-side
-                // caches yet to invalidate). Acquiring services-write
-                // would unnecessarily block render reads.
+                // Phase 3B: takes the services write lock to wholesale-
+                // clear overlay + pending constructions, which would
+                // otherwise hold dangling predictions against the
+                // pre-apply universe. Phase 2B had this on the sim
+                // mutex alone — that gap is exactly what 3B closes.
                 let mut sim = self.sim.lock();
                 let SimSlot { host, sim_state } = &mut *sim;
-                handle_universe_context_inner(host.universe_mut(), sim_state, *context)
+                let mut services = self.services.write();
+                handle_universe_context_inner(
+                    host.universe_mut(),
+                    sim_state,
+                    &mut services,
+                    *context,
+                )
             }
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 // Lock order: sim before services. Overlay lives on

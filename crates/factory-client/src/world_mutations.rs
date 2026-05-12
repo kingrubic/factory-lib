@@ -452,6 +452,7 @@ impl<'a> WorldMutator<'a> {
                         request_id,
                         op_index: op_index as u32,
                     },
+                    segment_id: segment,
                     domain,
                     predicted,
                     op_inputs,

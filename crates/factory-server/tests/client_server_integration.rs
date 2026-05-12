@@ -3129,14 +3129,54 @@ mod overlay_pr3 {
         );
     }
 
-    // Phase 2L removed the `snapshot_resync_clears_overlay` test.
-    // The legacy `ReceiveUniverseSnapshot` handler wholesale reset
-    // `ClientServices` (which cleared the overlay); the new
-    // resync path (`handle_world_snapshot_bundle_inner` +
-    // `handle_resync_complete`) is more surgical and does not
-    // currently clear overlay predictions. Tracking restoration of
-    // the overlay-reset-on-resync property as a Phase-3 follow-up
-    // if stale-prediction artifacts surface during gameplay.
+    /// Phase 3B: a full resync stream (`SendUniverseContext` +
+    /// `SendWorldSnapshot` + `ResyncComplete`) clears in-flight
+    /// overlay predictions. Restores the property that the Phase 2L
+    /// `ReceiveUniverseSnapshot` deletion took away; the new
+    /// mechanism is `handle_universe_context_inner` (wholesale
+    /// clear) + `apply_world_snapshot_bundle_immediate_inner`
+    /// (segment-scoped clear). Either of those paths runs in this
+    /// test — the universe-context handler clears first, so the
+    /// per-world clear is a redundant safety net here.
+    #[test]
+    fn full_resync_clears_overlay() {
+        let mut h = build_seeded_harness(1, 50);
+        observe_chest(&mut h, 0);
+
+        let _ = submit_predicted_pull(&mut h, 0, 2, 10);
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            1,
+            "submit should register one overlay entry before resync",
+        );
+
+        // Run a few ticks so the server has a non-zero current_tick;
+        // the resync stream snapshots at the current tick.
+        for _ in 0..3 {
+            let outs = h.server.force_tick();
+            let _ = h.dispatch_server_outputs(&outs);
+        }
+
+        let handle = h.clients[0].0;
+        let resync_outputs = h.server.process(ServerInput::ClientRequestResync {
+            client: handle,
+            at_tick: h.server.current_tick(),
+            local_checksum: Some(0xDEADBEEF),
+            world_subset: None,
+        });
+        // Dispatch the resync stream to the client. The harness
+        // applies SendUniverseContext (which wholesale-clears the
+        // overlay) + SendWorldSnapshot (per-segment clear) +
+        // ResyncComplete.
+        let _ = h.dispatch_server_outputs(&resync_outputs);
+
+        assert_eq!(
+            h.clients[0].1.services().overlay().pending_count(),
+            0,
+            "overlay must be empty after a full resync — the stale prediction \
+             against the pre-snapshot universe cannot survive",
+        );
+    }
 }
 
 // =============================================================================
