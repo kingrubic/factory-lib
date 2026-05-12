@@ -1624,3 +1624,122 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
          (pre-fix: a RequestCancelled set dropped the DroneReturn, leaking this counter)",
     );
 }
+
+// =========================================================================
+// Universe::remove_world_cache (Phase 3A primitive)
+// =========================================================================
+
+#[test]
+fn remove_world_cache_drops_empty_world() {
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    assert!(universe.world(world).is_some());
+
+    let removed = universe
+        .remove_world_cache(world)
+        .expect("first call returns Some for an existing world");
+    assert_eq!(removed.world_id, world);
+    assert!(
+        removed.segments.is_empty(),
+        "empty world removes with no segments"
+    );
+    assert!(
+        universe.world(world).is_none(),
+        "world entry is gone after remove_world_cache"
+    );
+}
+
+#[test]
+fn remove_world_cache_drops_segments_and_reverse_index() {
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let seg_a = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .unwrap();
+    let seg_b = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .unwrap();
+
+    // Sanity: both segments resolve back to the world via the reverse
+    // index before removal.
+    assert_eq!(universe.world_for_segment(seg_a), Some(world));
+    assert_eq!(universe.world_for_segment(seg_b), Some(world));
+
+    let removed = universe
+        .remove_world_cache(world)
+        .expect("returns Some for an existing world");
+    assert_eq!(removed.world_id, world);
+    assert_eq!(
+        removed.segments,
+        vec![seg_a, seg_b],
+        "segments returned in sorted (BTreeSet) order"
+    );
+
+    assert!(universe.world(world).is_none());
+    assert_eq!(
+        universe.world_for_segment(seg_a),
+        None,
+        "segment_to_world entry cleared on cache drop"
+    );
+    assert_eq!(universe.world_for_segment(seg_b), None);
+}
+
+#[test]
+fn remove_world_cache_is_idempotent() {
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+
+    assert!(universe.remove_world_cache(world).is_some());
+    assert!(
+        universe.remove_world_cache(world).is_none(),
+        "second call on a missing world returns None"
+    );
+}
+
+#[test]
+fn remove_world_cache_preserves_drone_networks() {
+    // Drone networks are universe-scoped — they must survive the
+    // removal of any single world even when that world hosted all
+    // their stations. (Servicing-station enumeration happens via the
+    // station-cascade in UniverseOp::RemoveWorld, not here.)
+    let mut universe = Universe::new();
+    let world = universe.add_world(factory_types::WorldCoords::default());
+    let net = universe.add_drone_network();
+    assert_eq!(universe.drone_network_count(), 1);
+
+    universe.remove_world_cache(world);
+
+    assert_eq!(
+        universe.drone_network_count(),
+        1,
+        "drone network survives world-cache drop"
+    );
+    assert!(
+        universe.drone_networks_iter().any(|(id, _)| id == net),
+        "the surviving network is the one we added"
+    );
+}
+
+#[test]
+fn remove_world_cache_leaves_other_worlds_intact() {
+    let mut universe = Universe::new();
+    let world_a = universe.add_world(factory_types::WorldCoords::default());
+    let world_b = universe.add_world(factory_types::WorldCoords::default());
+    let seg_a = universe
+        .add_segment(world_a, SegmentBuilder::new().build())
+        .unwrap();
+    let seg_b = universe
+        .add_segment(world_b, SegmentBuilder::new().build())
+        .unwrap();
+
+    universe.remove_world_cache(world_a);
+
+    assert!(universe.world(world_a).is_none());
+    assert!(universe.world(world_b).is_some(), "sibling world untouched");
+    assert_eq!(universe.world_for_segment(seg_a), None);
+    assert_eq!(
+        universe.world_for_segment(seg_b),
+        Some(world_b),
+        "sibling world's reverse-index entries untouched"
+    );
+}

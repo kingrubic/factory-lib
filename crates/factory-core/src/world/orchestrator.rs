@@ -218,6 +218,19 @@ impl std::fmt::Display for ApplyWorldSnapshotError {
 
 impl std::error::Error for ApplyWorldSnapshotError {}
 
+/// Artifacts returned by [`Universe::remove_world_cache`] so callers
+/// can drive downstream cleanup (handle-mapping scrub, render-overlay
+/// reset, pending-construction drop, etc.) without re-deriving the
+/// segment list from the now-removed world.
+#[derive(Debug, Clone)]
+pub struct RemovedWorldCache {
+    /// The world that was removed.
+    pub world_id: WorldId,
+    /// Segments that belonged to the removed world, in their original
+    /// `BTreeSet` (sorted) order. May be empty.
+    pub segments: Vec<SegmentId>,
+}
+
 /// A power-closed segment group. All segments within a World share
 /// power networks and can contain stations in the same drone networks.
 /// Cross-World power connections are a type error.
@@ -759,6 +772,51 @@ impl Universe {
         }
         self.worlds
             .insert(world_id, World::new_with_coords(world_id, coords));
+    }
+
+    /// Drops a world from the local universe data without firing any
+    /// cascade. This is the "cache drop" primitive: the world the local
+    /// universe was mirroring may still exist on the authoritative side
+    /// (the server keeps the world ticking for any other subscribed
+    /// client). For actual destructive world removal — which cascades
+    /// through every station to cancel in-flight drones — use the
+    /// `UniverseOp::RemoveWorld` universe-tier mutation (defined in
+    /// `factory-protocol`), whose apply path runs the cascade and
+    /// *then* calls this primitive.
+    ///
+    /// Removes:
+    /// - `worlds[world_id]` (the [`World`] struct and all owned
+    ///   segments).
+    /// - `segment_to_world` entries for every segment in the removed
+    ///   world.
+    ///
+    /// Does NOT touch:
+    /// - `drone_networks` (universe-scoped; some networks may still
+    ///   serve stations in remaining worlds).
+    /// - `active_flights` (render-only registry; entries that
+    ///   reference the dropped world's segments are left intact and
+    ///   become dangling — readers must no-op gracefully on missing
+    ///   segment lookups).
+    /// - `pending_demand_expired_applies` /
+    ///   `pending_drone_demand_expirations` (universe-scoped apply
+    ///   queues; entries targeting the dropped world's segments are
+    ///   caller-responsibility — the universe-mutation apply path
+    ///   filters them before this primitive runs).
+    ///
+    /// Returns the IDs of removed segments so callers can do their own
+    /// downstream bookkeeping (the universe-mutation apply path uses
+    /// this for the `UniverseOp::RemoveWorld` cascade; the client-side
+    /// `NetworkedClient::on_world_removed` uses it to scrub services).
+    /// Returns `None` if the world isn't present (idempotent — client
+    /// may receive a `RemoveWorld` apply for a world it never
+    /// subscribed to).
+    pub fn remove_world_cache(&mut self, world_id: WorldId) -> Option<RemovedWorldCache> {
+        let world = self.worlds.remove(world_id)?;
+        let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
+        for seg in &segments {
+            self.segment_to_world.remove(seg);
+        }
+        Some(RemovedWorldCache { world_id, segments })
     }
 
     /// Returns a reference to a world by ID.
