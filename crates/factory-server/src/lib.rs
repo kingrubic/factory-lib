@@ -2860,14 +2860,7 @@ fn apply_pending_universe_mutations_impl(
             factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap }
                 if server.pending_research_bitmap_target.as_ref() == Some(bitmap)
         );
-        // Phase 3D: peek at the op pre-apply to capture the world id
-        // for the post-apply assigned_worlds scrub + WorldUnsubscribed
-        // emit. The apply consumes the op next so we record `Option<WorldId>` here.
-        let remove_world_target: Option<WorldId> = match &entry.wire.op {
-            factory_protocol::mutation::UniverseOp::RemoveWorld { world_id } => Some(*world_id),
-            _ => None,
-        };
-        let mappings = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
+        let outcome = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
         if should_clear_target {
             server.pending_research_bitmap_target = None;
         }
@@ -2875,8 +2868,11 @@ fn apply_pending_universe_mutations_impl(
         // assigned_worlds and emit WorldUnsubscribed(reason=WorldRemoved).
         // The cascade has already run (inside apply_universe_op) and
         // any cross-world DemandExpired entries flow through the
-        // normal `run`-side broadcast / apply pipeline.
-        if let Some(world_id) = remove_world_target {
+        // normal `run`-side broadcast / apply pipeline. `world_removed`
+        // is `Some` iff the world was locally present at apply time —
+        // it is the same `world_id` the op carried.
+        if let Some(removed) = &outcome.world_removed {
+            let world_id = removed.world_id;
             for (client, state) in server.clients.iter_mut() {
                 if !state.assigned_worlds.contains(&world_id) {
                     continue;
@@ -2896,17 +2892,10 @@ fn apply_pending_universe_mutations_impl(
             "Applied universe mutation handle={:?} at tick {}",
             handle, apply_tick
         );
-        server.index_transition_applied(
-            handle,
-            AppliedMappings::Universe {
-                mappings: mappings.clone(),
-            },
-            apply_tick,
-        );
+        server.index_transition_applied(handle, AppliedMappings::Universe, apply_tick);
         applied.push(factory_protocol::mutation::AppliedUniverseMutation {
             handle,
             apply_at_tick: apply_tick,
-            mappings,
         });
     }
 

@@ -5244,14 +5244,28 @@ mod subscribe_protocol_tests {
     // Phase 3D/3E — `UniverseOp::RemoveWorld` end-to-end with a real client
     // -----------------------------------------------------------------------------
 
-    /// Phase 3D + 3E: a server-driven `UniverseOp::RemoveWorld` reaches the
-    /// client through the universe-mutation lifecycle. The client's
-    /// `WorldUnsubscribed { reason: WorldRemoved }` handler arrives in
-    /// the same tick and runs `handle_world_unsubscribed_inner` (3C),
-    /// which calls `Universe::remove_world_cache` + `on_world_removed_inner`
-    /// to drop both the world data and the client-side bookkeeping. A
-    /// subsequent `tick_sim`-time `apply_universe_op(RemoveWorld)` runs
-    /// as a graceful no-op (idempotent).
+    /// Phase 3D + 3E (with Phase-3 hardening): a server-driven
+    /// `UniverseOp::RemoveWorld` reaches the client through the
+    /// universe-mutation lifecycle. The client receives the schedule
+    /// broadcast first (queueing the op), then on `ReceiveTick` the
+    /// queued op applies via
+    /// `apply_scheduled_universe_mutations_impl`. The apply path
+    /// consumes `UniverseOpOutcome::world_removed` and runs
+    /// `on_world_removed_inner` in lockstep — scrubbing scheduled
+    /// queues, handle mappings, overlay, pending constructions, and
+    /// per-segment service caches. The subsequent
+    /// `SendWorldUnsubscribed { reason: WorldRemoved }` arrives
+    /// after the apply has already removed the world; its handler
+    /// hits the idempotent `None` branch (true no-op now).
+    ///
+    /// This test exercises the **apply path** (the regression-prone
+    /// case the Phase-3 review surfaced). It captures the
+    /// `BroadcastUniverseMutationScheduled` outputs returned from
+    /// `schedule_server_universe_mutation` and dispatches them — the
+    /// earlier version of this test discarded them, so the op was
+    /// never queued and the test "passed" via the
+    /// `WorldUnsubscribed`-driven Some-branch fallback (which doesn't
+    /// fire in the real flow).
     #[test]
     fn remove_world_op_destroys_world_end_to_end_on_client() {
         use factory_protocol::UnsubscribeReason;
@@ -5280,10 +5294,29 @@ mod subscribe_protocol_tests {
         });
         assert!(client.universe().world(world_b).is_some());
 
-        // Server schedules RemoveWorld(B).
-        let _ = server
+        // Server schedules RemoveWorld(B). Capture the schedule outputs
+        // and dispatch them so the client's
+        // `scheduled_universe_mutations` queue gets the op for its own
+        // `apply_at_tick = current + 1` drain. Discarding these (the
+        // bug the Phase-3 review surfaced) skips the apply path
+        // entirely.
+        let (_handle, sched_outs) = server
             .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
             .expect("schedule");
+        for out in &sched_outs {
+            if let ServerOutput::BroadcastUniverseMutationScheduled {
+                recipients,
+                scheduled,
+            } = out
+                && recipients.contains(&client_handle)
+            {
+                let _ = client.process(
+                    factory_client::ClientInput::ReceiveUniverseMutationScheduled(
+                        scheduled.clone(),
+                    ),
+                );
+            }
+        }
 
         // Ack so try_tick can advance.
         server.process(ServerInput::ClientTickAck {
@@ -5292,7 +5325,14 @@ mod subscribe_protocol_tests {
         });
         let server_outs = server.try_tick();
 
-        // Dispatch the server's outputs to the client.
+        // Dispatch the server's tick outputs to the client. The
+        // wire-order is `SendTick` → `BroadcastAppliedUniverseMutation`
+        // → `SendWorldUnsubscribed`. `ReceiveTick`'s handler runs the
+        // sim phase, which drains the queued `RemoveWorld` op and
+        // invokes `on_world_removed_inner` synchronously — so by the
+        // time `SendWorldUnsubscribed` arrives, the world is already
+        // gone locally and the unsubscribe handler hits the None
+        // branch (true no-op).
         let mut saw_world_unsubscribed_remove = false;
         for out in &server_outs {
             match out {
@@ -5312,15 +5352,21 @@ mod subscribe_protocol_tests {
                         world_mutations_applied: world_mutations_applied.clone(),
                         world_checksums: world_checksums.clone(),
                     });
-                }
-                ServerOutput::BroadcastUniverseMutationScheduled {
-                    recipients,
-                    scheduled,
-                } if recipients.contains(&client_handle) => {
-                    let _ = client.process(
-                        factory_client::ClientInput::ReceiveUniverseMutationScheduled(
-                            scheduled.clone(),
-                        ),
+                    // After `ReceiveTick`, the apply path must have
+                    // removed world_b locally — before any subsequent
+                    // `SendWorldUnsubscribed` arrives. This is the
+                    // load-bearing assertion: it proves the apply
+                    // path (not the fallback unsubscribe path) ran.
+                    assert!(
+                        client.universe().world(world_b).is_none(),
+                        "apply path must remove world_b during ReceiveTick — \
+                         before SendWorldUnsubscribed arrives",
+                    );
+                    // assigned_worlds also scrubbed by the apply
+                    // path's `on_world_removed_inner` call.
+                    assert!(
+                        !client.assigned_worlds().contains(&world_b),
+                        "apply path must scrub assigned_worlds during ReceiveTick",
                     );
                 }
                 ServerOutput::BroadcastAppliedUniverseMutation {
@@ -5355,16 +5401,58 @@ mod subscribe_protocol_tests {
             "client must drop world_b from its local universe after RemoveWorld",
         );
         assert!(client.universe().world(world_a).is_some());
-        // assigned_worlds scrubbed on the client side.
         assert_eq!(client.assigned_worlds(), &[world_a]);
 
-        // Drive a tick_sim on the client so the queued universe-op apply
-        // (scheduled before the WorldUnsubscribed arrived) fires as a
-        // graceful no-op against the already-removed world. Must not
-        // panic; world A should still be intact afterwards.
+        // Drive a second tick_sim on the client to confirm the apply
+        // path is idempotent — the queued RemoveWorld op already
+        // applied, so this is a no-op. Must not panic; world A
+        // intact, world B gone.
         let _ = client.tick_sim();
         assert!(client.universe().world(world_a).is_some());
         assert!(client.universe().world(world_b).is_none());
+    }
+
+    /// Phase 3C sibling: user-initiated unsubscribe (`reason:
+    /// UserRequested`) still routes through
+    /// `handle_world_unsubscribed_inner`'s Some-branch (the world is
+    /// locally present at handler time because no preceding apply
+    /// has removed it). Confirms the Phase-3-hardening idempotency
+    /// rework didn't regress the existing user-initiated path.
+    #[test]
+    fn user_initiated_unsubscribe_still_scrubs_via_some_branch() {
+        let (universe, world_a, world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
+        let mut server = DedicatedServer::new(universe);
+        let client_handle = ClientHandle(1);
+        let _ = register_client(&mut server, client_handle, &[world_a, world_b]);
+
+        let mut client = factory_client::NetworkedClient::new();
+        let _ = client.process(factory_client::ClientInput::ReceiveWelcome {
+            assigned_worlds: vec![],
+            initial_tick: 0,
+        });
+        let mut ctx = server.universe().universe_context_snapshot();
+        ctx.assigned_worlds = vec![world_a, world_b];
+        let _ = client.process(factory_client::ClientInput::ReceiveUniverseContext {
+            context: Box::new(ctx),
+        });
+        assert!(client.universe().world(world_b).is_some());
+
+        // User-initiated `WorldUnsubscribed` — no preceding apply,
+        // so the world is still locally present when the handler
+        // runs. Hits the Some-branch → full `on_world_removed_inner`
+        // scrub.
+        let _ = client.process(factory_client::ClientInput::ReceiveWorldUnsubscribed(
+            factory_protocol::WorldUnsubscribed {
+                request_id: factory_types::ClientRequestId(42),
+                world_id: world_b,
+                reason: factory_protocol::UnsubscribeReason::UserRequested,
+            },
+        ));
+
+        // World B gone from local universe; A intact; assigned_worlds scrubbed.
+        assert!(client.universe().world(world_b).is_none());
+        assert!(client.universe().world(world_a).is_some());
+        assert_eq!(client.assigned_worlds(), &[world_a]);
     }
 }
 

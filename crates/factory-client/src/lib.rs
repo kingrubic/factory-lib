@@ -724,11 +724,16 @@ impl NetworkedClient {
 
     /// Phase 1 (sim advance): drain mutations scheduled at the next tick
     /// boundary, run `Universe::run`, and return per-tick wire outputs.
-    /// Does **not** touch [`ClientServices`] — call
-    /// [`Self::sync_render_caches`] afterwards to push segment-level dirty
-    /// bitmap state into the render caches.
+    /// Touches [`ClientServices`] only conditionally — when a
+    /// `UniverseOp::RemoveWorld` applies, the universe-mutation pump
+    /// runs `on_world_removed_inner` to scrub the removed world's
+    /// services entries in lockstep with the apply (Phase-3 hardening).
+    /// Render-cache sync still rides on
+    /// [`Self::sync_render_caches`] afterwards to push segment-level
+    /// dirty bitmap state into the render caches — the universe-op
+    /// scrub doesn't replace that pass.
     pub fn tick_sim(&mut self) -> Vec<ClientOutput> {
-        tick_sim_inner(&mut self.host, &mut self.sim_state)
+        tick_sim_inner(&mut self.host, &mut self.sim_state, &mut self.services)
     }
 
     /// Phase 2 (sync render caches): walk segment dirty + removed bitmaps
@@ -1383,8 +1388,13 @@ impl NetworkedClient {
             return vec![];
         }
 
-        let mut outputs =
-            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, tick, drone_outputs);
+        let mut outputs = handle_tick_sim_phase_inner(
+            &mut self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            tick,
+            drone_outputs,
+        );
         // Phase 2O: subscribe-driven resync defers a bundle until its
         // `at_tick` matches the universe cursor. Drain after every
         // sim-phase advance so deferred bundles install on the same
@@ -1475,6 +1485,7 @@ impl<'a> ClientView<'a> {
 pub fn tick_sim_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
 ) -> Vec<ClientOutput> {
     if !matches!(sim_state.state, ClientState::Running) {
         return vec![];
@@ -1493,9 +1504,14 @@ pub fn tick_sim_inner(
     // Phase 2D — universe-tier ops apply first so segment / world
     // apply and `Universe::run` observe the post-universe state.
     // Mirrors the server's ordering in `execute_tick_impl`.
+    // Phase 3 hardening: services threaded through so a
+    // `UniverseOp::RemoveWorld` apply can scrub its own client-side
+    // bookkeeping in the same call (overlay / pending constructions /
+    // per-segment caches).
     mutation_pump::apply_scheduled_universe_mutations_impl(
         host.universe_mut(),
-        &mut sim_state.requests.scheduled_universe_mutations,
+        sim_state,
+        services,
     );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
@@ -1551,11 +1567,12 @@ pub fn tick_sim_inner(
 pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
+    services: &mut crate::services::ClientServices,
     server_tick: Ticks,
     drone_outputs: DroneSegmentOutputs,
 ) -> Vec<ClientOutput> {
     apply_drone_outputs(host, sim_state, server_tick, drone_outputs);
-    tick_sim_inner(host, sim_state)
+    tick_sim_inner(host, sim_state, services)
 }
 
 /// Bundle-level replay-rejection followed by ingest into the
@@ -2074,8 +2091,9 @@ pub fn handle_welcome_inner(
 ///   orphans the entry in the worst case.
 /// - `ReceiveUniverseMutationApplied { apply_at_tick }`: the apply
 ///   already landed on the server; bundle reflects post-apply state.
-///   Handle mappings are universe-tier and currently empty
-///   (`UniverseIdMappings::default()`), so no information is lost.
+///   No id mappings are carried on the universe-tier applied payload
+///   (none of today's ops mint wire-visible ids), so no information
+///   is lost.
 pub(crate) fn is_stale_buffered_input(
     input: &ClientInput,
     at_tick: Ticks,
@@ -2451,15 +2469,20 @@ pub fn handle_subscribe_rejected_inner(
 }
 
 /// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`]. Phase
-/// 3C: now drops the world from the local universe entirely via
+/// 3C: drops the world from the local universe entirely via
 /// [`Universe::remove_world_cache`] and runs [`on_world_removed_inner`]
 /// to scrub every client-side bookkeeping slice (scheduled mutations,
 /// handle mappings, overlay, pending constructions, services caches,
 /// `assigned_worlds`). Re-subscribing later resyncs from scratch via
 /// the per-world snapshot path.
 ///
-/// Idempotent: an `Unsubscribed` ack for a world we never tracked (or
-/// already removed) is a no-op.
+/// Idempotent: an `Unsubscribed` ack for a world that's already gone
+/// locally is a true no-op. This covers the Phase-3-hardening flow
+/// where `UniverseOp::RemoveWorld` already applied the cleanup during
+/// the same-tick `ReceiveTick` (via
+/// `apply_scheduled_universe_mutations_impl` →
+/// `on_world_removed_inner`); the subsequent `WorldUnsubscribed`
+/// message has nothing left to scrub.
 #[doc(hidden)]
 pub fn handle_world_unsubscribed_inner(
     universe: &mut Universe,
@@ -2470,11 +2493,9 @@ pub fn handle_world_unsubscribed_inner(
     let outputs = match universe.remove_world_cache(ack.world_id) {
         Some(removed) => on_world_removed_inner(sim_state, services, removed),
         None => {
-            // Idempotent: the universe didn't have this world locally
-            // (re-subscribe race, or never subscribed). Still scrub
-            // `assigned_worlds` in case the local mirror got out of
-            // sync with the universe.
-            sim_state.assigned_worlds.retain(|w| *w != ack.world_id);
+            // Idempotent: the apply path already ran `on_world_removed_inner`
+            // (Phase-3 hardening), or the client was never subscribed to
+            // this world. Nothing to scrub.
             vec![]
         }
     };
@@ -2795,11 +2816,11 @@ pub fn handle_universe_mutation_scheduled_inner(
 /// [`ClientInput::ReceiveUniverseMutationApplied`].
 ///
 /// Today's applied broadcast carries only the handle + `apply_at_tick`
-/// + an empty `UniverseIdMappings` (no IDs are minted yet — see
-/// [`factory_protocol::mutation::UniverseOp`] for the Phase-2C
-/// placeholder semantics). The local apply happens at the mutation
-/// pump's drain at the same tick; the wire broadcast acts as a
-/// sanity-check beacon. Produces no [`ClientOutput`].
+/// (no id mappings — none of today's universe ops mint wire-visible
+/// ids; see [`factory_protocol::mutation::UniverseOp`]). The local
+/// apply happens at the mutation pump's drain at the same tick; the
+/// wire broadcast acts as a sanity-check beacon. Produces no
+/// [`ClientOutput`].
 #[doc(hidden)]
 pub fn handle_universe_mutation_applied_inner(
     _sim_state: &mut SimState,

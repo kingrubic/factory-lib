@@ -2042,9 +2042,17 @@ impl Universe {
     /// `run`-side drain / broadcast / apply pipeline.
     ///
     /// No-ops if `world_id` is unknown. Used by the
-    /// `UniverseOp::RemoveWorld` apply path; runs on both server
-    /// and client so drone-network state stays byte-identical
-    /// across participants.
+    /// `UniverseOp::RemoveWorld` apply path on the **server only**:
+    /// `factory_protocol::mutation::apply_universe_op` gates this
+    /// call with `if !universe.is_client_mirror()`, consistent with
+    /// Phase 1.5's server-authoritative drone subsystem (the client
+    /// has no scheduler to drain
+    /// `pending_drone_demand_expirations`, so running the cascade
+    /// there would leak entries). Client-side drone-network state
+    /// converges through the per-flight `DemandExpired` wire path
+    /// emitted by the server's `run()` phase (broadcast filtered to
+    /// recipients whose `assigned_worlds` covers either endpoint
+    /// world of the affected flight).
     ///
     /// [`DemandExpired`]: crate::drone::messages::DemandExpired
     pub fn cascade_drone_state_for_removed_world(&mut self, world_id: WorldId) {

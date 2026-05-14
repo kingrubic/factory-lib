@@ -76,9 +76,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
 use factory_core::drone::messages::{DemandExpired, FlightInfo};
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
-use mutation::{
-    AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled, UniverseIdMappings,
-};
+use mutation::{AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled};
 use power_topology::{AppliedWorldMutation, WorldMutationScheduled};
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -227,9 +225,7 @@ pub enum AppliedMappings {
         world_id: WorldId,
         mappings: WorldIdMappings,
     },
-    Universe {
-        mappings: UniverseIdMappings,
-    },
+    Universe,
 }
 
 // =============================================================================
@@ -456,7 +452,7 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 22;
+pub const PROTOCOL_VERSION: u32 = 23;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -688,7 +684,7 @@ mod tests {
     fn applied_mappings_roundtrip_preserves_scope() {
         use factory_core::world::WorldIdMappings;
         use factory_types::{FactoryId, PowerNodeId};
-        use mutation::{SegmentIdMappings, UniverseIdMappings};
+        use mutation::SegmentIdMappings;
 
         let segment = AppliedMappings::Segment {
             segment_id: SegmentId::new(7, 1),
@@ -704,9 +700,7 @@ mod tests {
                 ..Default::default()
             },
         };
-        let universe = AppliedMappings::Universe {
-            mappings: UniverseIdMappings::default(),
-        };
+        let universe = AppliedMappings::Universe;
 
         let payload: Vec<(ScheduledMutationHandle, AppliedMappings)> = vec![
             (ScheduledMutationHandle(1), segment),
@@ -742,7 +736,7 @@ mod tests {
             }
             other => panic!("expected World, got {other:?}"),
         }
-        assert!(matches!(rt[2].1, AppliedMappings::Universe { .. }));
+        assert!(matches!(rt[2].1, AppliedMappings::Universe));
     }
 
     #[test]

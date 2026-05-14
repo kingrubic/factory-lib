@@ -515,19 +515,32 @@ define_simple_id!(SlotLimitConfigId, u32);
 define_simple_id!(
     /// Identifier for a world within a `Universe`.
     ///
-    /// # Invariant
+    /// # ABA reuse hazard (Phase 3D onward)
     ///
-    /// Worlds are **never removed** once created. Slot reuse is not possible,
-    /// so `WorldId` is a monotonically assigned counter with no generation
-    /// sidecar — unlike segment-local IDs (see [`SegmentId`] and the
-    /// `docs/claude/id-generation.md` reference doc).
+    /// Worlds **may be removed** via `UniverseOp::RemoveWorld` (Phase 3D).
+    /// Removal goes through `Universe::remove_world_cache`, which calls
+    /// `DenseMap::remove` on the universe's `worlds` map. The `DenseMap`
+    /// recycles freed slot indices on the next `allocate_with`, so a
+    /// `WorldId(N)` may resolve to a freshly-added world after a
+    /// remove-then-add cycle.
     ///
-    /// If world removal becomes a requirement, this invariant must be broken
-    /// by adding a `world_generations: Vec<u16>` sidecar on `Universe` plus a
-    /// `ValidatedWorldRef` ingress type, following the pattern documented for
-    /// segment-local IDs. Until then, callers may assume any obtained
-    /// `WorldId` remains valid for the lifetime of the universe it was minted
-    /// in.
+    /// `WorldId` is a monotonically assigned counter **with no generation
+    /// sidecar** today. Stale wire references to a reused id therefore
+    /// silently resolve to the new world, without runtime detection.
+    /// This is **currently unexposed** because no wire op cites a
+    /// `WorldId` via a cross-batch ref — `UniverseOp::RemoveWorld` is
+    /// the only wire op that consumes a `WorldId`, and it's a leaf
+    /// consumer at apply time, not a cross-batch citation. Until a wire
+    /// op references a world by id across batches, there is no
+    /// ABA-confusable observer.
+    ///
+    /// If such an op lands, add a `world_generations: Vec<u16>` sidecar
+    /// on `Universe` plus a `ValidatedWorldRef` ingress type first,
+    /// following the pattern documented for segment-local IDs
+    /// (`docs/claude/id-generation.md`) and the
+    /// `drone_network_generations` precedent on `Universe`. Tracked
+    /// under the `world-id-aba-sidecar` item in
+    /// `docs/claude/server-roadmap.md` §9.
     WorldId,
     u16
 );

@@ -96,16 +96,21 @@ impl ConcurrentNetworkedClient {
         NetworkedClient::from_parts(host, sim_state, services)
     }
 
-    /// Phase 1 (sim advance). Holds only the sim Mutex. Render threads
-    /// holding read guards on services are unaffected for the duration.
-    /// Returns per-tick wire outputs (`TickCompleted` etc.). Cache-sync
-    /// deltas land in segment dirty/removed bitmaps as a side effect;
-    /// call [`Self::sync_render_caches`] afterwards to push them into
-    /// the render caches.
+    /// Phase 1 (sim advance). Holds the sim Mutex and (Phase-3 hardening)
+    /// the services write lock — the universe-mutation pump may scrub
+    /// services entries when `UniverseOp::RemoveWorld` applies, so the
+    /// services write must be available for the duration of `tick_sim`.
+    /// In steady state (no `RemoveWorld` apply at this tick) the write
+    /// lock is held but unused. Returns per-tick wire outputs
+    /// (`TickCompleted` etc.). Cache-sync deltas land in segment
+    /// dirty/removed bitmaps as a side effect; call
+    /// [`Self::sync_render_caches`] afterwards to push them into the
+    /// render caches. Lock order: **sim before services**, always.
     pub fn tick_sim(&self) -> Vec<ClientOutput> {
         let mut sim = self.sim.lock();
+        let mut services = self.services.write();
         let SimSlot { host, sim_state } = &mut *sim;
-        tick_sim_inner(host, sim_state)
+        tick_sim_inner(host, sim_state, &mut services)
     }
 
     /// Phase 2 (sync render caches). Acquires both locks: sim (for
@@ -132,12 +137,17 @@ impl ConcurrentNetworkedClient {
     /// Wire-driven dispatch — same observable behaviour as
     /// [`NetworkedClient::process`], but with per-variant lock cadence:
     ///
-    /// - [`ClientInput::ReceiveTick`]: sim mutex held continuously across
-    ///   sim phase + sync + post-sync. Services-write is acquired only
-    ///   for the brief `sync_render_caches_inner` window nested inside,
-    ///   so render reads are unblocked for the long universe `run` and
-    ///   for the post-sync wire bookkeeping.
-    /// - All other variants: sim mutex only.
+    /// - [`ClientInput::ReceiveTick`]: sim mutex + services write
+    ///   held continuously across the sim phase + sync + post-sync.
+    ///   Phase-3 hardening: services-write is acquired up front
+    ///   because `UniverseOp::RemoveWorld` applies during the sim
+    ///   phase and scrubs services entries in lockstep with the
+    ///   apply. Steady-state cost is one write-lock acquisition per
+    ///   `ReceiveTick`; only RemoveWorld applies actually mutate
+    ///   services here.
+    /// - All other variants: sim mutex only (or sim + services for
+    ///   the per-variant cases that explicitly need both, e.g.
+    ///   `ReceiveUniverseContext`, `ReceiveWorldUnsubscribed`).
     ///
     /// Lock order: **sim before services**, always.
     pub fn process(&self, input: ClientInput) -> Vec<ClientOutput> {
@@ -167,16 +177,28 @@ impl ConcurrentNetworkedClient {
                 }
                 let SimSlot { host, sim_state } = &mut *sim;
 
-                // Sim phase (long) — services free for render reads.
-                let mut outputs = handle_tick_sim_phase_inner(host, sim_state, tick, drone_outputs);
+                // Sim phase (long) — Phase-3 hardening: services write
+                // is acquired up front because `UniverseOp::RemoveWorld`
+                // applies during this phase and must scrub services
+                // entries in lockstep. Render reads block for the full
+                // sim phase, not just the brief sync_render_caches
+                // window. Steady-state cost is one write-lock
+                // acquisition per ReceiveTick; only `RemoveWorld`
+                // applies actually mutate services here.
+                let mut services = self.services.write();
+                let mut outputs = handle_tick_sim_phase_inner(
+                    host,
+                    sim_state,
+                    &mut services,
+                    tick,
+                    drone_outputs,
+                );
 
                 // Phase 2O: drain deferred bundles whose `at_tick`
                 // matches the post-sim cursor. Subscribe-driven
                 // resync stashes the new world's bundle until the
-                // universe catches up. Drain takes the services-
-                // write lock for the ClientServices clear.
+                // universe catches up. Services-write already held.
                 {
-                    let mut services = self.services.write();
                     outputs.extend(apply_deferred_world_bundles_inner(
                         host.universe_mut(),
                         sim_state,
@@ -184,22 +206,15 @@ impl ConcurrentNetworkedClient {
                     ));
                 }
 
-                // Sync phase (brief) — services-write window. Nested
-                // scope drops the write guard before the post-sync phase
-                // runs.
-                {
-                    let mut services = self.services.write();
-                    sync_render_caches_inner(host, sim_state, &mut services);
-                }
+                // Sync phase. Re-uses the outer services-write guard
+                // (Phase-3 hardening acquired it for the sim phase).
+                sync_render_caches_inner(host, sim_state, &mut services);
 
-                // Post-sync wire bookkeeping. Brief services-write
-                // window for overlay reconciliation (compares
-                // predictions against authoritative `op_results`,
-                // emits `PendingResultMismatch` etc.). The inner
-                // services.write() guard drops as soon as the call
-                // returns so subsequent render reads can fire.
+                // Post-sync wire bookkeeping. Overlay reconciliation
+                // (compares predictions against authoritative
+                // `op_results`, emits `PendingResultMismatch` etc.).
+                // Re-uses the outer services-write guard.
                 {
-                    let mut services = self.services.write();
                     let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
                     outputs.extend(handle_tick_post_sync_phase_inner(
                         host,

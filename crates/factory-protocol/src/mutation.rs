@@ -522,13 +522,32 @@ pub struct SegmentIdMappings {
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 
-/// Placeholder for universe-tier pending→real id mappings. No universe-
-/// scoped wire ops exist yet; the type is introduced here so the
-/// [`AppliedMappings`](crate::AppliedMappings) variant can lock into the
-/// type system in Phase 0 and gain fields without further wire breaks
-/// when §6.4 lands.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq, Eq)]
-pub struct UniverseIdMappings {}
+/// Out-of-band outcome returned by [`apply_universe_op`]. Carries
+/// post-apply facts that aren't part of the wire-broadcast
+/// `AppliedUniverseMutation` payload but that callers need to drive
+/// downstream cleanup.
+///
+/// Today the only populated field is [`Self::world_removed`], set when
+/// [`UniverseOp::RemoveWorld`] applies. The client-side caller
+/// (`apply_scheduled_universe_mutations_impl` in `factory-client`)
+/// consumes this to run `on_world_removed_inner` against its
+/// `SimState` / `ClientServices`; the server-side caller uses it to
+/// drive the `assigned_worlds` scrub + `SendWorldUnsubscribed` emit
+/// without a pre-apply peek at the op.
+///
+/// Not on the wire — pure function return. Future universe ops that
+/// mint ids would add new fields here without a wire change to
+/// `AppliedUniverseMutation`.
+#[derive(Debug, Clone, Default)]
+pub struct UniverseOpOutcome {
+    /// Set by [`UniverseOp::RemoveWorld`] when the world was
+    /// locally present pre-apply and got dropped. Carries the
+    /// segment list of the removed world so callers can drive
+    /// per-segment bookkeeping cleanup (client-side caches,
+    /// handle-mapping scrub) without re-deriving from a now-gone
+    /// world.
+    pub world_removed: Option<factory_core::world::RemovedWorldCache>,
+}
 
 // =============================================================================
 // Phase 2C — Universe-tier mutation lifecycle (server-origin only)
@@ -655,21 +674,23 @@ pub struct UniverseMutationScheduled {
 
 /// A universe-mutation that has been applied at the current tick.
 /// Universally broadcast.
+///
+/// No pending→real id mappings field today — neither
+/// `SetResearchCap`, `UpdateResearchBlocked`, nor `RemoveWorld` mints
+/// ids visible to clients. Future ops that mint ids will add fields
+/// here (a wire bump at that time). Out-of-band post-apply facts
+/// (e.g. the removed world's segments after `RemoveWorld`) flow via
+/// [`UniverseOpOutcome`] rather than the wire payload.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct AppliedUniverseMutation {
     /// Echoed from the matching [`UniverseMutationScheduled::handle`].
     pub handle: crate::ScheduledMutationHandle,
     /// Tick at which this op applied.
     pub apply_at_tick: factory_types::Ticks,
-    /// Pending→real id mappings minted during apply. Empty today —
-    /// neither 2D's `SetResearchCap` nor 2E's `UpdateResearchBlocked`
-    /// mints ids — but reserved so future ops (e.g. `AddWorld`,
-    /// `AddDroneNetwork`) can carry mintings without a wire break.
-    pub mappings: UniverseIdMappings,
 }
 
-/// Apply one [`UniverseOp`] against `universe` and return the
-/// `UniverseIdMappings` minted during apply.
+/// Apply one [`UniverseOp`] against `universe` and return a
+/// [`UniverseOpOutcome`] carrying out-of-band post-apply facts.
 ///
 /// **Determinism contract**: every participant (server + every client)
 /// must produce byte-identical universe-tier state after applying the
@@ -688,7 +709,7 @@ pub struct AppliedUniverseMutation {
 pub fn apply_universe_op(
     universe: &mut factory_core::world::Universe,
     op: UniverseOp,
-) -> UniverseIdMappings {
+) -> UniverseOpOutcome {
     // `UniverseOp` is `#[non_exhaustive]` for downstream consumers,
     // but this match is *inside* the defining crate so it can stay
     // exhaustive — the compiler will force a new arm here on every
@@ -701,7 +722,7 @@ pub fn apply_universe_op(
                 Some(value) => universe.set_research_cap(rt, value),
                 None => universe.remove_research_cap(rt),
             }
-            UniverseIdMappings::default()
+            UniverseOpOutcome::default()
         }
         // Phase 2E: blocked-bitmap update with split apply semantics.
         //
@@ -731,7 +752,7 @@ pub fn apply_universe_op(
                     // Stale: state moved during the apply window
                     // (typically a drain landed first). Drop as no-op;
                     // the next-tick detection reschedules.
-                    return UniverseIdMappings::default();
+                    return UniverseOpOutcome::default();
                 }
             }
             // Compute the wake list against the OLD bitmap before
@@ -754,7 +775,7 @@ pub fn apply_universe_op(
             for rt in to_wake {
                 universe.wake_research_factories(rt);
             }
-            UniverseIdMappings::default()
+            UniverseOpOutcome::default()
         }
         // Phase 3D: destructive world removal. The station-removal
         // cascade is server-only (consistent with Phase 1.5: the
@@ -770,6 +791,15 @@ pub fn apply_universe_op(
         // those would apply against segments that the subsequent
         // `remove_world_cache` is about to drop.
         //
+        // Returns the [`RemovedWorldCache`] on
+        // [`UniverseOpOutcome::world_removed`] so the client caller
+        // (`apply_scheduled_universe_mutations_impl`) can drive
+        // `on_world_removed_inner` to scrub its `SimState` /
+        // `ClientServices` bookkeeping in lockstep with the apply.
+        // The server caller likewise consumes it to drive the
+        // `assigned_worlds` scrub + `SendWorldUnsubscribed` emit
+        // without a pre-apply op peek.
+        //
         // Known limitation: the client's `drone_networks` state may
         // retain stale `pending_demands` / `pending_dispatches` /
         // `supplier_cache` entries referencing the removed world's
@@ -781,8 +811,8 @@ pub fn apply_universe_op(
             if !universe.is_client_mirror() {
                 universe.cascade_drone_state_for_removed_world(world_id);
             }
-            let _ = universe.remove_world_cache(world_id);
-            UniverseIdMappings::default()
+            let world_removed = universe.remove_world_cache(world_id);
+            UniverseOpOutcome { world_removed }
         }
     }
 }

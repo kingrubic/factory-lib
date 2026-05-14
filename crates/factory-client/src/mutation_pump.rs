@@ -270,14 +270,36 @@ pub(crate) fn apply_scheduled_power_topology_impl(
 /// All ops route through [`factory_protocol::mutation::apply_universe_op`]
 /// — one shared body keeps server-side and client-side applies
 /// bit-identical.
+///
+/// Phase-3 hardening: when `UniverseOp::RemoveWorld` applies, the
+/// returned [`UniverseOpOutcome::world_removed`] carries the
+/// [`RemovedWorldCache`] for the dropped world. This caller invokes
+/// `on_world_removed_inner` against `sim_state` / `services` to scrub
+/// every client-side bookkeeping slice (scheduled queues, handle
+/// mappings, overlay, pending constructions, per-segment caches) in
+/// the same call. Replaces the previous design where the cleanup
+/// rode on `ReceiveWorldUnsubscribed`, which arrived *after* this
+/// apply in the wire-order and so found the world already gone.
+///
+/// [`UniverseOpOutcome`]: factory_protocol::mutation::UniverseOpOutcome
+/// [`UniverseOpOutcome::world_removed`]: factory_protocol::mutation::UniverseOpOutcome::world_removed
+/// [`RemovedWorldCache`]: factory_core::world::RemovedWorldCache
 pub(crate) fn apply_scheduled_universe_mutations_impl(
     universe: &mut Universe,
-    scheduled: &mut BTreeMap<Ticks, Vec<factory_protocol::mutation::UniverseMutationScheduled>>,
+    sim_state: &mut crate::SimState,
+    services: &mut ClientServices,
 ) {
     let apply_tick = universe.current_tick() + 1;
-    let entries = drain_due_scheduled(scheduled, apply_tick, "universe mutations");
+    let entries = drain_due_scheduled(
+        &mut sim_state.requests.scheduled_universe_mutations,
+        apply_tick,
+        "universe mutations",
+    );
     for entry in entries {
-        let _mappings = factory_protocol::mutation::apply_universe_op(universe, entry.op);
+        let outcome = factory_protocol::mutation::apply_universe_op(universe, entry.op);
+        if let Some(removed) = outcome.world_removed {
+            let _ = crate::on_world_removed_inner(sim_state, services, removed);
+        }
         tracing::debug!(
             "Client applied universe mutation handle={:?} at tick {}",
             entry.handle,

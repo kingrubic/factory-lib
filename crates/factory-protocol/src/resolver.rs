@@ -390,7 +390,7 @@ fn resolve_by_handle<ID: Copy + std::fmt::Debug, H: HandleMappingLookup>(
                 kind,
             })
         }
-        Some(AppliedMappings::World { .. } | AppliedMappings::Universe { .. }) => {
+        Some(AppliedMappings::World { .. } | AppliedMappings::Universe) => {
             Err(SegmentMutationErrorKind::CrossScopeRef {
                 handle,
                 op_index,
