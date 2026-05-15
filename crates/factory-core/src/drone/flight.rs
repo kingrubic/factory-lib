@@ -8,14 +8,21 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use crate::drone::messages::FlightDirection;
+
 // =============================================================================
 // Flight Request
 // =============================================================================
 
 /// Parameters for initiating a drone flight.
+///
+/// `direction` selects the owner endpoint: `Push` → owner == `from_station`
+/// (supplier dispatches); `Pull` → owner == `to_station` (demander
+/// dispatches). The owner station is derived rather than stored — see
+/// [`FlightArrays`] field documentation.
 pub struct FlightRequest {
     pub request_id: RequestId,
-    pub owner_station: StationRef,
+    pub direction: FlightDirection,
     pub from_station: StationRef,
     pub to_station: StationRef,
     pub item_type: ItemType,
@@ -78,16 +85,18 @@ pub struct ObservedFlightState {
     /// Flight ID for correlation with rendering entities.
     pub flight_id: FlightId,
     /// Progress along flight path as [0.0, 1.0].
-    /// For Outbound: 0.0 = at origin, 1.0 = at destination.
-    /// For Returning: 0.0 = at destination, 1.0 = at owner.
+    /// For Outbound: 0.0 = at owner, 1.0 = at far endpoint.
+    /// For Returning: 0.0 = at far endpoint, 1.0 = at owner.
     pub progress: f32,
     /// Remaining ticks until arrival (0 if already arrived).
     pub remaining_ticks: Ticks,
     /// Current flight state.
     pub state: DroneFlightState,
-    /// Origin station (from_station for Outbound, to_station for Returning).
+    /// Origin station for the current leg. Outbound: owner (drone
+    /// home); Returning: the far endpoint.
     pub origin: StationRef,
-    /// Destination station (to_station for Outbound, owner_station for Returning).
+    /// Destination station for the current leg. Outbound: the far
+    /// endpoint; Returning: owner.
     pub destination: StationRef,
     /// Item type being carried.
     pub item_type: ItemType,
@@ -142,20 +151,26 @@ pub struct FlightCleanupEntry {
 /// no flight to clean up). `cleanup_for_removed_station` only ever
 /// returns one of the three variants below.
 ///
-/// * `OwnerKilledOutbound` — owner was the removed station, flight
-///   was Outbound at removal: slot freed; no `DroneReturn` will
-///   fire; the demander's reservation is still live and the network
-///   layer must emit `DemandExpired` to release it.
-/// * `OwnerKilledReturning` — owner was the removed station, flight
-///   was already Returning: cargo was already delivered (the demand
-///   already cleared on the previous tick), slot freed; no further
-///   action needed.
-/// * `Converted` — `from` or `to` matched the removed station while
-///   the flight was Outbound: the flight is converted to Returning
-///   so the drone goes home empty, the cargo never arrives, and the
-///   network layer emits `DemandExpired` to release the demander's
-///   reservation. The legitimate `DroneReturn` at the new
-///   `arrival_tick` still fires for the owner.
+/// Owner-vs-non-owner is decided by direction: `Push` → owner is
+/// `from_station`, `Pull` → owner is `to_station`. The cleanup pass
+/// derives owner via `FlightArrays::owner_station_at`.
+///
+/// * `OwnerKilledOutbound` — the removed station was the flight's
+///   owner (drone home), flight was Outbound at removal: slot freed;
+///   no `DroneReturn` will fire; the demander's reservation is still
+///   live and the network layer must emit `DemandExpired` to release
+///   it.
+/// * `OwnerKilledReturning` — the removed station was the flight's
+///   owner, flight was already Returning: cargo was already delivered
+///   (the demand already cleared on the previous tick), slot freed;
+///   no further action needed.
+/// * `Converted` — the non-owner endpoint (`to` for Push, `from` for
+///   Pull) matched the removed station while the flight was Outbound:
+///   the flight is converted to Returning so the drone goes home
+///   empty, the cargo never arrives, and the network layer emits
+///   `DemandExpired` to release the demander's reservation. The
+///   legitimate `DroneReturn` at the new `arrival_tick` still fires
+///   for the owner.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum FlightCleanupDisposition {
     OwnerKilledOutbound,
@@ -173,12 +188,14 @@ pub struct CompletedFlight {
     /// demand identifier for wire-ingest pending-request
     /// revalidation (`docs/claude/drone-subsystem.md` §6).
     pub request_id: RequestId,
-    /// Station that owns the drone.
-    pub owner_station: StationRef,
-    /// Source station of the trip.
+    /// Source station of the trip (the supplier, regardless of direction).
     pub from_station: StationRef,
-    /// Destination station of the trip.
+    /// Destination station of the trip (the demander, regardless of
+    /// direction).
     pub to_station: StationRef,
+    /// Cargo direction. Owner station is derived: `Push` → `from_station`,
+    /// `Pull` → `to_station`.
+    pub direction: FlightDirection,
     /// Item type delivered.
     pub item_type: ItemType,
     /// Quantity delivered.
@@ -212,11 +229,18 @@ pub struct FlightArrays {
     request_ids: Vec<RequestId>,
     /// One-way travel time in ticks (for return journey calculation).
     travel_ticks: Vec<Ticks>,
-    /// Station that owns the drone (where it returns to).
-    owner_stations: Vec<StationRef>,
-    /// Source station (where cargo was picked up).
+    /// Cargo direction. Combined with `from_stations` / `to_stations` this
+    /// encodes the owner station: `Push` → owner == `from_stations[i]`,
+    /// `Pull` → owner == `to_stations[i]`. The owner is the dispatcher
+    /// (drone home) per `docs/claude/drone-subsystem.md` §"Owner-relative
+    /// naming"; storage keeps cargo endpoints (supplier / demander) in
+    /// `from` / `to` and uses `directions` to recover which is the owner.
+    directions: Vec<FlightDirection>,
+    /// Source station (where cargo is picked up — always the supplier,
+    /// regardless of direction).
     from_stations: Vec<StationRef>,
-    /// Destination station (where cargo is being delivered).
+    /// Destination station (where cargo is delivered — always the
+    /// demander, regardless of direction).
     to_stations: Vec<StationRef>,
     /// Item type being carried.
     item_types: Vec<ItemType>,
@@ -262,7 +286,7 @@ impl FlightArrays {
             self.states[idx] = DroneFlightState::Outbound;
             self.request_ids[idx] = req.request_id;
             self.travel_ticks[idx] = req.travel_ticks;
-            self.owner_stations[idx] = req.owner_station;
+            self.directions[idx] = req.direction;
             self.from_stations[idx] = req.from_station;
             self.to_stations[idx] = req.to_station;
             self.item_types[idx] = req.item_type;
@@ -281,7 +305,7 @@ impl FlightArrays {
         self.states.push(DroneFlightState::Outbound);
         self.request_ids.push(req.request_id);
         self.travel_ticks.push(req.travel_ticks);
-        self.owner_stations.push(req.owner_station);
+        self.directions.push(req.direction);
         self.from_stations.push(req.from_station);
         self.to_stations.push(req.to_station);
         self.item_types.push(req.item_type);
@@ -336,12 +360,30 @@ impl FlightArrays {
         self.travel_ticks.get(id.0 as usize).copied()
     }
 
-    /// Returns the owner station for a flight.
+    /// Returns the owner station for a flight (derived from direction +
+    /// from/to). `Push` → `from_station`, `Pull` → `to_station`.
     pub fn owner_station(&self, id: FlightId) -> Option<StationRef> {
         if !self.is_active(id) {
             return None;
         }
-        self.owner_stations.get(id.0 as usize).copied()
+        Some(self.owner_station_at(id.0 as usize))
+    }
+
+    /// Internal: derive the owner station for an index. Caller must
+    /// ensure the slot is active; index must be in bounds.
+    fn owner_station_at(&self, idx: usize) -> StationRef {
+        match self.directions[idx] {
+            FlightDirection::Push => self.from_stations[idx],
+            FlightDirection::Pull => self.to_stations[idx],
+        }
+    }
+
+    /// Returns the cargo direction for a flight.
+    pub fn direction(&self, id: FlightId) -> Option<FlightDirection> {
+        if !self.is_active(id) {
+            return None;
+        }
+        self.directions.get(id.0 as usize).copied()
     }
 
     /// Returns the destination station for a flight.
@@ -427,9 +469,9 @@ impl FlightArrays {
                 completed.push(CompletedFlight {
                     flight_id: FlightId(i as u32),
                     request_id: self.request_ids[i],
-                    owner_station: self.owner_stations[i],
                     from_station: self.from_stations[i],
                     to_station: self.to_stations[i],
+                    direction: self.directions[i],
                     item_type: self.item_types[i],
                     quantity: self.quantities[i],
                     dest_slot: self.dest_slots[i],
@@ -455,7 +497,8 @@ impl FlightArrays {
     }
 
     /// Cleans up flights touching a removed station per the
-    /// station-removal contract:
+    /// station-removal contract. Owner is derived from direction
+    /// (Push → `from_station`, Pull → `to_station`):
     ///
     /// * **Owner == removed (Outbound):** the drone has no home left.
     ///   `complete_flight` frees the slot; cargo is silently lost —
@@ -468,21 +511,21 @@ impl FlightArrays {
     ///   delivered (that's how the flight became Returning), so the
     ///   demander's pending entry is already cleared. Slot freed,
     ///   no further action needed.
-    /// * **State == Outbound and (from == removed or to == removed):**
-    ///   the drone is mid-trip but the supplier or destination is
-    ///   gone. Convert the flight to `Returning`, set the new
-    ///   `arrival_tick` to `current_tick + travel_ticks` (one full
-    ///   one-way trip back to the owner — same accounting
-    ///   `advance_flights` uses for normal returns). The drone goes
-    ///   home empty; cargo in flight is lost (supplier already lost
-    ///   it at pickup, demander never gets it). The owner's
-    ///   `available_drones` will increment when `DroneReturn` fires
-    ///   at the new arrival_tick, so the in-flight counter stays
-    ///   consistent. The caller emits `DemandExpired` to release the
-    ///   demander's reservation since the cargo will not arrive.
-    /// * **State == Returning** with from/to matching: no-op. The
-    ///   drone is already going home; from/to are vestigial post-
-    ///   delivery and the owner is what matters.
+    /// * **State == Outbound and non-owner endpoint == removed:** the
+    ///   drone is mid-trip but the supplier or destination (whichever
+    ///   isn't the drone home) is gone. Convert the flight to
+    ///   `Returning`, set the new `arrival_tick` to
+    ///   `current_tick + travel_ticks` (one full one-way trip back
+    ///   to the owner — same accounting `advance_flights` uses for
+    ///   normal returns). The drone goes home empty; cargo in flight
+    ///   is lost. The owner's `available_drones` will increment when
+    ///   `DroneReturn` fires at the new arrival_tick, so the in-flight
+    ///   counter stays consistent. The caller emits `DemandExpired`
+    ///   to release the demander's reservation since the cargo will
+    ///   not arrive.
+    /// * **State == Returning** with non-owner endpoint matching:
+    ///   no-op. The drone is already going home; the non-owner
+    ///   endpoint is post-delivery and the owner is what matters.
     ///
     /// Returns one [`FlightCleanupEntry`] per killed-or-converted
     /// flight, in flight-id order, carrying the disposition that
@@ -498,7 +541,7 @@ impl FlightArrays {
                 continue;
             }
             let id = FlightId(i as u32);
-            if self.owner_stations[i] == removed {
+            if self.owner_station_at(i) == removed {
                 let disposition = match self.states[i] {
                     DroneFlightState::Outbound => FlightCleanupDisposition::OwnerKilledOutbound,
                     DroneFlightState::Returning => FlightCleanupDisposition::OwnerKilledReturning,
@@ -578,11 +621,7 @@ impl FlightArrays {
         debug_assert_eq!(self.states.len(), len, "states length mismatch");
         debug_assert_eq!(self.request_ids.len(), len, "request_ids length mismatch");
         debug_assert_eq!(self.travel_ticks.len(), len, "travel_ticks length mismatch");
-        debug_assert_eq!(
-            self.owner_stations.len(),
-            len,
-            "owner_stations length mismatch"
-        );
+        debug_assert_eq!(self.directions.len(), len, "directions length mismatch");
         debug_assert_eq!(
             self.from_stations.len(),
             len,
@@ -658,10 +697,18 @@ impl FlightArrays {
             (elapsed as f32 / travel_ticks as f32).clamp(0.0, 1.0)
         };
 
-        // Determine origin and destination based on flight state
+        // Determine origin and destination based on flight state.
+        // The drone's physical path is `owner → far_endpoint → owner`,
+        // where `owner` is derived from direction (Push → from, Pull → to)
+        // and `far_endpoint` is the other cargo endpoint.
+        let owner = self.owner_station_at(idx);
+        let far_endpoint = match self.directions[idx] {
+            FlightDirection::Push => self.to_stations[idx],
+            FlightDirection::Pull => self.from_stations[idx],
+        };
         let (origin, destination) = match state {
-            DroneFlightState::Outbound => (self.from_stations[idx], self.to_stations[idx]),
-            DroneFlightState::Returning => (self.to_stations[idx], self.owner_stations[idx]),
+            DroneFlightState::Outbound => (owner, far_endpoint),
+            DroneFlightState::Returning => (far_endpoint, owner),
         };
 
         Some(ObservedFlightState {
@@ -733,7 +780,7 @@ mod tests {
 
         let id = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -762,7 +809,7 @@ mod tests {
 
         let id1 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -780,7 +827,7 @@ mod tests {
         // Next flight should reuse the same slot
         let id2 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 2),
+            direction: FlightDirection::Pull,
             from_station: station(0, 3),
             to_station: station(0, 2),
             item_type: 2,
@@ -804,7 +851,7 @@ mod tests {
         // Create three flights with different arrival times
         let _id1 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -819,7 +866,7 @@ mod tests {
 
         let _id2 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 2),
             to_station: station(0, 0),
             item_type: 2,
@@ -834,7 +881,7 @@ mod tests {
 
         let _id3 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 3),
             to_station: station(0, 0),
             item_type: 3,
@@ -863,7 +910,7 @@ mod tests {
         // Create flight with specific travel_ticks
         let id = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -899,7 +946,7 @@ mod tests {
         // Flight starts at tick 0, arrives at tick 100, travel_ticks = 100.
         let id = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 2),
             item_type: 1,
@@ -934,7 +981,7 @@ mod tests {
 
         let id = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -964,15 +1011,16 @@ mod tests {
     fn observe_at_returning_swaps_origin_and_destination() {
         let mut flights = FlightArrays::new();
 
-        let owner = station(0, 0);
-        let from = station(0, 1);
-        let to = station(0, 2);
+        // Push: drone home (owner) is `from_station`; far endpoint is
+        // `to_station`. Drone path is `home → far → home`.
+        let home = station(0, 1);
+        let far = station(0, 2);
 
         let id = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: owner,
-            from_station: from,
-            to_station: to,
+            direction: FlightDirection::Push,
+            from_station: home,
+            to_station: far,
             item_type: 1,
             quantity: 10,
             source_slot: StationSlotId(0),
@@ -983,20 +1031,20 @@ mod tests {
             transport_mode: TransportMode::Local,
         });
 
-        // Outbound: origin = from_station, destination = to_station.
+        // Outbound: drone leaves home heading to far.
         let obs = flights.observe_at(id, 0).unwrap();
-        assert_eq!(obs.origin, from);
-        assert_eq!(obs.destination, to);
+        assert_eq!(obs.origin, home);
+        assert_eq!(obs.destination, far);
         assert_eq!(obs.state, DroneFlightState::Outbound);
 
         // Transition to Returning and set a new arrival tick for the return leg.
         flights.set_state(id, DroneFlightState::Returning);
         flights.set_arrival_tick(id, 100);
 
-        // Returning: origin = to_station, destination = owner_station.
+        // Returning: drone leaves far heading home.
         let obs = flights.observe_at(id, 50).unwrap();
-        assert_eq!(obs.origin, to);
-        assert_eq!(obs.destination, owner);
+        assert_eq!(obs.origin, far);
+        assert_eq!(obs.destination, home);
         assert_eq!(obs.state, DroneFlightState::Returning);
     }
 
@@ -1011,7 +1059,7 @@ mod tests {
         // Flight 1: Outbound, arrives at tick 5.
         let id1 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -1027,7 +1075,7 @@ mod tests {
         // Flight 2: Also arrives at tick 5, but transition it to Returning.
         let id2 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 2),
             to_station: station(0, 0),
             item_type: 2,
@@ -1054,7 +1102,7 @@ mod tests {
         // Flight 1: Outbound, arrives at tick 5 -- should NOT appear.
         let _id1 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 1),
             to_station: station(0, 0),
             item_type: 1,
@@ -1070,7 +1118,7 @@ mod tests {
         // Flight 2: Transition to Returning, arrives at tick 5.
         let id2 = flights.start_flight(FlightRequest {
             request_id: RequestId::new(0, 0, 0),
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: station(0, 2),
             to_station: station(0, 0),
             item_type: 2,
@@ -1092,7 +1140,8 @@ mod tests {
 
     /// Owner-removal kills the flight slot. The drone has no home left;
     /// cargo (if Outbound) is silently lost. Returns the request_id so
-    /// the caller can prune `pending_dispatches`.
+    /// the caller can prune `pending_dispatches`. Push setup: owner is
+    /// `from_station`.
     #[test]
     fn cleanup_for_removed_station_owner_kills_flight() {
         let mut flights = FlightArrays::new();
@@ -1100,8 +1149,8 @@ mod tests {
         let request_id = RequestId::new(0, 0, 42);
         let id = flights.start_flight(FlightRequest {
             request_id,
-            owner_station: owner,
-            from_station: station(0, 1),
+            direction: FlightDirection::Push,
+            from_station: owner,
             to_station: station(0, 2),
             item_type: 1,
             quantity: 5,
@@ -1129,7 +1178,8 @@ mod tests {
         assert_eq!(flights.active_count(), 0);
     }
 
-    /// Outbound flight whose `from` station is removed converts to
+    /// Outbound Pull flight whose `from` station (the supplier, the
+    /// non-owner endpoint under Pull) is removed converts to
     /// `Returning` and the new arrival_tick is `current_tick +
     /// travel_ticks`. Drone goes home empty; cargo lost.
     #[test]
@@ -1139,7 +1189,7 @@ mod tests {
         let request_id = RequestId::new(0, 0, 7);
         let id = flights.start_flight(FlightRequest {
             request_id,
-            owner_station: station(0, 0),
+            direction: FlightDirection::Pull,
             from_station: supplier,
             to_station: station(0, 2),
             item_type: 1,
@@ -1166,9 +1216,9 @@ mod tests {
         assert_eq!(flights.arrival_tick(id), Some(58));
     }
 
-    /// Outbound flight whose `to` station is removed converts to
-    /// `Returning` (same path as supplier-removal). Sanity check that
-    /// the predicate matches both endpoints.
+    /// Outbound Push flight whose `to` station (demander, the
+    /// non-owner endpoint) is removed converts to `Returning`. Owner
+    /// (`from_station` under Push) is alive; drone goes home empty.
     #[test]
     fn cleanup_for_removed_station_outbound_destination_converts_to_returning() {
         let mut flights = FlightArrays::new();
@@ -1176,7 +1226,7 @@ mod tests {
         let request_id = RequestId::new(0, 0, 11);
         let id = flights.start_flight(FlightRequest {
             request_id,
-            owner_station: station(0, 0),
+            direction: FlightDirection::Push,
             from_station: station(0, 1),
             to_station: dest,
             item_type: 1,
@@ -1202,9 +1252,10 @@ mod tests {
         assert_eq!(flights.arrival_tick(id), Some(24));
     }
 
-    /// Already-returning flight whose `from`/`to` matches the removed
-    /// station is left alone — those fields are post-delivery
-    /// vestigial; the drone is going home regardless.
+    /// Already-returning flight whose non-owner endpoint matches the
+    /// removed station is left alone — the drone is going home
+    /// regardless, and the non-owner endpoint is post-delivery
+    /// metadata.
     #[test]
     fn cleanup_for_removed_station_returning_flight_unaffected() {
         let mut flights = FlightArrays::new();
@@ -1212,7 +1263,7 @@ mod tests {
         let request_id = RequestId::new(0, 0, 21);
         let id = flights.start_flight(FlightRequest {
             request_id,
-            owner_station: station(0, 0),
+            direction: FlightDirection::Push,
             from_station: station(0, 1),
             to_station: dest,
             item_type: 1,

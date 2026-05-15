@@ -510,7 +510,7 @@ impl DroneNetwork {
                 distance,
                 transport_mode,
                 cost_config,
-                request.demander,
+                FlightDirection::Pull,
                 &mut flights,
             ) {
                 fulfilled_keys.push(request_id);
@@ -601,7 +601,7 @@ impl DroneNetwork {
                     distance,
                     transport_mode,
                     cost_config,
-                    supplier_id,
+                    FlightDirection::Push,
                     &mut flights,
                 ) {
                     fulfilled_keys.push(request_id);
@@ -640,7 +640,7 @@ impl DroneNetwork {
         distance: TransportDistance,
         transport_mode: factory_types::TransportMode,
         cost_config: &TransportCostConfig,
-        dispatcher_and_owner: StationRef,
+        direction: FlightDirection,
         flights: &mut FlightInfoBatch,
     ) -> Option<RequestId> {
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
@@ -666,7 +666,7 @@ impl DroneNetwork {
 
         let flight_id = flight_arrays.start_flight(FlightRequest {
             request_id: request.request_id,
-            owner_station: dispatcher_and_owner,
+            direction,
             from_station: supplier_id,
             to_station: request.demander,
             item_type: request.item_type,
@@ -682,11 +682,6 @@ impl DroneNetwork {
             network_id,
             transport_mode,
         });
-        let direction = if dispatcher_and_owner == supplier_id {
-            FlightDirection::Push
-        } else {
-            FlightDirection::Pull
-        };
         let (src_ref, dst_ref, src_pos, dst_pos, fi_src_slot, fi_dst_slot) = match direction {
             FlightDirection::Push => (
                 supplier_id,
@@ -727,14 +722,14 @@ impl DroneNetwork {
 
         supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
 
-        // Phase 1.6 reservation: for PUSH (dispatcher_and_owner ==
-        // supplier_id) the supplier provides the drone and energy.
-        // Decrement the cache so subsequent matches in this pass —
-        // and the next pre-broadcast pass — can't over-commit the
-        // same supplier. For PULL the demander provides both; the
-        // caller (`schedule_pull_trips`) tracks per-pass demander
-        // budgets locally and does not touch the cache.
-        if dispatcher_and_owner == supplier_id {
+        // Phase 1.6 reservation: for PUSH the supplier provides the
+        // drone and energy. Decrement the cache so subsequent matches
+        // in this pass — and the next pre-broadcast pass — can't
+        // over-commit the same supplier. For PULL the demander
+        // provides both; the caller (`schedule_pull_trips`) tracks
+        // per-pass demander budgets locally and does not touch the
+        // cache.
+        if direction == FlightDirection::Push {
             supplier_cache.decrement_drone_availability(supplier_id, transport_mode);
             supplier_cache.decrement_energy_reserve(supplier_id, energy_cost);
         }

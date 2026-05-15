@@ -6,7 +6,7 @@ Design-of-record for the cross-segment / cross-world drone scheduler and its ser
 
 ## 1. Purpose
 
-Drones move items between stations. A station is part of exactly one segment; segments belong to worlds; drone networks span segments and (potentially) span worlds. A drone flight is therefore a cross-segment (and possibly cross-world) coordination event: the source station, the destination station, and the owner station (the one whose drone makes the trip) can each be in different segments.
+Drones move items between stations. A station is part of exactly one segment; segments belong to worlds; drone networks span segments and (potentially) span worlds. A drone flight is therefore a cross-segment (and possibly cross-world) coordination event: the source station and the destination station can be in different segments, and the owner station (the one whose drone makes the trip — always one of the two endpoints, selected by `FlightDirection`) introduces a third per-tick segment dependency for the dispatch/return events.
 
 The simulation has to keep all three sides — source's outbound, destination's inbound, owner's drone count — coherent across server and clients regardless of which worlds each client subscribes to. This is the only sub-system that *cannot* be expressed as same-world-only state, which is why drones get a dedicated treatment.
 
@@ -339,6 +339,16 @@ differs. Note: `FlightDirection` (Push / Pull) is the cargo-flow
 axis and is distinct from `TransportMode` (Local / Global), which
 parameterises energy cost and range — both fields ride on
 `FlightInfo`.
+
+**Wire vs storage vocabulary.** Wire `FlightInfo` uses owner-relative
+names (`src` = owner, `dst` = far endpoint). The server-side SoA
+`FlightArrays` uses cargo-relative names (`from_stations` = supplier,
+`to_stations` = demander, always — regardless of direction) and
+stores `directions: Vec<FlightDirection>` to recover which endpoint is
+the owner. Helpers `FlightArrays::owner_station(id)` and the internal
+`owner_station_at(idx)` derive the owner: `Push` → `from`,
+`Pull` → `to`. Cleanup, return-arrival accounting, and observe-state
+rendering all route through this derivation.
 
 ### Four event kinds + per-segment processor
 
