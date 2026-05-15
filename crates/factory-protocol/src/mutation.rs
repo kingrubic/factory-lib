@@ -931,6 +931,18 @@ pub enum SegmentMutationErrorKind {
         op_index: u16,
         kind: WireRefKind,
     },
+    /// A `Remove*` op (`RemoveFactory`, `RemoveStorage`, `RemoveRouter`,
+    /// `RemoveStation`, `RemoveBelt`, `RemoveFluidNode`, `RemoveTank`,
+    /// `RemovePassiveFluidSource`) carried a `PendingInScheduled`
+    /// cross-batch ref.
+    ///
+    /// Removal targets real entities only — cross-batch refs to pending
+    /// actions belong to cancellation
+    /// ([`CancelScheduledMutation`](crate::CancelScheduledMutation)),
+    /// not removal. The resolver rejects these before any rewrite so
+    /// the request cannot accidentally remove the entity the referenced
+    /// batch will create.
+    RemovalTargetsPending { op_index: u16, kind: WireRefKind },
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
     /// Phase 2G — the client is in `AwaitingResync` and the server
@@ -1349,6 +1361,10 @@ mod tests {
             SegmentMutationErrorKind::ConcurrentModification,
             SegmentMutationErrorKind::MutationFailed {
                 reason: "internal error".into(),
+            },
+            SegmentMutationErrorKind::RemovalTargetsPending {
+                op_index: 3,
+                kind: WireRefKind::Belt,
             },
         ];
         for variant in variants {

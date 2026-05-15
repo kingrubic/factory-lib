@@ -30,8 +30,8 @@ use factory_core::world::{
     PendingEdgeSpec, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
 };
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId,
-    ScheduledMutationHandle, SegmentId, StationId, StorageId,
+    BeltId, FactoryId, FluidNodeId, PassiveFluidSourceId, RouterId, ScheduledMutationHandle,
+    SegmentId, StationId, StorageId,
 };
 
 use crate::AppliedMappings;
@@ -436,6 +436,32 @@ macro_rules! rewrite_ref {
     }};
 }
 
+/// Rejects a `Remove*` op whose entity ref is `PendingInScheduled` with
+/// [`SegmentMutationErrorKind::RemovalTargetsPending`].
+///
+/// Removal targets real entities only; cross-batch refs to pending
+/// actions belong to cancellation (see `CancelScheduledMutation`), not
+/// removal. The rejection runs **before** `rewrite_ref!` would have
+/// rewritten the ref to `External`, so the op is dropped from the
+/// effective batch without ever reaching the segment apply path —
+/// preventing a Remove* from racing with the creating batch's apply.
+macro_rules! reject_remove_ref {
+    ($r:expr, $kind:expr, $op_idx:expr, $failures:expr, $failed:expr, $wire_ty:ident) => {{
+        if !*$failed {
+            if let $wire_ty::PendingInScheduled { op_index, .. } = *$r {
+                $failures.push((
+                    $op_idx,
+                    SegmentMutationErrorKind::RemovalTargetsPending {
+                        op_index,
+                        kind: $kind,
+                    },
+                ));
+                *$failed = true;
+            }
+        }
+    }};
+}
+
 fn rewrite_op_refs<H: HandleMappingLookup>(
     op: &mut SegmentOp,
     op_idx: u32,
@@ -453,8 +479,17 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | SegmentOp::AddPassiveFluidSource { .. } => {
             // No refs to rewrite.
         }
-        SegmentOp::RemoveFactory { factory, .. }
-        | SegmentOp::SetFactoryRecipe { factory, .. }
+        SegmentOp::RemoveFactory { factory, .. } => {
+            reject_remove_ref!(
+                factory,
+                WireRefKind::Factory,
+                op_idx,
+                failures,
+                failed,
+                FactoryIdRef
+            );
+        }
+        SegmentOp::SetFactoryRecipe { factory, .. }
         | SegmentOp::ClearFactoryRecipe { factory }
         | SegmentOp::ResizeFactoryBuffers { factory, .. }
         | SegmentOp::SetFactoryRecipeWithBuffers { factory, .. }
@@ -475,8 +510,17 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.factories.as_slice()
             );
         }
-        SegmentOp::RemoveStorage { storage, .. }
-        | SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
+        SegmentOp::RemoveStorage { storage, .. } => {
+            reject_remove_ref!(
+                storage,
+                WireRefKind::Storage,
+                op_idx,
+                failures,
+                failed,
+                StorageIdRef
+            );
+        }
+        SegmentOp::SetStorageSlotLimitConfigId { storage, .. }
         | SegmentOp::SetStorageMode { storage, .. }
         | SegmentOp::StoragePull { storage, .. }
         | SegmentOp::StorageSetSlot { storage, .. }
@@ -498,21 +542,26 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
             );
         }
         SegmentOp::RemoveRouter { router, .. } => {
-            rewrite_ref!(
+            reject_remove_ref!(
                 router,
                 WireRefKind::Router,
                 op_idx,
-                handle_index,
-                request_segment,
                 failures,
                 failed,
-                RouterIdRef,
-                RouterId,
-                |m: &SegmentIdMappings| m.routers.as_slice()
+                RouterIdRef
             );
         }
-        SegmentOp::RemoveStation { station, .. }
-        | SegmentOp::SetStationSlotItemType { station, .. }
+        SegmentOp::RemoveStation { station, .. } => {
+            reject_remove_ref!(
+                station,
+                WireRefKind::Station,
+                op_idx,
+                failures,
+                failed,
+                StationIdRef
+            );
+        }
+        SegmentOp::SetStationSlotItemType { station, .. }
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
         | SegmentOp::SetStationDroneCount { station, .. }
@@ -531,7 +580,10 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.stations.as_slice()
             );
         }
-        SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
+        SegmentOp::RemoveBelt { belt } => {
+            reject_remove_ref!(belt, WireRefKind::Belt, op_idx, failures, failed, BeltIdRef);
+        }
+        SegmentOp::DisconnectBeltEnd { belt, .. } => {
             rewrite_ref!(
                 belt,
                 WireRefKind::Belt,
@@ -571,7 +623,17 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
-        SegmentOp::RemoveFluidNode { node } | SegmentOp::AddTank { node, .. } => {
+        SegmentOp::RemoveFluidNode { node } => {
+            reject_remove_ref!(
+                node,
+                WireRefKind::FluidNode,
+                op_idx,
+                failures,
+                failed,
+                FluidNodeIdRef
+            );
+        }
+        SegmentOp::AddTank { node, .. } => {
             rewrite_ref!(
                 node,
                 WireRefKind::FluidNode,
@@ -612,21 +674,26 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
             );
         }
         SegmentOp::RemoveTank { tank } => {
-            rewrite_ref!(
+            reject_remove_ref!(
                 tank,
                 WireRefKind::FluidTank,
                 op_idx,
-                handle_index,
-                request_segment,
                 failures,
                 failed,
-                FluidTankIdRef,
-                FluidTankId,
-                |m: &SegmentIdMappings| m.fluid_tanks.as_slice()
+                FluidTankIdRef
             );
         }
-        SegmentOp::RemovePassiveFluidSource { source }
-        | SegmentOp::DetachPassiveFluidSource { source } => {
+        SegmentOp::RemovePassiveFluidSource { source } => {
+            reject_remove_ref!(
+                source,
+                WireRefKind::PassiveFluidSource,
+                op_idx,
+                failures,
+                failed,
+                PassiveFluidSourceIdRef
+            );
+        }
+        SegmentOp::DetachPassiveFluidSource { source } => {
             rewrite_ref!(
                 source,
                 WireRefKind::PassiveFluidSource,
@@ -992,5 +1059,273 @@ mod tests {
             failures[0].1,
             SegmentMutationErrorKind::UnresolvedHandle { .. }
         ));
+    }
+
+    // =========================================================================
+    // Remove* + PendingInScheduled boundary
+    //
+    // Removal targets real entities only; cross-batch refs to pending
+    // actions belong to cancellation (CancelScheduledMutation). The
+    // resolver rejects every Remove* variant carrying a
+    // PendingInScheduled ref with `RemovalTargetsPending`, even when the
+    // handle would otherwise resolve — proving the rejection runs
+    // before the rewrite. A separate regression confirms `External`
+    // refs in the same Remove* variants still pass through cleanly.
+    // =========================================================================
+
+    /// Builds a populated `SegmentIdMappings` so a resolver run against
+    /// the mirror would otherwise succeed for any of the 8 Remove*
+    /// variants. If the rejection were wired *after* the rewrite, these
+    /// tests would silently start rewriting the ref to `External` and
+    /// only fail on a downstream effect — so the mappings are
+    /// deliberately rich to make any regression visible.
+    fn populated_mappings() -> SegmentIdMappings {
+        use factory_types::{
+            BeltId, FluidNodeId, FluidTankId, PassiveFluidSourceId, RouterId, StationId, StorageId,
+        };
+        SegmentIdMappings {
+            factories: vec![(0, FactoryId(1), 1)],
+            storages: vec![(0, StorageId(1), 1)],
+            routers: vec![(0, RouterId(1), 1)],
+            stations: vec![(0, StationId(1), 1)],
+            belts: vec![(0, BeltId(1), 1)],
+            fluid_nodes: vec![(0, FluidNodeId(1), 1)],
+            fluid_tanks: vec![(0, FluidTankId(1), 1)],
+            fluid_sources: vec![(0, PassiveFluidSourceId(1), 1)],
+        }
+    }
+
+    fn populated_mirror(
+        segment_id: SegmentId,
+        handle: ScheduledMutationHandle,
+    ) -> HashMap<ScheduledMutationHandle, AppliedMappings> {
+        let mut mirror = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id,
+                mappings: populated_mappings(),
+            },
+        );
+        mirror
+    }
+
+    /// Every Remove* variant constructed with `PendingInScheduled`.
+    /// Drives the parameterized rejection test below.
+    fn remove_ops_pending(handle: ScheduledMutationHandle) -> Vec<(SegmentOp, WireRefKind)> {
+        use factory_core::world::{
+            BeltIdRef, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, RouterIdRef,
+            StationIdRef, StorageIdRef,
+        };
+        let pis_factory = FactoryIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_storage = StorageIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_router = RouterIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_station = StationIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_belt = BeltIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_node = FluidNodeIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_tank = FluidTankIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        let pis_source = PassiveFluidSourceIdRef::PendingInScheduled {
+            handle,
+            op_index: 0,
+        };
+        vec![
+            (
+                SegmentOp::RemoveFactory {
+                    factory: pis_factory,
+                    cascade: false,
+                },
+                WireRefKind::Factory,
+            ),
+            (
+                SegmentOp::RemoveStorage {
+                    storage: pis_storage,
+                    cascade: false,
+                },
+                WireRefKind::Storage,
+            ),
+            (
+                SegmentOp::RemoveRouter {
+                    router: pis_router,
+                    cascade: false,
+                },
+                WireRefKind::Router,
+            ),
+            (
+                SegmentOp::RemoveStation {
+                    station: pis_station,
+                    cascade: false,
+                },
+                WireRefKind::Station,
+            ),
+            (SegmentOp::RemoveBelt { belt: pis_belt }, WireRefKind::Belt),
+            (
+                SegmentOp::RemoveFluidNode { node: pis_node },
+                WireRefKind::FluidNode,
+            ),
+            (
+                SegmentOp::RemoveTank { tank: pis_tank },
+                WireRefKind::FluidTank,
+            ),
+            (
+                SegmentOp::RemovePassiveFluidSource { source: pis_source },
+                WireRefKind::PassiveFluidSource,
+            ),
+        ]
+    }
+
+    /// Every Remove* variant carrying a `PendingInScheduled` ref is
+    /// rejected with `RemovalTargetsPending`, **even when the
+    /// referenced handle would otherwise resolve cleanly**. The mirror
+    /// here has every kind populated at `op_index = 0`, so any
+    /// regression that lets the resolver rewrite the ref first would
+    /// silently succeed without this test.
+    #[test]
+    fn every_remove_op_rejects_pending_in_scheduled() {
+        let segment_id = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mirror = populated_mirror(segment_id, handle);
+
+        for (op, kind) in remove_ops_pending(handle) {
+            let mut ops = vec![op.clone()];
+            let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_id);
+            assert_eq!(
+                failures.len(),
+                1,
+                "Remove* with PendingInScheduled should produce exactly one failure for {op:?}, got {failures:?}",
+            );
+            let (op_idx, err) = &failures[0];
+            assert_eq!(*op_idx, 0);
+            match err {
+                SegmentMutationErrorKind::RemovalTargetsPending {
+                    op_index,
+                    kind: failed_kind,
+                } => {
+                    assert_eq!(*op_index, 0);
+                    assert_eq!(
+                        *failed_kind, kind,
+                        "kind mismatch in rejection for {op:?}: expected {kind:?} got {failed_kind:?}",
+                    );
+                }
+                other => panic!("expected RemovalTargetsPending for {op:?}, got {other:?}",),
+            }
+            // Confirm the ref was NOT rewritten — every Remove* should
+            // be left as PendingInScheduled so the cascade filter drops
+            // the op.
+            assert!(
+                matches!(
+                    &ops[0],
+                    SegmentOp::RemoveFactory {
+                        factory: FactoryIdRef::PendingInScheduled { .. },
+                        ..
+                    } | SegmentOp::RemoveStorage {
+                        storage: factory_core::world::StorageIdRef::PendingInScheduled { .. },
+                        ..
+                    } | SegmentOp::RemoveRouter {
+                        router: factory_core::world::RouterIdRef::PendingInScheduled { .. },
+                        ..
+                    } | SegmentOp::RemoveStation {
+                        station: factory_core::world::StationIdRef::PendingInScheduled { .. },
+                        ..
+                    } | SegmentOp::RemoveBelt {
+                        belt: factory_core::world::BeltIdRef::PendingInScheduled { .. },
+                    } | SegmentOp::RemoveFluidNode {
+                        node: factory_core::world::FluidNodeIdRef::PendingInScheduled { .. },
+                    } | SegmentOp::RemoveTank {
+                        tank: factory_core::world::FluidTankIdRef::PendingInScheduled { .. },
+                    } | SegmentOp::RemovePassiveFluidSource {
+                        source: factory_core::world::PassiveFluidSourceIdRef::PendingInScheduled { .. },
+                    },
+                ),
+                "rejection ran AFTER rewrite for {op:?}: ref is no longer PendingInScheduled in {:?}",
+                ops[0],
+            );
+        }
+    }
+
+    /// `RemoveBelt` with an `External` ref must pass through the
+    /// resolver untouched (no failures). Regression for the rejection
+    /// landing too aggressively — Remove* with a real entity ref is
+    /// the supported call shape.
+    #[test]
+    fn remove_belt_with_external_ref_passes_through() {
+        use factory_core::world::BeltIdRef;
+        use factory_types::BeltId;
+        let segment_id = SegmentId::new(1, 0);
+        let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        let mut ops = vec![SegmentOp::RemoveBelt {
+            belt: BeltIdRef::External {
+                id: BeltId(99),
+                generation: 4,
+            },
+        }];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_id);
+        assert!(
+            failures.is_empty(),
+            "Remove* with External should pass through, got {failures:?}",
+        );
+        match &ops[0] {
+            SegmentOp::RemoveBelt {
+                belt: BeltIdRef::External { id, generation },
+            } => {
+                assert_eq!(*id, BeltId(99));
+                assert_eq!(*generation, 4);
+            }
+            other => panic!("expected RemoveBelt(External) unchanged, got {other:?}"),
+        }
+    }
+
+    /// `RemoveStation` with `External` regression — the most complex
+    /// Remove* variant in the wire family. Pairs with the parameterized
+    /// rejection test above to ensure External + cascade still works.
+    #[test]
+    fn remove_station_with_external_ref_passes_through() {
+        use factory_core::world::StationIdRef;
+        use factory_types::StationId;
+        let segment_id = SegmentId::new(1, 0);
+        let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        let mut ops = vec![SegmentOp::RemoveStation {
+            station: StationIdRef::External {
+                id: StationId(7),
+                generation: 2,
+            },
+            cascade: true,
+        }];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_id);
+        assert!(
+            failures.is_empty(),
+            "Remove* with External should pass through, got {failures:?}",
+        );
+        match &ops[0] {
+            SegmentOp::RemoveStation {
+                station: StationIdRef::External { id, generation },
+                cascade,
+            } => {
+                assert_eq!(*id, StationId(7));
+                assert_eq!(*generation, 2);
+                assert!(*cascade);
+            }
+            other => panic!("expected RemoveStation(External) unchanged, got {other:?}"),
+        }
     }
 }

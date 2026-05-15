@@ -57,6 +57,17 @@ Same shape for `StorageIdRef`, `BeltIdRef`, `RouterIdRef`, `StationIdRef`,
   batch's `SegmentIdMappings`. Fails per-op as `UnresolvedHandle` if the handle
   is unknown, cancelled, failed, or out of range.
 
+  **Not accepted on `Remove*` ops.** Removal targets real entities only;
+  cross-batch references to pending actions belong to cancellation
+  ([`CancelScheduledMutation`](../../crates/factory-protocol/src/lib.rs)), not
+  removal. The resolver rejects every `Remove*` carrying a
+  `PendingInScheduled` (in any of the eight Remove* variants:
+  `RemoveFactory`, `RemoveStorage`, `RemoveRouter`, `RemoveStation`,
+  `RemoveBelt`, `RemoveFluidNode`, `RemoveTank`,
+  `RemovePassiveFluidSource`) with
+  `SegmentMutationErrorKind::RemovalTargetsPending` *before* the rewrite
+  step, so the op can never race with the creating batch's apply.
+
 `SegmentIdMappings` (broadcast in `AppliedSegmentMutation`) carries
 `(pending_index, id, generation)` tuples for every kind so clients can
 record the initial generation alongside the new id and reference the
@@ -70,7 +81,11 @@ Concretely (`factory-server/src/lib.rs:apply_single_mutation`):
 1. **Cross-batch resolver** rewrites every `PendingInScheduled` into
    `External { id, generation }` using the handle index. Unresolvable
    refs become per-op `UnresolvedHandle` failures and the containing op
-   is dropped from the effective batch.
+   is dropped from the effective batch. The resolver also enforces the
+   "Remove* targets `External` only" rule: a `Remove*` op carrying a
+   `PendingInScheduled` ref short-circuits to `RemovalTargetsPending`
+   without attempting a rewrite, so the op is dropped before reaching
+   the segment apply path.
 2. **Wire validation** (`collect_wire_validation_failures`) walks every
    op's `External` refs and checks each generation claim against the
    per-array sidecar via `Universe::validate_*_ref`. Stale refs become
@@ -111,6 +126,10 @@ Wire rejections distinguish:
   separate "re-fetch state" from "user error" by inspecting `actual_gen`.
 - `SegmentMutationErrorKind::UnresolvedHandle { handle, op_index, kind }` —
   cross-batch ref couldn't resolve. Per-op only (best-effort apply).
+- `SegmentMutationErrorKind::RemovalTargetsPending { op_index, kind }` —
+  a `Remove*` op carried a `PendingInScheduled` ref. Removal targets
+  real entities only; cancel the referenced batch via
+  `CancelScheduledMutation` instead. Per-op only.
 
 Per-op failures carried in `AppliedSegmentMutation::operation_failures` use the
 same `is_dependency_failure: bool` flag from the builder cascade so the

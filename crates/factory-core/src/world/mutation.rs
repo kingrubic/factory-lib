@@ -226,6 +226,27 @@ pending_id!(
 /// about ABA (tests, local builder composition) default to `generation = 0`
 /// via `From<$id>` — the pre-pass is skipped on local paths, so that default
 /// is only load-bearing when the same mutation crosses the wire.
+///
+/// Per-op acceptance of the three variants is **not** uniform across the
+/// wire surface. The current contract:
+///
+/// - `External` — accepted by every op that takes a `*IdRef`.
+/// - `Pending` — accepted by ops that may follow an in-batch `Add*`
+///   (recipe set, connect, ...). The builder's pending→real map resolves
+///   them at commit.
+/// - `PendingInScheduled` — accepted by non-removal ops only.
+///
+///   **Removal ops accept `External` only.** The eight Remove* variants
+///   in [`super::wire_ops::SegmentOp`] — `RemoveFactory`,
+///   `RemoveStorage`, `RemoveRouter`, `RemoveStation`, `RemoveBelt`,
+///   `RemoveFluidNode`, `RemoveTank`, `RemovePassiveFluidSource` —
+///   target real entities. Cross-batch refs to pending actions belong
+///   to cancellation (the `CancelScheduledMutation` wire op), not
+///   removal. The cross-batch resolver in `factory-protocol`
+///   (`factory_protocol::resolver::resolve_cross_batch_refs`) surfaces
+///   any `Remove* { … : PendingInScheduled }` as a per-op
+///   `RemovalTargetsPending` failure before the rewrite would have
+///   made it indistinguishable from an `External` ref.
 macro_rules! id_ref {
     ($(#[$meta:meta])* $ref_name:ident, $id:ty, $pending:ty) => {
         $(#[$meta])*
