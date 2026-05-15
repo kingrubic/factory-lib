@@ -109,9 +109,13 @@ Watch for: satisfaction outside [0, 1024], stale `last_observed_power`, station 
 Watch for: volume loss/gain during flow, capacity overflow, leaked implicit nodes on rollback failure, borrow-splitting issues when reading graph while mutating networks within the same segment lock.
 
 ### Drone System
-- **Station pairing**: Drones fly between paired stations; pairing must be symmetric
-- **Flight lifecycle**: Queue → launch → in-flight → arrive → unload. Each phase has timing constraints
-- **Item transfer**: Items transfer atomically at arrival; partial transfers are not supported
-- **Station capacity**: Stations have limited drone slots; excess drones queue
+- **Network membership, not pairing**: Drones don't fly between paired stations — they fly within a `DroneNetwork`. Stations carry a `network_id`; routing happens via `supplier_cache` + `pending_demands` matching inside `DroneNetwork::schedule_trips`
+- **Server-authoritative scheduling**: The scheduler (`schedule_trips`, `expire_old_demands`, `advance_flights`, `handle_dispatch_failures`, `ingest_*`) runs only on the server. Client `Universe::run` skips it when `is_client_mirror` is set; clients ingest the per-tick `FlightInfo` + `DemandExpired` broadcast instead
+- **Direction encoding**: `FlightDirection::Push` (supplier dispatches; owner == `from_station`) or `Pull` (demander dispatches; owner == `to_station`). Storage uses cargo-relative names (`from` = supplier, `to` = demander); wire uses owner-relative names (`src` = owner, `dst` = far endpoint). Owner is derived, never stored — see `FlightArrays::owner_station_at`
+- **Flight lifecycle**: scheduler picks supplier → `start_flight` creates `FlightInfo` → broadcast filtered to clients whose `assigned_worlds` covers either endpoint world → per-segment `drone_apply_queue` fires events at `dispatch_tick` / `dst_arrival_tick` / `return_tick` → state machine `Outbound` → `Returning` → slot freed. Per-station `available_local_drones` / `in_flight_local_drones` (and `Global` counterparts) in `SegmentStationArrays` are incremented on Return, decremented on Dispatch
+- **Apply-delay discipline**: `Universe::drone_apply_delay` (default 1, floor 1) stamps `dispatch_tick = T_decide + drone_apply_delay` on every `FlightInfo` and `apply_at_tick` on every `DemandExpired`. Multi-client servers should set it to ≥ worst-case one-way latency in ticks
+- **Replay rejection**: per-bundle via `server_tick <= sim_state.last_drone_apply_tick` in `apply_drone_outputs`. The cursor advances even on empty bundles so a later stale `ServerTick` is still dropped
+- **Cleanup on station removal**: `cleanup_for_removed_station` derives owner via direction. Removing the owner endpoint kills the flight (`OwnerKilledOutbound` / `OwnerKilledReturning`); removing the non-owner endpoint while `Outbound` converts to `Returning` (drone goes home empty, demander reservation released via `DemandExpired`)
+- **Checksum exclusion**: drone state is Universe-level and excluded from per-World checksums — coherence rides on the `FlightInfo` / `DemandExpired` wire path, not on the per-World `state_hash`
 
-Watch for: asymmetric pairing, items lost during transfer, drone count exceeding station capacity.
+Watch for: scheduling running on the client (`is_client_mirror` not honored); confusing wire `src`/`dst` with storage `from`/`to` (they invert under PULL); forgetting to release the demander reservation when a flight is killed mid-Outbound; missing `last_drone_apply_tick` advance on empty bundles; assuming owner-removal converts to Returning (it kills) or supplier-removal in PUSH converts (it kills, because PUSH supplier == owner).

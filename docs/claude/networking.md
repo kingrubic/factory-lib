@@ -248,7 +248,7 @@ Client-side rate-limit: after emitting a `RequestResync`, the client sets `await
 
 **Faster drift detection via id_mappings cross-check**: each `AppliedSegmentMutation` carries its `handle`, and the client compares the authoritative `id_mappings` against the entry it locally populated in `handle_mappings` at apply time. A mismatch is a certain lockstep divergence and triggers `RequestResync` immediately, without waiting for the next `CHECKSUM_INTERVAL_TICKS` cadence. Catches drift ≤1 tick after the offending batch applies instead of ≤32.
 
-Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums; the per-tick `ServerTick.drone_outputs` envelope (cargo / returns / dispatches / pickups / demand-expirations as `(SegmentId, payload)` tuples) keeps server and clients in sync directly.
+Today the single default World lets the server compute `Universe::state_hash()` once and emit a single-entry vec. When multi-World support lands, checksums become per-World hashes computed from each `World`'s segments + power state. Drone state is Universe-level and excluded from per-World checksums; the per-tick `ServerTick.drone_outputs` envelope (`flights: Vec<FlightInfo>` broadcast per flight, plus `demand_expirations: Vec<DemandExpired>` fanned out to both endpoint worlds via `Universe::active_flights`) keeps server and clients in sync directly. See `docs/claude/drone-subsystem.md` §"Phase 1.6 (Path B)" for the broadcast routing rules.
 
 ### ServerInput / ServerOutput (post-Phase-2)
 

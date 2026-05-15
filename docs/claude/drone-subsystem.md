@@ -205,7 +205,7 @@ What the tick cursor does *not* catch: a server-side bug that emits the same log
 
 After Phase 2, drone-network state ships on two distinct wire channels (and `UniverseSnapshot` is retained as a server-side save/load type — not emitted on the wire anymore):
 
-- **`UniverseContext.drone_networks` / `.drone_network_generations` / `.network_config_ids` / `.active_flights_projection`** — the universe-tier boot/replace payload (Phase 2B/2J). One per recipient; `active_flights_projection` filtered to the recipient's `assigned_worlds`. Applied via `Universe::apply_universe_context` (REPLACE).
+- **`UniverseContext.drone_networks` / `.drone_network_generations` / `.active_flights_projection`** — the universe-tier boot/replace payload (Phase 2B/2J). One per recipient; `active_flights_projection` filtered to the recipient's `assigned_worlds`. Applied via `Universe::apply_universe_context` (REPLACE). The cached `Universe.network_config_ids` map is *not* on the wire — `apply_universe_context` rebuilds it locally from `DroneNetwork::transport_cost_config_id`.
 - **`WorldSnapshotBundle.active_flights_touching_world`** — per-world resync top-up so a newly-subscribed world's render registry rehydrates before the next `FlightInfo` arrives.
 
 On rehydrate:

@@ -29,7 +29,13 @@
 //! });
 //!
 //! // Per-tick loop
-//! for output in client.process(ClientInput::ReceiveTick { tick, incoming_flights }) {
+//! for output in client.process(ClientInput::ReceiveTick {
+//!     tick,
+//!     drone_outputs,
+//!     segment_mutations_applied,
+//!     world_mutations_applied,
+//!     world_checksums,
+//! }) {
 //!     match output {
 //!         ClientOutput::SendTickAck { tick } => send_to_server(tick),
 //!         ClientOutput::TickCompleted { tick } => { /* tick completed */ }
@@ -215,10 +221,14 @@ pub enum ClientInput {
     /// Received tick data from server.
     ReceiveTick {
         tick: Ticks,
-        /// Per-tick segment-targeted drone outputs (cargo, returns,
-        /// dispatches, pickups, demand_expirations) filtered server-side
-        /// to this client's owned segments. The client applies them via
-        /// `apply_drone_outputs` before each tick — see
+        /// Per-tick drone outputs from the server-authoritative
+        /// scheduler: `flights: Vec<FlightInfo>` (one entry per
+        /// scheduled flight, broadcast to clients whose
+        /// `assigned_worlds` covers either endpoint world) plus
+        /// `demand_expirations: Vec<DemandExpired>` (cancellation /
+        /// conversion / age-out signals, fanned out by endpoint
+        /// world via `Universe::active_flights`). The client applies
+        /// them via `apply_drone_outputs` before each tick — see
         /// `docs/claude/drone-subsystem.md` §5a for the apply-ordering
         /// contract.
         drone_outputs: DroneSegmentOutputs,

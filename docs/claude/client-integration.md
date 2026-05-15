@@ -152,7 +152,7 @@ LoadingSegments { loaded, total }
       └── otherwise     → state → LoadingSegments { loaded: loaded+1, total }
 
 Running
-  └── ClientInput::ReceiveTick { tick, incoming_flights, segment_mutations_applied, world_mutations_applied, world_checksums }
+  └── ClientInput::ReceiveTick { tick, drone_outputs, segment_mutations_applied, world_mutations_applied, world_checksums }
       ├── emits ClientOutput::SendTickAck { tick }
       ├── emits ClientOutput::SegmentMutationApplied(applied) for each applied entry
       ├── emits ClientOutput::RequestResync { .. } if checksum diverged
