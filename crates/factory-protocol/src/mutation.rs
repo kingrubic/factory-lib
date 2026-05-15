@@ -786,10 +786,14 @@ pub fn apply_universe_op(
         // `DemandExpired` wire path. The client's apply here just
         // calls `remove_world_cache` to drop the local mirror.
         //
-        // The cascade method on Universe filters intra-W DemandExpired
-        // entries (demander_segment ∈ removed world's segments) since
-        // those would apply against segments that the subsequent
-        // `remove_world_cache` is about to drop.
+        // The cascade emits cleanup signals for every affected flight,
+        // including those whose `demander_segment` is in the world
+        // being removed. Intra-W entries become graceful no-ops on
+        // apply: the bucketing layer drops them (no `world_for_segment`
+        // and no live `active_flights` entry once cleanup runs), and
+        // `apply_demand_expired`'s `segment_arc(...)?` guard would
+        // no-op anyway. Cross-world entries route to the surviving
+        // endpoint's world through the per-flight broadcast filter.
         //
         // Returns the [`RemovedWorldCache`] on
         // [`UniverseOpOutcome::world_removed`] so the client caller

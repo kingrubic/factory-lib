@@ -5457,6 +5457,361 @@ mod subscribe_protocol_tests {
 }
 
 // =============================================================================
+// World-removal cascade — cross-world drone cleanup wire routing
+// =============================================================================
+//
+// Regression for the post-2026-05-15 fix that deleted the buggy intra-W
+// `DemandExpired` filter from
+// `Universe::cascade_drone_state_for_removed_world`. The deleted filter
+// dropped cleanup entries whose `demander_segment` was in the removed
+// world, which broke cross-world PUSH cleanup: a client subscribed only
+// to the supplier-side world would never receive the `Converted` signal
+// it needs to re-queue the drone's `Return` event.
+//
+// The companion server-side state test lives in
+// `factory-core/tests/drone/world_removal_cascade.rs` and verifies the
+// cascade emits the right entries. This module's tests verify the wire
+// routing layer: that the emitted entry actually reaches a client
+// subscribed only to the surviving (supplier) world via
+// `SendTick.drone_outputs.demand_expirations`.
+
+#[cfg(test)]
+mod world_removal_cascade_wire_routing {
+    use super::*;
+    use factory_core::drone::messages::{FlightDirection, FlightDisposition};
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::production::FactoryArrays;
+    use factory_core::utils::builders::FactoryBuilder;
+    use factory_core::world::graph::{
+        GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
+    };
+    use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+    use factory_core::world::segment::Segment;
+    use factory_protocol::mutation::UniverseOp;
+    use factory_types::{
+        BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,
+        GlobalPosition, ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
+        StationId, StationSlotId, StorageId, Ticks, TransportMode, WorldCoords,
+    };
+
+    const ITEM_X: ItemType = 1;
+    const CYCLE_TICKS: u16 = 5;
+    const ENERGY_PER_TICK: u64 = 100;
+    const SUPPLIER_DRONES: u16 = 2;
+    const SUPPLIER_INITIAL_ITEMS: u16 = 50;
+    const POWER_GEN: CompactPower = 5_000;
+
+    fn add_power_network(
+        universe: &mut Universe,
+        world_id: WorldId,
+        power: CompactPower,
+    ) -> (PowerNodeRef, PowerNetworkRef) {
+        let node_ref = PowerNodeRef::new(
+            world_id,
+            universe.world_mut(world_id).unwrap().add_power_node(),
+        );
+        let net_ref = universe.network_for_node(node_ref).expect("network exists");
+        let mut world = universe.world_mut(world_id).unwrap();
+        let generator = world.add_passive_generator(power);
+        world
+            .attach_passive_generator(generator, node_ref)
+            .expect("attach generator");
+        (node_ref, net_ref)
+    }
+
+    /// Supplier segment shell (factory + storage + belt). The supplier
+    /// station and its pre-staged items are added separately via
+    /// [`add_push_supplier_station`] over the orchestrator's
+    /// commit_segment_batch path.
+    fn build_push_supplier_segment(
+        segment_id: SegmentId,
+        power_node: PowerNodeRef,
+        cfg: SlotLimitConfigId,
+    ) -> Segment {
+        let mut factory_arrays = FactoryArrays::new();
+        let factory_0 = {
+            let config = FactoryBuilder::source(ITEM_X, 1, CYCLE_TICKS)
+                .with_power_consumer(power_node, ENERGY_PER_TICK)
+                .to_config();
+            factory_arrays.add_from_config(config, CYCLE_TICKS, SlotLimitConfigId(0))
+        };
+
+        let belts = vec![Belt::new(
+            ITEM_SIZE as BeltDistance * 4,
+            ITEM_SIZE as BeltSpeed,
+        )];
+        let storage = Storage::new(1000, cfg);
+
+        let mut pool = ConnectionBufferArrays::new();
+        let src_out = pool.allocate_output_item(
+            SlotLimitConfigId(0),
+            Some(1),
+            factory_core::logistics::buffer::BufferFilter::Typed(ITEM_X),
+        );
+        factory_arrays.set_output_buffer_ids(factory_0, &[src_out]);
+
+        let edges = vec![GraphEdge::new(
+            BeltId::new(0),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Factory(FactoryId::new(0)),
+                    GraphConnectionKind::Output,
+                    0,
+                ),
+                BufferRef::Buffer(src_out),
+            ),
+            GraphEndpoint::new(
+                GraphConnectionHandle::new(
+                    GraphNode::Storage(StorageId::new(0)),
+                    GraphConnectionKind::Input,
+                    0,
+                ),
+                BufferRef::Storage(StorageId::new(0)),
+            ),
+        )];
+
+        Segment::with_id(
+            segment_id,
+            belts,
+            factory_arrays,
+            RouterArrays::new(),
+            vec![storage],
+            pool,
+            edges,
+        )
+    }
+
+    /// Add a PUSH-enabled supplier station + pre-staged items via the
+    /// orchestrator's commit_segment_batch path. Two-step because the
+    /// segment-builder doesn't take StationSpec.
+    fn add_push_supplier_station(
+        universe: &mut Universe,
+        segment_id: SegmentId,
+        drone_network: DroneNetworkId,
+        power_net: PowerNetworkRef,
+        coords: GlobalPosition,
+    ) -> StationId {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
+                SlotLimitConfigId(0),
+            )
+            .with_drones(SUPPLIER_DRONES)
+            .with_energy_buffer_capacity(10_000),
+            coordinates: coords,
+            network_id: drone_network,
+            power_network_id: Some(power_net.local),
+        });
+        let result = universe
+            .commit_segment_batch(segment_id, batch)
+            .unwrap()
+            .unwrap();
+        let station_local = result.added_stations[0].as_ref().unwrap().0;
+
+        let mut batch = SegmentMutationBatch::new();
+        batch.station_slot_add_items(
+            factory_core::world::StationIdRef::existing(station_local, 0),
+            StationSlotId(0),
+            SUPPLIER_INITIAL_ITEMS,
+        );
+        universe
+            .commit_segment_batch(segment_id, batch)
+            .unwrap()
+            .unwrap();
+
+        station_local
+    }
+
+    fn add_demander_station(
+        universe: &mut Universe,
+        segment_id: SegmentId,
+        drone_network: DroneNetworkId,
+        power_net: PowerNetworkRef,
+        coords: GlobalPosition,
+    ) {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_X, 100)],
+                SlotLimitConfigId(0),
+            )
+            .with_drones(0)
+            .with_energy_buffer_capacity(10_000),
+            coordinates: coords,
+            network_id: drone_network,
+            power_network_id: Some(power_net.local),
+        });
+        universe
+            .commit_segment_batch(segment_id, batch)
+            .unwrap()
+            .unwrap();
+    }
+
+    fn build_two_world_drone_universe() -> (
+        Universe,
+        WorldId,
+        WorldId,
+        SegmentId,
+        SegmentId,
+        DroneNetworkId,
+    ) {
+        let mut universe = Universe::new_sequential();
+        let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = SlotLimitConfigId(0);
+
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+
+        let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
+        let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+
+        let drone_network = universe.add_drone_network();
+
+        let supplier_seg = build_push_supplier_segment(SegmentId::new(0, 0), sup_node, cfg);
+        let supplier_seg_id = universe.add_segment(world_a, supplier_seg).unwrap();
+        add_push_supplier_station(
+            &mut universe,
+            supplier_seg_id,
+            drone_network,
+            sup_net,
+            GlobalPosition::at_origin(0, 0),
+        );
+
+        // Empty segment for demander; add station via commit_segment_batch.
+        let demander_seg = Segment::with_id(
+            SegmentId::new(1, 0),
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![Storage::new(1000, cfg)],
+            ConnectionBufferArrays::new(),
+            vec![],
+        );
+        let demander_seg_id = universe.add_segment(world_b, demander_seg).unwrap();
+        add_demander_station(
+            &mut universe,
+            demander_seg_id,
+            drone_network,
+            dem_net,
+            GlobalPosition::at_origin(80, 0),
+        );
+
+        (
+            universe,
+            world_a,
+            world_b,
+            supplier_seg_id,
+            demander_seg_id,
+            drone_network,
+        )
+    }
+
+    /// Drives `force_tick()` up to `max_ticks` and stops once a single
+    /// mid-Outbound cross-world flight exists in the server's universe.
+    /// Returns the captured `(network_id, flight_id)` so the assertion
+    /// phase can match the cleanup signal by id.
+    fn force_tick_until_outbound_flight(
+        server: &mut DedicatedServer,
+        max_ticks: Ticks,
+    ) -> (DroneNetworkId, FlightId) {
+        for _ in 0..max_ticks {
+            let _ = server.force_tick();
+            let active: Vec<_> = server.universe().active_flights().collect();
+            if active.len() == 1 {
+                let af = active[0];
+                if server.current_tick() > af.flight.dispatch_tick
+                    && server.current_tick() < af.flight.dst_arrival_tick
+                {
+                    return (af.flight.network_id, af.flight.flight_id);
+                }
+            }
+        }
+        panic!(
+            "no mid-Outbound flight after {} ticks (active_flights={})",
+            max_ticks,
+            server.universe().active_flights().count()
+        );
+    }
+
+    /// Server emits a per-flight `DemandExpired { Converted }` to a
+    /// client subscribed only to the supplier's world, even though the
+    /// flight's `demander_segment` is in the world being removed. The
+    /// deleted intra-W filter would have dropped this entry; the
+    /// A-only client's `SendTick` would not contain it.
+    #[test]
+    fn cross_world_push_removal_routes_converted_to_supplier_only_client() {
+        let (universe, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
+            build_two_world_drone_universe();
+        let mut server = DedicatedServer::new(universe);
+
+        let client_a_only = ClientHandle(1);
+        let _ = register_client(&mut server, client_a_only, &[world_a]);
+
+        // Drive the scheduler until we have a single mid-Outbound
+        // cross-world flight.
+        let (network_id, flight_id) = force_tick_until_outbound_flight(&mut server, 80);
+
+        // Schedule the destructive removal of world B. The cascade runs
+        // when the apply tick rolls past `apply_at_tick`.
+        let (_handle, _sched_outs) = server
+            .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
+            .expect("schedule RemoveWorld(B)");
+
+        // Capture SendTick outputs across as many ticks as needed to
+        // include the post-apply tick — the cleanup signal rides the
+        // ServerTick produced on the apply tick (the buffer drain
+        // happens at end-of-run before fan-out).
+        let mut found_converted = false;
+        for _ in 0..3 {
+            let outs = server.force_tick();
+            for out in &outs {
+                if let ServerOutput::SendTick {
+                    client,
+                    drone_outputs,
+                    ..
+                } = out
+                    && *client == client_a_only
+                {
+                    for entry in &drone_outputs.demand_expirations {
+                        if entry.flight_id == flight_id && entry.network_id == network_id {
+                            assert!(
+                                matches!(entry.disposition, FlightDisposition::Converted { .. }),
+                                "expected Converted disposition for the A-only client's \
+                                 cleanup signal, got {:?}",
+                                entry.disposition
+                            );
+                            found_converted = true;
+                        }
+                    }
+                }
+            }
+            if found_converted {
+                break;
+            }
+        }
+        assert!(
+            found_converted,
+            "A-only client must receive the per-flight Converted DemandExpired \
+             on its ServerTick — the bug would have filtered this entry out at \
+             the cascade because demander_segment is in world B"
+        );
+
+        // Sanity-check the underlying flight metadata — we wired a
+        // genuine PUSH cross-world flight, not a degenerate case.
+        // (Active flight may already be cleaned up if the apply ran
+        // before we checked; lookup is best-effort.)
+        if let Some(af) = server.universe().flight(network_id, flight_id) {
+            assert_eq!(af.flight.direction, FlightDirection::Push);
+        }
+
+        // Touch a few unused identifiers to keep the lints quiet.
+        let _ = (TransportMode::Local, StationId::new(0));
+    }
+}
+
+// =============================================================================
 // Phase 3F — Multi-world state-hash continuity
 // =============================================================================
 //

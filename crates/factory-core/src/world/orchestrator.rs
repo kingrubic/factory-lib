@@ -800,8 +800,8 @@ impl Universe {
     /// - `pending_demand_expired_applies` /
     ///   `pending_drone_demand_expirations` (universe-scoped apply
     ///   queues; entries targeting the dropped world's segments are
-    ///   caller-responsibility — the universe-mutation apply path
-    ///   filters them before this primitive runs).
+    ///   left intact and become graceful no-ops on apply via
+    ///   `segment_arc(...)?` guards downstream).
     ///
     /// Returns the IDs of removed segments so callers can do their own
     /// downstream bookkeeping (the universe-mutation apply path uses
@@ -2033,26 +2033,27 @@ impl Universe {
     /// station (`OwnerKilledOutbound` / `OwnerKilledReturning` /
     /// `Converted`, per the disposition contract in `flight.rs`).
     ///
-    /// After the cascade, filters out any newly-emitted
-    /// `DemandExpired` entries whose `demander_segment` is in the
-    /// removed world — those would apply against segments that
-    /// [`Self::remove_world_cache`] is about to drop. Cross-world
-    /// entries (demander in a still-alive world) pass through to
-    /// `pending_drone_demand_expirations` for the normal
-    /// `run`-side drain / broadcast / apply pipeline.
+    /// All emitted entries flow into
+    /// `pending_drone_demand_expirations` for the normal `run`-side
+    /// drain / broadcast / apply pipeline — including entries whose
+    /// `demander_segment` is in the world being removed. Those
+    /// intra-world entries become graceful no-ops on apply because
+    /// `apply_demand_expired` (and the wire bucketing layer) gate
+    /// segment access through `segment_arc(...)?` / `world_for_segment`
+    /// lookups that miss for dropped segments. Cross-world entries —
+    /// the load-bearing case where the cascade's caller must NOT
+    /// suppress — reach the surviving endpoint's world through the
+    /// per-flight broadcast filter and apply normally.
     ///
     /// No-ops if `world_id` is unknown. Used by the
     /// `UniverseOp::RemoveWorld` apply path on the **server only**:
     /// `factory_protocol::mutation::apply_universe_op` gates this
     /// call with `if !universe.is_client_mirror()`, consistent with
-    /// Phase 1.5's server-authoritative drone subsystem (the client
-    /// has no scheduler to drain
-    /// `pending_drone_demand_expirations`, so running the cascade
-    /// there would leak entries). Client-side drone-network state
-    /// converges through the per-flight `DemandExpired` wire path
-    /// emitted by the server's `run()` phase (broadcast filtered to
-    /// recipients whose `assigned_worlds` covers either endpoint
-    /// world of the affected flight).
+    /// Phase 1.5's server-authoritative drone subsystem. Client-side
+    /// drone-network state converges through the per-flight
+    /// `DemandExpired` wire path emitted by the server's `run()`
+    /// phase (broadcast filtered to recipients whose `assigned_worlds`
+    /// covers either endpoint world of the affected flight).
     ///
     /// [`DemandExpired`]: crate::drone::messages::DemandExpired
     pub fn cascade_drone_state_for_removed_world(&mut self, world_id: WorldId) {
@@ -2060,14 +2061,11 @@ impl Universe {
             return;
         };
 
-        // Snapshot (station_ref, network_id) pairs and the segment
-        // set in one pass while holding immutable borrows; release
-        // before invoking the mut-self cleanup helper.
+        // Snapshot (station_ref, network_id) pairs in one pass while
+        // holding immutable borrows; release before invoking the
+        // mut-self cleanup helper.
         let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
-        let mut removed_segments: std::collections::BTreeSet<SegmentId> =
-            std::collections::BTreeSet::new();
-        for (seg_id, segment_arc) in &world.segments {
-            removed_segments.insert(*seg_id);
+        for segment_arc in world.segments.values() {
             let segment = segment_arc.lock().expect("segment lock poisoned");
             let stations = segment.drone_state().station_arrays();
             use crate::utils::soa_lifecycle::TombstonedArrays;
@@ -2081,23 +2079,8 @@ impl Universe {
             }
         }
 
-        let pre_cascade_len = self.pending_drone_demand_expirations.len();
         for (station_ref, network_id) in to_clean {
             self.cleanup_drone_network_for_removed_station(network_id, station_ref);
-        }
-
-        // Filter intra-world DemandExpired entries from the newly-
-        // emitted suffix. Pre-cascade entries from earlier in this
-        // tick are untouched (they may legitimately target segments
-        // in this world if a separate mutation queued them, but the
-        // cascade itself owns its emissions).
-        if self.pending_drone_demand_expirations.len() > pre_cascade_len {
-            let removed = &removed_segments;
-            let mut emitted = self
-                .pending_drone_demand_expirations
-                .split_off(pre_cascade_len);
-            emitted.retain(|d| !removed.contains(&d.demander_segment));
-            self.pending_drone_demand_expirations.extend(emitted);
         }
     }
 

@@ -169,7 +169,8 @@ Server-driven world destruction via `UniverseOp::RemoveWorld { world_id }` fans 
 
 1. Snapshots the `(StationRef, DroneNetworkId)` pair for every alive station in every segment of the world.
 2. Calls `cleanup_drone_network_for_removed_station` for each pair — emits one `DemandExpired` per affected flight via the same `pending_drone_demand_expirations` queue station removal uses.
-3. **Filters intra-W entries**: drops any emitted `DemandExpired` whose `demander_segment` is in the world being destroyed. The subsequent `remove_world_cache` is about to drop those segments, so a queued apply against them would target gone state.
+
+All emissions flow through the normal drain/broadcast/apply pipeline, including entries whose `demander_segment` is in the world being destroyed. The downstream guards (`segment_arc(...)?` in `apply_demand_expired`, `world_for_segment` lookup in `bucket_drone_outputs_by_world`) make intra-W entries graceful no-ops; cross-world entries route to the surviving endpoint's world through the per-flight broadcast filter and apply normally. There is no separate filter step — earlier iterations of this cascade tried to suppress intra-W entries pre-emptively and that filter incorrectly dropped cross-world `Converted` / `OwnerKilled*` cleanup signals whose `demander_segment` happened to be in the removed world; removed 2026-05-15.
 
 Cross-world flight disposition matrix (where ★ = the removed world):
 
