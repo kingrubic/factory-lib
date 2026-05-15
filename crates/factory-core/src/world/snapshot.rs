@@ -194,14 +194,15 @@ pub struct UniverseSnapshot {
     /// drop the queued events at the same tick. Empty whenever the
     /// snapshot is taken between ticks with no pending cancellations.
     pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
-
-    /// Phase 1.6 — mutation-driven cleanup buffer for
-    /// [`DemandExpired`] entries that haven't yet been merged into
-    /// `NetworkOutputs.demand_expirations` (drained at the end of
-    /// every `run_phase2`). Typically empty between ticks, but
-    /// persisted defensively so any mid-run station-removal cleanup
-    /// state survives a snapshot taken inside a paused embedder.
-    pub pending_drone_demand_expirations: Vec<DemandExpired>,
+    // Note: `Universe::pending_drone_demand_expirations` is intentionally
+    // NOT carried on this snapshot type. It's a single-tick transient
+    // populated by mutation apply and drained at the end of every
+    // `run_phase2`. `Universe::snapshot()` panics if the buffer is
+    // non-empty at capture time, so by construction the snapshot view
+    // would always carry an empty Vec. Skipping the field avoids the
+    // wire bytes AND the latent footgun where a future code path
+    // capturing mid-tick would silently round-trip a non-empty buffer
+    // through the skip-serialize path.
 }
 
 /// Universe-tier boot/replace payload (Phase 2).
@@ -315,10 +316,9 @@ pub struct UniverseContext {
     /// preserve future-tick entries so the lockstep contract on
     /// cancellation drop-ticks is maintained.
     pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
-    /// Phase 1.6 — mutation-driven cleanup buffer for `DemandExpired`
-    /// entries not yet merged into `NetworkOutputs.demand_expirations`.
-    pub pending_drone_demand_expirations: Vec<DemandExpired>,
-
+    // Note: `Universe::pending_drone_demand_expirations` is intentionally
+    // NOT carried on this wire payload. See the same-named note on
+    // [`UniverseSnapshot`] for the rationale.
     /// Authoritative subscription set for the recipient client (codex
     /// C9). The client overwrites its local mirror on apply, closing
     /// the "subscribe ack arrives during AwaitingResync" race. Filled

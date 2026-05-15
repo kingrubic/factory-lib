@@ -426,3 +426,80 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
          after Return processes",
     );
 }
+
+/// Builds the two-world cross-world PUSH universe used by the
+/// cascade-related panic tests below, drives ticks until a single
+/// mid-Outbound flight exists, and runs the cascade for world B. After
+/// this returns, the universe's cleanup buffer holds the cross-world
+/// `Converted` entry — the precondition for the snapshot APIs'
+/// "no mid-tick capture" assertion to fire.
+fn build_universe_with_pending_drone_cleanup() -> (Universe, WorldId) {
+    let mut universe = Universe::new_sequential();
+    let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = TEST_CFG;
+
+    let world_a = universe.add_world(WorldCoords::default());
+    let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+
+    let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
+    let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+
+    let drone_network = universe.add_drone_network();
+
+    let supplier_seg = build_push_supplier_segment(
+        SegmentId::new(0, 0),
+        sup_node,
+        sup_net,
+        drone_network,
+        GlobalPosition::at_origin(0, 0),
+        SUPPLIER_INITIAL_ITEMS,
+        cfg,
+    );
+    universe.add_segment(world_a, supplier_seg).unwrap();
+
+    let demander_seg = build_demander_segment(
+        SegmentId::new(1, 0),
+        dem_net,
+        drone_network,
+        GlobalPosition::at_origin(80, 0),
+        cfg,
+    );
+    universe.add_segment(world_b, demander_seg).unwrap();
+
+    let _ = run_until_outbound_flight(&mut universe, 60);
+    universe.cascade_drone_state_for_removed_world(world_b);
+    (universe, world_b)
+}
+
+/// `Universe::snapshot()` must panic when the drone-cleanup buffer is
+/// non-empty. Capturing a snapshot in this state would silently drop the
+/// pending cleanup signals (the field is not serialized), so the API
+/// hard-fails instead of allowing the silent data loss.
+#[test]
+#[should_panic(expected = "Universe::snapshot called mid-tick")]
+fn snapshot_panics_with_pending_drone_cleanup() {
+    let (universe, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _ = universe.snapshot();
+}
+
+/// `Universe::universe_context_snapshot()` has the same precondition.
+/// It's the wire-payload sibling of `snapshot()`; mid-tick capture
+/// would corrupt the resync stream.
+#[test]
+#[should_panic(expected = "Universe::universe_context_snapshot called mid-tick")]
+fn universe_context_snapshot_panics_with_pending_drone_cleanup() {
+    let (universe, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _ = universe.universe_context_snapshot();
+}
+
+/// After a `run()` call, the cleanup buffer drains. Snapshots in the
+/// post-run state are valid — no panic. Companion to the two panic
+/// tests above.
+#[test]
+fn snapshot_succeeds_after_run_drains_cleanup_buffer() {
+    let (mut universe, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _outputs = universe.run();
+    // Buffer drained; both snapshot APIs are now valid.
+    let _ = universe.snapshot();
+    let _ = universe.universe_context_snapshot();
+}

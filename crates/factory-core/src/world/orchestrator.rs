@@ -531,7 +531,7 @@ pub struct Universe {
     /// `state_hash()` determinism contract.
     pub(super) is_client_mirror: bool,
 
-    /// Per-tick buffer of mutation-driven `DemandExpired` entries
+    /// Single-tick buffer of mutation-driven `DemandExpired` entries
     /// awaiting emission. Populated outside the scheduler — most
     /// commonly by `apply_commit_side_effects` when a station
     /// removal cleans up the network — and drained at the end of
@@ -542,11 +542,13 @@ pub struct Universe {
     /// the demander's `incoming_demand_expirations` queue, releasing
     /// the slot reservation symmetrically on server and client.
     ///
-    /// Cleared every tick after `run_phase2` consumes it. Persisted
-    /// defensively in [`super::snapshot::UniverseSnapshot`] /
-    /// [`super::snapshot::UniverseContext`] so a resync mid-tick
-    /// preserves entries that haven't yet rolled into
-    /// `NetworkOutputs.demand_expirations`.
+    /// **Never serialized.** Snapshots and wire `UniverseContext`
+    /// payloads do not carry this field; [`Universe::snapshot`] and
+    /// [`Universe::universe_context_snapshot`] panic if the buffer
+    /// is non-empty at capture time. Embedders driving mutation
+    /// apply directly (outside `factory-server`'s tick pipeline)
+    /// must call [`Universe::run`] after any apply that may have
+    /// emitted cleanup entries before capturing a snapshot.
     pending_drone_demand_expirations: Vec<crate::drone::messages::DemandExpired>,
 
     /// Phase 1.6 wire-propagation budget for drone-flight events,
@@ -3278,6 +3280,14 @@ impl Universe {
     /// their contents into owned values. Call during a sync barrier (no
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
+        assert!(
+            self.pending_drone_demand_expirations.is_empty(),
+            "Universe::snapshot called mid-tick — mutation apply populated \
+             the drone-cleanup buffer but `run()` has not yet drained it. \
+             Snapshots are only valid between ticks; call `run()` before \
+             snapshotting."
+        );
+
         let segments: Vec<_> = self
             .segment_ids()
             .map(|id| {
@@ -3317,7 +3327,6 @@ impl Universe {
             drone_network_generations: self.drone_network_generations.clone(),
             drone_apply_delay: self.drone_apply_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
-            pending_drone_demand_expirations: self.pending_drone_demand_expirations.clone(),
         }
     }
 
@@ -3337,6 +3346,14 @@ impl Universe {
     ///
     /// [`UniverseContext`]: super::snapshot::UniverseContext
     pub fn universe_context_snapshot(&self) -> super::snapshot::UniverseContext {
+        assert!(
+            self.pending_drone_demand_expirations.is_empty(),
+            "Universe::universe_context_snapshot called mid-tick — mutation \
+             apply populated the drone-cleanup buffer but `run()` has not yet \
+             drained it. Snapshots are only valid between ticks; call `run()` \
+             before snapshotting."
+        );
+
         let worlds: Vec<(WorldId, WorldCoords)> = self
             .worlds
             .iter()
@@ -3366,7 +3383,6 @@ impl Universe {
             drone_network_generations: self.drone_network_generations.clone(),
             drone_apply_delay: self.drone_apply_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
-            pending_drone_demand_expirations: self.pending_drone_demand_expirations.clone(),
             assigned_worlds: Vec::new(),
             active_flights_projection,
         }
@@ -3413,7 +3429,11 @@ impl Universe {
         // `Self::set_drone_apply_delay`).
         self.drone_apply_delay = ctx.drone_apply_delay.max(1);
         self.pending_demand_expired_applies = ctx.pending_demand_expired_applies;
-        self.pending_drone_demand_expirations = ctx.pending_drone_demand_expirations;
+        // `pending_drone_demand_expirations` is a single-tick transient
+        // and is never carried on `UniverseContext`. The local field
+        // remains empty after rehydrate (the snapshot-capture invariant
+        // on the server guarantees it was empty at emit time too).
+        self.pending_drone_demand_expirations.clear();
 
         // Worlds: REPLACE coords for each world in ctx; create a new
         // World with empty per-world state if it's missing locally. The
@@ -3756,7 +3776,10 @@ impl Universe {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror: false,
-            pending_drone_demand_expirations: snapshot.pending_drone_demand_expirations,
+            // Single-tick transient — never carried on the snapshot.
+            // The snapshot-capture invariant on the source side
+            // guarantees it was empty at capture time.
+            pending_drone_demand_expirations: Vec::new(),
             // `active_flights` is render-only; it's omitted from
             // `UniverseSnapshot` and rebuilds organically from the
             // next `FlightInfo` broadcast. Post-resync, the cancellation
