@@ -81,8 +81,8 @@ use crate::world::segment::NO_EDGE;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
-    FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
+    FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, PortId,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
     ScheduledMutationHandle, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId,
     TransportMode,
 };
@@ -6899,12 +6899,11 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             }
 
             // Collect belts where either endpoint points at any of this
-            // station's slots. `GraphNode::StationSlot` includes a
-            // `StationSlotId`; we match on the station id and ignore the
-            // slot id so every connected slot is covered in one pass.
-            let node_matches_station = |node: GraphNode| -> bool {
-                matches!(node, GraphNode::StationSlot(sid, _) if sid == id)
-            };
+            // station's slots. `GraphNode::Port` carries a `PortId`
+            // (`station` + `slot`); we match on the station id and ignore
+            // the slot id so every connected slot is covered in one pass.
+            let node_matches_station =
+                |node: GraphNode| -> bool { matches!(node, GraphNode::Port(p) if p.station == id) };
             let station_belts: Vec<BeltId> = segment
                 .graph_edges()
                 .iter()
@@ -7861,7 +7860,10 @@ fn resolve_buffered_node_ref(
                     slot: slot_id,
                 });
             }
-            Ok(NodeId::StationSlot(station_id, slot_id))
+            Ok(NodeId::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            }))
         }
         BuilderBufferedNodeRef::PendingFactory(pending_id) => result
             .factory(pending_id)
@@ -7904,7 +7906,10 @@ fn resolve_buffered_node_ref(
                     slot: slot_id,
                 });
             }
-            Ok(NodeId::StationSlot(local_id, slot_id))
+            Ok(NodeId::Port(PortId {
+                station: local_id,
+                slot: slot_id,
+            }))
         }
     }
 }
@@ -7978,7 +7983,10 @@ fn station_slot_attached_buffers(
     station_id: StationId,
     slot_id: StationSlotId,
 ) -> Vec<ConnectionBufferId> {
-    let target = GraphNode::StationSlot(station_id, slot_id);
+    let target = GraphNode::Port(PortId {
+        station: station_id,
+        slot: slot_id,
+    });
     let mut bufs = Vec::new();
     for edge in segment.graph_edges() {
         if let Some(ep) = edge.from
@@ -8019,7 +8027,10 @@ fn allocate_buffer_for_node(
                     .expect("factory input buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(station_id, slot_id) => {
+            NodeId::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            }) => {
                 let (config_id, filter) = station_slot_buffer_params(segment, station_id, slot_id);
                 let id = segment
                     .connection_buffers
@@ -8042,7 +8053,10 @@ fn allocate_buffer_for_node(
                     .expect("factory output buffer at index should exist");
                 BufferRef::Buffer(id)
             }
-            NodeId::StationSlot(station_id, slot_id) => {
+            NodeId::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            }) => {
                 let (config_id, filter) = station_slot_buffer_params(segment, station_id, slot_id);
                 let id = segment.connection_buffers.allocate_output_item(
                     config_id,
@@ -9770,7 +9784,7 @@ mod tests {
             .iter()
             .find_map(|e| {
                 let from = e.from?;
-                if let GraphNode::StationSlot(_, _) = from.node()
+                if let GraphNode::Port(_) = from.node()
                     && let BufferRef::Buffer(id) = from.buffer
                 {
                     return Some(id);

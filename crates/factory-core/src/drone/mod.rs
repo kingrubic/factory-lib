@@ -165,7 +165,7 @@ use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId, StationRef,
+    DroneNetworkId, ItemType, PortId, PowerConsumerId, RequestId, SegmentId, StationId, StationRef,
     StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -400,7 +400,7 @@ impl SegmentDroneState {
     /// explicit-driver-phase work).
     fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
         self.station_arrays
-            .slot_reserve_incoming(port.station, port.slot, qty)
+            .slot_reserve_incoming(port.port.station, port.port.slot, qty)
     }
 
     /// Applies a single generic [`CoreEffect`] against this segment's
@@ -445,9 +445,12 @@ impl SegmentDroneState {
                     return false;
                 }
                 self.station_arrays
-                    .remove_items(port.station, port.slot, qty);
-                let observable =
-                    self.snapshot_supply_observable(port.station, port.slot, power_buffers);
+                    .remove_items(port.port.station, port.port.slot, qty);
+                let observable = self.snapshot_supply_observable(
+                    port.port.station,
+                    port.port.slot,
+                    power_buffers,
+                );
                 log.push(AppliedPortWithdraw {
                     port,
                     item,
@@ -459,15 +462,16 @@ impl SegmentDroneState {
                 if port.segment != segment {
                     return false;
                 }
-                self.station_arrays.add_items(port.station, port.slot, qty);
+                self.station_arrays
+                    .add_items(port.port.station, port.port.slot, qty);
                 if let Some(pending) = self.pending_requests.remove(&ee.correlation) {
                     self.station_arrays.slot_clear_incoming_reservation(
-                        port.station,
-                        port.slot,
+                        port.port.station,
+                        port.port.slot,
                         pending.reserved_quantity,
                     );
                 }
-                self.station_arrays.wake(port.station, None);
+                self.station_arrays.wake(port.port.station, None);
                 true
             }
             CoreEffect::StationDrone {
@@ -481,15 +485,15 @@ impl SegmentDroneState {
                 }
                 match dir {
                     StationDroneDir::Out => {
-                        let consumer_id = self.station_arrays.power_consumer_id(owner.station);
+                        let consumer_id = self.station_arrays.power_consumer_id(owner.port.station);
                         power_buffers.consume_amount(consumer_id, energy);
                         self.station_arrays
-                            .dispatch_drone_for_mode(owner.station, mode);
+                            .dispatch_drone_for_mode(owner.port.station, mode);
                     }
                     StationDroneDir::In => {
                         self.station_arrays
-                            .return_drone_for_mode(owner.station, mode);
-                        self.station_arrays.wake(owner.station, None);
+                            .return_drone_for_mode(owner.port.station, mode);
+                        self.station_arrays.wake(owner.port.station, None);
                     }
                 }
                 true
@@ -612,9 +616,9 @@ impl SegmentDroneState {
             let update = CapacityUpdate {
                 supplier: StationRef {
                     segment: entry.port.segment,
-                    local: entry.port.station,
+                    local: entry.port.port.station,
                 },
-                slot_id: entry.port.slot,
+                slot_id: entry.port.port.slot,
                 item_type: entry.item,
                 available: obs.available,
                 coordinates: obs.coordinates,
@@ -830,8 +834,10 @@ impl SegmentDroneState {
                 if !self.apply_port_reserve(
                     CorePort {
                         segment,
-                        station: station_id,
-                        slot: info.slot_id,
+                        port: PortId {
+                            station: station_id,
+                            slot: info.slot_id,
+                        },
                     },
                     batch,
                 ) {

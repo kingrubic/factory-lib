@@ -9,7 +9,7 @@
 //! 3. No "teleportation" through belt→storage→belt chains
 
 use crate::world::graph::GraphNode;
-use factory_types::BeltId;
+use factory_types::{BeltId, PortId};
 
 /// A step in the linear execution order.
 /// Components are sorted topologically (sources first, sinks last)
@@ -31,7 +31,10 @@ impl ExecutionStep {
             ExecutionStep::Node(GraphNode::Router(id)) => (1, id.idx()),
             ExecutionStep::Node(GraphNode::Factory(id)) => (2, id.idx()),
             ExecutionStep::Node(GraphNode::Storage(id)) => (3, id.idx()),
-            ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id)) => {
+            ExecutionStep::Node(GraphNode::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            })) => {
                 // Bit-pack station and slot IDs to avoid collision
                 (4, (station_id.0 as usize) << 32 | slot_id.0 as usize)
             }

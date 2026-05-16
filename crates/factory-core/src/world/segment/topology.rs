@@ -7,7 +7,7 @@ use crate::execution::{BatchSchedule, ExecutionStep};
 use crate::logistics::buffer::BufferRef;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, RouterId, StationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, PortId, RouterId, StationId, StationSlotId, StorageId};
 use std::collections::{HashMap, HashSet};
 
 use super::graph_algorithms::{analyze_scc_dag, tarjan_scc};
@@ -86,18 +86,30 @@ impl Segment {
         let mut seen_station_slots: HashSet<(StationId, StationSlotId)> = HashSet::new();
         for edge in &self.graph_edges {
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(station_id, slot_id) = from.node()
+                && let GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }) = from.node()
                 && seen_station_slots.insert((station_id, slot_id))
             {
-                let step = ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id));
+                let step = ExecutionStep::Node(GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }));
                 step_to_vertex.insert(step, vertex_to_step.len());
                 vertex_to_step.push(step);
             }
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(station_id, slot_id) = to.node()
+                && let GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }) = to.node()
                 && seen_station_slots.insert((station_id, slot_id))
             {
-                let step = ExecutionStep::Node(GraphNode::StationSlot(station_id, slot_id));
+                let step = ExecutionStep::Node(GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }));
                 step_to_vertex.insert(step, vertex_to_step.len());
                 vertex_to_step.push(step);
             }
@@ -138,7 +150,11 @@ impl Segment {
         self.station_slot_to_order_index.clear();
 
         for (idx, step) in self.execution_order.iter().enumerate() {
-            if let ExecutionStep::Node(GraphNode::StationSlot(global_id, slot_id)) = step {
+            if let ExecutionStep::Node(GraphNode::Port(PortId {
+                station: global_id,
+                slot: slot_id,
+            })) = step
+            {
                 self.station_slot_to_order_index
                     .insert((*global_id, *slot_id), idx);
             }
@@ -253,7 +269,10 @@ impl Segment {
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
             if let Some(ref to) = edge.to
-                && let GraphNode::StationSlot(station_id, slot_id) = to.node()
+                && let GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }) = to.node()
             {
                 self.station_slot_input_belts
                     .entry((station_id, slot_id))
@@ -267,7 +286,10 @@ impl Segment {
             }
             // Station slot feeds OUT to belt (station slot is producer)
             if let Some(ref from) = edge.from
-                && let GraphNode::StationSlot(station_id, slot_id) = from.node()
+                && let GraphNode::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }) = from.node()
             {
                 self.station_slot_output_belts
                     .entry((station_id, slot_id))
@@ -382,13 +404,13 @@ impl Segment {
                 .to
                 .as_ref()
                 .map(|to| to.node())
-                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
+                .filter(|node| !matches!(node, GraphNode::Port(_)));
             entry.wake_on_front_item = ge
                 .wake_on_front_item()
-                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
+                .filter(|node| !matches!(node, GraphNode::Port(_)));
             entry.wake_on_back_space = ge
                 .wake_on_back_space()
-                .filter(|node| !matches!(node, GraphNode::StationSlot(_, _)));
+                .filter(|node| !matches!(node, GraphNode::Port(_)));
         }
     }
 }

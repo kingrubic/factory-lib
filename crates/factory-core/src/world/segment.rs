@@ -1678,7 +1678,7 @@ impl Segment {
                 // Storages are passive - no wake state needed
             }
             GraphNode::Router(rid) => router_arrays.wake(rid, tick, Some(cache_tracking)),
-            GraphNode::StationSlot(_, _) => {
+            GraphNode::Port(_) => {
                 // Station slots wake is handled separately
             }
         }

@@ -24,7 +24,7 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
-    GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
+    GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PortId, PowerConsumerRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
     ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
     StorageRef, Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
@@ -52,8 +52,10 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
         EffectKind::Dispatch => CoreEffect::StationDrone {
             owner: CorePort {
                 segment: flight.src.segment,
-                station: flight.src.local,
-                slot: StationSlotId(0),
+                port: PortId {
+                    station: flight.src.local,
+                    slot: StationSlotId(0),
+                },
             },
             dir: StationDroneDir::Out,
             mode: flight.transport_mode,
@@ -62,8 +64,10 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
         EffectKind::Return => CoreEffect::StationDrone {
             owner: CorePort {
                 segment: flight.src.segment,
-                station: flight.src.local,
-                slot: StationSlotId(0),
+                port: PortId {
+                    station: flight.src.local,
+                    slot: StationSlotId(0),
+                },
             },
             dir: StationDroneDir::In,
             mode: flight.transport_mode,
@@ -77,8 +81,7 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
             CoreEffect::PortWithdraw {
                 port: CorePort {
                     segment,
-                    station,
-                    slot,
+                    port: PortId { station, slot },
                 },
                 item: flight.item_type,
                 qty: flight.quantity,
@@ -92,8 +95,7 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
             CoreEffect::PortDeposit {
                 port: CorePort {
                     segment,
-                    station,
-                    slot,
+                    port: PortId { station, slot },
                 },
                 item: flight.item_type,
                 qty: flight.quantity,

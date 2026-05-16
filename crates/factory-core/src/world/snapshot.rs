@@ -380,7 +380,14 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   Vec<EnqueuedEffect>>` (drone-agnostic `CoreEffect` + correlation +
 ///   kind tag; no inlined `FlightInfo`). rkyv layout change only —
 ///   simulation behavior is byte-identical (wake_traj unchanged).
-pub const SAVE_VERSION: u32 = 1;
+/// - `2`: factory-spatial Step 3 — station-slot re-typed to a generic
+///   `PortId { station, slot }` newtype: `NodeId::StationSlot(StationId,
+///   StationSlotId)` / `GraphNode::StationSlot(..)` → `::Port(PortId)`
+///   and `CorePort { segment, station, slot }` → `{ segment, port:
+///   PortId }`. rkyv layout change only (save format + `EnqueuedEffect`
+///   shape) — simulation behavior is byte-identical (wake_traj
+///   unchanged).
+pub const SAVE_VERSION: u32 = 2;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///

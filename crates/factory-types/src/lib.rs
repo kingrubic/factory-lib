@@ -473,8 +473,42 @@ define_ref_type!(PowerConsumerRef, PowerConsumerId);
 // Node IDs (for segment topology)
 // =============================================================================
 
+/// Generic segment-local logistics-port identity: a `(station, slot)`
+/// endpoint that participates in belt topology.
+///
+/// Replaces the former `NodeId::StationSlot(StationId, StationSlotId)`
+/// two-field node-enum variant (Step 3 of the factory-spatial
+/// extraction). Segment-local — station slots only participate in belt
+/// topology within their containing segment. Pair with a `SegmentId`
+/// (see `factory-core`'s `CorePort`) for cross-segment references,
+/// mirroring the `*Id` vs `*Ref` convention; cross-segment station
+/// coordination uses [`StationRef`] directly in drone messages.
+///
+/// `station` is declared before `slot` so the derived `Hash`/`Eq` and
+/// the rkyv field order match the legacy `(StationId, StationSlotId)`
+/// tuple element order exactly.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq))]
+pub struct PortId {
+    pub station: StationId,
+    pub slot: StationSlotId,
+}
+
 /// Identifies a node in a segment's topology graph.
-/// Nodes are factories, storages, routers, or station slots that connect via belts.
+/// Nodes are factories, storages, routers, or logistics ports (station
+/// slots) that connect via belts.
 #[derive(
     Debug,
     Clone,
@@ -492,12 +526,9 @@ define_ref_type!(PowerConsumerRef, PowerConsumerId);
 pub enum NodeId {
     Factory(FactoryId),
     Storage(StorageId),
-    /// Station slot for drone logistics (segment-local belt connections).
-    ///
-    /// Uses segment-local station ID since station slots only participate in
-    /// belt topology within their containing segment. Cross-segment station
-    /// coordination uses [`StationRef`] directly in drone messages.
-    StationSlot(StationId, StationSlotId),
+    /// A logistics port (station slot) — a segment-local belt-topology
+    /// endpoint. See [`PortId`].
+    Port(PortId),
     /// Router for item distribution between belts.
     Router(RouterId),
 }

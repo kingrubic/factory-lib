@@ -8,7 +8,7 @@ use crate::logistics::{BufferRef, SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::PowerNetwork;
 use crate::utils::{PackedBitmap, WakeableArrays};
 use crate::world::graph::GraphNode;
-use factory_types::{BeltId, FactoryId, NodeId, PowerRole, RouterId, Ticks};
+use factory_types::{BeltId, FactoryId, NodeId, PortId, PowerRole, RouterId, Ticks};
 
 use super::NO_EDGE;
 
@@ -37,7 +37,7 @@ impl Segment {
                 GraphNode::Factory(fid) => due_factory_set.get(fid.idx()),
                 GraphNode::Router(rid) => due_router_set.get(rid.idx()),
                 GraphNode::Storage(_) => true, // Storages are passive, always run if in order
-                GraphNode::StationSlot(_, _) => false, // Handled at Universe level
+                GraphNode::Port(_) => false,   // Handled at Universe level
             },
             ExecutionStep::Belt(bid) => due_belt_set.get(bid.idx()),
         };
@@ -91,7 +91,10 @@ impl Segment {
                 let _storage_span = tracing::trace_span!("run_storage_scalar").entered();
                 self.wake_storage_neighbors(storage_id, current_tick);
             }
-            NodeId::StationSlot(station_id, slot_id) => {
+            NodeId::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            }) => {
                 self.execute_station_slot(station_id, slot_id, current_tick, slot_limit_registry);
             }
             NodeId::Router(_) => {
@@ -232,7 +235,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
+                    GraphNode::Port(_) => {} // Handled at Universe level
                 }
             }
 
@@ -242,7 +245,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
+                    GraphNode::Port(_) => {} // Handled at Universe level
                 }
             }
 
@@ -252,7 +255,7 @@ impl Segment {
                     GraphNode::Factory(_) | GraphNode::Storage(_) | GraphNode::Router(_) => {
                         self.wake_graph_node(node, next_tick);
                     }
-                    GraphNode::StationSlot(_, _) => {} // Handled at Universe level
+                    GraphNode::Port(_) => {} // Handled at Universe level
                 }
             }
 
@@ -578,8 +581,14 @@ impl Segment {
                 networks,
                 slot_limit_registry,
             ),
-            GraphNode::StationSlot(station_id, slot_id) => self.run_node_scalar(
-                NodeId::StationSlot(station_id, slot_id),
+            GraphNode::Port(PortId {
+                station: station_id,
+                slot: slot_id,
+            }) => self.run_node_scalar(
+                NodeId::Port(PortId {
+                    station: station_id,
+                    slot: slot_id,
+                }),
                 current_tick,
                 order_idx,
                 networks,

@@ -7,7 +7,7 @@
 
 use crate::logistics::buffer::BufferRef;
 use crate::logistics::router::{PortDirection, RouterPort, RouterPortKind};
-use factory_types::{BeltId, FactoryId, NodeId, RouterId, StationId, StationSlotId, StorageId};
+use factory_types::{BeltId, FactoryId, NodeId, PortId, RouterId, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// A node in the segment's graph topology.
@@ -21,8 +21,8 @@ pub enum GraphNode {
     Factory(FactoryId),
     /// A storage node (buffers items).
     Storage(StorageId),
-    /// A station slot for drone logistics (segment-local).
-    StationSlot(StationId, StationSlotId),
+    /// A logistics port (station slot) for drone logistics (segment-local).
+    Port(PortId),
     /// A router node (redistributes items between belts).
     Router(RouterId),
 }
@@ -32,7 +32,7 @@ impl From<NodeId> for GraphNode {
         match node {
             NodeId::Factory(id) => GraphNode::Factory(id),
             NodeId::Storage(id) => GraphNode::Storage(id),
-            NodeId::StationSlot(global_id, slot_id) => GraphNode::StationSlot(global_id, slot_id),
+            NodeId::Port(port) => GraphNode::Port(port),
             NodeId::Router(id) => GraphNode::Router(id),
         }
     }
@@ -73,7 +73,7 @@ impl GraphNode {
         match self {
             GraphNode::Factory(id) => NodeId::Factory(*id),
             GraphNode::Storage(id) => NodeId::Storage(*id),
-            GraphNode::StationSlot(global_id, slot_id) => NodeId::StationSlot(*global_id, *slot_id),
+            GraphNode::Port(port) => NodeId::Port(*port),
             GraphNode::Router(id) => NodeId::Router(*id),
         }
     }

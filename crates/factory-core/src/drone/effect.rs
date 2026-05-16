@@ -7,8 +7,8 @@
 //! hoisted); later steps externalize them. The vocabulary is deliberately
 //! generic — no `FlightInfo`, no drone semantics:
 //!
-//! * [`CorePort`] — the belt-coupled port endpoint identity (Step-1
-//!   pre-`PortId`-retype form: the existing station-slot tuple).
+//! * [`CorePort`] — the belt-coupled port endpoint identity: a
+//!   cross-segment `(SegmentId, PortId)` pair.
 //! * [`CoreEffect`] — what the spatial layer pushes into core
 //!   (per-flight effect lane). One enqueued entry =
 //!   [`EnqueuedEffect`] (correlation + kind tag + effect).
@@ -28,8 +28,8 @@
 //! change in Step 1 (hence the `SAVE_VERSION` bump).
 
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, RequestId, SegmentId,
-    StationId, StationSlotId, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, PortId, RequestId,
+    SegmentId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -45,17 +45,15 @@ use crate::drone::messages::FlightDisposition;
 /// a session).
 pub type CoreCorrelationId = RequestId;
 
-/// The belt-coupled port endpoint identity.
-///
-/// Step-1 form: the existing `(segment, station, slot)` tuple
-/// (re-typed to a generic `PortId` newtype in Step 3). `slot` is unused
-/// by [`CoreEffect::StationDrone`] (drone-count effects are
+/// The belt-coupled port endpoint identity: a cross-segment reference
+/// pairing a [`SegmentId`] with the segment-local [`PortId`]
+/// `(station, slot)` (the `*Id` vs `*Ref` convention). `port.slot` is
+/// unused by [`CoreEffect::StationDrone`] (drone-count effects are
 /// station-level); callers set it to `StationSlotId(0)` there.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CorePort {
     pub segment: SegmentId,
-    pub station: StationId,
-    pub slot: StationSlotId,
+    pub port: PortId,
 }
 
 /// Drone-count direction for [`CoreEffect::StationDrone`].
