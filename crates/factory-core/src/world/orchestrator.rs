@@ -2940,14 +2940,23 @@ impl Universe {
 
     /// Run the universe for a single tick.
     ///
-    /// Runs one tick of simulation.
+    /// The in-tree driver wrapper. Owns the scheduler-facing phases and
+    /// delegates the closed deterministic core tick to
+    /// `run_closed_tick`:
+    /// 1. `prepare_sync_bitmaps` (clear + resize per-tick bitmaps).
+    /// 2. collect → `CollectedPending` snapshot (drained ahead of power;
+    ///    disjoint from it).
+    /// 3. scheduler — runs **sequentially** here, out of the segment
+    ///    parallel pass, reading only the frozen snapshot +
+    ///    `DroneNetwork` state (`is_client_mirror` gated).
+    /// 4. `run_closed_tick` — power → cancel-drain → render-GC →
+    ///    effect-drain → ∥segment pass∥ → research-merge → demand-gen →
+    ///    cleanup-merge.
+    /// 5. `sync_drone_queues` (post-core, pre-`tick++`).
     ///
-    /// Execution order:
-    /// 1. Power: Generate and distribute power to segments
-    /// 2. Parallel phases (sequential for now, parallel-ready):
-    ///    - Segments: drain incoming, run components, generate requests
-    ///    - Drone Networks: process pending requests, advance flights
-    /// 3. Sync barrier: swap outgoing -> pending queues
+    /// The segment pass inside `run_closed_tick` is the only remaining
+    /// parallelism; the snapshot-pure scheduler is byte-identical
+    /// whether run concurrently (old layout) or sequentially.
     ///
     /// After `run()`, per-tick sync bitmaps are available on each segment:
     /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
@@ -2982,14 +2991,119 @@ impl Universe {
                 .prepare_sync_bitmaps();
         }
 
+        // ---- Phase 1: collect → snapshot --------------------------------
+        // Drain segment outgoing drone queues into a snapshot, ahead of
+        // the closed tick's power phase. `collect` touches only segment
+        // `drone_queues` pending buffers; the power phase touches only
+        // power networks / satisfaction / power buffers — disjoint
+        // state, so collect-before-power is byte-identical to the prior
+        // power-before-collect order.
+        let collected = self.collect_pending_from_segments();
+
+        // ---- Phase 4: scheduler (sequential, out of run_per_worker) -----
+        // The scheduler reads ONLY the frozen `collected` snapshot +
+        // `DroneNetwork` state, neither of which the closed tick
+        // mutates, and its outputs are consumed only by the post-core
+        // `sync_drone_queues` below — so running it sequentially here
+        // (instead of concurrently with the segment pass) is
+        // byte-identical.
+        //
+        // `is_client_mirror` gate retained HERE in the wrapper (removal
+        // is Step 4): client mirrors skip the scheduler entirely and
+        // drop the drained snapshot (they receive authoritative drone
+        // outputs on the wire). Holey-id fixed: iterate the real
+        // `DroneNetworkId` via `drone_networks_iter` rather than an
+        // `enumerate()` index.
+        let current_tick = self.current_tick;
+        let drone_apply_delay = self.drone_apply_delay;
+        let mut outputs = if self.is_client_mirror {
+            drop(collected);
+            NetworkOutputs::default()
+        } else {
+            let drone_networks: Vec<(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> =
+                self.drone_networks_iter().collect();
+            Self::run_drone_networks_with_pending(
+                &drone_networks,
+                collected,
+                current_tick,
+                drone_apply_delay,
+                &self.transport_cost_registry,
+            )
+        };
+
+        // ---- Phase 6: closed deterministic core tick --------------------
+        // power → cancel-drain → render-GC → effect-drain → ∥segments∥ →
+        // research-merge → demand-gen → cleanup-merge. Drains this tick's
+        // due effects/cancels, runs the segment parallel pass, and
+        // merges mutation-driven cleanup expirations into `outputs`.
+        // Never observes the scheduler results otherwise.
+        self.run_closed_tick(&mut outputs);
+
+        // ---- Sync barrier (post-core; unchanged position) ---------------
+        // `sync_drone_queues` borrows `outputs` (Copy element types let
+        // it iterate without consuming) so server-mode embedders reuse
+        // the returned struct for per-client wire fan-out. Kept
+        // post-core and pre-`tick++` so it still reads
+        // `self.current_tick == N` and the closed tick's cancel-drain
+        // still observed `active_flights` WITHOUT this tick's flights
+        // (the enqueue-before-cancel reposition needs the Step-4
+        // self-contained `CancelOp`).
+        self.sync_drone_queues(&outputs);
+
+        self.current_tick = self.current_tick.wrapping_add(1);
+
+        // Per-tick sync bitmaps are now available on each segment:
+        // - sync_executed_factories / sync_executed_belts / sync_executed_routers
+        //   (populated by drain_due_into during segment.run())
+        // - sync_satisfaction_changed
+        //   (populated by wake_and_collect_power_changes during the
+        //   power phase inside run_closed_tick)
+        outputs
+    }
+
+    // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
+
+    /// Runs the closed, deterministic core tick (Step 2 of the
+    /// factory-spatial extraction): power → cancel-drain → render-GC →
+    /// effect-drain → ∥segment pass∥ → research-merge → demand-gen →
+    /// cleanup-merge. The scheduler is NOT here — it ran sequentially in
+    /// [`Self::run`] before this call, against a frozen
+    /// `CollectedPending` snapshot, so the only parallelism left is the
+    /// segment pass below.
+    ///
+    /// `outputs` carries the scheduler's already-produced
+    /// `NetworkOutputs`; this tick's mutation-driven cleanup
+    /// expirations are merged into it at the end, before the post-core
+    /// `sync_drone_queues`. Nothing here reads `outputs` otherwise — the
+    /// closed tick never observes scheduler results.
+    ///
+    /// Execution model:
+    /// - Power runs first (per world), exactly as before the wrapper
+    ///   split; it is disjoint from the pre-drained drone snapshot.
+    /// - Segments are bin-partitioned by `segment_id % worker_count`.
+    ///   Each worker locks its bin's segments and runs them. Bins are
+    ///   stable as long as the segment set and worker count are
+    ///   unchanged, so each segment runs on the same OS thread every
+    ///   tick (cache affinity).
+    /// - Power networks are held under read-guards for the full pass.
+    ///   The guards' lifetimes are captured by the closure via the
+    ///   scoped dispatch contract — no `Arc` cloning required.
+    ///
+    /// Station slots are NOT in segment execution order; drone IPC uses
+    /// the queues drained before the pass (in [`Self::run`]) and the
+    /// `NetworkOutputs` the post-core [`Self::sync_drone_queues`] writes
+    /// back to segment incoming buffers.
+    fn run_closed_tick(&mut self, outputs: &mut NetworkOutputs) {
+        let _span = info_span!("closed_tick").entered();
+
+        let current_tick = self.current_tick;
+
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation (per world)
         // =====================================================================
         // Single pass per world: wake factories on networks with increased
         // satisfaction, and set bits on each segment's satisfaction_changed
         // bitmap for consumers on networks with any change (for cache sync).
-        let current_tick = self.current_tick;
-
         {
             let _span = info_span!("power_phase").entered();
 
@@ -3024,91 +3138,17 @@ impl Universe {
             }
         }
 
-        // =====================================================================
-        // PHASE 2: Segment + Drone Network Execution
-        //
-        // Drone networks and segments run concurrently inside a single
-        // `run_per_worker` pass. Drone networks operate on a snapshot drained
-        // from segment outgoing queues before the pass begins, so they do not
-        // observe in-flight segment writes — the 1-tick pipeline latency is
-        // inherent to that snapshot and unaffected by parallelism.
-        //
-        // Segments are partitioned by `segment_id % worker_count`, giving each
-        // segment a fixed worker every tick (cache affinity). Drone work is
-        // assigned to the worker whose segment bin is smallest, tiebreak by
-        // lowest index — deterministic, load-balancing, and preserves drone
-        // network thread affinity when the segment set is stable.
-        //
-        // Station slots are NOT part of segment execution_order; drone IPC
-        // uses queues that are drained/filled in this phase.
-        // =====================================================================
-        let outputs = self.run_phase2();
-
-        // =====================================================================
-        // PHASE 3: Sync Barrier
-        // =====================================================================
-        // `sync_drone_queues` borrows `outputs` (Copy element types let
-        // it iterate without consuming), so server-mode embedders can
-        // also use the returned struct for per-client wire fan-out
-        // without an extra clone.
-        self.sync_drone_queues(&outputs);
-
-        self.current_tick = self.current_tick.wrapping_add(1);
-
-        // Per-tick sync bitmaps are now available on each segment:
-        // - sync_executed_factories / sync_executed_belts / sync_executed_routers
-        //   (populated by drain_due_into during segment.run())
-        // - sync_satisfaction_changed
-        //   (populated by wake_and_collect_power_changes during Phase 1)
-        //
-        // Note: Power satisfaction changes are tracked in the
-        // sync_satisfaction_changed bitmap, set by
-        // wake_and_collect_power_changes (Phase 1). Fluid satisfaction
-        // changes are handled within segment execution.
-
-        outputs
-    }
-
-    // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
-
-    /// Runs Phase 2: drone networks and segments, concurrently, via a single
-    /// [`SimulationPool::run_per_worker`] dispatch.
-    ///
-    /// Execution model:
-    /// - Drone pending messages are drained into a snapshot before the pool
-    ///   is invoked. Drones therefore read a stable input while segments
-    ///   refill the same queues for the *next* tick.
-    /// - Segments are bin-partitioned by `segment_id % worker_count`. Each
-    ///   worker locks its bin's segments and runs them. Bins are stable as
-    ///   long as the segment set and worker count are unchanged, so each
-    ///   segment runs on the same OS thread every tick (cache affinity).
-    /// - The drone phase runs on the worker whose segment bin is smallest
-    ///   (tiebreak: lowest index). Assignment is deterministic and only
-    ///   changes when the segment set itself changes.
-    /// - Power networks are held under read-guards for the full pass. The
-    ///   guards' lifetimes are captured by the closure via the scoped
-    ///   dispatch contract — no `Arc` cloning required.
-    ///
-    /// Station slots are NOT in segment execution order; drone IPC uses the
-    /// queues drained before the pass and the `NetworkOutputs` returned from
-    /// it, which Phase 3 ([`Self::sync_drone_queues`]) writes back to
-    /// segment incoming buffers.
-    fn run_phase2(&mut self) -> NetworkOutputs {
-        let _span = info_span!("phase2").entered();
-
         // ---- &mut self pre-work -----------------------------------------
-
-        // Drain segment outgoing drone queues into a snapshot. From this
-        // point onward, segments can generate new requests freely — they
-        // will not be observed by drone processing this tick.
-        let collected = self.collect_pending_from_segments();
+        // The drone snapshot was drained in `run()` before the
+        // sequential scheduler; segments may refill their outgoing
+        // queues freely from here without affecting this tick.
 
         // Per-segment power lookups read directly off the `&PowerNetwork`
         // ref tables built below — no precomputed `Vec<u64>` snapshots.
         // `PowerNetworkId` is world-local, so each world gets its own
         // `Vec<&PowerNetwork>` indexed by `network_id.0`; per-segment
         // dispatch through `segment_to_world` picks the right one.
-        let current_tick = self.current_tick;
+        // (`current_tick` is bound once at the top of this fn.)
         let world_count = self.worlds.capacity();
 
         // Phase 2E: the inline compute_research_blocked block has been
@@ -3171,20 +3211,10 @@ impl Universe {
             segment_bins[id.idx() % worker_count].push((world, arc));
         }
 
-        // Deterministic drone-worker assignment: smallest segment bin wins,
-        // tiebreak by lowest worker index.
-        let drone_worker: usize = segment_bins
-            .iter()
-            .enumerate()
-            .min_by_key(|(i, b)| (b.len(), *i))
-            .map(|(i, _)| i)
-            .unwrap_or(0);
-
-        // Reference the drone network Arcs in place — same reasoning as the
-        // segment bins: the originals live on `self.drone_networks` for the
-        // duration of the dispatch, no refcount bumps needed.
-        let drone_networks: Vec<&Arc<Mutex<DroneNetwork>>> =
-            self.drone_networks.iter().map(|(_, arc)| arc).collect();
+        // Drone scheduling is no longer interleaved here — it ran
+        // sequentially in `run()` before this closed tick. Every worker
+        // now runs only its own segment bin (the segment pass is the
+        // sole remaining parallelism).
 
         // Build per-world index-addressed ref tables pointing directly into
         // each world's `power_networks`. Factories look networks up by
@@ -3217,63 +3247,19 @@ impl Universe {
             net_refs_by_world[wid.idx()] = refs;
         }
 
-        // Move `collected` into a slot that the drone worker can `take()`.
-        // The closure is `Fn`, not `FnOnce`, so consuming `CollectedPending`
-        // requires interior mutability.
-        let collected_cell: Mutex<Option<crate::world::drone_coord::CollectedPending>> =
-            Mutex::new(Some(collected));
-        let drone_output_slot: std::sync::OnceLock<NetworkOutputs> = std::sync::OnceLock::new();
-
         // Pre-bind field references so the closure captures individual
         // fields of `self` rather than `self` itself. This keeps the
         // concurrent borrows of `self.pool` (for `run_per_worker`) and
         // the other fields disjoint.
         let pool: &dyn SimulationPool = &*self.pool;
-        let transport_cost_registry = &self.transport_cost_registry;
         let stack_size_config = &self.stack_size_config;
         let slot_limit_registry = &self.slot_limit_registry;
         let segment_bins_ref = &segment_bins;
-        let drone_networks_ref = &drone_networks;
         let net_refs_by_world_ref: &[Vec<&PowerNetwork>] = &net_refs_by_world;
-        let collected_cell_ref = &collected_cell;
-        let drone_output_slot_ref = &drone_output_slot;
-        let is_client_mirror = self.is_client_mirror;
-        let drone_apply_delay = self.drone_apply_delay;
 
         {
             let _span = info_span!("parallel_wave").entered();
             pool.run_per_worker(&|worker_idx| {
-                if worker_idx == drone_worker {
-                    let taken = collected_cell_ref
-                        .lock()
-                        .expect("collected snapshot lock poisoned")
-                        .take()
-                        .expect("drone worker runs exactly once per dispatch");
-                    // Client-mirror mode skips the scheduler entirely
-                    // (server-authoritative drone subsystem; see
-                    // `docs/claude/drone-subsystem.md` §2). The drained
-                    // segment-side capacity/demand/failure messages are
-                    // intentionally dropped — clients receive
-                    // authoritative drone outputs on the wire and
-                    // produce none of their own.
-                    let outputs = if is_client_mirror {
-                        drop(taken);
-                        NetworkOutputs::default()
-                    } else {
-                        Self::run_drone_networks_with_pending(
-                            drone_networks_ref,
-                            taken,
-                            current_tick,
-                            drone_apply_delay,
-                            transport_cost_registry,
-                        )
-                    };
-                    drone_output_slot_ref
-                        .set(outputs)
-                        .ok()
-                        .expect("drone output slot written exactly once");
-                }
-
                 for (wid, segment_arc) in &segment_bins_ref[worker_idx] {
                     let mut segment = segment_arc.lock().expect("segment lock poisoned");
                     Self::prepare_and_run_segment(
@@ -3317,10 +3303,6 @@ impl Universe {
             segment.maybe_broadcast_capacity_updates();
         }
 
-        let mut outputs = drone_output_slot
-            .into_inner()
-            .expect("drone worker must have produced output");
-
         // Drain any mutation-driven `DemandExpired` entries buffered
         // since the previous tick (today: station-removal cleanup
         // populates these via `cleanup_drone_network_for_removed_station`).
@@ -3339,8 +3321,6 @@ impl Universe {
         outputs
             .demand_expirations
             .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
-
-        outputs
     }
 
     // sync_drone_queues is in drone_coord.rs

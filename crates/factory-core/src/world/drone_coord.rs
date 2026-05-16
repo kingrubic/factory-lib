@@ -104,7 +104,7 @@ impl Universe {
     /// This variant does not access segments, enabling parallel execution
     /// with the segment phase.
     pub(super) fn run_drone_networks_with_pending(
-        drone_networks: &[&Arc<Mutex<DroneNetwork>>],
+        drone_networks: &[(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)],
         collected: CollectedPending,
         current_tick: Ticks,
         drone_apply_delay: Ticks,
@@ -117,9 +117,13 @@ impl Universe {
             ..Default::default()
         };
 
-        for (network_idx, network_arc) in drone_networks.iter().enumerate() {
-            let network_id = DroneNetworkId(network_idx as u32);
-
+        // Iterate the **real** `DroneNetworkId` carried per entry (from
+        // `Universe::drone_networks_iter`), NOT a re-derived
+        // `enumerate()` index. With a future `remove_drone_network` the
+        // `DenseMap` could have holes and the index would mis-map
+        // networks; today there is no remove path so this is a no-op
+        // fix on current behavior (the parity goldens are unaffected).
+        for &(network_id, network_arc) in drone_networks.iter() {
             // Filter messages for this network
             let network_capacity: Vec<_> = outputs
                 .pending_capacity
