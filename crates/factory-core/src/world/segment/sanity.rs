@@ -45,7 +45,7 @@ impl Segment {
         self.router_arrays.sanity_check(&self.connection_buffers);
 
         // 6. Station arrays (drone logistics)
-        self.drone_state.station_arrays().sanity_check();
+        self.port_state.station_arrays().sanity_check();
 
         // 6b. Fluid network membership lists consistent with buffer network IDs
         {

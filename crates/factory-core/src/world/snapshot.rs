@@ -387,7 +387,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   PortId }`. rkyv layout change only (save format + `EnqueuedEffect`
 ///   shape) — simulation behavior is byte-identical (wake_traj
 ///   unchanged).
-pub const SAVE_VERSION: u32 = 2;
+/// - `3`: factory-spatial Step 4a — `SegmentDroneState` split into the
+///   core port endpoint `SegmentPortState` (`station_arrays` +
+///   `effect_apply_queue`) and the scheduler-facing
+///   `SegmentSpatialState` (`drone_queues` + `pending_requests`), both
+///   sibling fields of `Segment` (`port_state` before `spatial_state`).
+///   The serialized leaf order changes (`station_arrays,
+///   effect_apply_queue, drone_queues, pending_requests`); pure
+///   field-relocation — simulation behavior is byte-identical (wake_traj
+///   unchanged).
+pub const SAVE_VERSION: u32 = 3;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///

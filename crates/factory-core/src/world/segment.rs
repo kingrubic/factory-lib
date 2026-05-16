@@ -1,5 +1,7 @@
 use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
-use crate::drone::{AppliedPortWithdraw, SegmentDroneState, StationInfo, StationSlotInfo};
+use crate::drone::{
+    AppliedPortWithdraw, SegmentPortState, SegmentSpatialState, StationInfo, StationSlotInfo,
+};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -183,8 +185,14 @@ pub struct Segment {
     pub(super) order_dirty: bool,
 
     // === Segment-Local Drone Logistics (for parallel execution) ===
-    /// Segment-local drone logistics state (stations, queues, pending requests).
-    pub(super) drone_state: SegmentDroneState,
+    /// Segment-local belt-coupled **core port endpoint**: station
+    /// storage + the generic effect-apply queue. Stays in
+    /// `factory-core` (factory-spatial extraction Step 4a).
+    pub(super) port_state: SegmentPortState,
+    /// Segment-local **scheduler-facing** state: drone IPC queues + the
+    /// pending-request reservation ledger. Relocates to
+    /// `factory-spatial` in Step 4c-ii.
+    pub(super) spatial_state: SegmentSpatialState,
 
     // === Batch Execution (derived — rebuilt on deserialization) ===
     /// Pre-computed batch schedule for grouping independent components.
@@ -436,8 +444,11 @@ impl Segment {
         if self.fluid_buffers != other.fluid_buffers {
             diffs.push("fluid_buffers");
         }
-        if self.drone_state != other.drone_state {
-            diffs.push("drone_state");
+        if self.port_state != other.port_state {
+            diffs.push("port_state");
+        }
+        if self.spatial_state != other.spatial_state {
+            diffs.push("spatial_state");
         }
         diffs
     }
@@ -474,7 +485,8 @@ impl PartialEq for Segment {
             && self.fluid_buffers == other.fluid_buffers
 
             // Drone logistics state
-            && self.drone_state == other.drone_state
+            && self.port_state == other.port_state
+            && self.spatial_state == other.spatial_state
 
         // Note: We intentionally skip:
         // - execution_order, wake_bitmap, order_dirty (derived from topology)
@@ -555,7 +567,8 @@ impl Segment {
             execution_order: Vec::new(),
             order_dirty: true,
             // Segment-local drone logistics
-            drone_state: SegmentDroneState::new(),
+            port_state: SegmentPortState::new(),
+            spatial_state: SegmentSpatialState::new(),
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
@@ -627,7 +640,7 @@ impl Segment {
         // generation) so in-flight messages to a tombstoned segment can't
         // collide with a later allocation that reuses the same index.
         segment
-            .drone_state
+            .spatial_state
             .drone_queues_mut()
             .seed_request_id_counter(segment.id);
 
@@ -869,14 +882,24 @@ impl Segment {
         self.id = id;
     }
 
-    /// Returns a reference to the segment-local drone state.
-    pub fn drone_state(&self) -> &SegmentDroneState {
-        &self.drone_state
+    /// Returns a reference to the segment-local port state.
+    pub fn port_state(&self) -> &SegmentPortState {
+        &self.port_state
     }
 
-    /// Returns a mutable reference to the segment-local drone state.
-    pub(super) fn drone_state_mut(&mut self) -> &mut SegmentDroneState {
-        &mut self.drone_state
+    /// Returns a mutable reference to the segment-local port state.
+    pub(super) fn port_state_mut(&mut self) -> &mut SegmentPortState {
+        &mut self.port_state
+    }
+
+    /// Returns a reference to the segment-local spatial state.
+    pub fn spatial_state(&self) -> &SegmentSpatialState {
+        &self.spatial_state
+    }
+
+    /// Returns a mutable reference to the segment-local spatial state.
+    pub(super) fn spatial_state_mut(&mut self) -> &mut SegmentSpatialState {
+        &mut self.spatial_state
     }
 
     // =========================================================================
@@ -1181,7 +1204,7 @@ impl Segment {
         power_network_id: Option<PowerNetworkId>,
     ) -> StationRef {
         // Register station as power consumer using the segment-local index
-        let local_idx = self.drone_state.station_arrays().len() as u16;
+        let local_idx = self.port_state.station_arrays().len() as u16;
         let consumer_id = self.power_buffers.add_station_consumer(
             power_network_id,
             config.energy_buffer_capacity,
@@ -1191,7 +1214,7 @@ impl Segment {
 
         // Add to station arrays with segment ID for StationRef construction
         let local =
-            self.drone_state
+            self.port_state
                 .add_station(self.id, config, coordinates, network_id, consumer_id);
 
         StationRef {
@@ -1207,11 +1230,11 @@ impl Segment {
     /// Effect lane (== legacy line-3037 point) — drains every
     /// [`crate::drone::EnqueuedEffect`] scheduled at exactly `tick`
     /// from this segment's effect-apply queue, applies each in order
-    /// via [`SegmentDroneState::apply_core_effect`] (appending one
-    /// [`AppliedPortWithdraw`] per `PortWithdraw`, in application
-    /// order), then reconstructs the per-pickup capacity rebroadcast
-    /// from that log via
-    /// [`SegmentDroneState::rebuild_pickup_broadcasts`].
+    /// via `crate::drone::segment_state::apply_core_effect`
+    /// (appending one [`AppliedPortWithdraw`] per `PortWithdraw`, in
+    /// application order), then reconstructs the per-pickup capacity
+    /// rebroadcast from that log via
+    /// [`SegmentSpatialState::rebuild_pickup_broadcasts`](crate::drone::SegmentSpatialState::rebuild_pickup_broadcasts).
     ///
     /// Byte-identical to the legacy `process_drone_event` loop +
     /// in-Pickup synchronous `broadcast_slot_capacity`: same apply
@@ -1219,19 +1242,21 @@ impl Segment {
     /// timing. The applied log is per-tick ephemeral scratch (not
     /// serialized) consumed before this method returns.
     pub fn drain_and_process_drone_events_at(&mut self, tick: Ticks) {
-        let effects = self.drone_state.drain_effects_at(tick);
+        let effects = self.port_state.drain_effects_at(tick);
         let segment_id = self.id;
         let current_tick = self.current_tick;
         let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
         for ee in &effects {
-            self.drone_state.apply_core_effect(
+            crate::drone::segment_state::apply_core_effect(
+                &mut self.port_state,
+                &mut self.spatial_state,
                 segment_id,
                 &mut self.power_buffers,
                 ee,
                 &mut applied_log,
             );
         }
-        self.drone_state
+        self.spatial_state
             .rebuild_pickup_broadcasts(&applied_log, current_tick);
     }
 
@@ -1241,7 +1266,9 @@ impl Segment {
         cost_registry: &TransportCostConfigRegistry,
         network_config_ids: &DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
-        self.drone_state.generate_demand_requests(
+        crate::drone::segment_state::generate_demand_requests(
+            &mut self.port_state,
+            &mut self.spatial_state,
             self.id,
             self.current_tick,
             &self.power_buffers,
@@ -1252,7 +1279,9 @@ impl Segment {
 
     /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
     pub fn maybe_broadcast_capacity_updates(&mut self) {
-        self.drone_state.maybe_broadcast_capacity_updates(
+        crate::drone::segment_state::maybe_broadcast_capacity_updates(
+            &mut self.port_state,
+            &mut self.spatial_state,
             self.id,
             self.current_tick,
             &self.power_buffers,
@@ -1748,7 +1777,7 @@ impl Segment {
 
         // Read config for this slot (capacity, item_type)
         let sl = slot_id.0 as usize;
-        let station_cfg = self.drone_state.station_arrays().config(station_id);
+        let station_cfg = self.port_state.station_arrays().config(station_id);
         let slot_cfg = match station_cfg.and_then(|c| c.slots.get(sl)) {
             Some(cfg) => cfg,
             None => return,
@@ -1768,7 +1797,7 @@ impl Segment {
         // and runs both phases over the borrow (rather than re-fetching per
         // phase like the separate `drain_input_buffers` / `fill_output_buffers`
         // helpers used to).
-        self.drone_state.station_arrays_mut().execute_slot_transfer(
+        self.port_state.station_arrays_mut().execute_slot_transfer(
             station_id,
             slot_id,
             capacity,
@@ -1794,7 +1823,7 @@ impl Segment {
         let si = station_id.0 as usize;
         let sl = slot_id.0 as usize;
 
-        let slot_states = self.drone_state.station_arrays_mut().slot_states_mut();
+        let slot_states = self.port_state.station_arrays_mut().slot_states_mut();
         let (wake_downstream, wake_upstream) = match slot_states
             .get_mut(si)
             .and_then(|slots| slots.check_and_clear_transitions(sl))
@@ -1826,7 +1855,7 @@ impl Segment {
         if wake_upstream {
             // Space opened in a demand slot → wake the station for demand re-evaluation.
             // wake folds in the cache dirty mark.
-            self.drone_state
+            self.port_state
                 .station_arrays_mut()
                 .wake(station_id, Some(&mut self.cache_tracking));
 
@@ -1846,7 +1875,7 @@ impl Segment {
     /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
     /// wake folds in the cache dirty mark.
     pub fn wake_station(&mut self, station_id: StationId) {
-        self.drone_state
+        self.port_state
             .station_arrays_mut()
             .wake(station_id, Some(&mut self.cache_tracking));
     }
@@ -1855,8 +1884,8 @@ impl Segment {
     ///
     /// Returns None if the station does not exist.
     pub fn station_coords(&self, station_id: StationId) -> Option<GlobalPosition> {
-        if (station_id.0 as usize) < self.drone_state.station_arrays().len() {
-            Some(self.drone_state.station_arrays().coordinates(station_id))
+        if (station_id.0 as usize) < self.port_state.station_arrays().len() {
+            Some(self.port_state.station_arrays().coordinates(station_id))
         } else {
             None
         }
@@ -1871,7 +1900,7 @@ impl Segment {
     /// tombstoned-but-in-bounds slot, silently producing a "ghost"
     /// `StationInfo`.
     pub fn station_info(&self, id: StationId) -> Option<StationInfo> {
-        let arrays = self.drone_state.station_arrays();
+        let arrays = self.port_state.station_arrays();
         if !arrays.is_valid(id) {
             return None;
         }
@@ -1909,7 +1938,7 @@ impl Segment {
 
     /// Returns the current energy buffer level for a station.
     pub fn station_energy_level(&self, id: StationId) -> Option<CompactEnergy> {
-        let arrays = self.drone_state.station_arrays();
+        let arrays = self.port_state.station_arrays();
         if (id.0 as usize) >= arrays.len() {
             return None;
         }
@@ -1923,7 +1952,7 @@ impl Segment {
         id: StationId,
         mode: TransportMode,
     ) -> Option<(u16, u16, u16)> {
-        let arrays = self.drone_state.station_arrays();
+        let arrays = self.port_state.station_arrays();
         if (id.0 as usize) >= arrays.len() {
             return None;
         }
@@ -1962,7 +1991,7 @@ impl Segment {
             factories: self.factory_arrays.len(),
             routers: self.router_arrays.len(),
             storages: self.storages.len(),
-            stations: self.drone_state.station_arrays().len(),
+            stations: self.port_state.station_arrays().len(),
             belts: self.belt_sleep_arrays.len(),
             tanks: self.fluid_tanks.len(),
         });
@@ -2218,7 +2247,7 @@ impl Segment {
     #[inline]
     pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
         self.cache_tracking
-            .mark_station_dirty(self.drone_state.station_arrays().len(), id);
+            .mark_station_dirty(self.port_state.station_arrays().len(), id);
     }
 
     /// Marks a belt dirty for mutation-time cache sync. Disjoint from belt

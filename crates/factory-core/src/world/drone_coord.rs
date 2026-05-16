@@ -79,19 +79,19 @@ impl Universe {
             let mut segment = segment_arc.lock().expect("lock poisoned");
             collected.capacity.extend(
                 segment
-                    .drone_state_mut()
+                    .spatial_state_mut()
                     .drone_queues_mut()
                     .drain_pending_capacity(),
             );
             collected.demand_requests.extend(
                 segment
-                    .drone_state_mut()
+                    .spatial_state_mut()
                     .drone_queues_mut()
                     .drain_pending_demand_requests(),
             );
             collected.dispatch_failures.extend(
                 segment
-                    .drone_state_mut()
+                    .spatial_state_mut()
                     .drone_queues_mut()
                     .drain_pending_dispatch_failures(),
             );
@@ -232,7 +232,7 @@ impl Universe {
                 segment_arc
                     .lock()
                     .expect("segment lock poisoned")
-                    .drone_state_mut()
+                    .spatial_state_mut()
                     .drone_queues_mut()
                     .get_outgoing_capacity(),
             );
@@ -241,7 +241,7 @@ impl Universe {
         let current_tick = self.current_tick;
         for segment_arc in self.all_segment_arcs() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let queues = segment.drone_state_mut().drone_queues_mut();
+            let queues = segment.spatial_state_mut().drone_queues_mut();
             queues
                 .supplier_cache_mut()
                 .apply_updates(&all_capacity_updates, current_tick);

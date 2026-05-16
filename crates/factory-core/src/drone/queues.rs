@@ -7,7 +7,7 @@
 //!
 //! Post-Phase-1.6E: the legacy per-kind incoming queues (Pickup /
 //! Cargo / Return / Dispatch) are gone — flight events are applied
-//! through [`crate::drone::SegmentDroneState`]'s tick-keyed apply
+//! through [`crate::drone::SegmentPortState`]'s tick-keyed apply
 //! queue populated from [`crate::drone::messages::FlightInfo`]
 //! broadcasts. Cancellations apply through the universe-level
 //! [`crate::world::Universe::queue_demand_expired_apply`] queue at

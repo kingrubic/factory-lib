@@ -262,9 +262,7 @@ impl Segment {
     pub(super) fn derive_station_slot_adjacency(&mut self) {
         self.station_slot_input_belts.clear();
         self.station_slot_output_belts.clear();
-        self.drone_state
-            .station_arrays_mut()
-            .clear_buffer_topology();
+        self.port_state.station_arrays_mut().clear_buffer_topology();
 
         for edge in &self.graph_edges {
             // Belt feeds INTO station slot (station slot is consumer)
@@ -279,7 +277,7 @@ impl Segment {
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = to.buffer {
-                    self.drone_state
+                    self.port_state
                         .station_arrays_mut()
                         .add_slot_input_buffer(station_id, slot_id, buf_id);
                 }
@@ -296,7 +294,7 @@ impl Segment {
                     .or_default()
                     .push(edge.belt);
                 if let BufferRef::Buffer(buf_id) = from.buffer {
-                    self.drone_state
+                    self.port_state
                         .station_arrays_mut()
                         .add_slot_output_buffer(station_id, slot_id, buf_id);
                 }

@@ -305,7 +305,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_local = {
         let seg = supplier_arc.lock().expect("supplier lock");
         // Single station in this segment.
-        let stations = seg.drone_state().station_arrays();
+        let stations = seg.port_state().station_arrays();
         use factory_core::utils::soa_lifecycle::TombstonedArrays;
         let idx = stations
             .is_alive()
@@ -318,7 +318,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_in_flight_before = supplier_arc
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
     assert_eq!(
@@ -328,7 +328,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_available_before = supplier_arc
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .available_drones_for_mode(supplier_local, TransportMode::Local);
     assert_eq!(
@@ -361,7 +361,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_in_flight_post_cascade = supplier_arc
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
     assert_eq!(
@@ -406,7 +406,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_in_flight_after = supplier_arc
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
     assert_eq!(
@@ -417,7 +417,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let supplier_available_after = supplier_arc
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .available_drones_for_mode(supplier_local, TransportMode::Local);
     assert_eq!(

@@ -895,7 +895,7 @@ fn drone_logistics_end_to_end() {
             .unwrap()
             .lock()
             .unwrap()
-            .drone_state()
+            .port_state()
             .station_arrays()
             .slot_state_item_count(demander_global_id.local.0 as usize, 0)
             .unwrap(),
@@ -915,7 +915,7 @@ fn drone_logistics_end_to_end() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(demander_global_id.local.0 as usize, 0)
         .unwrap();
@@ -931,7 +931,7 @@ fn drone_logistics_end_to_end() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(supplier_global_id.local.0 as usize, 0)
         .unwrap();
@@ -1015,7 +1015,7 @@ fn segment_local_capacity_broadcasting() {
             .unwrap()
             .lock()
             .unwrap()
-            .drone_state()
+            .spatial_state()
             .drone_queues()
             .supplier_cache()
             .is_empty(),
@@ -1030,7 +1030,7 @@ fn segment_local_capacity_broadcasting() {
     let segment_1_lock = universe.segment(segment_1_id).unwrap();
     let segment_1_guard = segment_1_lock.lock().unwrap();
     let cache = segment_1_guard
-        .drone_state()
+        .spatial_state()
         .drone_queues()
         .supplier_cache();
 
@@ -1505,7 +1505,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     let pending_count_before = {
         let arc = universe.segment(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state().pending_requests().len()
+        seg.spatial_state().pending_requests().len()
     };
     assert!(
         pending_count_before > 0,
@@ -1539,7 +1539,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     let pending_count_after = {
         let arc = universe.segment(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state().pending_requests().len()
+        seg.spatial_state().pending_requests().len()
     };
     assert_eq!(
         pending_count_after, 0,
@@ -1550,7 +1550,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     let arc = universe.segment(segment).unwrap();
     let seg = arc.lock().unwrap();
     assert!(
-        seg.drone_state()
+        seg.port_state()
             .station_arrays()
             .station_slots(demander_ref.local)
             .is_some(),
@@ -1585,7 +1585,7 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     let in_flight_before = {
         let arc = universe.segment(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state()
+        seg.port_state()
             .station_arrays()
             .in_flight_drones_for_mode(demander_ref.local, factory_types::TransportMode::Local)
     };
@@ -1614,7 +1614,7 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     let in_flight_after = {
         let arc = universe.segment(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state()
+        seg.port_state()
             .station_arrays()
             .in_flight_drones_for_mode(demander_ref.local, factory_types::TransportMode::Local)
     };

@@ -185,7 +185,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
@@ -1692,7 +1692,7 @@ fn three_segment_drone_relay_chain() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
@@ -1728,7 +1728,7 @@ fn three_segment_drone_relay_chain() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
@@ -1850,7 +1850,7 @@ fn router_splits_items_to_drone_supplier_station() {
 
     // The station should exist alongside the router outputs
     let station_exists = with_segment(&universe, segment_id, |seg| {
-        !seg.drone_state().station_arrays().is_empty()
+        !seg.port_state().station_arrays().is_empty()
     });
     assert!(station_exists, "Station should exist in segment");
 }

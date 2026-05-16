@@ -290,7 +290,7 @@ fn drone_mid_flight_roundtrip() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);

@@ -417,7 +417,7 @@ fn drone_transfers_items_between_segments() {
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
@@ -541,12 +541,12 @@ fn multi_segment_production_chain() {
     let segment_2_ref = universe.segment(seg_2_id).unwrap();
     let segment_2_guard = segment_2_ref.lock().unwrap();
     let demander_c_items = segment_2_guard
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(0, 0)
         .unwrap_or(0);
     let demander_f_items = segment_2_guard
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(1, 0)
         .unwrap_or(0);
@@ -702,7 +702,7 @@ fn get_station_slot_items(
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .slot_state_item_count(station_idx as usize, slot_idx)
         .unwrap_or(0)
@@ -719,7 +719,7 @@ fn get_station_available_drones(
         .unwrap()
         .lock()
         .unwrap()
-        .drone_state()
+        .port_state()
         .station_arrays()
         .available_drones(StationId::new(station_idx))
 }
@@ -2143,7 +2143,7 @@ fn same_global_position_prefers_local_over_global() {
     let seg_0_ref = universe.segment(seg_0_id).unwrap();
     let seg_0_guard = seg_0_ref.lock().unwrap();
     let global_drones_seg0 = seg_0_guard
-        .drone_state()
+        .port_state()
         .station_arrays()
         .available_drones_for_mode(StationId::new(0), TransportMode::Global);
     drop(seg_0_guard);
@@ -2504,11 +2504,11 @@ fn global_drone_returns_to_global_pool() {
         let seg_0_ref = universe.segment(seg_0_id).unwrap();
         let seg_0_guard = seg_0_ref.lock().unwrap();
         let initial_global = seg_0_guard
-            .drone_state()
+            .port_state()
             .station_arrays()
             .available_drones_for_mode(StationId::new(0), TransportMode::Global);
         let initial_local = seg_0_guard
-            .drone_state()
+            .port_state()
             .station_arrays()
             .available_drones(StationId::new(0));
         assert_eq!(initial_global, 1, "Should start with 1 global drone");
@@ -2533,11 +2533,11 @@ fn global_drone_returns_to_global_pool() {
         let seg_1_ref = universe.segment(seg_1_id).unwrap();
         let seg_1_guard = seg_1_ref.lock().unwrap();
         let final_global = seg_1_guard
-            .drone_state()
+            .port_state()
             .station_arrays()
             .available_drones_for_mode(StationId::new(0), TransportMode::Global);
         let final_local = seg_1_guard
-            .drone_state()
+            .port_state()
             .station_arrays()
             .available_drones(StationId::new(0));
 
@@ -2863,7 +2863,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 
         let seg_2_ref = universe.segment(seg_2_id).unwrap();
         let guard = seg_2_ref.lock().unwrap();
-        let station_arrays = guard.drone_state().station_arrays();
+        let station_arrays = guard.port_state().station_arrays();
 
         for station_idx in 0..2usize {
             let items = station_arrays

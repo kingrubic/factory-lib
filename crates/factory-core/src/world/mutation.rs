@@ -2924,7 +2924,7 @@ impl SegmentMutationBatch {
             let Some(sid) = station_ref.resolve(&result.added_stations) else {
                 continue;
             };
-            if !segment.drone_state().station_arrays().is_valid(sid) {
+            if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
             if let Err(e) = apply_station_slot_op(segment, sid, op, registry, &mut result) {
@@ -2992,7 +2992,7 @@ impl SegmentMutationBatch {
             let Some(sid) = station_ref.resolve(&result.added_stations) else {
                 continue;
             };
-            if !segment.drone_state().station_arrays().is_valid(sid) {
+            if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
             if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change) {
@@ -3140,7 +3140,7 @@ impl SegmentMutationBatch {
             let Some(sid) = station_ref.resolve(&result.added_stations) else {
                 continue;
             };
-            if !segment.drone_state().station_arrays().is_valid(sid) {
+            if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
             match op {
@@ -5057,7 +5057,7 @@ fn add_station_to_segment(
         spec.power_network_id,
     );
     let generation = segment
-        .drone_state
+        .port_state
         .station_arrays()
         .generation(station_ref.local.idx())
         .expect("slot just allocated has a generation");
@@ -5824,7 +5824,7 @@ fn apply_station_slot_op(
     match op {
         StationSlotOp::SetItemType(_, slot_id, new_item_type) => {
             let prev = segment
-                .drone_state
+                .port_state
                 .station_arrays_mut()
                 .set_slot_item_type(sid, slot_id, new_item_type)
                 .ok_or(MutationError::StationSlotNotFound {
@@ -5844,7 +5844,7 @@ fn apply_station_slot_op(
             // Typed(item_type) for any non-Disabled mode whose slot has
             // item_type=Some, RejectAll otherwise.)
             let (prev_mode, item_type) = {
-                let arrays = segment.drone_state().station_arrays();
+                let arrays = segment.port_state().station_arrays();
                 let cfg = arrays
                     .config(sid)
                     .ok_or(MutationError::StationSlotNotFound {
@@ -5860,7 +5860,7 @@ fn apply_station_slot_op(
                 (slot_cfg.mode, slot_cfg.item_type)
             };
             segment
-                .drone_state
+                .port_state
                 .station_arrays_mut()
                 .set_slot_mode(sid, slot_id, new_mode)
                 .ok_or(MutationError::StationSlotNotFound {
@@ -5887,14 +5887,14 @@ fn apply_station_slot_op(
                 });
             }
             segment
-                .drone_state
+                .port_state
                 .station_arrays_mut()
                 .set_slot_limit_config_id(sid, new_config_id)
                 .ok_or(MutationError::StationNotFound(sid))?;
             // Walk every belt buffer attached to ANY slot of this station
             // and update its stored config_id.
             let slot_count = segment
-                .drone_state()
+                .port_state()
                 .station_arrays()
                 .station_slots(sid)
                 .map(|s| s.slot_count())
@@ -5935,7 +5935,7 @@ fn rebuild_station_slot_filters(
     // through with no displacement if the station is tombstoned (defensive
     // — the caller already guarded against that).
     let global = match segment
-        .drone_state()
+        .port_state()
         .station_arrays()
         .global_id(sid)
         .map(|r| r.local)
@@ -6280,7 +6280,7 @@ fn apply_station_slot_add_items(
     result: &mut CommitResult,
 ) {
     let sl = slot.0 as usize;
-    let arrays = segment.drone_state.station_arrays_mut();
+    let arrays = segment.port_state.station_arrays_mut();
     let Some(slots) = arrays.station_slots(station_id) else {
         return;
     };
@@ -6311,7 +6311,7 @@ fn apply_station_slot_remove_items(
     result: &mut CommitResult,
 ) {
     let sl = slot.0 as usize;
-    let arrays = segment.drone_state.station_arrays_mut();
+    let arrays = segment.port_state.station_arrays_mut();
     let Some(slots) = arrays.station_slots(station_id) else {
         return;
     };
@@ -6376,7 +6376,7 @@ fn apply_station_drone_count_op(
     mode: TransportMode,
     change: DroneCountChange,
 ) -> Result<(), MutationError> {
-    let arrays = segment.drone_state.station_arrays_mut();
+    let arrays = segment.port_state.station_arrays_mut();
     let available = arrays.available_drones_for_mode(sid, mode);
     let in_flight = arrays.in_flight_drones_for_mode(sid, mode);
     let new_total = match change {
@@ -6894,7 +6894,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             let Some(id) = station_ref.resolve(&result.added_stations) else {
                 return;
             };
-            if !segment.drone_state.station_arrays().is_valid(id) {
+            if !segment.port_state.station_arrays().is_valid(id) {
                 return; // Already removed or invalid
             }
 
@@ -6970,7 +6970,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Slots with no configured item_type or zero item count are
             // skipped — there is nothing to displace.
             {
-                let station_arrays = segment.drone_state.station_arrays();
+                let station_arrays = segment.port_state.station_arrays();
                 if let (Some(config), Some(slots)) =
                     (station_arrays.config(id), station_arrays.station_slots(id))
                 {
@@ -6999,7 +6999,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // push into `power_consumers_removed` — only the dynamic
             // online/offline transition needs to be mirrored here.
             {
-                let power_consumer_id = segment.drone_state.station_arrays().power_consumer_id(id);
+                let power_consumer_id = segment.port_state.station_arrays().power_consumer_id(id);
                 if segment.power_buffers.is_charging_online(power_consumer_id)
                     && let Some(network_id) = segment.power_buffers.network_id(power_consumer_id)
                 {
@@ -7017,7 +7017,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // `network_id` is no longer reachable. See
             // `crates/factory-core/src/drone/network.rs`'s
             // `cleanup_for_removed_station` for the contract.
-            let drone_network_id = segment.drone_state.station_arrays().network_id(id);
+            let drone_network_id = segment.port_state.station_arrays().network_id(id);
             let segment_id = segment.id();
             let station_ref = StationRef {
                 segment: segment_id,
@@ -7032,7 +7032,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // `station_id` is the demander's local id on this
             // segment, so a direct comparison suffices.
             segment
-                .drone_state
+                .spatial_state
                 .pending_requests_mut()
                 .retain(|_, pending| pending.station_id != id);
 
@@ -7046,7 +7046,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // `StationConfig` via `Default`, freeing `slots` in one step.
             // remove_station folds in the cache-removal mark.
             segment
-                .drone_state
+                .port_state
                 .station_arrays_mut()
                 .remove_station(id, Some(&mut segment.cache_tracking));
             result.removed_stations.push(id);
@@ -7847,7 +7847,7 @@ fn resolve_buffered_node_ref(
             }
         }
         BuilderBufferedNodeRef::ExistingStationSlot(station_id, slot_id) => {
-            let slot_arrays = segment.drone_state().station_arrays().slot_states();
+            let slot_arrays = segment.port_state().station_arrays().slot_states();
             let Some(station_slots) = slot_arrays.get(station_id.0 as usize) else {
                 return Err(MutationError::StationSlotNotFound {
                     station: station_id,
@@ -7893,7 +7893,7 @@ fn resolve_buffered_node_ref(
                             index: 0,
                         },
                     })?;
-            let slot_arrays = segment.drone_state().station_arrays().slot_states();
+            let slot_arrays = segment.port_state().station_arrays().slot_states();
             let Some(station_slots) = slot_arrays.get(local_id.0 as usize) else {
                 return Err(MutationError::StationSlotNotFound {
                     station: local_id,
@@ -7958,7 +7958,7 @@ fn station_slot_buffer_params(
     station_id: StationId,
     slot_id: StationSlotId,
 ) -> (SlotLimitConfigId, BufferFilter) {
-    let station_cfg = segment.drone_state().station_arrays().config(station_id);
+    let station_cfg = segment.port_state().station_arrays().config(station_id);
     let config_id = station_cfg
         .map(|c| c.slot_limit_config_id)
         .unwrap_or(SlotLimitConfigId(0));
@@ -8852,13 +8852,13 @@ mod tests {
             pending
         };
         let station_id = StationId::new(0);
-        assert!(segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(segment.port_state().station_arrays().is_valid(station_id));
 
         // Directly stage items in the slot buffer so removal has
         // something to displace.
         {
             let slot_states = segment
-                .drone_state_mut()
+                .port_state_mut()
                 .station_arrays_mut()
                 .slot_states_mut();
             slot_states[station_id.idx()].set_item_count(0, 37);
@@ -8872,7 +8872,7 @@ mod tests {
         };
 
         // Slot is tombstoned.
-        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().station_arrays().is_valid(station_id));
 
         // Removal is tracked.
         assert_eq!(result.removed_stations, vec![station_id]);
@@ -8933,7 +8933,7 @@ mod tests {
             mutation.commit_default().unwrap()
         };
 
-        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().station_arrays().is_valid(station_id));
         assert!(!segment.belt_sleep_arrays().is_valid(belt_id));
         assert_eq!(result.removed_stations, vec![station_id]);
         assert!(result.removed_belts.contains(&belt_id));
@@ -8980,7 +8980,7 @@ mod tests {
             mutation.commit_default().unwrap()
         };
 
-        assert!(!segment.drone_state().station_arrays().is_valid(station_id));
+        assert!(!segment.port_state().station_arrays().is_valid(station_id));
         assert!(segment.belt_sleep_arrays().is_valid(belt_id));
         assert_eq!(result.removed_stations, vec![station_id]);
         assert!(!result.removed_belts.contains(&belt_id));
@@ -9937,7 +9937,7 @@ mod tests {
         // Both station and buffer reflect the new id.
         assert_eq!(
             segment
-                .drone_state()
+                .port_state()
                 .station_arrays()
                 .config(StationId::new(0))
                 .unwrap()

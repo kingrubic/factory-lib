@@ -45,7 +45,7 @@ use super::segment::Segment;
 /// arms — the `port`/`owner` segment equals the segment
 /// [`Universe::enqueue_flight_events`] routes the effect onto, so the
 /// defensive `!= segment` guard in
-/// [`crate::drone::SegmentDroneState::apply_core_effect`] never trips
+/// `crate::drone::segment_state::apply_core_effect` never trips
 /// for a correctly-routed enqueue (exactly as before).
 fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
     match kind {
@@ -1484,7 +1484,7 @@ impl Universe {
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
         check_tombstoned_generation(
-            segment.drone_state().station_arrays(),
+            segment.port_state().station_arrays(),
             r,
             r.local,
             claimed_generation,
@@ -1886,9 +1886,9 @@ impl Universe {
         for (seg_id, events) in per_segment {
             if let Some(seg_arc) = self.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                let drone_state = seg.drone_state_mut();
+                let port_state = seg.port_state_mut();
                 for (tick, kind) in events {
-                    drone_state.enqueue_effect(
+                    port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
                             correlation: flight.request_id,
@@ -2013,16 +2013,24 @@ impl Universe {
             && let Some(seg_arc) = self.segment_arc(op.demander_segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            let drone_state = seg.drone_state_mut();
-            if let Some(pending) = drone_state.pending_requests_mut().remove(&op.correlation) {
-                drone_state
+            // Cross-struct: `pending_requests` is spatial, `station_arrays`
+            // is the core port endpoint. Disjoint field borrows preserve
+            // the exact legacy statement order (remove → clear → wake);
+            // `BTreeMap::remove` returns the entry by value so the spatial
+            // borrow ends before the port borrow begins.
+            if let Some(pending) = seg
+                .spatial_state
+                .pending_requests_mut()
+                .remove(&op.correlation)
+            {
+                seg.port_state
                     .station_arrays_mut()
                     .slot_clear_incoming_reservation(
                         pending.station_id,
                         pending.slot_id,
                         pending.reserved_quantity,
                     );
-                drone_state
+                seg.port_state
                     .station_arrays_mut()
                     .wake(pending.station_id, None);
             }
@@ -2055,7 +2063,7 @@ impl Universe {
         for seg_id in &sweep_segments {
             if let Some(seg_arc) = self.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                seg.drone_state_mut()
+                seg.port_state_mut()
                     .sweep_effects(op.correlation, kinds_to_drop);
             }
         }
@@ -2071,7 +2079,7 @@ impl Universe {
             && let Some(seg_arc) = self.segment_arc(flight.src.segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            seg.drone_state_mut().enqueue_effect(
+            seg.port_state_mut().enqueue_effect(
                 new_return_tick,
                 EnqueuedEffect {
                     correlation: op.correlation,
@@ -2175,7 +2183,7 @@ impl Universe {
         let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
         for segment_arc in world.segments.values() {
             let segment = segment_arc.lock().expect("segment lock poisoned");
-            let stations = segment.drone_state().station_arrays();
+            let stations = segment.port_state().station_arrays();
             use crate::utils::soa_lifecycle::TombstonedArrays;
             for idx in stations.is_alive().iter_set_bits() {
                 let sid = StationId::new(idx as u16);
@@ -2324,7 +2332,7 @@ impl Universe {
             self.segment_arc(segment)?
                 .lock()
                 .unwrap()
-                .drone_state()
+                .port_state()
                 .station_arrays()
                 .len(),
         )
@@ -5155,7 +5163,7 @@ mod station_sidecar_tests {
     fn remove_station(universe: &Universe, r: StationRef) -> bool {
         let seg_arc = universe.segment(r.segment).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.drone_state_mut()
+        seg.port_state_mut()
             .station_arrays_mut()
             .remove_station(r.local, None)
     }
@@ -5163,7 +5171,7 @@ mod station_sidecar_tests {
     fn current_generation(universe: &Universe, r: StationRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.drone_state().station_arrays().generation(r.local.idx())
+        seg.port_state().station_arrays().generation(r.local.idx())
     }
 
     #[test]
@@ -5301,7 +5309,7 @@ mod station_sidecar_tests {
         {
             let seg_arc = universe.segment(seg_id).unwrap();
             let mut seg = seg_arc.lock().unwrap();
-            let arrays = seg.drone_state_mut().station_arrays_mut();
+            let arrays = seg.port_state_mut().station_arrays_mut();
             arrays.compact_tail();
             assert_eq!(arrays.len(), 1);
             assert_eq!(arrays.alive_count(), 1);

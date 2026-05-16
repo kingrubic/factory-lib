@@ -2636,7 +2636,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let item_count_after_first = {
         let arc = client.universe().segment(dest_seg_id).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state()
+        seg.port_state()
             .station_arrays()
             .station_slots(StationId(0))
             .unwrap()
@@ -2674,7 +2674,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let item_count_after_replay = {
         let arc = client.universe().segment(dest_seg_id).unwrap();
         let seg = arc.lock().unwrap();
-        seg.drone_state()
+        seg.port_state()
             .station_arrays()
             .station_slots(StationId(0))
             .unwrap()
