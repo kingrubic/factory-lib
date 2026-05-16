@@ -83,7 +83,7 @@ pub enum FlightDisposition {
 /// `CargoDelivery` + `DroneReturn` into one broadcast-per-flight
 /// payload. Recipients with subscriptions to either `src.world` or
 /// `dst.world` derive per-segment effects locally via
-/// `enqueue_flight_events` + per-tick `drain_drone_events_at`.
+/// `enqueue_flight_events` + per-tick `drain_effects_at`.
 ///
 /// Carries every tick the flight touches a segment so a destination-
 /// only client (subscribed to `dst.world` but not `src.world`) can
@@ -141,34 +141,13 @@ pub struct FlightInfo {
     pub return_tick: Ticks,
 }
 
-/// Internal per-segment apply-queue tag — describes which side-effect
-/// a queued [`FlightInfo`] entry should apply at its scheduled tick.
-///
-/// Not a wire-format message on its own; the `(DroneEventKind,
-/// FlightInfo)` tuple lives in [`crate::drone::SegmentDroneState`]'s
-/// drone-apply queue and is drained during the segment pre-phase. The
-/// derive set includes rkyv archive so the queue can be snapshotted
-/// alongside the rest of segment state.
-///
-/// Effect summary (mode-aware via `flight.direction`):
-///
-/// | Kind | Owner segment (==src) action | Other segment (==dst) action |
-/// |---|---|---|
-/// | `Dispatch` | Decrement available drones at `flight.src`; deduct `flight.energy_cost` | n/a — never queued on dst |
-/// | `Pickup` | (Push) decrement supplier slot at `src_slot` | (Pull) decrement supplier slot at `dst_slot` |
-/// | `Delivery` | (Pull) increment demander slot at `src_slot`; clear pending_request | (Push) increment demander slot at `dst_slot`; clear pending_request |
-/// | `Return` | Increment available drones at `flight.src` | n/a — never queued on dst |
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
-pub enum DroneEventKind {
-    /// Drone leaves `src`: drone count decrement + energy consume.
-    Dispatch,
-    /// Cargo picked up from the source slot of the cargo flow.
-    Pickup,
-    /// Cargo delivered to the destination slot of the cargo flow.
-    Delivery,
-    /// Drone arrives back at `src`: drone count increment.
-    Return,
-}
+// `DroneEventKind` (the legacy per-segment apply-queue tag) was removed
+// in Step 1 of the factory-spatial extraction: the apply queue is now
+// the generic [`crate::drone::EnqueuedEffect`] (a [`crate::drone::CoreEffect`]
+// + [`crate::drone::EffectKind`] tag + correlation), with no inlined
+// `FlightInfo`. The flight → per-effect resolution lives in
+// `crate::world` (`core_effect_for`); the per-variant effect summary is
+// documented on [`crate::drone::CoreEffect`].
 
 // =============================================================================
 // Capacity Updates (Supplier → Network → All Segments)
@@ -270,8 +249,9 @@ pub struct DemandRequest {
 ///
 /// **Inert post-Phase-1.6.** The reservation-based scheduler (`fulfill_demand`)
 /// pre-decrements supplier drones+energy in the `SupplierCache` and tracks
-/// PULL-side demander drones in a per-pass map, so `process_drone_event::Dispatch`
-/// is infallible. No callsite emits `DispatchFailure` today; the type and the
+/// PULL-side demander drones in a per-pass map, so the `StationDrone{Out}`
+/// (ex `Dispatch`) effect is infallible. No callsite emits
+/// `DispatchFailure` today; the type and the
 /// `DroneNetwork::handle_dispatch_failures` path are kept to preserve the IPC
 /// channel shape and ease re-introduction if a runtime recovery loop is ever
 /// needed.

@@ -1,5 +1,5 @@
 use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
-use crate::drone::{SegmentDroneState, StationInfo, StationSlotInfo};
+use crate::drone::{AppliedPortWithdraw, SegmentDroneState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -1204,27 +1204,35 @@ impl Segment {
     // Drone Logistics - Wrapper Methods
     // =========================================================================
 
-    /// Phase 1.6 — drains every drone event scheduled at exactly
-    /// `tick` from this segment's apply queue and applies each one
-    /// in turn via [`SegmentDroneState::process_drone_event`].
+    /// Effect lane (== legacy line-3037 point) — drains every
+    /// [`crate::drone::EnqueuedEffect`] scheduled at exactly `tick`
+    /// from this segment's effect-apply queue, applies each in order
+    /// via [`SegmentDroneState::apply_core_effect`] (appending one
+    /// [`AppliedPortWithdraw`] per `PortWithdraw`, in application
+    /// order), then reconstructs the per-pickup capacity rebroadcast
+    /// from that log via
+    /// [`SegmentDroneState::rebuild_pickup_broadcasts`].
     ///
-    /// Replaces the legacy `drain_incoming_*` per-kind drains for
-    /// segments sourced via the [`crate::drone::messages::FlightInfo`]
-    /// pipeline (server's local segments from Phase 1.6B; clients
-    /// from Phase 1.6C).
+    /// Byte-identical to the legacy `process_drone_event` loop +
+    /// in-Pickup synchronous `broadcast_slot_capacity`: same apply
+    /// order, same rebroadcast payloads/order, same segment pre-phase
+    /// timing. The applied log is per-tick ephemeral scratch (not
+    /// serialized) consumed before this method returns.
     pub fn drain_and_process_drone_events_at(&mut self, tick: Ticks) {
-        let events = self.drone_state.drain_drone_events_at(tick);
+        let effects = self.drone_state.drain_effects_at(tick);
         let segment_id = self.id;
         let current_tick = self.current_tick;
-        for (kind, flight) in events {
-            self.drone_state.process_drone_event(
+        let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
+        for ee in &effects {
+            self.drone_state.apply_core_effect(
                 segment_id,
-                current_tick,
                 &mut self.power_buffers,
-                kind,
-                &flight,
+                ee,
+                &mut applied_log,
             );
         }
+        self.drone_state
+            .rebuild_pickup_broadcasts(&applied_log, current_tick);
     }
 
     /// Generates demand requests for all demanding stations.

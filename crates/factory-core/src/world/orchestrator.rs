@@ -4,11 +4,12 @@
 //! and drone logistics into a coherent simulation tick.
 
 use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
-use crate::drone::messages::{
-    DemandExpired, DroneEventKind, FlightDirection, FlightDisposition, FlightInfo,
-};
+use crate::drone::messages::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use crate::drone::station::StationSlotOps;
-use crate::drone::{DroneNetwork, StationInfo};
+use crate::drone::{
+    CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect, StationDroneDir,
+    StationInfo,
+};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
@@ -25,8 +26,8 @@ use factory_types::{
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
     GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
+    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
+    StorageRef, Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -36,6 +37,88 @@ use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
+
+/// Resolves a flight's per-effect [`CoreEffect`] for one [`EffectKind`].
+///
+/// The endpoint derivation is byte-identical to the legacy
+/// `SegmentDroneState::process_drone_event` per-direction `match`
+/// arms — the `port`/`owner` segment equals the segment
+/// [`Universe::enqueue_flight_events`] routes the effect onto, so the
+/// defensive `!= segment` guard in
+/// [`crate::drone::SegmentDroneState::apply_core_effect`] never trips
+/// for a correctly-routed enqueue (exactly as before).
+fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
+    match kind {
+        EffectKind::Dispatch => CoreEffect::StationDrone {
+            owner: CorePort {
+                segment: flight.src.segment,
+                station: flight.src.local,
+                slot: StationSlotId(0),
+            },
+            dir: StationDroneDir::Out,
+            mode: flight.transport_mode,
+            energy: flight.energy_cost,
+        },
+        EffectKind::Return => CoreEffect::StationDrone {
+            owner: CorePort {
+                segment: flight.src.segment,
+                station: flight.src.local,
+                slot: StationSlotId(0),
+            },
+            dir: StationDroneDir::In,
+            mode: flight.transport_mode,
+            energy: 0,
+        },
+        EffectKind::Pickup => {
+            let (segment, station, slot) = match flight.direction {
+                FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
+                FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
+            };
+            CoreEffect::PortWithdraw {
+                port: CorePort {
+                    segment,
+                    station,
+                    slot,
+                },
+                item: flight.item_type,
+                qty: flight.quantity,
+            }
+        }
+        EffectKind::Delivery => {
+            let (segment, station, slot) = match flight.direction {
+                FlightDirection::Push => (flight.dst.segment, flight.dst.local, flight.dst_slot),
+                FlightDirection::Pull => (flight.src.segment, flight.src.local, flight.src_slot),
+            };
+            CoreEffect::PortDeposit {
+                port: CorePort {
+                    segment,
+                    station,
+                    slot,
+                },
+                item: flight.item_type,
+                qty: flight.quantity,
+            }
+        }
+    }
+}
+
+/// Per-disposition cancel-lane effect kind-mask — byte-identical to the
+/// legacy `kinds_to_drop` in `apply_demand_expired`.
+fn cancel_sweep_kinds(disposition: FlightDisposition) -> &'static [EffectKind] {
+    match disposition {
+        FlightDisposition::OwnerKilledOutbound => &[
+            EffectKind::Dispatch,
+            EffectKind::Pickup,
+            EffectKind::Delivery,
+            EffectKind::Return,
+        ],
+        FlightDisposition::OwnerKilledReturning => &[EffectKind::Return],
+        FlightDisposition::Converted { .. } => {
+            &[EffectKind::Pickup, EffectKind::Delivery, EffectKind::Return]
+        }
+        FlightDisposition::AgedOut => &[],
+    }
+}
 
 // =============================================================================
 // Phase 1.6 — Universe::active_flights render registry
@@ -1784,26 +1867,33 @@ impl Universe {
         // segment is preserved by the insertion order below. Common
         // intra-segment flights (src == dst, or supplier == owner)
         // collapse into a single lock acquisition.
-        let mut per_segment: BTreeMap<SegmentId, Vec<(Ticks, DroneEventKind)>> = BTreeMap::new();
+        let mut per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> = BTreeMap::new();
         per_segment.entry(flight.src.segment).or_default().extend([
-            (flight.dispatch_tick, DroneEventKind::Dispatch),
-            (flight.return_tick, DroneEventKind::Return),
+            (flight.dispatch_tick, EffectKind::Dispatch),
+            (flight.return_tick, EffectKind::Return),
         ]);
         per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((flight.dispatch_tick, DroneEventKind::Pickup));
+            .push((flight.dispatch_tick, EffectKind::Pickup));
         per_segment
             .entry(demander_seg)
             .or_default()
-            .push((delivery_tick, DroneEventKind::Delivery));
+            .push((delivery_tick, EffectKind::Delivery));
 
         for (seg_id, events) in per_segment {
             if let Some(seg_arc) = self.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 let drone_state = seg.drone_state_mut();
                 for (tick, kind) in events {
-                    drone_state.queue_drone_event(tick, kind, *flight);
+                    drone_state.enqueue_effect(
+                        tick,
+                        EnqueuedEffect {
+                            correlation: flight.request_id,
+                            kind,
+                            effect: core_effect_for(kind, flight),
+                        },
+                    );
                 }
             }
         }
@@ -1879,19 +1969,50 @@ impl Universe {
     /// against missing flight-registry entries (the receiver may
     /// have already cleaned up locally; entries also disappear from
     /// `active_flights` after a snapshot resync).
+    ///
+    /// Step 1 of the factory-spatial extraction: this wire-stable
+    /// public entry-point now **translates** the wire-typed
+    /// [`DemandExpired`] into the generic [`CancelOp`] and applies the
+    /// generic cancel lane via [`Self::cancel`]. Behavior (and the
+    /// six-step ordering / conditional-vs-unconditional wakes) is
+    /// byte-identical to the legacy in-line implementation.
     pub fn apply_demand_expired(&mut self, expired: &DemandExpired) {
+        self.cancel(CancelOp {
+            correlation: expired.request_id,
+            network_id: expired.network_id,
+            flight_id: expired.flight_id,
+            demander_segment: expired.demander_segment,
+            disposition: expired.disposition,
+        });
+    }
+
+    /// Generic cancel-lane apply (the [`CancelOp`] consumer). Reproduces
+    /// the legacy `apply_demand_expired` six steps in the exact same
+    /// order, against the generic per-segment effect queue:
+    ///
+    /// 1. release the demander's correlated `pending_request` (clear
+    ///    `reserved_incoming` + wake the station) — skipped for
+    ///    `OwnerKilledReturning`; the wake is **conditional** on a
+    ///    pending request actually existing;
+    /// 2. `AgedOut` stops here (no flight);
+    /// 3. pick sweep segments from the in-core `active_flights`
+    ///    registry (src/dst), else the demander segment alone;
+    /// 4. sweep the disposition's effect kinds for this correlation;
+    /// 5. `Converted` re-queues a `Return` (`StationDrone{In}`) at
+    ///    `new_return_tick` on the flight's `src` segment;
+    /// 6. update the render-registry flight status.
+    pub fn cancel(&mut self, op: CancelOp) {
         // 1. Clear demander pending_request reservation. Always run
         //    except for `OwnerKilledReturning` where cargo was
-        //    already delivered before the kill.
-        if expired.disposition != FlightDisposition::OwnerKilledReturning
-            && let Some(seg_arc) = self.segment_arc(expired.demander_segment)
+        //    already delivered before the kill. The wake fires ONLY
+        //    when a pending request existed (conditional — pinned by
+        //    the wake_traj oracle).
+        if op.disposition != FlightDisposition::OwnerKilledReturning
+            && let Some(seg_arc) = self.segment_arc(op.demander_segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let drone_state = seg.drone_state_mut();
-            if let Some(pending) = drone_state
-                .pending_requests_mut()
-                .remove(&expired.request_id)
-            {
+            if let Some(pending) = drone_state.pending_requests_mut().remove(&op.correlation) {
                 drone_state
                     .station_arrays_mut()
                     .slot_clear_incoming_reservation(
@@ -1906,77 +2027,60 @@ impl Universe {
         }
 
         // 2. AgedOut never had a flight; nothing else to do.
-        if expired.disposition == FlightDisposition::AgedOut {
+        if op.disposition == FlightDisposition::AgedOut {
             return;
         }
 
         // 3. Determine which segments to sweep. Prefer the active-flight
         //    registry's src/dst; fall back to demander_segment alone
-        //    when the registry was cleared (e.g. post-resync) so
-        //    `drop_drone_event_kinds_for_flight` still runs against
-        //    at least one endpoint.
+        //    when the registry was cleared (e.g. post-resync) so the
+        //    correlation sweep still runs against at least one endpoint.
         let flight_opt = self
             .active_flights
-            .get(&(expired.network_id, expired.flight_id))
+            .get(&(op.network_id, op.flight_id))
             .map(|af| af.flight);
         let sweep_segments: Vec<SegmentId> = match flight_opt {
             Some(f) if f.src.segment != f.dst.segment => vec![f.src.segment, f.dst.segment],
             Some(f) => vec![f.src.segment],
-            None => vec![expired.demander_segment],
+            None => vec![op.demander_segment],
         };
 
-        // 4. Drop queued events of the relevant kinds. The kind filter
-        //    is the actual safety net — even without an active-flight
-        //    entry, walking the demander_segment's apply queue with
-        //    the right (network_id, flight_id, kinds) tuple is
-        //    correct (any spurious match would have to share all
-        //    three).
-        let kinds_to_drop: &[DroneEventKind] = match expired.disposition {
-            FlightDisposition::OwnerKilledOutbound => &[
-                DroneEventKind::Dispatch,
-                DroneEventKind::Pickup,
-                DroneEventKind::Delivery,
-                DroneEventKind::Return,
-            ],
-            FlightDisposition::OwnerKilledReturning => &[DroneEventKind::Return],
-            FlightDisposition::Converted { .. } => &[
-                DroneEventKind::Pickup,
-                DroneEventKind::Delivery,
-                DroneEventKind::Return,
-            ],
-            FlightDisposition::AgedOut => &[],
-        };
+        // 4. Sweep the disposition's effect kinds for this correlation.
+        //    Correlation-keyed sweep == the legacy
+        //    `(network_id, flight_id)` + kind filter (one flight ⇒ one
+        //    correlation; see `CoreCorrelationId`).
+        let kinds_to_drop = cancel_sweep_kinds(op.disposition);
         for seg_id in &sweep_segments {
             if let Some(seg_arc) = self.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                seg.drone_state_mut().drop_drone_event_kinds_for_flight(
-                    expired.network_id,
-                    expired.flight_id,
-                    kinds_to_drop,
-                );
+                seg.drone_state_mut()
+                    .sweep_effects(op.correlation, kinds_to_drop);
             }
         }
 
-        // 5. Re-queue Return event for Converted at the new tick.
+        // 5. Re-queue Return effect for Converted at the new tick.
         //    Requires the flight in active_flights to know src.segment;
         //    post-resync this is a no-op (renderer rebuilds on next
-        //    FlightInfo).
-        if let FlightDisposition::Converted { new_return_tick } = expired.disposition
+        //    FlightInfo). `core_effect_for(Return, ..)` reads only
+        //    `src` + `transport_mode` (the legacy Return apply ignored
+        //    the re-stamped `return_tick`), so this is byte-identical.
+        if let FlightDisposition::Converted { new_return_tick } = op.disposition
             && let Some(flight) = flight_opt
             && let Some(seg_arc) = self.segment_arc(flight.src.segment)
         {
-            let mut updated = flight;
-            updated.return_tick = new_return_tick;
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            seg.drone_state_mut().queue_drone_event(
+            seg.drone_state_mut().enqueue_effect(
                 new_return_tick,
-                DroneEventKind::Return,
-                updated,
+                EnqueuedEffect {
+                    correlation: op.correlation,
+                    kind: EffectKind::Return,
+                    effect: core_effect_for(EffectKind::Return, &flight),
+                },
             );
         }
 
         // 6. Update render-registry status.
-        let new_status = match expired.disposition {
+        let new_status = match op.disposition {
             FlightDisposition::OwnerKilledOutbound => FlightStatus::Cancelled,
             FlightDisposition::OwnerKilledReturning => FlightStatus::DeliveryComplete,
             FlightDisposition::Converted { new_return_tick } => {
@@ -1984,7 +2088,7 @@ impl Universe {
             }
             FlightDisposition::AgedOut => return,
         };
-        self.update_flight_status(expired.network_id, expired.flight_id, new_status);
+        self.update_flight_status(op.network_id, op.flight_id, new_status);
     }
 
     /// Cleans up the named drone network's references to a removed

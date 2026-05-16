@@ -78,12 +78,12 @@
 //!
 //! The reverse direction (network-to-segment per-flight side-effects)
 //! flows through the [`SegmentDroneState`](crate::drone::SegmentDroneState)-owned
-//! tick-keyed apply queue populated from
+//! tick-keyed generic effect-apply queue populated from
 //! [`messages::FlightInfo`](crate::drone::messages::FlightInfo)
 //! broadcasts — see
-//! [`SegmentDroneState::queue_drone_event`](crate::drone::SegmentDroneState::queue_drone_event)
+//! [`SegmentDroneState::enqueue_effect`](crate::drone::SegmentDroneState::enqueue_effect)
 //! +
-//! [`SegmentDroneState::drain_drone_events_at`](crate::drone::SegmentDroneState::drain_drone_events_at)
+//! [`SegmentDroneState::drain_effects_at`](crate::drone::SegmentDroneState::drain_effects_at)
 //! — and the universe-level
 //! [`Universe::queue_demand_expired_apply`](crate::world::Universe::queue_demand_expired_apply)
 //! cancellation queue.
@@ -102,6 +102,7 @@
 
 pub mod cache;
 pub mod config;
+pub mod effect;
 pub mod flight;
 pub mod messages;
 pub mod network;
@@ -164,8 +165,8 @@ use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
-    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode,
+    DroneNetworkId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId, StationRef,
+    StationSlotId, Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use station::StationSlotOps;
@@ -175,13 +176,17 @@ pub use config::{
     DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
+pub use effect::{
+    AppliedPortWithdraw, CancelOp, CoreCorrelationId, CoreEffect, CorePort, EffectKind,
+    EnqueuedEffect, PortSupplyObservable, StationDroneDir, StructuralEvent,
+};
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
     ObservedFlightState,
 };
 pub use messages::{
     CapacityUpdate, DemandExpired, DemandRequest, DispatchFailure, DispatchFailureReason,
-    DroneEventKind, FlightDirection, FlightDisposition, FlightInfo,
+    FlightDirection, FlightDisposition, FlightInfo,
 };
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
@@ -249,48 +254,45 @@ pub struct SegmentDroneState {
     /// `flight_arrays`, which are also serialized and reference the same
     /// [`RequestId`]s.
     pending_requests: BTreeMap<RequestId, PendingRequest>,
-    /// Phase 1.6 per-segment drone-event apply queue.
+    /// Per-segment generic effect-apply queue (Step 1 of the
+    /// factory-spatial extraction; replaces the legacy
+    /// `BTreeMap<Ticks, Vec<(DroneEventKind, FlightInfo)>>`).
     ///
-    /// Keyed by the absolute tick at which the queued event should
-    /// fire. Each entry is a `(DroneEventKind, FlightInfo)` tuple —
-    /// the event kind selects the per-segment side-effect, the
-    /// inlined `FlightInfo` carries every parameter needed to apply
-    /// it without a network-side lookup.
+    /// Keyed by the absolute tick at which the queued effect should
+    /// fire. Each entry is an [`EnqueuedEffect`] — a drone-agnostic
+    /// [`CoreEffect`] plus the [`CoreCorrelationId`] (so the cancel
+    /// lane can sweep a flight's effects) and an [`EffectKind`] tag
+    /// (so the per-disposition kind-mask sweeps selectively). The
+    /// inlined `FlightInfo` is gone: every parameter the apply needs
+    /// is baked into the `CoreEffect` at enqueue time.
     ///
     /// Populated locally by:
-    /// * the wire-driven ingest path on clients (each [`FlightInfo`]
-    ///   broadcast resolves into 2-4 queued events on the touched
-    ///   `src` / `dst` segments), and
+    /// * the wire-driven ingest path on clients (each `FlightInfo`
+    ///   broadcast resolves into 2-4 queued effects on the touched
+    ///   `src` / `dst` segments via [`crate::world::Universe::enqueue_flight_events`]),
+    ///   and
     /// * the symmetric server-side ingest after the scheduler emits a
     ///   flight (server's own segments queue identically to clients).
     ///
     /// Drained at the segment pre-phase by
     /// [`crate::world::Segment::drain_and_process_drone_events_at`]
-    /// and consumed by [`Self::process_drone_event`]. Cancellations
-    /// apply through [`Self::drop_drone_event_kinds_for_flight`]
-    /// before the next pre-phase, with optional re-queue at
-    /// `new_return_tick` for the
+    /// and consumed by [`Self::apply_core_effect`]. Cancellations
+    /// sweep through [`Self::sweep_effects`] before the next pre-phase,
+    /// with optional re-queue at `new_return_tick` for the
     /// [`FlightDisposition::Converted`] disposition.
     ///
     /// **BTreeMap** for deterministic iteration order across server
     /// and client mirrors. Inner `Vec` order is retained — within a
-    /// tick the queue effectively orders events by ingest order; per
-    /// the design, no two events on the same segment+tick depend on
+    /// tick the queue effectively orders effects by ingest order; per
+    /// the design, no two effects on the same segment+tick depend on
     /// each other (they target disjoint slots / counters or the same
     /// counter monotonically).
     ///
-    /// Serialized so snapshots preserve scheduled events past a
-    /// resync barrier.
-    drone_apply_queue: BTreeMap<Ticks, Vec<DroneApplyEvent>>,
+    /// Serialized so snapshots preserve scheduled effects past a
+    /// resync barrier. (This layout change vs the legacy tuple queue
+    /// is the Step-1 `SAVE_VERSION` bump.)
+    effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>,
 }
-
-/// Queued drone-event entry: the event kind plus the inlined
-/// [`FlightInfo`] needed to apply it. Stored on
-/// [`SegmentDroneState`]'s internal apply queue (see
-/// [`SegmentDroneState::queue_drone_event`]); rkyv-serialized via
-/// the outer struct so no extra derive is required here beyond the
-/// [`DroneEventKind`] / [`FlightInfo`] derives.
-pub type DroneApplyEvent = (DroneEventKind, FlightInfo);
 
 impl Default for SegmentDroneState {
     fn default() -> Self {
@@ -305,7 +307,7 @@ impl SegmentDroneState {
             station_arrays: SegmentStationArrays::new(),
             drone_queues: DroneQueues::new(),
             pending_requests: BTreeMap::new(),
-            drone_apply_queue: BTreeMap::new(),
+            effect_apply_queue: BTreeMap::new(),
         }
     }
 
@@ -338,152 +340,159 @@ impl SegmentDroneState {
     }
 
     // =========================================================================
-    // Phase 1.6 — Per-flight apply queue
+    // Generic effect-apply queue (Step 1 of the factory-spatial extraction)
     // =========================================================================
     //
-    // The apply queue is the segment-side counterpart to the
+    // The effect-apply queue is the segment-side counterpart to the
     // server's `FlightInfo` broadcasts: each broadcast resolves
-    // locally into 2-4 per-tick events (Dispatch/Pickup/Delivery/
-    // Return), enqueued at the wire-supplied tick. The segment
-    // pre-phase drains and applies them in order.
-    //
-    // No callers in 1.6A — wire-driven ingest lands in 1.6B/C and
-    // exercises this surface. Methods are pub(crate) until the
-    // ingest path needs them.
+    // locally (via `Universe::enqueue_flight_events`) into 2-4 generic
+    // `CoreEffect`s (Dispatch/Pickup/Delivery/Return), enqueued at the
+    // wire-supplied tick. The segment pre-phase drains and applies
+    // them in order, then reconstructs the Pickup capacity rebroadcast
+    // from the per-tick applied log.
 
-    /// Queues a drone event to fire at `tick`. Caller is responsible
-    /// for ensuring the queueing segment is the routing target for
-    /// this event kind (see [`DroneEventKind`] effect table).
-    pub fn queue_drone_event(&mut self, tick: Ticks, kind: DroneEventKind, flight: FlightInfo) {
-        self.drone_apply_queue
+    /// Enqueues an effect to apply at `tick`. The caller
+    /// (`Universe::enqueue_flight_events` / the `Converted` cancel
+    /// re-queue) is responsible for routing the effect onto the
+    /// segment that owns its port (the apply re-checks defensively).
+    pub fn enqueue_effect(&mut self, tick: Ticks, effect: EnqueuedEffect) {
+        self.effect_apply_queue
             .entry(tick)
             .or_default()
-            .push((kind, flight));
+            .push(effect);
     }
 
-    /// Removes and returns all events scheduled at exactly `tick`.
-    /// Returns an empty `Vec` if there are no events for the tick.
-    pub fn drain_drone_events_at(&mut self, tick: Ticks) -> Vec<DroneApplyEvent> {
-        self.drone_apply_queue.remove(&tick).unwrap_or_default()
+    /// Removes and returns all effects scheduled at exactly `tick`.
+    /// Returns an empty `Vec` if there are no effects for the tick.
+    pub fn drain_effects_at(&mut self, tick: Ticks) -> Vec<EnqueuedEffect> {
+        self.effect_apply_queue.remove(&tick).unwrap_or_default()
     }
 
-    /// Drops queued events of the given kinds for `(network_id,
-    /// flight_id)`. Used by every cancellation disposition in
+    /// Drops queued effects whose [`CoreCorrelationId`] matches
+    /// `correlation` and whose [`EffectKind`] is in `kinds`. Used by
+    /// every cancellation disposition in
     /// [`crate::world::Universe::apply_demand_expired`] — the kind
-    /// filter narrows to the events the disposition wants to sweep
-    /// (`OwnerKilledOutbound` passes all four kinds;
-    /// `OwnerKilledReturning` passes only `Return`; `Converted`
-    /// passes Pickup/Delivery/Return and re-queues a new Return at
-    /// `new_return_tick`).
+    /// mask narrows to the effects the disposition sweeps
+    /// (`OwnerKilledOutbound` → all four; `OwnerKilledReturning` →
+    /// `Return`; `Converted` → Pickup/Delivery/Return then re-queues a
+    /// new `Return` at `new_return_tick`; `AgedOut` → empty mask =
+    /// no-op).
     ///
-    /// `FlightId` is network-local in this codebase (see
-    /// [`crate::drone::flight::FlightArrays`]), so callers must pass
-    /// `network_id` to disambiguate against the same `FlightId` used
-    /// in a different network.
-    pub fn drop_drone_event_kinds_for_flight(
-        &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
-        kinds: &[DroneEventKind],
-    ) {
-        for events in self.drone_apply_queue.values_mut() {
-            events.retain(|(kind, f)| {
-                !(f.network_id == network_id && f.flight_id == flight_id && kinds.contains(kind))
-            });
+    /// Byte-identical to the legacy `(network_id, flight_id)` + kind
+    /// filter: a flight is created from exactly one `DemandRequest`,
+    /// so its `correlation` (== `FlightInfo.request_id`) uniquely keys
+    /// all of its queued effects (see [`CoreCorrelationId`]).
+    pub fn sweep_effects(&mut self, correlation: CoreCorrelationId, kinds: &[EffectKind]) {
+        for effects in self.effect_apply_queue.values_mut() {
+            effects.retain(|ee| !(ee.correlation == correlation && kinds.contains(&ee.kind)));
         }
-        self.drone_apply_queue.retain(|_, v| !v.is_empty());
+        self.effect_apply_queue.retain(|_, v| !v.is_empty());
     }
 
-    /// Applies a single drone event against this segment's drone
-    /// state. The caller is responsible for routing — events whose
-    /// target segment doesn't match `segment` are silently no-ops
-    /// (defensive guard against misrouted enqueues).
+    /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
+    /// Returns `false` iff the slot/station vanished (the in-place
+    /// demand-gen caller uses this to `break`, mirroring the legacy
+    /// `slot_reserve_incoming` bool). Shared by the queued effect lane
+    /// ([`Self::apply_core_effect`]) and the in-place demand-gen
+    /// reservation — applied **in place at the same point** as the
+    /// legacy `slot_reserve_incoming` (Step 1 does NOT defer it to the
+    /// next tick; the deferred phase-7 form is Step 2's
+    /// explicit-driver-phase work).
+    fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
+        self.station_arrays
+            .slot_reserve_incoming(port.station, port.slot, qty)
+    }
+
+    /// Applies a single generic [`CoreEffect`] against this segment's
+    /// drone state. The caller routes effects to the owning segment;
+    /// effects whose port/owner segment doesn't match `segment` are
+    /// silently no-ops (defensive guard against misrouted enqueues —
+    /// byte-identical to the legacy per-kind `!= segment` returns).
     ///
-    /// Per-kind effects:
-    /// * `Dispatch` — decrement drone count + consume `flight.energy_cost`.
-    ///   Infallible because the scheduler reserves both at match
-    ///   time (`fulfill_demand` calls
-    ///   `supplier_cache.decrement_drone_availability` /
-    ///   `decrement_energy_reserve` for PUSH; per-pass demander
-    ///   budget tracks PULL).
-    /// * `Pickup` — decrement supplier slot + immediate capacity
-    ///   rebroadcast to keep the cache fresh.
-    /// * `Delivery` — increment demander slot + clear matching
-    ///   `pending_request` reservation + wake station.
-    /// * `Return` — increment drone count at `flight.src` + wake.
-    pub fn process_drone_event(
+    /// Returns `true` if the effect applied (the bool is only
+    /// meaningful for [`CoreEffect::PortReserve`], whose in-place
+    /// demand-gen caller uses it to `break` on a vanished slot —
+    /// mirroring the legacy `slot_reserve_incoming` bool).
+    ///
+    /// Per-variant effect (each byte-identical to the matching arm of
+    /// the legacy `process_drone_event` / demand-gen reserve):
+    /// * `PortReserve` — `+= reserved_incoming`; **no wake**.
+    /// * `PortWithdraw` — `-= item_count`; append an
+    ///   [`AppliedPortWithdraw`] to `log` for the capacity
+    ///   reconstruction; **no wake**.
+    /// * `PortDeposit` — `+= item_count`; clear the correlated
+    ///   incoming reservation iff a pending request exists; wake the
+    ///   port **unconditionally**.
+    /// * `StationDrone{Out}` — consume `energy`, dispatch a drone;
+    ///   **no wake**. `StationDrone{In}` — return a drone, wake the
+    ///   owner **unconditionally**.
+    pub fn apply_core_effect(
         &mut self,
         segment: SegmentId,
-        current_tick: Ticks,
         power_buffers: &mut StationPowerBuffers,
-        kind: DroneEventKind,
-        flight: &FlightInfo,
-    ) {
-        match kind {
-            DroneEventKind::Dispatch => {
-                if flight.src.segment != segment {
-                    return;
+        ee: &EnqueuedEffect,
+        log: &mut Vec<AppliedPortWithdraw>,
+    ) -> bool {
+        match ee.effect {
+            CoreEffect::PortReserve { port, qty } => {
+                if port.segment != segment {
+                    return false;
                 }
-                let local_id = flight.src.local;
-                let consumer_id = self.station_arrays.power_consumer_id(local_id);
-                power_buffers.consume_amount(consumer_id, flight.energy_cost);
-                self.station_arrays
-                    .dispatch_drone_for_mode(local_id, flight.transport_mode);
+                self.apply_port_reserve(port, qty)
             }
-            DroneEventKind::Pickup => {
-                let (pickup_segment, pickup_local, pickup_slot) = match flight.direction {
-                    FlightDirection::Push => {
-                        (flight.src.segment, flight.src.local, flight.src_slot)
-                    }
-                    FlightDirection::Pull => {
-                        (flight.dst.segment, flight.dst.local, flight.dst_slot)
-                    }
-                };
-                if pickup_segment != segment {
-                    return;
+            CoreEffect::PortWithdraw { port, item, qty } => {
+                if port.segment != segment {
+                    return false;
                 }
                 self.station_arrays
-                    .remove_items(pickup_local, pickup_slot, flight.quantity);
-                self.broadcast_slot_capacity(
-                    pickup_local,
-                    pickup_slot,
-                    flight.item_type,
-                    segment,
-                    current_tick,
-                    power_buffers,
-                );
+                    .remove_items(port.station, port.slot, qty);
+                let observable =
+                    self.snapshot_supply_observable(port.station, port.slot, power_buffers);
+                log.push(AppliedPortWithdraw {
+                    port,
+                    item,
+                    observable,
+                });
+                true
             }
-            DroneEventKind::Delivery => {
-                let (delivery_segment, delivery_local, delivery_slot) = match flight.direction {
-                    FlightDirection::Push => {
-                        (flight.dst.segment, flight.dst.local, flight.dst_slot)
-                    }
-                    FlightDirection::Pull => {
-                        (flight.src.segment, flight.src.local, flight.src_slot)
-                    }
-                };
-                if delivery_segment != segment {
-                    return;
+            CoreEffect::PortDeposit { port, qty, .. } => {
+                if port.segment != segment {
+                    return false;
                 }
-                self.station_arrays
-                    .add_items(delivery_local, delivery_slot, flight.quantity);
-                if let Some(pending) = self.pending_requests.remove(&flight.request_id) {
+                self.station_arrays.add_items(port.station, port.slot, qty);
+                if let Some(pending) = self.pending_requests.remove(&ee.correlation) {
                     self.station_arrays.slot_clear_incoming_reservation(
-                        delivery_local,
-                        delivery_slot,
+                        port.station,
+                        port.slot,
                         pending.reserved_quantity,
                     );
                 }
-                self.station_arrays.wake(delivery_local, None);
+                self.station_arrays.wake(port.station, None);
+                true
             }
-            DroneEventKind::Return => {
-                if flight.src.segment != segment {
-                    return;
+            CoreEffect::StationDrone {
+                owner,
+                dir,
+                mode,
+                energy,
+            } => {
+                if owner.segment != segment {
+                    return false;
                 }
-                let local_id = flight.src.local;
-                self.station_arrays
-                    .return_drone_for_mode(local_id, flight.transport_mode);
-                self.station_arrays.wake(local_id, None);
+                match dir {
+                    StationDroneDir::Out => {
+                        let consumer_id = self.station_arrays.power_consumer_id(owner.station);
+                        power_buffers.consume_amount(consumer_id, energy);
+                        self.station_arrays
+                            .dispatch_drone_for_mode(owner.station, mode);
+                    }
+                    StationDroneDir::In => {
+                        self.station_arrays
+                            .return_drone_for_mode(owner.station, mode);
+                        self.station_arrays.wake(owner.station, None);
+                    }
+                }
+                true
             }
         }
     }
@@ -518,21 +527,25 @@ impl SegmentDroneState {
     }
 
     // =========================================================================
-    // Drone Logistics - Capacity broadcast helper
+    // Pickup capacity rebroadcast — reconstruction from the applied log
     // =========================================================================
 
-    /// Broadcasts capacity for a single supply slot.
+    /// Snapshots the exact port-supply observables a `CapacityUpdate`
+    /// is built from, in the **same read order** as the legacy
+    /// `broadcast_slot_capacity`. Captured immediately after a
+    /// `PortWithdraw`'s item-count decrement so any same-tick earlier
+    /// `StationDrone` on this station is already reflected — identical
+    /// to today's synchronous read.
     ///
-    /// Used for immediate capacity updates after pickups to minimize cache staleness.
-    fn broadcast_slot_capacity(
-        &mut self,
+    /// `config(station).is_none()` ⇒ `station_present = false`, which
+    /// makes [`Self::rebuild_pickup_broadcasts`] skip the push,
+    /// reproducing the legacy early-return (no rebroadcast).
+    fn snapshot_supply_observable(
+        &self,
         station_id: StationId,
         slot_id: StationSlotId,
-        item_type: ItemType,
-        segment: SegmentId,
-        tick: Ticks,
         power_buffers: &StationPowerBuffers,
-    ) {
+    ) -> PortSupplyObservable {
         let coordinates = self.station_arrays.coordinates(station_id);
         let network_id = self.station_arrays.network_id(station_id);
 
@@ -541,12 +554,19 @@ impl SegmentDroneState {
             .slot_available_to_supply(station_id, slot_id)
             .unwrap_or(0);
 
-        // Get station config for drone parameters and push_enabled
         let Some(config) = self.station_arrays.config(station_id) else {
-            return;
+            return PortSupplyObservable {
+                station_present: false,
+                available: 0,
+                push_enabled: false,
+                available_local_drones: 0,
+                available_global_drones: 0,
+                coordinates,
+                network_id,
+                available_energy: 0,
+            };
         };
 
-        // Get slot config for push_enabled
         let push_enabled = config
             .slots
             .get(slot_id.0 as usize)
@@ -560,24 +580,53 @@ impl SegmentDroneState {
             .station_arrays
             .available_drones_for_mode(station_id, TransportMode::Global);
 
-        let update = CapacityUpdate {
-            supplier: StationRef {
-                segment,
-                local: station_id,
-            },
-            slot_id,
-            item_type,
+        PortSupplyObservable {
+            station_present: true,
             available,
-            coordinates,
-            network_id,
-            tick,
             push_enabled,
             available_local_drones,
             available_global_drones,
+            coordinates,
+            network_id,
             available_energy,
-        };
+        }
+    }
 
-        self.drone_queues.push_capacity_update(update);
+    /// Reconstructs the per-pickup capacity rebroadcast from the
+    /// per-tick applied log and pushes it to the outgoing capacity
+    /// queue — byte-identical to the legacy in-`process_drone_event`
+    /// synchronous `broadcast_slot_capacity`: one `CapacityUpdate` per
+    /// applied `PortWithdraw`, **in application (drain) order**, with
+    /// the exact same field values (observables captured post-withdraw)
+    /// and the exact same push order, still in the segment pre-phase
+    /// (before the post-parallel periodic broadcast). Runs for the
+    /// server **and** client mirrors (it is part of the apply path,
+    /// not scheduler-gated).
+    pub fn rebuild_pickup_broadcasts(&mut self, log: &[AppliedPortWithdraw], tick: Ticks) {
+        for entry in log {
+            let obs = &entry.observable;
+            if !obs.station_present {
+                // == legacy `broadcast_slot_capacity` `config None` early return.
+                continue;
+            }
+            let update = CapacityUpdate {
+                supplier: StationRef {
+                    segment: entry.port.segment,
+                    local: entry.port.station,
+                },
+                slot_id: entry.port.slot,
+                item_type: entry.item,
+                available: obs.available,
+                coordinates: obs.coordinates,
+                network_id: obs.network_id,
+                tick,
+                push_enabled: obs.push_enabled,
+                available_local_drones: obs.available_local_drones,
+                available_global_drones: obs.available_global_drones,
+                available_energy: obs.available_energy,
+            };
+            self.drone_queues.push_capacity_update(update);
+        }
     }
 
     // =========================================================================
@@ -771,10 +820,21 @@ impl SegmentDroneState {
                 // drone-queue pair is only committed if the reservation
                 // actually lands. If the station has vanished mid-iteration,
                 // abort without leaking a capacity-less pending request.
-                if !self
-                    .station_arrays
-                    .slot_reserve_incoming(station_id, info.slot_id, batch)
-                {
+                //
+                // Step 1: routed through the generic `PortReserve`
+                // primitive ([`Self::apply_port_reserve`]), applied
+                // **in place at this exact point** (post-parallel
+                // demand-gen) — byte-identical to the legacy
+                // `slot_reserve_incoming` (NOT deferred; that is
+                // Step 2's explicit-phase work).
+                if !self.apply_port_reserve(
+                    CorePort {
+                        segment,
+                        station: station_id,
+                        slot: info.slot_id,
+                    },
+                    batch,
+                ) {
                     break;
                 }
 

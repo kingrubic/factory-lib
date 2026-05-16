@@ -374,7 +374,13 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 /// Version history:
 /// - `0`: Placeholder. Reset from `17` after confirming no external
 ///   consumers depended on the running counter.
-pub const SAVE_VERSION: u32 = 0;
+/// - `1`: factory-spatial Step 1 — `SegmentDroneState`'s per-segment
+///   apply queue changed from `BTreeMap<Ticks, Vec<(DroneEventKind,
+///   FlightInfo)>>` to the generic `BTreeMap<Ticks,
+///   Vec<EnqueuedEffect>>` (drone-agnostic `CoreEffect` + correlation +
+///   kind tag; no inlined `FlightInfo`). rkyv layout change only —
+///   simulation behavior is byte-identical (wake_traj unchanged).
+pub const SAVE_VERSION: u32 = 1;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///
