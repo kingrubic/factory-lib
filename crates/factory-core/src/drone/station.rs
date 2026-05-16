@@ -909,6 +909,14 @@ impl SegmentStationArrays {
         if let Some(t) = tracking {
             t.mark_station_dirty(self.is_awake.len(), id);
         }
+        // Write-only wake-trace (no-op without `wake-trace`). Recorded on
+        // every call — station wake is unconditional, so "did Delivery wake
+        // the demander" is exactly "was this called", which the parity gate
+        // must pin per disposition / event kind.
+        crate::utils::wake_trace::record_immediate(
+            crate::utils::wake_trace::WakeKind::Station,
+            idx as u32,
+        );
     }
 
     /// Puts a station to sleep.
@@ -938,6 +946,12 @@ impl SegmentStationArrays {
             && tick < *slot
         {
             *slot = tick;
+            // Write-only wake-trace (no-op without `wake-trace`).
+            crate::utils::wake_trace::record(
+                crate::utils::wake_trace::WakeKind::StationScheduled,
+                id.idx() as u32,
+                tick,
+            );
         }
     }
 

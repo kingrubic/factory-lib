@@ -341,6 +341,12 @@ pub trait TombstonedArrays {
 /// - `clear_scheduled_wake()`: Cancel a scheduled wake
 /// - `drain_due_into()`: Collect all IDs due to wake at the current tick
 pub trait WakeableArrays: TombstonedArrays {
+    /// Entity-kind tag for the write-only wake-trace recorder (determinism
+    /// parity harness). Only the generic [`Self::wake`] body below reads it;
+    /// arenas with a custom inherent `wake` still declare it to satisfy the
+    /// trait. Costs nothing at runtime — it is a compile-time constant.
+    const WAKE_TRACE_KIND: crate::utils::wake_trace::WakeKind;
+
     /// Returns the wake_at_tick array.
     fn wake_at_tick_slice(&self) -> &[Ticks];
 
@@ -395,6 +401,9 @@ pub trait WakeableArrays: TombstonedArrays {
             if let Some(t) = tracking {
                 Self::mark_dirty_in_tracking(t, slice_len, id);
             }
+            // Write-only wake-trace (no-op without `wake-trace`); records the
+            // meaningful wake — the one that actually advanced the schedule.
+            crate::utils::wake_trace::record(Self::WAKE_TRACE_KIND, idx as u32, tick);
         }
     }
 

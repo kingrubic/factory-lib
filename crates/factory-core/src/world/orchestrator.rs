@@ -2864,6 +2864,12 @@ impl Universe {
         // lookups via `segment_to_world`.
         let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
 
+        // Stamp the ambient tick for the write-only wake-trace recorder
+        // (no-op without `wake-trace`). Every wake fired during this tick —
+        // immediate station wakes included (they take no tick argument) — is
+        // attributed to the tick being processed.
+        crate::utils::wake_trace::set_current_tick(self.current_tick);
+
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
         // Must happen before the power phase, which sets satisfaction_changed bits.
         for arc in self.all_segment_arcs() {

@@ -24,6 +24,13 @@ stress-tests = []
 # `factory-server` build without it for zero memory + zero per-mutation
 # bitmap-set cost.
 client-cache-tracking = []
+# `wake-trace` enables a write-only, deterministic recorder of every
+# (entity_kind, entity_id, wake_tick) wake event, used solely by the
+# determinism parity harness (factory-spatial extraction). The sim never
+# reads the trace, so behavior is byte-identical whether the feature is on
+# or off — that invariant is what makes it a valid byte-identical-behavior
+# oracle. Off by default; test/harness only; never enabled in production.
+wake-trace = []
 
 [dependencies]
 factory-types = { workspace = true }

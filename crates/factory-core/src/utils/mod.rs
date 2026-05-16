@@ -17,6 +17,7 @@ pub(crate) mod node_graph;
 pub mod packed_bitmap;
 pub mod soa_lifecycle;
 pub(crate) mod soa_macros;
+pub mod wake_trace;
 
 // Re-export SoA lifecycle traits
 pub use cache_tracking::{ArenaLens, CacheTracking};

@@ -3668,6 +3668,9 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
 );
 
 impl WakeableArrays for FactoryArrays {
+    const WAKE_TRACE_KIND: crate::utils::wake_trace::WakeKind =
+        crate::utils::wake_trace::WakeKind::Factory;
+
     #[inline]
     fn wake_at_tick_slice(&self) -> &[Ticks] {
         &self.wake_at_tick

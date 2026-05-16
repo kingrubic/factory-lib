@@ -172,6 +172,12 @@ impl BeltSleepArrays {
             if let Some(t) = tracking {
                 t.mark_belt_dirty(self.wake_at_tick.len(), id);
             }
+            // Write-only wake-trace (no-op without `wake-trace`).
+            crate::utils::wake_trace::record(
+                crate::utils::wake_trace::WakeKind::Belt,
+                idx as u32,
+                tick,
+            );
         }
     }
 
@@ -337,6 +343,12 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
 );
 
 impl WakeableArrays for BeltSleepArrays {
+    // The inherent `BeltSleepArrays::wake` (with `last_computed_tick` reset)
+    // shadows the trait default for direct calls; this const only satisfies
+    // the trait bound. Belt wake events are recorded in that inherent body.
+    const WAKE_TRACE_KIND: crate::utils::wake_trace::WakeKind =
+        crate::utils::wake_trace::WakeKind::Belt;
+
     #[inline]
     fn wake_at_tick_slice(&self) -> &[Ticks] {
         &self.wake_at_tick
