@@ -14,10 +14,11 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
-    ItemType, Power, PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, SegmentId,
-    SlotLimitConfigId, StationSlotId, StorageId, WorldId,
+    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, Power,
+    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, SegmentId, SlotLimitConfigId,
+    StationSlotId, StorageId, WorldId,
 };
 
 /// Builds a production chain segment with two sources feeding two processors.

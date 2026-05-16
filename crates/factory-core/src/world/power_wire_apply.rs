@@ -591,7 +591,7 @@ mod tests {
     #[test]
     fn remove_invalidates_pending_slot_for_power_node() {
         let mut universe = Universe::new();
-        let world_id = universe.add_world(factory_types::WorldCoords::default());
+        let world_id = universe.add_world(factory_spatial_types::WorldCoords::default());
         let mut world = universe.world_mut(world_id).unwrap();
 
         // [Add, Remove(Pending(0)), Connect(Pending(0), Pending(0))]
@@ -628,7 +628,7 @@ mod tests {
     #[test]
     fn remove_invalidates_pending_slot_for_passive_generator() {
         let mut universe = Universe::new();
-        let world_id = universe.add_world(factory_types::WorldCoords::default());
+        let world_id = universe.add_world(factory_spatial_types::WorldCoords::default());
         let mut world = universe.world_mut(world_id).unwrap();
 
         let node_local = world.add_power_node();

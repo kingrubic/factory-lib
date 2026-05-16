@@ -2017,7 +2017,7 @@ mod cascade_remap_tests {
 
         let water: FluidType = 1;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let mut fluid_spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
         fluid_spec.fluid_inputs = vec![FluidRequirement {
@@ -2123,7 +2123,7 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::{StorageIdRef, StorageSpec, Universe};
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let initial = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let upgraded = universe.add_slot_limit_config(SlotLimitConfig::new(50));
         let seg_id = universe
@@ -2170,7 +2170,7 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::{StorageIdRef, StorageSpec, Universe};
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg_id = universe
             .add_segment(
@@ -2242,7 +2242,7 @@ mod cascade_remap_tests {
         use crate::world::{StorageIdRef, StorageSpec, Universe};
         const ITEM_X: factory_types::ItemType = 7;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg_id = universe
             .add_segment(
@@ -2314,7 +2314,7 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::{StorageIdRef, StorageSpec, Universe};
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg_id = universe
             .add_segment(
@@ -2396,7 +2396,7 @@ mod cascade_remap_tests {
         const ITEM_X: factory_types::ItemType = 7;
         const ITEM_Y: factory_types::ItemType = 8;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg_id = universe
             .add_segment(
@@ -2530,7 +2530,7 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::{StorageIdRef, StorageSpec, Universe};
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let seg_id = universe
             .add_segment(
@@ -2622,7 +2622,7 @@ mod cascade_remap_tests {
         use factory_types::{FactoryId, ItemType};
         const ITEM_X: ItemType = 7;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
         // Processor: ITEM_X → ITEM_X (filter ensures only X is accepted).
         let segment = SegmentBuilder::new()
@@ -2727,7 +2727,7 @@ mod cascade_remap_tests {
         use factory_types::{FactoryId, ItemType};
         const ITEM_X: ItemType = 7;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
         let segment = SegmentBuilder::new()
             .factory(
@@ -2810,11 +2810,12 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::mutation::{OpResult, StationSpec};
         use crate::world::{StationIdRef, Universe};
-        use factory_types::{GlobalPosition, ItemType, PowerNodeRef, StationId, StationSlotId};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node =
             PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
         let _ = universe.network_for_node(power_node).unwrap();
@@ -2918,11 +2919,12 @@ mod cascade_remap_tests {
         use crate::utils::builders::SegmentBuilder;
         use crate::world::mutation::StationSpec;
         use crate::world::{StationIdRef, Universe};
-        use factory_types::{GlobalPosition, ItemType, PowerNodeRef, StationId, StationSlotId};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node =
             PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
         let _ = universe.network_for_node(power_node).unwrap();

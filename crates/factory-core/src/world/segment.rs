@@ -20,11 +20,12 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
+use factory_spatial_types::GlobalPosition;
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, GlobalPosition,
-    PowerNetworkId, ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId,
-    StorageId, Ticks, TransportCostConfigId, TransportMode,
+    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId,
+    ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks,
+    TransportCostConfigId, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};

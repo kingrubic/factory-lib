@@ -44,13 +44,14 @@
 
 use std::sync::{Arc, Mutex};
 
+use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
     FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
-    FluidRate, FluidTankId, FluidTankRef, FluidVolume, GlobalPosition, ItemType, PassiveConsumerId,
+    FluidRate, FluidTankId, FluidTankRef, FluidVolume, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
     PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef,
-    TransportMode, WorldCoords, WorldId,
+    TransportMode, WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult};
@@ -1255,7 +1256,7 @@ mod tests {
     #[test]
     fn world_returns_facade_for_live_world() {
         let mut universe = Universe::new_sequential();
-        let sole = universe.add_world(factory_types::WorldCoords::default());
+        let sole = universe.add_world(factory_spatial_types::WorldCoords::default());
         let view = universe.world(sole).expect("world view");
         assert_eq!(view.id(), sole);
         assert_eq!(view.segment_count(), 0);
@@ -1265,7 +1266,7 @@ mod tests {
     #[test]
     fn segment_mismatch_rejects_cross_world_handles() {
         let mut universe = Universe::new_sequential();
-        let world_a = universe.add_world(factory_types::WorldCoords::default());
+        let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
         let _world_b = universe.add_world(WorldCoords::default());
 
         let view_a = universe.world(world_a).unwrap();

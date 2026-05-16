@@ -15,9 +15,8 @@ use factory_core::drone::config::StationConfig;
 use factory_core::drone::{StationInfo, StationSlotInfo};
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::segment::Segment;
-use factory_types::{
-    CompactEnergy, CompactPower, DroneNetworkId, GlobalPosition, StationId, Ticks,
-};
+use factory_spatial_types::GlobalPosition;
+use factory_types::{CompactEnergy, CompactPower, DroneNetworkId, StationId, Ticks};
 
 use crate::entity_cache::SyncFromSegment;
 

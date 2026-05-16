@@ -21,13 +21,14 @@ use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
+use factory_spatial_types::{GlobalPosition, WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
-    GlobalPosition, ItemType, PassiveConsumerId, PassiveGeneratorId, PortId, PowerConsumerRef,
-    PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId,
-    ResearchTypeId, RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
-    StorageRef, Ticks, TransportCostConfigId, TransportMode, WorldCoords, WorldId,
+    ItemType, PassiveConsumerId, PassiveGeneratorId, PortId, PowerConsumerRef, PowerNetworkId,
+    PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId,
+    RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageRef,
+    Ticks, TransportCostConfigId, TransportMode, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -327,9 +328,13 @@ pub struct World {
     /// Unique identifier for this world within the universe.
     /// Set by [`DenseMap::allocate_with`] at construction; immutable thereafter.
     pub(super) id: WorldId,
-    /// Position of this world within the Universe coordinate space.
-    /// Set at construction, immutable (Worlds can't move).
-    pub(super) coords: WorldCoords,
+    /// Position of this world within the Universe coordinate space,
+    /// wrapped in [`WorldGeometry`] (factory-spatial extraction Step
+    /// 4b). Set at construction, immutable (Worlds can't move). The
+    /// public [`World::coords`] accessor still returns the bare
+    /// [`WorldCoords`]; `WorldSnapshot.coords` stays `WorldCoords`
+    /// (serialized form unchanged — see step4b-design).
+    pub(super) geometry: WorldGeometry,
     /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
     /// — required for lockstep multiplayer, since merge phases (drone messages,
     /// research accumulation, power propagation) drain segments in iteration order.
@@ -363,7 +368,7 @@ impl World {
     fn new_with_coords(id: WorldId, coords: WorldCoords) -> Self {
         Self {
             id,
-            coords,
+            geometry: WorldGeometry::new(coords),
             segments: BTreeMap::new(),
             segment_ids_cache: BTreeSet::new(),
             power_networks: DenseMap::new(),
@@ -390,7 +395,7 @@ impl World {
 
     /// Returns this world's position in Universe coordinate space.
     pub fn coords(&self) -> WorldCoords {
-        self.coords
+        self.geometry.coords
     }
 
     /// Returns the segment map.
@@ -429,7 +434,7 @@ impl World {
             .collect();
 
         super::snapshot::WorldSnapshot {
-            coords: self.coords,
+            coords: self.geometry.coords,
             power_networks,
             power_network_generations: self.power_network_generations.clone(),
             power_node_graph: self.power_node_graph.clone(),
@@ -3457,7 +3462,7 @@ impl Universe {
         let worlds: Vec<(WorldId, WorldCoords)> = self
             .worlds
             .iter()
-            .map(|(id, world)| (id, world.coords))
+            .map(|(id, world)| (id, world.coords()))
             .collect();
 
         let drone_networks: Vec<(DroneNetworkId, DroneNetwork)> = self
@@ -3542,7 +3547,7 @@ impl Universe {
         // intentional.
         for (world_id, coords) in ctx.worlds {
             if let Some(world) = self.worlds.get_mut(world_id) {
-                world.coords = coords;
+                world.geometry = WorldGeometry::new(coords);
             } else {
                 self.worlds
                     .insert(world_id, World::new_with_coords(world_id, coords));
@@ -3707,7 +3712,7 @@ impl Universe {
         world.cyclic_generator_arrays = world_snapshot.cyclic_generator_arrays;
         world.node_cyclic_generators = world_snapshot.node_cyclic_generators;
         world.power_cycles = world_snapshot.power_cycles;
-        world.coords = world_snapshot.coords;
+        world.geometry = WorldGeometry::new(world_snapshot.coords);
 
         // Install bundle segments fresh. World borrow stays alive
         // for the whole loop — no inner re-fetch / unwrap needed.
@@ -3997,7 +4002,7 @@ mod storage_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4155,7 +4160,7 @@ mod connection_buffer_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4322,7 +4327,7 @@ mod router_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4484,7 +4489,7 @@ mod belt_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -4693,7 +4698,7 @@ mod factory_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId, factory_types::SlotLimitConfigId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
         let seg_id = universe
             .add_segment(
@@ -4956,7 +4961,7 @@ mod power_consumer_sidecar_tests {
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -5120,13 +5125,12 @@ mod station_sidecar_tests {
     use crate::drone::config::{StationConfig, StationSlotConfig};
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
-    use factory_types::{
-        DroneNetworkId, GlobalPosition, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    };
+    use factory_spatial_types::GlobalPosition;
+    use factory_types::{DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationRef};
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let seg_id = universe
             .add_segment(
                 world,
@@ -5362,7 +5366,7 @@ mod world_network_sidecar_tests {
 
     fn make_world() -> (Universe, WorldId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         // Most power-network tests also need a segment (for factories
         // that might later attach to nodes). Add one.
         let _: SegmentId = universe
@@ -5763,7 +5767,7 @@ mod world_network_sidecar_tests {
     #[test]
     fn drone_fresh_allocate_starts_at_generation_zero() {
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id = universe.add_drone_network();
         assert_eq!(current_drone_generation(&universe, id), Some(0));
     }
@@ -5771,7 +5775,7 @@ mod world_network_sidecar_tests {
     #[test]
     fn drone_multiple_allocates_grow_sidecar_without_bumping() {
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let a = universe.add_drone_network();
         let b = universe.add_drone_network();
         let c = universe.add_drone_network();
@@ -5784,7 +5788,7 @@ mod world_network_sidecar_tests {
     #[test]
     fn drone_validate_accepts_current_generation() {
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id = universe.add_drone_network();
         universe.validate_drone_network_ref(id, 0).unwrap();
     }
@@ -5794,7 +5798,7 @@ mod world_network_sidecar_tests {
         // With no remove path today, synthesize a mismatch by claiming
         // a non-zero generation on a freshly-allocated slot.
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id = universe.add_drone_network();
         let err = universe.validate_drone_network_ref(id, 7).unwrap_err();
         match err {
@@ -5813,7 +5817,7 @@ mod world_network_sidecar_tests {
     #[test]
     fn drone_validate_rejects_out_of_range_with_not_found() {
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = DroneNetworkId::new(99);
         let err = universe.validate_drone_network_ref(bogus, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
@@ -5822,7 +5826,7 @@ mod world_network_sidecar_tests {
     #[test]
     fn drone_rkyv_roundtrip_preserves_sidecar() {
         let mut universe = Universe::new();
-        let _world = universe.add_world(factory_types::WorldCoords::default());
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let a = universe.add_drone_network();
         let b = universe.add_drone_network();
 
@@ -5859,7 +5863,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_fresh_allocate_starts_at_generation_zero() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         assert_eq!(
             universe
@@ -5875,7 +5879,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id0 = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         universe
             .world_mut(world)
@@ -5914,7 +5918,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_validate_rejects_tombstoned_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id = universe.world_mut(world).unwrap().add_energy_buffer(1_000);
         universe
             .world_mut(world)
@@ -5930,7 +5934,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn energy_buffer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = EnergyBufferId::new(42);
         let err = universe
             .validate_energy_buffer_ref(world, bogus, 0)
@@ -5945,7 +5949,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_consumer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id0 = universe.world_mut(world).unwrap().add_passive_consumer(100);
         universe
             .world_mut(world)
@@ -5974,7 +5978,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_consumer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = PassiveConsumerId::new(99);
         let err = universe
             .validate_passive_consumer_ref(world, bogus, 0)
@@ -5989,7 +5993,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id0 = universe
             .world_mut(world)
             .unwrap()
@@ -6026,7 +6030,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn passive_generator_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = PassiveGeneratorId::new(7);
         let err = universe
             .validate_passive_generator_ref(world, bogus, 0)
@@ -6041,7 +6045,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn cyclic_generator_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -6088,7 +6092,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn cyclic_generator_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = CyclicGeneratorId::new(3);
         let err = universe
             .validate_cyclic_generator_ref(world, bogus, 0)
@@ -6103,7 +6107,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn active_power_buffer_slot_reuse_bumps_generation() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let id0 = universe
             .world_mut(world)
             .unwrap()
@@ -6140,7 +6144,7 @@ mod world_power_sidecar_tests {
     #[test]
     fn active_power_buffer_validate_rejects_out_of_range_slot() {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let bogus = ActivePowerBufferId::new(5);
         let err = universe
             .validate_active_power_buffer_ref(world, bogus, 0)
@@ -6174,7 +6178,8 @@ mod universe_context_tests {
     //! job (Phase 2I).
     use super::*;
     use crate::world::snapshot::UniverseContext;
-    use factory_types::{ResearchTypeId, WorldCoords};
+    use factory_spatial_types::WorldCoords;
+    use factory_types::ResearchTypeId;
 
     fn seeded_server_universe() -> Universe {
         let mut universe = Universe::new();
@@ -6191,9 +6196,9 @@ mod universe_context_tests {
         // FlightInfo directly (bypassing the scheduler) — this test
         // exercises the wire shape, not the simulation.
         use crate::drone::messages::{FlightDirection, FlightInfo};
+        use factory_spatial_types::GlobalPosition;
         use factory_types::{
-            FlightId, GlobalPosition, RequestId, StationId, StationRef, StationSlotId,
-            TransportMode,
+            FlightId, RequestId, StationId, StationRef, StationSlotId, TransportMode,
         };
         let src = StationRef::new(SegmentId::new(0, 0), StationId(1));
         let dst = StationRef::new(SegmentId::new(1, 0), StationId(2));
@@ -6275,7 +6280,8 @@ mod universe_context_tests {
         for (id, server_world) in server.worlds.iter() {
             let client_world = client.worlds.get(id).expect("world present after apply");
             assert_eq!(
-                client_world.coords, server_world.coords,
+                client_world.coords(),
+                server_world.coords(),
                 "coords for world {:?} survive round-trip",
                 id,
             );
@@ -6330,7 +6336,7 @@ mod universe_context_tests {
 
         client.apply_universe_context(ctx);
         assert_eq!(
-            client.worlds.get(w).unwrap().coords,
+            client.worlds.get(w).unwrap().coords(),
             coords_in,
             "apply must overwrite world coords (REPLACE, not ensure)",
         );
@@ -6351,7 +6357,10 @@ mod universe_context_tests {
         client.apply_universe_context(ctx);
         assert_eq!(client.worlds.len(), server.worlds.len());
         for (id, server_world) in server.worlds.iter() {
-            assert_eq!(client.worlds.get(id).unwrap().coords, server_world.coords,);
+            assert_eq!(
+                client.worlds.get(id).unwrap().coords(),
+                server_world.coords(),
+            );
         }
     }
 

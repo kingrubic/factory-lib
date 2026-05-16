@@ -15,9 +15,10 @@
 use super::super::common::{TEST_CFG, build_drone_demander_segment, build_drone_supplier_segment};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    CompactPower, FactoryId, FactoryRef, FluidType, GlobalPosition, ItemType, Power,
-    PowerNetworkRef, PowerNodeRef, SegmentId,
+    CompactPower, FactoryId, FactoryRef, FluidType, ItemType, Power, PowerNetworkRef, PowerNodeRef,
+    SegmentId,
 };
 
 const ITEM: ItemType = 1;
@@ -54,7 +55,7 @@ fn build_drone_universe(thread_count: usize) -> Universe {
     } else {
         Universe::new_with_threads(thread_count)
     };
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = TEST_CFG;
     // Ensure TEST_CFG slot at index 0 is registered.
     let _ = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
@@ -248,7 +249,7 @@ fn build_fluid_universe(thread_count: usize) -> Universe {
     } else {
         Universe::new_with_threads(thread_count)
     };
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     let power_node = factory_types::PowerNodeRef::new(
         world,

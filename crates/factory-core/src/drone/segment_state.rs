@@ -296,7 +296,7 @@ impl SegmentPortState {
         &mut self,
         segment: SegmentId,
         config: StationConfig,
-        coordinates: factory_types::GlobalPosition,
+        coordinates: factory_spatial_types::GlobalPosition,
         network_id: DroneNetworkId,
         consumer_id: PowerConsumerId,
     ) -> StationId {
@@ -860,9 +860,8 @@ mod tests {
     use super::*;
     use crate::drone::config::{StationConfig, StationSlotConfig};
     use crate::power::StationPowerBuffers;
-    use factory_types::{
-        DroneNetworkId, GlobalPosition, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId,
-    };
+    use factory_spatial_types::GlobalPosition;
+    use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId};
 
     fn segment_id() -> SegmentId {
         SegmentId::new(0, 0)

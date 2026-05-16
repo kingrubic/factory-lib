@@ -7,9 +7,10 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FactoryId, GlobalPosition, ItemType, PowerNodeRef, SlotLimitConfigId,
-    StationId, StationRef, StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationRef,
+    StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -18,7 +19,7 @@ const ITEM_B: ItemType = 2;
 /// Creates a universe with power and a drone network.
 fn setup_world() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

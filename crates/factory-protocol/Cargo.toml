@@ -7,6 +7,7 @@ license.workspace = true
 
 [dependencies]
 factory-types = { workspace = true }
+factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
 rkyv = { workspace = true }
 

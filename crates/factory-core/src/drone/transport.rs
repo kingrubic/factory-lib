@@ -6,7 +6,8 @@
 //!
 //! Cost configuration and registries are in [`super::config`].
 
-use factory_types::{GlobalPosition, TransportMode};
+use factory_spatial_types::GlobalPosition;
+use factory_types::TransportMode;
 
 // =============================================================================
 // TransportDistance
@@ -52,7 +53,7 @@ impl TransportDistance {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{LocalCoords, WorldCoords};
+    use factory_spatial_types::{LocalCoords, WorldCoords};
 
     #[test]
     fn same_world_is_local() {

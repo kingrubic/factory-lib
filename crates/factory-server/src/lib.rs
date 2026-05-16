@@ -3687,7 +3687,7 @@ mod tests {
         min_apply_latency: Ticks,
     ) -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = factory_types::PowerNodeRef::new(
             world,
             universe.world_mut(world).unwrap().add_power_node(),
@@ -3746,7 +3746,7 @@ mod tests {
         // ResyncComplete) is on-demand via ClientRequestResync, NOT
         // bundled with the welcome.
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
@@ -3819,8 +3819,8 @@ mod tests {
         // each world separately and expect a `SendWorldSubscribed` ack
         // per call.
         let mut universe = Universe::new_sequential();
-        let world_a = universe.add_world(factory_types::WorldCoords::default());
-        let world_b = universe.add_world(factory_types::WorldCoords::default());
+        let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial_types::WorldCoords::default());
 
         let mut subsystem = DedicatedServer::new(universe);
         let outputs = register_client(&mut subsystem, ClientHandle(1), &[world_a, world_b]);
@@ -3863,7 +3863,7 @@ mod tests {
         use factory_protocol::ServerWelcome;
 
         let mut universe = Universe::new_sequential();
-        let _world = universe.add_world(factory_types::WorldCoords::new(11, 22, 33));
+        let _world = universe.add_world(factory_spatial_types::WorldCoords::new(11, 22, 33));
         universe.set_research_cap(factory_types::ResearchTypeId(3), 5_555);
         let _net = universe.add_drone_network();
 
@@ -3911,7 +3911,7 @@ mod tests {
         let world_id = client_universe.worlds().next().unwrap();
         assert_eq!(
             client_universe.world(world_id).unwrap().coords(),
-            factory_types::WorldCoords::new(11, 22, 33),
+            factory_spatial_types::WorldCoords::new(11, 22, 33),
         );
         // No flights existed → projection is empty.
         let no_flights: Vec<&ActiveFlight> = client_universe.active_flights().collect();
@@ -3927,7 +3927,7 @@ mod tests {
         // flight is filtered out — even if the server has flights
         // touching worlds the client *will* subscribe to later.
         let mut universe = Universe::new_sequential();
-        let _w = universe.add_world(factory_types::WorldCoords::default());
+        let _w = universe.add_world(factory_spatial_types::WorldCoords::default());
         let _net = universe.add_drone_network();
         let mut subsystem = DedicatedServer::new(universe);
 
@@ -4136,7 +4136,7 @@ mod tests {
         // research-tests file already exercises the "wake explicitly"
         // pattern (see drain_unblocks_capped_research et al.).
         let mut universe = Universe::new();
-        let _w = universe.add_world(factory_types::WorldCoords::default());
+        let _w = universe.add_world(factory_spatial_types::WorldCoords::default());
         universe.set_research_cap(factory_types::ResearchTypeId(0), 100);
         // The proposed-bitmap reader sees an "above cap when accumulator
         // is zero" check — accumulator is 0, cap is 100, so type 0 is
@@ -4384,7 +4384,7 @@ mod tests {
         // to the apply path. Belt-and-suspenders regression: a direct
         // call from test code compiles + runs.
         let mut universe = Universe::new();
-        let _w = universe.add_world(factory_types::WorldCoords::default());
+        let _w = universe.add_world(factory_spatial_types::WorldCoords::default());
         universe.wake_research_factories(factory_types::ResearchTypeId(7));
         // Idempotent for a universe with no segments.
         universe.wake_research_factories(factory_types::ResearchTypeId(7));
@@ -4623,8 +4623,8 @@ mod tests {
     #[test]
     fn power_topology_on_unassigned_world_rejected() {
         let mut universe = Universe::new_sequential();
-        let _world_a = universe.add_world(factory_types::WorldCoords::default());
-        let world_b = universe.add_world(factory_types::WorldCoords::default());
+        let _world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial_types::WorldCoords::default());
         let mut subsystem = DedicatedServer::new(universe);
         // Subscribe client only to world_a; request targets world_b.
         register_client(
@@ -4663,7 +4663,7 @@ mod tests {
     #[test]
     fn mutation_on_nonexistent_segment_rejected() {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         universe
             .add_segment(
@@ -6264,8 +6264,8 @@ mod tests {
         use factory_protocol::{UnsubscribeReason, WorldUnsubscribed};
 
         let mut universe = Universe::new();
-        let world_a = universe.add_world(factory_types::WorldCoords::default());
-        let world_b = universe.add_world(factory_types::WorldCoords::new(1, 0, 0));
+        let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
         let _ = register_client(&mut server, client, &[world_a, world_b]);
@@ -6341,8 +6341,8 @@ mod tests {
         use factory_protocol::mutation::UniverseOp;
 
         let mut universe = Universe::new();
-        let world_a = universe.add_world(factory_types::WorldCoords::default());
-        let world_b = universe.add_world(factory_types::WorldCoords::new(1, 0, 0));
+        let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
         let mut server = DedicatedServer::new(universe);
         let subscribed = ClientHandle(1);
         let bystander = ClientHandle(2);

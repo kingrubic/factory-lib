@@ -592,9 +592,10 @@ mod tests {
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
         use factory_core::drone::messages::{FlightDirection, FlightInfo};
+        use factory_spatial_types::GlobalPosition;
         use factory_types::{
-            DroneNetworkId, FlightId, GlobalPosition, RequestId, StationId, StationRef,
-            StationSlotId, TransportMode,
+            DroneNetworkId, FlightId, RequestId, StationId, StationRef, StationSlotId,
+            TransportMode,
         };
 
         let src = StationRef::new(SegmentId::new(7, 3), StationId(11));

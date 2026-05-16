@@ -10,7 +10,7 @@ use factory_core::world::Universe;
 #[test]
 fn passive_consumer_drains_satisfaction() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -68,7 +68,7 @@ fn passive_consumer_drains_satisfaction() {
 #[test]
 fn passive_consumer_attach_detach() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -120,7 +120,7 @@ fn passive_consumer_attach_detach() {
 #[test]
 fn passive_consumer_remove_while_attached() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -174,7 +174,7 @@ fn passive_consumer_remove_while_attached() {
 #[test]
 fn update_power_while_attached() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -239,7 +239,7 @@ fn update_power_while_attached() {
 #[test]
 fn update_power_while_detached() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -286,7 +286,7 @@ fn update_power_while_detached() {
 #[test]
 fn passive_consumer_info() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -322,7 +322,7 @@ fn passive_consumer_info() {
 #[test]
 fn passive_consumption_drains_battery_pool() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -369,7 +369,7 @@ fn passive_consumption_drains_battery_pool() {
 #[test]
 fn network_stats_includes_passive_consumption() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -404,7 +404,7 @@ fn network_stats_includes_passive_consumption() {
 #[test]
 fn passive_consumer_on_network_split() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node_a = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -481,7 +481,7 @@ fn passive_consumer_on_network_split() {
 #[test]
 fn passive_consumer_on_node_removal() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

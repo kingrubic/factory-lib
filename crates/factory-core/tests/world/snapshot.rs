@@ -35,7 +35,7 @@ fn snapshot_roundtrip(universe: &Universe) -> Universe {
 #[test]
 fn empty_world_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let _world = universe.add_world(factory_types::WorldCoords::default());
+    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let mut restored = snapshot_roundtrip(&universe);
 
     assert_eq!(restored.segment_count(), 0);
@@ -420,7 +420,7 @@ fn emission_pending_survives_roundtrip() {
 #[test]
 fn fluid_network_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -507,7 +507,7 @@ fn fluid_network_roundtrip() {
 #[test]
 fn fluid_network_generation_sidecar_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -547,7 +547,7 @@ fn fluid_network_generation_sidecar_roundtrip() {
 #[test]
 fn fluid_brownout_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -780,7 +780,7 @@ fn energy_buffer_roundtrip() {
 #[test]
 fn cyclic_generator_roundtrip() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1179,10 +1179,11 @@ fn strong_roundtrip_segment_equality() {
 /// `reserved_incoming` / `SupplierCache.entries` / `flight_arrays` all hold
 /// non-trivial state at snapshot time.
 fn build_rich_drone_world() -> Universe {
-    use factory_types::{GlobalPosition, SegmentId};
+    use factory_spatial_types::GlobalPosition;
+    use factory_types::SegmentId;
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Independent power network per segment (matches the drone/snapshot.rs
@@ -1384,7 +1385,7 @@ fn build_two_world_universe() -> (
     StorageRef,
     StorageRef,
 ) {
-    use factory_types::WorldCoords;
+    use factory_spatial_types::WorldCoords;
 
     let (mut universe, world, node_a, _net_a) = setup_powered_world(50_000);
     let world_a = world;
@@ -1464,7 +1465,7 @@ fn snapshot_round_trips_multi_world() {
 /// `WorldId` returns `None`.
 #[test]
 fn world_state_hash_per_world_determinism() {
-    use factory_types::WorldCoords;
+    use factory_spatial_types::WorldCoords;
 
     fn build(thread_count: usize) -> (Universe, factory_types::WorldId, factory_types::WorldId) {
         let mut universe = Universe::new_with_threads(thread_count);
@@ -1543,7 +1544,7 @@ fn world_state_hash_per_world_determinism() {
 /// worlds; a proper per-world hash distinguishes them.
 #[test]
 fn world_state_hash_observes_segment_state() {
-    use factory_types::WorldCoords;
+    use factory_spatial_types::WorldCoords;
 
     let mut universe = Universe::new_sequential();
     let world_a = universe.add_world(WorldCoords::default());

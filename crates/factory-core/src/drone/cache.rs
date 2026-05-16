@@ -11,9 +11,8 @@ use std::collections::BTreeMap;
 
 use crate::drone::messages::CapacityUpdate;
 use crate::drone::transport::TransportDistance;
-use factory_types::{
-    CompactEnergy, GlobalPosition, ItemType, StationRef, StationSlotId, Ticks, TransportMode,
-};
+use factory_spatial_types::GlobalPosition;
+use factory_types::{CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Cached capacity information for a supplier slot.
@@ -425,7 +424,8 @@ impl SupplierCache {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{DroneNetworkId, LocalCoords, SegmentId, StationId, WorldCoords};
+    use factory_spatial_types::{LocalCoords, WorldCoords};
+    use factory_types::{DroneNetworkId, SegmentId, StationId};
 
     fn make_station(segment: usize, local: u16) -> StationRef {
         StationRef {

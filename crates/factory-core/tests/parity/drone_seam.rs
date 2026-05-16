@@ -19,9 +19,10 @@ use factory_core::drone::messages::{
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
 use factory_core::world::{SegmentMutationBatch, Universe};
+use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, GlobalPosition, ItemType, Power, RequestId, SegmentId, StationId,
-    StationRef, StationSlotId, TransportMode, WorldCoords,
+    DroneNetworkId, FlightId, ItemType, Power, RequestId, SegmentId, StationId, StationRef,
+    StationSlotId, TransportMode,
 };
 
 const ITEM: ItemType = 1;

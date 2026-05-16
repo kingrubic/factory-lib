@@ -40,7 +40,7 @@ fn empty_segment() -> Segment {
 /// Creates a universe with test segments.
 fn test_world() -> Universe {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe
         .insert_segment(world, SegmentId::new(0, 0), empty_segment())
         .unwrap();

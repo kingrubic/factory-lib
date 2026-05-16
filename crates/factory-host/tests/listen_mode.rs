@@ -12,7 +12,8 @@ use factory_client::SlotLimitConfig;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_types::{FactoryId, PowerRole, WorldCoords, WorldId};
+use factory_client::factory_spatial_types::WorldCoords;
+use factory_client::factory_types::{FactoryId, PowerRole, WorldId};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_protocol::power_topology::{

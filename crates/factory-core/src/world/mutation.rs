@@ -78,11 +78,12 @@ use crate::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use crate::world::segment::NO_EDGE;
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
-    FluidTankId, FluidVolume, GlobalPosition, ItemBatch, NodeId, PassiveFluidSourceId, PortId,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
+    FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceId, PortId, Power,
+    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
     ScheduledMutationHandle, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId,
     TransportMode,
 };
@@ -8830,7 +8831,8 @@ mod tests {
     #[test]
     fn test_remove_station_reports_slot_items() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
 
@@ -8893,7 +8895,8 @@ mod tests {
     #[test]
     fn test_remove_station_cascade_drops_connected_belts() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -8942,7 +8945,8 @@ mod tests {
     #[test]
     fn test_remove_station_only_leaves_belts_dangling() {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{DroneNetworkId, GlobalPosition, ItemType};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
         const ITEM: ItemType = 7;
@@ -9640,7 +9644,7 @@ mod tests {
         use crate::world::Universe;
 
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
         // Power setup
         let power_node = factory_types::PowerNodeRef::new(
@@ -9754,7 +9758,8 @@ mod tests {
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
         use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_types::{DroneNetworkId, GlobalPosition};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::DroneNetworkId;
 
         let mut segment = empty_segment();
         {

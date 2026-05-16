@@ -1101,7 +1101,7 @@ impl SegmentBuilder {
     ///
     /// ```ignore
     /// let mut universe = Universe::new();
-    /// let world = universe.add_world(factory_types::WorldCoords::default());
+    /// let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     /// let power_node = factory_types::PowerNodeRef::new(world, universe.world_mut(world).unwrap().add_power_node());
     ///
     /// let segment = SegmentBuilder::new()

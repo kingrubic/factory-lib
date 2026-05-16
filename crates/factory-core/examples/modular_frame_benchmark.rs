@@ -517,7 +517,7 @@ fn main() {
 
     // Create universe
     let mut universe = Universe::new_with_threads(config.thread_count);
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Create power node and generator
     let power_node_id = factory_types::PowerNodeRef::new(

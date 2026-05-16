@@ -6,7 +6,8 @@ use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
-use factory_types::{DroneNetworkId, GlobalPosition, ItemType, SegmentId, SlotLimitConfigId};
+use factory_spatial_types::GlobalPosition;
+use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
 
@@ -24,7 +25,7 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn station_charging_counts_as_demand() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -124,7 +125,7 @@ fn station_charging_counts_as_demand() {
 #[test]
 fn station_demand_causes_brownout() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -195,7 +196,7 @@ fn station_demand_causes_brownout() {
 #[test]
 fn remove_segment_cleans_up_station_demand() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {

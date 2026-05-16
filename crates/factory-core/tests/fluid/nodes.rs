@@ -15,7 +15,7 @@ use factory_types::{
 #[test]
 fn fluid_node_add_creates_singleton_network() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -37,7 +37,7 @@ fn fluid_node_add_creates_singleton_network() {
 #[test]
 fn fluid_node_remove_clears_network() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -57,7 +57,7 @@ fn fluid_node_remove_clears_network() {
 #[test]
 fn fluid_node_remove_not_found() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -80,7 +80,7 @@ fn fluid_node_remove_not_found() {
 #[test]
 fn fluid_nodes_connect_merges_networks() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -117,7 +117,7 @@ fn fluid_nodes_connect_merges_networks() {
 #[test]
 fn fluid_nodes_connect_already_connected_returns_error() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -144,7 +144,7 @@ fn fluid_nodes_connect_already_connected_returns_error() {
 #[test]
 fn fluid_merge_both_typeless_succeeds() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -167,7 +167,7 @@ fn fluid_merge_both_typeless_succeeds() {
 #[test]
 fn fluid_nodes_disconnect_splits_network() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -197,7 +197,7 @@ fn fluid_nodes_disconnect_splits_network() {
 #[test]
 fn fluid_nodes_disconnect_without_split() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -234,7 +234,7 @@ fn fluid_nodes_disconnect_without_split() {
 #[test]
 fn fluid_merge_conserves_pool_level() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -272,7 +272,7 @@ fn fluid_merge_conserves_pool_level() {
 #[test]
 fn fluid_merge_conserves_capacity() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -313,7 +313,7 @@ fn fluid_merge_conserves_capacity() {
 #[test]
 fn fluid_split_conserves_pool_level() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -351,7 +351,7 @@ fn fluid_split_conserves_pool_level() {
 #[test]
 fn fluid_split_distributes_proportionally() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -394,7 +394,7 @@ fn fluid_split_distributes_proportionally() {
 #[test]
 fn fluid_split_zero_capacity_side_gets_zero_pool() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -438,7 +438,7 @@ fn fluid_split_zero_capacity_side_gets_zero_pool() {
 #[test]
 fn add_tank_increases_network_capacity() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -464,7 +464,7 @@ fn add_tank_increases_network_capacity() {
 #[test]
 fn remove_tank_decreases_network_capacity() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -495,7 +495,7 @@ fn remove_tank_decreases_network_capacity() {
 #[test]
 fn remove_tank_not_found() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -520,7 +520,7 @@ fn remove_tank_not_found() {
 #[test]
 fn add_passive_source_increases_production() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -555,7 +555,7 @@ fn add_passive_source_increases_production() {
 #[test]
 fn remove_passive_source_decreases_production() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -599,7 +599,7 @@ fn remove_passive_source_decreases_production() {
 #[test]
 fn fluid_nodes_in_network_query() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -634,7 +634,7 @@ fn fluid_nodes_in_network_query() {
 #[test]
 fn fluid_node_remove_with_connections_splits() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -668,7 +668,7 @@ fn fluid_node_remove_with_connections_splits() {
 #[test]
 fn fluid_node_remove_with_entities_fails() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -689,7 +689,7 @@ fn fluid_node_remove_with_entities_fails() {
 #[test]
 fn fluid_node_remove_after_detaching_entities_succeeds() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -725,7 +725,7 @@ fn world_with_fluid_input_factory() -> (
     factory_types::SegmentId,
 ) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power (required for factory to run)
@@ -929,7 +929,7 @@ fn split_transfers_online_rates() {
 #[test]
 fn nway_split_updates_buffer_network_ids() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power
@@ -1077,7 +1077,7 @@ fn entities_visibility_apis() {
 #[test]
 fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1171,7 +1171,7 @@ fn world_with_producer_and_consumer() -> (
     factory_types::SegmentId,
 ) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let power_node = {
@@ -1298,7 +1298,7 @@ fn factory_to_factory_input_to_input() {
 fn factory_to_factory_output_to_output() {
     let cfg_world = || {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let power_node = {
             let __w = world;
@@ -1354,7 +1354,7 @@ fn factory_to_factory_output_to_output() {
 #[test]
 fn factory_to_factory_type_mismatch_rolls_back() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1517,7 +1517,7 @@ fn factory_to_factory_fluid_flows() {
 #[test]
 fn factory_to_factory_cross_segment_rejected() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
         let __w = world;
@@ -1593,7 +1593,7 @@ fn factory_to_factory_cross_segment_rejected() {
 #[test]
 fn fluid_network_ids_reuse_freed_slots_across_add_remove_churn() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -1620,7 +1620,7 @@ fn fluid_network_ids_reuse_freed_slots_across_add_remove_churn() {
 #[test]
 fn fluid_network_ids_reuse_freed_slots_across_disconnect_split_churn() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,

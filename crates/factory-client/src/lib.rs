@@ -145,6 +145,7 @@ pub enum SubscribeError {
 
 // Full crate re-exports — game clients should depend only on factory-client
 pub use factory_core;
+pub use factory_spatial_types;
 pub use factory_types;
 
 // Re-export commonly used types for convenience
@@ -619,7 +620,7 @@ impl NetworkedClient {
     /// authoritative `ServerSubsystem` against one shared `Universe`.
     pub fn new_standalone() -> Self {
         let mut universe = Universe::new();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         Self {
             host: factory_core::SimHost::new(universe),
             sim_state: SimState {
@@ -2044,7 +2045,7 @@ pub fn handle_welcome_inner(
     // to overwrite; the authoritative snapshot replaces these placeholders
     // with real coords + state on receipt.
     for &world_id in &assigned_worlds {
-        universe.ensure_world(world_id, factory_types::WorldCoords::default());
+        universe.ensure_world(world_id, factory_spatial_types::WorldCoords::default());
     }
     sim_state.assigned_worlds = assigned_worlds;
     sim_state.state = ClientState::Running;
@@ -2434,7 +2435,7 @@ pub fn handle_world_subscribed_inner(
     sim_state: &mut SimState,
     ack: WorldSubscribed,
 ) -> Vec<ClientOutput> {
-    universe.ensure_world(ack.world_id, factory_types::WorldCoords::default());
+    universe.ensure_world(ack.world_id, factory_spatial_types::WorldCoords::default());
     let newly_subscribed = !sim_state.assigned_worlds.contains(&ack.world_id);
     if newly_subscribed {
         sim_state.assigned_worlds.push(ack.world_id);

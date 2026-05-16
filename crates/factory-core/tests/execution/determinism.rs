@@ -136,7 +136,7 @@ fn segment_determinism_with_power_and_routers() {
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     // Create a universe with a power node
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node_id = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -225,7 +225,7 @@ fn segment_determinism_simple_fuel_bootstrap() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node_id = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -323,7 +323,7 @@ fn segment_determinism_router_distribution() {
     let config = StackSizeConfig::default();
     let (registry, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node_id = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -416,7 +416,7 @@ fn segment_determinism_router_distribution() {
 /// power network, suitable for `state_hash` determinism comparisons.
 fn build_world_for_hash_test(thread_count: usize) -> Universe {
     let mut universe = Universe::new_with_threads(thread_count);
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
 
     let power_node_id = {
@@ -522,7 +522,7 @@ fn factory_satisfaction_uses_network_id_from_builder() {
 
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node_id = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

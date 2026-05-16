@@ -28,7 +28,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
     use factory_core::world::mutation::ConnectionTarget;
 
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -114,7 +114,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
 #[test]
 fn shrink_belt_mid_simulation_resumes_flow() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -191,7 +191,7 @@ fn shrink_belt_mid_simulation_resumes_flow() {
 #[test]
 fn remove_factory_cleans_up_power_and_fluid() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -319,7 +319,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
 #[test]
 fn remove_fuel_generator_reports_offline() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

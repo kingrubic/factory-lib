@@ -25,9 +25,10 @@ use factory_core::drone::messages::{
     DemandExpired, FlightDirection, FlightDisposition, FlightInfo,
 };
 use factory_core::world::{FlightStatus, Universe};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FlightId, GlobalPosition, RequestId, SegmentId, StationId, StationRef,
-    StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+    TransportMode,
 };
 
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
@@ -61,7 +62,7 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
 #[test]
 fn active_flights_register_lookup_and_iterate() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -87,7 +88,7 @@ fn active_flights_register_lookup_and_iterate() {
 #[test]
 fn cleanup_completed_flights_drops_past_return_with_margin() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -108,7 +109,7 @@ fn cleanup_completed_flights_drops_past_return_with_margin() {
 #[test]
 fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -137,7 +138,7 @@ fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
 #[test]
 fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -169,7 +170,7 @@ fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
 #[test]
 fn apply_demand_expired_converted_updates_to_converted_returning() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -201,7 +202,7 @@ fn apply_demand_expired_converted_updates_to_converted_returning() {
 #[test]
 fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -226,7 +227,7 @@ fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
 #[test]
 fn apply_demand_expired_aged_out_with_no_flight_is_noop_on_registry() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let demander = SegmentId::new(0, 0);
 
@@ -248,7 +249,7 @@ fn apply_demand_expired_aged_out_with_no_flight_is_noop_on_registry() {
 #[test]
 fn apply_due_demand_expirations_drains_only_matching_tick() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
@@ -312,7 +313,7 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
 #[test]
 fn drone_apply_delay_clamped_to_floor_of_one() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     universe.set_drone_apply_delay(0);
     assert_eq!(universe.drone_apply_delay(), 1);
@@ -331,7 +332,7 @@ fn drone_apply_delay_clamped_to_floor_of_one() {
 #[test]
 fn snapshot_preserves_pending_demand_expired_applies() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.add_drone_network();
 
     let src = SegmentId::new(0, 0);
@@ -369,7 +370,7 @@ fn snapshot_preserves_pending_demand_expired_applies() {
 #[test]
 fn snapshot_preserves_drone_apply_delay() {
     let mut universe = Universe::new_sequential();
-    let _ = universe.add_world(factory_types::WorldCoords::default());
+    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.set_drone_apply_delay(7);
     assert_eq!(universe.drone_apply_delay(), 7);
 

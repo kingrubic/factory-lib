@@ -27,9 +27,9 @@
 //! replaced by [`EnqueuedEffect`]; this is the only serialized-layout
 //! change in Step 1 (hence the `SAVE_VERSION` bump).
 
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, PortId, RequestId,
-    SegmentId, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 

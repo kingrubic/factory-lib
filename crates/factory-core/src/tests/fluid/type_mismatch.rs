@@ -10,7 +10,7 @@ use crate::world::Universe;
 #[test]
 fn fluid_type_mismatch_prevents_connection() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -36,7 +36,7 @@ fn fluid_type_mismatch_prevents_connection() {
 #[test]
 fn fluid_merge_typed_with_typeless_succeeds() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -63,7 +63,7 @@ fn fluid_merge_typed_with_typeless_succeeds() {
 #[test]
 fn fluid_merge_same_type_succeeds() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,
@@ -86,7 +86,7 @@ fn fluid_merge_same_type_succeeds() {
 #[test]
 fn fluid_typeless_with_typed_succeeds_and_inherits_type() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg_id = universe
         .add_segment(
             world,

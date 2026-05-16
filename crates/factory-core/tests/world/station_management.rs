@@ -10,15 +10,14 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
-use factory_types::{
-    DroneNetworkId, GlobalPosition, ItemType, SlotLimitConfigId, StationRef, WorldId,
-};
+use factory_spatial_types::GlobalPosition;
+use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, WorldId};
 
 const ITEM_A: ItemType = 1;
 
 fn setup_world_with_drone_network() -> (Universe, WorldId, factory_types::PowerNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

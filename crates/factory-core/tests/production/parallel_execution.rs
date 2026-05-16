@@ -42,7 +42,7 @@ fn build_production_segment(
 #[test]
 fn parallel_segments_produce_identical_results_per_tick() {
     let mut universe = Universe::new_with_threads(2);
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Create shared power node (8 factories total across 2 segments at 100 energy each = 800 J/tick)
     let (power_node_id, network_id) =
@@ -104,7 +104,7 @@ fn parallel_execution_matches_sequential() {
 
     // Sequential run
     let mut world_seq = Universe::new_sequential();
-    let world_seq_id = world_seq.add_world(factory_types::WorldCoords::default());
+    let world_seq_id = world_seq.add_world(factory_spatial_types::WorldCoords::default());
     let (power_node_seq, _network_id_seq) =
         add_power_network_in(&mut world_seq, world_seq_id, ENERGY_PER_TICK * 8);
     let cfg_seq = world_seq.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -132,7 +132,7 @@ fn parallel_execution_matches_sequential() {
 
     // Parallel run
     let mut world_par = Universe::new_with_threads(2);
-    let world_par_id = world_par.add_world(factory_types::WorldCoords::default());
+    let world_par_id = world_par.add_world(factory_spatial_types::WorldCoords::default());
     let (power_node_par, _network_id_par) =
         add_power_network_in(&mut world_par, world_par_id, ENERGY_PER_TICK * 8);
     let cfg_par = world_par.add_slot_limit_config(SlotLimitConfig::unlimited());

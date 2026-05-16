@@ -67,10 +67,10 @@ use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
+use factory_spatial_types::WorldCoords;
 use factory_types::{
     ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldCoords,
-    WorldId,
+    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;

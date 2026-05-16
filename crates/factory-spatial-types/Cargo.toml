@@ -1,0 +1,13 @@
+[package]
+name = "factory-spatial-types"
+description = "Spatial primitive types for factory-lib (world/local coordinates, global position) — the factory-spatial extraction's leaf types crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+serde = { workspace = true }
+rkyv = { workspace = true }
+
+[lints]
+workspace = true

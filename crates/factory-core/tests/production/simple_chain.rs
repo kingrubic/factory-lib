@@ -23,7 +23,7 @@ const ENERGY_PER_TICK: u64 = 100;
 #[test]
 fn production_chain_produces_items() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
     let (power_node_id, network_id) =

@@ -9,10 +9,10 @@ use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_core::world::{StorageSpec, Universe};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    DroneNetworkId, FactoryId, GlobalPosition, ItemType, PowerNetworkRef, PowerNodeRef,
-    SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER,
-    WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
+    StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -30,7 +30,7 @@ fn setup_world() -> (
     SlotLimitConfigId,
 ) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -632,7 +632,7 @@ fn setup_world_with_drone_capacity(
     SlotLimitConfigId,
 ) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

@@ -34,7 +34,7 @@ const STEAM: FluidType = 2;
 #[test]
 fn fluid_consumer_consumes_each_cycle_start() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -109,7 +109,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
 #[test]
 fn fluid_only_factory_reports_transitions() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Fluid-only factory (no power_node). vpc=100, tpc=10 -> fills in 10 ticks.
@@ -170,7 +170,7 @@ fn fluid_only_factory_reports_transitions() {
 #[test]
 fn producer_overflow_returns_to_buffer() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -237,7 +237,7 @@ fn producer_overflow_returns_to_buffer() {
 #[test]
 fn detached_fluid_output_does_not_lose_production() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -305,7 +305,7 @@ fn detached_fluid_output_does_not_lose_production() {
 #[test]
 fn remove_online_fluid_factory_decrements_rates() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -400,7 +400,7 @@ fn remove_online_fluid_factory_decrements_rates() {
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -466,7 +466,7 @@ fn compiled_mode_rejects_fluid_factories() {
 #[test]
 fn mid_sim_factory_add_no_backfill() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -564,7 +564,7 @@ const HEAVY_OIL_RESIDUE: FluidType = 3;
 #[test]
 fn processor_with_fluid_input_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -652,7 +652,7 @@ fn processor_with_fluid_input_gates_on_both() {
 #[test]
 fn refinery_chain_fluid_and_item_pipeline() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Power
     let power_node = {
         let __w = world;
@@ -771,7 +771,7 @@ fn refinery_chain_fluid_and_item_pipeline() {
 #[test]
 fn fluid_consumer_threshold_fires_on_fill() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -835,7 +835,7 @@ fn fluid_consumer_threshold_fires_on_fill() {
 #[test]
 fn fluid_producer_threshold_fires_after_drain() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -898,7 +898,7 @@ fn fluid_producer_threshold_fires_after_drain() {
 #[test]
 fn targeted_wake_produces_in_refinery_chain() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -980,7 +980,7 @@ fn targeted_wake_produces_in_refinery_chain() {
 #[test]
 fn threshold_cleared_on_cycle_start() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1057,7 +1057,7 @@ fn threshold_cleared_on_cycle_start() {
 /// (universe, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
 fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1104,7 +1104,7 @@ fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNet
 /// (universe, segment_id, fluid_network_id).
 fn setup_fluid_producer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1150,7 +1150,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // After ~60 ticks the buffer fills to 100+, factory starts, consumes 100,
     // then refills during the 60-tick cycle.
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1302,7 +1302,7 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
 #[test]
 fn fluid_attach_type_mismatch_returns_error() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1576,7 +1576,7 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 #[test]
 fn factory_fluid_buffer_info_returns_correct_state() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1663,7 +1663,7 @@ fn factory_fluid_buffer_info_returns_correct_state() {
 #[test]
 fn factory_fluid_buffer_info_returns_none_for_invalid() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
@@ -1681,7 +1681,7 @@ fn factory_fluid_buffer_info_returns_none_for_invalid() {
 #[test]
 fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1723,7 +1723,7 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
 #[test]
 fn recipe_change_swaps_fluid_type() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1864,7 +1864,7 @@ fn recipe_change_swaps_fluid_type() {
 #[test]
 fn resize_fluid_buffers_below_active_recipe_returns_error() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -1950,7 +1950,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
 #[test]
 fn producer_and_consumer_share_fluid_network() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2058,7 +2058,7 @@ fn producer_and_consumer_share_fluid_network() {
 #[test]
 fn long_simulation_no_fluid_drift() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2141,7 +2141,7 @@ fn long_simulation_no_fluid_drift() {
 #[test]
 fn tank_capacity_reduction_clamps_pool_level() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg = universe
         .add_segment(
             world,
@@ -2261,12 +2261,12 @@ fn parallel_execution_with_fluid() {
         };
 
     let mut sequential = Universe::new_sequential();
-    let seq_world = sequential.add_world(factory_types::WorldCoords::default());
+    let seq_world = sequential.add_world(factory_spatial_types::WorldCoords::default());
     let (seq_items1, seq_items2, seq_level, seq_consumption) =
         run_simulation(&mut sequential, seq_world);
 
     let mut parallel = Universe::new_with_threads(4);
-    let par_world = parallel.add_world(factory_types::WorldCoords::default());
+    let par_world = parallel.add_world(factory_spatial_types::WorldCoords::default());
     let (par_items1, par_items2, par_level, par_consumption) =
         run_simulation(&mut parallel, par_world);
 
@@ -2315,7 +2315,7 @@ fn parallel_execution_with_fluid() {
 #[test]
 fn factory_removal_with_active_fluid_threshold() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2390,7 +2390,7 @@ fn factory_removal_with_active_fluid_threshold() {
 #[test]
 fn zero_capacity_producer_buffer_blocks_output() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2481,7 +2481,7 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Control run: production >= consumption → full satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2533,7 +2533,7 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Brownout run: production = half of consumption → ~50% satisfaction ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2614,7 +2614,7 @@ fn fluid_brownout_reduces_factory_throughput() {
 #[test]
 fn pool_full_then_consumer_drains_and_producer_resumes() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2710,7 +2710,7 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
 #[test]
 fn dual_item_and_fluid_output_blocking_recovery() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2790,7 +2790,7 @@ const LIGHT_OIL: FluidType = 6;
 #[test]
 fn factory_with_two_fluid_outputs() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2875,7 +2875,7 @@ fn factory_with_two_fluid_outputs() {
 #[test]
 fn dual_fluid_output_blocks_when_one_buffer_full() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -2955,7 +2955,7 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
 #[test]
 fn adding_passive_source_recovers_from_brownout() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3056,7 +3056,7 @@ fn fluid_stress_many_factories_shared_network() {
     const TICKS: u32 = 200;
 
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3168,7 +3168,7 @@ fn fluid_stress_many_factories_shared_network() {
 #[test]
 fn untyped_network_gets_type_on_first_attach() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3216,7 +3216,7 @@ fn untyped_network_gets_type_on_first_attach() {
 #[test]
 fn type_mismatch_after_first_attach() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3311,7 +3311,7 @@ fn flush_returns_pool_contents() {
 #[test]
 fn flush_resets_type_allows_retyping() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3394,7 +3394,7 @@ fn flush_resets_type_allows_retyping() {
 #[test]
 fn item_starved_factory_does_not_create_phantom_fluid() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3507,7 +3507,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
 #[test]
 fn passive_priority_factory_stalls_when_passive_covers_demand() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3602,7 +3602,7 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 #[test]
 fn passive_priority_factory_produces_when_deficit_exists() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3684,7 +3684,7 @@ fn passive_priority_factory_produces_when_deficit_exists() {
 #[test]
 fn passive_stalled_query_api() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3766,7 +3766,7 @@ fn passive_stalled_query_api() {
 #[test]
 fn mixed_input_factory_blocked_without_fluid() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -3840,7 +3840,7 @@ fn mixed_input_factory_blocked_without_fluid() {
 #[test]
 fn coal_generator_with_passive_water_steady_state() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — no passive generator; power comes from the coal generator.
@@ -3947,7 +3947,7 @@ fn coal_generator_with_passive_water_steady_state() {
 #[test]
 fn active_water_extractor_with_power_bootstrap_removal() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power network — passive generator bootstraps, removed later.
@@ -4124,7 +4124,7 @@ fn flush_errors_when_in_use() {
 #[test]
 fn surplus_fills_buffer_above_consumption_rate() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4199,7 +4199,7 @@ fn surplus_fills_buffer_above_consumption_rate() {
 #[test]
 fn conservation_with_factory_production() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4273,7 +4273,7 @@ fn conservation_with_factory_production() {
 #[test]
 fn factory_with_two_fluid_inputs_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4367,7 +4367,7 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
 #[test]
 fn dual_fluid_input_blocks_when_one_starved() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4439,7 +4439,7 @@ fn dual_fluid_input_blocks_when_one_starved() {
 #[test]
 fn dual_fluid_input_resumes_when_starved_input_supplied() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4534,7 +4534,7 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
 #[test]
 fn factory_with_dual_inputs_and_dual_outputs() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4636,7 +4636,7 @@ fn factory_with_dual_inputs_and_dual_outputs() {
 #[test]
 fn dual_io_blocks_when_one_output_full() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4723,7 +4723,7 @@ fn dual_io_blocks_when_one_output_full() {
 #[test]
 fn dual_io_resumes_when_input_supplied() {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
         factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4829,7 +4829,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Control: both inputs at 100% satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())
@@ -4889,7 +4889,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Brownout: water at 50%, steam at 100% ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        let world = universe.add_world(factory_types::WorldCoords::default());
+        let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
             factory_types::PowerNodeRef::new(__w, universe.world_mut(__w).unwrap().add_power_node())

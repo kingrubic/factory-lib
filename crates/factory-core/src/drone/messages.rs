@@ -3,9 +3,10 @@
 //! These messages enable parallel execution of segment processing and drone network routing
 //! by decoupling communication through MPMC queues.
 
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, GlobalPosition, ItemType, RequestId, SegmentId,
-    StationRef, StationSlotId, Ticks, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationRef,
+    StationSlotId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 

@@ -233,6 +233,7 @@ impl DroneQueues {
 mod tests {
     use super::*;
     use crate::drone::messages::DispatchFailureReason;
+    use factory_spatial_types::*;
     use factory_types::*;
 
     fn station(index: u16) -> StationRef {

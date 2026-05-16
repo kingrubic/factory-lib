@@ -15,10 +15,10 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, GlobalPosition, ITEM_SIZE,
-    ItemType, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId,
-    StorageId, WorldId,
+    BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId, StorageId, WorldId,
 };
 
 const ITEM_C: ItemType = 3;
@@ -208,7 +208,7 @@ fn build_demander_segment(
 #[test]
 fn drone_mid_flight_roundtrip() {
     let mut universe = Universe::new();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);

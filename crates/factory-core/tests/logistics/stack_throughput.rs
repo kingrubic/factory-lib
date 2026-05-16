@@ -35,7 +35,7 @@ const EXPECTED_CYCLES: u32 = 9;
 /// factory output as a single stack, so throughput scales with `stack_size`.
 fn measure_throughput(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Default EdgeSpec belt: length=128 (ITEM_SIZE), speed=128 (ITEM_SIZE) = 1-tick transit.
@@ -64,7 +64,7 @@ fn measure_throughput(stack_size: u16) -> u32 {
 /// (global default) instead of a per-factory override.
 fn measure_throughput_global_default(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.set_stack_size_config(StackSizeConfig::new(stack_size));
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -91,7 +91,7 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
 /// and that the default (1) still applies to other item types.
 fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let world = universe.add_world(factory_types::WorldCoords::default());
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Default=1, but ITEM_B gets a per-item override. ITEM_A (unused here) stays at 1.
     let mut ssc = StackSizeConfig::new(1);
     ssc.set_for_item(ITEM_B, stack_size);

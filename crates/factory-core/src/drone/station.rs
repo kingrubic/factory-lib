@@ -10,10 +10,11 @@ use crate::logistics::config::SlotLimitConfig;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
-    CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, GlobalPosition, ItemType,
-    PowerConsumerId, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
-    TICK_NEVER, Ticks, TransportMode,
+    CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, ItemType, PowerConsumerId,
+    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks,
+    TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -1864,9 +1865,9 @@ mod tests {
     // =========================================================================
 
     use super::super::config::{DroneModeConfig, StationSlotConfig};
+    use factory_spatial_types::GlobalPosition;
     use factory_types::{
-        DroneNetworkId, GlobalPosition, PowerConsumerId, SegmentId, SlotLimitConfigId,
-        TransportMode,
+        DroneNetworkId, PowerConsumerId, SegmentId, SlotLimitConfigId, TransportMode,
     };
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots

@@ -585,7 +585,7 @@ impl TripCost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_types::{GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
 
     fn test_config() -> TransportCostConfig {
         TransportCostConfig {

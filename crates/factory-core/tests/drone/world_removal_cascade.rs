@@ -24,10 +24,11 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_core::world::{FlightStatus, StationSpec, Universe};
+use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, GlobalPosition,
-    ITEM_SIZE, ItemType, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId,
-    StationSlotId, StorageId, Ticks, TransportMode, WorldCoords, WorldId,
+    BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
+    PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
+    StorageId, Ticks, TransportMode, WorldId,
 };
 
 use super::super::common::TEST_CFG;
