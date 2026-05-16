@@ -7,7 +7,9 @@
 //! at the tick it happens.
 
 use super::super::common::{
-    TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
+    TEST_CFG, add_power_network_in, build_drone_demander_segment,
+    build_drone_push_supplier_segment, build_drone_supplier_segment,
+    build_drone_zero_drone_demander_segment,
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
@@ -174,6 +176,100 @@ fn station_removal_mid_flight() {
         }
     });
     assert_or_record("station_removal_mid_flight", &traj);
+}
+
+/// Two-world cross-world PUSH topology: world A holds the PUSH-enabled
+/// supplier (owner = `src`), world B holds the zero-drone demander
+/// (`dst`). One drone network spans both. Mirrors
+/// `tests/drone/world_removal_cascade.rs`'s construction (distance 80,
+/// supplier 2 drones, 50 staged items) so a single deterministic
+/// mid-Outbound PUSH flight exists by ~tick 60.
+fn build_cross_world_push_universe() -> (Universe, factory_types::WorldId) {
+    const X_POWER: Power = 5_000;
+    let mut universe = Universe::new_sequential();
+    let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let cfg = TEST_CFG;
+
+    let world_a = universe.add_world(WorldCoords::default());
+    let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+
+    let (sup_node, sup_net) = add_power_network_in(&mut universe, world_a, X_POWER);
+    let (_dem_node, dem_net) = add_power_network_in(&mut universe, world_b, X_POWER);
+
+    let drone_net = universe.add_drone_network();
+
+    let supplier = build_drone_push_supplier_segment(
+        SegmentId::new(0, 0),
+        sup_node,
+        sup_net,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(0, 0),
+        SUPPLIER_INITIAL_ITEMS,
+        cfg,
+    );
+    universe.add_segment(world_a, supplier).unwrap();
+
+    let demander = build_drone_zero_drone_demander_segment(
+        SegmentId::new(1, 0),
+        dem_net,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(80, 0),
+        cfg,
+    );
+    universe.add_segment(world_b, demander).unwrap();
+
+    (universe, world_b)
+}
+
+/// Cross-world PUSH world-removal cascade — the `Converted` disposition
+/// path plus cross-world cleanup. Removing the demander's world B
+/// mid-Outbound converts the in-flight trip (rather than killing it):
+/// `cascade_drone_state_for_removed_world` emits a tick-stamped
+/// `Converted { new_return_tick }` `DemandExpired`, which
+/// `apply_demand_expired` later resolves into a swept Pickup/Delivery/
+/// Return + a re-queued `Return` on the **surviving** supplier segment.
+///
+/// This pins, on the pre-Step-1 oracle, (a) the cross-world cleanup
+/// ordering, (b) the `Converted` re-queue tick, and (c) the supplier
+/// owner's `Return` wake when the re-queued event finally fires —
+/// the exact behavior Step 1 decomposes (`apply_demand_expired` →
+/// `CancelOp` with `reenqueue`) and Step 4 relocates. The Step-0
+/// `disposition_apply_matrix` scenario cannot cover this (no segments,
+/// `active_flights` not hashed, no real cascade).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn cross_world_cascade_converted() {
+    let (universe, world_b) = build_cross_world_push_universe();
+    let mut cascaded = false;
+    let traj = record(universe, 200, |u, _tick| {
+        if cascaded {
+            return;
+        }
+        let ct = u.current_tick();
+        let mid_outbound = u
+            .active_flights()
+            .any(|af| ct > af.flight.dispatch_tick && ct < af.flight.dst_arrival_tick);
+        if mid_outbound {
+            // Production `UniverseOp::RemoveWorld` apply order: cascade
+            // the drone state first (emits the tick-stamped Converted
+            // cleanup into the buffer), then drop the world cache.
+            u.cascade_drone_state_for_removed_world(world_b);
+            u.remove_world_cache(world_b);
+            cascaded = true;
+        }
+    });
+    assert!(
+        cascaded,
+        "cross_world_cascade_converted never observed a mid-Outbound \
+         flight within 200 ticks — scenario degenerate, golden would be \
+         meaningless"
+    );
+    assert_or_record("cross_world_cascade_converted", &traj);
 }
 
 fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) -> FlightInfo {
