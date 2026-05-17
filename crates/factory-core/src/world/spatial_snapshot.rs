@@ -18,12 +18,15 @@
 //! [`Universe::apply_spatial_world_bundle`]) do the **identical**
 //! reads/writes in the **identical order** as the pre-5a-ii monolithic
 //! producers/consumers — only grouped into a second rkyv struct + a
-//! second wire envelope. `pending_demand_expired_applies` stays
-//! `Vec<DemandExpired>` (the `DemandExpired → CancelOp` element-type
-//! change is α / 5b, with its own spatial bump). Simulation behavior is
-//! byte-identical (wake_traj unchanged); the rkyv layout changes
-//! (PROTOCOL 25→26 + SAVE 4→5) so `state_hash` / `state_traj`
-//! re-records.
+//! second wire envelope. As of factory-spatial Step 5b (P-α)
+//! `pending_demand_expired_applies` carries the **self-contained**
+//! [`CancelOp`] (was `Vec<DemandExpired>`): the cancel/expiry lane is
+//! self-contained — `Universe::cancel` reads only the op, never the
+//! render-only `active_flights` — and the op rides these carriers so
+//! the sweep is lockstep-safe at every `drone_apply_delay` (the
+//! round-4 resolution). 5b's wake-behavior is byte-identical at the
+//! parity gate (delay=1); the rkyv element type changes (SPATIAL
+//! PROTOCOL 1→2 + SAVE 5→6) so `state_hash` / `state_traj` re-records.
 //!
 //! [`Universe::spatial_snapshot`]: super::orchestrator::Universe::spatial_snapshot
 //! [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
@@ -32,8 +35,7 @@
 //! [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
 
 use crate::drone::config::TransportCostConfigRegistry;
-use crate::drone::messages::DemandExpired;
-use crate::drone::{DroneNetwork, SegmentSpatialState};
+use crate::drone::{CancelOp, DroneNetwork, SegmentSpatialState};
 use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
@@ -71,14 +73,14 @@ pub struct SpatialSnapshot {
     /// non-default value preserve it across save/load and resync.
     pub drone_apply_delay: Ticks,
 
-    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// Phase 1.6 — pending self-contained [`CancelOp`] applies keyed by their
     /// stamped `apply_at_tick`. Persisted because the per-segment
     /// drone-apply queue (which holds the events these cancellations
     /// need to drop) IS serialized, and re-emitting the cancellation
     /// inside the snapshot keeps the lockstep contract — both sides
     /// drop the queued events at the same tick. Empty whenever the
     /// snapshot is taken between ticks with no pending cancellations.
-    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
 
     /// Per-segment scheduler-facing spatial state (`drone_queues` +
     /// `pending_requests`), relocated off core `Segment` in
@@ -143,12 +145,12 @@ pub struct SpatialUniverseContext {
     /// Re-applied so multi-client deployments that bumped the default
     /// preserve it across resync.
     pub drone_apply_delay: Ticks,
-    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// Phase 1.6 — pending self-contained [`CancelOp`] applies keyed by their
     /// stamped `apply_at_tick`. Carried in full (no per-world filter)
     /// — these are universe-scoped, and resync mid-window must
     /// preserve future-tick entries so the lockstep contract on
     /// cancellation drop-ticks is maintained.
-    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
 
     /// Render-only projection of in-flight drones (codex C3). Phase 2B
     /// filters per-client to flights where `src.world` or `dst.world`
@@ -187,16 +189,17 @@ impl fmt::Debug for SpatialUniverseContext {
 /// Shipped alongside the core `WorldSnapshotBundle` per subscribed
 /// world during full resync (Phase 2J) and subscribe-driven resync
 /// flows. The per-segment spatial half + the per-world active-flight
-/// projection + the per-world `DemandExpired` subset that rode the
-/// monolithic `WorldSnapshotBundle` in 5a-i regroup here in 5a-ii.
+/// projection + the per-world self-contained [`CancelOp`] subset that
+/// rode the monolithic `WorldSnapshotBundle` in 5a-i regroup here in
+/// 5a-ii (the element type became `CancelOp` in 5b).
 ///
 /// Universe-side application uses
 /// [`Universe::apply_spatial_world_bundle`] for the `active_flights`
 /// evict-then-upsert + the `segment_spatial` install; the
 /// [`Self::pending_demand_expired_applies_touching_world`] queue path
 /// stays in the client (it forwards each entry to
-/// `Universe::queue_demand_expired_apply`, exactly as the pre-5a-ii
-/// monolithic-bundle path did).
+/// `Universe::queue_cancel`, exactly as the pre-5a-ii monolithic-bundle
+/// path did).
 ///
 /// [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
 #[derive(Archive, RkyvDeserialize, RkyvSerialize, Clone)]
@@ -209,10 +212,11 @@ pub struct SpatialWorldBundle {
     /// Render-only projection of in-flight drones touching this world
     /// (`src.world == world_id` or `dst.world == world_id`).
     pub active_flights_touching_world: Vec<ActiveFlight>,
-    /// Pending `DemandExpired` applies whose effect touches this world
-    /// (demander_segment.world == world_id, OR src.world / dst.world
-    /// == world_id for entries that reference an active flight).
-    pub pending_demand_expired_applies_touching_world: Vec<DemandExpired>,
+    /// Pending self-contained [`CancelOp`] applies whose effect
+    /// touches this world (demander_segment.world == world_id, OR the
+    /// op's emission-composed `flight.{src,dst}_segment` world ==
+    /// world_id — factory-spatial Step 5b, GC-independent).
+    pub pending_demand_expired_applies_touching_world: Vec<CancelOp>,
     /// Per-segment scheduler-facing spatial state (`drone_queues` +
     /// `pending_requests`) for every segment routed to this world,
     /// built in the **same** ascending-`SegmentId` filter/order as

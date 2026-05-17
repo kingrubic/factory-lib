@@ -24,6 +24,7 @@
 use factory_core::drone::messages::{
     DemandExpired, FlightDirection, FlightDisposition, FlightInfo,
 };
+use factory_core::drone::{CancelFlightRef, CancelOp};
 use factory_core::world::{FlightStatus, Universe};
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
@@ -56,6 +57,35 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
         dispatch_tick: 5,
         dst_arrival_tick: 10,
         return_tick: 20,
+    }
+}
+
+/// Compose the self-contained [`CancelOp`] a server would emit /
+/// queue for `flight` (factory-spatial Step 5b). The flight ref
+/// mirrors the production emission composer
+/// (`DroneNetwork::cleanup_for_removed_station`) / the synchronous
+/// `apply_demand_expired` path: `src` = the owner endpoint, exactly
+/// what the render-only `active_flights[(net,fid)].flight` `FlightInfo`
+/// held. Kill/convert ⇒ `flight: Some`.
+fn cancel_for(
+    flight: &FlightInfo,
+    demander_segment: SegmentId,
+    disposition: FlightDisposition,
+    apply_at_tick: u32,
+) -> CancelOp {
+    CancelOp {
+        correlation: flight.request_id,
+        network_id: flight.network_id,
+        flight_id: flight.flight_id,
+        demander_segment,
+        disposition,
+        apply_at_tick,
+        flight: Some(CancelFlightRef {
+            src_segment: flight.src.segment,
+            dst_segment: flight.dst.segment,
+            src_station: flight.src.local,
+            transport_mode: flight.transport_mode,
+        }),
     }
 }
 
@@ -259,25 +289,18 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
     universe.upsert_active_flight(flight_a);
     universe.upsert_active_flight(flight_b);
 
-    let expired_a = DemandExpired {
-        request_id: flight_a.request_id,
-        network_id: flight_a.network_id,
-        flight_id: flight_a.flight_id,
-        demander_segment: dst,
-        disposition: FlightDisposition::OwnerKilledOutbound,
-        apply_at_tick: 7,
-    };
-    let expired_b = DemandExpired {
-        request_id: flight_b.request_id,
-        network_id: flight_b.network_id,
-        flight_id: flight_b.flight_id,
-        demander_segment: dst,
-        disposition: FlightDisposition::OwnerKilledOutbound,
-        apply_at_tick: 9,
-    };
-
-    universe.queue_demand_expired_apply(expired_a);
-    universe.queue_demand_expired_apply(expired_b);
+    universe.queue_cancel(cancel_for(
+        &flight_a,
+        dst,
+        FlightDisposition::OwnerKilledOutbound,
+        7,
+    ));
+    universe.queue_cancel(cancel_for(
+        &flight_b,
+        dst,
+        FlightDisposition::OwnerKilledOutbound,
+        9,
+    ));
 
     // Tick 7 fires only the first cancellation.
     universe.apply_due_demand_expirations(7);
@@ -340,15 +363,12 @@ fn snapshot_preserves_pending_demand_expired_applies() {
     let flight = sample_flight(FlightId(1), src, dst);
     universe.upsert_active_flight(flight);
 
-    let expired = DemandExpired {
-        request_id: flight.request_id,
-        network_id: flight.network_id,
-        flight_id: flight.flight_id,
-        demander_segment: dst,
-        disposition: FlightDisposition::OwnerKilledOutbound,
-        apply_at_tick: 42,
-    };
-    universe.queue_demand_expired_apply(expired);
+    universe.queue_cancel(cancel_for(
+        &flight,
+        dst,
+        FlightDisposition::OwnerKilledOutbound,
+        42,
+    ));
 
     // factory-spatial Step 5a-ii: `from_snapshot` produces a
     // DRONE-FREE universe (empty `pending_demand_expired_applies`).

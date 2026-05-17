@@ -3015,7 +3015,7 @@ fn apply_pending_universe_mutations_impl(
         // Phase 3D: after a RemoveWorld apply, scrub every client's
         // assigned_worlds and emit WorldUnsubscribed(reason=WorldRemoved).
         // The cascade has already run (inside apply_universe_op) and
-        // any cross-world DemandExpired entries flow through the
+        // any cross-world CancelOp entries flow through the
         // normal `run`-side broadcast / apply pipeline. `world_removed`
         // is `Some` iff the world was locally present at apply time —
         // it is the same `world_id` the op carried.
@@ -3595,12 +3595,14 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 /// flights (neither endpoint world resolves) are dropped at bucket
 /// time — fail-closed.
 struct BucketedDroneOutputs {
-    /// Phase 1.6 broadcast-per-flight `DemandExpired` payloads. For
-    /// non-`AgedOut` dispositions we look up the flight in
-    /// `universe.active_flights` to derive both endpoint worlds. For
-    /// `AgedOut` (no flight) we fall back to `demander_segment`'s
+    /// Phase 1.6 broadcast-per-flight self-contained `CancelOp`
+    /// payloads (factory-spatial Step 5b — was `Vec<DemandExpired>`).
+    /// For non-`AgedOut` dispositions we derive both endpoint worlds
+    /// from the op's **emission-composed `flight` ref** (GC-independent
+    /// — never the render-only `active_flights` registry). For
+    /// `AgedOut` (`flight: None`) we fall back to `demander_segment`'s
     /// world.
-    demand_expirations: BTreeMap<WorldId, Vec<factory_core::drone::messages::DemandExpired>>,
+    demand_expirations: BTreeMap<WorldId, Vec<factory_core::drone::CancelOp>>,
     /// Phase 1.6 broadcast-per-flight `FlightInfo` payloads.
     flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>>,
 }
@@ -3627,35 +3629,36 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
-    let mut demand_expirations: BTreeMap<
-        WorldId,
-        Vec<factory_core::drone::messages::DemandExpired>,
-    > = BTreeMap::new();
-    for expired in &network_outputs.demand_expirations {
-        // Try the active-flight registry first to fan out to both
-        // endpoint worlds. For AgedOut (FlightId::NONE) and for
-        // post-snapshot mirrors that already cleaned up locally,
-        // fall back to the demander_segment's world.
-        let routed_via_flight = if expired.flight_id.is_none() {
-            false
-        } else if let Some(active) = universe.flight(expired.network_id, expired.flight_id) {
-            let src_world = universe.world_for_segment(active.flight.src.segment);
-            let dst_world = universe.world_for_segment(active.flight.dst.segment);
+    let mut demand_expirations: BTreeMap<WorldId, Vec<factory_core::drone::CancelOp>> =
+        BTreeMap::new();
+    for cancel in &network_outputs.demand_expirations {
+        // Fan out to both endpoint worlds from the op's own
+        // emission-composed flight ref (factory-spatial Step 5b —
+        // GC-independent, never the render-only `active_flights`). For
+        // AgedOut (`flight: None`) and for any kill/convert whose
+        // endpoint worlds are both gone (orphaned), fall back to the
+        // `demander_segment`'s world. Byte-identical to the legacy
+        // `universe.flight(..)`-derived worlds at emission tick (where
+        // the registry entry is always live, so its `FlightInfo` ≡ the
+        // op's `CancelFlightRef`); the lockstep-correct fix at
+        // `drone_apply_delay ≥ 6` (the round-4 delivery half).
+        let routed_via_flight = if let Some(f) = cancel.flight {
+            let src_world = universe.world_for_segment(f.src_segment);
+            let dst_world = universe.world_for_segment(f.dst_segment);
             if let Some(w) = src_world {
-                demand_expirations.entry(w).or_default().push(*expired);
+                demand_expirations.entry(w).or_default().push(*cancel);
             }
             if let Some(w) = dst_world
                 && Some(w) != src_world
             {
-                demand_expirations.entry(w).or_default().push(*expired);
+                demand_expirations.entry(w).or_default().push(*cancel);
             }
             src_world.is_some() || dst_world.is_some()
         } else {
             false
         };
-        if !routed_via_flight && let Some(w) = universe.world_for_segment(expired.demander_segment)
-        {
-            demand_expirations.entry(w).or_default().push(*expired);
+        if !routed_via_flight && let Some(w) = universe.world_for_segment(cancel.demander_segment) {
+            demand_expirations.entry(w).or_default().push(*cancel);
         }
     }
 
@@ -3696,11 +3699,13 @@ fn filter_drone_outputs_for_client(
             }
         }
     }
-    // Same broadcast/dedup pattern for DemandExpired. Dedupe key
+    // Same broadcast/dedup pattern for the self-contained CancelOps
+    // (factory-spatial Step 5b — was DemandExpired). Dedupe key
     // includes disposition because a single flight could legally
-    // produce different DemandExpired events at different ticks
-    // (extremely rare in practice but cheap to dedup).
-    let mut demand_expirations: Vec<factory_core::drone::messages::DemandExpired> = Vec::new();
+    // produce different cancel events at different ticks (extremely
+    // rare in practice but cheap to dedup) — top-level CancelOp
+    // fields, unchanged from the legacy DemandExpired key.
+    let mut demand_expirations: Vec<factory_core::drone::CancelOp> = Vec::new();
     let mut seen_expirations: std::collections::HashSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
@@ -3708,10 +3713,10 @@ fn filter_drone_outputs_for_client(
     )> = std::collections::HashSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.demand_expirations.get(w) {
-            for expired in b {
-                let key = (expired.network_id, expired.flight_id, expired.disposition);
+            for cancel in b {
+                let key = (cancel.network_id, cancel.flight_id, cancel.disposition);
                 if seen_expirations.insert(key) {
-                    demand_expirations.push(*expired);
+                    demand_expirations.push(*cancel);
                 }
             }
         }

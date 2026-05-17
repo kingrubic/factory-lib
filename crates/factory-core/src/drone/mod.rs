@@ -37,9 +37,9 @@
 //! │  │   ├── Handle dispatch failures from pending_dispatch_failures        │
 //! │  │   ├── Ingest demand requests + schedule trips → emit FlightInfo      │
 //! │  │   ├── Advance in-flight drones (state machine; no message emit)      │
-//! │  │   └── expire_old_demands → emit DemandExpired                        │
+//! │  │   └── expire_old_demands → emit CancelOp (AgedOut)                   │
 //! │  └── Sync into segment apply queue: enqueue_flight_events +             │
-//! │      queue_demand_expired_apply on each touched segment / Universe.     │
+//! │      queue_cancel on each touched segment / Universe.                   │
 //! │                                                                         │
 //! │  ════════════════════ SYNC BARRIER ════════════════════                 │
 //! │                                                                         │
@@ -85,7 +85,7 @@
 //! +
 //! [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)
 //! — and the universe-level
-//! [`Universe::queue_demand_expired_apply`](crate::world::Universe::queue_demand_expired_apply)
+//! [`Universe::queue_cancel`](crate::world::Universe::queue_cancel)
 //! cancellation queue.
 //!
 //! ## Stale Data Tolerance
@@ -170,8 +170,8 @@ pub use config::{
     TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
 pub use effect::{
-    AppliedPortWithdraw, CancelOp, CoreCorrelationId, CoreEffect, CorePort, EffectKind,
-    EnqueuedEffect, PortSupplyObservable, StationDroneDir, StructuralEvent,
+    AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
+    EffectKind, EnqueuedEffect, PortSupplyObservable, StationDroneDir, StructuralEvent,
 };
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,

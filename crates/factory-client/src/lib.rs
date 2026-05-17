@@ -1690,12 +1690,15 @@ pub fn handle_tick_sim_phase_inner(
 /// sim_state.last_drone_apply_tick` (the bundle has already been
 /// applied or is from before a snapshot). Otherwise routes each
 /// [`FlightInfo`] through [`Universe::enqueue_flight_events`] and
-/// each [`DemandExpired`] through
-/// [`Universe::queue_demand_expired_apply`] — the same entry-points
-/// the server uses locally, so server and client apply on the same
-/// `dispatch_tick` / `apply_at_tick`. The cursor advances even when
-/// the dispatched bundle is empty so a later stale ServerTick is
-/// still rejected.
+/// each self-contained `CancelOp` through [`Universe::queue_cancel`]
+/// — the same entry-points the server uses locally, so server and
+/// client apply on the same `dispatch_tick` / `apply_at_tick`
+/// (factory-spatial Step 5b: the op carries its own
+/// emission-composed flight ref, so the client's `Universe::cancel`
+/// sweep is byte-identical to the server's at every
+/// `drone_apply_delay` — no cross-bundle `active_flights` compose).
+/// The cursor advances even when the dispatched bundle is empty so a
+/// later stale ServerTick is still rejected.
 fn apply_drone_outputs(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
@@ -1721,12 +1724,14 @@ fn apply_drone_outputs(
         universe.enqueue_flight_events(&flight);
     }
 
-    // Route `DemandExpired` entries through the universe-level apply
-    // queue the server uses, matched on `expired.apply_at_tick`.
-    // Both sides apply on the same tick — lockstep determinism for
-    // cancellations.
-    for expired in outputs.demand_expirations {
-        universe.queue_demand_expired_apply(expired);
+    // Route self-contained `CancelOp`s through the universe-level
+    // apply queue the server uses, matched on `cancel.apply_at_tick`
+    // (factory-spatial Step 5b — was `DemandExpired` /
+    // `queue_demand_expired_apply`). Both sides apply on the same
+    // tick from the same self-contained op — lockstep determinism for
+    // cancellations at every `drone_apply_delay`.
+    for cancel in outputs.demand_expirations {
+        universe.queue_cancel(cancel);
     }
 }
 
@@ -2467,12 +2472,14 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial.active_flights_touching_world,
         spatial.segment_spatial_touching_world,
     );
-    // Merge the bundle's filtered DemandExpired queue into the
-    // client's universe. Each entry's apply_at_tick is preserved;
-    // the per-tick `apply_due_demand_expirations` pass picks them up
-    // when the universe reaches the named tick.
-    for expired in pending_demand_expired_applies_touching_world {
-        universe.queue_demand_expired_apply(expired);
+    // Merge the bundle's filtered self-contained CancelOp queue into
+    // the client's universe (factory-spatial Step 5b — was
+    // DemandExpired / queue_demand_expired_apply). Each op's
+    // apply_at_tick is preserved; the per-tick
+    // `apply_due_demand_expirations` pass picks them up when the
+    // universe reaches the named tick.
+    for cancel in pending_demand_expired_applies_touching_world {
+        universe.queue_cancel(cancel);
     }
 
     // Install bundle's pending mutations.

@@ -23,6 +23,7 @@
 //! `factory_spatial::*`; the wire byte-shape is path-independent.
 
 pub use factory_core::drone::messages::{DemandExpired, FlightInfo};
+pub use factory_core::drone::{CancelFlightRef, CancelOp};
 pub use factory_core::world::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 
 use factory_types::Ticks;
@@ -36,16 +37,17 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Server-local segments source per-segment effects from `flights` via
 /// `Universe::enqueue_flight_events`; clients consume through the same
 /// entry-point in `apply_drone_outputs`. Cancellations apply through
-/// `Universe::queue_demand_expired_apply` at `expired.apply_at_tick`,
-/// stamped by the server at emit time with `T_decide + drone_apply_delay`.
+/// `Universe::queue_cancel` at `cancel.apply_at_tick`, stamped by the
+/// server at emit time with `T_decide + drone_apply_delay`.
 ///
 /// Replay rejection runs at the bundle level via [`SpatialTick::tick`].
 ///
-/// Moved verbatim from `factory_protocol::DroneSegmentOutputs` in
-/// factory-spatial Step 5a-ii (the wire/save split); the rkyv byte
-/// shape is unchanged — only the owning crate moved (PROTOCOL 25→26
-/// because `ServerTick` shed [`Self`] into the sibling [`SpatialTick`]
-/// envelope).
+/// Created in factory-spatial Step 5a-ii (the wire/save split, moved
+/// verbatim from `factory_protocol::DroneSegmentOutputs`). In Step 5b
+/// (P-α) `demand_expirations` became `Vec<CancelOp>` (was
+/// `Vec<DemandExpired>`): the self-contained cancel rides the wire so
+/// the client's `Universe::cancel` sweep is lockstep-safe at every
+/// `drone_apply_delay` (SPATIAL_PROTOCOL_VERSION 1→2).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
 pub struct DroneSegmentOutputs {
     /// One entry per scheduled flight; delivered to every client
@@ -53,16 +55,22 @@ pub struct DroneSegmentOutputs {
     /// `flight.dst.world`. Server-local segments source per-segment
     /// effects from this list via `Universe::enqueue_flight_events`.
     pub flights: Vec<FlightInfo>,
-    /// Cancellation / conversion / age-out signals. Sourced from the
-    /// scheduler's `expire_old_demands` (AgedOut) and from
-    /// mutation-driven cleanup (`DroneNetwork::cleanup_for_removed_station`
-    /// — OwnerKilledOutbound / OwnerKilledReturning / Converted).
-    /// Broadcast per-flight: each entry reaches clients whose
-    /// `assigned_worlds` covers either endpoint world (resolved from
-    /// the server's `active_flights` registry), with AgedOut entries
-    /// falling back to `demander_segment.world`. Clients dedupe by
-    /// `(network_id, flight_id, disposition)`.
-    pub demand_expirations: Vec<DemandExpired>,
+    /// Self-contained cancellation / conversion / age-out ops
+    /// (factory-spatial Step 5b — was `Vec<DemandExpired>`). Sourced
+    /// from the scheduler's `expire_old_demands` (AgedOut, `flight:
+    /// None`) and from mutation-driven cleanup
+    /// (`DroneNetwork::cleanup_for_removed_station` —
+    /// OwnerKilledOutbound / OwnerKilledReturning / Converted, `flight:
+    /// Some` composed at emission from `FlightArrays`). Broadcast
+    /// per-flight: each entry reaches clients whose `assigned_worlds`
+    /// covers either endpoint world (resolved GC-independently from the
+    /// op's own `flight` ref), with AgedOut entries falling back to
+    /// `demander_segment.world`. Clients dedupe by `(network_id,
+    /// flight_id, disposition)` and apply via `Universe::queue_cancel`
+    /// — `Universe::cancel` reads only the op, never `active_flights`,
+    /// so server and client sweep identically at every
+    /// `drone_apply_delay`.
+    pub demand_expirations: Vec<CancelOp>,
 }
 
 /// Per-tick spatial envelope (factory-spatial Step 5a-ii) — the
@@ -100,7 +108,15 @@ pub struct SpatialTick {
 ///   re-exports + `DroneSegmentOutputs` (moved verbatim from
 ///   `factory-protocol`) + `SpatialTick`. Pure regrouping — wire byte
 ///   shape of the moved types unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 1;
+/// - `2`: factory-spatial Step 5b (P-α) — the self-contained
+///   `CancelOp`. `DroneSegmentOutputs.demand_expirations` and the
+///   re-exported `SpatialUniverseContext` / `SpatialWorldBundle`
+///   `pending_demand_expired_applies*` element type changed
+///   `Vec<DemandExpired>` → `Vec<CancelOp>` (carries the
+///   emission-composed flight ref). `factory_core::world::SAVE_VERSION`
+///   5→6; `factory_protocol::PROTOCOL_VERSION` **unchanged** (no
+///   `factory-protocol` serialized type carries drone state post-5a).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 2;
 
 #[cfg(test)]
 mod tests {

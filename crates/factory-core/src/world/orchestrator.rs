@@ -7,8 +7,8 @@ use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::messages::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use crate::drone::station::StationSlotOps;
 use crate::drone::{
-    CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect, SegmentSpatialState,
-    StationDroneDir, StationInfo, StructuralEvent,
+    CancelFlightRef, CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect,
+    SegmentSpatialState, StationDroneDir, StationInfo, StructuralEvent,
 };
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -39,6 +39,37 @@ use super::segment::Segment;
 
 // CollectedPending and NetworkOutputs structs are in drone_coord.rs
 
+/// The `EffectKind::Return` [`CoreEffect`] from just the owner triple
+/// (`src` segment + station + transport mode). Single source of truth
+/// for the Return effect shape: [`core_effect_for`]'s `Return` arm
+/// delegates here, and [`Universe::cancel`]'s `Converted` re-queue
+/// (factory-spatial Step 5b) calls it from the self-contained
+/// [`CancelFlightRef`] — so the two are value-identical *by
+/// construction* (no hand-copied-literal drift risk). The legacy
+/// `core_effect_for(Return,&FlightInfo)` read exactly these three
+/// fields (`src.segment`, `src.local`, `transport_mode`; `dir = In`,
+/// `energy = 0`), so this is byte-identical.
+///
+/// [`Universe::cancel`]: Universe::cancel
+fn core_effect_for_return(
+    src_segment: SegmentId,
+    src_station: StationId,
+    transport_mode: TransportMode,
+) -> CoreEffect {
+    CoreEffect::StationDrone {
+        owner: CorePort {
+            segment: src_segment,
+            port: PortId {
+                station: src_station,
+                slot: StationSlotId(0),
+            },
+        },
+        dir: StationDroneDir::In,
+        mode: transport_mode,
+        energy: 0,
+    }
+}
+
 /// Resolves a flight's per-effect [`CoreEffect`] for one [`EffectKind`].
 ///
 /// The endpoint derivation is byte-identical to the legacy
@@ -62,18 +93,9 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
             mode: flight.transport_mode,
             energy: flight.energy_cost,
         },
-        EffectKind::Return => CoreEffect::StationDrone {
-            owner: CorePort {
-                segment: flight.src.segment,
-                port: PortId {
-                    station: flight.src.local,
-                    slot: StationSlotId(0),
-                },
-            },
-            dir: StationDroneDir::In,
-            mode: flight.transport_mode,
-            energy: 0,
-        },
+        EffectKind::Return => {
+            core_effect_for_return(flight.src.segment, flight.src.local, flight.transport_mode)
+        }
         EffectKind::Pickup => {
             let (segment, station, slot) = match flight.direction {
                 FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
@@ -628,10 +650,10 @@ pub struct Universe {
     /// [`Universe::run_drone_networks_with_pending`] — the drone
     /// scheduler is server-authoritative under the Phase 1.5 design
     /// (see `docs/claude/drone-subsystem.md` §2). Clients receive
-    /// per-tick `FlightInfo` + `DemandExpired` payloads on the wire
-    /// and apply them through
+    /// per-tick `FlightInfo` + self-contained `CancelOp` payloads on
+    /// the wire and apply them through
     /// [`Universe::enqueue_flight_events`] +
-    /// [`Universe::queue_demand_expired_apply`] before
+    /// [`Universe::queue_cancel`] before
     /// `Universe::run` is called; the scheduler being a no-op on
     /// the client is what makes the wire-applied state and the
     /// server-locally-emitted state byte-identical at the next sync
@@ -663,7 +685,7 @@ pub struct Universe {
     /// apply directly (outside `factory-server`'s tick pipeline)
     /// must call [`Universe::run`] after any apply that may have
     /// emitted cleanup entries before capturing a snapshot.
-    pending_drone_demand_expirations: Vec<crate::drone::messages::DemandExpired>,
+    pending_drone_demand_expirations: Vec<CancelOp>,
 
     /// Phase 1.6 wire-propagation budget for drone-flight events,
     /// in ticks. The scheduler stamps `dispatch_tick = T_decide +
@@ -700,7 +722,7 @@ pub struct Universe {
     /// client, populated by the wire-ingest path. Both sides apply
     /// at the same `apply_at_tick` — this is the lockstep
     /// determinism contract for cancellations.
-    pending_demand_expired_applies: BTreeMap<Ticks, Vec<crate::drone::messages::DemandExpired>>,
+    pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
 
     /// Phase 1.6 render-only registry of currently active flights.
     ///
@@ -1974,39 +1996,47 @@ impl Universe {
         self.upsert_active_flight(*flight);
     }
 
-    /// Phase 2 — returns every pending `DemandExpired` whose apply
-    /// will touch `world_id`'s segments. Used by the per-world
-    /// resync path: subscribe-driven resync skips
-    /// `SendUniverseContext` (which carries the universe-wide map),
-    /// so the per-world subset rides `WorldSnapshotBundle` instead.
+    /// Phase 2 — returns every pending [`CancelOp`] whose apply will
+    /// touch `world_id`'s segments. Used by the per-world resync path:
+    /// subscribe-driven resync skips `SendUniverseContext` (which
+    /// carries the universe-wide map), so the per-world subset rides
+    /// `WorldSnapshotBundle` instead.
     ///
     /// An entry "touches" `world_id` when:
     ///   - `demander_segment.world == world_id`, OR
-    ///   - the entry references an active flight whose `src.segment`
-    ///     or `dst.segment` belongs to `world_id` (the apply path
+    ///   - the op's emission-composed flight ref has a `src_segment`
+    ///     or `dst_segment` belonging to `world_id` (the apply path
     ///     sweeps both endpoints; both clients need the entry).
+    ///
+    /// factory-spatial Step 5b — derives `touches_via_flight` from the
+    /// **self-contained `CancelOp.flight`**, NOT the render-only
+    /// `active_flights` registry. This makes the per-world resync
+    /// carrier GC-independent: at `drone_apply_delay ≥ 6` a
+    /// still-pending op whose flight's render entry was already GC'd
+    /// is still routed to the non-demander endpoint world (the
+    /// round-4 resolution's delivery half). Byte-identical at delay=1
+    /// (the gate + full-gate resync tests): the render entry is live
+    /// there, and `CancelFlightRef` was composed from the same
+    /// immutable flight rows as that `FlightInfo`, so the derived
+    /// world set is identical. AgedOut (`flight == None`) ⇒
+    /// `touches_via_flight = false`, exactly as the legacy
+    /// `active_flights.get((nid, FlightId::NONE))` (always `None`)
+    /// already yielded.
     pub fn pending_demand_expired_applies_touching_world(
         &self,
         world_id: WorldId,
-    ) -> Vec<DemandExpired> {
-        let mut out: Vec<DemandExpired> = Vec::new();
+    ) -> Vec<CancelOp> {
+        let mut out: Vec<CancelOp> = Vec::new();
         for entries in self.pending_demand_expired_applies.values() {
-            for expired in entries {
-                let demander_world = self
-                    .segment_to_world
-                    .get(&expired.demander_segment)
-                    .copied();
+            for cancel in entries {
+                let demander_world = self.segment_to_world.get(&cancel.demander_segment).copied();
                 let touches_via_demander = demander_world == Some(world_id);
-                let touches_via_flight = self
-                    .active_flights
-                    .get(&(expired.network_id, expired.flight_id))
-                    .is_some_and(|af| {
-                        self.segment_to_world.get(&af.flight.src.segment).copied() == Some(world_id)
-                            || self.segment_to_world.get(&af.flight.dst.segment).copied()
-                                == Some(world_id)
-                    });
+                let touches_via_flight = cancel.flight.is_some_and(|f| {
+                    self.segment_to_world.get(&f.src_segment).copied() == Some(world_id)
+                        || self.segment_to_world.get(&f.dst_segment).copied() == Some(world_id)
+                });
                 if touches_via_demander || touches_via_flight {
-                    out.push(*expired);
+                    out.push(*cancel);
                 }
             }
         }
@@ -2047,48 +2077,72 @@ impl Universe {
             .collect()
     }
 
-    /// Phase 1.6 — schedules a [`DemandExpired`] for application at
-    /// `expired.apply_at_tick`. The demander's segment is carried
-    /// inside the payload (`expired.demander_segment`).
-    pub fn queue_demand_expired_apply(&mut self, expired: DemandExpired) {
+    /// Phase 1.6 — schedules a self-contained [`CancelOp`] for
+    /// application at `op.apply_at_tick` (factory-spatial Step 5b —
+    /// was `queue_demand_expired_apply(DemandExpired)`). The demander's
+    /// segment + the emission-composed flight ref are carried inside
+    /// the op, so no `active_flights` lookup is needed at apply.
+    pub fn queue_cancel(&mut self, op: CancelOp) {
         self.pending_demand_expired_applies
-            .entry(expired.apply_at_tick)
+            .entry(op.apply_at_tick)
             .or_default()
-            .push(expired);
+            .push(op);
     }
 
-    /// Phase 1.6 — drains and applies every queued [`DemandExpired`]
-    /// whose `apply_at_tick` matches `current_tick`. Called from the
-    /// segment pre-phase before any flight events fire, so
-    /// cancellations always sweep stale queued events first.
+    /// Phase 1.6 — drains and applies every queued [`CancelOp`] whose
+    /// `apply_at_tick` matches `current_tick`. Called from the segment
+    /// pre-phase before any flight events fire, so cancellations
+    /// always sweep stale queued events first. Each op is already
+    /// self-contained (factory-spatial Step 5b) ⇒ `cancel()` is called
+    /// directly, with **no** `active_flights` read.
     pub fn apply_due_demand_expirations(&mut self, current_tick: Ticks) {
         let due = self
             .pending_demand_expired_applies
             .remove(&current_tick)
             .unwrap_or_default();
-        for expired in due {
-            self.apply_demand_expired(&expired);
+        for op in due {
+            self.cancel(op);
         }
     }
 
-    /// Phase 1.6 — single-event cancellation apply path. Idempotent
-    /// against missing flight-registry entries (the receiver may
-    /// have already cleaned up locally; entries also disappear from
-    /// `active_flights` after a snapshot resync).
+    /// Phase 1.6 — wire-stable / synchronous-test cancellation ingress.
+    /// Idempotent against missing flight-registry entries.
     ///
-    /// Step 1 of the factory-spatial extraction: this wire-stable
-    /// public entry-point now **translates** the wire-typed
-    /// [`DemandExpired`] into the generic [`CancelOp`] and applies the
-    /// generic cancel lane via [`Self::cancel`]. Behavior (and the
-    /// six-step ordering / conditional-vs-unconditional wakes) is
-    /// byte-identical to the legacy in-line implementation.
+    /// factory-spatial Step 5b: composes the **self-contained**
+    /// [`CancelOp`] from the wire-typed [`DemandExpired`] **plus the
+    /// caller-installed `active_flights` entry** (the flight ref the
+    /// op now carries), then applies the generic cancel lane via
+    /// [`Self::cancel`] (which itself never reads `active_flights`).
+    /// This is an *ingress-only, synchronous* read — never the
+    /// eliminated drain-time post-enqueue read. The server
+    /// scheduler/cleanup path composes at emission from `FlightArrays`
+    /// ([`crate::drone::DroneNetwork::cleanup_for_removed_station`]);
+    /// the wire client receives the already-self-contained op on the
+    /// `DroneSegmentOutputs`/resync carriers (the round-4 resolution).
+    /// For a synchronous caller that `upsert_active_flight`s then
+    /// calls this with no intervening tick / `sync_drone_queues`, the
+    /// read returns exactly that entry ⇒ byte-identical to the legacy
+    /// `cancel()` step-3 `active_flights` read. AgedOut
+    /// (`flight_id == FlightId::NONE`) ⇒ `flight: None` ⇒ step-2
+    /// return (identical).
     pub fn apply_demand_expired(&mut self, expired: &DemandExpired) {
+        let flight = self
+            .active_flights
+            .get(&(expired.network_id, expired.flight_id))
+            .map(|af| CancelFlightRef {
+                src_segment: af.flight.src.segment,
+                dst_segment: af.flight.dst.segment,
+                src_station: af.flight.src.local,
+                transport_mode: af.flight.transport_mode,
+            });
         self.cancel(CancelOp {
             correlation: expired.request_id,
             network_id: expired.network_id,
             flight_id: expired.flight_id,
             demander_segment: expired.demander_segment,
             disposition: expired.disposition,
+            apply_at_tick: expired.apply_at_tick,
+            flight,
         });
     }
 
@@ -2101,11 +2155,12 @@ impl Universe {
     ///    `OwnerKilledReturning`; the wake is **conditional** on a
     ///    pending request actually existing;
     /// 2. `AgedOut` stops here (no flight);
-    /// 3. pick sweep segments from the in-core `active_flights`
-    ///    registry (src/dst), else the demander segment alone;
+    /// 3. pick sweep segments from the **self-contained**
+    ///    `op.flight` ref (src/dst), else the demander segment alone
+    ///    (factory-spatial Step 5b — no `active_flights` read);
     /// 4. sweep the disposition's effect kinds for this correlation;
     /// 5. `Converted` re-queues a `Return` (`StationDrone{In}`) at
-    ///    `new_return_tick` on the flight's `src` segment;
+    ///    `new_return_tick` on `op.flight`'s `src` segment;
     /// 6. update the render-registry flight status.
     pub fn cancel(&mut self, op: CancelOp) {
         // 1. Clear demander pending_request reservation. Always run
@@ -2154,17 +2209,22 @@ impl Universe {
             return;
         }
 
-        // 3. Determine which segments to sweep. Prefer the active-flight
-        //    registry's src/dst; fall back to demander_segment alone
-        //    when the registry was cleared (e.g. post-resync) so the
-        //    correlation sweep still runs against at least one endpoint.
-        let flight_opt = self
-            .active_flights
-            .get(&(op.network_id, op.flight_id))
-            .map(|af| af.flight);
-        let sweep_segments: Vec<SegmentId> = match flight_opt {
-            Some(f) if f.src.segment != f.dst.segment => vec![f.src.segment, f.dst.segment],
-            Some(f) => vec![f.src.segment],
+        // 3. Determine which segments to sweep, from the
+        //    **self-contained** op (factory-spatial Step 5b — no
+        //    `active_flights` read). `op.flight` is the
+        //    emission-composed flight ref (always `Some` for
+        //    kill/convert; `None` only for `AgedOut`, which already
+        //    returned at step 2 — so the `None` arm is unreachable
+        //    here, kept as the defensive demander-only fallback,
+        //    value-identical to the legacy registry-miss fallback).
+        //    `op.flight.{src,dst}_segment` ≡ the
+        //    `active_flights[(net,fid)].flight.{src,dst}.segment` the
+        //    deleted Read A returned (composed from the same immutable
+        //    `FlightArrays` rows; byte-identical at the gate, the
+        //    documented motivated+lockstep-safe fix at delay≥6).
+        let sweep_segments: Vec<SegmentId> = match op.flight {
+            Some(f) if f.src_segment != f.dst_segment => vec![f.src_segment, f.dst_segment],
+            Some(f) => vec![f.src_segment],
             None => vec![op.demander_segment],
         };
 
@@ -2181,15 +2241,18 @@ impl Universe {
             }
         }
 
-        // 5. Re-queue Return effect for Converted at the new tick.
-        //    Requires the flight in active_flights to know src.segment;
-        //    post-resync this is a no-op (renderer rebuilds on next
-        //    FlightInfo). `core_effect_for(Return, ..)` reads only
-        //    `src` + `transport_mode` (the legacy Return apply ignored
-        //    the re-stamped `return_tick`), so this is byte-identical.
+        // 5. Re-queue Return effect for Converted at the new tick,
+        //    from the self-contained `op.flight` (factory-spatial Step
+        //    5b — no `active_flights` read). The legacy
+        //    `core_effect_for(Return,&FlightInfo)` read only
+        //    `src.segment` + `src.local` + `transport_mode` (it
+        //    ignored the re-stamped `return_tick`); `core_effect_for`'s
+        //    `Return` arm and this both delegate to the shared
+        //    `core_effect_for_return`, so the effect is value-identical
+        //    to the legacy path by construction.
         if let FlightDisposition::Converted { new_return_tick } = op.disposition
-            && let Some(flight) = flight_opt
-            && let Some(seg_arc) = self.segment_arc(flight.src.segment)
+            && let Some(f) = op.flight
+            && let Some(seg_arc) = self.segment_arc(f.src_segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             seg.port_state_mut().enqueue_effect(
@@ -2197,7 +2260,7 @@ impl Universe {
                 EnqueuedEffect {
                     correlation: op.correlation,
                     kind: EffectKind::Return,
-                    effect: core_effect_for(EffectKind::Return, &flight),
+                    effect: core_effect_for_return(f.src_segment, f.src_station, f.transport_mode),
                 },
             );
         }
@@ -4029,9 +4092,9 @@ impl Universe {
     /// `apply_spatial_universe_context`. Idempotent on re-apply.
     ///
     /// The bundle's `pending_demand_expired_applies_touching_world` is
-    /// **not** consumed here — the client forwards each entry to
-    /// [`Self::queue_demand_expired_apply`] (the pre-5a-ii
-    /// monolithic-bundle path, unchanged).
+    /// **not** consumed here — the client forwards each self-contained
+    /// `CancelOp` to [`Self::queue_cancel`] (the pre-5a-ii
+    /// monolithic-bundle path, element type now `CancelOp`).
     pub fn apply_spatial_world_bundle(
         &mut self,
         world_id: WorldId,

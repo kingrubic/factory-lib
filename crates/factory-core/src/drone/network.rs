@@ -13,10 +13,10 @@ use std::sync::{Arc, Mutex};
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::config::TransportCostConfig;
+use crate::drone::effect::CancelOp;
 use crate::drone::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
 use crate::drone::messages::{
-    CapacityUpdate, DemandExpired, DemandRequest, DispatchFailure, FlightDirection,
-    FlightDisposition, FlightInfo,
+    CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
 };
 use crate::drone::transport::TransportDistance;
 use crate::power::node_graph::bump_generation_on_allocate;
@@ -81,11 +81,13 @@ impl<'a> DroneNetAlloc<'a> {
     }
 }
 
-/// Batch of demand-expiration notifications. Post-Phase-1.6, each
-/// `DemandExpired` carries its own `demander_segment`; the wire-emit
-/// phase fans these out to both endpoint worlds via the per-flight
-/// broadcast filter (see `factory-server::bucket_drone_outputs_by_world`).
-pub type DemandExpiredBatch = Vec<DemandExpired>;
+/// Batch of cancel-lane ops (factory-spatial Step 5b — was
+/// `DemandExpiredBatch = Vec<DemandExpired>`). Each [`CancelOp`] is
+/// self-contained (carries its own `demander_segment` + the
+/// emission-composed flight ref); the wire-emit phase fans these out
+/// to both endpoint worlds via the per-flight broadcast filter (see
+/// `factory-server::bucket_drone_outputs_by_world`).
+pub type CancelBatch = Vec<CancelOp>;
 
 /// Batch of [`FlightInfo`] payloads emitted by the scheduler. One
 /// entry per scheduled flight — broadcast to every client whose
@@ -235,11 +237,12 @@ impl DroneNetwork {
     ///   `FlightArrays::cleanup_for_removed_station`.
     /// * `supplier_cache` entries where the supplier matches.
     ///
-    /// Returns a [`DemandExpired`] entry per affected flight. Each entry
-    /// carries its own `demander_segment` and is broadcast per-flight
-    /// at the wire-emit phase: clients whose `assigned_worlds` covers
-    /// either endpoint world receive a copy and apply through
-    /// `Universe::queue_demand_expired_apply`.
+    /// Returns a self-contained [`CancelOp`] entry per affected flight
+    /// (factory-spatial Step 5b). Each entry carries its own
+    /// `demander_segment` + the emission-composed flight ref and is
+    /// broadcast per-flight at the wire-emit phase: clients whose
+    /// `assigned_worlds` covers either endpoint world receive a copy
+    /// and apply through `Universe::queue_cancel`.
     ///
     /// Disposition matrix (per `docs/claude/drone-subsystem.md` §"Phase
     /// 1.6 (Path B)"):
@@ -260,11 +263,11 @@ impl DroneNetwork {
         removed: StationRef,
         current_tick: Ticks,
         drone_apply_delay: Ticks,
-    ) -> Vec<DemandExpired> {
-        let mut demand_expirations: Vec<DemandExpired> = Vec::new();
+    ) -> Vec<CancelOp> {
+        let mut demand_expirations: Vec<CancelOp> = Vec::new();
 
         // 1. Drop pending demands the removed station originated. No
-        //    DemandExpired emission — the segment-mutation pipeline
+        //    CancelOp emission — the segment-mutation pipeline
         //    has already cleared the demander's `pending_requests`
         //    synchronously (`apply_removal` retains by station_id),
         //    and no wire events for these requests can be in flight
@@ -273,7 +276,7 @@ impl DroneNetwork {
             .retain(|_, demand| demand.demander != removed);
 
         // 2. Walk in-flight drones, kill or convert per the contract,
-        //    and emit DemandExpired for every disposition so
+        //    and emit a self-contained CancelOp for every disposition so
         //    destination-only / source-only clients can update their
         //    local `active_flights` registry and segment apply queues.
         //    The flight layer has already chosen kill-vs-convert; we
@@ -300,13 +303,17 @@ impl DroneNetwork {
                     new_return_tick: entry.new_return_tick,
                 },
             };
-            demand_expirations.push(DemandExpired {
-                request_id: entry.request_id,
+            demand_expirations.push(CancelOp {
+                correlation: entry.request_id,
                 network_id: entry.network_id,
                 flight_id: entry.flight_id,
                 demander_segment: entry.demander_segment,
                 disposition,
                 apply_at_tick: apply_tick,
+                // Self-contained: composed where the FlightArrays row
+                // is live (factory-spatial Step 5b). Every cleanup
+                // entry IS a flight ⇒ always `Some`.
+                flight: Some(entry.flight),
             });
         }
 
@@ -355,8 +362,9 @@ impl DroneNetwork {
     }
 
     /// Drops demands that have aged past `expiry_ticks` without being scheduled
-    /// and returns one `DemandExpired` notification per dropped entry, bucketed
-    /// by the originating segment for routing back to the demander.
+    /// and returns one `AgedOut` [`CancelOp`] (`flight: None`) per dropped
+    /// entry, bucketed by the originating segment for routing back to the
+    /// demander.
     ///
     /// Only `pending_demands` entries are considered — once a demand has been
     /// dispatched (moved to `pending_dispatches`) a flight is in progress and
@@ -370,8 +378,8 @@ impl DroneNetwork {
         &mut self,
         expiry_ticks: Ticks,
         drone_apply_delay: Ticks,
-    ) -> DemandExpiredBatch {
-        let mut expired = DemandExpiredBatch::new();
+    ) -> CancelBatch {
+        let mut expired = CancelBatch::new();
         let current = self.current_tick;
         let net = self.id;
         // Phase 1.6: apply_at_tick is the universe tick at which the
@@ -383,13 +391,16 @@ impl DroneNetwork {
         let apply_tick = current.wrapping_add(drone_apply_delay);
         self.pending_demands.retain(|&request_id, request| {
             if current.wrapping_sub(request.tick) > expiry_ticks {
-                expired.push(DemandExpired {
-                    request_id,
+                expired.push(CancelOp {
+                    correlation: request_id,
                     network_id: net,
                     flight_id: FlightId::NONE,
                     demander_segment: request.demander.segment,
                     disposition: FlightDisposition::AgedOut,
                     apply_at_tick: apply_tick,
+                    // AgedOut never had a flight; cancel() step 2
+                    // returns before the sweep needs it.
+                    flight: None,
                 });
                 false
             } else {

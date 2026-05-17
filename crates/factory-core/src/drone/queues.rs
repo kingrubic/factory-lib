@@ -10,8 +10,8 @@
 //! through [`crate::drone::SegmentPortState`]'s tick-keyed apply
 //! queue populated from [`crate::drone::messages::FlightInfo`]
 //! broadcasts. Cancellations apply through the universe-level
-//! [`crate::world::Universe::queue_demand_expired_apply`] queue at
-//! the stamped `apply_at_tick`.
+//! [`crate::world::Universe::queue_cancel`] queue at the stamped
+//! `apply_at_tick`.
 
 use crate::drone::cache::SupplierCache;
 use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure};

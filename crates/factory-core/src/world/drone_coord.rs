@@ -6,7 +6,7 @@
 use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
-use crate::drone::network::DemandExpiredBatch;
+use crate::drone::network::CancelBatch;
 use factory_types::{DroneNetworkId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
@@ -51,11 +51,13 @@ pub struct NetworkOutputs {
     pub pending_demand_requests: Vec<DemandRequest>,
     /// Pending dispatch failures from segments.
     pub pending_dispatch_failures: Vec<DispatchFailure>,
-    /// Demand expirations from networks to route to originating segments.
-    /// Sourced from both the scheduler's age-based `expire_old_demands`
-    /// and from mutation-driven cleanup (e.g. station removal — see
+    /// Self-contained cancel ops from networks to route to originating
+    /// segments (factory-spatial Step 5b — was
+    /// `DemandExpiredBatch`). Sourced from both the scheduler's
+    /// age-based `expire_old_demands` and from mutation-driven cleanup
+    /// (e.g. station removal — see
     /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]).
-    pub demand_expirations: DemandExpiredBatch,
+    pub demand_expirations: CancelBatch,
     /// Broadcast-per-flight payloads — the single source of truth for
     /// per-flight side-effects post-Phase-1.6E. The server enqueues
     /// per-segment events from each entry locally via
@@ -196,13 +198,14 @@ impl Universe {
     /// Syncs drone state at the barrier between phases.
     ///
     /// Server's local segments are sourced exclusively from
-    /// [`FlightInfo`] (via the per-segment apply queue) and
-    /// [`DemandExpired`] (via the universe-level apply queue). Both
-    /// kinds also ride the wire to clients via the per-flight
+    /// [`FlightInfo`] (via the per-segment apply queue) and the
+    /// self-contained `CancelOp` (via the universe-level apply queue).
+    /// Both kinds also ride the wire to clients via the per-flight
     /// broadcast filter; the client's `apply_drone_outputs` reaches
     /// the same `Universe::enqueue_flight_events` /
-    /// `Universe::queue_demand_expired_apply` entry-points so server
-    /// and client apply on the same tick.
+    /// `Universe::queue_cancel` entry-points so server and client
+    /// apply on the same tick from the same self-contained op
+    /// (factory-spatial Step 5b — lockstep at every drone_apply_delay).
     ///
     /// Borrows `outputs` so the caller can keep ownership for
     /// downstream per-client wire fan-out — every payload field is
@@ -219,11 +222,12 @@ impl Universe {
         }
 
         // Cancellation routing on the server's own segments: queue
-        // each [`DemandExpired`] for application at its stamped
-        // `apply_at_tick`. The demander's segment is carried in
-        // `expired.demander_segment`.
-        for &expired in &outputs.demand_expirations {
-            self.queue_demand_expired_apply(expired);
+        // each self-contained [`CancelOp`] for application at its
+        // stamped `apply_at_tick`. The demander's segment + the
+        // emission-composed flight ref are carried in the op
+        // (factory-spatial Step 5b).
+        for &cancel in &outputs.demand_expirations {
+            self.queue_cancel(cancel);
         }
 
         // Capacity-broadcast bookkeeping (unchanged): pull

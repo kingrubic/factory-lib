@@ -8,6 +8,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use crate::drone::effect::CancelFlightRef;
 use crate::drone::messages::FlightDirection;
 
 // =============================================================================
@@ -140,6 +141,14 @@ pub struct FlightCleanupEntry {
     pub new_return_tick: Ticks,
     /// Disposition: how the flight was resolved by the cleanup pass.
     pub disposition: FlightCleanupDisposition,
+    /// Self-contained flight identity for the cancel lane
+    /// (factory-spatial Step 5b). Composed here, where the
+    /// authoritative `FlightArrays` row is live, so it equals what the
+    /// render-only `active_flights[(net,fid)].flight` held —
+    /// `FlightInfo.{src.segment, dst.segment, src.local,
+    /// transport_mode}` — and `Universe::cancel` need not read that
+    /// registry. Every cleanup entry *is* a flight ⇒ unconditional.
+    pub flight: CancelFlightRef,
 }
 
 /// How [`FlightArrays::cleanup_for_removed_station`] resolved a
@@ -378,6 +387,30 @@ impl FlightArrays {
         }
     }
 
+    /// Internal: compose the self-contained [`CancelFlightRef`] for an
+    /// index (factory-spatial Step 5b). `src` = the owner endpoint
+    /// (`owner_station_at` — `FlightInfo.src`); `dst` = the non-owner
+    /// endpoint (`FlightInfo.dst`). This is byte-identical to what the
+    /// render-only `active_flights[(net,fid)].flight` `FlightInfo`
+    /// held: that `FlightInfo` was built by `DroneNetwork::fulfill_demand`
+    /// from the same `from`/`to`/`direction`/`transport_mode` via the
+    /// same Push/Pull rule, and these arrays are immutable after
+    /// dispatch (`Converted` mutates only `states`/`arrival_ticks`).
+    /// Caller must ensure the slot is active; index in bounds.
+    fn cancel_flight_ref_at(&self, idx: usize) -> CancelFlightRef {
+        let owner = self.owner_station_at(idx);
+        let other = match self.directions[idx] {
+            FlightDirection::Push => self.to_stations[idx],
+            FlightDirection::Pull => self.from_stations[idx],
+        };
+        CancelFlightRef {
+            src_segment: owner.segment,
+            dst_segment: other.segment,
+            src_station: owner.local,
+            transport_mode: self.transport_modes[idx],
+        }
+    }
+
     /// Returns the cargo direction for a flight.
     pub fn direction(&self, id: FlightId) -> Option<FlightDirection> {
         if !self.is_active(id) {
@@ -546,6 +579,7 @@ impl FlightArrays {
                     DroneFlightState::Outbound => FlightCleanupDisposition::OwnerKilledOutbound,
                     DroneFlightState::Returning => FlightCleanupDisposition::OwnerKilledReturning,
                 };
+                let flight = self.cancel_flight_ref_at(i);
                 cancelled.push(FlightCleanupEntry {
                     flight_id: id,
                     request_id: self.request_ids[i],
@@ -553,6 +587,7 @@ impl FlightArrays {
                     network_id: self.network_ids[i],
                     new_return_tick: 0,
                     disposition,
+                    flight,
                 });
                 self.is_active[i] = false;
                 self.free_slots.push(id);
@@ -562,6 +597,7 @@ impl FlightArrays {
                 && (self.from_stations[i] == removed || self.to_stations[i] == removed)
             {
                 let new_arrival = current_tick.wrapping_add(self.travel_ticks[i]);
+                let flight = self.cancel_flight_ref_at(i);
                 cancelled.push(FlightCleanupEntry {
                     flight_id: id,
                     request_id: self.request_ids[i],
@@ -569,6 +605,7 @@ impl FlightArrays {
                     network_id: self.network_ids[i],
                     new_return_tick: new_arrival,
                     disposition: FlightCleanupDisposition::Converted,
+                    flight,
                 });
                 self.states[i] = DroneFlightState::Returning;
                 self.arrival_ticks[i] = new_arrival;

@@ -347,7 +347,23 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `pending_demand_expired_applies` stays `Vec<DemandExpired>` (the
 ///   element-type change is α / 5b). Simulation behavior is
 ///   byte-identical (wake_traj unchanged); rkyv layout changes.
-pub const SAVE_VERSION: u32 = 5;
+/// - `6`: factory-spatial Step 5b (P-α) — the self-contained
+///   `CancelOp`. `pending_demand_expired_applies` (and the
+///   `SpatialUniverseContext` / `SpatialWorldBundle` / per-tick
+///   `DroneSegmentOutputs` carriers) element type changed
+///   `Vec<DemandExpired>` → `Vec<CancelOp>` (`CancelOp` gained rkyv
+///   derives + an `apply_at_tick` field + an
+///   `Option<CancelFlightRef>` composed at emission from the
+///   authoritative `FlightArrays`). `Universe::cancel` no longer reads
+///   the render-only `active_flights`; the sweep is lockstep-safe at
+///   every `drone_apply_delay`. `factory-spatial-protocol`'s
+///   `SPATIAL_PROTOCOL_VERSION` 1→2; `factory-protocol`'s
+///   `PROTOCOL_VERSION` is **unchanged** (no `factory-protocol`
+///   serialized type carries drone state post-5a). Wake behavior is
+///   byte-identical at the parity gate (`drone_apply_delay = 1`); the
+///   rkyv element type changes so `state_hash` / `state_traj`
+///   re-records.
+pub const SAVE_VERSION: u32 = 6;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///
