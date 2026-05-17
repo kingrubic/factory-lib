@@ -109,11 +109,10 @@ fn station_slot_reserved_incoming(
 /// Helper to count pending requests for a segment.
 fn pending_request_count(universe: &Universe, segment_id: factory_types::SegmentId) -> usize {
     universe
-        .segment(segment_id)
+        .segment_spatial(segment_id)
         .unwrap()
         .lock()
         .unwrap()
-        .spatial_state()
         .pending_requests()
         .len()
 }

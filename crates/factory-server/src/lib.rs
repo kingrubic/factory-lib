@@ -1958,6 +1958,14 @@ pub fn build_world_snapshot_bundle(
     let pending_demand_expired_applies_touching_world =
         universe.pending_demand_expired_applies_touching_world(world_id);
 
+    // Per-segment scheduler-facing spatial state for this world,
+    // relocated off `Segment` in factory-spatial Step 5a-i (Blocker
+    // B). `Universe::segment_spatial_touching_world` scans
+    // `segment_to_world` with the *identical* filter/order as the
+    // `segments` builder above, so the two bundle Vecs are
+    // consistently ordered (ascending `SegmentId`).
+    let segment_spatial_touching_world = universe.segment_spatial_touching_world(world_id);
+
     Some(WorldSnapshotBundle {
         world_id,
         world: world_snapshot,
@@ -1968,6 +1976,7 @@ pub fn build_world_snapshot_bundle(
         handle_id_mappings,
         active_flights_touching_world,
         pending_demand_expired_applies_touching_world,
+        segment_spatial_touching_world,
     })
 }
 
@@ -5022,6 +5031,7 @@ mod tests {
                 bundle.world.clone(),
                 bundle.segments.clone(),
                 bundle.active_flights_touching_world.clone(),
+                bundle.segment_spatial_touching_world.clone(),
             )
             .expect("apply_world_snapshot succeeds for a known world");
 
@@ -5063,6 +5073,7 @@ mod tests {
                 bundle.world.clone(),
                 bundle.segments.clone(),
                 bundle.active_flights_touching_world.clone(),
+                bundle.segment_spatial_touching_world.clone(),
             )
             .expect("apply_world_snapshot succeeds for a known world");
 
@@ -5074,6 +5085,7 @@ mod tests {
                 bundle.world.clone(),
                 bundle.segments.clone(),
                 bundle.active_flights_touching_world.clone(),
+                bundle.segment_spatial_touching_world.clone(),
             )
             .expect("apply_world_snapshot succeeds for a known world");
         assert_eq!(

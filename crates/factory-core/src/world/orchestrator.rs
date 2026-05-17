@@ -7,8 +7,8 @@ use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::messages::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use crate::drone::station::StationSlotOps;
 use crate::drone::{
-    CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect, StationDroneDir,
-    StationInfo, StructuralEvent,
+    CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect, SegmentSpatialState,
+    StationDroneDir, StationInfo, StructuralEvent,
 };
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -544,6 +544,30 @@ pub struct Universe {
     /// Updated on network add and config change, avoiding per-tick mutex locks.
     /// Kept in strict lockstep with `drone_networks`.
     network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>,
+    /// Per-segment scheduler-facing spatial state
+    /// (`SegmentSpatialState` = `drone_queues` + `pending_requests`),
+    /// relocated off core `Segment` in factory-spatial Step 5a-i
+    /// (Blocker B, B1) so the serialized `Segment` is drone-free.
+    ///
+    /// **`BTreeMap`, not `DenseMap`**: `SegmentId` is a composite
+    /// `{index, generation}` and does **not** implement `DenseId`
+    /// (only `define_simple_id!` newtypes do), so `DenseMap<SegmentId,
+    /// _>` would not compile. This mirrors the existing per-segment-id
+    /// pattern `World.segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`
+    /// exactly. The interior `Mutex` (no `Arc` — Universe-owned, never
+    /// shared into the parallel pool) preserves the `&self` IPC
+    /// signatures (`collect_pending_from_segments` etc.): every
+    /// `spatial_state` touch is **sequential** (pre-phase effect-drain,
+    /// post-phase demand-gen, the scheduler IPC, cancel /
+    /// `consume_structural`), so the lock is byte-neutral and
+    /// uncontended. Never serialized directly — `snapshot()` / the
+    /// per-world bundle extract it into a `Vec<(SegmentId,
+    /// SegmentSpatialState)>` in the same world-major /
+    /// ascending-`SegmentId`-within-world order as `segment_ids()` /
+    /// `all_segments_with_ids()`. `pub(super)` so the scheduler IPC in
+    /// the sibling `world::drone_coord` module reaches it (the
+    /// established `world`-module field convention).
+    pub(super) segment_spatial: BTreeMap<SegmentId, Mutex<SegmentSpatialState>>,
     pub(super) current_tick: Ticks,
 
     /// Global output stack size configuration.
@@ -750,6 +774,7 @@ impl Universe {
             drone_networks: DenseMap::new(),
             drone_network_generations: Vec::new(),
             network_config_ids: DenseMap::new(),
+            segment_spatial: BTreeMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
@@ -907,6 +932,9 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
+            // Drop the scheduler-facing spatial entry in lockstep
+            // (factory-spatial Step 5a-i, Blocker B).
+            self.segment_spatial.remove(seg);
         }
         Some(RemovedWorldCache { world_id, segments })
     }
@@ -976,6 +1004,16 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
+        // Capture the construction-time `SegmentId` *before* `set_id`
+        // overwrites it. The legacy `Segment::with_id` ctor seeded the
+        // drone-queues request-ID counter with this construction id —
+        // NOT the final registered id; `set_id` does not re-seed
+        // (segment.rs) — so the relocated seed below (factory-spatial
+        // Step 5a-i, Blocker B) must use this same value to stay
+        // byte-identical. The request-ID counter feeds `pending_requests`
+        // / scheduler ordering, so a different seed would diverge
+        // `wake_traj`.
+        let construction_seg_id = segment.id();
         // Ensure the segment's internal ID matches the map key
         segment.set_id(id);
 
@@ -1047,6 +1085,20 @@ impl Universe {
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
 
+        // Create the segment's scheduler-facing spatial state, keyed by
+        // the final registered `id`, in lockstep with `w.segments` /
+        // `segment_to_world` (factory-spatial Step 5a-i, Blocker B).
+        // The drone-queues request-ID counter is seeded with the
+        // **construction-time** SegmentId so the seeded value is
+        // byte-identical to the legacy `Segment::with_id` ctor seed.
+        // `w`'s borrow ended after the inserts above (NLL); the
+        // power-attach loop below re-fetches it.
+        let mut spatial = SegmentSpatialState::new();
+        spatial
+            .drone_queues_mut()
+            .seed_request_id_counter(construction_seg_id);
+        self.segment_spatial.insert(id, Mutex::new(spatial));
+
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
         let w = self.worlds.get_mut(world_id).expect("world not found");
@@ -1064,6 +1116,19 @@ impl Universe {
     pub fn segment(&self, id: SegmentId) -> Option<Arc<Mutex<Segment>>> {
         let world_id = self.segment_to_world.get(&id)?;
         self.worlds.get(*world_id)?.segments.get(&id).cloned()
+    }
+
+    /// Returns the per-segment scheduler-facing spatial state for
+    /// locking, or `None` if no segment with `id` is registered.
+    ///
+    /// Parallel to [`Self::segment`] (which exposes the segment's
+    /// `Arc<Mutex<Segment>>`): `SegmentSpatialState` relocated off
+    /// `Segment` into `Universe.segment_spatial` in factory-spatial
+    /// Step 5a-i (Blocker B), so callers that previously did
+    /// `universe.segment(id)?.lock()?.spatial_state()` now do
+    /// `universe.segment_spatial(id)?.lock()?`.
+    pub fn segment_spatial(&self, id: SegmentId) -> Option<&Mutex<SegmentSpatialState>> {
+        self.segment_spatial.get(&id)
     }
 
     /// Returns the total number of segments across all worlds.
@@ -1948,6 +2013,40 @@ impl Universe {
         out
     }
 
+    /// Phase 2 / Step 5a-i — extracts the per-segment
+    /// `SegmentSpatialState` for every segment routed to `world_id`,
+    /// for the per-world resync bundle (`WorldSnapshotBundle.
+    /// segment_spatial_touching_world`).
+    ///
+    /// Built by scanning `segment_to_world` filtered to `world_id` —
+    /// **the identical filter and ascending-`SegmentId` order as
+    /// `factory_server::build_world_snapshot_bundle`'s `segments`
+    /// builder**, so the bundle's `segments` and
+    /// `segment_spatial_touching_world` are consistently ordered.
+    /// Mirrors [`Self::pending_demand_expired_applies_touching_world`].
+    /// Pre-B1 this state rode inside each `Segment` of
+    /// `bundle.segments`; B1 split it onto this sibling.
+    pub fn segment_spatial_touching_world(
+        &self,
+        world_id: WorldId,
+    ) -> Vec<(SegmentId, SegmentSpatialState)> {
+        self.segment_to_world
+            .iter()
+            .filter(|(_, wid)| **wid == world_id)
+            .map(|(id, _)| {
+                (
+                    *id,
+                    self.segment_spatial
+                        .get(id)
+                        .expect("segment_to_world entry references a live segment_spatial")
+                        .lock()
+                        .expect("spatial lock poisoned")
+                        .clone(),
+                )
+            })
+            .collect()
+    }
+
     /// Phase 1.6 — schedules a [`DemandExpired`] for application at
     /// `expired.apply_at_tick`. The demander's segment is carried
     /// inside the payload (`expired.demander_segment`).
@@ -2018,16 +2117,25 @@ impl Universe {
             && let Some(seg_arc) = self.segment_arc(op.demander_segment)
         {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            // Cross-struct: `pending_requests` is spatial, `station_arrays`
-            // is the core port endpoint. Disjoint field borrows preserve
-            // the exact legacy statement order (remove → clear → wake);
-            // `BTreeMap::remove` returns the entry by value so the spatial
-            // borrow ends before the port borrow begins.
-            if let Some(pending) = seg
-                .spatial_state
+            // Cross-owner: `pending_requests` is the scheduler-facing
+            // spatial state, relocated to `Universe.segment_spatial` in
+            // factory-spatial Step 5a-i (Blocker B); `station_arrays` is
+            // the core port endpoint on `Segment`. The two locks are
+            // disjoint by construction and preserve the exact legacy
+            // statement order (remove → clear → wake). `BTreeMap::remove`
+            // returns the entry by value so the spatial guard drops at
+            // the end of the `let` before the port writes. Both touches
+            // are sequential (the §2 verified call-graph) ⇒ no
+            // contention / deadlock.
+            let pending = self
+                .segment_spatial
+                .get(&op.demander_segment)
+                .expect("segment_spatial entry missing for demander")
+                .lock()
+                .expect("spatial lock poisoned")
                 .pending_requests_mut()
-                .remove(&op.correlation)
-            {
+                .remove(&op.correlation);
+            if let Some(pending) = pending {
                 seg.port_state
                     .station_arrays_mut()
                     .slot_clear_incoming_reservation(
@@ -2174,15 +2282,19 @@ impl Universe {
             };
             // Demander-side clear — relocated verbatim from the
             // mutation-time `RemovalOp::Station` arm. Wakeless
-            // `BTreeMap::retain` on `spatial_state.pending_requests`,
-            // disjoint from the station tombstone; strictly precedes
-            // the cleanup-emit below so a later `DemandExpired` apply
-            // finds the ledger empty (expiry-suppression invariant).
-            if let Some(seg_arc) = self.segment_arc(port.segment) {
-                seg_arc
+            // `BTreeMap::retain` on the scheduler-facing
+            // `pending_requests`, now owned by `Universe.segment_spatial`
+            // (factory-spatial Step 5a-i, Blocker B) — its own `Mutex`,
+            // trivially disjoint from the station tombstone; strictly
+            // precedes the cleanup-emit below so a later `DemandExpired`
+            // apply finds the ledger empty (expiry-suppression
+            // invariant). The spatial guard drops at the end of this
+            // block, before `cleanup_drone_network_for_removed_station`
+            // takes `&mut self` — order preserved.
+            if let Some(spatial) = self.segment_spatial.get(&port.segment) {
+                spatial
                     .lock()
-                    .expect("segment lock poisoned")
-                    .spatial_state
+                    .expect("spatial lock poisoned")
                     .pending_requests_mut()
                     .retain(|_, pending| pending.station_id != station_id);
             }
@@ -2980,6 +3092,9 @@ impl Universe {
             w.segment_ids_cache.remove(&segment);
         }
         self.segment_to_world.remove(&segment);
+        // Drop the scheduler-facing spatial entry in lockstep
+        // (factory-spatial Step 5a-i, Blocker B).
+        self.segment_spatial.remove(&segment);
 
         true
     }
@@ -3231,10 +3346,25 @@ impl Universe {
         // `apply_due_demand_expirations` above.
         {
             let _span = info_span!("segment_pre_phase").entered();
-            for segment_arc in self.all_segment_arcs() {
+            // Iterate via `all_segments_with_ids()` — the *identical*
+            // world-major / ascending-`SegmentId`-within-world order as
+            // the legacy `all_segment_arcs()` (§2 verified) — so the
+            // per-segment `SegmentSpatialState` (now in
+            // `Universe.segment_spatial`, factory-spatial Step 5a-i) is
+            // reached by id in the same order. The spatial `Mutex` is
+            // disjoint from the segment lock and from
+            // `&self.research_blocked_bitmap` (all sequential — the §2
+            // call-graph — so the lock is uncontended/byte-neutral).
+            for (seg_id, segment_arc) in self.all_segments_with_ids() {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
                 segment.set_research_blocked(&self.research_blocked_bitmap);
-                segment.drain_and_process_drone_events_at(current_tick);
+                let mut spatial = self
+                    .segment_spatial
+                    .get(&seg_id)
+                    .expect("segment_spatial entry missing")
+                    .lock()
+                    .expect("spatial lock poisoned");
+                segment.drain_and_process_drone_events_at(&mut spatial, current_tick);
             }
         }
 
@@ -3345,12 +3475,25 @@ impl Universe {
             }
         }
 
-        // Generate outgoing drone messages for the next tick's drone phase.
-        for segment_arc in self.all_segment_arcs() {
+        // Generate outgoing drone messages for the next tick's drone
+        // phase. Same `all_segments_with_ids()` order as the pre-phase
+        // drain (§2); the spatial `Mutex` is disjoint from the segment
+        // lock and from `&self.transport_cost_registry` /
+        // `&self.network_config_ids` (all sequential post-parallel).
+        for (seg_id, segment_arc) in self.all_segments_with_ids() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            segment
-                .generate_demand_requests(&self.transport_cost_registry, &self.network_config_ids);
-            segment.maybe_broadcast_capacity_updates();
+            let mut spatial = self
+                .segment_spatial
+                .get(&seg_id)
+                .expect("segment_spatial entry missing")
+                .lock()
+                .expect("spatial lock poisoned");
+            segment.generate_demand_requests(
+                &mut spatial,
+                &self.transport_cost_registry,
+                &self.network_config_ids,
+            );
+            segment.maybe_broadcast_capacity_updates(&mut spatial);
         }
 
         // Drain any mutation-driven `DemandExpired` entries buffered
@@ -3436,6 +3579,26 @@ impl Universe {
             })
             .collect();
 
+        // Built with the **same `self.segment_ids()` iterator** as
+        // `segments` above ⇒ identical world-major /
+        // ascending-`SegmentId`-within-world order. This is the
+        // §2-pinned ordering: the drone bytes simply move out of each
+        // serialized `Segment` into this sibling `Vec` (factory-spatial
+        // Step 5a-i, Blocker B) — value- and order-identical.
+        let segment_spatial: Vec<_> = self
+            .segment_ids()
+            .map(|id| {
+                let sp = self
+                    .segment_spatial
+                    .get(&id)
+                    .expect("segment_spatial entry missing for live segment")
+                    .lock()
+                    .expect("spatial lock poisoned")
+                    .clone();
+                (id, sp)
+            })
+            .collect();
+
         let worlds: Vec<_> = self
             .worlds
             .iter()
@@ -3467,6 +3630,7 @@ impl Universe {
             drone_network_generations: self.drone_network_generations.clone(),
             drone_apply_delay: self.drone_apply_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
+            segment_spatial,
         }
     }
 
@@ -3689,6 +3853,7 @@ impl Universe {
         world_snapshot: super::snapshot::WorldSnapshot,
         segments: Vec<(SegmentId, super::segment::Segment)>,
         active_flights_touching_world: Vec<ActiveFlight>,
+        segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
     ) -> Result<(), ApplyWorldSnapshotError> {
         // Verify the world exists up front so we can return a typed
         // error instead of panicking. Subscribe-driven resync minted
@@ -3710,6 +3875,11 @@ impl Universe {
             .unwrap_or_default();
         for seg_id in &existing_segments {
             self.segment_to_world.remove(seg_id);
+            // Drop the old segments' scheduler-facing spatial entries
+            // in lockstep with the `world.segments.clear()` below
+            // (factory-spatial Step 5a-i, Blocker B): pre-B1 this state
+            // rode embedded in each `Segment` that REPLACE wipes.
+            self.segment_spatial.remove(seg_id);
         }
 
         // Update `segment_to_world` for the bundle's segments first
@@ -3755,6 +3925,19 @@ impl Universe {
             segment.rebuild_derived_state();
             world.segments.insert(id, Arc::new(Mutex::new(segment)));
             world.segment_ids_cache.insert(id);
+        }
+
+        // Install the bundle's per-segment scheduler-facing spatial
+        // state in lockstep with the segments above (factory-spatial
+        // Step 5a-i, Blocker B): pre-B1 this rode embedded in each
+        // `Segment` of `segments`; B1 split it onto the bundle's
+        // `segment_spatial_touching_world` sibling (built in the same
+        // ascending-`SegmentId`/`world_id` order — see
+        // `Universe::segment_spatial_touching_world`). The `world`
+        // borrow ended after the loop above (NLL); install by id into
+        // the universe-owned `BTreeMap`.
+        for (id, sp) in segment_spatial_touching_world {
+            self.segment_spatial.insert(id, Mutex::new(sp));
         }
 
         // Evict pre-existing flight entries touching this world
@@ -3900,6 +4083,18 @@ impl Universe {
             grow_generations_to_fit(&mut drone_network_generations, id.idx());
         }
 
+        // Rebuild `Universe.segment_spatial` from the sibling Vec
+        // (factory-spatial Step 5a-i, Blocker B). Pre-B1 this state
+        // rode embedded in each serialized `Segment`; now it travels in
+        // `snapshot.segment_spatial`, keyed back into the per-segment
+        // `BTreeMap`. Iteration here is by-id install order only — the
+        // IPC always reaches entries by explicit `SegmentId`, never via
+        // incidental `segment_spatial` traversal (§2).
+        let mut segment_spatial = BTreeMap::new();
+        for (id, sp) in snapshot.segment_spatial {
+            segment_spatial.insert(id, Mutex::new(sp));
+        }
+
         Self {
             worlds,
             segment_to_world,
@@ -3907,6 +4102,7 @@ impl Universe {
             drone_networks,
             drone_network_generations,
             network_config_ids,
+            segment_spatial,
             current_tick: snapshot.current_tick,
             stack_size_config: snapshot.stack_size_config,
             slot_limit_registry: snapshot.slot_limit_registry,

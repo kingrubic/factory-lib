@@ -170,6 +170,18 @@ pub struct WorldSnapshotBundle {
     /// per-world subset here is the parallel for subscribe-driven.
     pub pending_demand_expired_applies_touching_world:
         Vec<factory_core::drone::messages::DemandExpired>,
+    /// Per-segment scheduler-facing spatial state (`drone_queues` +
+    /// `pending_requests`) for every segment routed to this world.
+    /// Pre-B1 this rode embedded in each `Segment` of
+    /// [`Self::segments`]; factory-spatial Step 5a-i (Blocker B)
+    /// relocated `SegmentSpatialState` off core `Segment` into
+    /// `Universe.segment_spatial`, so the per-world resync now carries
+    /// it on this sibling — built in the **same**
+    /// ascending-`SegmentId` filter/order as [`Self::segments`] (see
+    /// `Universe::segment_spatial_touching_world`). Consumed by
+    /// `Universe::apply_world_snapshot`; value- and order-identical to
+    /// the pre-B1 embedded bytes (PROTOCOL 24→25).
+    pub segment_spatial_touching_world: Vec<(SegmentId, factory_core::drone::SegmentSpatialState)>,
 }
 
 impl std::fmt::Debug for WorldSnapshotBundle {
@@ -452,7 +464,16 @@ pub struct UnsubscribeWorld {
 /// effectively placeholders until there are downstream consumers that
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
-pub const PROTOCOL_VERSION: u32 = 24;
+///
+/// - `25`: factory-spatial Step 5a-i — Blocker B (B1).
+///   `SegmentSpatialState` relocated off core `Segment`; `Segment`
+///   rides the wire via [`WorldSnapshotBundle::segments`], so its
+///   drone-free serialized shape + the new
+///   [`WorldSnapshotBundle::segment_spatial_touching_world`] sibling
+///   are a PROTOCOL change (paired SAVE 3→4). Pure storage
+///   relocation — simulation behavior byte-identical (wake_traj
+///   unchanged).
+pub const PROTOCOL_VERSION: u32 = 25;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

@@ -60,9 +60,9 @@
 //! or [`Universe::new_with_pool`](crate::world::Universe::new_with_pool) afterwards to
 //! restore parallelism.
 
-use crate::drone::DroneNetwork;
 use crate::drone::config::TransportCostConfigRegistry;
 use crate::drone::messages::DemandExpired;
+use crate::drone::{DroneNetwork, SegmentSpatialState};
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
@@ -194,6 +194,18 @@ pub struct UniverseSnapshot {
     /// drop the queued events at the same tick. Empty whenever the
     /// snapshot is taken between ticks with no pending cancellations.
     pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+
+    /// Per-segment scheduler-facing spatial state (`drone_queues` +
+    /// `pending_requests`), relocated off core `Segment` in
+    /// factory-spatial Step 5a-i (Blocker B, B1). Built in the **same
+    /// world-major / ascending-`SegmentId`-within-world order** as
+    /// [`Self::segments`] (`Universe::segment_ids()`), and consumed by
+    /// `Universe::from_snapshot` into `Universe.segment_spatial`. The
+    /// drone bytes simply moved from inside each serialized `Segment`
+    /// to this sibling `Vec` — value- and order-identical; only the
+    /// rkyv layout changed (SAVE 3→4). 5a-ii regroups this (plus the
+    /// other drone fields) into a sibling `SpatialSnapshot`.
+    pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
     // Note: `Universe::pending_drone_demand_expirations` is intentionally
     // NOT carried on this snapshot type. It's a single-tick transient
     // populated by mutation apply and drained at the end of every
@@ -396,7 +408,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   effect_apply_queue, drone_queues, pending_requests`); pure
 ///   field-relocation — simulation behavior is byte-identical (wake_traj
 ///   unchanged).
-pub const SAVE_VERSION: u32 = 3;
+/// - `4`: factory-spatial Step 5a-i — Blocker B (B1):
+///   `SegmentSpatialState` relocated off core `Segment` into
+///   `Universe.segment_spatial`. The serialized `Segment` is now
+///   drone-free; a sibling `segment_spatial: Vec<(SegmentId,
+///   SegmentSpatialState)>` is added to `UniverseSnapshot` (and to the
+///   per-world wire `WorldSnapshotBundle`, hence PROTOCOL 24→25 too —
+///   `Segment` rides `WorldSnapshotBundle.segments`). Pure storage
+///   relocation, value- and order-identical — simulation behavior is
+///   byte-identical (wake_traj unchanged); rkyv layout changes.
+pub const SAVE_VERSION: u32 = 4;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///

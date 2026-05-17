@@ -190,10 +190,13 @@ pub struct Segment {
     /// storage + the generic effect-apply queue. Stays in
     /// `factory-core` (factory-spatial extraction Step 4a).
     pub(super) port_state: SegmentPortState,
-    /// Segment-local **scheduler-facing** state: drone IPC queues + the
-    /// pending-request reservation ledger. Relocates to
-    /// `factory-spatial` in Step 4c-ii.
-    pub(super) spatial_state: SegmentSpatialState,
+    // Segment-local **scheduler-facing** state (`SegmentSpatialState` =
+    // drone IPC queues + the pending-request reservation ledger) no
+    // longer lives on `Segment`: factory-spatial Step 5a-i (Blocker B,
+    // B1) relocated it to `Universe.segment_spatial` keyed by
+    // `SegmentId`, so the serialized `Segment` is drone-free. The
+    // scheduler IPC / demand-gen reach it through the universe map; the
+    // three wrapper methods below take it as an explicit `&mut` param.
 
     // === Batch Execution (derived — rebuilt on deserialization) ===
     /// Pre-computed batch schedule for grouping independent components.
@@ -448,9 +451,6 @@ impl Segment {
         if self.port_state != other.port_state {
             diffs.push("port_state");
         }
-        if self.spatial_state != other.spatial_state {
-            diffs.push("spatial_state");
-        }
         diffs
     }
 }
@@ -485,9 +485,10 @@ impl PartialEq for Segment {
             // Fluid state
             && self.fluid_buffers == other.fluid_buffers
 
-            // Drone logistics state
+            // Drone logistics state (port endpoint only; the
+            // scheduler-facing `SegmentSpatialState` moved to
+            // `Universe.segment_spatial` — factory-spatial Step 5a-i).
             && self.port_state == other.port_state
-            && self.spatial_state == other.spatial_state
 
         // Note: We intentionally skip:
         // - execution_order, wake_bitmap, order_dirty (derived from topology)
@@ -567,9 +568,10 @@ impl Segment {
             // Execution order (will be computed below)
             execution_order: Vec::new(),
             order_dirty: true,
-            // Segment-local drone logistics
+            // Segment-local drone logistics (port endpoint only; the
+            // scheduler-facing spatial state lives in
+            // `Universe.segment_spatial` — factory-spatial Step 5a-i).
             port_state: SegmentPortState::new(),
-            spatial_state: SegmentSpatialState::new(),
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
@@ -637,13 +639,15 @@ impl Segment {
             compiled_completers: Vec::new(),
         };
 
-        // Seed request ID counter with the full SegmentId (index +
-        // generation) so in-flight messages to a tombstoned segment can't
-        // collide with a later allocation that reuses the same index.
-        segment
-            .spatial_state
-            .drone_queues_mut()
-            .seed_request_id_counter(segment.id);
+        // The drone-queues request-ID counter is seeded with the full
+        // SegmentId (index + generation) so in-flight messages to a
+        // tombstoned segment can't collide with a later allocation that
+        // reuses the same index. With `SegmentSpatialState` relocated
+        // off `Segment` (factory-spatial Step 5a-i, Blocker B), that
+        // seed now happens in `Universe::insert_segment_internal` when
+        // the per-segment spatial entry is created — using this
+        // construction-time `segment.id` (captured before `set_id`), so
+        // the seeded value is byte-identical to the legacy ctor seed.
 
         // Build the initial execution order (also computes router belt membership)
         segment.recompute_execution_order();
@@ -891,16 +895,6 @@ impl Segment {
     /// Returns a mutable reference to the segment-local port state.
     pub(super) fn port_state_mut(&mut self) -> &mut SegmentPortState {
         &mut self.port_state
-    }
-
-    /// Returns a reference to the segment-local spatial state.
-    pub fn spatial_state(&self) -> &SegmentSpatialState {
-        &self.spatial_state
-    }
-
-    /// Returns a mutable reference to the segment-local spatial state.
-    pub(super) fn spatial_state_mut(&mut self) -> &mut SegmentSpatialState {
-        &mut self.spatial_state
     }
 
     // =========================================================================
@@ -1242,7 +1236,17 @@ impl Segment {
     /// order, same rebroadcast payloads/order, same segment pre-phase
     /// timing. The applied log is per-tick ephemeral scratch (not
     /// serialized) consumed before this method returns.
-    pub fn drain_and_process_drone_events_at(&mut self, tick: Ticks) {
+    ///
+    /// `spatial` is the segment's [`SegmentSpatialState`], now owned by
+    /// `Universe.segment_spatial` (factory-spatial Step 5a-i, Blocker
+    /// B) and supplied by the Universe-level sequential caller —
+    /// disjoint from `self.port_state`/`self.power_buffers` by
+    /// construction (two distinct owners).
+    pub fn drain_and_process_drone_events_at(
+        &mut self,
+        spatial: &mut SegmentSpatialState,
+        tick: Ticks,
+    ) {
         let effects = self.port_state.drain_effects_at(tick);
         let segment_id = self.id;
         let current_tick = self.current_tick;
@@ -1250,26 +1254,28 @@ impl Segment {
         for ee in &effects {
             crate::drone::segment_state::apply_core_effect(
                 &mut self.port_state,
-                &mut self.spatial_state,
+                spatial,
                 segment_id,
                 &mut self.power_buffers,
                 ee,
                 &mut applied_log,
             );
         }
-        self.spatial_state
-            .rebuild_pickup_broadcasts(&applied_log, current_tick);
+        spatial.rebuild_pickup_broadcasts(&applied_log, current_tick);
     }
 
     /// Generates demand requests for all demanding stations.
+    ///
+    /// `spatial` — see [`Self::drain_and_process_drone_events_at`].
     pub fn generate_demand_requests(
         &mut self,
+        spatial: &mut SegmentSpatialState,
         cost_registry: &TransportCostConfigRegistry,
         network_config_ids: &DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         crate::drone::segment_state::generate_demand_requests(
             &mut self.port_state,
-            &mut self.spatial_state,
+            spatial,
             self.id,
             self.current_tick,
             &self.power_buffers,
@@ -1279,10 +1285,12 @@ impl Segment {
     }
 
     /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
-    pub fn maybe_broadcast_capacity_updates(&mut self) {
+    ///
+    /// `spatial` — see [`Self::drain_and_process_drone_events_at`].
+    pub fn maybe_broadcast_capacity_updates(&mut self, spatial: &mut SegmentSpatialState) {
         crate::drone::segment_state::maybe_broadcast_capacity_updates(
             &mut self.port_state,
-            &mut self.spatial_state,
+            spatial,
             self.id,
             self.current_tick,
             &self.power_buffers,

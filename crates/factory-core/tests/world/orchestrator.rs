@@ -1012,11 +1012,10 @@ fn segment_local_capacity_broadcasting() {
     // Verify initial state: segment 1's cache should be empty
     assert!(
         universe
-            .segment(segment_1_id)
+            .segment_spatial(segment_1_id)
             .unwrap()
             .lock()
             .unwrap()
-            .spatial_state()
             .drone_queues()
             .supplier_cache()
             .is_empty(),
@@ -1028,12 +1027,9 @@ fn segment_local_capacity_broadcasting() {
     run_checked_multi(&mut universe, &[segment_0_id, segment_1_id], 15);
 
     // Now segment 1's cache should have the supplier's capacity
-    let segment_1_lock = universe.segment(segment_1_id).unwrap();
+    let segment_1_lock = universe.segment_spatial(segment_1_id).unwrap();
     let segment_1_guard = segment_1_lock.lock().unwrap();
-    let cache = segment_1_guard
-        .spatial_state()
-        .drone_queues()
-        .supplier_cache();
+    let cache = segment_1_guard.drone_queues().supplier_cache();
 
     // Try to find the supplier in segment 1's cache
     let demander_coords = GlobalPosition::at_origin(50, 50);
@@ -1505,9 +1501,9 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     // Confirm the demander has a pending_request — if not, the test
     // setup didn't trigger a dispatch and the rest is meaningless.
     let pending_count_before = {
-        let arc = universe.segment(segment).unwrap();
+        let arc = universe.segment_spatial(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.spatial_state().pending_requests().len()
+        seg.pending_requests().len()
     };
     assert!(
         pending_count_before > 0,
@@ -1539,9 +1535,9 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     // delivery path. Either way, no entry older than DEMAND_REQUEST_TIMEOUT
     // should remain.
     let pending_count_after = {
-        let arc = universe.segment(segment).unwrap();
+        let arc = universe.segment_spatial(segment).unwrap();
         let seg = arc.lock().unwrap();
-        seg.spatial_state().pending_requests().len()
+        seg.pending_requests().len()
     };
     assert_eq!(
         pending_count_after, 0,

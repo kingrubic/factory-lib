@@ -2304,6 +2304,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         bundle.world,
         bundle.segments,
         bundle.active_flights_touching_world,
+        bundle.segment_spatial_touching_world,
     ) {
         tracing::warn!(
             "Dropping WorldSnapshotBundle for {:?}: {} — a full resync should recover",

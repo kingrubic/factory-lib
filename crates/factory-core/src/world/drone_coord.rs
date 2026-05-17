@@ -75,26 +75,30 @@ impl Universe {
             demand_requests: Vec::new(),
             dispatch_failures: Vec::new(),
         };
-        for segment_arc in self.all_segment_arcs() {
-            let mut segment = segment_arc.lock().expect("lock poisoned");
-            collected.capacity.extend(
-                segment
-                    .spatial_state_mut()
-                    .drone_queues_mut()
-                    .drain_pending_capacity(),
-            );
-            collected.demand_requests.extend(
-                segment
-                    .spatial_state_mut()
-                    .drone_queues_mut()
-                    .drain_pending_demand_requests(),
-            );
-            collected.dispatch_failures.extend(
-                segment
-                    .spatial_state_mut()
-                    .drone_queues_mut()
-                    .drain_pending_dispatch_failures(),
-            );
+        // `all_segments_with_ids()` — the identical world-major /
+        // ascending-`SegmentId`-within-world order as the legacy
+        // `all_segment_arcs()` (§2 verified). The drone IPC queues
+        // moved to `Universe.segment_spatial` (factory-spatial Step
+        // 5a-i, Blocker B); only the spatial `Mutex` is touched here
+        // (no segment lock needed — `collect` never read `port_state`),
+        // preserving the `&self` signature and the per-segment drain
+        // order (capacity → demand_requests → dispatch_failures).
+        for (seg_id, _segment_arc) in self.all_segments_with_ids() {
+            let mut spatial = self
+                .segment_spatial
+                .get(&seg_id)
+                .expect("segment_spatial entry missing")
+                .lock()
+                .expect("spatial lock poisoned");
+            collected
+                .capacity
+                .extend(spatial.drone_queues_mut().drain_pending_capacity());
+            collected
+                .demand_requests
+                .extend(spatial.drone_queues_mut().drain_pending_demand_requests());
+            collected
+                .dispatch_failures
+                .extend(spatial.drone_queues_mut().drain_pending_dispatch_failures());
         }
         collected
     }
@@ -226,22 +230,35 @@ impl Universe {
         // outgoing_capacity from each segment, distribute back into
         // each segment's supplier cache for the next scheduling
         // cycle, and swap drone-queue buffers.
+        // Same `all_segments_with_ids()` order as `collect` (§2);
+        // `drone_queues` moved to `Universe.segment_spatial`
+        // (factory-spatial Step 5a-i, Blocker B). Only the spatial
+        // `Mutex` is touched (no segment lock); the two per-segment
+        // halves (drain `outgoing_capacity`, then
+        // `supplier_cache.apply_updates` + `swap_buffers`) keep their
+        // exact order.
         let mut all_capacity_updates: Vec<CapacityUpdate> = Vec::new();
-        for segment_arc in self.all_segment_arcs() {
+        for (seg_id, _segment_arc) in self.all_segments_with_ids() {
             all_capacity_updates.extend(
-                segment_arc
+                self.segment_spatial
+                    .get(&seg_id)
+                    .expect("segment_spatial entry missing")
                     .lock()
-                    .expect("segment lock poisoned")
-                    .spatial_state_mut()
+                    .expect("spatial lock poisoned")
                     .drone_queues_mut()
                     .get_outgoing_capacity(),
             );
         }
 
         let current_tick = self.current_tick;
-        for segment_arc in self.all_segment_arcs() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let queues = segment.spatial_state_mut().drone_queues_mut();
+        for (seg_id, _segment_arc) in self.all_segments_with_ids() {
+            let mut spatial = self
+                .segment_spatial
+                .get(&seg_id)
+                .expect("segment_spatial entry missing")
+                .lock()
+                .expect("spatial lock poisoned");
+            let queues = spatial.drone_queues_mut();
             queues
                 .supplier_cache_mut()
                 .apply_updates(&all_capacity_updates, current_tick);
