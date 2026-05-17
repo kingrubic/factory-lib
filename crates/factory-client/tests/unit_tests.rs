@@ -2553,9 +2553,9 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
 /// state-after observation, not a queue-content check.
 #[test]
 fn bundle_replay_dropped_by_tick_cursor() {
-    use factory_client::factory_core::drone::messages::{FlightDirection, FlightInfo};
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
+    use factory_spatial_types::{FlightDirection, FlightInfo};
     use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         DroneNetworkId, FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId,

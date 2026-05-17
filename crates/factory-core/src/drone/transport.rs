@@ -4,7 +4,7 @@
 //! delegating to the local frame when both positions are in the same world
 //! and to the world-space metric when they are not.
 //!
-//! Cost configuration and registries are in [`super::config`].
+//! Cost configuration and registries are in [`super::transport_cost`].
 
 use factory_spatial_types::GlobalPosition;
 use factory_types::TransportMode;

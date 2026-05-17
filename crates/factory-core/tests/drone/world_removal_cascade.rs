@@ -204,7 +204,7 @@ fn run_until_outbound_flight(
 ) -> (
     DroneNetworkId,
     factory_types::FlightId,
-    factory_core::drone::messages::FlightInfo,
+    factory_spatial_types::FlightInfo,
 ) {
     for _ in 0..max_ticks {
         universe.run();
@@ -298,7 +298,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     assert_eq!(flight_info.src.segment, supplier_seg_id);
     assert_eq!(
         flight_info.direction,
-        factory_core::drone::messages::FlightDirection::Push
+        factory_spatial_types::FlightDirection::Push
     );
 
     // Pre-cascade snapshot of supplier station drone counters.

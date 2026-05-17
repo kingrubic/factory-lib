@@ -9,7 +9,7 @@
 //! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
 //! - [`FlightArrays`](crate::drone::flight::FlightArrays) - In-flight drone tracking and cargo management
 //! - [`DroneNetwork`](crate::drone::network::DroneNetwork) - Network-scoped supply/demand matching
-//! - [`Messages`](crate::drone::messages) - IPC message types for queue-based communication
+//! - [`Messages`](factory_spatial_types::messages) - IPC message types for queue-based communication
 //! - [`SupplierCache`](crate::drone::cache::SupplierCache) - Network-level supplier capacity cache
 //! - [`DroneQueues`](crate::drone::queues::DroneQueues) - Double-buffered IPC between segments and networks
 //!
@@ -79,7 +79,7 @@
 //! The reverse direction (network-to-segment per-flight side-effects)
 //! flows through the [`SegmentPortState`](crate::drone::SegmentPortState)-owned
 //! tick-keyed generic effect-apply queue populated from
-//! [`messages::FlightInfo`](crate::drone::messages::FlightInfo)
+//! [`messages::FlightInfo`](factory_spatial_types::messages::FlightInfo)
 //! broadcasts — see
 //! [`SegmentPortState::enqueue_effect`](crate::drone::SegmentPortState::enqueue_effect)
 //! +
@@ -104,12 +104,13 @@ pub mod cache;
 pub mod config;
 pub mod effect;
 pub mod flight;
-pub mod messages;
 pub mod network;
 pub mod queues;
+pub mod segment_spatial_state;
 pub mod segment_state;
 pub mod station;
 pub mod transport;
+pub mod transport_cost;
 
 pub use station::{StationInfo, StationSlotInfo};
 
@@ -167,7 +168,6 @@ use factory_types::{SegmentId, Ticks};
 pub use cache::{CachedCapacity, SupplierCache};
 pub use config::{
     DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
-    TransportCostConfig, TransportCostConfigRegistry, TripCost,
 };
 pub use effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
@@ -177,15 +177,13 @@ pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
     ObservedFlightState,
 };
-pub use messages::{
-    CapacityUpdate, DemandExpired, DemandRequest, DispatchFailure, DispatchFailureReason,
-    FlightDirection, FlightDisposition, FlightInfo,
-};
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
-pub use segment_state::{SegmentPortState, SegmentSpatialState};
+pub use segment_spatial_state::SegmentSpatialState;
+pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
 pub use transport::TransportDistance;
+pub use transport_cost::{TransportCostConfig, TransportCostConfigRegistry, TripCost};
 
 /// Network-side expiry for un-schedulable `pending_demands`. After this many
 /// ticks without being matched to a supplier, the network drops the demand

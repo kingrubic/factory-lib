@@ -17,7 +17,7 @@
 //!   order, so the capacity rebroadcast can be reconstructed
 //!   byte-identically (closes the codex round-1 Pickup-collapse issue).
 //! * [`CancelOp`] — the cancel-lane translation target of a
-//!   [`crate::drone::messages::DemandExpired`].
+//!   [`factory_spatial_types::DemandExpired`].
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
 //!   Defined here as part of the seam vocabulary; its producer/consumer
 //!   (relocating the mutation-driven drone-network cleanup) is wired in
@@ -34,7 +34,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::drone::messages::FlightDisposition;
+use factory_spatial_types::FlightDisposition;
 
 /// Opaque-to-core correlation id. Equals `FlightInfo.request_id`: a
 /// flight is created from exactly one `DemandRequest`, so one
@@ -162,7 +162,7 @@ pub struct AppliedPortWithdraw {
 }
 
 /// Cancel-lane op — **self-contained** as of factory-spatial Step 5b
-/// (P-α). A strict superset of [`crate::drone::messages::DemandExpired`]
+/// (P-α). A strict superset of [`factory_spatial_types::DemandExpired`]
 /// (the same six fields) plus the emission-composed [`CancelFlightRef`],
 /// so [`crate::world::Universe::cancel`] no longer reads the render-only
 /// `active_flights` registry: the sweep-segment set (step 3) and the

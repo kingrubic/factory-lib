@@ -13,12 +13,10 @@ use super::super::common::{
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
-use factory_core::drone::messages::{
-    DemandExpired, FlightDirection, FlightDisposition, FlightInfo,
-};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
 use factory_core::world::{SegmentMutationBatch, Universe};
+use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, RequestId, SegmentId, StationId, StationRef,

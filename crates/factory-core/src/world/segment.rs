@@ -1,4 +1,5 @@
-use crate::drone::config::{StationConfig, TransportCostConfigRegistry};
+use crate::drone::config::StationConfig;
+use crate::drone::transport_cost::TransportCostConfigRegistry;
 use crate::drone::{
     AppliedPortWithdraw, SegmentPortState, SegmentSpatialState, StationInfo, StationSlotInfo,
 };
@@ -893,8 +894,29 @@ impl Segment {
     }
 
     /// Returns a mutable reference to the segment-local port state.
-    pub(super) fn port_state_mut(&mut self) -> &mut SegmentPortState {
+    pub fn port_state_mut(&mut self) -> &mut SegmentPortState {
         &mut self.port_state
+    }
+
+    /// Disjoint field-borrow of the port state plus the power buffers,
+    /// segment id, and current tick — the inputs the `segment_state`
+    /// drone free fns take simultaneously. A single accessor performs
+    /// the disjoint borrow core-side so a cross-crate caller can drive
+    /// them without a `&mut self` whole-borrow conflict.
+    pub fn port_power_parts_mut(
+        &mut self,
+    ) -> (
+        &mut SegmentPortState,
+        &mut StationPowerBuffers,
+        SegmentId,
+        Ticks,
+    ) {
+        (
+            &mut self.port_state,
+            &mut self.power_buffers,
+            self.id,
+            self.current_tick,
+        )
     }
 
     // =========================================================================
@@ -1225,7 +1247,7 @@ impl Segment {
     /// Effect lane (== legacy line-3037 point) — drains every
     /// [`crate::drone::EnqueuedEffect`] scheduled at exactly `tick`
     /// from this segment's effect-apply queue, applies each in order
-    /// via `crate::drone::segment_state::apply_core_effect`
+    /// via `crate::drone::segment_spatial_state::apply_core_effect`
     /// (appending one [`AppliedPortWithdraw`] per `PortWithdraw`, in
     /// application order), then reconstructs the per-pickup capacity
     /// rebroadcast from that log via
@@ -1252,7 +1274,7 @@ impl Segment {
         let current_tick = self.current_tick;
         let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
         for ee in &effects {
-            crate::drone::segment_state::apply_core_effect(
+            crate::drone::segment_spatial_state::apply_core_effect(
                 &mut self.port_state,
                 spatial,
                 segment_id,
@@ -1273,7 +1295,7 @@ impl Segment {
         cost_registry: &TransportCostConfigRegistry,
         network_config_ids: &DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
-        crate::drone::segment_state::generate_demand_requests(
+        crate::drone::segment_spatial_state::generate_demand_requests(
             &mut self.port_state,
             spatial,
             self.id,
@@ -1288,7 +1310,7 @@ impl Segment {
     ///
     /// `spatial` — see [`Self::drain_and_process_drone_events_at`].
     pub fn maybe_broadcast_capacity_updates(&mut self, spatial: &mut SegmentSpatialState) {
-        crate::drone::segment_state::maybe_broadcast_capacity_updates(
+        crate::drone::segment_spatial_state::maybe_broadcast_capacity_updates(
             &mut self.port_state,
             spatial,
             self.id,

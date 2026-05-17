@@ -3,9 +3,8 @@
 //! Contains the `Universe` struct that coordinates segments, power networks,
 //! and drone logistics into a coherent simulation tick.
 
-use crate::drone::config::{TransportCostConfig, TransportCostConfigRegistry};
-use crate::drone::messages::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use crate::drone::station::StationSlotOps;
+use crate::drone::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{
     CancelFlightRef, CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect,
     SegmentSpatialState, StationDroneDir, StationInfo, StructuralEvent,
@@ -21,6 +20,7 @@ use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
+use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial_types::{GlobalPosition, WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
@@ -77,7 +77,7 @@ fn core_effect_for_return(
 /// arms — the `port`/`owner` segment equals the segment
 /// [`Universe::enqueue_flight_events`] routes the effect onto, so the
 /// defensive `!= segment` guard in
-/// `crate::drone::segment_state::apply_core_effect` never trips
+/// `crate::drone::segment_spatial_state::apply_core_effect` never trips
 /// for a correctly-routed enqueue (exactly as before).
 fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
     match kind {
@@ -187,7 +187,7 @@ pub struct ActiveFlight {
 /// Renderer-visible lifecycle of a flight in [`ActiveFlight`].
 ///
 /// Mirrors the disposition matrix in
-/// [`crate::drone::messages::FlightDisposition`]:
+/// [`factory_spatial_types::FlightDisposition`]:
 ///
 /// * `Active` — flight in progress per the original `FlightInfo` ticks.
 /// * `ConvertedReturning { new_return_tick }` — owner→destination
@@ -1176,10 +1176,8 @@ impl Universe {
         self.worlds.iter().flat_map(|(_, w)| w.segments.values())
     }
 
-    /// Returns an iterator over (SegmentId, &Arc<Mutex<Segment>>) pairs across all worlds.
-    pub(super) fn all_segments_with_ids(
-        &self,
-    ) -> impl Iterator<Item = (SegmentId, &Arc<Mutex<Segment>>)> {
+    /// Returns an iterator over `(SegmentId, &Arc<Mutex<Segment>>)` pairs across all worlds.
+    pub fn all_segments_with_ids(&self) -> impl Iterator<Item = (SegmentId, &Arc<Mutex<Segment>>)> {
         self.worlds
             .iter()
             .flat_map(|(_, w)| w.segments.iter().map(|(&id, arc)| (id, arc)))
@@ -2399,7 +2397,7 @@ impl Universe {
     /// phase (broadcast filtered to recipients whose `assigned_worlds`
     /// covers either endpoint world of the affected flight).
     ///
-    /// [`DemandExpired`]: crate::drone::messages::DemandExpired
+    /// [`DemandExpired`]: factory_spatial_types::DemandExpired
     pub fn cascade_drone_state_for_removed_world(&mut self, world_id: WorldId) {
         let Some(world) = self.worlds.get(world_id) else {
             return;
@@ -6662,8 +6660,8 @@ mod universe_context_tests {
         // projection round-trip has something to carry. Build the
         // FlightInfo directly (bypassing the scheduler) — this test
         // exercises the wire shape, not the simulation.
-        use crate::drone::messages::{FlightDirection, FlightInfo};
         use factory_spatial_types::GlobalPosition;
+        use factory_spatial_types::{FlightDirection, FlightInfo};
         use factory_types::{
             FlightId, RequestId, StationId, StationRef, StationSlotId, TransportMode,
         };

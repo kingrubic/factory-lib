@@ -6,6 +6,7 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+factory-types = { workspace = true }
 serde = { workspace = true }
 rkyv = { workspace = true }
 

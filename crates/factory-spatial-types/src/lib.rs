@@ -219,3 +219,11 @@ impl WorldGeometry {
         Self { coords }
     }
 }
+
+/// IPC message types for queue-based drone logistics (relocated
+/// **verbatim** out of `factory-core`'s `drone::messages` in the
+/// factory-spatial extraction Step 5c-i-a — leaf-only deps, same
+/// pattern as the Step 4b geometry move; rkyv layout is crate-path-
+/// independent so save/state hashes are unchanged by the relocation).
+pub mod messages;
+pub use messages::*;

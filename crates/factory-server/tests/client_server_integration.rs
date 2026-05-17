@@ -5602,7 +5602,6 @@ mod subscribe_protocol_tests {
 #[cfg(test)]
 mod world_removal_cascade_wire_routing {
     use super::*;
-    use factory_core::drone::messages::{FlightDirection, FlightDisposition};
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::logistics::{Belt, BufferRef, ConnectionBufferArrays, RouterArrays, Storage};
     use factory_core::production::FactoryArrays;
@@ -5613,6 +5612,7 @@ mod world_removal_cascade_wire_routing {
     use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
     use factory_core::world::segment::Segment;
     use factory_protocol::mutation::UniverseOp;
+    use factory_spatial_types::{FlightDirection, FlightDisposition};
     use factory_spatial_types::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,

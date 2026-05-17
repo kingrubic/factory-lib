@@ -12,15 +12,15 @@ use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
 use crate::drone::cache::SupplierCache;
-use crate::drone::config::TransportCostConfig;
 use crate::drone::effect::CancelOp;
 use crate::drone::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
-use crate::drone::messages::{
-    CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
-};
 use crate::drone::transport::TransportDistance;
+use crate::drone::transport_cost::TransportCostConfig;
 use crate::power::node_graph::bump_generation_on_allocate;
 use crate::utils::DenseMap;
+use factory_spatial_types::{
+    CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
+};
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, RequestId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId, TransportMode,

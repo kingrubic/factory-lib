@@ -71,7 +71,7 @@ impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
 /// Invariant: after this call, `generations.len() ==
 /// networks.capacity()` of the backing `DenseMap`.
 #[inline]
-pub(crate) fn bump_generation_on_allocate(generations: &mut Vec<u16>, idx: usize) {
+pub fn bump_generation_on_allocate(generations: &mut Vec<u16>, idx: usize) {
     if idx == generations.len() {
         generations.push(0);
     } else {

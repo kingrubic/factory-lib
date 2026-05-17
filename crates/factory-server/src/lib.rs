@@ -3604,7 +3604,7 @@ struct BucketedDroneOutputs {
     /// world.
     demand_expirations: BTreeMap<WorldId, Vec<factory_core::drone::CancelOp>>,
     /// Phase 1.6 broadcast-per-flight `FlightInfo` payloads.
-    flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>>,
+    flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>>,
 }
 
 /// Pre-buckets [`factory_core::world::NetworkOutputs`] by owning
@@ -3614,8 +3614,7 @@ fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &factory_core::world::NetworkOutputs,
 ) -> BucketedDroneOutputs {
-    let mut flights: BTreeMap<WorldId, Vec<factory_core::drone::messages::FlightInfo>> =
-        BTreeMap::new();
+    let mut flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
         let src_world = universe.world_for_segment(flight.src.segment);
         let dst_world = universe.world_for_segment(flight.dst.segment);
@@ -3685,7 +3684,7 @@ fn filter_drone_outputs_for_client(
     // once. Order across the union of buckets is stable because
     // BTreeMap iterates in WorldId order and we walk
     // `assigned_worlds` in caller-supplied order.
-    let mut flights: Vec<factory_core::drone::messages::FlightInfo> = Vec::new();
+    let mut flights: Vec<factory_spatial_types::FlightInfo> = Vec::new();
     let mut seen_flights: std::collections::BTreeSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
@@ -3709,7 +3708,7 @@ fn filter_drone_outputs_for_client(
     let mut seen_expirations: std::collections::HashSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
-        factory_core::drone::messages::FlightDisposition,
+        factory_spatial_types::FlightDisposition,
     )> = std::collections::HashSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.demand_expirations.get(w) {

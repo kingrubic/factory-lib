@@ -34,7 +34,7 @@
 //! [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
 //! [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
 
-use crate::drone::config::TransportCostConfigRegistry;
+use crate::drone::transport_cost::TransportCostConfigRegistry;
 use crate::drone::{CancelOp, DroneNetwork, SegmentSpatialState};
 use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};

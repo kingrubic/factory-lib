@@ -8,13 +8,13 @@
 //! Post-Phase-1.6E: the legacy per-kind incoming queues (Pickup /
 //! Cargo / Return / Dispatch) are gone — flight events are applied
 //! through [`crate::drone::SegmentPortState`]'s tick-keyed apply
-//! queue populated from [`crate::drone::messages::FlightInfo`]
+//! queue populated from [`factory_spatial_types::FlightInfo`]
 //! broadcasts. Cancellations apply through the universe-level
 //! [`crate::world::Universe::queue_cancel`] queue at the stamped
 //! `apply_at_tick`.
 
 use crate::drone::cache::SupplierCache;
-use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
+use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure};
 use factory_types::{PowerConsumerId, RequestId, SegmentId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -232,7 +232,6 @@ impl DroneQueues {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drone::messages::DispatchFailureReason;
     use factory_spatial_types::*;
     use factory_types::*;
 

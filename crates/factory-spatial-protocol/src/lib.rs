@@ -22,9 +22,9 @@
 //! `pub use factory_core::world::Spatial*` lines re-point to
 //! `factory_spatial::*`; the wire byte-shape is path-independent.
 
-pub use factory_core::drone::messages::{DemandExpired, FlightInfo};
 pub use factory_core::drone::{CancelFlightRef, CancelOp};
 pub use factory_core::world::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
+pub use factory_spatial_types::{DemandExpired, FlightInfo};
 
 use factory_types::Ticks;
 use rkyv::{Archive, Deserialize, Serialize};
@@ -129,8 +129,8 @@ mod tests {
     /// wire shape.
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
-        use factory_core::drone::messages::{FlightDirection, FlightInfo};
         use factory_spatial_types::GlobalPosition;
+        use factory_spatial_types::{FlightDirection, FlightInfo};
         use factory_types::{
             DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
             TransportMode,

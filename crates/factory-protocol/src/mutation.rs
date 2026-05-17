@@ -649,7 +649,7 @@ pub enum UniverseOp {
     /// with [`crate::UnsubscribeReason::WorldRemoved`] per affected
     /// client.
     ///
-    /// [`DemandExpired`]: factory_core::drone::messages::DemandExpired
+    /// [`DemandExpired`]: factory_spatial_types::DemandExpired
     RemoveWorld { world_id: factory_types::WorldId },
 }
 

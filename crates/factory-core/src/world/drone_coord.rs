@@ -4,9 +4,9 @@
 //! including message collection, network processing, and queue synchronization.
 
 use crate::drone::DroneNetwork;
-use crate::drone::config::TransportCostConfigRegistry;
-use crate::drone::messages::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
 use crate::drone::network::CancelBatch;
+use crate::drone::transport_cost::TransportCostConfigRegistry;
+use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
 use factory_types::{DroneNetworkId, Ticks};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
@@ -17,7 +17,7 @@ use super::Universe;
 ///
 /// Pre-extracting these allows the segment phase and drone network phase
 /// to run concurrently without contending on segment access.
-pub(super) struct CollectedPending {
+pub struct CollectedPending {
     pub capacity: Vec<CapacityUpdate>,
     pub demand_requests: Vec<DemandRequest>,
     pub dispatch_failures: Vec<DispatchFailure>,
@@ -71,7 +71,7 @@ impl Universe {
     ///
     /// This pre-drains the pending buffers before the parallel phase,
     /// eliminating contention between segment and network threads.
-    pub(super) fn collect_pending_from_segments(&self) -> CollectedPending {
+    pub fn collect_pending_from_segments(&self) -> CollectedPending {
         let mut collected = CollectedPending {
             capacity: Vec::new(),
             demand_requests: Vec::new(),
@@ -210,7 +210,7 @@ impl Universe {
     /// Borrows `outputs` so the caller can keep ownership for
     /// downstream per-client wire fan-out — every payload field is
     /// `Copy`, so we iterate without consuming.
-    pub(super) fn sync_drone_queues(&mut self, outputs: &NetworkOutputs) {
+    pub fn sync_drone_queues(&mut self, outputs: &NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
         // Per-flight broadcast routing on the server's own

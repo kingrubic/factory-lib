@@ -3,7 +3,7 @@
 //! These messages enable parallel execution of segment processing and drone network routing
 //! by decoupling communication through MPMC queues.
 
-use factory_spatial_types::GlobalPosition;
+use crate::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationRef,
     StationSlotId, Ticks, TransportMode,
@@ -36,7 +36,7 @@ pub enum FlightDirection {
 /// How a [`DemandExpired`] cancellation was resolved on the server.
 ///
 /// This is the **wire-format** disposition — distinct from
-/// [`crate::drone::FlightCleanupDisposition`], which describes how a
+/// `FlightCleanupDisposition`, which describes how a
 /// flight cleanup pass resolved an in-flight drone (subset of variants
 /// here). Phase 1.6 carries the wire-format disposition on
 /// [`DemandExpired`] so per-segment apply-time logic can branch on the
@@ -93,7 +93,7 @@ pub enum FlightDisposition {
 /// the server does not double-emit the legacy narrow kinds to its own
 /// queues.
 ///
-/// Inserted into [`crate::world::Universe::active_flights`] on
+/// Inserted into `Universe::active_flights` on
 /// receipt; auto-cleaned past `return_tick + small_margin` by the
 /// universe's per-tick maintenance pass. Status mutates on
 /// [`DemandExpired`] arrival.
@@ -106,7 +106,7 @@ pub struct FlightInfo {
     /// The demand this flight is fulfilling.
     pub request_id: RequestId,
     /// Network the flight belongs to. Combined with `flight_id` for
-    /// the [`crate::world::Universe::active_flights`] composite key.
+    /// the `Universe::active_flights` composite key.
     pub network_id: DroneNetworkId,
     /// Owner endpoint — the drone lives here when not in flight, and
     /// returns here at `return_tick`.
