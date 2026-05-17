@@ -19,6 +19,7 @@ factory-spatial-types = { workspace = true }
 # in the same dep tree).
 factory-core = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
+factory-spatial-protocol = { workspace = true }
 tracing = { workspace = true }
 # Powers `ConcurrentNetworkedClient` (Mutex<SimSlot> + RwLock<ClientServices>).
 # Mandatory because the wrapper is part of the always-compiled API surface.

@@ -19,10 +19,10 @@ use std::time::Duration;
 use factory_client::concurrent::ConcurrentNetworkedClient;
 use factory_client::factory_types::WorldId;
 use factory_client::{ClientInput, ClientOutput, NetworkedClient};
+use factory_protocol::ScheduledMutationHandle;
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
 };
-use factory_protocol::{DroneSegmentOutputs, ScheduledMutationHandle};
 
 /// Builds a clean `NetworkedClient` in `Running` state with a single
 /// (default) world. Empty universe — ticks advance the counter without
@@ -70,7 +70,6 @@ fn assert_dispatch_matches(input_factory: impl Fn() -> ClientInput) {
 fn process_receive_tick_clean_matches_bare() {
     assert_dispatch_matches(|| ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
@@ -95,7 +94,6 @@ fn process_receive_tick_checksum_match_no_resync() {
     let world = sole_world(&probe);
     let _ = probe.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
@@ -111,14 +109,12 @@ fn process_receive_tick_checksum_match_no_resync() {
 
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
@@ -162,14 +158,12 @@ fn process_receive_tick_checksum_mismatch_emits_resync() {
 
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::clone(&checksums),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: checksums,
@@ -222,14 +216,12 @@ fn process_receive_tick_emits_mutation_applied() {
 
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied.clone()]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
@@ -328,7 +320,6 @@ fn process_receive_tick_releases_services_during_sim_phase() {
     // No deadlock: sim mutex is independent from services lock.
     let outputs = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
@@ -369,7 +360,6 @@ fn process_receive_tick_can_run_concurrently_with_render_reads() {
     for tick in 1..=20 {
         let outputs = wrapped.process(ClientInput::ReceiveTick {
             tick,
-            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: Arc::from(Vec::new()),
@@ -402,14 +392,12 @@ fn process_disconnected_then_tick_is_no_op() {
 
     let bare_out = bare.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),
     });
     let wrapped_out = wrapped.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from(Vec::new()),

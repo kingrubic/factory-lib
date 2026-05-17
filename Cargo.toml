@@ -18,6 +18,7 @@ factory-types = { path = "crates/factory-types" }
 factory-spatial-types = { path = "crates/factory-spatial-types" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }
+factory-spatial-protocol = { path = "crates/factory-spatial-protocol" }
 factory-server = { path = "crates/factory-server" }
 factory-client = { path = "crates/factory-client" }
 factory-host = { path = "crates/factory-host" }

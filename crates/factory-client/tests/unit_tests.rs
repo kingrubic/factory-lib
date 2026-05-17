@@ -33,10 +33,9 @@ use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp,
 };
-use factory_protocol::{
-    CancellationReason, Cancelled, DroneSegmentOutputs, ScheduledMutationHandle,
-};
+use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
+use factory_spatial_protocol::{DroneSegmentOutputs, SpatialTick};
 use factory_types::{
     FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId, WorldId,
 };
@@ -106,9 +105,23 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     let server_world = server.add_world(factory_spatial_types::WorldCoords::new(7, 0, 0));
     server.set_research_cap(factory_types::ResearchTypeId(1), 99);
 
-    let mut ctx = server.universe_context_snapshot();
-    ctx.assigned_worlds = vec![server_world];
+    // factory-spatial Step 5a-ii: `assigned_worlds` moved off
+    // `UniverseContext` onto the sibling `SpatialUniverseContext`.
+    // Build both halves and feed them in the server's emission order
+    // (spatial paired immediately with the core context — the two
+    // appliers touch disjoint fields). Stamping `assigned_worlds` on
+    // the spatial half achieves the identical client-side adoption.
+    let ctx = server.universe_context_snapshot();
+    let mut spatial = server.spatial_universe_context();
+    spatial.assigned_worlds = vec![server_world];
 
+    let sp_outputs = client.process(ClientInput::ReceiveSpatialUniverseContext {
+        spatial: Box::new(spatial),
+    });
+    assert!(
+        sp_outputs.is_empty(),
+        "spatial context apply produces no ClientOutput"
+    );
     let outputs = client.process(ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
     });
@@ -143,7 +156,6 @@ fn receive_tick_produces_ack_and_completed() {
 
     let outputs = networked_client.process(ClientInput::ReceiveTick {
         tick: 0,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -1827,7 +1839,6 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
     // Drive a tick to the cancel_at_tick — the drain fires.
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: cancel_at_tick,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from([]),
@@ -1876,7 +1887,6 @@ fn mutation_cancelled_for_unknown_handle_drops_silently() {
 
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: cancel_at_tick,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from([]),
@@ -1917,7 +1927,6 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
 
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: cancel_at_tick,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from([]),
@@ -2007,7 +2016,6 @@ fn segment_mutations_applied_output_forwarded_from_server() {
 
     let outputs = client.process(ClientInput::ReceiveTick {
         tick: 0,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2422,7 +2430,6 @@ fn pending_constructions_dropped_on_applied_mutation() {
     };
     client.process(ClientInput::ReceiveTick {
         tick: 0,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from(vec![applied]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2510,7 +2517,6 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
     }));
     client.process(ClientInput::ReceiveTick {
         tick: cancel_at_tick,
-        drone_outputs: DroneSegmentOutputs::default(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: Arc::from([]),
@@ -2614,9 +2620,18 @@ fn bundle_replay_dropped_by_tick_cursor() {
 
     // First delivery: tick=2, cursor was 0 → applies. Sample the
     // post-apply state for the after-replay equality check below.
+    // factory-spatial Step 5a-ii: drone outputs ride the paired
+    // `ReceiveSpatialTick` (emitted immediately before the core
+    // `ReceiveTick`); the replay-rejection cursor moved to
+    // `SpatialTick.tick` (same value as `ReceiveTick.tick`).
+    let _ = client.process(ClientInput::ReceiveSpatialTick {
+        spatial: SpatialTick {
+            tick: 2,
+            drone_outputs: bundle(),
+        },
+    });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
-        drone_outputs: bundle(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2625,9 +2640,14 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // Run a few empty ticks past the original to give the apply
     // queue time to drain whatever events were scheduled.
     for tick in 3..6 {
+        let _ = client.process(ClientInput::ReceiveSpatialTick {
+            spatial: SpatialTick {
+                tick,
+                drone_outputs: DroneSegmentOutputs::default(),
+            },
+        });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
-            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
@@ -2645,17 +2665,30 @@ fn bundle_replay_dropped_by_tick_cursor() {
     };
 
     // Replay-equal-tick: cursor is now 5, so tick=2 is < cursor → dropped.
+    // The replay drop is enforced by `apply_drone_outputs` against
+    // `SpatialTick.tick`; the paired core `ReceiveTick` carries no
+    // drone payload.
+    let _ = client.process(ClientInput::ReceiveSpatialTick {
+        spatial: SpatialTick {
+            tick: 2,
+            drone_outputs: bundle(),
+        },
+    });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
-        drone_outputs: bundle(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
     });
     // Replay-older-tick: tick=1 is < cursor → dropped.
+    let _ = client.process(ClientInput::ReceiveSpatialTick {
+        spatial: SpatialTick {
+            tick: 1,
+            drone_outputs: bundle(),
+        },
+    });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 1,
-        drone_outputs: bundle(),
         segment_mutations_applied: Arc::from([]),
         world_mutations_applied: Arc::from([]),
         world_checksums: std::sync::Arc::from([]),
@@ -2663,9 +2696,14 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // Run a couple of empty ticks past the original to give any
     // accidentally-applied bundle time to drain.
     for tick in 6..9 {
+        let _ = client.process(ClientInput::ReceiveSpatialTick {
+            spatial: SpatialTick {
+                tick,
+                drone_outputs: DroneSegmentOutputs::default(),
+            },
+        });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
-            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: Arc::from([]),
             world_mutations_applied: Arc::from([]),
             world_checksums: std::sync::Arc::from([]),
@@ -2704,13 +2742,18 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
 
     // Build a context from a 2-world server universe and ship it
     // through ReceiveUniverseContext so the client has both worlds
-    // locally.
+    // locally. factory-spatial Step 5a-ii: `assigned_worlds` moved
+    // onto the sibling `SpatialUniverseContext`; feed both halves.
     let mut server = Universe::new_sequential();
     let world_a = server.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
     let world_b = server.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
-    let mut ctx = server.universe_context_snapshot();
-    ctx.assigned_worlds = vec![world_a, world_b];
+    let ctx = server.universe_context_snapshot();
+    let mut spatial = server.spatial_universe_context();
+    spatial.assigned_worlds = vec![world_a, world_b];
 
+    let _ = client.process(ClientInput::ReceiveSpatialUniverseContext {
+        spatial: Box::new(spatial),
+    });
     let _ = client.process(ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
     });

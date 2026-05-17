@@ -1,0 +1,167 @@
+//! Spatial-tier network protocol messages for factory-lib
+//! (factory-spatial Step 5a-ii).
+//!
+//! Sibling of `factory-protocol`: both crates re-export `factory-core`
+//! types and add their own wire envelopes; **neither depends on the
+//! other**. `factory-protocol` carries the topology/power/mutation
+//! wire surface; `factory-spatial-protocol` carries the drone/spatial
+//! wire + resync surface that left the core/protocol carriers in
+//! 5a-ii.
+//!
+//! The embedder composes both envelopes side-by-side, paired by `tick`
+//! / `world_id` (the server emits the spatial half **before** its core
+//! counterpart so the client ingests drone outputs before the paired
+//! core tick advances the sim — `docs/claude/drone-subsystem.md` §5a
+//! apply-ordering contract; the spatial layer is never injected into
+//! `core.run()`).
+//!
+//! The `Spatial*` re-exports are inherent-method-bearing `factory-core`
+//! types (same rationale as `factory-protocol`'s `UniverseContext`
+//! re-export: a `factory-core → factory-spatial-protocol` dependency
+//! would cycle). In factory-spatial Step 5c the three
+//! `pub use factory_core::world::Spatial*` lines re-point to
+//! `factory_spatial::*`; the wire byte-shape is path-independent.
+
+pub use factory_core::drone::messages::{DemandExpired, FlightInfo};
+pub use factory_core::world::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
+
+use factory_types::Ticks;
+use rkyv::{Archive, Deserialize, Serialize};
+
+/// Per-tick drone outputs, filtered server-side per client by
+/// `assigned_worlds`. Two broadcast-per-flight kinds, both routed via
+/// the same per-flight broadcast filter (`assigned_worlds` covers
+/// `flight.src.world` or `flight.dst.world`).
+///
+/// Server-local segments source per-segment effects from `flights` via
+/// `Universe::enqueue_flight_events`; clients consume through the same
+/// entry-point in `apply_drone_outputs`. Cancellations apply through
+/// `Universe::queue_demand_expired_apply` at `expired.apply_at_tick`,
+/// stamped by the server at emit time with `T_decide + drone_apply_delay`.
+///
+/// Replay rejection runs at the bundle level via [`SpatialTick::tick`].
+///
+/// Moved verbatim from `factory_protocol::DroneSegmentOutputs` in
+/// factory-spatial Step 5a-ii (the wire/save split); the rkyv byte
+/// shape is unchanged — only the owning crate moved (PROTOCOL 25→26
+/// because `ServerTick` shed [`Self`] into the sibling [`SpatialTick`]
+/// envelope).
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
+pub struct DroneSegmentOutputs {
+    /// One entry per scheduled flight; delivered to every client
+    /// whose `assigned_worlds` covers either `flight.src.world` or
+    /// `flight.dst.world`. Server-local segments source per-segment
+    /// effects from this list via `Universe::enqueue_flight_events`.
+    pub flights: Vec<FlightInfo>,
+    /// Cancellation / conversion / age-out signals. Sourced from the
+    /// scheduler's `expire_old_demands` (AgedOut) and from
+    /// mutation-driven cleanup (`DroneNetwork::cleanup_for_removed_station`
+    /// — OwnerKilledOutbound / OwnerKilledReturning / Converted).
+    /// Broadcast per-flight: each entry reaches clients whose
+    /// `assigned_worlds` covers either endpoint world (resolved from
+    /// the server's `active_flights` registry), with AgedOut entries
+    /// falling back to `demander_segment.world`. Clients dedupe by
+    /// `(network_id, flight_id, disposition)`.
+    pub demand_expirations: Vec<DemandExpired>,
+}
+
+/// Per-tick spatial envelope (factory-spatial Step 5a-ii) — the
+/// drone/spatial half of the per-tick wire, shipped alongside
+/// `factory_protocol::ServerTick` (which shed `drone_outputs` into
+/// this type). The server emits it **before** the paired `ServerTick`
+/// so the client ingests `drone_outputs` (enqueue flight events /
+/// queue demand-expired applies) before the paired core
+/// `ReceiveTick` advances the sim — preserving the pre-5a-ii
+/// "drone outputs applied before `core.run()`" contract.
+#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+pub struct SpatialTick {
+    /// Simulation tick this spatial payload pairs with. Equals the
+    /// paired `ServerTick::tick`. Doubles as the replay-rejection
+    /// cursor for [`Self::drone_outputs`] — the client drops the
+    /// bundle if `tick <= last_drone_apply_tick` (the same single
+    /// cursor that gated `ServerTick.tick` pre-5a-ii; with reliable
+    /// in-order transport and one `SpatialTick` per simulation tick
+    /// this is sufficient replay protection).
+    pub tick: Ticks,
+    /// Per-tick drone outputs filtered to the client's
+    /// `assigned_worlds`. See [`DroneSegmentOutputs`].
+    pub drone_outputs: DroneSegmentOutputs,
+}
+
+/// Current spatial-tier wire protocol version.
+///
+/// Versions the spatial client/server message format defined in this
+/// crate, independent from `factory_protocol::PROTOCOL_VERSION` and
+/// `factory_core::world::SAVE_VERSION`. Effectively a placeholder until
+/// there are downstream consumers that need cross-build compatibility —
+/// bump when such a consumer appears and begin a changelog here.
+///
+/// - `1`: factory-spatial Step 5a-ii — crate created; the `Spatial*`
+///   re-exports + `DroneSegmentOutputs` (moved verbatim from
+///   `factory-protocol`) + `SpatialTick`. Pure regrouping — wire byte
+///   shape of the moved types unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 1;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Wire round-trip for the `DroneSegmentOutputs` bundle (moved
+    /// verbatim from `factory-protocol` in 5a-ii). Validates that the
+    /// FlightInfo payload survives rkyv serialize/deserialize
+    /// byte-for-byte. Catches schema regressions on the post-Phase-1.6E
+    /// wire shape.
+    #[test]
+    fn drone_segment_outputs_rkyv_roundtrip() {
+        use factory_core::drone::messages::{FlightDirection, FlightInfo};
+        use factory_spatial_types::GlobalPosition;
+        use factory_types::{
+            DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+            TransportMode,
+        };
+
+        let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
+        let dst = StationRef::new(SegmentId::new(8, 3), StationId(12));
+        let flight = FlightInfo {
+            flight_id: FlightId(99),
+            request_id: RequestId::new(2, 5, 99),
+            network_id: DroneNetworkId(0),
+            src,
+            dst,
+            direction: FlightDirection::Push,
+            transport_mode: TransportMode::Local,
+            item_type: 42,
+            quantity: 13,
+            src_slot: StationSlotId(0),
+            dst_slot: StationSlotId(1),
+            src_pos: GlobalPosition::at_origin(0, 0),
+            dst_pos: GlobalPosition::at_origin(50, 0),
+            energy_cost: 100,
+            dispatch_tick: 5,
+            dst_arrival_tick: 10,
+            return_tick: 20,
+        };
+        let outputs = DroneSegmentOutputs {
+            flights: vec![flight],
+            demand_expirations: vec![],
+        };
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
+        let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.flights.len(), 1);
+        assert_eq!(rt.demand_expirations.len(), 0);
+        assert_eq!(rt.flights[0], flight);
+    }
+
+    #[test]
+    fn spatial_tick_rkyv_roundtrip() {
+        let st = SpatialTick {
+            tick: 100,
+            drone_outputs: DroneSegmentOutputs::default(),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
+        let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(archived.tick, 100);
+        assert!(archived.drone_outputs.flights.is_empty());
+    }
+}

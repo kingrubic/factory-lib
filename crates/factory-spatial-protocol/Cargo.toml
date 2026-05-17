@@ -1,0 +1,15 @@
+[package]
+name = "factory-spatial-protocol"
+description = "Spatial-tier network protocol messages for factory-lib (drone/spatial wire+resync envelopes) — sibling of factory-protocol; the factory-spatial extraction's wire crate"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+factory-types = { workspace = true }
+factory-spatial-types = { workspace = true }
+factory-core = { workspace = true }
+rkyv = { workspace = true }
+
+[lints]
+workspace = true

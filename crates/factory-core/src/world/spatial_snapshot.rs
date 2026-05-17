@@ -1,0 +1,261 @@
+//! Spatial-tier serialization siblings (factory-spatial Step 5a-ii).
+//!
+//! Step 5a-i relocated `SegmentSpatialState` off core `Segment` and
+//! parked the drone/spatial serialized surface as sibling fields on the
+//! monolithic [`UniverseSnapshot`] /
+//! [`UniverseContext`](super::snapshot::UniverseContext) /
+//! `WorldSnapshotBundle` carriers. Step 5a-ii **regroups** that surface
+//! into dedicated `Spatial*` siblings so the core save/wire carriers are
+//! drone-free and a sibling `factory-spatial-protocol` crate can expose
+//! the spatial half independently (the wire/save split that unblocks the
+//! `factory-spatial` crate move in 5c and α in 5b).
+//!
+//! **Pure regrouping.** Every field keeps its exact type and the
+//! producers/consumers ([`Universe::spatial_snapshot`],
+//! [`Universe::apply_spatial_snapshot`],
+//! [`Universe::spatial_universe_context`],
+//! [`Universe::apply_spatial_universe_context`],
+//! [`Universe::apply_spatial_world_bundle`]) do the **identical**
+//! reads/writes in the **identical order** as the pre-5a-ii monolithic
+//! producers/consumers — only grouped into a second rkyv struct + a
+//! second wire envelope. `pending_demand_expired_applies` stays
+//! `Vec<DemandExpired>` (the `DemandExpired → CancelOp` element-type
+//! change is α / 5b, with its own spatial bump). Simulation behavior is
+//! byte-identical (wake_traj unchanged); the rkyv layout changes
+//! (PROTOCOL 25→26 + SAVE 4→5) so `state_hash` / `state_traj`
+//! re-records.
+//!
+//! [`Universe::spatial_snapshot`]: super::orchestrator::Universe::spatial_snapshot
+//! [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
+//! [`Universe::spatial_universe_context`]: super::orchestrator::Universe::spatial_universe_context
+//! [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
+//! [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
+
+use crate::drone::config::TransportCostConfigRegistry;
+use crate::drone::messages::DemandExpired;
+use crate::drone::{DroneNetwork, SegmentSpatialState};
+use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeMap;
+use std::fmt;
+
+use super::orchestrator::ActiveFlight;
+use super::snapshot::UniverseSnapshot;
+
+/// Save-path spatial sibling of
+/// [`UniverseSnapshot`].
+///
+/// Carries the drone/spatial state that left `UniverseSnapshot` in
+/// 5a-ii. Produced by [`Universe::spatial_snapshot`] and consumed by
+/// [`Universe::apply_spatial_snapshot`]; paired with the
+/// `UniverseSnapshot` in the save blob via `SaveBlob` and in the
+/// combined `Universe::state_hash`.
+///
+/// [`Universe::spatial_snapshot`]: super::orchestrator::Universe::spatial_snapshot
+/// [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct SpatialSnapshot {
+    /// All drone networks with their IDs.
+    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
+
+    /// Per-slot generation sidecar for `DroneNetworkId`. Grows in
+    /// lockstep with `drone_networks` and is consulted only at wire
+    /// ingress via `Universe::validate_drone_network_ref` (#83 Part B).
+    pub drone_network_generations: Vec<u16>,
+
+    /// Transport cost configuration registry.
+    pub transport_cost_registry: TransportCostConfigRegistry,
+
+    /// Phase 1.6 wire-propagation budget for drone-flight events.
+    /// Persisted so multi-client deployments that configured a
+    /// non-default value preserve it across save/load and resync.
+    pub drone_apply_delay: Ticks,
+
+    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// stamped `apply_at_tick`. Persisted because the per-segment
+    /// drone-apply queue (which holds the events these cancellations
+    /// need to drop) IS serialized, and re-emitting the cancellation
+    /// inside the snapshot keeps the lockstep contract — both sides
+    /// drop the queued events at the same tick. Empty whenever the
+    /// snapshot is taken between ticks with no pending cancellations.
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+
+    /// Per-segment scheduler-facing spatial state (`drone_queues` +
+    /// `pending_requests`), relocated off core `Segment` in
+    /// factory-spatial Step 5a-i (Blocker B, B1). Built in the **same
+    /// world-major / ascending-`SegmentId`-within-world order** as
+    /// [`UniverseSnapshot::segments`]
+    /// (`Universe::segment_ids()`), and consumed by
+    /// `Universe::apply_spatial_snapshot` into `Universe.segment_spatial`.
+    pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
+}
+
+/// Resync-wire spatial sibling of
+/// [`UniverseContext`](super::snapshot::UniverseContext).
+///
+/// Shipped alongside `UniverseContext` at welcome (Phase 2B) and on
+/// full resync (Phase 2J). Produced by
+/// [`Universe::spatial_universe_context`] (bare extractor — leaves
+/// [`Self::assigned_worlds`] empty and includes every entry from
+/// `Universe::active_flights` in [`Self::active_flights_projection`];
+/// per-recipient filtering happens at the server boundary) and
+/// consumed by [`Universe::apply_spatial_universe_context`].
+///
+/// [`Self::assigned_worlds`] and [`Self::last_drone_apply_tick`] are
+/// **client-only** concerns: they don't map onto fields of
+/// `Universe`, so [`Universe::apply_spatial_universe_context`] does not
+/// touch them. The caller (the client's
+/// `handle_spatial_universe_context_inner`) reads them off the context
+/// and applies them to its `SimState`.
+///
+/// [`Universe::spatial_universe_context`]: super::orchestrator::Universe::spatial_universe_context
+/// [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
+#[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct SpatialUniverseContext {
+    /// Cursor for the client-side drone-output replay-rejection check
+    /// in `ServerTick::tick`. Stamped at extraction time equal to
+    /// `UniverseContext::current_tick`; the receiving client resets
+    /// its `last_drone_apply_tick` to this value so any older buffered
+    /// `ServerTick` is dropped as a replay. The server-side
+    /// `Universe` does not carry a `last_drone_apply_tick` field —
+    /// this is a wire convenience for the client's SimState.
+    pub last_drone_apply_tick: Ticks,
+
+    /// Drone-network transport-cost registry.
+    pub transport_cost_registry: TransportCostConfigRegistry,
+
+    /// All drone networks, ID-paired and serialized byte-for-byte.
+    /// `network_config_ids` (the cached `DroneNetworkId →
+    /// TransportCostConfigId` map on `Universe`) is *not* carried —
+    /// [`Universe::apply_spatial_universe_context`] derives it from
+    /// [`DroneNetwork::transport_cost_config_id`] the same way
+    /// [`Universe::apply_spatial_snapshot`] does, keeping the cache and
+    /// underlying networks impossible to disagree.
+    ///
+    /// [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
+    /// [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
+    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
+    /// Per-slot generation sidecar for `DroneNetworkId`, paired with
+    /// `drone_networks` (#83 Part B).
+    pub drone_network_generations: Vec<u16>,
+
+    /// Phase 1.6 wire-propagation budget for drone-flight events.
+    /// Re-applied so multi-client deployments that bumped the default
+    /// preserve it across resync.
+    pub drone_apply_delay: Ticks,
+    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
+    /// stamped `apply_at_tick`. Carried in full (no per-world filter)
+    /// — these are universe-scoped, and resync mid-window must
+    /// preserve future-tick entries so the lockstep contract on
+    /// cancellation drop-ticks is maintained.
+    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
+
+    /// Render-only projection of in-flight drones (codex C3). Phase 2B
+    /// filters per-client to flights where `src.world` or `dst.world`
+    /// lies in the recipient's [`Self::assigned_worlds`]; the bare
+    /// extractor populates this with every entry from
+    /// `Universe::active_flights` (the parent registry is otherwise
+    /// never serialized — see its rustdoc).
+    pub active_flights_projection: Vec<ActiveFlight>,
+
+    /// Authoritative subscription set for the recipient client (codex
+    /// C9). The client overwrites its local mirror on apply, closing
+    /// the "subscribe ack arrives during AwaitingResync" race. Filled
+    /// per-recipient by Phase 2B's `build_universe_context_snapshot`;
+    /// left empty by the bare extractor on `Universe`. Moved here with
+    /// [`Self::active_flights_projection`] in 5a-ii because it is the
+    /// per-recipient filter key for the projection.
+    pub assigned_worlds: Vec<WorldId>,
+}
+
+impl fmt::Debug for SpatialUniverseContext {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpatialUniverseContext")
+            .field("last_drone_apply_tick", &self.last_drone_apply_tick)
+            .field("drone_networks", &self.drone_networks.len())
+            .field("assigned_worlds", &self.assigned_worlds.len())
+            .field(
+                "active_flights_projection",
+                &self.active_flights_projection.len(),
+            )
+            .finish()
+    }
+}
+
+/// Per-world resync spatial sibling of `WorldSnapshotBundle`.
+///
+/// Shipped alongside the core `WorldSnapshotBundle` per subscribed
+/// world during full resync (Phase 2J) and subscribe-driven resync
+/// flows. The per-segment spatial half + the per-world active-flight
+/// projection + the per-world `DemandExpired` subset that rode the
+/// monolithic `WorldSnapshotBundle` in 5a-i regroup here in 5a-ii.
+///
+/// Universe-side application uses
+/// [`Universe::apply_spatial_world_bundle`] for the `active_flights`
+/// evict-then-upsert + the `segment_spatial` install; the
+/// [`Self::pending_demand_expired_applies_touching_world`] queue path
+/// stays in the client (it forwards each entry to
+/// `Universe::queue_demand_expired_apply`, exactly as the pre-5a-ii
+/// monolithic-bundle path did).
+///
+/// [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
+#[derive(Archive, RkyvDeserialize, RkyvSerialize, Clone)]
+pub struct SpatialWorldBundle {
+    pub world_id: WorldId,
+    /// Universe tick the bundle was extracted at. Mirrors
+    /// `WorldSnapshotBundle::at_tick` so the deferred-apply (Phase 2O)
+    /// and stale-drop checks on the spatial half match the core half.
+    pub at_tick: Ticks,
+    /// Render-only projection of in-flight drones touching this world
+    /// (`src.world == world_id` or `dst.world == world_id`).
+    pub active_flights_touching_world: Vec<ActiveFlight>,
+    /// Pending `DemandExpired` applies whose effect touches this world
+    /// (demander_segment.world == world_id, OR src.world / dst.world
+    /// == world_id for entries that reference an active flight).
+    pub pending_demand_expired_applies_touching_world: Vec<DemandExpired>,
+    /// Per-segment scheduler-facing spatial state (`drone_queues` +
+    /// `pending_requests`) for every segment routed to this world,
+    /// built in the **same** ascending-`SegmentId` filter/order as
+    /// `WorldSnapshotBundle::segments` (see
+    /// `Universe::segment_spatial_touching_world`).
+    pub segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
+}
+
+impl fmt::Debug for SpatialWorldBundle {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SpatialWorldBundle")
+            .field("world_id", &self.world_id)
+            .field("at_tick", &self.at_tick)
+            .field(
+                "active_flights_touching_world",
+                &self.active_flights_touching_world.len(),
+            )
+            .field(
+                "pending_demand_expired_applies_touching_world",
+                &self.pending_demand_expired_applies_touching_world.len(),
+            )
+            .field(
+                "segment_spatial_touching_world",
+                &self.segment_spatial_touching_world.len(),
+            )
+            .finish()
+    }
+}
+
+/// Versioned save-blob wrapper pairing the core
+/// [`UniverseSnapshot`] with its
+/// spatial sibling [`SpatialSnapshot`] (factory-spatial Step 5a-ii).
+///
+/// `Universe::to_save_bytes` serializes
+/// `SaveBlob { self.snapshot(), self.spatial_snapshot() }`;
+/// `Universe::from_save_bytes` deserializes the blob, calls
+/// `Universe::from_snapshot(blob.universe)`, then
+/// `u.apply_spatial_snapshot(blob.spatial)`. `Universe::state_hash`
+/// hashes the rkyv bytes of this same blob so the parity oracle's
+/// `state_traj` keeps covering the spatial state after it left
+/// `UniverseSnapshot`.
+#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
+pub(crate) struct SaveBlob {
+    pub(crate) universe: UniverseSnapshot,
+    pub(crate) spatial: SpatialSnapshot,
+}

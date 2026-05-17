@@ -146,7 +146,6 @@ impl TestHarness {
                 ServerOutput::SendTick {
                     client,
                     tick,
-                    drone_outputs,
                     segment_mutations_applied,
                     world_mutations_applied: _,
                     world_checksums,
@@ -154,10 +153,21 @@ impl TestHarness {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveTick {
                             tick: *tick,
-                            drone_outputs: drone_outputs.clone(),
                             segment_mutations_applied: segment_mutations_applied.clone(),
                             world_mutations_applied: Arc::from([]),
                             world_checksums: world_checksums.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                // factory-spatial Step 5a-ii: drone outputs ride the
+                // paired `SendSpatialTick` (emitted by the server
+                // immediately before its `SendTick`); deliver it the
+                // same way so drone behavior still reaches the client.
+                ServerOutput::SendSpatialTick { client, spatial } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveSpatialTick {
+                            spatial: spatial.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -198,10 +208,26 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
+                ServerOutput::SendSpatialUniverseContext { client, spatial } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveSpatialUniverseContext {
+                            spatial: spatial.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
                 ServerOutput::SendWorldSnapshot { client, bundle } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveWorldSnapshot {
                             bundle: bundle.clone(),
+                        });
+                        all_client_outputs.push((*handle, co));
+                    }
+                }
+                ServerOutput::SendSpatialWorldSnapshot { client, spatial } => {
+                    if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
+                        let co = c.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                            spatial: spatial.clone(),
                         });
                         all_client_outputs.push((*handle, co));
                     }
@@ -527,9 +553,19 @@ fn join_client_via_snapshot(
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { bundle, .. } => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -613,6 +649,11 @@ fn partial_subscriber_state_hash_matches_on_subscribed_world() {
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
@@ -635,9 +676,19 @@ fn partial_subscriber_state_hash_matches_on_subscribed_world() {
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { bundle, .. } => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -1015,9 +1066,19 @@ fn snapshot_rehydrates_subscribed_world() {
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { bundle, .. } => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -1133,9 +1194,19 @@ fn multiple_segments_snapshot_sync() {
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { bundle, .. } => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { spatial, .. } => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -1282,17 +1353,21 @@ fn dispatch_to_client_no_ack(
             ServerOutput::SendTick {
                 client: c,
                 tick,
-                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
                 world_checksums,
             } if *c == handle => {
                 client.process(ClientInput::ReceiveTick {
                     tick: *tick,
-                    drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),
+                });
+            }
+            // factory-spatial Step 5a-ii: paired drone/spatial sibling.
+            ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialTick {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
@@ -1306,9 +1381,19 @@ fn dispatch_to_client_no_ack(
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -1342,14 +1427,12 @@ fn dispatch_to_client(
             ServerOutput::SendTick {
                 client: c,
                 tick,
-                drone_outputs,
                 segment_mutations_applied,
                 world_mutations_applied: _,
                 world_checksums,
             } if *c == handle => {
                 let client_outputs = client.process(ClientInput::ReceiveTick {
                     tick: *tick,
-                    drone_outputs: drone_outputs.clone(),
                     segment_mutations_applied: segment_mutations_applied.clone(),
                     world_mutations_applied: Arc::from([]),
                     world_checksums: world_checksums.clone(),
@@ -1362,6 +1445,16 @@ fn dispatch_to_client(
                         });
                     }
                 }
+            }
+            // factory-spatial Step 5a-ii: paired drone/spatial sibling.
+            // Emitted by the server immediately before the `SendTick`;
+            // deliver it the same way so drone outputs reach the
+            // client. (`ReceiveSpatialTick` produces no `ClientOutput`,
+            // so no ack-forwarding is needed here.)
+            ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialTick {
+                    spatial: spatial.clone(),
+                });
             }
             ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
                 client.process(ClientInput::ReceiveSegmentMutationScheduled(
@@ -1382,9 +1475,19 @@ fn dispatch_to_client(
                     context: context.clone(),
                 });
             }
+            ServerOutput::SendSpatialUniverseContext { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialUniverseContext {
+                    spatial: spatial.clone(),
+                });
+            }
             ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
                 client.process(ClientInput::ReceiveWorldSnapshot {
                     bundle: bundle.clone(),
+                });
+            }
+            ServerOutput::SendSpatialWorldSnapshot { client: c, spatial } if *c == handle => {
+                client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                    spatial: spatial.clone(),
                 });
             }
             ServerOutput::ResyncComplete {
@@ -5288,9 +5391,16 @@ mod subscribe_protocol_tests {
             initial_tick: 0,
         });
         // Ship a UniverseContext snapshot from the server so the client
-        // mirrors the universe + assigned_worlds.
-        let mut ctx = server.universe().universe_context_snapshot();
-        ctx.assigned_worlds = vec![world_a, world_b];
+        // mirrors the universe + assigned_worlds. factory-spatial Step
+        // 5a-ii: `assigned_worlds` moved onto the sibling
+        // `SpatialUniverseContext`; feed both halves (spatial paired
+        // with the core context — disjoint appliers).
+        let ctx = server.universe().universe_context_snapshot();
+        let mut spatial = server.universe().spatial_universe_context();
+        spatial.assigned_worlds = vec![world_a, world_b];
+        let _ = client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
+            spatial: Box::new(spatial),
+        });
         let _ = client.process(factory_client::ClientInput::ReceiveUniverseContext {
             context: Box::new(ctx),
         });
@@ -5338,10 +5448,17 @@ mod subscribe_protocol_tests {
         let mut saw_world_unsubscribed_remove = false;
         for out in &server_outs {
             match out {
+                // factory-spatial Step 5a-ii: paired drone/spatial
+                // sibling (no drone payload in this test; deliver for
+                // wire-shape fidelity — emitted before `SendTick`).
+                ServerOutput::SendSpatialTick { client: c, spatial } if *c == client_handle => {
+                    let _ = client.process(factory_client::ClientInput::ReceiveSpatialTick {
+                        spatial: spatial.clone(),
+                    });
+                }
                 ServerOutput::SendTick {
                     client: c,
                     tick,
-                    drone_outputs,
                     segment_mutations_applied,
                     world_mutations_applied,
                     world_checksums,
@@ -5349,7 +5466,6 @@ mod subscribe_protocol_tests {
                 } if *c == client_handle => {
                     let _ = client.process(factory_client::ClientInput::ReceiveTick {
                         tick: *tick,
-                        drone_outputs: drone_outputs.clone(),
                         segment_mutations_applied: segment_mutations_applied.clone(),
                         world_mutations_applied: world_mutations_applied.clone(),
                         world_checksums: world_checksums.clone(),
@@ -5432,8 +5548,14 @@ mod subscribe_protocol_tests {
             assigned_worlds: vec![],
             initial_tick: 0,
         });
-        let mut ctx = server.universe().universe_context_snapshot();
-        ctx.assigned_worlds = vec![world_a, world_b];
+        // factory-spatial Step 5a-ii: `assigned_worlds` moved onto the
+        // sibling `SpatialUniverseContext`; feed both halves.
+        let ctx = server.universe().universe_context_snapshot();
+        let mut spatial = server.universe().spatial_universe_context();
+        spatial.assigned_worlds = vec![world_a, world_b];
+        let _ = client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
+            spatial: Box::new(spatial),
+        });
         let _ = client.process(factory_client::ClientInput::ReceiveUniverseContext {
             context: Box::new(ctx),
         });
@@ -5762,22 +5884,21 @@ mod world_removal_cascade_wire_routing {
             .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
             .expect("schedule RemoveWorld(B)");
 
-        // Capture SendTick outputs across as many ticks as needed to
-        // include the post-apply tick — the cleanup signal rides the
-        // ServerTick produced on the apply tick (the buffer drain
-        // happens at end-of-run before fan-out).
+        // Capture SendSpatialTick outputs across as many ticks as
+        // needed to include the post-apply tick — the cleanup signal
+        // rides the spatial sibling of the ServerTick produced on the
+        // apply tick (factory-spatial Step 5a-ii: `drone_outputs`
+        // moved off `ServerTick`/`SendTick` onto `SpatialTick`/
+        // `SendSpatialTick`; the buffer drain still happens at
+        // end-of-run before fan-out).
         let mut found_converted = false;
         for _ in 0..3 {
             let outs = server.force_tick();
             for out in &outs {
-                if let ServerOutput::SendTick {
-                    client,
-                    drone_outputs,
-                    ..
-                } = out
+                if let ServerOutput::SendSpatialTick { client, spatial } = out
                     && *client == client_a_only
                 {
-                    for entry in &drone_outputs.demand_expirations {
+                    for entry in &spatial.drone_outputs.demand_expirations {
                         if entry.flight_id == flight_id && entry.network_id == network_id {
                             assert!(
                                 matches!(entry.disposition, FlightDisposition::Converted { .. }),
@@ -5872,7 +5993,6 @@ mod multi_world_state_hash_tests {
                 ServerOutput::SendTick {
                     client: c,
                     tick,
-                    drone_outputs,
                     segment_mutations_applied,
                     world_mutations_applied,
                     world_checksums,
@@ -5880,10 +6000,17 @@ mod multi_world_state_hash_tests {
                 } if *c == handle => {
                     let _ = client.process(ClientInput::ReceiveTick {
                         tick: *tick,
-                        drone_outputs: drone_outputs.clone(),
                         segment_mutations_applied: segment_mutations_applied.clone(),
                         world_mutations_applied: world_mutations_applied.clone(),
                         world_checksums: world_checksums.clone(),
+                    });
+                }
+                // factory-spatial Step 5a-ii: paired drone/spatial
+                // sibling — deliver it so per-world state-hash
+                // continuity (which folds in drone state) still holds.
+                ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveSpatialTick {
+                        spatial: spatial.clone(),
                     });
                 }
                 ServerOutput::BroadcastSegmentMutationScheduled {
@@ -5914,9 +6041,19 @@ mod multi_world_state_hash_tests {
                         context: context.clone(),
                     });
                 }
+                ServerOutput::SendSpatialUniverseContext { client: c, spatial } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveSpatialUniverseContext {
+                        spatial: spatial.clone(),
+                    });
+                }
                 ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
                     let _ = client.process(ClientInput::ReceiveWorldSnapshot {
                         bundle: bundle.clone(),
+                    });
+                }
+                ServerOutput::SendSpatialWorldSnapshot { client: c, spatial } if *c == handle => {
+                    let _ = client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                        spatial: spatial.clone(),
                     });
                 }
                 ServerOutput::ResyncComplete {

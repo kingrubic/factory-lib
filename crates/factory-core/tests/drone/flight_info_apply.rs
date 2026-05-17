@@ -350,14 +350,21 @@ fn snapshot_preserves_pending_demand_expired_applies() {
     };
     universe.queue_demand_expired_apply(expired);
 
+    // factory-spatial Step 5a-ii: `from_snapshot` produces a
+    // DRONE-FREE universe (empty `pending_demand_expired_applies`).
+    // The queued expiration rides the sibling `SpatialSnapshot`;
+    // capture + re-apply it so the pending cancellation genuinely
+    // survives the round-trip (otherwise this test would pass
+    // trivially on an empty queue).
     let snapshot = universe.snapshot();
-    let rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    let spatial = universe.spatial_snapshot();
+    let mut rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    rehydrated.apply_spatial_snapshot(spatial);
 
     // The pending cancellation must survive — assert by draining at
     // the stamped tick and observing no panic (apply_demand_expired is
     // exercised; idempotency means it can run with no flight in the
     // rehydrated active_flights since that registry is render-only).
-    let mut rehydrated = rehydrated;
     rehydrated.apply_due_demand_expirations(42);
     // Subsequent tick has nothing queued.
     rehydrated.apply_due_demand_expirations(43);
@@ -366,7 +373,9 @@ fn snapshot_preserves_pending_demand_expired_applies() {
 /// Snapshot/resync regression — `drone_apply_delay` is operator-configurable
 /// and previously reverted to the listen-host default (1) on rehydrate.
 /// Multi-client deployments that set it to absorb network latency lost the
-/// config silently across save/load. Now persisted in `UniverseSnapshot`.
+/// config silently across save/load. factory-spatial Step 5a-ii: now
+/// persisted in the sibling `SpatialSnapshot` (it moved off
+/// `UniverseSnapshot` with the rest of the drone/spatial state).
 #[test]
 fn snapshot_preserves_drone_apply_delay() {
     let mut universe = Universe::new_sequential();
@@ -375,7 +384,9 @@ fn snapshot_preserves_drone_apply_delay() {
     assert_eq!(universe.drone_apply_delay(), 7);
 
     let snapshot = universe.snapshot();
-    let rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    let spatial = universe.spatial_snapshot();
+    let mut rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    rehydrated.apply_spatial_snapshot(spatial);
     assert_eq!(rehydrated.drone_apply_delay(), 7);
 }
 

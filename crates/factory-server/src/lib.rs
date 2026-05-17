@@ -63,10 +63,12 @@ use factory_protocol::power_topology::{
 };
 use factory_protocol::resolver::collect_referenced_handles;
 use factory_protocol::{
-    CancelScheduledMutation, CancellationReason, Cancelled, ClientId, DroneSegmentOutputs,
-    SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected,
-    SubscribeRejectionReason, SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle,
-    WorldSubscribed, WorldUnsubscribed,
+    CancelScheduledMutation, CancellationReason, Cancelled, ClientId, SERVER_ORIGIN_PREFIX,
+    ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
+    SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
+};
+use factory_spatial_protocol::{
+    DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -171,17 +173,15 @@ pub enum ServerInput {
 #[derive(Debug, Clone)]
 pub enum ServerOutput {
     /// Send tick data to a client.
+    ///
+    /// factory-spatial Step 5a-ii: the per-tick drone outputs shed into
+    /// the paired [`Self::SendSpatialTick`] envelope, emitted
+    /// **immediately before** this `SendTick` (same `tick`) so the
+    /// client ingests drone outputs before the paired core
+    /// `ReceiveTick` advances the sim.
     SendTick {
         client: ClientHandle,
         tick: Ticks,
-        /// Per-tick segment-targeted drone outputs filtered to segments
-        /// whose owning world is in the recipient's `assigned_worlds`.
-        /// The five Vecs hold
-        /// `(SegmentId, payload)` tuples — see [`DroneSegmentOutputs`]
-        /// for the design doc and `docs/claude/drone-subsystem.md` §5
-        /// for the per-tick wire contract. Replay rejection runs at
-        /// the bundle level via the surrounding [`Self::SendTick::tick`].
-        drone_outputs: DroneSegmentOutputs,
         /// Mutations applied this tick whose owning world is in the
         /// recipient's `assigned_worlds`. `Arc<[_]>` so a per-world
         /// bucket can fan out to every subscriber of that world without
@@ -201,6 +201,20 @@ pub enum ServerOutput {
         /// connected client. Clients compare against their local hash and
         /// issue a [`ServerInput::ClientRequestResync`] on mismatch.
         world_checksums: Arc<[(WorldId, u64)]>,
+    },
+    /// Per-tick spatial (drone) envelope, paired with [`Self::SendTick`]
+    /// (factory-spatial Step 5a-ii). Emitted **immediately before** the
+    /// recipient's `SendTick` for the same `tick` so the client applies
+    /// `spatial.drone_outputs` (enqueue flight events / queue
+    /// demand-expired applies) before the paired core `ReceiveTick`
+    /// advances the sim — preserving the pre-5a-ii "drone outputs
+    /// applied before `core.run()`" ordering. `drone_outputs` is
+    /// filtered to the recipient's `assigned_worlds`; replay rejection
+    /// runs at the bundle level via `SpatialTick::tick` (== the paired
+    /// `SendTick::tick`).
+    SendSpatialTick {
+        client: ClientHandle,
+        spatial: SpatialTick,
     },
     /// Send welcome message to a newly assigned client.
     SendWelcome {
@@ -278,12 +292,29 @@ pub enum ServerOutput {
     /// Phase 2J on, this output is also emitted ahead of per-world
     /// snapshots in the full-resync flow.
     ///
-    /// `context` is boxed because [`UniverseContext`] is large
-    /// (drone networks ship inline) and the enum is matched on the hot
-    /// path.
+    /// `context` is boxed because [`UniverseContext`] and the enum is
+    /// matched on the hot path.
     SendUniverseContext {
         client: ClientHandle,
         context: Box<UniverseContext>,
+    },
+    /// Universe-tier drone/spatial boot/replace payload, paired with
+    /// [`Self::SendUniverseContext`] (factory-spatial Step 5a-ii).
+    /// Emitted **immediately before** the recipient's
+    /// `SendUniverseContext` at welcome and full-resync (uniform
+    /// spatial-then-core emit order). The two appliers touch disjoint
+    /// `Universe` fields so universe state is order-independent;
+    /// spatial-first additionally makes the core
+    /// `handle_universe_context_inner`'s `assigned_worlds` log accurate
+    /// and keeps the rule identical to the bundle pair (where
+    /// spatial-first is load-bearing). The client reads
+    /// `spatial.assigned_worlds` / `spatial.last_drone_apply_tick` off
+    /// this half — the codex-C9 authoritative subscription stamp.
+    /// `spatial` is boxed because `SpatialUniverseContext` is large
+    /// (drone networks ship inline).
+    SendSpatialUniverseContext {
+        client: ClientHandle,
+        spatial: Box<SpatialUniverseContext>,
     },
     /// Phase 2J — per-world snapshot for a single client. Emitted as
     /// part of the resync stream (`SendUniverseContext` first on full
@@ -292,6 +323,25 @@ pub enum ServerOutput {
     SendWorldSnapshot {
         client: ClientHandle,
         bundle: Box<WorldSnapshotBundle>,
+    },
+    /// Per-world drone/spatial resync payload, paired with
+    /// [`Self::SendWorldSnapshot`] (factory-spatial Step 5a-ii).
+    /// Emitted **immediately before** the recipient's
+    /// `SendWorldSnapshot` for the same world (uniform
+    /// spatial-then-core emit order). Spatial-first is **load-bearing**
+    /// here: the client stashes this `SpatialWorldBundle` (keyed by
+    /// `world_id`) on `ReceiveSpatialWorldSnapshot`, and the paired
+    /// `ReceiveWorldSnapshot` (the very next world bundle) is the
+    /// *trigger* that pops it and runs the defer-or-apply on the pair.
+    /// (The client's *apply* order is still core-then-spatial inside
+    /// `apply_world_snapshot_bundle_immediate_inner` —
+    /// `apply_spatial_world_bundle` consumes the `existing_segments`
+    /// the core `apply_world_snapshot` returns — but that is internal
+    /// to the paired apply, independent of wire arrival order.)
+    /// `spatial` is boxed to match `SendWorldSnapshot`.
+    SendSpatialWorldSnapshot {
+        client: ClientHandle,
+        spatial: Box<SpatialWorldBundle>,
     },
     /// Phase 2J — resync stream terminator. Drives the client's drain
     /// of buffered inputs and resets `sim_state.assigned_worlds`
@@ -1818,8 +1868,34 @@ impl<'a> ServerView<'a> {
 /// Phase 2B per-client wrapper around
 /// [`Universe::universe_context_snapshot`].
 ///
-/// Walks the bare extractor to fill universe-tier state, then stamps two
-/// per-recipient fields:
+/// The core context carries no per-recipient data (factory-spatial Step
+/// 5a-ii moved `assigned_worlds` + `active_flights_projection` onto the
+/// sibling [`SpatialUniverseContext`] —
+/// [`build_spatial_universe_context_snapshot`] does the per-client
+/// stamping). This wrapper just gates on client existence and returns
+/// the bare extractor.
+///
+/// Returns `None` when the client is unknown (no entry in
+/// `ServerSubsystem::clients`); this is the same defensive policy as
+/// the existing pending-mutation builders (and keeps the core/spatial
+/// pair consistently `None` for an unknown client).
+pub fn build_universe_context_snapshot(
+    universe: &Universe,
+    server: &ServerSubsystem,
+    client: ClientHandle,
+) -> Option<UniverseContext> {
+    server.clients.get(&client)?;
+    Some(universe.universe_context_snapshot())
+}
+
+/// Phase 2B per-client wrapper around
+/// [`Universe::spatial_universe_context`] (factory-spatial Step 5a-ii)
+/// — the drone/spatial sibling of [`build_universe_context_snapshot`],
+/// shipped alongside it.
+///
+/// Walks the bare extractor, then stamps the two per-recipient fields
+/// (relocated here from the pre-5a-ii `build_universe_context_snapshot`,
+/// verbatim):
 ///
 /// - `assigned_worlds` is filled from the client's server-side
 ///   subscription set (private `ClientState::assigned_worlds`) so the
@@ -1831,14 +1907,13 @@ impl<'a> ServerView<'a> {
 ///   endpoint — clients never get unrestricted flight visibility (codex
 ///   C3 / `docs/claude/drone-subsystem.md` §7).
 ///
-/// Returns `None` when the client is unknown (no entry in
-/// `ServerSubsystem::clients`); this is the same defensive policy as
-/// the existing pending-mutation builders.
-pub fn build_universe_context_snapshot(
+/// Returns `None` when the client is unknown — same defensive policy as
+/// [`build_universe_context_snapshot`] (the pair stays consistent).
+pub fn build_spatial_universe_context_snapshot(
     universe: &Universe,
     server: &ServerSubsystem,
     client: ClientHandle,
-) -> Option<UniverseContext> {
+) -> Option<SpatialUniverseContext> {
     let state = server.clients.get(&client)?;
     // `state.assigned_worlds` is kept sorted on insert (see
     // `handle_client_subscribe_world_impl`), so `binary_search` is
@@ -1846,22 +1921,15 @@ pub fn build_universe_context_snapshot(
     let assigned_sorted = &state.assigned_worlds;
     let is_assigned = |w: WorldId| assigned_sorted.binary_search(&w).is_ok();
 
-    let mut ctx = universe.universe_context_snapshot();
+    let mut spatial = universe.spatial_universe_context();
     // The bare extractor populates `active_flights_projection` with
     // every entry in the registry — for per-recipient builds we
     // immediately overwrite with the filtered subset, so drop the
     // full clone before doing the per-client work. The full clone
     // would otherwise allocate O(M) per recipient × N recipients.
-    ctx.active_flights_projection.clear();
-    ctx.assigned_worlds = state.assigned_worlds.clone();
-    // Note: `ctx.worlds` carries metadata for *every* world in the
-    // universe, not just the recipient's assigned set. Subscribe-
-    // driven resync does not re-ship `SendUniverseContext` (§6.5),
-    // so a single welcome-time ship is the only authoritative
-    // source for the topology. Per-world `WorldSnapshotBundle`s
-    // carry the full per-world data on subscribe; unsubscribed
-    // worlds remain skeletal entries (coords only) on the client.
-    ctx.active_flights_projection = universe
+    spatial.active_flights_projection.clear();
+    spatial.assigned_worlds = state.assigned_worlds.clone();
+    spatial.active_flights_projection = universe
         .active_flights()
         .filter(|af| {
             let src_w = universe.world_for_segment(af.flight.src.segment);
@@ -1870,7 +1938,7 @@ pub fn build_universe_context_snapshot(
         })
         .cloned()
         .collect::<Vec<ActiveFlight>>();
-    Some(ctx)
+    Some(spatial)
 }
 
 /// Phase 2I — extracts a [`WorldSnapshotBundle`] for `world_id` from
@@ -1942,6 +2010,37 @@ pub fn build_world_snapshot_bundle(
         })
         .collect();
 
+    Some(WorldSnapshotBundle {
+        world_id,
+        world: world_snapshot,
+        segments,
+        at_tick: universe.current_tick(),
+        pending_segment_mutations,
+        pending_world_mutations,
+        handle_id_mappings,
+    })
+}
+
+/// Phase 2I drone/spatial sibling of [`build_world_snapshot_bundle`]
+/// (factory-spatial Step 5a-ii) — builds the per-world
+/// [`SpatialWorldBundle`] shipped alongside the core bundle. The reads
+/// are **identical** to the pre-5a-ii monolithic
+/// `build_world_snapshot_bundle` spatial reads (the
+/// `active_flights_touching_world` filter, the universe-wide
+/// `pending_demand_expired_applies_touching_world` subset, and
+/// `Universe::segment_spatial_touching_world` — same
+/// ascending-`SegmentId` filter/order as the core bundle's
+/// `segments`), only split into this sibling.
+///
+/// Returns `None` when `world_id` is unknown to the universe — same
+/// defensive policy as [`build_world_snapshot_bundle`] so the
+/// core/spatial pair stays consistently `None` for an unknown world.
+pub fn build_spatial_world_bundle(
+    universe: &Universe,
+    world_id: WorldId,
+) -> Option<SpatialWorldBundle> {
+    universe.world(world_id)?;
+
     let active_flights_touching_world: Vec<ActiveFlight> = universe
         .active_flights()
         .filter(|af| {
@@ -1951,7 +2050,7 @@ pub fn build_world_snapshot_bundle(
         .cloned()
         .collect();
 
-    // Phase 2 fix: subscribe-driven resync skips `UniverseContext`
+    // Phase 2 fix: subscribe-driven resync skips `SpatialUniverseContext`
     // (which carries the universe-wide `pending_demand_expired_applies`).
     // Ship the per-world subset on the bundle so the newly-subscribed
     // world applies cancellations on the same tick the server does.
@@ -1961,19 +2060,14 @@ pub fn build_world_snapshot_bundle(
     // Per-segment scheduler-facing spatial state for this world,
     // relocated off `Segment` in factory-spatial Step 5a-i (Blocker
     // B). `Universe::segment_spatial_touching_world` scans
-    // `segment_to_world` with the *identical* filter/order as the
-    // `segments` builder above, so the two bundle Vecs are
+    // `segment_to_world` with the *identical* filter/order as the core
+    // bundle's `segments` builder, so the two bundle Vecs are
     // consistently ordered (ascending `SegmentId`).
     let segment_spatial_touching_world = universe.segment_spatial_touching_world(world_id);
 
-    Some(WorldSnapshotBundle {
+    Some(SpatialWorldBundle {
         world_id,
-        world: world_snapshot,
-        segments,
         at_tick: universe.current_tick(),
-        pending_segment_mutations,
-        pending_world_mutations,
-        handle_id_mappings,
         active_flights_touching_world,
         pending_demand_expired_applies_touching_world,
         segment_spatial_touching_world,
@@ -2028,11 +2122,26 @@ fn handle_client_connected_impl(
     // pass is what populates `sim_state.assigned_worlds` on the client.
     let context = build_universe_context_snapshot(universe, server, client)
         .expect("client was just inserted above");
+    // factory-spatial Step 5a-ii: ship the drone/spatial sibling
+    // **immediately before** the core context (uniform spatial-then-core
+    // emit order — see the `ServerOutput::SendSpatial*` rustdoc). The
+    // two appliers touch disjoint `Universe` fields so state is
+    // order-independent, but spatial-first makes the core
+    // `handle_universe_context_inner`'s `assigned_worlds` log line
+    // accurate and keeps the rule identical to the bundle pair (where
+    // spatial-first is load-bearing — the client stashes the spatial
+    // half and the core `ReceiveWorldSnapshot` is the trigger).
+    let spatial_context = build_spatial_universe_context_snapshot(universe, server, client)
+        .expect("client was just inserted above");
     let mut outputs = vec![
         ServerOutput::SendWelcome {
             client,
             assigned_worlds: Vec::new(),
             initial_tick: current,
+        },
+        ServerOutput::SendSpatialUniverseContext {
+            client,
+            spatial: Box::new(spatial_context),
         },
         ServerOutput::SendUniverseContext {
             client,
@@ -2321,6 +2430,16 @@ fn handle_client_request_resync_impl(
     if is_full_resync {
         let context = build_universe_context_snapshot(universe, server, client)
             .expect("client liveness rechecked above");
+        // factory-spatial Step 5a-ii: drone/spatial sibling **before**
+        // the core context (uniform spatial-then-core emit order — see
+        // the `handle_client_connected_impl` welcome rationale and the
+        // `ServerOutput::SendSpatial*` rustdoc).
+        let spatial_context = build_spatial_universe_context_snapshot(universe, server, client)
+            .expect("client liveness rechecked above");
+        outputs.push(ServerOutput::SendSpatialUniverseContext {
+            client,
+            spatial: Box::new(spatial_context),
+        });
         outputs.push(ServerOutput::SendUniverseContext {
             client,
             context: Box::new(context),
@@ -2343,7 +2462,19 @@ fn handle_client_request_resync_impl(
         }
     }
 
-    // 2. One per-world bundle for each world in the resync set.
+    // 2. One per-world bundle for each world in the resync set, each
+    //    immediately **preceded** by its drone/spatial sibling
+    //    (factory-spatial Step 5a-ii — uniform spatial-then-core emit
+    //    order). Spatial-first is load-bearing here: the client stashes
+    //    the `SpatialWorldBundle` (keyed by `world_id`) on
+    //    `ReceiveSpatialWorldSnapshot`, and the paired
+    //    `ReceiveWorldSnapshot` (the very next world bundle) is the
+    //    *trigger* that pops it and runs the defer-or-apply on the
+    //    pair. (The client's *apply* order is still core-then-spatial
+    //    inside `apply_world_snapshot_bundle_immediate_inner` —
+    //    `apply_spatial_world_bundle` consumes the `existing_segments`
+    //    `apply_world_snapshot` returns — but that is internal to the
+    //    paired apply, independent of wire arrival order.)
     for world_id in &worlds_to_ship {
         let Some(bundle) = build_world_snapshot_bundle(universe, server, *world_id) else {
             warn!(
@@ -2353,6 +2484,14 @@ fn handle_client_request_resync_impl(
             );
             continue;
         };
+        let spatial = build_spatial_world_bundle(universe, *world_id).expect(
+            "build_world_snapshot_bundle succeeded above ⇒ world exists ⇒ \
+             build_spatial_world_bundle (same world-existence guard) too",
+        );
+        outputs.push(ServerOutput::SendSpatialWorldSnapshot {
+            client,
+            spatial: Box::new(spatial),
+        });
         outputs.push(ServerOutput::SendWorldSnapshot {
             client,
             bundle: Box::new(bundle),
@@ -3093,10 +3232,24 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         let world_mutations_for_client: Arc<[AppliedWorldMutation]> =
             arc_for_assigned_worlds(&world_buckets, &state.assigned_worlds);
 
+        // factory-spatial Step 5a-ii: emit the spatial (drone) envelope
+        // **before** the paired `SendTick` (same `tick`) so the client
+        // ingests `drone_outputs` (enqueue flight events / queue
+        // demand-expired applies) before the paired core `ReceiveTick`
+        // advances the sim — preserving the pre-5a-ii "drone outputs
+        // applied before `core.run()`" ordering. The replay-rejection
+        // cursor keys off `SpatialTick.tick` (== `current`, the same
+        // value `ServerTick.tick` carried pre-split).
+        outputs.push(ServerOutput::SendSpatialTick {
+            client,
+            spatial: SpatialTick {
+                tick: current,
+                drone_outputs,
+            },
+        });
         outputs.push(ServerOutput::SendTick {
             client,
             tick: current,
-            drone_outputs,
             segment_mutations_applied: segment_mutations_for_client,
             world_mutations_applied: world_mutations_for_client,
             world_checksums,
@@ -3772,8 +3925,11 @@ mod tests {
             &[factory_types::WorldId(0)],
         );
 
-        // Expect exactly: SendWelcome + SendUniverseContext + SendWorldSubscribed.
-        assert_eq!(outputs.len(), 3);
+        // Expect exactly: SendWelcome + SendSpatialUniverseContext +
+        // SendUniverseContext (factory-spatial Step 5a-ii: uniform
+        // spatial-then-core emit — the spatial sibling is emitted
+        // immediately *before* the core context) + SendWorldSubscribed.
+        assert_eq!(outputs.len(), 4);
         match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,
@@ -3790,17 +3946,26 @@ mod tests {
             }
             other => panic!("Expected SendWelcome, got {:?}", other),
         }
+        // factory-spatial Step 5a-ii: uniform spatial-then-core emit —
+        // SendSpatialUniverseContext precedes SendUniverseContext.
         match &outputs[1] {
-            ServerOutput::SendUniverseContext { client, context } => {
+            ServerOutput::SendSpatialUniverseContext { client, spatial } => {
                 assert_eq!(*client, ClientHandle(1));
                 // assigned_worlds is empty at welcome (subscribe hasn't
-                // landed yet).
-                assert!(context.assigned_worlds.is_empty());
+                // landed yet). factory-spatial Step 5a-ii: this field
+                // moved from `UniverseContext` to the spatial sibling.
+                assert!(spatial.assigned_worlds.is_empty());
+            }
+            other => panic!("Expected SendSpatialUniverseContext, got {:?}", other),
+        }
+        match &outputs[2] {
+            ServerOutput::SendUniverseContext { client, context } => {
+                assert_eq!(*client, ClientHandle(1));
                 assert_eq!(context.current_tick, 0);
             }
             other => panic!("Expected SendUniverseContext, got {:?}", other),
         }
-        match &outputs[2] {
+        match &outputs[3] {
             ServerOutput::SendWorldSubscribed { client, ack } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert_eq!(ack.world_id, factory_types::WorldId(0));
@@ -3881,7 +4046,11 @@ mod tests {
             client: ClientHandle(1),
         });
 
-        assert_eq!(outputs.len(), 2, "welcome + universe context");
+        assert_eq!(
+            outputs.len(),
+            3,
+            "welcome + universe context + spatial universe context"
+        );
         let welcome = match &outputs[0] {
             ServerOutput::SendWelcome {
                 client,
@@ -3899,7 +4068,19 @@ mod tests {
         };
         let _ = welcome;
 
-        let context = match &outputs[1] {
+        // factory-spatial Step 5a-ii: uniform spatial-then-core emit —
+        // SendSpatialUniverseContext precedes SendUniverseContext.
+        // drone networks / active-flights projection moved onto the
+        // spatial sibling; apply both halves so the drone/flight
+        // assertions below still exercise delivery.
+        let spatial_context = match &outputs[1] {
+            ServerOutput::SendSpatialUniverseContext { client, spatial } => {
+                assert_eq!(*client, ClientHandle(1));
+                (**spatial).clone()
+            }
+            other => panic!("Expected SendSpatialUniverseContext, got {:?}", other),
+        };
+        let context = match &outputs[2] {
             ServerOutput::SendUniverseContext { client, context } => {
                 assert_eq!(*client, ClientHandle(1));
                 (**context).clone()
@@ -3911,6 +4092,7 @@ mod tests {
         // fields landed.
         let mut client_universe = Universe::new_client();
         client_universe.apply_universe_context(context);
+        client_universe.apply_spatial_universe_context(spatial_context);
         assert_eq!(
             client_universe.research_cap(factory_types::ResearchTypeId(3)),
             Some(5_555)
@@ -3944,20 +4126,27 @@ mod tests {
         let outputs = subsystem.process(ServerInput::ClientConnected {
             client: ClientHandle(1),
         });
-        let context = outputs
+        // factory-spatial Step 5a-ii: `active_flights_projection` and
+        // `assigned_worlds` moved off `UniverseContext` onto the
+        // spatial sibling (the per-client filter now lives in
+        // `build_spatial_universe_context_snapshot`); read them off
+        // the `SendSpatialUniverseContext` half.
+        let spatial = outputs
             .iter()
             .find_map(|o| match o {
-                ServerOutput::SendUniverseContext { context, .. } => Some((**context).clone()),
+                ServerOutput::SendSpatialUniverseContext { spatial, .. } => {
+                    Some((**spatial).clone())
+                }
                 _ => None,
             })
-            .expect("welcome should emit SendUniverseContext");
+            .expect("welcome should emit SendSpatialUniverseContext");
 
         assert!(
-            context.active_flights_projection.is_empty(),
+            spatial.active_flights_projection.is_empty(),
             "client without subscriptions sees no flights"
         );
         assert!(
-            context.assigned_worlds.is_empty(),
+            spatial.assigned_worlds.is_empty(),
             "fresh welcome carries the empty subscription set"
         );
     }
@@ -4543,7 +4732,11 @@ mod tests {
 
         let outputs = subsystem.try_tick();
 
-        assert_eq!(outputs.len(), 3);
+        // factory-spatial Step 5a-ii: each client now also gets a
+        // paired `SendSpatialTick` (emitted immediately before its
+        // `SendTick`). 2 clients × (SendSpatialTick + SendTick) + 1
+        // TickCompleted = 5.
+        assert_eq!(outputs.len(), 5);
         assert!(
             outputs
                 .iter()
@@ -4555,6 +4748,14 @@ mod tests {
                 .filter(|o| matches!(o, ServerOutput::SendTick { .. }))
                 .count(),
             2
+        );
+        assert_eq!(
+            outputs
+                .iter()
+                .filter(|o| matches!(o, ServerOutput::SendSpatialTick { .. }))
+                .count(),
+            2,
+            "each client gets the paired SendSpatialTick"
         );
     }
 
@@ -5007,10 +5208,14 @@ mod tests {
         let server_universe = subsystem.universe();
         let world_id = factory_types::WorldId(0);
 
-        // Extract context + per-world bundle.
+        // Extract context + per-world bundle. factory-spatial Step
+        // 5a-ii: the drone/spatial half is a sibling
+        // `SpatialWorldBundle` built by `build_spatial_world_bundle`.
         let ctx = server_universe.universe_context_snapshot();
         let bundle = build_world_snapshot_bundle(server_universe, subsystem.sidecar(), world_id)
             .expect("world 0 exists");
+        let spatial_bundle =
+            build_spatial_world_bundle(server_universe, world_id).expect("world 0 exists");
         assert_eq!(bundle.world_id, world_id);
         assert_eq!(
             bundle.segments.len(),
@@ -5022,18 +5227,20 @@ mod tests {
             "bundle must include the seeded segment"
         );
 
-        // Apply to a fresh client universe.
+        // Apply to a fresh client universe. Core snapshot first
+        // (returns the replaced `existing_segments`), then the spatial
+        // bundle (consumes that list to drop stale scheduler entries).
         let mut client_universe = Universe::new_client();
         client_universe.apply_universe_context(ctx);
-        client_universe
-            .apply_world_snapshot(
-                world_id,
-                bundle.world.clone(),
-                bundle.segments.clone(),
-                bundle.active_flights_touching_world.clone(),
-                bundle.segment_spatial_touching_world.clone(),
-            )
+        let existing = client_universe
+            .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
+        client_universe.apply_spatial_world_bundle(
+            world_id,
+            &existing,
+            spatial_bundle.active_flights_touching_world.clone(),
+            spatial_bundle.segment_spatial_touching_world.clone(),
+        );
 
         // Per-world state hashes match — the lockstep oracle for
         // per-world bundles.
@@ -5055,6 +5262,8 @@ mod tests {
         let bundle =
             build_world_snapshot_bundle(subsystem.universe(), subsystem.sidecar(), world_id)
                 .unwrap();
+        // factory-spatial Step 5a-ii: paired spatial half.
+        let spatial_bundle = build_spatial_world_bundle(subsystem.universe(), world_id).unwrap();
         let ctx = subsystem.universe().universe_context_snapshot();
 
         // Pre-populate a *different* world layout on the client side:
@@ -5067,27 +5276,27 @@ mod tests {
         // segments. So pre-populate by installing a synthetic segment
         // pair. Easier: apply the bundle, then verify the world has
         // exactly the bundle's segments (replacing whatever was there).
-        client_universe
-            .apply_world_snapshot(
-                world_id,
-                bundle.world.clone(),
-                bundle.segments.clone(),
-                bundle.active_flights_touching_world.clone(),
-                bundle.segment_spatial_touching_world.clone(),
-            )
+        let existing = client_universe
+            .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
+        client_universe.apply_spatial_world_bundle(
+            world_id,
+            &existing,
+            spatial_bundle.active_flights_touching_world.clone(),
+            spatial_bundle.segment_spatial_touching_world.clone(),
+        );
 
         // Re-apply the *same* bundle: still REPLACE — segments end up
         // identical, no duplication.
-        client_universe
-            .apply_world_snapshot(
-                world_id,
-                bundle.world.clone(),
-                bundle.segments.clone(),
-                bundle.active_flights_touching_world.clone(),
-                bundle.segment_spatial_touching_world.clone(),
-            )
+        let existing = client_universe
+            .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
+        client_universe.apply_spatial_world_bundle(
+            world_id,
+            &existing,
+            spatial_bundle.active_flights_touching_world.clone(),
+            spatial_bundle.segment_spatial_touching_world.clone(),
+        );
         assert_eq!(
             client_universe.world_state_hash(world_id),
             subsystem.universe().world_state_hash(world_id),

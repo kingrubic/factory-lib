@@ -73,7 +73,6 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
     current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
 }
 
-use factory_core::drone::messages::{DemandExpired, FlightInfo};
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use mutation::{AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled};
@@ -120,12 +119,14 @@ pub enum ResyncKind {
 ///
 /// **Universe-side application** uses
 /// [`factory_core::world::Universe::apply_world_snapshot`] with the
-/// `world_id`, `world`, `segments`, and `active_flights_touching_world`
-/// fields. **SimState-side application** consumes the
-/// `pending_segment_mutations`, `pending_world_mutations`, and
-/// `handle_id_mappings` fields — those decompose into the client's
-/// `ClientRequestBookkeeping`. The Phase-2J wire-receive path performs
-/// both steps in `handle_world_snapshot_inner`.
+/// `world_id`, `world`, and `segments` fields. **SimState-side
+/// application** consumes the `pending_segment_mutations`,
+/// `pending_world_mutations`, and `handle_id_mappings` fields — those
+/// decompose into the client's `ClientRequestBookkeeping`. The
+/// per-world drone/spatial half ships alongside this bundle as a
+/// `factory_spatial_protocol::SpatialWorldBundle` (factory-spatial
+/// Step 5a-ii); the Phase-2J wire-receive path applies both in
+/// `handle_world_snapshot_inner`.
 ///
 /// **REPLACE semantics on apply**: every previously-installed segment
 /// for the bundle's `world_id` is dropped, the power half is
@@ -152,36 +153,16 @@ pub struct WorldSnapshotBundle {
     /// Client restores these into its local `handle_mappings` mirror
     /// so the resolver can resolve those refs at apply time.
     pub handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-    /// Render-only projection of in-flight drones touching this
-    /// world (`src.world == world_id` or `dst.world == world_id`).
-    /// Subscribe-driven resync populates `Universe::active_flights`
-    /// from this; full-resync paths use the universe-wide
-    /// `UniverseContext.active_flights_projection` instead.
-    pub active_flights_touching_world: Vec<factory_core::world::ActiveFlight>,
-    /// Pending `DemandExpired` applies whose effect touches this
-    /// world (demander_segment.world == world_id, OR src.world /
-    /// dst.world == world_id for entries that reference an active
-    /// flight). Subscribe-driven resync needs these so the newly-
-    /// subscribed world's segments apply cancellations on the same
-    /// tick the server does — without them, segment state would
-    /// diverge for flights cancelled before the subscribe but
-    /// applying after. Full-resync paths carry the universe-wide
-    /// map on `UniverseContext.pending_demand_expired_applies`; the
-    /// per-world subset here is the parallel for subscribe-driven.
-    pub pending_demand_expired_applies_touching_world:
-        Vec<factory_core::drone::messages::DemandExpired>,
-    /// Per-segment scheduler-facing spatial state (`drone_queues` +
-    /// `pending_requests`) for every segment routed to this world.
-    /// Pre-B1 this rode embedded in each `Segment` of
-    /// [`Self::segments`]; factory-spatial Step 5a-i (Blocker B)
-    /// relocated `SegmentSpatialState` off core `Segment` into
-    /// `Universe.segment_spatial`, so the per-world resync now carries
-    /// it on this sibling — built in the **same**
-    /// ascending-`SegmentId` filter/order as [`Self::segments`] (see
-    /// `Universe::segment_spatial_touching_world`). Consumed by
-    /// `Universe::apply_world_snapshot`; value- and order-identical to
-    /// the pre-B1 embedded bytes (PROTOCOL 24→25).
-    pub segment_spatial_touching_world: Vec<(SegmentId, factory_core::drone::SegmentSpatialState)>,
+    // factory-spatial Step 5a-ii: the per-world drone/spatial resync
+    // surface (`active_flights_touching_world`,
+    // `pending_demand_expired_applies_touching_world`, and the 5a-i
+    // `segment_spatial_touching_world` sibling) regrouped out of this
+    // monolithic bundle into the sibling
+    // `factory_spatial_protocol::SpatialWorldBundle`, shipped alongside
+    // this `WorldSnapshotBundle` per subscribed world. Pure regrouping
+    // — same field types/values/order, only grouped into a second
+    // rkyv struct + a second wire envelope (PROTOCOL 25→26);
+    // simulation behavior byte-identical (wake_traj unchanged).
 }
 
 impl std::fmt::Debug for WorldSnapshotBundle {
@@ -202,10 +183,6 @@ impl std::fmt::Debug for WorldSnapshotBundle {
                 &self.pending_world_mutations.len(),
             )
             .field("handle_id_mappings", &self.handle_id_mappings.len())
-            .field(
-                "active_flights_touching_world",
-                &self.active_flights_touching_world.len(),
-            )
             .finish()
     }
 }
@@ -247,30 +224,24 @@ pub enum AppliedMappings {
 /// Per-tick synchronization message from server to client.
 ///
 /// Contains data the client cannot compute locally:
-/// - Per-tick drone outputs (broadcast-per-flight `FlightInfo` +
-///   broadcast-per-flight `DemandExpired`) — the server-authoritative
-///   drone subsystem's wire payload (`docs/claude/drone-subsystem.md`
-///   §"Phase 1.6 (Path B)").
 /// - Mutations scheduled and applied this tick.
 /// - Periodic universe-state checksum for desync detection.
+///
+/// The per-tick drone outputs (broadcast-per-flight `FlightInfo` +
+/// `DemandExpired`) shed into the sibling
+/// `factory_spatial_protocol::SpatialTick` envelope in factory-spatial
+/// Step 5a-ii (the wire/save split); the embedder ships it alongside
+/// this `ServerTick`, paired by `tick`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
-    /// Current simulation tick. Doubles as the replay-rejection cursor
-    /// for [`Self::drone_outputs`] — the client drops the bundle if
-    /// `tick <= last_drone_apply_tick`. With reliable in-order transport
+    /// Current simulation tick. Equals the paired
+    /// `factory_spatial_protocol::SpatialTick::tick`, which carries the
+    /// drone-output replay-rejection cursor (`tick <=
+    /// last_drone_apply_tick`). With reliable in-order transport
     /// (TCP/QUIC) and one `ServerTick` per tick, this is sufficient
     /// replay protection; no separate per-message sequence is needed
     /// (see `docs/claude/drone-subsystem.md` §6).
     pub tick: Ticks,
-    /// Per-tick drone outputs filtered to the client's
-    /// `assigned_worlds`. Carries two kinds: `flights: Vec<FlightInfo>`
-    /// (broadcast per flight, derived per-segment locally) and
-    /// `demand_expirations: Vec<DemandExpired>` (cancellation /
-    /// conversion / age-out signals, broadcast per flight via both
-    /// endpoint worlds). Replay rejection runs at the bundle level via
-    /// [`Self::tick`]. See `docs/claude/drone-subsystem.md` §"Phase
-    /// 1.6 (Path B)".
-    pub drone_outputs: DroneSegmentOutputs,
     /// Mutations that completed (were applied) at this tick.
     /// Contains ID mappings so clients can resolve pending IDs to actual entity IDs.
     pub segment_mutations_applied: Vec<AppliedSegmentMutation>,
@@ -293,36 +264,12 @@ pub struct ServerTick {
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 
-/// Per-tick drone outputs, filtered server-side per client by
-/// `assigned_worlds`. Two broadcast-per-flight kinds, both routed via
-/// the same per-flight broadcast filter (`assigned_worlds` covers
-/// `flight.src.world` or `flight.dst.world`).
-///
-/// Server-local segments source per-segment effects from `flights` via
-/// `Universe::enqueue_flight_events`; clients consume through the same
-/// entry-point in `apply_drone_outputs`. Cancellations apply through
-/// `Universe::queue_demand_expired_apply` at `expired.apply_at_tick`,
-/// stamped by the server at emit time with `T_decide + drone_apply_delay`.
-///
-/// Replay rejection runs at the bundle level via [`ServerTick::tick`].
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
-pub struct DroneSegmentOutputs {
-    /// One entry per scheduled flight; delivered to every client
-    /// whose `assigned_worlds` covers either `flight.src.world` or
-    /// `flight.dst.world`. Server-local segments source per-segment
-    /// effects from this list via `Universe::enqueue_flight_events`.
-    pub flights: Vec<FlightInfo>,
-    /// Cancellation / conversion / age-out signals. Sourced from the
-    /// scheduler's `expire_old_demands` (AgedOut) and from
-    /// mutation-driven cleanup (`DroneNetwork::cleanup_for_removed_station`
-    /// — OwnerKilledOutbound / OwnerKilledReturning / Converted).
-    /// Broadcast per-flight: each entry reaches clients whose
-    /// `assigned_worlds` covers either endpoint world (resolved from
-    /// the server's `active_flights` registry), with AgedOut entries
-    /// falling back to `demander_segment.world`. Clients dedupe by
-    /// `(network_id, flight_id, disposition)`.
-    pub demand_expirations: Vec<DemandExpired>,
-}
+// factory-spatial Step 5a-ii: `DroneSegmentOutputs` moved verbatim to
+// the sibling `factory-spatial-protocol` crate
+// (`factory_spatial_protocol::DroneSegmentOutputs`) — `ServerTick`
+// shed its `drone_outputs` into the paired
+// `factory_spatial_protocol::SpatialTick` envelope. The rkyv byte
+// shape of the moved type is unchanged; only the owning crate moved.
 
 /// Welcome message sent after successful connection.
 ///
@@ -468,12 +415,22 @@ pub struct UnsubscribeWorld {
 /// - `25`: factory-spatial Step 5a-i — Blocker B (B1).
 ///   `SegmentSpatialState` relocated off core `Segment`; `Segment`
 ///   rides the wire via [`WorldSnapshotBundle::segments`], so its
-///   drone-free serialized shape + the new
-///   [`WorldSnapshotBundle::segment_spatial_touching_world`] sibling
-///   are a PROTOCOL change (paired SAVE 3→4). Pure storage
-///   relocation — simulation behavior byte-identical (wake_traj
-///   unchanged).
-pub const PROTOCOL_VERSION: u32 = 25;
+///   drone-free serialized shape + the (5a-i) per-world
+///   `segment_spatial_touching_world` sibling were a PROTOCOL change
+///   (paired SAVE 3→4). Pure storage relocation — simulation behavior
+///   byte-identical (wake_traj unchanged).
+/// - `26`: factory-spatial Step 5a-ii — the `Spatial*` protocol/save
+///   split. [`WorldSnapshotBundle`] shed its per-world drone/spatial
+///   resync surface (`active_flights_touching_world`,
+///   `pending_demand_expired_applies_touching_world`, the 5a-i
+///   `segment_spatial_touching_world` sibling) into the sibling
+///   `factory_spatial_protocol::SpatialWorldBundle`; [`ServerTick`]
+///   shed `drone_outputs` (and `DroneSegmentOutputs` itself moved
+///   verbatim) into `factory_spatial_protocol::SpatialTick`. Pure
+///   regrouping — `pending_demand_expired_applies` stays
+///   `Vec<DemandExpired>` (the element-type change is α / 5b);
+///   simulation behavior byte-identical (wake_traj unchanged).
+pub const PROTOCOL_VERSION: u32 = 26;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -591,7 +548,6 @@ mod tests {
     fn server_tick_serialization_roundtrip() {
         let tick = ServerTick {
             tick: 100,
-            drone_outputs: DroneSegmentOutputs::default(),
             segment_mutations_applied: vec![],
             segment_mutations_scheduled: vec![],
             world_mutations_applied: vec![],
@@ -603,54 +559,12 @@ mod tests {
         let archived = rkyv::access::<ArchivedServerTick, rkyv::rancor::Error>(&bytes).unwrap();
 
         assert_eq!(archived.tick, 100);
-        assert!(archived.drone_outputs.flights.is_empty());
     }
 
-    /// Wire round-trip for the `DroneSegmentOutputs` bundle.
-    /// Validates that the FlightInfo payload survives rkyv
-    /// serialize/deserialize byte-for-byte. Catches schema regressions
-    /// on the post-Phase-1.6E wire shape.
-    #[test]
-    fn drone_segment_outputs_rkyv_roundtrip() {
-        use factory_core::drone::messages::{FlightDirection, FlightInfo};
-        use factory_spatial_types::GlobalPosition;
-        use factory_types::{
-            DroneNetworkId, FlightId, RequestId, StationId, StationRef, StationSlotId,
-            TransportMode,
-        };
-
-        let src = StationRef::new(SegmentId::new(7, 3), StationId(11));
-        let dst = StationRef::new(SegmentId::new(8, 3), StationId(12));
-        let flight = FlightInfo {
-            flight_id: FlightId(99),
-            request_id: RequestId::new(2, 5, 99),
-            network_id: DroneNetworkId(0),
-            src,
-            dst,
-            direction: FlightDirection::Push,
-            transport_mode: TransportMode::Local,
-            item_type: 42,
-            quantity: 13,
-            src_slot: StationSlotId(0),
-            dst_slot: StationSlotId(1),
-            src_pos: GlobalPosition::at_origin(0, 0),
-            dst_pos: GlobalPosition::at_origin(50, 0),
-            energy_cost: 100,
-            dispatch_tick: 5,
-            dst_arrival_tick: 10,
-            return_tick: 20,
-        };
-        let outputs = DroneSegmentOutputs {
-            flights: vec![flight],
-            demand_expirations: vec![],
-        };
-
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&outputs).unwrap();
-        let rt = rkyv::from_bytes::<DroneSegmentOutputs, rkyv::rancor::Error>(&bytes).unwrap();
-        assert_eq!(rt.flights.len(), 1);
-        assert_eq!(rt.demand_expirations.len(), 0);
-        assert_eq!(rt.flights[0], flight);
-    }
+    // factory-spatial Step 5a-ii: `drone_segment_outputs_rkyv_roundtrip`
+    // moved to `factory-spatial-protocol` alongside the moved
+    // `DroneSegmentOutputs` type (which `ServerTick` shed into
+    // `factory_spatial_protocol::SpatialTick`).
 
     #[test]
     fn mutation_cancelled_roundtrip() {

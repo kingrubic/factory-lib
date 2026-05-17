@@ -1098,7 +1098,6 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             ServerOutput::SendTick {
                 client,
                 tick,
-                drone_outputs: _,
                 segment_mutations_applied,
                 world_mutations_applied,
                 world_checksums: _,
@@ -1205,6 +1204,20 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseContext { .. }
+            // factory-spatial Step 5a-ii: the spatial-tier paired
+            // envelopes are boundary-invisible for the same reason the
+            // `SendTick.drone_outputs` field was `_`-ignored pre-split
+            // and `SendUniverseContext` is a no-op here — the
+            // listen-host runs server + client against ONE shared
+            // `Universe`, so the scheduler already populated the shared
+            // drone state; re-applying the wire copy would double-apply
+            // (drone outputs) or destructively REPLACE (context /
+            // bundle). Silence is mandatory, not optional. The
+            // exhaustive match forces this explicit decision (codex
+            // round-1 (f) — explicit listen-host coverage).
+            | ServerOutput::SendSpatialTick { .. }
+            | ServerOutput::SendSpatialUniverseContext { .. }
+            | ServerOutput::SendSpatialWorldSnapshot { .. }
             // Phase 2J: per-world snapshot + resync terminator are
             // wire-only payloads. Same rationale as
             // `SendUniverseContext` — the shared universe is already

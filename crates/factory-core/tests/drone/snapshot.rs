@@ -33,9 +33,18 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
 }
 
 fn snapshot_roundtrip(universe: &Universe) -> Universe {
+    // factory-spatial Step 5a-ii: `Universe::from_snapshot` produces a
+    // DRONE-FREE universe (the drone/spatial half rides the sibling
+    // `SpatialSnapshot`). Capture it before consuming and re-apply
+    // after rehydrate so drone state survives the round-trip — the
+    // `to_save_bytes`/`from_save_bytes` path stitches both halves
+    // internally, but the in-memory snapshot API is split.
     let snapshot = universe.snapshot();
+    let spatial = universe.spatial_snapshot();
     let restored = roundtrip_snapshot(snapshot);
-    Universe::from_snapshot(restored)
+    let mut restored = Universe::from_snapshot(restored);
+    restored.apply_spatial_snapshot(spatial);
+    restored
 }
 
 fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {

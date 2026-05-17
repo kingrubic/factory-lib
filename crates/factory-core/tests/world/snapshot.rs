@@ -22,10 +22,19 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
 }
 
 /// Helper: snapshot → serialize → deserialize → from_snapshot.
+///
+/// factory-spatial Step 5a-ii: `Universe::from_snapshot` produces a
+/// DRONE-FREE universe (the drone/spatial half rides the sibling
+/// `SpatialSnapshot`). Capture it before consuming and re-apply after
+/// rehydrate so the post-round-trip universe stays bit-for-bit in
+/// lockstep with the original when both are ticked forward.
 fn snapshot_roundtrip(universe: &Universe) -> Universe {
     let snapshot = universe.snapshot();
+    let spatial = universe.spatial_snapshot();
     let restored = roundtrip_snapshot(snapshot);
-    Universe::from_snapshot(restored)
+    let mut restored = Universe::from_snapshot(restored);
+    restored.apply_spatial_snapshot(spatial);
+    restored
 }
 
 // =========================================================================

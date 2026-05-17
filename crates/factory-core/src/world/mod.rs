@@ -17,6 +17,7 @@ pub mod power_wire_validate;
 mod ref_validation;
 pub mod segment;
 pub mod snapshot;
+pub mod spatial_snapshot;
 pub mod validation;
 mod view;
 pub mod wire_ops;
@@ -48,6 +49,7 @@ pub use segment::Segment;
 pub use snapshot::{
     SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseContext, UniverseSnapshot, WorldSnapshot,
 };
+pub use spatial_snapshot::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     validate_compilation_eligibility,

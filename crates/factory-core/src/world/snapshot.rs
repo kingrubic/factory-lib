@@ -60,23 +60,19 @@
 //! or [`Universe::new_with_pool`](crate::world::Universe::new_with_pool) afterwards to
 //! restore parallelism.
 
-use crate::drone::config::TransportCostConfigRegistry;
-use crate::drone::messages::DemandExpired;
-use crate::drone::{DroneNetwork, SegmentSpatialState};
 use crate::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use crate::power::{PowerCycle, PowerNetwork, PowerNodeGraph};
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use factory_spatial_types::WorldCoords;
 use factory_types::{
-    ActivePowerBufferId, CyclicGeneratorId, DroneNetworkId, EnergyBufferId, PassiveConsumerId,
-    PassiveGeneratorId, PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
+    ActivePowerBufferId, CyclicGeneratorId, EnergyBufferId, PassiveConsumerId, PassiveGeneratorId,
+    PowerNetworkId, PowerNodeId, ResearchTypeId, SegmentId, Ticks, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::orchestrator::ActiveFlight;
 use super::power_api::{
     ActivePowerBufferArrays, CyclicGeneratorArrays, EnergyBufferArrays, PassiveConsumerArrays,
     PassiveGeneratorArrays,
@@ -149,9 +145,6 @@ pub struct UniverseSnapshot {
     /// inferring it from segment ranges.
     pub segment_to_world: BTreeMap<SegmentId, WorldId>,
 
-    /// All drone networks with their IDs.
-    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
-
     /// Current simulation tick.
     pub current_tick: Ticks,
 
@@ -160,9 +153,6 @@ pub struct UniverseSnapshot {
 
     /// Slot limit configuration registry.
     pub slot_limit_registry: SlotLimitConfigRegistry,
-
-    /// Transport cost configuration registry.
-    pub transport_cost_registry: TransportCostConfigRegistry,
 
     /// Accumulated research points.
     pub research_accumulator: DenseMap<ResearchTypeId, u64>,
@@ -175,46 +165,17 @@ pub struct UniverseSnapshot {
 
     /// ID generation counter.
     pub next_segment: usize,
-
-    /// Per-slot generation sidecar for `DroneNetworkId`. Grows in
-    /// lockstep with `drone_networks` and is consulted only at wire
-    /// ingress via `Universe::validate_drone_network_ref` (#83 Part B).
-    pub drone_network_generations: Vec<u16>,
-
-    /// Phase 1.6 wire-propagation budget for drone-flight events.
-    /// Persisted so multi-client deployments that configured a
-    /// non-default value preserve it across save/load and resync.
-    pub drone_apply_delay: Ticks,
-
-    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
-    /// stamped `apply_at_tick`. Persisted because the per-segment
-    /// drone-apply queue (which holds the events these cancellations
-    /// need to drop) IS serialized, and re-emitting the cancellation
-    /// inside the snapshot keeps the lockstep contract — both sides
-    /// drop the queued events at the same tick. Empty whenever the
-    /// snapshot is taken between ticks with no pending cancellations.
-    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
-
-    /// Per-segment scheduler-facing spatial state (`drone_queues` +
-    /// `pending_requests`), relocated off core `Segment` in
-    /// factory-spatial Step 5a-i (Blocker B, B1). Built in the **same
-    /// world-major / ascending-`SegmentId`-within-world order** as
-    /// [`Self::segments`] (`Universe::segment_ids()`), and consumed by
-    /// `Universe::from_snapshot` into `Universe.segment_spatial`. The
-    /// drone bytes simply moved from inside each serialized `Segment`
-    /// to this sibling `Vec` — value- and order-identical; only the
-    /// rkyv layout changed (SAVE 3→4). 5a-ii regroups this (plus the
-    /// other drone fields) into a sibling `SpatialSnapshot`.
-    pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
-    // Note: `Universe::pending_drone_demand_expirations` is intentionally
-    // NOT carried on this snapshot type. It's a single-tick transient
-    // populated by mutation apply and drained at the end of every
-    // `run_phase2`. `Universe::snapshot()` panics if the buffer is
-    // non-empty at capture time, so by construction the snapshot view
-    // would always carry an empty Vec. Skipping the field avoids the
-    // wire bytes AND the latent footgun where a future code path
-    // capturing mid-tick would silently round-trip a non-empty buffer
-    // through the skip-serialize path.
+    // factory-spatial Step 5a-ii: the drone/spatial serialized surface
+    // (`drone_networks`, `drone_network_generations`,
+    // `transport_cost_registry`, `drone_apply_delay`,
+    // `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
+    // sibling) regrouped out of this monolithic carrier into the
+    // sibling [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot),
+    // paired in the save blob + combined `state_hash` via
+    // `SaveBlob`. Pure regrouping —
+    // same field types/values/order, only grouped into a second rkyv
+    // struct (PROTOCOL 25→26 + SAVE 4→5); simulation behavior
+    // byte-identical (wake_traj unchanged).
 }
 
 /// Universe-tier boot/replace payload (Phase 2).
@@ -268,21 +229,10 @@ pub struct UniverseContext {
     /// Universe tick at snapshot time.
     pub current_tick: Ticks,
 
-    /// Cursor for the client-side drone-output replay-rejection check
-    /// in `ServerTick::tick`. Stamped at extraction time equal to
-    /// [`Self::current_tick`]; the receiving client resets its
-    /// `last_drone_apply_tick` to this value so any older buffered
-    /// `ServerTick` is dropped as a replay. The server-side
-    /// `Universe` does not carry a `last_drone_apply_tick` field —
-    /// this is a wire convenience for the client's SimState.
-    pub last_drone_apply_tick: Ticks,
-
     /// Global output stack-size config.
     pub stack_size_config: StackSizeConfig,
     /// Storage-tier slot-limit registry.
     pub slot_limit_registry: SlotLimitConfigRegistry,
-    /// Drone-network transport-cost registry.
-    pub transport_cost_registry: TransportCostConfigRegistry,
 
     /// Per-research-type caps. Empty entries mean "no cap configured".
     pub research_caps: DenseMap<ResearchTypeId, u64>,
@@ -301,52 +251,19 @@ pub struct UniverseContext {
     /// post-resync segment creation continues without ID collision
     /// against entries the client may not have observed yet.
     pub next_segment: usize,
-
-    /// All drone networks, ID-paired and serialized byte-for-byte.
-    /// `network_config_ids` (the cached `DroneNetworkId →
-    /// TransportCostConfigId` map on `Universe`) is *not* carried —
-    /// [`Universe::apply_universe_context`] derives it from
-    /// [`DroneNetwork::transport_cost_config_id`] the same way
-    /// [`Universe::from_snapshot`] does, keeping the cache and
-    /// underlying networks impossible to disagree.
-    ///
-    /// [`Universe::apply_universe_context`]: super::orchestrator::Universe::apply_universe_context
-    /// [`Universe::from_snapshot`]: super::orchestrator::Universe::from_snapshot
-    pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
-    /// Per-slot generation sidecar for `DroneNetworkId`, paired with
-    /// `drone_networks` (#83 Part B).
-    pub drone_network_generations: Vec<u16>,
-
-    /// Phase 1.6 wire-propagation budget for drone-flight events.
-    /// Re-applied so multi-client deployments that bumped the default
-    /// preserve it across resync. Mirrors the field on
-    /// [`UniverseSnapshot`].
-    pub drone_apply_delay: Ticks,
-    /// Phase 1.6 — pending [`DemandExpired`] applies keyed by their
-    /// stamped `apply_at_tick`. Carried in full (no per-world filter)
-    /// — these are universe-scoped, and resync mid-window must
-    /// preserve future-tick entries so the lockstep contract on
-    /// cancellation drop-ticks is maintained.
-    pub pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>,
-    // Note: `Universe::pending_drone_demand_expirations` is intentionally
-    // NOT carried on this wire payload. See the same-named note on
-    // [`UniverseSnapshot`] for the rationale.
-    /// Authoritative subscription set for the recipient client (codex
-    /// C9). The client overwrites its local mirror on apply, closing
-    /// the "subscribe ack arrives during AwaitingResync" race. Filled
-    /// per-recipient by Phase 2B's `build_universe_context_snapshot`;
-    /// left empty by the bare extractor on [`Universe`].
-    ///
-    /// [`Universe`]: super::orchestrator::Universe
-    pub assigned_worlds: Vec<WorldId>,
-
-    /// Render-only projection of in-flight drones (codex C3). Phase 2B
-    /// filters per-client to flights where `src.world` or `dst.world`
-    /// lies in the recipient's [`Self::assigned_worlds`]; the bare
-    /// extractor populates this with every entry from
-    /// `Universe::active_flights` (the parent registry is otherwise
-    /// never serialized — see its rustdoc).
-    pub active_flights_projection: Vec<ActiveFlight>,
+    // factory-spatial Step 5a-ii: the drone/spatial resync surface
+    // (`last_drone_apply_tick`, `transport_cost_registry`,
+    // `drone_networks`, `drone_network_generations`,
+    // `drone_apply_delay`, `pending_demand_expired_applies`,
+    // `active_flights_projection`, and `assigned_worlds` — the
+    // per-recipient filter key for the projection) regrouped out of
+    // this monolithic carrier into the sibling
+    // [`SpatialUniverseContext`](super::spatial_snapshot::SpatialUniverseContext),
+    // shipped alongside this `UniverseContext` at welcome/full-resync.
+    // Pure regrouping — same field types/values/order, only grouped
+    // into a second rkyv struct + a second wire envelope (PROTOCOL
+    // 25→26); simulation behavior byte-identical (wake_traj
+    // unchanged).
 }
 
 impl fmt::Debug for UniverseContext {
@@ -354,12 +271,7 @@ impl fmt::Debug for UniverseContext {
         f.debug_struct("UniverseContext")
             .field("current_tick", &self.current_tick)
             .field("worlds", &self.worlds.len())
-            .field("drone_networks", &self.drone_networks.len())
-            .field("assigned_worlds", &self.assigned_worlds.len())
-            .field(
-                "active_flights_projection",
-                &self.active_flights_projection.len(),
-            )
+            .field("next_segment", &self.next_segment)
             .finish()
     }
 }
@@ -417,7 +329,25 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `Segment` rides `WorldSnapshotBundle.segments`). Pure storage
 ///   relocation, value- and order-identical — simulation behavior is
 ///   byte-identical (wake_traj unchanged); rkyv layout changes.
-pub const SAVE_VERSION: u32 = 4;
+/// - `5`: factory-spatial Step 5a-ii — the `Spatial*` protocol/save
+///   split. The drone/spatial serialized surface
+///   (`drone_networks`, `drone_network_generations`,
+///   `transport_cost_registry`, `drone_apply_delay`,
+///   `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
+///   sibling) regrouped out of the monolithic `UniverseSnapshot` into
+///   the sibling [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot);
+///   the save blob is now
+///   `SaveBlob``{ universe,
+///   spatial }` and `Universe::state_hash` hashes that combined blob.
+///   `UniverseContext` / `WorldSnapshotBundle` / `ServerTick`
+///   correspondingly shed their drone fields into
+///   `SpatialUniverseContext` / `SpatialWorldBundle` / `SpatialTick`
+///   (a new sibling `factory-spatial-protocol` crate exposes the wire
+///   halves; PROTOCOL 25→26 too). Pure regrouping —
+///   `pending_demand_expired_applies` stays `Vec<DemandExpired>` (the
+///   element-type change is α / 5b). Simulation behavior is
+///   byte-identical (wake_traj unchanged); rkyv layout changes.
+pub const SAVE_VERSION: u32 = 5;
 
 /// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
 ///
@@ -479,7 +409,6 @@ impl fmt::Debug for UniverseSnapshot {
             .field("worlds", &self.worlds.len())
             .field("segments", &self.segments.len())
             .field("power_networks", &total_power_networks)
-            .field("drone_networks", &self.drone_networks.len())
             .field("current_tick", &self.current_tick)
             .finish()
     }
