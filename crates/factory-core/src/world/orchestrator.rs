@@ -8,7 +8,7 @@ use crate::drone::messages::{DemandExpired, FlightDirection, FlightDisposition, 
 use crate::drone::station::StationSlotOps;
 use crate::drone::{
     CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect, StationDroneDir,
-    StationInfo,
+    StationInfo, StructuralEvent,
 };
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -2145,6 +2145,54 @@ impl Universe {
             .extend(demand_expirations);
     }
 
+    /// Drives the generic [`StructuralEvent`] seam. For each
+    /// [`StructuralEvent::PortRemoved`] a segment mutation's
+    /// `RemovalOp::Station` recorded (before the slot was tombstoned),
+    /// perform — in this exact order — the demander-side
+    /// `pending_requests` clear (relocated verbatim from the
+    /// mutation-time site) then the universe-level
+    /// [`Self::cleanup_drone_network_for_removed_station`]. Called from
+    /// [`Self::apply_commit_side_effects`] at the precise synchronous
+    /// point the inline `drone_station_removals` loop used to run, so
+    /// the clear→cleanup→(later)apply ordering — and thus the
+    /// expiry-suppression invariant — is byte-identical to the prior
+    /// in-line implementation.
+    ///
+    /// The cascade path
+    /// ([`Self::cascade_drone_state_for_removed_world`]) does **not**
+    /// route here — it performs no demander clear today; relocating it
+    /// is deferred to the factory-spatial Step-5 wire/save split.
+    fn consume_structural(&mut self, commit_result: &super::mutation::CommitResult) {
+        for &(event, network_id) in &commit_result.structural_removals {
+            let StructuralEvent::PortRemoved(port) = event else {
+                continue;
+            };
+            let station_id = port.port.station;
+            let station_ref = StationRef {
+                segment: port.segment,
+                local: station_id,
+            };
+            // Demander-side clear — relocated verbatim from the
+            // mutation-time `RemovalOp::Station` arm. Wakeless
+            // `BTreeMap::retain` on `spatial_state.pending_requests`,
+            // disjoint from the station tombstone; strictly precedes
+            // the cleanup-emit below so a later `DemandExpired` apply
+            // finds the ledger empty (expiry-suppression invariant).
+            if let Some(seg_arc) = self.segment_arc(port.segment) {
+                seg_arc
+                    .lock()
+                    .expect("segment lock poisoned")
+                    .spatial_state
+                    .pending_requests_mut()
+                    .retain(|_, pending| pending.station_id != station_id);
+            }
+            // Network-side cleanup — unchanged dispatch (was the inline
+            // `drone_station_removals` loop in
+            // `apply_commit_side_effects`).
+            self.cleanup_drone_network_for_removed_station(network_id, station_ref);
+        }
+    }
+
     /// Phase 3D: drives the station-removal cascade for every station
     /// in every segment of `world_id`. For each alive station, this
     /// calls the private `cleanup_drone_network_for_removed_station`
@@ -2827,30 +2875,17 @@ impl Universe {
         }
 
         // Drone-network cleanup for stations the segment-mutation
-        // tombstoned. The segment-side mutation can't reach
-        // universe-scoped drone networks; it captures the
-        // (StationRef, DroneNetworkId) pair before tombstoning so we
-        // can dispatch each one here. See
-        // `crates/factory-core/src/drone/network.rs` for the cleanup
-        // contract — owner-removed flights are killed, pulling/pushing
-        // flights are converted to Returning, pending demands /
-        // dispatches / supplier-cache entries referencing the station
-        // are dropped. The cleanup also emits per-flight
-        // `(SegmentId, DemandExpired)` entries (narrow-routed to
-        // demanders whose reservations need releasing); those land on
-        // `Universe::pending_drone_demand_expirations` for `run_phase2`
-        // to merge into `NetworkOutputs.demand_expirations`.
-        //
-        // Clone the small Vec so the loop isn't holding an immutable
-        // borrow of `commit_result` while calling into `&mut self`. The
-        // Vec is empty in the typical no-stations-removed case and
-        // bounded by the count of stations a single mutation batch can
-        // tombstone, so the alloc is negligible vs the scheduling work
-        // it gates.
-        let drone_station_removals = commit_result.drone_station_removals.clone();
-        for (removed, network_id) in drone_station_removals {
-            self.cleanup_drone_network_for_removed_station(network_id, removed);
-        }
+        // tombstoned, driven by the generic `StructuralEvent` seam.
+        // `consume_structural` performs, per recorded `PortRemoved`,
+        // the demander-side `pending_requests` clear (relocated
+        // verbatim from the mutation-time `RemovalOp::Station` arm)
+        // *then* the network-side cleanup, at this exact synchronous
+        // point the inline `drone_station_removals` loop used to run —
+        // so the clear→cleanup→(later)apply ordering is byte-identical.
+        // See `Universe::consume_structural` and
+        // `crates/factory-core/src/drone/network.rs`'s
+        // `cleanup_for_removed_station` for the contract.
+        self.consume_structural(commit_result);
 
         // Detach fluid entities from segment-local node graph and remove implicit nodes.
         // Collect nodes to remove first, then remove them (to avoid re-entrancy).
