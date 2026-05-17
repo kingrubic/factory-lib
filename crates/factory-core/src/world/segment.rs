@@ -1,8 +1,5 @@
 use crate::drone::config::StationConfig;
-use crate::drone::transport_cost::TransportCostConfigRegistry;
-use crate::drone::{
-    AppliedPortWithdraw, SegmentPortState, SegmentSpatialState, StationInfo, StationSlotInfo,
-};
+use crate::drone::{SegmentPortState, StationInfo, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -26,7 +23,7 @@ pub use factory_types::NodeId;
 use factory_types::{
     BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId,
     ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks,
-    TransportCostConfigId, TransportMode,
+    TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1241,83 +1238,21 @@ impl Segment {
     }
 
     // =========================================================================
-    // Drone Logistics - Wrapper Methods
+    // Drone Logistics
     // =========================================================================
-
-    /// Effect lane (== legacy line-3037 point) — drains every
-    /// [`crate::drone::EnqueuedEffect`] scheduled at exactly `tick`
-    /// from this segment's effect-apply queue, applies each in order
-    /// via `crate::drone::segment_spatial_state::apply_core_effect`
-    /// (appending one [`AppliedPortWithdraw`] per `PortWithdraw`, in
-    /// application order), then reconstructs the per-pickup capacity
-    /// rebroadcast from that log via
-    /// [`SegmentSpatialState::rebuild_pickup_broadcasts`](crate::drone::SegmentSpatialState::rebuild_pickup_broadcasts).
-    ///
-    /// Byte-identical to the legacy `process_drone_event` loop +
-    /// in-Pickup synchronous `broadcast_slot_capacity`: same apply
-    /// order, same rebroadcast payloads/order, same segment pre-phase
-    /// timing. The applied log is per-tick ephemeral scratch (not
-    /// serialized) consumed before this method returns.
-    ///
-    /// `spatial` is the segment's [`SegmentSpatialState`], now owned by
-    /// `Universe.segment_spatial` (factory-spatial Step 5a-i, Blocker
-    /// B) and supplied by the Universe-level sequential caller —
-    /// disjoint from `self.port_state`/`self.power_buffers` by
-    /// construction (two distinct owners).
-    pub fn drain_and_process_drone_events_at(
-        &mut self,
-        spatial: &mut SegmentSpatialState,
-        tick: Ticks,
-    ) {
-        let effects = self.port_state.drain_effects_at(tick);
-        let segment_id = self.id;
-        let current_tick = self.current_tick;
-        let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
-        for ee in &effects {
-            crate::drone::segment_spatial_state::apply_core_effect(
-                &mut self.port_state,
-                spatial,
-                segment_id,
-                &mut self.power_buffers,
-                ee,
-                &mut applied_log,
-            );
-        }
-        spatial.rebuild_pickup_broadcasts(&applied_log, current_tick);
-    }
-
-    /// Generates demand requests for all demanding stations.
-    ///
-    /// `spatial` — see [`Self::drain_and_process_drone_events_at`].
-    pub fn generate_demand_requests(
-        &mut self,
-        spatial: &mut SegmentSpatialState,
-        cost_registry: &TransportCostConfigRegistry,
-        network_config_ids: &DenseMap<DroneNetworkId, TransportCostConfigId>,
-    ) {
-        crate::drone::segment_spatial_state::generate_demand_requests(
-            &mut self.port_state,
-            spatial,
-            self.id,
-            self.current_tick,
-            &self.power_buffers,
-            cost_registry,
-            network_config_ids,
-        );
-    }
-
-    /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
-    ///
-    /// `spatial` — see [`Self::drain_and_process_drone_events_at`].
-    pub fn maybe_broadcast_capacity_updates(&mut self, spatial: &mut SegmentSpatialState) {
-        crate::drone::segment_spatial_state::maybe_broadcast_capacity_updates(
-            &mut self.port_state,
-            spatial,
-            self.id,
-            self.current_tick,
-            &self.power_buffers,
-        );
-    }
+    //
+    // The former `drain_and_process_drone_events_at` /
+    // `generate_demand_requests` / `maybe_broadcast_capacity_updates`
+    // wrappers were deleted in factory-spatial Step 5c-i-b: their
+    // bodies are inlined statement-for-statement at the
+    // `Universe::run` drone pre-phase / post-gen sites via the
+    // byte-neutral 5c-i-a `Segment::port_power_parts_mut()`
+    // disjoint-tuple accessor (the identical disjoint
+    // `port_state`/`power_buffers`/`id`/`current_tick` refs the
+    // wrappers took internally), so a `factory-core` `Segment` method
+    // no longer names the moving `SegmentSpatialState` (the §0.1#2
+    // residual weld is resolved — no `core -> spatial` edge in 5c-ii).
+    // The drone free fns live in `crate::drone::segment_spatial_state`.
 
     /// Runs this segment for a single tick using batched execution.
     ///

@@ -6,8 +6,8 @@
 use crate::drone::station::StationSlotOps;
 use crate::drone::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 use crate::drone::{
-    CancelFlightRef, CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind, EnqueuedEffect,
-    SegmentSpatialState, StationDroneDir, StationInfo, StructuralEvent,
+    AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind,
+    EnqueuedEffect, SegmentSpatialState, StationDroneDir, StationInfo, StructuralEvent,
 };
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -687,6 +687,23 @@ pub struct Universe {
     /// emitted cleanup entries before capturing a snapshot.
     pending_drone_demand_expirations: Vec<CancelOp>,
 
+    /// Generic structural-event log (factory-spatial Step 5c-i-b, the
+    /// deferred `StructuralEventLog` seam). Each `commit_segment_batch`
+    /// hand-off (the single `apply_commit_side_effects` site) appends
+    /// the commit's `CommitResult.structural_removals` here instead of
+    /// consuming them inline; the driver ([`Universe::run`] in 5c-i,
+    /// the external `SpatialSim` in 5c-ii) drains + consumes the log
+    /// once per tick at tick-start, before `collect_pending_from_segments`.
+    /// Byte-identical to per-commit consume: every commit is a
+    /// between-tick mutation-ingress (no `commit_segment_batch`
+    /// reachable from the closed tick — verified), nothing in the
+    /// window observes a prior entry's consume side-effects, the
+    /// cleanup stamps are tick-invariant, and the FIFO order matches
+    /// the per-commit order (`step5c-design` §3.4 P0–P3). Generic
+    /// two-lane seam vocab only (`StructuralEvent`/`DroneNetworkId`) —
+    /// no spatial type, no moving state — so it STAYS `factory-core`.
+    structural_log: Vec<(StructuralEvent, DroneNetworkId)>,
+
     /// Phase 1.6 wire-propagation budget for drone-flight events,
     /// in ticks. The scheduler stamps `dispatch_tick = T_decide +
     /// drone_apply_delay` on every emitted [`FlightInfo`]; clients
@@ -807,6 +824,7 @@ impl Universe {
             pool,
             is_client_mirror,
             pending_drone_demand_expirations: Vec::new(),
+            structural_log: Vec::new(),
             active_flights: BTreeMap::new(),
             drone_apply_delay: 1,
             pending_demand_expired_applies: BTreeMap::new(),
@@ -1150,6 +1168,24 @@ impl Universe {
     /// `universe.segment(id)?.lock()?.spatial_state()` now do
     /// `universe.segment_spatial(id)?.lock()?`.
     pub fn segment_spatial(&self, id: SegmentId) -> Option<&Mutex<SegmentSpatialState>> {
+        debug_assert!(
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
+            "Universe::segment_spatial(id) raw-accessor read mid-tick — \
+             mutation apply populated the drone-cleanup buffer / structural \
+             log but `run()` has not yet drained + consumed it; a lock here \
+             would observe pre-consume `pending_requests` for a removed \
+             station (factory-spatial Step 5c-i-b — see `Universe::snapshot`'s \
+             guard). Production reaches `segment_spatial` via direct field \
+             access inside `run()` strictly after the tick-start \
+             `consume_structural_log` drain; this `pub` accessor is \
+             inspection-only and must observe between-tick state — call \
+             `run()` first. `debug_assert` (not `assert`): unlike the \
+             serialized capture surfaces (`snapshot` / `spatial_snapshot` / \
+             `*_context` / `segment_spatial_touching_world`) this raw \
+             accessor never feeds `state_hash`/save/wire, so it is not a \
+             byte-identity surface — the check is a debug-time contract \
+             tripwire, not a release guard."
+        );
         self.segment_spatial.get(&id)
     }
 
@@ -2058,6 +2094,18 @@ impl Universe {
         &self,
         world_id: WorldId,
     ) -> Vec<(SegmentId, SegmentSpatialState)> {
+        assert!(
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
+            "Universe::segment_spatial_touching_world called mid-tick — \
+             mutation apply populated the drone-cleanup buffer / structural \
+             log but `run()` has not yet drained + consumed it. This \
+             per-world resync-bundle capture clones `SegmentSpatialState` \
+             (incl. `pending_requests`), which the deferred \
+             `consume_structural` retains for a removed station \
+             (factory-spatial Step 5c-i-b — see `Universe::snapshot`'s \
+             guard for the full rationale). Bundles are only valid \
+             between ticks; call `run()` before building a resync bundle."
+        );
         self.segment_to_world
             .iter()
             .filter(|(_, wid)| **wid == world_id)
@@ -2331,38 +2379,65 @@ impl Universe {
     /// ([`Self::cascade_drone_state_for_removed_world`]) does **not**
     /// route here — it performs no demander clear today; relocating it
     /// is deferred to the factory-spatial Step-5 wire/save split.
-    fn consume_structural(&mut self, commit_result: &super::mutation::CommitResult) {
-        for &(event, network_id) in &commit_result.structural_removals {
-            let StructuralEvent::PortRemoved(port) = event else {
-                continue;
-            };
-            let station_id = port.port.station;
-            let station_ref = StationRef {
-                segment: port.segment,
-                local: station_id,
-            };
-            // Demander-side clear — relocated verbatim from the
-            // mutation-time `RemovalOp::Station` arm. Wakeless
-            // `BTreeMap::retain` on the scheduler-facing
-            // `pending_requests`, now owned by `Universe.segment_spatial`
-            // (factory-spatial Step 5a-i, Blocker B) — its own `Mutex`,
-            // trivially disjoint from the station tombstone; strictly
-            // precedes the cleanup-emit below so a later `DemandExpired`
-            // apply finds the ledger empty (expiry-suppression
-            // invariant). The spatial guard drops at the end of this
-            // block, before `cleanup_drone_network_for_removed_station`
-            // takes `&mut self` — order preserved.
-            if let Some(spatial) = self.segment_spatial.get(&port.segment) {
-                spatial
-                    .lock()
-                    .expect("spatial lock poisoned")
-                    .pending_requests_mut()
-                    .retain(|_, pending| pending.station_id != station_id);
-            }
-            // Network-side cleanup — unchanged dispatch (was the inline
-            // `drone_station_removals` loop in
-            // `apply_commit_side_effects`).
-            self.cleanup_drone_network_for_removed_station(network_id, station_ref);
+    /// Consumes a single drained structural-log entry (factory-spatial
+    /// Step 5c-i-b). The per-entry body is **byte-verbatim** from the
+    /// former `commit_result.structural_removals` loop interior — only
+    /// the driver moved (the single `apply_commit_side_effects` site
+    /// now appends to `structural_log`; [`Self::consume_structural_log`]
+    /// drains + calls this once per tick at tick-start). Non-`PortRemoved`
+    /// events are a no-op for this entry (was `continue` in the loop).
+    fn consume_structural(&mut self, event: StructuralEvent, network_id: DroneNetworkId) {
+        let StructuralEvent::PortRemoved(port) = event else {
+            return;
+        };
+        let station_id = port.port.station;
+        let station_ref = StationRef {
+            segment: port.segment,
+            local: station_id,
+        };
+        // Demander-side clear — relocated verbatim from the
+        // mutation-time `RemovalOp::Station` arm. Wakeless
+        // `BTreeMap::retain` on the scheduler-facing
+        // `pending_requests`, now owned by `Universe.segment_spatial`
+        // (factory-spatial Step 5a-i, Blocker B) — its own `Mutex`,
+        // trivially disjoint from the station tombstone; strictly
+        // precedes the cleanup-emit below so a later `DemandExpired`
+        // apply finds the ledger empty (expiry-suppression
+        // invariant). The spatial guard drops at the end of this
+        // block, before `cleanup_drone_network_for_removed_station`
+        // takes `&mut self` — order preserved.
+        if let Some(spatial) = self.segment_spatial.get(&port.segment) {
+            spatial
+                .lock()
+                .expect("spatial lock poisoned")
+                .pending_requests_mut()
+                .retain(|_, pending| pending.station_id != station_id);
+        }
+        // Network-side cleanup — unchanged dispatch (was the inline
+        // `drone_station_removals` loop in
+        // `apply_commit_side_effects`).
+        self.cleanup_drone_network_for_removed_station(network_id, station_ref);
+    }
+
+    /// Drains the generic structural-event log (factory-spatial Step
+    /// 5c-i-b). `pub` STAY-core seam: the 5c-ii external `SpatialSim`
+    /// driver drains here once per tick at tick-start and consumes the
+    /// entries on its own (now spatial-owned) `segment_spatial` /
+    /// `drone_networks`. STAY-core vocab only (`StructuralEvent` /
+    /// `DroneNetworkId`).
+    pub fn drain_structural_log(&mut self) -> Vec<(StructuralEvent, DroneNetworkId)> {
+        std::mem::take(&mut self.structural_log)
+    }
+
+    /// Drains + consumes the structural-event log once per tick. The
+    /// 5c-i driver ([`Universe::run`]) calls this at tick-start, before
+    /// `collect_pending_from_segments` (the §3.4 P0–P3 equivalent
+    /// synchronous point — byte-identical to the former per-commit
+    /// consume). In 5c-ii the external `SpatialSim` driver replaces
+    /// this with `drain_structural_log()` + its own per-entry consume.
+    fn consume_structural_log(&mut self) {
+        for (event, network_id) in self.drain_structural_log() {
+            self.consume_structural(event, network_id);
         }
     }
 
@@ -3049,16 +3124,30 @@ impl Universe {
 
         // Drone-network cleanup for stations the segment-mutation
         // tombstoned, driven by the generic `StructuralEvent` seam.
-        // `consume_structural` performs, per recorded `PortRemoved`,
-        // the demander-side `pending_requests` clear (relocated
-        // verbatim from the mutation-time `RemovalOp::Station` arm)
-        // *then* the network-side cleanup, at this exact synchronous
-        // point the inline `drone_station_removals` loop used to run —
-        // so the clear→cleanup→(later)apply ordering is byte-identical.
-        // See `Universe::consume_structural` and
-        // `crates/factory-core/src/drone/network.rs`'s
+        // factory-spatial Step 5c-i-b: instead of consuming inline
+        // here, the single `apply_commit_side_effects` hand-off
+        // **appends** the commit's `structural_removals` to the
+        // Universe-resident `structural_log`; the driver
+        // ([`Universe::run`] in 5c-i, the external `SpatialSim` in
+        // 5c-ii) drains + consumes it once per tick at tick-start,
+        // before `collect_pending_from_segments`. Byte-identical to
+        // the former per-commit consume: every `commit_segment_batch`
+        // is a between-tick mutation-ingress (no `commit_segment_batch`
+        // reachable from the closed tick — verified), nothing in the
+        // ingress window observes a prior entry's consume side-effects,
+        // `cleanup_for_removed_station` stamps are tick-invariant
+        // (`current_tick` constant until tick-end `advance_tick`), and
+        // the FIFO `Vec` extend preserves the exact per-commit order —
+        // so the demander `pending_requests` clear *then* network-side
+        // cleanup *then* (later) `DemandExpired` apply ordering is
+        // unchanged (`step5c-design` §3.4 P0–P3). The MANY
+        // `commit_segment_batch` callers (incl. the Err `partial_result`
+        // path) funnel through this single site transparently. See
+        // [`Universe::consume_structural`] / [`Universe::consume_structural_log`]
+        // and `crates/factory-core/src/drone/network.rs`'s
         // `cleanup_for_removed_station` for the contract.
-        self.consume_structural(commit_result);
+        self.structural_log
+            .extend(commit_result.structural_removals.iter().copied());
 
         // Detach fluid entities from segment-local node graph and remove implicit nodes.
         // Collect nodes to remove first, then remove them (to avoid re-entrancy).
@@ -3209,6 +3298,22 @@ impl Universe {
         // attributed to the tick being processed.
         crate::utils::wake_trace::set_current_tick(self.current_tick);
 
+        // factory-spatial Step 5c-i-b — structural-event log drain +
+        // consume, at tick-start, BEFORE `collect_pending_from_segments`
+        // / the scheduler. The single `apply_commit_side_effects`
+        // hand-off appended each commit's `structural_removals` here
+        // (between-tick mutation-ingress only — no `commit_segment_batch`
+        // reachable from the closed tick). Draining + consuming the
+        // FIFO batch at this synchronous point is byte-identical to the
+        // former per-commit inline consume (`step5c-design` §3.4 P0-P3:
+        // nothing in the ingress window observes a prior entry's
+        // consume side-effects; the cleanup stamps are
+        // `current_tick`-invariant; the scheduler/`collect` below
+        // observe the identical `drone_networks`/`pending_requests`).
+        // In 5c-ii the external `SpatialSim` driver replaces this with
+        // `core.drain_structural_log()` + its own per-entry consume.
+        self.consume_structural_log();
+
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
         // Must happen before the power phase, which sets satisfaction_changed bits.
         for arc in self.all_segment_arcs() {
@@ -3257,73 +3362,162 @@ impl Universe {
             )
         };
 
-        // ---- Phase 6: closed deterministic core tick --------------------
-        // power → cancel-drain → render-GC → effect-drain → ∥segments∥ →
-        // research-merge → demand-gen → cleanup-merge. Drains this tick's
-        // due effects/cancels, runs the segment parallel pass, and
-        // merges mutation-driven cleanup expirations into `outputs`.
-        // Never observes the scheduler results otherwise.
-        self.run_closed_tick(&mut outputs);
+        // ---- Phase 6: closed deterministic core tick -------------------
+        // factory-spatial Step 5c-i-b: the five drone touchpoints that
+        // used to interleave inside `run_closed_tick` are now explicit
+        // driver-orchestrated phases here, invoked in the EXACT prior
+        // interleave around the drone-free, `NetworkOutputs`-free core
+        // halves; `current_tick` is constant until tick-end
+        // `advance_tick` — byte-identical to the monolithic
+        // `run_closed_tick` (`step5c-design` §3.3/§3.5). Order:
+        // power/fill -> cancel-drain -> render-GC -> effect-drain ->
+        // |segments| -> research-merge -> demand-gen -> cleanup-merge.
 
-        // ---- Sync barrier (post-core; unchanged position) ---------------
-        // `sync_drone_queues` borrows `outputs` (Copy element types let
-        // it iterate without consuming) so server-mode embedders reuse
-        // the returned struct for per-client wire fan-out. Kept
-        // post-core and pre-`tick++` so it still reads
-        // `self.current_tick == N` and the closed tick's cancel-drain
-        // still observed `active_flights` WITHOUT this tick's flights
-        // (the enqueue-before-cancel reposition needs the Step-4
-        // self-contained `CancelOp`).
+        // -- core front half (power + fill active buffers), drone-free.
+        self.run_closed_tick_core_pre();
+
+        // -- drone: apply due cancellations BEFORE flight events so
+        // cancelled flights' queued events are swept ahead of any state
+        // mutation. Server populates the queue from `sync_drone_queues`;
+        // clients (Phase 1.6C) from the wire-ingest path.
+        self.apply_due_demand_expirations(current_tick);
+
+        // -- drone: auto-cleanup of completed flights — keep the render
+        // registry bounded across long sessions. Margin gives renderers
+        // a few ticks of grace for the trail to fade.
+        const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
+        self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
+
+        // -- core+drone pre-phase: broadcast research-blocked bitmap
+        // (core, wakeless `clone_from`) and drain the per-segment effect
+        // apply queue (drone). Verbatim from the former `run_closed_tick`
+        // pre-phase loop — same `all_segments_with_ids()` order, same
+        // per-segment single segment-lock + spatial-lock, same statement
+        // order; the deleted `Segment::drain_and_process_drone_events_at`
+        // wrapper is inlined statement-for-statement via the byte-neutral
+        // 5c-i-a `port_power_parts_mut()` disjoint accessor (the
+        // identical refs the wrapper took internally). Drone
+        // side-effects flow exclusively through this queue (server-local
+        // + client wire-ingest); cancellations applied by
+        // `apply_due_demand_expirations` above.
+        {
+            let _span = info_span!("segment_pre_phase").entered();
+            for (seg_id, segment_arc) in self.all_segments_with_ids() {
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                segment.set_research_blocked(&self.research_blocked_bitmap);
+                let mut spatial = self
+                    .segment_spatial
+                    .get(&seg_id)
+                    .expect("segment_spatial entry missing")
+                    .lock()
+                    .expect("spatial lock poisoned");
+                let (port, power, id, ctick) = segment.port_power_parts_mut();
+                let effects = port.drain_effects_at(current_tick);
+                let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
+                for ee in &effects {
+                    crate::drone::segment_spatial_state::apply_core_effect(
+                        port,
+                        &mut spatial,
+                        id,
+                        power,
+                        ee,
+                        &mut applied_log,
+                    );
+                }
+                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
+            }
+        }
+
+        // -- core back half (|segment wave| + research merge), drone-free.
+        self.run_closed_tick_core_wave();
+
+        // -- drone post-gen: generate outgoing drone messages for the
+        // next tick's drone phase. Verbatim from the former
+        // `run_closed_tick` post-gen loop — same `all_segments_with_ids()`
+        // order as the pre-phase drain; the deleted
+        // `Segment::generate_demand_requests` /
+        // `maybe_broadcast_capacity_updates` wrappers inlined
+        // statement-for-statement via `port_power_parts_mut()`.
+        for (seg_id, segment_arc) in self.all_segments_with_ids() {
+            let mut segment = segment_arc.lock().expect("segment lock poisoned");
+            let mut spatial = self
+                .segment_spatial
+                .get(&seg_id)
+                .expect("segment_spatial entry missing")
+                .lock()
+                .expect("spatial lock poisoned");
+            let (port, power, id, ctick) = segment.port_power_parts_mut();
+            crate::drone::segment_spatial_state::generate_demand_requests(
+                port,
+                &mut spatial,
+                id,
+                ctick,
+                &*power,
+                &self.transport_cost_registry,
+                &self.network_config_ids,
+            );
+            crate::drone::segment_spatial_state::maybe_broadcast_capacity_updates(
+                port,
+                &mut spatial,
+                id,
+                ctick,
+                &*power,
+            );
+        }
+
+        // -- drone cleanup-merge: drain mutation-driven `CancelOp`
+        // entries buffered since the previous tick (station-removal
+        // cleanup via `cleanup_drone_network_for_removed_station`) into
+        // the existing `demand_expirations` channel so `sync_drone_queues`
+        // enqueues them into `pending_demand_expired_applies` AND the
+        // wire-emit phase ships per-client copies. Drained
+        // unconditionally; the client's redundant wire copy idempotently
+        // no-ops on the already-cleared `pending_request`. Strictly
+        // after post-gen, before `sync_drone_queues` — the exact prior
+        // `run_closed_tick` position.
+        outputs
+            .demand_expirations
+            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
+
+        // ---- Sync barrier (post-core; pre-`tick++`) --------------------
+        // `sync_drone_queues` reads `self.current_tick == N`
+        // pre-increment (`drone_coord.rs` — `step5c-design` §3.3 MF1),
+        // and borrows `outputs` (Copy element types) so server-mode
+        // embedders reuse the returned struct for per-client wire
+        // fan-out.
         self.sync_drone_queues(&outputs);
 
-        self.current_tick = self.current_tick.wrapping_add(1);
+        // ---- Tick clock advance (strictly after `sync_drone_queues`) ---
+        self.advance_tick();
 
         // Per-tick sync bitmaps are now available on each segment:
         // - sync_executed_factories / sync_executed_belts / sync_executed_routers
         //   (populated by drain_due_into during segment.run())
         // - sync_satisfaction_changed
         //   (populated by wake_and_collect_power_changes during the
-        //   power phase inside run_closed_tick)
+        //   power phase inside run_closed_tick_core_pre)
         outputs
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
 
-    /// Runs the closed, deterministic core tick (Step 2 of the
-    /// factory-spatial extraction): power → cancel-drain → render-GC →
-    /// effect-drain → ∥segment pass∥ → research-merge → demand-gen →
-    /// cleanup-merge. The scheduler is NOT here — it ran sequentially in
-    /// [`Self::run`] before this call, against a frozen
-    /// `CollectedPending` snapshot, so the only parallelism left is the
-    /// segment pass below.
-    ///
-    /// `outputs` carries the scheduler's already-produced
-    /// `NetworkOutputs`; this tick's mutation-driven cleanup
-    /// expirations are merged into it at the end, before the post-core
-    /// `sync_drone_queues`. Nothing here reads `outputs` otherwise — the
-    /// closed tick never observes scheduler results.
-    ///
-    /// Execution model:
-    /// - Power runs first (per world), exactly as before the wrapper
-    ///   split; it is disjoint from the pre-drained drone snapshot.
-    /// - Segments are bin-partitioned by `segment_id % worker_count`.
-    ///   Each worker locks its bin's segments and runs them. Bins are
-    ///   stable as long as the segment set and worker count are
-    ///   unchanged, so each segment runs on the same OS thread every
-    ///   tick (cache affinity).
-    /// - Power networks are held under read-guards for the full pass.
-    ///   The guards' lifetimes are captured by the closure via the
-    ///   scoped dispatch contract — no `Arc` cloning required.
-    ///
-    /// Station slots are NOT in segment execution order; drone IPC uses
-    /// the queues drained before the pass (in [`Self::run`]) and the
-    /// `NetworkOutputs` the post-core [`Self::sync_drone_queues`] writes
-    /// back to segment incoming buffers.
-    fn run_closed_tick(&mut self, outputs: &mut NetworkOutputs) {
-        let _span = info_span!("closed_tick").entered();
+    /// Runs the **drone-free, `NetworkOutputs`-free** front half of the
+    /// closed deterministic core tick (factory-spatial Step 5c-i-b):
+    /// PHASE 1 power generation/satisfaction + PHASE 1a fill active
+    /// power buffers, per world. `pub` STAY-core seam — in 5c-ii the
+    /// external `SpatialSim` driver calls this; it cannot name the
+    /// moving `SegmentSpatialState` / `NetworkOutputs` / cancel-lane,
+    /// so the five drone touchpoints that used to interleave here are
+    /// extracted into explicit driver-orchestrated phases ([`Self::run`]
+    /// in 5c-i) at the **exact** prior interleave (`step5c-design`
+    /// §3.3/§3.5). Body byte-verbatim from the former `run_closed_tick`
+    /// PHASE 1/1a; `current_tick` is bound from `self.current_tick`
+    /// (constant until tick-end [`Self::advance_tick`] — identical
+    /// value, byte-neutral).
+    pub fn run_closed_tick_core_pre(&mut self) {
+        let _span = info_span!("closed_tick_core_pre").entered();
 
         let current_tick = self.current_tick;
-
         // =====================================================================
         // PHASE 1: Power Generation & Satisfaction Calculation (per world)
         // =====================================================================
@@ -3363,72 +3557,38 @@ impl Universe {
                 dw.sanity_check_power();
             }
         }
+    }
 
-        // ---- &mut self pre-work -----------------------------------------
-        // The drone snapshot was drained in `run()` before the
-        // sequential scheduler; segments may refill their outgoing
-        // queues freely from here without affecting this tick.
+    /// Runs the **drone-free, `NetworkOutputs`-free** back half of the
+    /// closed deterministic core tick (factory-spatial Step 5c-i-b):
+    /// the `&self` parallel segment wave + research-counter merge. `pub`
+    /// STAY-core seam (see [`Self::run_closed_tick_core_pre`]). Body
+    /// byte-verbatim from the former `run_closed_tick` parallel-dispatch
+    /// and merge-research blocks; `current_tick` / `world_count` are
+    /// rebound from `self` (constant during the tick — identical
+    /// values, byte-neutral). The drone pre-drain (driver-extracted)
+    /// runs strictly before this; the drone post-gen and cleanup-merge
+    /// strictly after — the exact prior `run_closed_tick` interleave.
+    ///
+    /// Execution model:
+    /// - Segments are bin-partitioned by `segment_id % worker_count`.
+    ///   Each worker locks its bin's segments and runs them. Bins are
+    ///   stable as long as the segment set and worker count are
+    ///   unchanged, so each segment runs on the same OS thread every
+    ///   tick (cache affinity).
+    /// - Power networks are held under read-guards for the full pass.
+    ///   The guards' lifetimes are captured by the closure via the
+    ///   scoped dispatch contract — no `Arc` cloning required.
+    pub fn run_closed_tick_core_wave(&mut self) {
+        let _span = info_span!("closed_tick_core_wave").entered();
+        let current_tick = self.current_tick;
 
         // Per-segment power lookups read directly off the `&PowerNetwork`
         // ref tables built below — no precomputed `Vec<u64>` snapshots.
         // `PowerNetworkId` is world-local, so each world gets its own
         // `Vec<&PowerNetwork>` indexed by `network_id.0`; per-segment
         // dispatch through `segment_to_world` picks the right one.
-        // (`current_tick` is bound once at the top of this fn.)
         let world_count = self.worlds.capacity();
-
-        // Phase 2E: the inline compute_research_blocked block has been
-        // removed. `research_blocked_bitmap` is now mutated only via
-        // the `UniverseOp::UpdateResearchBlocked` apply path
-        // (`factory_protocol::mutation::apply_universe_op`), which
-        // runs ahead of segment / world mutation applies in
-        // `factory_server::execute_tick_impl`. The segment broadcast
-        // below reads the *last-applied* bitmap, exactly mirroring
-        // what every participant sees on the wire.
-
-        // Phase 1.6: apply due cancellations BEFORE flight events
-        // so cancelled flights' queued events are swept ahead of
-        // any state mutation. Server populates the queue from
-        // sync_drone_queues; clients (Phase 1.6C) populate it from
-        // the wire-ingest path.
-        self.apply_due_demand_expirations(current_tick);
-
-        // Auto-cleanup of completed flights: keep the render
-        // registry bounded across long sessions. Margin gives
-        // renderers a few ticks of grace for the trail to fade.
-        const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
-        self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
-
-        // Broadcast research-blocked bitmap and drain the
-        // per-segment apply queue. Drone side-effects flow
-        // exclusively through the apply queue populated by each
-        // tick's `FlightInfo` broadcast (server-local and client
-        // wire-ingest); cancellations apply through
-        // `apply_due_demand_expirations` above.
-        {
-            let _span = info_span!("segment_pre_phase").entered();
-            // Iterate via `all_segments_with_ids()` — the *identical*
-            // world-major / ascending-`SegmentId`-within-world order as
-            // the legacy `all_segment_arcs()` (§2 verified) — so the
-            // per-segment `SegmentSpatialState` (now in
-            // `Universe.segment_spatial`, factory-spatial Step 5a-i) is
-            // reached by id in the same order. The spatial `Mutex` is
-            // disjoint from the segment lock and from
-            // `&self.research_blocked_bitmap` (all sequential — the §2
-            // call-graph — so the lock is uncontended/byte-neutral).
-            for (seg_id, segment_arc) in self.all_segments_with_ids() {
-                let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                segment.set_research_blocked(&self.research_blocked_bitmap);
-                let mut spatial = self
-                    .segment_spatial
-                    .get(&seg_id)
-                    .expect("segment_spatial entry missing")
-                    .lock()
-                    .expect("spatial lock poisoned");
-                segment.drain_and_process_drone_events_at(&mut spatial, current_tick);
-            }
-        }
-
         // ---- &self parallel dispatch ------------------------------------
 
         let worker_count = self.pool.worker_count();
@@ -3535,46 +3695,16 @@ impl Universe {
                 }
             }
         }
+    }
 
-        // Generate outgoing drone messages for the next tick's drone
-        // phase. Same `all_segments_with_ids()` order as the pre-phase
-        // drain (§2); the spatial `Mutex` is disjoint from the segment
-        // lock and from `&self.transport_cost_registry` /
-        // `&self.network_config_ids` (all sequential post-parallel).
-        for (seg_id, segment_arc) in self.all_segments_with_ids() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let mut spatial = self
-                .segment_spatial
-                .get(&seg_id)
-                .expect("segment_spatial entry missing")
-                .lock()
-                .expect("spatial lock poisoned");
-            segment.generate_demand_requests(
-                &mut spatial,
-                &self.transport_cost_registry,
-                &self.network_config_ids,
-            );
-            segment.maybe_broadcast_capacity_updates(&mut spatial);
-        }
-
-        // Drain any mutation-driven `DemandExpired` entries buffered
-        // since the previous tick (today: station-removal cleanup
-        // populates these via `cleanup_drone_network_for_removed_station`).
-        // Merged into the existing `demand_expirations` channel so
-        // `sync_drone_queues` enqueues them into
-        // `pending_demand_expired_applies` (keyed by `apply_at_tick`)
-        // AND the wire-emit phase ships per-client copies via the
-        // per-flight broadcast filter. Drained unconditionally —
-        // both server-mode and client-mirror universes accumulate
-        // entries during mutation apply, but only the server ships
-        // them on the wire. The client's own local mutation-apply
-        // entries are correct cleanup signals on their own; the
-        // matching wire copy is a redundant `apply_demand_expired`
-        // call that idempotently no-ops on the already-cleared
-        // `pending_request`.
-        outputs
-            .demand_expirations
-            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
+    /// Advances the simulation clock by one tick (factory-spatial Step
+    /// 5c-i-b — the extracted `current_tick.wrapping_add(1)`). `pub`
+    /// CORE seam: the driver calls it as the tick-end phase, strictly
+    /// AFTER `sync_drone_queues` (which reads `current_tick`
+    /// pre-increment — `step5c-design` §3.3 MF1). Value-identical to
+    /// the prior end-of-`run` statement.
+    pub fn advance_tick(&mut self) {
+        self.current_tick = self.current_tick.wrapping_add(1);
     }
 
     // sync_drone_queues is in drone_coord.rs
@@ -3625,11 +3755,18 @@ impl Universe {
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
         assert!(
-            self.pending_drone_demand_expirations.is_empty(),
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
             "Universe::snapshot called mid-tick — mutation apply populated \
-             the drone-cleanup buffer but `run()` has not yet drained it. \
-             Snapshots are only valid between ticks; call `run()` before \
-             snapshotting."
+             the drone-cleanup buffer / structural log but `run()` has not \
+             yet drained + consumed it (factory-spatial Step 5c-i-b: a \
+             station-removal commit appends to `structural_log`; the \
+             tick-start drain in `run()` runs `consume_structural`, which \
+             then populates + drains `pending_drone_demand_expirations` \
+             within that same `run()` — so a capture between a direct \
+             apply and the next `run()` would read pre-consume \
+             `drone_networks`/`pending_requests`, diverging from the \
+             post-consume state HEAD captured at commit time). Snapshots \
+             are only valid between ticks; call `run()` before snapshotting."
         );
 
         let segments: Vec<_> = self
@@ -3671,10 +3808,12 @@ impl Universe {
     /// **identical** order — only grouped into this second struct.
     pub fn spatial_snapshot(&self) -> super::spatial_snapshot::SpatialSnapshot {
         assert!(
-            self.pending_drone_demand_expirations.is_empty(),
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
             "Universe::spatial_snapshot called mid-tick — mutation apply \
-             populated the drone-cleanup buffer but `run()` has not yet \
-             drained it. Snapshots are only valid between ticks; call \
+             populated the drone-cleanup buffer / structural log but \
+             `run()` has not yet drained + consumed it (factory-spatial \
+             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
+             rationale). Snapshots are only valid between ticks; call \
              `run()` before snapshotting."
         );
 
@@ -3730,10 +3869,12 @@ impl Universe {
     /// [`UniverseContext`]: super::snapshot::UniverseContext
     pub fn universe_context_snapshot(&self) -> super::snapshot::UniverseContext {
         assert!(
-            self.pending_drone_demand_expirations.is_empty(),
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
             "Universe::universe_context_snapshot called mid-tick — mutation \
-             apply populated the drone-cleanup buffer but `run()` has not yet \
-             drained it. Snapshots are only valid between ticks; call `run()` \
+             apply populated the drone-cleanup buffer / structural log but \
+             `run()` has not yet drained + consumed it (factory-spatial \
+             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
+             rationale). Snapshots are only valid between ticks; call `run()` \
              before snapshotting."
         );
 
@@ -3770,10 +3911,12 @@ impl Universe {
     /// [`SpatialUniverseContext`]: super::spatial_snapshot::SpatialUniverseContext
     pub fn spatial_universe_context(&self) -> super::spatial_snapshot::SpatialUniverseContext {
         assert!(
-            self.pending_drone_demand_expirations.is_empty(),
+            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
             "Universe::spatial_universe_context called mid-tick — mutation \
-             apply populated the drone-cleanup buffer but `run()` has not yet \
-             drained it. Snapshots are only valid between ticks; call `run()` \
+             apply populated the drone-cleanup buffer / structural log but \
+             `run()` has not yet drained + consumed it (factory-spatial \
+             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
+             rationale). Snapshots are only valid between ticks; call `run()` \
              before snapshotting."
         );
 
@@ -4296,6 +4439,10 @@ impl Universe {
             // The snapshot-capture invariant on the source side
             // guarantees it was empty at capture time.
             pending_drone_demand_expirations: Vec::new(),
+            // Structural-log is transient between-tick scratch (drained
+            // every tick at tick-start); the snapshot-capture invariant
+            // guarantees it was empty at capture time — restore empty.
+            structural_log: Vec::new(),
             // `active_flights` is render-only; it's omitted from
             // `UniverseSnapshot`/`SpatialSnapshot` and rebuilds
             // organically from the next `FlightInfo` broadcast.
