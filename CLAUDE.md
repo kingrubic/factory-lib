@@ -20,9 +20,9 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Compiled Mode](docs/claude/compiled-mode.md) — when a balanced segment skips intermediates: rules, decompile triggers, conservation contract, frozen-vs-stepped table
 - [Render Overlay](docs/claude/overlay.md) — value-prediction overlay (`OverlayService`) + pending-construction registry (`PendingConstructions`): determinism contract, lifecycle, domain composition, mismatch detection, listen-host symmetry
 - [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: tiered mutation wire types (Segment / World / Universe), per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
-- [Drone Subsystem](docs/claude/drone-subsystem.md) — server-authoritative drone-network architecture; post-Phase-1.6 wire envelope (`DroneSegmentOutputs { flights: Vec<FlightInfo>, demand_expirations: Vec<DemandExpired> }`, broadcast-per-flight); per-segment apply queue keyed by tick; `Universe::active_flights` render-only registry; `drone_apply_delay` knob; bundle-level replay rejection via `ServerTick.tick`; snapshot policy
+- [Drone Subsystem](docs/claude/drone-subsystem.md) — the server-authoritative drone-network **design-of-record** (Phase 1.5/1.6): replication model, broadcast-per-flight wire envelope, per-segment apply queue, `drone_apply_delay`, snapshot policy. **The drone subsystem was since extracted to the `factory-spatial` crate (Steps 0–6) — for the as-built crate boundary, the `SpatialSim` driver, and the `Addon`/`CompositionDriver` orchestrator see [Spatial Boundary](docs/claude/spatial-boundary.md) (authoritative for placement); this doc's scheduler/wire *design rationale* remains accurate, its `Universe::*` driver/mode mechanics are pre-extraction**
 - [Universe-Mutation Audit](docs/claude/universe-mutation-audit.md) — per-slice catalogue of universe-level mutable state: current mutators, wire-coverage status, sibling-family decisions for future `UniverseOp` variants
-- [Spatial Boundary](docs/claude/spatial-boundary.md) — the `factory-core` ⊥ `factory-spatial` crate cut (landed 5c-ii): ownership/dependency diagram, the dev-only `factory-core→factory-spatial` edge + `cargo tree -e normal` closed-core proof, the `SpatialSim` driver, the §7.4 segment-spatial lazy-reconcile, byte-identity contract. Keep current with the boundary (maintenance clause inside)
+- [Spatial Boundary](docs/claude/spatial-boundary.md) — **authoritative** for the `factory-core` ⊥ `factory-spatial` crate cut (Steps 0–6 landed): ownership/dependency diagram, the dev-only `factory-core→factory-spatial` edge + `cargo tree -e normal` closed-core proof, the `SpatialSim` driver + the `composition::{Addon, CompositionDriver}` multi-addon orchestrator (single trailing `advance_tick`; `pub` seams stay, re-encapsulation deferred — no concrete 2nd consumer), the §7.4 segment-spatial lazy-reconcile, byte-identity contract. Keep current with the boundary (maintenance clause inside)
 
 ## Build and Test Commands
 
@@ -96,27 +96,47 @@ This is a Cargo workspace for factory game simulation with transport-agnostic cl
 factory-lib/
 ├── Cargo.toml                    # Workspace root
 ├── crates/
-│   ├── factory-types/           # Shared primitives + IDs (wire format)
-│   ├── factory-core/            # Deterministic segment simulation
-│   ├── factory-protocol/        # Network messages (rkyv serialization)
-│   ├── factory-server/          # Authoritative simulation server (transport-agnostic)
-│   └── factory-client/          # Game engine integration library
+│   ├── factory-types/            # Shared primitives + IDs (wire format)
+│   ├── factory-spatial-types/    # Leaf: geometry + drone/spatial wire enums
+│   ├── factory-core/             # CLOSED deterministic sim (no drone/scheduler)
+│   ├── factory-protocol/         # Core network messages (rkyv serialization)
+│   ├── factory-spatial/          # Drone/spatial subsystem + SpatialSim driver
+│   │                             #   + the Addon/CompositionDriver orchestrator
+│   ├── factory-spatial-protocol/ # Spatial wire messages (no factory-protocol edge)
+│   ├── factory-server/           # Authoritative server (composes core ⊕ SpatialSim)
+│   ├── factory-client/           # Game-engine integration (core ⊕ mirror SpatialSim)
+│   └── factory-host/             # In-process ListenHost (server+client co-located)
 ```
 
 ### Crate Dependency Graph
 
+The factory-spatial extraction (Steps 0–6, landed) split the drone/spatial
+subsystem out of `factory-core` into `factory-spatial`, layered **on top**
+of the closed core. **`docs/claude/spatial-boundary.md` is the
+authoritative ownership/dependency diagram** (kept current by its
+maintenance clause); the summary:
+
 ```
-              factory-types
-                    │
-          ┌─────────┼─────────┐
-          │         │         │
-          ▼         ▼         ▼
-     factory-core  factory-protocol
-          │         │         │
-          ├─────────┼─────────┤
-          │         │         │
-          ▼         ▼         ▼
-     factory-server      factory-client
+        factory-types          factory-spatial-types   (leaf primitives)
+             │  └──────┬───────────┘   │
+             ▼         ▼               ▼
+       ┌──── factory-core ────┐   (CLOSED deterministic sim; no drone/
+       │  (dev-only ⇕ cycle)  │    scheduler; exposes the pub sub-tick
+       │                      ▼    seams the orchestrator drives)
+       │              factory-spatial ──────► (SpatialSim: Addon +
+       │              ▲       ▲                 CompositionDriver/Addon;
+       ▼              │       │                 drone scheduler/flights)
+  factory-protocol    │   factory-spatial-protocol   (NO factory-protocol
+       │              │       │                       edge — one-way)
+       └──────┬───────┴───┬───┘
+              ▼            ▼
+   factory-server   factory-client   ──►  factory-host
+   (compose core ⊕ SpatialSim, PAIRED; the embedder runs the
+    CompositionDriver / SpatialSim::tick — core never calls into spatial)
+
+  closed-core proof:  cargo tree -e normal -p factory-core  ⊅  factory-spatial
+  (factory-core's ONLY factory-spatial edge is [dev-dependencies]; CI #[test]
+   `crates/factory-spatial/tests/closed_core_boundary.rs`)
 ```
 
 ### Crate Descriptions
@@ -124,10 +144,14 @@ factory-lib/
 | Crate | Description |
 |-------|-------------|
 | **factory-types** | Shared ID types and primitives with rkyv derives for wire format |
-| **factory-core** | Deterministic simulation: segments, factories, belts, power, drones |
-| **factory-protocol** | Network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
-| **factory-server** | Authoritative simulation: ticks the full `World`, validates mutations, emits protocol messages — transport is the embedder's job |
-| **factory-client** | Client library for Bevy/Godot with local simulation + server sync |
+| **factory-spatial-types** | Leaf crate: world/station geometry + the drone/spatial wire enums (`DemandExpired`, `FlightInfo`, …) — split out so the closed core can name them without a spatial dep |
+| **factory-core** | **Closed** deterministic simulation: segments, factories, belts, power, fluid, research. **No drone scheduler/networks** (extracted). Exposes the generic two-lane effect seam + the `pub` closed-tick sub-phase seams (`run_closed_tick_core_pre`/`_core_wave`/`advance_tick`/`prepare_sync_bitmaps_all`/`drain_structural_log`) the external driver sequences |
+| **factory-protocol** | Core network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
+| **factory-spatial** | The drone/spatial subsystem layered on top of the closed core: `DroneNetwork`/scheduler/`FlightArrays`, the `SpatialSim` driver, per-segment spatial state, and the generic **`composition::{Addon, CompositionDriver}`** multi-addon orchestrator (`SpatialSim` is the production `Addon`; `SpatialSim::tick` = `CompositionDriver::run([self]); take_outputs()`) |
+| **factory-spatial-protocol** | Spatial wire messages (`SpatialTick`, `DroneSegmentOutputs`, resync projections). Depends on `factory-spatial`/`factory-core`; **no `factory-protocol` edge** (one-way) |
+| **factory-server** | Authoritative simulation: composes `core ⊕ SpatialSim` (paired), ticks via the driver, validates mutations, emits protocol messages — transport is the embedder's job |
+| **factory-client** | Client library for Bevy/Godot: local closed core + a mirror `SpatialSim` (scheduler gated off) synced from the wire |
+| **factory-host** | In-process `ListenHost` — server + client co-located for single-player / integration tests |
 
 ## Key Type Aliases
 

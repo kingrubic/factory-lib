@@ -1,8 +1,26 @@
 # Drone subsystem
 
+> **⚠️ Status (factory-spatial extraction, Steps 0–6 landed).** The drone
+> subsystem described here was **extracted out of `factory-core` into the
+> `factory-spatial` crate**. [`spatial-boundary.md`](spatial-boundary.md)
+> is **authoritative** for the as-built crate boundary, the `SpatialSim`
+> driver, and the generic `composition::{Addon, CompositionDriver}`
+> orchestrator (`SpatialSim` is the production `Addon`; the embedder runs
+> `CompositionDriver` / `SpatialSim::tick`, never an in-core run loop).
+> This document remains the **design-of-record for the scheduler /
+> replication / wire model** — that rationale is still accurate — but its
+> *driver and mode mechanics* are pre-extraction: wherever it says
+> `Universe::run`, read `SpatialSim::tick` (under `CompositionDriver`);
+> `Universe::is_client_mirror` (the field/accessor/assert) was deleted in
+> Step 5d and the client-mirror mode now lives solely on
+> `SpatialSim::is_client_mirror()`; `Universe::active_flights` is now
+> `SpatialSim::active_flights`; and the scheduler/`DroneNetwork`/
+> `FlightArrays`/`pending_requests`/cancel-lane all live in
+> `factory-spatial`. `factory-core` is the closed, drone-free sim.
+
 Design-of-record for the cross-segment / cross-world drone scheduler and its server / client responsibility split. Companion to [`server-roadmap.md`](server-roadmap.md) (the wire-protocol and phasing context) and [`networking.md`](networking.md) (the per-tick wire envelope inventory).
 
-**Date drafted:** 2026-05-08. Phase 1.5 (drone server-authority) is the implementation phase that brings the code into line with this design; until Phase 1.5 lands the implementation differs (see §"Implementation status" at the bottom).
+**Date drafted:** 2026-05-08. Phase 1.5 (drone server-authority) is the implementation phase that brings the code into line with this design; until Phase 1.5 lands the implementation differs (see §"Implementation status" at the bottom). **The factory-spatial extraction (Steps 0–6, see the status banner above + [`spatial-boundary.md`](spatial-boundary.md)) subsequently relocated this subsystem to its own crate; the design below is unchanged in intent.**
 
 ## 1. Purpose
 

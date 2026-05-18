@@ -10,7 +10,17 @@ library and owns everything outside the sim.
 - Factories, recipes, power networks, fluid networks, belts, routers, storage.
 - Drone logistics: station placement, drone dispatch, inter-segment transport,
   cross-world transport cost (computed from world-level coordinates).
-- Deterministic tick execution and multi-world orchestration via `Universe`.
+  **Architecture note:** drone logistics is in scope *for the library* but is
+  **not** in `factory-core` — it was extracted (Steps 0–6) to the
+  `factory-spatial` crate, which layers **on top** of the closed,
+  drone-free `factory-core` deterministic sim via the public seams + the
+  generic `composition::{Addon, CompositionDriver}` orchestrator. Why this
+  is a hard crate cut (not a module) and how a future spatial-style
+  subsystem layers the same way (as an `Addon`, never inside
+  `factory-core`) is [`spatial-boundary.md`](spatial-boundary.md).
+- Deterministic tick execution and multi-world orchestration via `Universe`
+  (the closed core); the per-tick driver loop is the embedder running the
+  `factory-spatial` `CompositionDriver` / `SpatialSim::tick`.
 - Serialization of simulation state.
 - Client-side lazy cache + interpolation (`factory-client`) driven by explicit
   observation sets so the render layer can read smooth values via `RenderTick`.
