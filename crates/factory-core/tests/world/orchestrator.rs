@@ -14,6 +14,7 @@ use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{FactorySpec, StationSpec};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FactoryId, ItemBatch, PowerNetworkId, PowerNodeId, SegmentId,
@@ -27,17 +28,18 @@ use factory_types::{
 #[test]
 fn world_runs_segment_without_power() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1))
         .build();
 
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Start cycle, remaining = 1
     // Tick 1: Complete cycle, emit output
-    universe.run();
-    universe.run();
+    spatial.tick(&mut universe);
+    spatial.tick(&mut universe);
 
     // Check connection buffer for factory output
     let segment_lock = universe.segment(segment).unwrap();
@@ -55,6 +57,7 @@ fn world_runs_segment_without_power() {
 #[test]
 fn world_runs_segment_with_power() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -76,13 +79,13 @@ fn world_runs_segment_with_power() {
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
         .build_for_world(&universe, world);
 
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Generate power, start cycle, remaining = 1
     // Tick 1: Complete cycle, emit output
-    universe.run();
-    universe.run();
+    spatial.tick(&mut universe);
+    spatial.tick(&mut universe);
 
     // Factory should have produced output (satisfaction = 100%)
     // Check connection buffer for factory output
@@ -117,6 +120,7 @@ fn world_runs_segment_with_power() {
 #[test]
 fn factory_stalls_without_power() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power node with NO generators
     let power_node = {
@@ -129,10 +133,10 @@ fn factory_stalls_without_power() {
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
         .build_for_world(&universe, world);
 
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run for 1 tick - no power, factory should stall
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Factory should NOT have produced output (stalled due to no power)
     // Check connection buffer for factory output
@@ -153,6 +157,7 @@ fn factory_stalls_without_power() {
 #[test]
 fn factory_wakes_when_power_becomes_available() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power node with NO generators initially
     let power_node = {
@@ -166,10 +171,10 @@ fn factory_wakes_when_power_becomes_available() {
         .build_for_world(&universe, world);
 
     let fid = FactoryId::new(0);
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run for 1 tick - no power, factory should stall (satisfaction = 0)
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Helper to get output buffer item count
     let get_output_count = |universe: &Universe| -> u16 {
@@ -224,8 +229,8 @@ fn factory_wakes_when_power_becomes_available() {
     // With atomic emit+start, a 1-tick cycle needs 2 ticks after power arrives:
     // Tick 2: Power available, factory wakes, starts cycle, remaining = 1
     // Tick 3: Complete cycle, emit output
-    universe.run();
-    universe.run();
+    spatial.tick(&mut universe);
+    spatial.tick(&mut universe);
 
     // Factory should have produced output (power arrived, factory woke)
     assert_eq!(
@@ -417,11 +422,12 @@ fn commit_segment_batch_invalid_id_returns_none() {
 #[test]
 fn remove_segment_removes_from_world() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1))
         .build();
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Verify factory exists
     assert_eq!(
@@ -436,7 +442,7 @@ fn remove_segment_removes_from_world() {
     );
 
     // Remove segment
-    assert!(universe.remove_segment(segment));
+    assert!(spatial.remove_segment(&mut universe, segment));
 
     // Segment should no longer exist
     assert!(universe.segment(segment).is_none());
@@ -446,13 +452,15 @@ fn remove_segment_removes_from_world() {
 #[test]
 fn remove_segment_invalid_id_returns_none() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    assert!(!universe.remove_segment(SegmentId::new(999, 0)));
+    assert!(!spatial.remove_segment(&mut universe, SegmentId::new(999, 0)));
 }
 
 #[test]
 fn remove_segment_unregisters_power_consumers() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -473,13 +481,13 @@ fn remove_segment_unregisters_power_consumers() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 2, 1).with_power_consumer(power_node, 100))
         .build_for_world(&universe, world);
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // With atomic emit+start, a 1-tick cycle needs 2 ticks:
     // Tick 0: Start cycle, remaining = 1
     // Tick 1: Complete cycle, emit output
-    universe.run();
-    universe.run();
+    spatial.tick(&mut universe);
+    spatial.tick(&mut universe);
 
     // Factory should have produced (power available)
     // Check connection buffer for factory output
@@ -497,10 +505,10 @@ fn remove_segment_unregisters_power_consumers() {
     }
 
     // Remove segment
-    universe.remove_segment(segment);
+    spatial.remove_segment(&mut universe, segment);
 
     // Universe should still run without crashing
-    universe.run();
+    spatial.tick(&mut universe);
 }
 
 // =========================================================================
@@ -510,6 +518,7 @@ fn remove_segment_unregisters_power_consumers() {
 #[test]
 fn world_power_network_query_methods() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -537,7 +546,7 @@ fn world_power_network_query_methods() {
         .unwrap();
 
     // Run one tick to update satisfaction
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Test query methods
     assert_eq!(
@@ -665,6 +674,7 @@ fn network_stats_returns_bundled_statistics() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -698,7 +708,7 @@ fn network_stats_returns_bundled_statistics() {
         .unwrap();
 
     // Run one tick to update satisfaction
-    universe.run();
+    spatial.tick(&mut universe);
 
     let stats = universe
         .network_stats(network_id)
@@ -727,6 +737,7 @@ fn power_node_stats_looks_up_network() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Add a power node (this creates a singleton network)
     let node_id = {
@@ -755,7 +766,7 @@ fn power_node_stats_looks_up_network() {
         .attach_passive_generator(_gen, node_id)
         .unwrap();
     // Run one tick to update satisfaction
-    universe.run();
+    spatial.tick(&mut universe);
 
     let stats = universe
         .world(node_id.world)
@@ -807,6 +818,7 @@ fn factory_builder_with_power_consumer() {
 #[test]
 fn drone_logistics_end_to_end() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -825,11 +837,11 @@ fn drone_logistics_end_to_end() {
         .unwrap();
 
     // Create drone network
-    let _drone_network_id = universe.add_drone_network();
+    let _drone_network_id = spatial.add_drone_network();
 
     // Create segment with ID 0
     let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Create supplier station at origin with items (using segment-local API)
     let supplier_config = StationConfig::new(
@@ -908,7 +920,7 @@ fn drone_logistics_end_to_end() {
     // - Capacity broadcast (every 10 ticks)
     // - Trip scheduling (demander pulls from supplier via network)
     // - Flight there and back (distance 50: 30 + ceil(50*0.1) = 35 ticks one-way)
-    run_checked(&mut universe, segment, 100);
+    run_checked(&mut universe, &mut spatial, segment, 100);
 
     // Demander should have received items
     let demander_items = universe
@@ -946,6 +958,7 @@ fn drone_logistics_end_to_end() {
 #[test]
 fn segment_local_capacity_broadcasting() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power via node-based API
     let power_node = {
@@ -964,14 +977,18 @@ fn segment_local_capacity_broadcasting() {
         .unwrap();
 
     // Create drone network
-    let _drone_network_id = universe.add_drone_network();
+    let _drone_network_id = spatial.add_drone_network();
 
     // Create two segments (simulating parallel segments)
     let segment_0 = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
-    let segment_0_id = universe.add_segment(world, segment_0).unwrap();
+    let segment_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     let segment_1 = SegmentBuilder::new().with_id(SegmentId::new(1, 0)).build();
-    let segment_1_id = universe.add_segment(world, segment_1).unwrap();
+    let segment_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Add a supplier station to segment 0 using segment-local API
     let item_type = 42;
@@ -1011,7 +1028,7 @@ fn segment_local_capacity_broadcasting() {
 
     // Verify initial state: segment 1's cache should be empty
     assert!(
-        universe
+        spatial
             .segment_spatial(segment_1_id)
             .unwrap()
             .lock()
@@ -1024,10 +1041,15 @@ fn segment_local_capacity_broadcasting() {
 
     // Run universe for enough ticks to trigger capacity broadcast
     // (broadcast happens every CAPACITY_BROADCAST_INTERVAL ticks)
-    run_checked_multi(&mut universe, &[segment_0_id, segment_1_id], 15);
+    run_checked_multi(
+        &mut universe,
+        &mut spatial,
+        &[segment_0_id, segment_1_id],
+        15,
+    );
 
     // Now segment 1's cache should have the supplier's capacity
-    let segment_1_lock = universe.segment_spatial(segment_1_id).unwrap();
+    let segment_1_lock = spatial.segment_spatial(segment_1_id).unwrap();
     let segment_1_guard = segment_1_lock.lock().unwrap();
     let cache = segment_1_guard.drone_queues().supplier_cache();
 
@@ -1082,6 +1104,7 @@ use super::super::common::add_power_network_in;
 /// produces 2 of `item_type` per cycle and consumes `consumer_power` per tick.
 fn powered_source_segment(
     universe: &mut Universe,
+    spatial: &mut SpatialSim,
     world_id: factory_types::WorldId,
     item_type: factory_types::ItemType,
     power_node: PowerNodeRef,
@@ -1096,8 +1119,8 @@ fn powered_source_segment(
             FactoryBuilder::source(item_type, 2, 1).with_power_consumer(power_node, consumer_power),
         )
         .build();
-    universe
-        .add_segment(world_id, segment)
+    spatial
+        .add_segment(universe, world_id, segment)
         .expect("add_segment should succeed")
 }
 
@@ -1115,15 +1138,16 @@ fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
 #[test]
 fn segment_ids_are_universe_unique_across_worlds() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let world_a = world;
     let world_b = universe.add_world(WorldCoords::default());
 
-    let seg_a = universe
-        .add_segment(world_a, SegmentBuilder::new().build())
+    let seg_a = spatial
+        .add_segment(&mut universe, world_a, SegmentBuilder::new().build())
         .expect("add to world A");
-    let seg_b = universe
-        .add_segment(world_b, SegmentBuilder::new().build())
+    let seg_b = spatial
+        .add_segment(&mut universe, world_b, SegmentBuilder::new().build())
         .expect("add to world B");
 
     assert_ne!(
@@ -1152,6 +1176,7 @@ fn universe_new_creates_empty() {
 #[test]
 fn two_worlds_run_basic() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let world_a = world;
     let world_b = universe.add_world(WorldCoords::default());
@@ -1159,11 +1184,11 @@ fn two_worlds_run_basic() {
     let (node_a, _net_a) = add_power_network_in(&mut universe, world_a, 1000);
     let (node_b, _net_b) = add_power_network_in(&mut universe, world_b, 1000);
 
-    let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
-    let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
+    let seg_a = powered_source_segment(&mut universe, &mut spatial, world_a, 1, node_a, 100);
+    let seg_b = powered_source_segment(&mut universe, &mut spatial, world_b, 2, node_b, 100);
 
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     assert!(
@@ -1183,6 +1208,7 @@ fn two_worlds_run_basic() {
 #[test]
 fn two_worlds_isolation_under_starvation() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let world_a = world;
     let world_b = universe.add_world(WorldCoords::default());
@@ -1197,11 +1223,11 @@ fn two_worlds_isolation_under_starvation() {
     // World B: power node + generator → 100% satisfaction.
     let (node_b, net_b) = add_power_network_in(&mut universe, world_b, 1000);
 
-    let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
-    let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
+    let seg_a = powered_source_segment(&mut universe, &mut spatial, world_a, 1, node_a, 100);
+    let seg_b = powered_source_segment(&mut universe, &mut spatial, world_b, 2, node_b, 100);
 
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     assert_eq!(
@@ -1240,26 +1266,27 @@ fn two_worlds_isolation_under_starvation() {
 /// because output counts catch divergences a hash collision could mask.
 #[test]
 fn two_worlds_determinism_threads() {
-    fn build(thread_count: usize) -> (Universe, SegmentId, SegmentId) {
+    fn build(thread_count: usize) -> (Universe, SpatialSim, SegmentId, SegmentId) {
         let mut universe = Universe::new_with_threads(thread_count);
+        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let world_a = world;
         let world_b = universe.add_world(WorldCoords::default());
         let (node_a, _) = add_power_network_in(&mut universe, world_a, 1000);
         let (node_b, _) = add_power_network_in(&mut universe, world_b, 1000);
-        let seg_a = powered_source_segment(&mut universe, world_a, 1, node_a, 100);
-        let seg_b = powered_source_segment(&mut universe, world_b, 2, node_b, 100);
-        (universe, seg_a, seg_b)
+        let seg_a = powered_source_segment(&mut universe, &mut spatial, world_a, 1, node_a, 100);
+        let seg_b = powered_source_segment(&mut universe, &mut spatial, world_b, 2, node_b, 100);
+        (universe, spatial, seg_a, seg_b)
     }
 
-    let (mut seq, seq_a, seq_b) = build(1);
-    let (mut par, par_a, par_b) = build(4);
+    let (mut seq, mut seq_s, seq_a, seq_b) = build(1);
+    let (mut par, mut par_s, par_a, par_b) = build(4);
     assert_eq!(seq_a, par_a);
     assert_eq!(seq_b, par_b);
 
     for tick in 0..20 {
-        seq.run();
-        par.run();
+        seq_s.tick(&mut seq);
+        par_s.tick(&mut par);
         let so_a = factory_output_count(&seq, seq_a);
         let po_a = factory_output_count(&par, par_a);
         let so_b = factory_output_count(&seq, seq_b);
@@ -1274,9 +1301,10 @@ fn two_worlds_determinism_threads() {
 #[test]
 fn add_world_then_segment_lookup() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let new_world = universe.add_world(WorldCoords::default());
-    let seg = universe
-        .add_segment(new_world, SegmentBuilder::new().build())
+    let seg = spatial
+        .add_segment(&mut universe, new_world, SegmentBuilder::new().build())
         .expect("add_segment should succeed");
     assert_eq!(universe.world_for_segment(seg), Some(new_world));
     assert!(universe.segment(seg).is_some(), "segment lookup must work");
@@ -1336,21 +1364,26 @@ fn cross_world_power_connect_errors() {
 #[test]
 fn client_universe_run_is_no_op_for_drone_networks() {
     let mut universe = Universe::new_client();
+    let mut spatial = SpatialSim::new_client_mirror();
     assert!(
         universe.is_client_mirror(),
         "Universe::new_client() must set is_client_mirror"
     );
+    assert!(
+        spatial.is_client_mirror(),
+        "SpatialSim::new_client_mirror() must set is_client_mirror"
+    );
     let world = universe.add_world(WorldCoords::default());
     // A drone network present so the scheduler-loop branch is reachable
     // — the gate must skip it regardless.
-    let _net = universe.add_drone_network();
+    let _net = spatial.add_drone_network();
     let seg = SegmentBuilder::new().build_for_world(&universe, world);
-    let _seg_id = universe
-        .add_segment(world, seg)
+    let _seg_id = spatial
+        .add_segment(&mut universe, world, seg)
         .expect("add_segment must succeed");
 
     // First tick exercises the gated path.
-    let outputs = universe.run();
+    let outputs = spatial.tick(&mut universe);
     assert!(
         outputs.flights.is_empty(),
         "client mode must produce no flights (got {})",
@@ -1365,10 +1398,15 @@ fn client_universe_run_is_no_op_for_drone_networks() {
     // be empty too because there's no demand pressure, but the gate
     // is at least reached). Spot-check that `is_client_mirror` differs.
     let mut server_universe = Universe::new_sequential();
+    let server_spatial = SpatialSim::new();
     let _ = server_universe.add_world(WorldCoords::default());
     assert!(
         !server_universe.is_client_mirror(),
         "Universe::new_sequential() must default to server mode"
+    );
+    assert!(
+        !server_spatial.is_client_mirror(),
+        "SpatialSim::new() must default to server mode"
     );
 }
 
@@ -1387,11 +1425,13 @@ fn client_universe_run_is_no_op_for_drone_networks() {
 /// the same Universe::run loop the cleanup runs in.
 fn setup_supplier_demander() -> (
     Universe,
+    SpatialSim,
     SegmentId,
     factory_types::StationRef,
     factory_types::StationRef,
 ) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(WorldCoords::default());
     let power_node = factory_types::PowerNodeRef::new(
         world,
@@ -1408,10 +1448,10 @@ fn setup_supplier_demander() -> (
         .attach_passive_generator(gen_id, power_node)
         .unwrap();
 
-    let _drone_net = universe.add_drone_network();
+    let _drone_net = spatial.add_drone_network();
 
     let segment = SegmentBuilder::new().with_id(SegmentId::new(0, 0)).build();
-    let segment = universe.add_segment(world, segment).unwrap();
+    let segment = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(1, 100, false)],
@@ -1467,7 +1507,7 @@ fn setup_supplier_demander() -> (
         }
     };
 
-    (universe, segment, supplier_ref, demander_ref)
+    (universe, spatial, segment, supplier_ref, demander_ref)
 }
 
 /// C3 regression — supplier-removal mid-flight must release the
@@ -1488,20 +1528,21 @@ fn setup_supplier_demander() -> (
 /// safety-net threshold.
 #[test]
 fn supplier_removal_releases_demander_reservation_no_panic() {
-    let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();
+    let (mut universe, mut spatial, segment, supplier_ref, demander_ref) =
+        setup_supplier_demander();
 
     // Run enough ticks to dispatch a flight from supplier to demander
     // (capacity broadcast + scheduling + dispatch). The flight needs
     // travel_ticks to complete, but we only care that a pending_request
     // exists on the demander side for the supplier to be in-flight to.
     for _ in 0..30 {
-        let _ = universe.run();
+        let _ = spatial.tick(&mut universe);
     }
 
     // Confirm the demander has a pending_request — if not, the test
     // setup didn't trigger a dispatch and the rest is meaningless.
     let pending_count_before = {
-        let arc = universe.segment_spatial(segment).unwrap();
+        let arc = spatial.segment_spatial(segment).unwrap();
         let seg = arc.lock().unwrap();
         seg.pending_requests().len()
     };
@@ -1522,12 +1563,12 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
         .commit_segment_batch(segment, batch)
         .expect("segment must exist")
         .expect("commit must succeed");
-    let _ = universe.run();
+    let _ = spatial.tick(&mut universe);
 
     // Run well past DEMAND_REQUEST_TIMEOUT (200 ticks) to confirm
     // the safety-net `debug_assert!(false)` doesn't trip.
     for _ in 0..250 {
-        let _ = universe.run();
+        let _ = spatial.tick(&mut universe);
     }
 
     // Demander's `pending_requests` should be drained — either by the
@@ -1535,7 +1576,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
     // delivery path. Either way, no entry older than DEMAND_REQUEST_TIMEOUT
     // should remain.
     let pending_count_after = {
-        let arc = universe.segment_spatial(segment).unwrap();
+        let arc = spatial.segment_spatial(segment).unwrap();
         let seg = arc.lock().unwrap();
         seg.pending_requests().len()
     };
@@ -1570,11 +1611,12 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
 /// fires identically on server and client.
 #[test]
 fn supplier_removal_drone_return_decrements_owner_in_flight() {
-    let (mut universe, segment, supplier_ref, demander_ref) = setup_supplier_demander();
+    let (mut universe, mut spatial, segment, supplier_ref, demander_ref) =
+        setup_supplier_demander();
 
     // Get to a state where a flight is in progress.
     for _ in 0..30 {
-        let _ = universe.run();
+        let _ = spatial.tick(&mut universe);
     }
 
     // Snapshot the demander's drone counts BEFORE removal. The
@@ -1606,7 +1648,7 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     // at the owner. travel_ticks for distance 50 is ~35; give plenty
     // of headroom.
     for _ in 0..120 {
-        let _ = universe.run();
+        let _ = spatial.tick(&mut universe);
     }
 
     let in_flight_after = {
@@ -1630,11 +1672,12 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
 #[test]
 fn remove_world_cache_drops_empty_world() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     assert!(universe.world(world).is_some());
 
-    let removed = universe
-        .remove_world_cache(world)
+    let removed = spatial
+        .remove_world_cache(&mut universe, world)
         .expect("first call returns Some for an existing world");
     assert_eq!(removed.world_id, world);
     assert!(
@@ -1650,12 +1693,13 @@ fn remove_world_cache_drops_empty_world() {
 #[test]
 fn remove_world_cache_drops_segments_and_reverse_index() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_a = universe
-        .add_segment(world, SegmentBuilder::new().build())
+    let seg_a = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
         .unwrap();
-    let seg_b = universe
-        .add_segment(world, SegmentBuilder::new().build())
+    let seg_b = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
         .unwrap();
 
     // Sanity: both segments resolve back to the world via the reverse
@@ -1663,8 +1707,8 @@ fn remove_world_cache_drops_segments_and_reverse_index() {
     assert_eq!(universe.world_for_segment(seg_a), Some(world));
     assert_eq!(universe.world_for_segment(seg_b), Some(world));
 
-    let removed = universe
-        .remove_world_cache(world)
+    let removed = spatial
+        .remove_world_cache(&mut universe, world)
         .expect("returns Some for an existing world");
     assert_eq!(removed.world_id, world);
     assert_eq!(
@@ -1685,11 +1729,12 @@ fn remove_world_cache_drops_segments_and_reverse_index() {
 #[test]
 fn remove_world_cache_is_idempotent() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
-    assert!(universe.remove_world_cache(world).is_some());
+    assert!(spatial.remove_world_cache(&mut universe, world).is_some());
     assert!(
-        universe.remove_world_cache(world).is_none(),
+        spatial.remove_world_cache(&mut universe, world).is_none(),
         "second call on a missing world returns None"
     );
 }
@@ -1701,19 +1746,20 @@ fn remove_world_cache_preserves_drone_networks() {
     // their stations. (Servicing-station enumeration happens via the
     // station-cascade in UniverseOp::RemoveWorld, not here.)
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let net = universe.add_drone_network();
-    assert_eq!(universe.drone_network_count(), 1);
+    let net = spatial.add_drone_network();
+    assert_eq!(spatial.drone_network_count(), 1);
 
-    universe.remove_world_cache(world);
+    spatial.remove_world_cache(&mut universe, world);
 
     assert_eq!(
-        universe.drone_network_count(),
+        spatial.drone_network_count(),
         1,
         "drone network survives world-cache drop"
     );
     assert!(
-        universe.drone_networks_iter().any(|(id, _)| id == net),
+        spatial.drone_networks_iter().any(|(id, _)| id == net),
         "the surviving network is the one we added"
     );
 }
@@ -1721,16 +1767,17 @@ fn remove_world_cache_preserves_drone_networks() {
 #[test]
 fn remove_world_cache_leaves_other_worlds_intact() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
     let world_b = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_a = universe
-        .add_segment(world_a, SegmentBuilder::new().build())
+    let seg_a = spatial
+        .add_segment(&mut universe, world_a, SegmentBuilder::new().build())
         .unwrap();
-    let seg_b = universe
-        .add_segment(world_b, SegmentBuilder::new().build())
+    let seg_b = spatial
+        .add_segment(&mut universe, world_b, SegmentBuilder::new().build())
         .unwrap();
 
-    universe.remove_world_cache(world_a);
+    spatial.remove_world_cache(&mut universe, world_a);
 
     assert!(universe.world(world_a).is_none());
     assert!(universe.world(world_b).is_some(), "sibling world untouched");

@@ -43,6 +43,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use factory_core::SimHost;
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::WorldId;
 
 use crate::{
@@ -65,6 +66,11 @@ use crate::{
 pub struct SimSlot {
     pub(crate) host: SimHost,
     pub(crate) sim_state: SimState,
+    /// factory-spatial Step 5c-ii: the paired spatial/drone driver,
+    /// held under the same sim `Mutex` as `host`/`sim_state` so the
+    /// sim thread ticks `host` ⊕ `spatial` together while render
+    /// threads hold only the disjoint services `RwLock`.
+    pub(crate) spatial: SpatialSim,
 }
 
 /// Multi-threaded wrapper around [`NetworkedClient`].
@@ -81,9 +87,13 @@ impl ConcurrentNetworkedClient {
     /// the bare client carries (assigned segments, observation set,
     /// pending requests) is preserved.
     pub fn from_inner(inner: NetworkedClient) -> Self {
-        let (host, sim_state, services) = inner.into_parts();
+        let (host, sim_state, services, spatial) = inner.into_parts();
         Self {
-            sim: Mutex::new(SimSlot { host, sim_state }),
+            sim: Mutex::new(SimSlot {
+                host,
+                sim_state,
+                spatial,
+            }),
             services: RwLock::new(services),
         }
     }
@@ -92,9 +102,13 @@ impl ConcurrentNetworkedClient {
     /// teardown, and one-off setup-time mutations that aren't on the
     /// concurrent wrapper's API surface.
     pub fn into_inner(self) -> NetworkedClient {
-        let SimSlot { host, sim_state } = self.sim.into_inner();
+        let SimSlot {
+            host,
+            sim_state,
+            spatial,
+        } = self.sim.into_inner();
         let services = self.services.into_inner();
-        NetworkedClient::from_parts(host, sim_state, services)
+        NetworkedClient::from_parts(host, sim_state, services, spatial)
     }
 
     /// Phase 1 (sim advance). Holds the sim Mutex and (Phase-3 hardening)
@@ -110,8 +124,12 @@ impl ConcurrentNetworkedClient {
     pub fn tick_sim(&self) -> Vec<ClientOutput> {
         let mut sim = self.sim.lock();
         let mut services = self.services.write();
-        let SimSlot { host, sim_state } = &mut *sim;
-        tick_sim_inner(host, sim_state, &mut services)
+        let SimSlot {
+            host,
+            sim_state,
+            spatial,
+        } = &mut *sim;
+        tick_sim_inner(host, sim_state, &mut services, spatial)
     }
 
     /// Phase 2 (sync render caches). Acquires both locks: sim (for
@@ -121,7 +139,9 @@ impl ConcurrentNetworkedClient {
     pub fn sync_render_caches(&self) {
         let mut sim = self.sim.lock();
         let mut services = self.services.write();
-        let SimSlot { host, sim_state } = &mut *sim;
+        let SimSlot {
+            host, sim_state, ..
+        } = &mut *sim;
         sync_render_caches_inner(host, sim_state, &mut services);
     }
 
@@ -180,7 +200,11 @@ impl ConcurrentNetworkedClient {
                 if !matches!(sim.sim_state.state, ClientState::Running) {
                     return vec![];
                 }
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host,
+                    sim_state,
+                    spatial,
+                } = &mut *sim;
 
                 // Sim phase (long) — Phase-3 hardening: services write
                 // is acquired up front because `UniverseOp::RemoveWorld`
@@ -191,7 +215,8 @@ impl ConcurrentNetworkedClient {
                 // acquisition per ReceiveTick; only `RemoveWorld`
                 // applies actually mutate services here.
                 let mut services = self.services.write();
-                let mut outputs = handle_tick_sim_phase_inner(host, sim_state, &mut services);
+                let mut outputs =
+                    handle_tick_sim_phase_inner(host, sim_state, &mut services, spatial);
 
                 // Phase 2O: drain deferred bundles whose `at_tick`
                 // matches the post-sim cursor. Subscribe-driven
@@ -202,6 +227,7 @@ impl ConcurrentNetworkedClient {
                         host.universe_mut(),
                         sim_state,
                         &mut services,
+                        spatial,
                     ));
                 }
 
@@ -223,6 +249,7 @@ impl ConcurrentNetworkedClient {
                         segment_mutations_applied,
                         world_mutations_applied,
                         world_checksums,
+                        spatial,
                     ));
                 }
                 outputs
@@ -238,8 +265,22 @@ impl ConcurrentNetworkedClient {
                 if !matches!(sim.sim_state.state, ClientState::Running) {
                     return vec![];
                 }
-                let SimSlot { host, sim_state } = &mut *sim;
-                apply_drone_outputs(host, sim_state, spatial.tick, spatial.drone_outputs);
+                // The `SimSlot.spatial` field (the `SpatialSim`) is
+                // bound as `spatial_sim`; the wire `spatial` here is the
+                // `SpatialTick` envelope (factory-spatial Step 5c-ii —
+                // disambiguates the two `spatial`s, zero logic change).
+                let SimSlot {
+                    host,
+                    sim_state,
+                    spatial: spatial_sim,
+                } = &mut *sim;
+                apply_drone_outputs(
+                    host,
+                    sim_state,
+                    spatial_sim,
+                    spatial.tick,
+                    spatial.drone_outputs,
+                );
                 vec![]
             }
             ClientInput::ReceiveWelcome {
@@ -247,7 +288,9 @@ impl ConcurrentNetworkedClient {
                 initial_tick: _, // TODO(netcode): Use initial_tick to sync universe tick counter on mid-session join
             } => {
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host, sim_state, ..
+                } = &mut *sim;
                 handle_welcome_inner(host.universe_mut(), sim_state, assigned_worlds)
             }
             ClientInput::ReceiveUniverseContext { context } => {
@@ -257,7 +300,9 @@ impl ConcurrentNetworkedClient {
                 // pre-apply universe. Phase 2B had this on the sim
                 // mutex alone — that gap is exactly what 3B closes.
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host, sim_state, ..
+                } = &mut *sim;
                 let mut services = self.services.write();
                 handle_universe_context_inner(
                     host.universe_mut(),
@@ -275,8 +320,20 @@ impl ConcurrentNetworkedClient {
                 // context; the two appliers touch disjoint `Universe`
                 // fields (order immaterial).
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
-                handle_spatial_universe_context_inner(host.universe_mut(), sim_state, *spatial)
+                // `SimSlot.spatial` (the `SpatialSim`) bound as
+                // `spatial_sim`; the wire `spatial` is the
+                // `SpatialUniverseContext` (factory-spatial Step 5c-ii).
+                let SimSlot {
+                    host,
+                    sim_state,
+                    spatial: spatial_sim,
+                } = &mut *sim;
+                handle_spatial_universe_context_inner(
+                    host.universe_mut(),
+                    sim_state,
+                    spatial_sim,
+                    *spatial,
+                )
             }
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 // Lock order: sim before services. Overlay lives on
@@ -326,7 +383,9 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveWorldSubscribed(ack) => {
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host, sim_state, ..
+                } = &mut *sim;
                 handle_world_subscribed_inner(host.universe_mut(), sim_state, ack)
             }
             ClientInput::ReceiveSubscribeRejected(rejection) => {
@@ -338,7 +397,9 @@ impl ConcurrentNetworkedClient {
                 // and scrub every services-side bookkeeping slice —
                 // both sim and services need write access.
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host, sim_state, ..
+                } = &mut *sim;
                 let mut services = self.services.write();
                 handle_world_unsubscribed_inner(host.universe_mut(), sim_state, &mut services, ack)
             }
@@ -366,12 +427,17 @@ impl ConcurrentNetworkedClient {
                 // and applies/defers the pair (factory-spatial Step
                 // 5a-ii).
                 let mut sim = self.sim.lock();
-                let SimSlot { host, sim_state } = &mut *sim;
+                let SimSlot {
+                    host,
+                    sim_state,
+                    spatial,
+                } = &mut *sim;
                 let mut services = self.services.write();
                 handle_world_snapshot_bundle_inner(
                     host.universe_mut(),
                     sim_state,
                     &mut services,
+                    spatial,
                     *bundle,
                 )
             }
@@ -388,7 +454,9 @@ impl ConcurrentNetworkedClient {
                 // entry, which is fine in the cold post-resync path.
                 let buffered = {
                     let mut sim = self.sim.lock();
-                    let SimSlot { host, sim_state } = &mut *sim;
+                    let SimSlot {
+                        host, sim_state, ..
+                    } = &mut *sim;
                     match kind {
                         factory_protocol::ResyncKind::Full => {
                             host.universe_mut().set_current_tick(at_tick);
@@ -414,12 +482,17 @@ impl ConcurrentNetworkedClient {
                 // post-drain cursor.
                 {
                     let mut sim = self.sim.lock();
-                    let SimSlot { host, sim_state } = &mut *sim;
+                    let SimSlot {
+                        host,
+                        sim_state,
+                        spatial,
+                    } = &mut *sim;
                     let mut services = self.services.write();
                     outputs.extend(apply_deferred_world_bundles_inner(
                         host.universe_mut(),
                         sim_state,
                         &mut services,
+                        spatial,
                     ));
                 }
                 outputs
@@ -523,6 +596,13 @@ impl<'a> SimGuard<'a> {
     /// Returns the held [`Universe`] (read-only).
     pub fn universe(&self) -> &Universe {
         self.inner.host.universe()
+    }
+
+    /// Returns the held paired spatial/drone driver (read-only;
+    /// factory-spatial Step 5c-ii). Byte-neutral `SimSlot` field
+    /// accessor parallel to [`Self::universe`].
+    pub fn spatial(&self) -> &SpatialSim {
+        &self.inner.spatial
     }
 
     /// Returns the held [`SimHost`] mutably.

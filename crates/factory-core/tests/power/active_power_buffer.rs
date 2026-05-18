@@ -1,6 +1,7 @@
 //! Tests for active power buffers (locally-owned charge, network-driven charging).
 
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 
 // =========================================================================
 // Charging Tests
@@ -9,6 +10,7 @@ use factory_core::world::Universe;
 #[test]
 fn buffer_charges_proportional_to_satisfaction() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -35,7 +37,7 @@ fn buffer_charges_proportional_to_satisfaction() {
         .attach_active_power_buffer(buf, node)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     let charge = universe
         .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
@@ -47,7 +49,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 
     // Run a few more ticks
     for _ in 0..4 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let charge = universe
         .world(world)
@@ -59,6 +61,7 @@ fn buffer_charges_proportional_to_satisfaction() {
 #[test]
 fn buffer_charges_at_partial_satisfaction() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -93,7 +96,7 @@ fn buffer_charges_at_partial_satisfaction() {
         .attach_active_power_buffer(buf, node)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     let charge = universe
         .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
@@ -107,6 +110,7 @@ fn buffer_charges_at_partial_satisfaction() {
 #[test]
 fn buffer_caps_at_capacity() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -135,7 +139,7 @@ fn buffer_caps_at_capacity() {
 
     // Run many ticks to overshoot capacity
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let charge = universe
         .world(world)
@@ -149,6 +153,7 @@ fn charge_rate_determines_speed_not_capacity() {
     // Two buffers with same capacity but different charge rates
     // should charge at different speeds.
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -184,7 +189,7 @@ fn charge_rate_determines_speed_not_capacity() {
         .unwrap();
 
     for _ in 0..10 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let fast_charge = universe
@@ -204,6 +209,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -233,7 +239,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 
     // Charge 3 ticks at 100% satisfaction (no other consumers)
     for _ in 0..3 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     assert_eq!(
         universe
@@ -254,7 +260,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 
     // Tick 4: satisfaction recomputed with passive. Buffer is already online
     // from tick 1, so now: 200/(200+200) = 50%. Charge += 100
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -271,7 +277,7 @@ fn charge_accumulates_across_satisfaction_changes() {
     );
 
     // Tick 5: still 50%, charge += 100
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(world)
@@ -289,7 +295,7 @@ fn charge_accumulates_across_satisfaction_changes() {
         .unwrap();
 
     // Tick 6: only buffer demand remains → 200/(200) = 100%. Charge += 200
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -313,6 +319,7 @@ fn charge_accumulates_across_satisfaction_changes() {
 #[test]
 fn drain_success_and_insufficient() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -341,7 +348,7 @@ fn drain_success_and_insufficient() {
 
     // Charge for 5 ticks → 1000
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let charge = universe
         .world(world)
@@ -403,6 +410,7 @@ fn charging_reports_demand_on_network() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -439,7 +447,7 @@ fn charging_reports_demand_on_network() {
 
     // Tick 1: satisfaction computed with only passive demand (200W/200W = 100%),
     // then buffer reports online demand for next tick
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -450,7 +458,7 @@ fn charging_reports_demand_on_network() {
 
     // Tick 2: satisfaction now includes buffer demand
     // 200W prod / (200W buffer + 200W passive) = 50%
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -466,6 +474,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -502,7 +511,7 @@ fn goes_offline_when_full_resumes_after_drain() {
         .unwrap();
 
     // Tick 1: satisfaction computed with only passive (100%), buffer goes online
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -512,7 +521,7 @@ fn goes_offline_when_full_resumes_after_drain() {
     );
 
     // Tick 2: satisfaction sees buffer demand → 100W / (100+100) = 50%
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -523,7 +532,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 
     // Run until buffer is full
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     assert_eq!(
         universe
@@ -535,7 +544,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 
     // Buffer went offline when full. Satisfaction update takes effect next tick.
     // Run one more tick for the offline report to be reflected in satisfaction.
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -553,9 +562,9 @@ fn goes_offline_when_full_resumes_after_drain() {
         .unwrap();
 
     // Tick: buffer resumes charging, reports online — takes effect next tick
-    universe.run();
+    spatial.tick(&mut universe);
     // Tick: satisfaction now sees buffer demand again
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -573,6 +582,7 @@ fn goes_offline_when_full_resumes_after_drain() {
 #[test]
 fn detach_retains_charge_reattach_continues() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -601,7 +611,7 @@ fn detach_retains_charge_reattach_continues() {
 
     // Charge for 5 ticks
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let charge_before_detach = universe
         .world(world)
@@ -627,7 +637,7 @@ fn detach_retains_charge_reattach_continues() {
     );
 
     // Run a tick — charge should not increase while detached
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(world)
@@ -642,7 +652,7 @@ fn detach_retains_charge_reattach_continues() {
         .unwrap()
         .attach_active_power_buffer(buf, node)
         .unwrap();
-    universe.run();
+    spatial.tick(&mut universe);
     let charge_after_reattach = universe
         .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
@@ -658,6 +668,7 @@ fn remove_while_charging_cleans_up() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -693,7 +704,7 @@ fn remove_while_charging_cleans_up() {
         .unwrap();
 
     // Tick 1: satisfaction sees only passive (100%), buffer goes online
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -703,7 +714,7 @@ fn remove_while_charging_cleans_up() {
     );
 
     // Tick 2: satisfaction sees buffer demand → 100/(100+100) = 50%
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -721,7 +732,7 @@ fn remove_while_charging_cleans_up() {
     assert!(final_charge.unwrap() > 0);
 
     // Next tick: only passive consumer remains → 100W/100W = 100%
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -741,6 +752,7 @@ fn network_split_transfers_buffer_demand() {
     use factory_core::power::POWER_SCALE;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node_a = {
         let __w = world;
@@ -779,7 +791,7 @@ fn network_split_transfers_buffer_demand() {
         .unwrap();
 
     // Run a tick so demand is reported and buffer charges
-    universe.run();
+    spatial.tick(&mut universe);
     let charge_before_split = universe
         .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))
@@ -806,7 +818,7 @@ fn network_split_transfers_buffer_demand() {
     assert_eq!(info.charge, charge_before_split);
 
     // node_b has no generator — buffer demand should cause 0% satisfaction
-    universe.run();
+    spatial.tick(&mut universe);
     assert_eq!(
         universe
             .world(network_b.world)
@@ -830,6 +842,7 @@ fn network_split_transfers_buffer_demand() {
 #[test]
 fn node_removal_detaches_buffer() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -856,7 +869,7 @@ fn node_removal_detaches_buffer() {
         .unwrap();
 
     // Charge one tick
-    universe.run();
+    spatial.tick(&mut universe);
     let charge = universe
         .world(world)
         .and_then(|w| w.active_power_buffer_charge(buf))

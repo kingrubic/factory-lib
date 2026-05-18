@@ -10,13 +10,20 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, WorldId};
 
 const ITEM_A: ItemType = 1;
 
-fn setup_world_with_drone_network() -> (Universe, WorldId, factory_types::PowerNetworkRef) {
+fn setup_world_with_drone_network() -> (
+    Universe,
+    SpatialSim,
+    WorldId,
+    factory_types::PowerNetworkRef,
+) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -32,9 +39,9 @@ fn setup_world_with_drone_network() -> (Universe, WorldId, factory_types::PowerN
         .unwrap()
         .attach_passive_generator(_gen, power_node)
         .unwrap();
-    universe.add_drone_network();
+    spatial.add_drone_network();
     universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, world, network)
+    (universe, spatial, world, network)
 }
 
 fn supply_station(
@@ -63,7 +70,7 @@ fn supply_station(
 /// via `StationSpec.coordinates`.
 #[test]
 fn station_coords_returns_construction_position() {
-    let (mut universe, world, power_net) = setup_world_with_drone_network();
+    let (mut universe, mut spatial, world, power_net) = setup_world_with_drone_network();
 
     let segment = factory_core::world::Segment::with_id(
         factory_types::SegmentId::new(0, 0),
@@ -74,7 +81,7 @@ fn station_coords_returns_construction_position() {
         factory_core::logistics::ConnectionBufferArrays::new(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add station at (10, 20)
     let mut batch = SegmentMutationBatch::new();

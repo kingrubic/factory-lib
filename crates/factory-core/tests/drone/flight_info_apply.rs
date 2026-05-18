@@ -22,7 +22,8 @@
 //! small, fast test.
 
 use factory_core::drone::{CancelFlightRef, CancelOp};
-use factory_core::world::{FlightStatus, Universe};
+use factory_core::world::Universe;
+use factory_spatial::{FlightStatus, SpatialSim};
 use factory_spatial_types::GlobalPosition;
 use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_types::{
@@ -90,22 +91,23 @@ fn cancel_for(
 #[test]
 fn active_flights_register_lookup_and_iterate() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     let flight_a = sample_flight(FlightId(1), src, dst);
     let flight_b = sample_flight(FlightId(2), src, dst);
 
-    universe.upsert_active_flight(flight_a);
-    universe.upsert_active_flight(flight_b);
+    spatial.upsert_active_flight(flight_a);
+    spatial.upsert_active_flight(flight_b);
 
-    assert!(universe.flight(DroneNetworkId(0), FlightId(1)).is_some());
-    assert!(universe.flight(DroneNetworkId(0), FlightId(2)).is_some());
-    assert!(universe.flight(DroneNetworkId(0), FlightId(99)).is_none());
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(2)).is_some());
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(99)).is_none());
 
-    let entries: Vec<_> = universe.active_flights().collect();
+    let entries: Vec<_> = spatial.active_flights().collect();
     assert_eq!(entries.len(), 2);
     // Iteration order is `(network_id, flight_id)`-ascending — flight_id 1 before 2.
     assert_eq!(entries[0].flight.flight_id, FlightId(1));
@@ -116,36 +118,38 @@ fn active_flights_register_lookup_and_iterate() {
 #[test]
 fn cleanup_completed_flights_drops_past_return_with_margin() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     // return_tick = 20.
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
+    spatial.upsert_active_flight(flight);
 
     // current=21, margin=4 ⇒ cutoff=17; 20 > 17 retains.
-    universe.cleanup_completed_flights(21, 4);
-    assert!(universe.flight(DroneNetworkId(0), FlightId(1)).is_some());
+    spatial.cleanup_completed_flights(21, 4);
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
 
     // current=24, margin=4 ⇒ cutoff=20; 20 > 20 is false ⇒ drop.
-    universe.cleanup_completed_flights(24, 4);
-    assert!(universe.flight(DroneNetworkId(0), FlightId(1)).is_none());
+    spatial.cleanup_completed_flights(24, 4);
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_none());
 }
 
 #[test]
 fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     // return_tick = 20; Converted extends it to 100.
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
-    universe.update_flight_status(
+    spatial.upsert_active_flight(flight);
+    spatial.update_flight_status(
         DroneNetworkId(0),
         FlightId(1),
         FlightStatus::ConvertedReturning {
@@ -155,24 +159,25 @@ fn cleanup_completed_flights_uses_new_return_tick_for_converted() {
 
     // At current=24 / margin=4 the original return_tick would have
     // expired the entry; the converted new_return_tick=100 keeps it.
-    universe.cleanup_completed_flights(24, 4);
-    assert!(universe.flight(DroneNetworkId(0), FlightId(1)).is_some());
+    spatial.cleanup_completed_flights(24, 4);
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_some());
 
     // Past the converted tick + margin: drops.
-    universe.cleanup_completed_flights(110, 4);
-    assert!(universe.flight(DroneNetworkId(0), FlightId(1)).is_none());
+    spatial.cleanup_completed_flights(110, 4);
+    assert!(spatial.flight(DroneNetworkId(0), FlightId(1)).is_none());
 }
 
 #[test]
 fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
+    spatial.upsert_active_flight(flight);
 
     let expired = DemandExpired {
         request_id: flight.request_id,
@@ -184,27 +189,28 @@ fn apply_demand_expired_owner_killed_outbound_marks_cancelled_idempotent() {
     };
 
     // First apply mutates status.
-    universe.apply_demand_expired(&expired);
-    let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    spatial.apply_demand_expired(&universe, &expired);
+    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 
     // Idempotent: second apply keeps the registry consistent (still
     // Cancelled — already-stamped status doesn't change).
-    universe.apply_demand_expired(&expired);
-    let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    spatial.apply_demand_expired(&universe, &expired);
+    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::Cancelled);
 }
 
 #[test]
 fn apply_demand_expired_converted_updates_to_converted_returning() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
+    spatial.upsert_active_flight(flight);
 
     let expired = DemandExpired {
         request_id: flight.request_id,
@@ -217,8 +223,8 @@ fn apply_demand_expired_converted_updates_to_converted_returning() {
         apply_at_tick: 6,
     };
 
-    universe.apply_demand_expired(&expired);
-    let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    spatial.apply_demand_expired(&universe, &expired);
+    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(
         entry.status,
         FlightStatus::ConvertedReturning {
@@ -230,13 +236,14 @@ fn apply_demand_expired_converted_updates_to_converted_returning() {
 #[test]
 fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
+    spatial.upsert_active_flight(flight);
 
     let expired = DemandExpired {
         request_id: flight.request_id,
@@ -247,16 +254,17 @@ fn apply_demand_expired_owner_killed_returning_marks_delivery_complete() {
         apply_at_tick: 11,
     };
 
-    universe.apply_demand_expired(&expired);
-    let entry = universe.flight(DroneNetworkId(0), FlightId(1)).unwrap();
+    spatial.apply_demand_expired(&universe, &expired);
+    let entry = spatial.flight(DroneNetworkId(0), FlightId(1)).unwrap();
     assert_eq!(entry.status, FlightStatus::DeliveryComplete);
 }
 
 #[test]
 fn apply_demand_expired_aged_out_with_no_flight_is_noop_on_registry() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let demander = SegmentId::new(0, 0);
 
     let expired = DemandExpired {
@@ -270,30 +278,31 @@ fn apply_demand_expired_aged_out_with_no_flight_is_noop_on_registry() {
 
     // No active flight, no segment populated — apply must not panic
     // and must leave the registry empty.
-    universe.apply_demand_expired(&expired);
-    assert_eq!(universe.active_flights().count(), 0);
+    spatial.apply_demand_expired(&universe, &expired);
+    assert_eq!(spatial.active_flights().count(), 0);
 }
 
 #[test]
 fn apply_due_demand_expirations_drains_only_matching_tick() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
 
     let flight_a = sample_flight(FlightId(1), src, dst);
     let flight_b = sample_flight(FlightId(2), src, dst);
-    universe.upsert_active_flight(flight_a);
-    universe.upsert_active_flight(flight_b);
+    spatial.upsert_active_flight(flight_a);
+    spatial.upsert_active_flight(flight_b);
 
-    universe.queue_cancel(cancel_for(
+    spatial.queue_cancel(cancel_for(
         &flight_a,
         dst,
         FlightDisposition::OwnerKilledOutbound,
         7,
     ));
-    universe.queue_cancel(cancel_for(
+    spatial.queue_cancel(cancel_for(
         &flight_b,
         dst,
         FlightDisposition::OwnerKilledOutbound,
@@ -301,16 +310,16 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
     ));
 
     // Tick 7 fires only the first cancellation.
-    universe.apply_due_demand_expirations(7);
+    spatial.apply_due_demand_expirations(&universe, 7);
     assert_eq!(
-        universe
+        spatial
             .flight(DroneNetworkId(0), FlightId(1))
             .unwrap()
             .status,
         FlightStatus::Cancelled
     );
     assert_eq!(
-        universe
+        spatial
             .flight(DroneNetworkId(0), FlightId(2))
             .unwrap()
             .status,
@@ -318,9 +327,9 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
     );
 
     // Tick 9 fires the second.
-    universe.apply_due_demand_expirations(9);
+    spatial.apply_due_demand_expirations(&universe, 9);
     assert_eq!(
-        universe
+        spatial
             .flight(DroneNetworkId(0), FlightId(2))
             .unwrap()
             .status,
@@ -328,19 +337,20 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
     );
 
     // No-op for a tick with no queued entries.
-    universe.apply_due_demand_expirations(100);
+    spatial.apply_due_demand_expirations(&universe, 100);
 }
 
 #[test]
 fn drone_apply_delay_clamped_to_floor_of_one() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
 
-    universe.set_drone_apply_delay(0);
-    assert_eq!(universe.drone_apply_delay(), 1);
+    spatial.set_drone_apply_delay(0);
+    assert_eq!(spatial.drone_apply_delay(), 1);
 
-    universe.set_drone_apply_delay(7);
-    assert_eq!(universe.drone_apply_delay(), 7);
+    spatial.set_drone_apply_delay(7);
+    assert_eq!(spatial.drone_apply_delay(), 7);
 }
 
 /// Snapshot/resync regression — the universe-level cancellation queue
@@ -353,15 +363,16 @@ fn drone_apply_delay_clamped_to_floor_of_one() {
 #[test]
 fn snapshot_preserves_pending_demand_expired_applies() {
     let mut universe = Universe::new_sequential();
+    let mut spatial_sim = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.add_drone_network();
+    spatial_sim.add_drone_network();
 
     let src = SegmentId::new(0, 0);
     let dst = SegmentId::new(1, 0);
     let flight = sample_flight(FlightId(1), src, dst);
-    universe.upsert_active_flight(flight);
+    spatial_sim.upsert_active_flight(flight);
 
-    universe.queue_cancel(cancel_for(
+    spatial_sim.queue_cancel(cancel_for(
         &flight,
         dst,
         FlightDisposition::OwnerKilledOutbound,
@@ -375,17 +386,18 @@ fn snapshot_preserves_pending_demand_expired_applies() {
     // survives the round-trip (otherwise this test would pass
     // trivially on an empty queue).
     let snapshot = universe.snapshot();
-    let spatial = universe.spatial_snapshot();
-    let mut rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
-    rehydrated.apply_spatial_snapshot(spatial);
+    let spatial = spatial_sim.spatial_snapshot(&universe);
+    let rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    let mut rehydrated_spatial = SpatialSim::new();
+    rehydrated_spatial.apply_spatial_snapshot(spatial);
 
     // The pending cancellation must survive — assert by draining at
     // the stamped tick and observing no panic (apply_demand_expired is
     // exercised; idempotency means it can run with no flight in the
     // rehydrated active_flights since that registry is render-only).
-    rehydrated.apply_due_demand_expirations(42);
+    rehydrated_spatial.apply_due_demand_expirations(&rehydrated, 42);
     // Subsequent tick has nothing queued.
-    rehydrated.apply_due_demand_expirations(43);
+    rehydrated_spatial.apply_due_demand_expirations(&rehydrated, 43);
 }
 
 /// Snapshot/resync regression — `drone_apply_delay` is operator-configurable
@@ -397,15 +409,17 @@ fn snapshot_preserves_pending_demand_expired_applies() {
 #[test]
 fn snapshot_preserves_drone_apply_delay() {
     let mut universe = Universe::new_sequential();
+    let mut spatial_sim = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    universe.set_drone_apply_delay(7);
-    assert_eq!(universe.drone_apply_delay(), 7);
+    spatial_sim.set_drone_apply_delay(7);
+    assert_eq!(spatial_sim.drone_apply_delay(), 7);
 
     let snapshot = universe.snapshot();
-    let spatial = universe.spatial_snapshot();
-    let mut rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
-    rehydrated.apply_spatial_snapshot(spatial);
-    assert_eq!(rehydrated.drone_apply_delay(), 7);
+    let spatial = spatial_sim.spatial_snapshot(&universe);
+    let _rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
+    let mut rehydrated_spatial = SpatialSim::new();
+    rehydrated_spatial.apply_spatial_snapshot(spatial);
+    assert_eq!(rehydrated_spatial.drone_apply_delay(), 7);
 }
 
 /// C1 regression — cleanup_for_removed_station must emit a `DemandExpired`
@@ -420,8 +434,8 @@ fn snapshot_preserves_drone_apply_delay() {
 /// single `OwnerKilledReturning` `DemandExpired` is emitted.
 #[test]
 fn cleanup_for_removed_station_emits_owner_killed_returning() {
-    use factory_core::drone::DroneNetwork;
-    use factory_core::drone::transport_cost::TransportCostConfig;
+    use factory_spatial::DroneNetwork;
+    use factory_spatial::transport_cost::TransportCostConfig;
     use factory_spatial_types::CapacityUpdate;
     use factory_types::{RequestId, TransportCostConfigId};
 
@@ -501,8 +515,8 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
 /// silently returned false, but Pickup/Delivery still fired (ghost cargo).
 #[test]
 fn supplier_cache_reservation_blocks_push_over_scheduling() {
-    use factory_core::drone::DroneNetwork;
-    use factory_core::drone::transport_cost::TransportCostConfig;
+    use factory_spatial::DroneNetwork;
+    use factory_spatial::transport_cost::TransportCostConfig;
     use factory_spatial_types::CapacityUpdate;
     use factory_types::{CompactEnergy, ItemType, RequestId, TransportCostConfigId};
 
@@ -579,8 +593,8 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
 /// demands report `has_available_local_drone == true` and both match.
 #[test]
 fn demander_reservation_blocks_pull_over_scheduling() {
-    use factory_core::drone::DroneNetwork;
-    use factory_core::drone::transport_cost::TransportCostConfig;
+    use factory_spatial::DroneNetwork;
+    use factory_spatial::transport_cost::TransportCostConfig;
     use factory_spatial_types::CapacityUpdate;
     use factory_types::{ItemType, RequestId, TransportCostConfigId};
 

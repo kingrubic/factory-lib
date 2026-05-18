@@ -1,0 +1,35 @@
+[package]
+name = "factory-spatial"
+description = "Spatial/drone subsystem for factory-lib — the external SpatialSim driver layered on the closed factory-core deterministic sim (drone networks, flights, scheduler, segment spatial state, cancel-lane, spatial save/snapshot)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# factory-spatial Step 5c-ii: the drone modules + the parity oracle
+# `git mv`'d here keep their `#[cfg(feature = "sanity-check")]` /
+# `#[cfg(feature = "wake-trace")]` gates. These forward to
+# `factory-core`'s same-named features so the cross-crate invariant
+# `debug_assert!`s (`FlightArrays::sanity_check`) and the write-only
+# wake-trace recorder (`factory_core::utils::wake_trace`, driven by the
+# relocated parity harness) activate under the workspace
+# `--features sanity-check` per-commit gate exactly as before the move.
+sanity-check = ["factory-core/sanity-check"]
+wake-trace = ["factory-core/wake-trace"]
+
+[dependencies]
+factory-types = { workspace = true }
+factory-spatial-types = { workspace = true }
+factory-core = { workspace = true }
+rkyv = { workspace = true }
+tracing = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+flate2 = "1"
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-chrome = "0.7"
+
+[lints]
+workspace = true

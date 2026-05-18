@@ -9,6 +9,13 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# factory-spatial Step 5c-ii: the `Spatial*` carriers moved to
+# `factory-spatial`; this crate re-exports them FROM there (one-way
+# `factory-spatial-protocol → factory-spatial`; no back-edge ⇒ no
+# Cargo cycle — MF3). `CancelOp`/`CancelFlightRef` stay in
+# `factory_core::drone::effect` (generic vocab); their re-export is
+# unchanged.
+factory-spatial = { workspace = true }
 rkyv = { workspace = true }
 
 [lints]

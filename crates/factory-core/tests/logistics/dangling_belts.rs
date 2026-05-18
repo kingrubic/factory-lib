@@ -13,6 +13,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, FactorySpec, PendingEdgeSpec, RouterSpec,
     SegmentMutationBatch, StorageSpec,
 };
+use factory_spatial::SpatialSim;
 use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, TICK_NEVER};
 
 // =========================================================================
@@ -36,6 +37,7 @@ use factory_types::{BeltDistance, BeltSpeed, ITEM_SIZE, ItemBatch, TICK_NEVER};
 #[test]
 fn dangling_belt_fills_from_storage() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -45,7 +47,7 @@ fn dangling_belt_fills_from_storage() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -75,7 +77,7 @@ fn dangling_belt_fills_from_storage() {
     // --- Intermediate observation: after a few ticks, items are on the belt
     //     but haven't reached the front yet. They form a contiguous block
     //     because storage supplies items every tick.
-    run_checked(&mut universe, segment_id, 4);
+    run_checked(&mut universe, &mut spatial, segment_id, 4);
 
     let (early_count, early_front_space) = with_segment(&universe, segment_id, |seg| {
         let belt = &seg.belts()[belt_id.idx()];
@@ -96,7 +98,7 @@ fn dangling_belt_fills_from_storage() {
     //     slot per tick, items form a contiguous block that grows from the
     //     back. By the time the leading item reaches the front (~tick 8),
     //     all 8 slots are filled simultaneously.
-    run_checked(&mut universe, segment_id, 16);
+    run_checked(&mut universe, &mut spatial, segment_id, 16);
 
     let (final_count, final_front_space, storage_count) =
         with_segment(&universe, segment_id, |seg| {
@@ -142,6 +144,7 @@ fn dangling_belt_fills_from_storage() {
 #[test]
 fn dangling_belt_fills_from_factory() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -151,7 +154,7 @@ fn dangling_belt_fills_from_factory() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let belt_slots: usize = 8;
     let cycle_ticks = 4;
@@ -185,7 +188,7 @@ fn dangling_belt_fills_from_factory() {
     //     Factory has produced ~4 items. The leading item has reached the
     //     front and stalled. Trailing items have gaps between them because
     //     the factory emits slower than the belt moves.
-    run_checked(&mut universe, segment_id, 16);
+    run_checked(&mut universe, &mut spatial, segment_id, 16);
 
     let (mid_count, mid_front_space, mid_back_space) = with_segment(&universe, segment_id, |seg| {
         let belt = &seg.belts()[belt_id.idx()];
@@ -220,7 +223,7 @@ fn dangling_belt_fills_from_factory() {
     //     The factory needs belt_slots * cycle_ticks = 32 ticks to produce
     //     enough items. Add extra ticks for belt travel time.
     //     Despite items entering with gaps, they compact at the stalled front.
-    run_checked(&mut universe, segment_id, 44);
+    run_checked(&mut universe, &mut spatial, segment_id, 44);
 
     let final_count = with_segment(&universe, segment_id, |seg| {
         seg.belts()[belt_id.idx()].item_count()
@@ -245,6 +248,7 @@ fn dangling_belt_fills_from_factory() {
 #[test]
 fn dangling_belt_stalls_when_full() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -254,7 +258,7 @@ fn dangling_belt_stalls_when_full() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -283,7 +287,7 @@ fn dangling_belt_stalls_when_full() {
     //   ~5 ticks for the first item to reach front
     //   ~10 ticks for all 5 slots to fill
     //   15 ticks gives comfortable margin.
-    run_checked(&mut universe, segment_id, 15);
+    run_checked(&mut universe, &mut spatial, segment_id, 15);
 
     let (count_after_fill, front_space) = with_segment(&universe, segment_id, |seg| {
         let belt = &seg.belts()[belt_id.idx()];
@@ -297,7 +301,7 @@ fn dangling_belt_stalls_when_full() {
     assert_eq!(front_space, 0, "Belt should have item at front (stalled)");
 
     // Run many more ticks — belt should stay at exactly belt_slots items.
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
 
     let count_after_more = with_segment(&universe, segment_id, |seg| {
         seg.belts()[belt_id.idx()].item_count()
@@ -333,6 +337,7 @@ fn dangling_belt_stalls_when_full() {
 #[test]
 fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -342,7 +347,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 10;
@@ -400,7 +405,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     // --- Phase 1: Input belt filling ---
     // After ~15 ticks, items should be flowing from storage through input belt.
     // Some items have reached the router and started distributing to outputs.
-    run_checked(&mut universe, segment_id, 15);
+    run_checked(&mut universe, &mut spatial, segment_id, 15);
 
     let (_input_count, output_a_count, output_b_count, storage_remaining) =
         with_segment(&universe, segment_id, |seg| {
@@ -424,7 +429,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
     // --- Phase 2: Output belts have gaps due to round-robin ---
     // After ~18 ticks, items are mid-transit on output belts.
     // Because round-robin alternates, each belt has gaps: item/space/item/space.
-    run_checked(&mut universe, segment_id, 3);
+    run_checked(&mut universe, &mut spatial, segment_id, 3);
 
     let belt_length = ITEM_SIZE as u32 * belt_slots as u32;
     let (a_count_mid, a_front_mid, a_back_mid, b_count_mid, b_front_mid, b_back_mid) =
@@ -461,7 +466,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 
     // --- Phase 3: Run to completion ---
     // After ~50 total ticks, all items should be distributed and compacted.
-    run_checked(&mut universe, segment_id, 32);
+    run_checked(&mut universe, &mut spatial, segment_id, 32);
 
     // Verify final state
     let (a_count, a_front_space, b_count, b_front_space, storage_remaining) =
@@ -498,6 +503,7 @@ fn storage_to_router_round_robin_compacts_at_dangling_ends() {
 #[test]
 fn full_dangling_belt_wake_is_tick_never() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -507,7 +513,7 @@ fn full_dangling_belt_wake_is_tick_never() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 5;
@@ -535,7 +541,7 @@ fn full_dangling_belt_wake_is_tick_never() {
     let belt_id = commit.added_belts[0].as_ref().map(|(id, _)| *id).unwrap();
 
     // Fill the belt completely
-    run_checked(&mut universe, segment_id, 20);
+    run_checked(&mut universe, &mut spatial, segment_id, 20);
 
     // Verify belt is full and not scheduled to wake
     let (item_count, wake_at) = with_segment(&universe, segment_id, |seg| {
@@ -562,6 +568,7 @@ fn full_dangling_belt_wake_is_tick_never() {
 #[test]
 fn slow_belt_wake_spacing_matches_back_space_rate() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -571,7 +578,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -603,7 +610,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
     // Run until belt has items at front but is not full
     // With slow speed, items take longer to reach front
     // belt_slots * (ITEM_SIZE / belt_speed) = 8 * 4 = 32 ticks for first item to reach front
-    run_checked(&mut universe, segment_id, 40);
+    run_checked(&mut universe, &mut spatial, segment_id, 40);
 
     let (item_count, empty_space_front, empty_space_back, wake_at, current_tick) =
         with_segment(&universe, segment_id, |seg| {
@@ -652,6 +659,7 @@ fn slow_belt_wake_spacing_matches_back_space_rate() {
 #[test]
 fn slow_belt_pull_rate_matches_speed() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = factory_core::world::Segment::new(
         vec![],
@@ -661,7 +669,7 @@ fn slow_belt_pull_rate_matches_speed() {
         Default::default(),
         vec![],
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let cfg1 = slot_cfg(&mut universe, 1);
 
     let belt_slots: usize = 8;
@@ -695,7 +703,7 @@ fn slow_belt_pull_rate_matches_speed() {
     let mut item_counts: Vec<usize> = Vec::new();
 
     for _ in 0..20 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
 
         let belt_items = with_segment(&universe, segment_id, |seg| {

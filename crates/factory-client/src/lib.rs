@@ -192,6 +192,7 @@ use factory_protocol::{
     ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
     UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
+use factory_spatial::SpatialSim;
 use factory_spatial_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -293,8 +294,8 @@ pub enum ClientInput {
     /// [`Self::ReceiveUniverseContext`] (factory-spatial Step 5a-ii).
     /// The server emits it **immediately before** the paired
     /// `ReceiveUniverseContext` at welcome / full-resync; applied via
-    /// [`Universe::apply_spatial_universe_context`] (the two appliers
-    /// touch disjoint `Universe` fields, so order is immaterial). The
+    /// [`SpatialSim::apply_spatial_universe_context`] (the two appliers
+    /// touch disjoint state, so order is immaterial). The
     /// client also reads `spatial.assigned_worlds` /
     /// `spatial.last_drone_apply_tick` off this half (the codex-C9
     /// authoritative subscription stamp).
@@ -617,6 +618,15 @@ pub struct NetworkedClient {
     host: factory_core::SimHost,
     sim_state: SimState,
     services: ClientServices,
+    /// factory-spatial Step 5c-ii: the paired spatial/drone driver.
+    /// `SimHost{universe}` stays in `factory-core` (the forbidden
+    /// core→spatial edge), so the client owns this sibling and threads
+    /// it alongside `host`. The mode tracks the paired `Universe`'s
+    /// `is_client_mirror`: `new()` pairs `Universe::new_client()` ⇒
+    /// [`SpatialSim::new_client_mirror`] (scheduler does not run —
+    /// drone outputs arrive on the wire); `new_standalone()` pairs the
+    /// server-mode `Universe::new()` ⇒ [`SpatialSim::new`].
+    spatial: SpatialSim,
 }
 
 /// Transient bundle of `&mut Universe + &mut ClientServices` for the few
@@ -635,8 +645,9 @@ pub struct ClientView<'a> {
 impl NetworkedClient {
     /// Creates a new networked client (starts in `AwaitingWelcome` state).
     ///
-    /// Constructs a client-mirror [`Universe`] (`Universe::new_client`),
-    /// so [`Universe::run`] does not advance drone-network scheduler
+    /// Constructs a client-mirror [`Universe`] (`Universe::new_client`)
+    /// paired with a mirror [`SpatialSim`] ([`SpatialSim::new_client_mirror`]),
+    /// so [`SpatialSim::tick`] does not advance drone-network scheduler
     /// state — drone outputs arrive on the wire and apply through the
     /// `Universe::ingest_*` siblings before each tick. See
     /// `docs/claude/drone-subsystem.md` §2 for the design.
@@ -646,6 +657,7 @@ impl NetworkedClient {
     pub fn new() -> Self {
         Self {
             host: factory_core::SimHost::new(Universe::new_client()),
+            spatial: SpatialSim::new_client_mirror(),
             sim_state: SimState {
                 state: ClientState::AwaitingWelcome,
                 requests: ClientRequestBookkeeping::default(),
@@ -680,6 +692,7 @@ impl NetworkedClient {
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         Self {
             host: factory_core::SimHost::new(universe),
+            spatial: SpatialSim::new(),
             sim_state: SimState {
                 state: ClientState::Running,
                 requests: ClientRequestBookkeeping::default(),
@@ -764,16 +777,22 @@ impl NetworkedClient {
         &mut factory_core::SimHost,
         &mut SimState,
         &mut ClientServices,
+        &mut SpatialSim,
     ) {
-        (&mut self.host, &mut self.sim_state, &mut self.services)
+        (
+            &mut self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            &mut self.spatial,
+        )
     }
 
     /// Decomposes into the three owned sub-pieces. Used by the
     /// concurrent wrapper's `from_inner` to project them into separate
     /// locks. Pair with [`Self::from_parts`].
     #[doc(hidden)]
-    pub fn into_parts(self) -> (factory_core::SimHost, SimState, ClientServices) {
-        (self.host, self.sim_state, self.services)
+    pub fn into_parts(self) -> (factory_core::SimHost, SimState, ClientServices, SpatialSim) {
+        (self.host, self.sim_state, self.services, self.spatial)
     }
 
     /// Reverse of [`Self::into_parts`]. Used by the concurrent wrapper's
@@ -783,11 +802,13 @@ impl NetworkedClient {
         host: factory_core::SimHost,
         sim_state: SimState,
         services: ClientServices,
+        spatial: SpatialSim,
     ) -> Self {
         Self {
             host,
             sim_state,
             services,
+            spatial,
         }
     }
 
@@ -802,7 +823,12 @@ impl NetworkedClient {
     /// dirty bitmap state into the render caches — the universe-op
     /// scrub doesn't replace that pass.
     pub fn tick_sim(&mut self) -> Vec<ClientOutput> {
-        tick_sim_inner(&mut self.host, &mut self.sim_state, &mut self.services)
+        tick_sim_inner(
+            &mut self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            &mut self.spatial,
+        )
     }
 
     /// Phase 2 (sync render caches): walk segment dirty + removed bitmaps
@@ -949,6 +975,29 @@ impl NetworkedClient {
     /// Returns a reference to the universe.
     pub fn universe(&self) -> &Universe {
         self.host.universe()
+    }
+
+    /// Returns a reference to the paired spatial/drone driver
+    /// (factory-spatial Step 5c-ii). Parallel to [`Self::universe`];
+    /// byte-neutral field accessor. Combined determinism hash is
+    /// `self.spatial().state_hash(self.universe())`.
+    pub fn spatial(&self) -> &SpatialSim {
+        &self.spatial
+    }
+
+    /// Mutable view of the paired spatial/drone driver. Byte-neutral
+    /// field accessor (5c-ii).
+    pub fn spatial_mut(&mut self) -> &mut SpatialSim {
+        &mut self.spatial
+    }
+
+    /// Disjoint `(&Universe, &mut SpatialSim)` split for paired ops
+    /// needing both at once (e.g.
+    /// [`SpatialSim::apply_spatial_world_bundle`]). `host` and
+    /// `spatial` are distinct fields ⇒ borrow-safe (the standard
+    /// disjoint-field-borrow accessor). Byte-neutral.
+    pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut SpatialSim) {
+        (self.host.universe(), &mut self.spatial)
     }
 
     /// Iterates all world IDs in insertion order. Lists every world in this
@@ -1155,6 +1204,7 @@ impl NetworkedClient {
             self.host.universe_mut(),
             &mut self.sim_state,
             &mut self.services,
+            &mut self.spatial,
             bundle,
         )
     }
@@ -1232,6 +1282,7 @@ impl NetworkedClient {
             self.host.universe_mut(),
             &mut self.sim_state,
             &mut self.services,
+            &mut self.spatial,
         ));
         outputs
     }
@@ -1288,15 +1339,15 @@ impl NetworkedClient {
 
     /// Adds a drone network and returns its ID.
     pub fn add_drone_network(&mut self) -> DroneNetworkId {
-        self.host.universe_mut().add_drone_network()
+        self.spatial.add_drone_network()
     }
 
     /// Registers a transport cost config and returns its ID.
     pub fn add_transport_cost_config(
         &mut self,
-        config: factory_core::drone::TransportCostConfig,
+        config: factory_spatial::TransportCostConfig,
     ) -> TransportCostConfigId {
-        self.host.universe_mut().add_transport_cost_config(config)
+        self.spatial.add_transport_cost_config(config)
     }
 
     /// Replaces the transport cost config at the given ID.
@@ -1306,11 +1357,9 @@ impl NetworkedClient {
     pub fn set_transport_cost_config(
         &mut self,
         id: TransportCostConfigId,
-        config: factory_core::drone::TransportCostConfig,
+        config: factory_spatial::TransportCostConfig,
     ) -> bool {
-        self.host
-            .universe_mut()
-            .set_transport_cost_config(id, config)
+        self.spatial.set_transport_cost_config(id, config)
     }
 
     /// Sets the transport cost config ID for a drone network.
@@ -1321,8 +1370,7 @@ impl NetworkedClient {
         network_id: DroneNetworkId,
         config_id: TransportCostConfigId,
     ) {
-        self.host
-            .universe_mut()
+        self.spatial
             .set_drone_network_transport_cost_config(network_id, config_id)
     }
 
@@ -1331,14 +1379,13 @@ impl NetworkedClient {
         &mut self,
         transport_cost_config_id: TransportCostConfigId,
     ) -> DroneNetworkId {
-        self.host
-            .universe_mut()
+        self.spatial
             .add_drone_network_with_config(transport_cost_config_id)
     }
 
     /// Returns the number of drone networks.
     pub fn drone_network_count(&self) -> usize {
-        self.host.universe().drone_network_count()
+        self.spatial.drone_network_count()
     }
 
     // === Private Implementation ===
@@ -1416,6 +1463,7 @@ impl NetworkedClient {
         handle_spatial_universe_context_inner(
             self.host.universe_mut(),
             &mut self.sim_state,
+            &mut self.spatial,
             spatial,
         )
     }
@@ -1439,6 +1487,7 @@ impl NetworkedClient {
         apply_drone_outputs(
             &mut self.host,
             &mut self.sim_state,
+            &mut self.spatial,
             spatial.tick,
             spatial.drone_outputs,
         );
@@ -1513,8 +1562,12 @@ impl NetworkedClient {
         // events. `ReceiveTick.tick` is no longer read by the client —
         // the replay-rejection cursor moved to `SpatialTick.tick`
         // (same value), consumed by `apply_drone_outputs`.
-        let mut outputs =
-            handle_tick_sim_phase_inner(&mut self.host, &mut self.sim_state, &mut self.services);
+        let mut outputs = handle_tick_sim_phase_inner(
+            &mut self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            &mut self.spatial,
+        );
         // Phase 2O: subscribe-driven resync defers a bundle until its
         // `at_tick` matches the universe cursor. Drain after every
         // sim-phase advance so deferred bundles install on the same
@@ -1523,6 +1576,7 @@ impl NetworkedClient {
             self.host.universe_mut(),
             &mut self.sim_state,
             &mut self.services,
+            &mut self.spatial,
         ));
         sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
@@ -1534,6 +1588,7 @@ impl NetworkedClient {
             segment_mutations_applied,
             world_mutations_applied,
             world_checksums,
+            &self.spatial,
         ));
         outputs
     }
@@ -1606,6 +1661,7 @@ pub fn tick_sim_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    spatial: &mut SpatialSim,
 ) -> Vec<ClientOutput> {
     if !matches!(sim_state.state, ClientState::Running) {
         return vec![];
@@ -1632,6 +1688,7 @@ pub fn tick_sim_inner(
         host.universe_mut(),
         sim_state,
         services,
+        spatial,
     );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
@@ -1652,7 +1709,7 @@ pub fn tick_sim_inner(
 
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
-    host.universe_mut().run();
+    spatial.tick(host.universe_mut());
     world_run_span.exit();
 
     let tick = host.universe().current_tick();
@@ -1679,8 +1736,9 @@ pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    spatial: &mut SpatialSim,
 ) -> Vec<ClientOutput> {
-    tick_sim_inner(host, sim_state, services)
+    tick_sim_inner(host, sim_state, services, spatial)
 }
 
 /// Bundle-level replay-rejection followed by ingest into the
@@ -1702,6 +1760,7 @@ pub fn handle_tick_sim_phase_inner(
 fn apply_drone_outputs(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
+    spatial: &mut SpatialSim,
     server_tick: Ticks,
     outputs: DroneSegmentOutputs,
 ) {
@@ -1714,14 +1773,21 @@ fn apply_drone_outputs(
     }
     sim_state.last_drone_apply_tick = server_tick;
 
-    let universe = host.universe_mut();
+    // factory-spatial Step 5c-ii: `enqueue_flight_events`/`queue_cancel`
+    // moved to `SpatialSim`. `enqueue_flight_events` takes `&Universe`
+    // (it mutates touched segments through their interior
+    // `Arc<Mutex<Segment>>`, not the `Universe` struct), and
+    // `queue_cancel` no longer touches the universe at all — so a
+    // shared `host.universe()` borrow suffices here (byte-neutral
+    // ownership-split adjustment; no `&mut Universe` needed now).
+    let universe = host.universe();
 
     // Ingest `FlightInfo` payloads. Each populates touched segments'
     // apply queues with direction-aware Dispatch / Pickup / Delivery
     // / Return events and upserts the render-only `active_flights`
     // registry.
     for flight in outputs.flights {
-        universe.enqueue_flight_events(&flight);
+        spatial.enqueue_flight_events(universe, &flight);
     }
 
     // Route self-contained `CancelOp`s through the universe-level
@@ -1731,7 +1797,7 @@ fn apply_drone_outputs(
     // tick from the same self-contained op — lockstep determinism for
     // cancellations at every `drone_apply_delay`.
     for cancel in outputs.demand_expirations {
-        universe.queue_cancel(cancel);
+        spatial.queue_cancel(cancel);
     }
 }
 
@@ -1745,6 +1811,14 @@ fn apply_drone_outputs(
 /// The borrow shape is intentional: a future reordering can't introduce
 /// universe writes here without changing the signature.
 #[doc(hidden)]
+// factory-spatial Step 5c-ii: 7→8 args — the paired `spatial:
+// &SpatialSim` is threaded alongside `host`/`sim_state` per the
+// core ⊕ SpatialSim embedder composition (the design-mandated split;
+// `SimHost` cannot hold `SpatialSim` — the forbidden core→spatial
+// edge). Bundling into a params struct would be a non-mechanical
+// refactor outside 5c-ii's byte-identical scope; the arg-count lint is
+// a style heuristic, not correctness.
+#[allow(clippy::too_many_arguments)]
 pub fn handle_tick_post_sync_phase_inner(
     host: &factory_core::SimHost,
     sim_state: &mut SimState,
@@ -1753,6 +1827,10 @@ pub fn handle_tick_post_sync_phase_inner(
     segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
     world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
+    // factory-spatial Step 5c-ii: the combined `state_hash` moved to
+    // `SpatialSim` (`SaveBlob{ universe, spatial }`). Shared `&` —
+    // this phase only reads, matching the `host: &SimHost` borrow.
+    spatial: &SpatialSim,
 ) -> Vec<ClientOutput> {
     let mut outputs: Vec<ClientOutput> = Vec::new();
 
@@ -1808,7 +1886,7 @@ pub fn handle_tick_post_sync_phase_inner(
     }
     if id_mapping_drift && !sim_state.awaiting_resync {
         let at_tick = host.universe().current_tick();
-        let local_checksum = Some(host.universe().state_hash());
+        let local_checksum = Some(spatial.state_hash(host.universe()));
         sim_state.awaiting_resync = true;
         // Phase 2J: id-mapping drift is a full-resync signal — the
         // mismatch could span any subscribed world.
@@ -2307,6 +2385,12 @@ pub fn handle_world_snapshot_bundle_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    // factory-spatial Step 5c-ii: threaded for the moved
+    // `apply_spatial_world_bundle`/`queue_cancel` reached via
+    // `apply_world_snapshot_bundle_immediate_inner`. Named `spatial_sim`
+    // (not `spatial`) — the popped `SpatialWorldBundle` local binds
+    // `spatial`.
+    spatial_sim: &mut SpatialSim,
     bundle: factory_protocol::WorldSnapshotBundle,
 ) -> Vec<ClientOutput> {
     // factory-spatial Step 5a-ii: pop the paired `SpatialWorldBundle`
@@ -2350,7 +2434,14 @@ pub fn handle_world_snapshot_bundle_inner(
         );
         return vec![];
     }
-    apply_world_snapshot_bundle_immediate_inner(universe, sim_state, services, bundle, spatial)
+    apply_world_snapshot_bundle_immediate_inner(
+        universe,
+        sim_state,
+        services,
+        spatial_sim,
+        bundle,
+        spatial,
+    )
 }
 
 /// Phase 2J — applies a `(WorldSnapshotBundle, SpatialWorldBundle)`
@@ -2373,6 +2464,12 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    // factory-spatial Step 5c-ii: the moved `apply_spatial_world_bundle`
+    // / `queue_cancel` now live on `SpatialSim`. Named `spatial_sim`
+    // (not `spatial`) because the existing `spatial: SpatialWorldBundle`
+    // param (the wire bundle whose fields this body reads) already
+    // binds `spatial` (pure naming, zero logic change).
+    spatial_sim: &mut SpatialSim,
     bundle: factory_protocol::WorldSnapshotBundle,
     spatial: SpatialWorldBundle,
 ) -> Vec<ClientOutput> {
@@ -2466,7 +2563,8 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
                 return vec![];
             }
         };
-    universe.apply_spatial_world_bundle(
+    spatial_sim.apply_spatial_world_bundle(
+        universe,
         world_id,
         &existing_segments,
         spatial.active_flights_touching_world,
@@ -2479,7 +2577,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // `apply_due_demand_expirations` pass picks them up when the
     // universe reaches the named tick.
     for cancel in pending_demand_expired_applies_touching_world {
-        universe.queue_cancel(cancel);
+        spatial_sim.queue_cancel(cancel);
     }
 
     // Install bundle's pending mutations.
@@ -2526,6 +2624,12 @@ pub fn apply_deferred_world_bundles_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    // factory-spatial Step 5c-ii: threaded for the moved
+    // `apply_spatial_world_bundle`/`queue_cancel` reached via
+    // `apply_world_snapshot_bundle_immediate_inner`. Named `spatial_sim`
+    // (not `spatial`) — the deferred-pair loop binds `spatial`
+    // (the `SpatialWorldBundle`).
+    spatial_sim: &mut SpatialSim,
 ) -> Vec<ClientOutput> {
     let current = universe.current_tick();
     let Some(bundles) = sim_state.deferred_world_bundles.remove(&current) else {
@@ -2538,7 +2642,12 @@ pub fn apply_deferred_world_bundles_inner(
     // (core-then-spatial inside `apply_world_snapshot_bundle_immediate_inner`).
     for (bundle, spatial) in bundles {
         outputs.extend(apply_world_snapshot_bundle_immediate_inner(
-            universe, sim_state, services, bundle, spatial,
+            universe,
+            sim_state,
+            services,
+            spatial_sim,
+            bundle,
+            spatial,
         ));
     }
     outputs
@@ -2584,7 +2693,7 @@ pub fn handle_universe_context_inner(
 /// factory-spatial Step 5a-ii — free-fn body for
 /// [`ClientInput::ReceiveSpatialUniverseContext`]. Applies the
 /// drone/spatial universe-tier sibling via
-/// [`Universe::apply_spatial_universe_context`] and mirrors the two
+/// [`SpatialSim::apply_spatial_universe_context`] and mirrors the two
 /// client-only fields (`assigned_worlds`, `last_drone_apply_tick`)
 /// that moved off `UniverseContext`. The server emits the spatial
 /// half immediately before the core half, so this runs first; the
@@ -2593,8 +2702,17 @@ pub fn handle_universe_context_inner(
 /// stays with the core `handle_universe_context_inner`.
 #[doc(hidden)]
 pub fn handle_spatial_universe_context_inner(
-    universe: &mut Universe,
+    // factory-spatial Step 5c-ii: `apply_spatial_universe_context`
+    // moved to `SpatialSim`, and it was the only `universe.*` use in
+    // this body, so the `universe` param is now unused — bound as
+    // `_universe` to keep the signature/arg-order stable for the
+    // listen-host / concurrent wrappers without a dead-code warning
+    // (binding-name only; not a signature change; zero logic change).
+    _universe: &mut Universe,
     sim_state: &mut SimState,
+    // Named `spatial_sim` (not `spatial`) because the wire context
+    // param already binds `spatial` (pure naming, zero logic change).
+    spatial_sim: &mut SpatialSim,
     mut spatial: SpatialUniverseContext,
 ) -> Vec<ClientOutput> {
     // Move the two client-only fields out before
@@ -2602,7 +2720,7 @@ pub fn handle_spatial_universe_context_inner(
     // never reads them.
     let assigned = std::mem::take(&mut spatial.assigned_worlds);
     let last_drone_apply_tick = spatial.last_drone_apply_tick;
-    universe.apply_spatial_universe_context(spatial);
+    spatial_sim.apply_spatial_universe_context(spatial);
     sim_state.assigned_worlds = assigned;
     sim_state.last_drone_apply_tick = last_drone_apply_tick;
     vec![]

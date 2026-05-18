@@ -114,12 +114,12 @@ fn concurrent_tick_matches_single_threaded_state_hash() {
         let _ = host_concurrent.tick(vec![]);
     }
 
-    let single_hash = host_single.universe().state_hash();
+    let single_hash = host_single.spatial().state_hash(host_single.universe());
     // Reach into the wrapper's universe via lock_sim; we hold the lock
     // only briefly to grab the hash.
     let concurrent_hash = {
         let sim = host_concurrent.lock_sim();
-        sim.universe().state_hash()
+        sim.spatial().state_hash(sim.universe())
     };
     assert_eq!(
         single_hash, concurrent_hash,

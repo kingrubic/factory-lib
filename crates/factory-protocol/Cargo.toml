@@ -9,6 +9,12 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# factory-spatial Step 5c-ii: `apply_universe_op`'s `RemoveWorld` arm
+# called `universe.cascade_drone_state_for_removed_world` — relocated
+# to `factory_spatial::SpatialSim`. `apply_universe_op` needs a
+# `&mut SpatialSim` threaded through (parent-adjudicated signature
+# change — see the 5c-ii Pass-1 report STOP-report).
+factory-spatial = { workspace = true }
 rkyv = { workspace = true }
 
 [lints]

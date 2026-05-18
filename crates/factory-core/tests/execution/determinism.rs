@@ -8,6 +8,7 @@
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId};
 
 // Item type constants
@@ -414,8 +415,9 @@ fn segment_determinism_router_distribution() {
 
 /// Builds a `Universe` populated with a complex segment driven by the shared
 /// power network, suitable for `state_hash` determinism comparisons.
-fn build_world_for_hash_test(thread_count: usize) -> Universe {
+fn build_world_for_hash_test(thread_count: usize) -> (Universe, SpatialSim) {
     let mut universe = Universe::new_with_threads(thread_count);
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_, cfg) = SlotLimitConfigRegistry::with_unlimited();
 
@@ -434,31 +436,31 @@ fn build_world_for_hash_test(thread_count: usize) -> Universe {
         .expect("should add passive generator");
 
     let seg = build_complex_segment(SegmentId::new(0, 0), power_node_id, cfg, &universe);
-    universe
-        .add_segment(world, seg)
+    spatial
+        .add_segment(&mut universe, world, seg)
         .expect("should add segment");
 
-    universe
+    (universe, spatial)
 }
 
 fn run_state_hash_determinism(thread_count: usize) {
-    let mut world_a = build_world_for_hash_test(thread_count);
-    let mut world_b = build_world_for_hash_test(thread_count);
+    let (mut world_a, mut spatial_a) = build_world_for_hash_test(thread_count);
+    let (mut world_b, mut spatial_b) = build_world_for_hash_test(thread_count);
 
     // Initial hashes must match before any ticks run.
     assert_eq!(
-        world_a.state_hash(),
-        world_b.state_hash(),
+        spatial_a.state_hash(&world_a),
+        spatial_b.state_hash(&world_b),
         "initial state_hash differs (threads={thread_count})"
     );
 
     let tick_count = 500;
     for tick in 0..tick_count {
-        world_a.run();
-        world_b.run();
+        spatial_a.tick(&mut world_a);
+        spatial_b.tick(&mut world_b);
 
-        let hash_a = world_a.state_hash();
-        let hash_b = world_b.state_hash();
+        let hash_a = spatial_a.state_hash(&world_a);
+        let hash_b = spatial_b.state_hash(&world_b);
         assert_eq!(
             hash_a, hash_b,
             "state_hash diverged at tick {tick} (threads={thread_count}): \
@@ -487,9 +489,9 @@ fn world_state_hash_determinism_parallel() {
 /// same unchanged `Universe`.
 #[test]
 fn world_state_hash_stable_on_same_world() {
-    let universe = build_world_for_hash_test(1);
-    let h1 = universe.state_hash();
-    let h2 = universe.state_hash();
+    let (universe, spatial) = build_world_for_hash_test(1);
+    let h1 = spatial.state_hash(&universe);
+    let h2 = spatial.state_hash(&universe);
     assert_eq!(h1, h2, "state_hash not stable across calls");
 }
 
@@ -497,16 +499,19 @@ fn world_state_hash_stable_on_same_world() {
 /// hashes to diverge, proving `state_hash` actually observes state.
 #[test]
 fn world_state_hash_detects_mutation() {
-    let mut world_a = build_world_for_hash_test(1);
-    let world_b = build_world_for_hash_test(1);
+    let (mut world_a, mut spatial_a) = build_world_for_hash_test(1);
+    let (world_b, spatial_b) = build_world_for_hash_test(1);
 
-    assert_eq!(world_a.state_hash(), world_b.state_hash());
+    assert_eq!(
+        spatial_a.state_hash(&world_a),
+        spatial_b.state_hash(&world_b)
+    );
 
     // Tick only world_a — its state must now differ from world_b.
-    world_a.run();
+    spatial_a.tick(&mut world_a);
     assert_ne!(
-        world_a.state_hash(),
-        world_b.state_hash(),
+        spatial_a.state_hash(&world_a),
+        spatial_b.state_hash(&world_b),
         "state_hash failed to observe a single-tick divergence"
     );
 }

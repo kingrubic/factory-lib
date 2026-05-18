@@ -10,6 +10,7 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::BeltEnd;
 use factory_core::world::mutation::SegmentMutationBatch;
+use factory_spatial::SpatialSim;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, FactoryRef, FluidType, ITEM_SIZE, StorageRef,
 };
@@ -28,6 +29,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
     use factory_core::world::mutation::ConnectionTarget;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -50,12 +52,12 @@ fn extend_belt_mid_simulation_preserves_flow() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0);
 
     // Run 50 ticks — items flow to storage
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
     let items_before = universe.storage_item_count(storage).unwrap();
     assert!(items_before > 0, "items should flow to storage");
 
@@ -100,7 +102,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
     );
 
     // Run 50 more ticks — items should continue flowing
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
     let items_after = universe.storage_item_count(storage).unwrap();
     assert!(
         items_after > items_before,
@@ -114,6 +116,7 @@ fn extend_belt_mid_simulation_preserves_flow() {
 #[test]
 fn shrink_belt_mid_simulation_resumes_flow() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -140,12 +143,12 @@ fn shrink_belt_mid_simulation_resumes_flow() {
         )
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage = StorageRef::new(segment_id, factory_types::StorageId::new(0));
     let belt_id = BeltId::new(0);
 
     // Run 50 ticks — items flow to storage
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
     let items_before = universe.storage_item_count(storage).unwrap();
     assert!(items_before > 0, "items should flow to storage");
 
@@ -173,7 +176,7 @@ fn shrink_belt_mid_simulation_resumes_flow() {
     let _ = &commit.belt_modifications;
 
     // Run 100 more ticks — items should continue flowing
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
     let items_after = universe.storage_item_count(storage).unwrap();
     assert!(
         items_after > items_before,
@@ -191,6 +194,7 @@ fn shrink_belt_mid_simulation_resumes_flow() {
 #[test]
 fn remove_factory_cleans_up_power_and_fluid() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -229,7 +233,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -249,7 +253,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
 
     // Run until factories are online and producing
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Snapshot fluid stats before removal
@@ -281,7 +285,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
     .unwrap();
 
     // Run a tick to process side effects
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Fluid consumption should decrease (one consumer removed)
     let fluid_stats_after = universe.fluid_network_stats(fluid_net).unwrap();
@@ -300,7 +304,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
         ))
         .unwrap();
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let items_after = universe
         .storage_item_count(StorageRef::new(
@@ -319,6 +323,7 @@ fn remove_factory_cleans_up_power_and_fluid() {
 #[test]
 fn remove_fuel_generator_reports_offline() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -342,11 +347,11 @@ fn remove_fuel_generator_reports_offline() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until the generator is online
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats_before = universe.network_stats(power_network).unwrap();
@@ -364,7 +369,7 @@ fn remove_fuel_generator_reports_offline() {
     .unwrap()
     .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
 
     let stats_after = universe.network_stats(power_network).unwrap();
     assert!(

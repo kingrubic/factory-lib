@@ -3,10 +3,11 @@
 //! Per-network cost parameters (`TransportCostConfig`,
 //! `TransportCostConfigRegistry`) controlling drone speed and energy
 //! costs, plus the `TripCost` result type. Carved verbatim out of
-//! `super::config` in the factory-spatial extraction (Step 5c-i-a);
-//! station structure stays in `super::config`.
+//! `factory_core::drone::config` in the factory-spatial extraction
+//! (Step 5c-i-a); station structure stays in
+//! `factory_core::drone::config`.
 
-use super::transport::TransportDistance;
+use crate::transport::TransportDistance;
 use factory_types::{CompactEnergy, Ticks, TransportCostConfigId, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 

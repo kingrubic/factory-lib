@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{ActiveFlight, Universe, UniverseContext, apply_world_ops};
+use factory_core::world::{Universe, UniverseContext, apply_world_ops};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -67,6 +67,7 @@ use factory_protocol::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
 };
+use factory_spatial::{ActiveFlight, NetworkOutputs, SpatialSim};
 use factory_spatial_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -118,7 +119,7 @@ pub enum ServerInput {
         cancel: CancelScheduledMutation,
     },
     /// Client requests a resync because its locally-computed state hash
-    /// diverged from a server-broadcast [`Universe::state_hash`] checksum (or
+    /// diverged from a server-broadcast [`SpatialSim::state_hash`] checksum (or
     /// for any other reason the client considers its local universe
     /// untrustworthy). The server responds with a Phase-2J resync
     /// stream (`SendUniverseContext` for full resync + per-world
@@ -138,7 +139,7 @@ pub enum ServerInput {
     /// delta-resync optimisations and are not load-bearing for the
     /// snapshot response itself.
     ///
-    /// [`Universe::state_hash`]: factory_core::world::Universe::state_hash
+    /// [`SpatialSim::state_hash`]: factory_spatial::SpatialSim::state_hash
     ClientRequestResync {
         client: ClientHandle,
         at_tick: Ticks,
@@ -736,6 +737,11 @@ pub struct ServerSubsystem {
 pub struct ServerView<'a> {
     universe: &'a mut Universe,
     server: &'a mut ServerSubsystem,
+    /// factory-spatial Step 5c-ii: the paired spatial/drone driver
+    /// borrowed disjointly alongside `universe`/`server`. Threaded
+    /// from `DedicatedServer::spatial` (server-mode) or the
+    /// `factory-host` listen-host's owned `SpatialSim`.
+    spatial: &'a mut SpatialSim,
 }
 
 /// Owns a `SimHost` plus a `ServerSubsystem` sidecar. Top-level container for
@@ -744,6 +750,13 @@ pub struct ServerView<'a> {
 pub struct DedicatedServer {
     host: factory_core::SimHost,
     server: ServerSubsystem,
+    /// factory-spatial Step 5c-ii: the paired spatial/drone driver.
+    /// `SimHost{universe}` stays in `factory-core` (the forbidden
+    /// core→spatial edge), so the embedder owns this sibling and
+    /// threads it alongside `host`/`server`. Server-mode
+    /// (`SpatialSim::new()`) — the dedicated server is authoritative,
+    /// never a client mirror.
+    spatial: SpatialSim,
 }
 
 impl DedicatedServer {
@@ -794,6 +807,7 @@ impl DedicatedServer {
                 handle_index: HashMap::new(),
                 pending_research_bitmap_target: None,
             },
+            spatial: SpatialSim::new(),
         }
     }
 
@@ -814,6 +828,7 @@ impl DedicatedServer {
         ServerView {
             universe: self.host.universe_mut(),
             server: &mut self.server,
+            spatial: &mut self.spatial,
         }
     }
 
@@ -830,6 +845,29 @@ impl DedicatedServer {
     /// Returns a reference to the universe.
     pub fn universe(&self) -> &Universe {
         self.host.universe()
+    }
+
+    /// Returns a reference to the paired spatial/drone driver
+    /// (factory-spatial Step 5c-ii). Parallel to [`Self::universe`];
+    /// byte-neutral field accessor. Combined determinism hash is
+    /// `self.spatial().state_hash(self.universe())`.
+    pub fn spatial(&self) -> &SpatialSim {
+        &self.spatial
+    }
+
+    /// Mutable view of the paired spatial/drone driver. Byte-neutral
+    /// field accessor (5c-ii).
+    pub fn spatial_mut(&mut self) -> &mut SpatialSim {
+        &mut self.spatial
+    }
+
+    /// Disjoint `(&Universe, &mut SpatialSim)` split for paired ops
+    /// needing both at once (e.g.
+    /// [`SpatialSim::apply_spatial_world_bundle`]). `host` and
+    /// `spatial` are distinct fields ⇒ borrow-safe (the standard
+    /// disjoint-field-borrow accessor). Byte-neutral.
+    pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut SpatialSim) {
+        (self.host.universe(), &mut self.spatial)
     }
 
     /// Returns the current simulation tick.
@@ -1792,8 +1830,16 @@ impl<'a> ServerView<'a> {
     /// `DedicatedServer::view_mut` and by `factory-host::ListenHost` to drive
     /// the authoritative tick path against a universe borrowed from an external
     /// `SimHost`.
-    pub fn new(universe: &'a mut Universe, server: &'a mut ServerSubsystem) -> Self {
-        Self { universe, server }
+    pub fn new(
+        universe: &'a mut Universe,
+        server: &'a mut ServerSubsystem,
+        spatial: &'a mut SpatialSim,
+    ) -> Self {
+        Self {
+            universe,
+            server,
+            spatial,
+        }
     }
 
     /// Processes an input event and returns output events.
@@ -1811,7 +1857,7 @@ impl<'a> ServerView<'a> {
                 outputs
             }
             ServerInput::ClientConnected { client } => {
-                handle_client_connected_impl(self.universe, self.server, client)
+                handle_client_connected_impl(self.universe, self.server, self.spatial, client)
             }
             ServerInput::ClientMutation { client, request } => {
                 handle_client_mutation_impl(self.universe, self.server, client, request)
@@ -1830,6 +1876,7 @@ impl<'a> ServerView<'a> {
             } => handle_client_request_resync_impl(
                 self.universe,
                 self.server,
+                self.spatial,
                 client,
                 at_tick,
                 local_checksum,
@@ -1856,12 +1903,12 @@ impl<'a> ServerView<'a> {
             );
             return vec![];
         }
-        execute_tick_impl(self.universe, self.server)
+        execute_tick_impl(self.universe, self.server, self.spatial)
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     pub fn force_tick(&mut self) -> Vec<ServerOutput> {
-        execute_tick_impl(self.universe, self.server)
+        execute_tick_impl(self.universe, self.server, self.spatial)
     }
 }
 
@@ -1889,7 +1936,8 @@ pub fn build_universe_context_snapshot(
 }
 
 /// Phase 2B per-client wrapper around
-/// [`Universe::spatial_universe_context`] (factory-spatial Step 5a-ii)
+/// [`SpatialSim::spatial_universe_context`] (factory-spatial Step 5a-ii;
+/// the producer moved to `factory-spatial` in 5c-ii)
 /// — the drone/spatial sibling of [`build_universe_context_snapshot`],
 /// shipped alongside it.
 ///
@@ -1912,6 +1960,7 @@ pub fn build_universe_context_snapshot(
 pub fn build_spatial_universe_context_snapshot(
     universe: &Universe,
     server: &ServerSubsystem,
+    spatial_sim: &SpatialSim,
     client: ClientHandle,
 ) -> Option<SpatialUniverseContext> {
     let state = server.clients.get(&client)?;
@@ -1921,7 +1970,7 @@ pub fn build_spatial_universe_context_snapshot(
     let assigned_sorted = &state.assigned_worlds;
     let is_assigned = |w: WorldId| assigned_sorted.binary_search(&w).is_ok();
 
-    let mut spatial = universe.spatial_universe_context();
+    let mut spatial = spatial_sim.spatial_universe_context(universe);
     // The bare extractor populates `active_flights_projection` with
     // every entry in the registry — for per-recipient builds we
     // immediately overwrite with the filtered subset, so drop the
@@ -1929,7 +1978,7 @@ pub fn build_spatial_universe_context_snapshot(
     // would otherwise allocate O(M) per recipient × N recipients.
     spatial.active_flights_projection.clear();
     spatial.assigned_worlds = state.assigned_worlds.clone();
-    spatial.active_flights_projection = universe
+    spatial.active_flights_projection = spatial_sim
         .active_flights()
         .filter(|af| {
             let src_w = universe.world_for_segment(af.flight.src.segment);
@@ -2037,11 +2086,12 @@ pub fn build_world_snapshot_bundle(
 /// core/spatial pair stays consistently `None` for an unknown world.
 pub fn build_spatial_world_bundle(
     universe: &Universe,
+    spatial_sim: &SpatialSim,
     world_id: WorldId,
 ) -> Option<SpatialWorldBundle> {
     universe.world(world_id)?;
 
-    let active_flights_touching_world: Vec<ActiveFlight> = universe
+    let active_flights_touching_world: Vec<ActiveFlight> = spatial_sim
         .active_flights()
         .filter(|af| {
             universe.world_for_segment(af.flight.src.segment) == Some(world_id)
@@ -2055,7 +2105,7 @@ pub fn build_spatial_world_bundle(
     // Ship the per-world subset on the bundle so the newly-subscribed
     // world applies cancellations on the same tick the server does.
     let pending_demand_expired_applies_touching_world =
-        universe.pending_demand_expired_applies_touching_world(world_id);
+        spatial_sim.pending_demand_expired_applies_touching_world(universe, world_id);
 
     // Per-segment scheduler-facing spatial state for this world,
     // relocated off `Segment` in factory-spatial Step 5a-i (Blocker
@@ -2063,7 +2113,8 @@ pub fn build_spatial_world_bundle(
     // `segment_to_world` with the *identical* filter/order as the core
     // bundle's `segments` builder, so the two bundle Vecs are
     // consistently ordered (ascending `SegmentId`).
-    let segment_spatial_touching_world = universe.segment_spatial_touching_world(world_id);
+    let segment_spatial_touching_world =
+        spatial_sim.segment_spatial_touching_world(universe, world_id);
 
     Some(SpatialWorldBundle {
         world_id,
@@ -2082,6 +2133,7 @@ pub fn build_spatial_world_bundle(
 fn handle_client_connected_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    spatial: &SpatialSim,
     client: ClientHandle,
 ) -> Vec<ServerOutput> {
     if client == LISTEN_HOST_LOCAL_CLIENT {
@@ -2131,8 +2183,9 @@ fn handle_client_connected_impl(
     // accurate and keeps the rule identical to the bundle pair (where
     // spatial-first is load-bearing — the client stashes the spatial
     // half and the core `ReceiveWorldSnapshot` is the trigger).
-    let spatial_context = build_spatial_universe_context_snapshot(universe, server, client)
-        .expect("client was just inserted above");
+    let spatial_context =
+        build_spatial_universe_context_snapshot(universe, server, spatial, client)
+            .expect("client was just inserted above");
     let mut outputs = vec![
         ServerOutput::SendWelcome {
             client,
@@ -2362,6 +2415,12 @@ fn handle_client_unsubscribe_world_impl(
 fn handle_client_request_resync_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    // Named `spatial_sim` (not `spatial`) to avoid shadowing the
+    // existing `let spatial = build_spatial_world_bundle(..)` /
+    // `spatial: Box::new(..)` locals in the per-world bundle loop
+    // below (factory-spatial Step 5c-ii Pass-2 threading; pure naming,
+    // zero logic change).
+    spatial_sim: &SpatialSim,
     client: ClientHandle,
     at_tick: Ticks,
     local_checksum: Option<u64>,
@@ -2434,8 +2493,9 @@ fn handle_client_request_resync_impl(
         // the core context (uniform spatial-then-core emit order — see
         // the `handle_client_connected_impl` welcome rationale and the
         // `ServerOutput::SendSpatial*` rustdoc).
-        let spatial_context = build_spatial_universe_context_snapshot(universe, server, client)
-            .expect("client liveness rechecked above");
+        let spatial_context =
+            build_spatial_universe_context_snapshot(universe, server, spatial_sim, client)
+                .expect("client liveness rechecked above");
         outputs.push(ServerOutput::SendSpatialUniverseContext {
             client,
             spatial: Box::new(spatial_context),
@@ -2484,7 +2544,7 @@ fn handle_client_request_resync_impl(
             );
             continue;
         };
-        let spatial = build_spatial_world_bundle(universe, *world_id).expect(
+        let spatial = build_spatial_world_bundle(universe, spatial_sim, *world_id).expect(
             "build_world_snapshot_bundle succeeded above ⇒ world exists ⇒ \
              build_spatial_world_bundle (same world-existence guard) too",
         );
@@ -2979,6 +3039,7 @@ struct AppliedUniverseMutationsOutcome {
 fn apply_pending_universe_mutations_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
 ) -> AppliedUniverseMutationsOutcome {
     let apply_tick = universe.current_tick() + 1;
 
@@ -3008,7 +3069,8 @@ fn apply_pending_universe_mutations_impl(
             factory_protocol::mutation::UniverseOp::UpdateResearchBlocked { bitmap }
                 if server.pending_research_bitmap_target.as_ref() == Some(bitmap)
         );
-        let outcome = factory_protocol::mutation::apply_universe_op(universe, entry.wire.op);
+        let outcome =
+            factory_protocol::mutation::apply_universe_op(universe, spatial, entry.wire.op);
         if should_clear_target {
             server.pending_research_bitmap_target = None;
         }
@@ -3055,7 +3117,11 @@ fn apply_pending_universe_mutations_impl(
 }
 
 /// Free-function helper: run one simulation tick and collect outputs.
-fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> Vec<ServerOutput> {
+fn execute_tick_impl(
+    universe: &mut Universe,
+    server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
+) -> Vec<ServerOutput> {
     // Phase 2C: universe-tier ops apply first so segment / world apply
     // and `universe.run()` observe the post-universe state — e.g.
     // `SetResearchCap` / `UpdateResearchBlocked` need to land before
@@ -3064,7 +3130,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
         applied: universe_mutations_applied,
         rejections: universe_rejections,
         side_effect_outputs: universe_side_effect_outputs,
-    } = apply_pending_universe_mutations_impl(universe, server);
+    } = apply_pending_universe_mutations_impl(universe, server, spatial);
 
     // Apply pending mutations before running the simulation
     let AppliedSegmentMutationsOutcome {
@@ -3097,7 +3163,7 @@ fn execute_tick_impl(universe: &mut Universe, server: &mut ServerSubsystem) -> V
     // (`docs/claude/drone-subsystem.md` §5). Replay rejection runs at
     // the bundle level on the client via the surrounding `ServerTick.tick`,
     // so no per-message sequence is needed.
-    let network_outputs = universe.run();
+    let network_outputs = spatial.tick(universe);
     let current = universe.current_tick();
 
     // Phase 2E — research-blocked-bitmap detection. Runs *after*
@@ -3581,9 +3647,9 @@ fn recipients_for_world(server: &ServerSubsystem, world_id: WorldId) -> Vec<Clie
 }
 
 /// Per-tick pre-bucketed drone outputs keyed by owning [`WorldId`].
-/// Built once per tick from [`factory_core::world::NetworkOutputs`] so
+/// Built once per tick from [`NetworkOutputs`] so
 /// the owning world for each entry is resolved once (via
-/// [`Universe::world_for_segment`] / [`Universe::flight`]) rather than
+/// [`Universe::world_for_segment`] / [`SpatialSim::flight`]) rather than
 /// N_clients times in the per-client SendTick fan-out. Both kinds are
 /// broadcast-per-flight: each is duplicated into both `src.world` and
 /// `dst.world` buckets when those differ, so the per-client filter can
@@ -3607,12 +3673,12 @@ struct BucketedDroneOutputs {
     flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>>,
 }
 
-/// Pre-buckets [`factory_core::world::NetworkOutputs`] by owning
+/// Pre-buckets [`NetworkOutputs`] by owning
 /// world. Run once per tick; consumed by
 /// [`filter_drone_outputs_for_client`] for every client.
 fn bucket_drone_outputs_by_world(
     universe: &Universe,
-    network_outputs: &factory_core::world::NetworkOutputs,
+    network_outputs: &NetworkOutputs,
 ) -> BucketedDroneOutputs {
     let mut flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
@@ -4037,15 +4103,14 @@ mod tests {
         // the server's. Per-world simulation state is not in this
         // payload (Phase 2I), so segment / power data is omitted from
         // the round-trip assertions.
-        use factory_core::world::ActiveFlight;
         use factory_protocol::ServerWelcome;
 
         let mut universe = Universe::new_sequential();
         let _world = universe.add_world(factory_spatial_types::WorldCoords::new(11, 22, 33));
         universe.set_research_cap(factory_types::ResearchTypeId(3), 5_555);
-        let _net = universe.add_drone_network();
 
         let mut subsystem = DedicatedServer::new(universe);
+        let _net = subsystem.spatial_mut().add_drone_network();
         let outputs = subsystem.process(ServerInput::ClientConnected {
             client: ClientHandle(1),
         });
@@ -4095,13 +4160,14 @@ mod tests {
         // Apply to a fresh client universe and assert universe-tier
         // fields landed.
         let mut client_universe = Universe::new_client();
+        let mut client_spatial = SpatialSim::new_client_mirror();
         client_universe.apply_universe_context(context);
-        client_universe.apply_spatial_universe_context(spatial_context);
+        client_spatial.apply_spatial_universe_context(spatial_context);
         assert_eq!(
             client_universe.research_cap(factory_types::ResearchTypeId(3)),
             Some(5_555)
         );
-        assert_eq!(client_universe.drone_network_count(), 1);
+        assert_eq!(client_spatial.drone_network_count(), 1);
         assert_eq!(client_universe.world_count(), 1);
         let world_id = client_universe.worlds().next().unwrap();
         assert_eq!(
@@ -4109,7 +4175,7 @@ mod tests {
             factory_spatial_types::WorldCoords::new(11, 22, 33),
         );
         // No flights existed → projection is empty.
-        let no_flights: Vec<&ActiveFlight> = client_universe.active_flights().collect();
+        let no_flights: Vec<&ActiveFlight> = client_spatial.active_flights().collect();
         assert!(no_flights.is_empty());
     }
 
@@ -4123,8 +4189,8 @@ mod tests {
         // touching worlds the client *will* subscribe to later.
         let mut universe = Universe::new_sequential();
         let _w = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let _net = universe.add_drone_network();
         let mut subsystem = DedicatedServer::new(universe);
+        let _net = subsystem.spatial_mut().add_drone_network();
 
         // Connect — at this point assigned_worlds is empty.
         let outputs = subsystem.process(ServerInput::ClientConnected {
@@ -4308,8 +4374,14 @@ mod tests {
         );
 
         // Client applies the same op through the shared apply body.
+        // factory-spatial Step 5c-ii: `apply_universe_op` now takes a
+        // `&mut SpatialSim`; `SetResearchCap` never reads it (only
+        // `RemoveWorld` does), so a fresh client-mirror sim is
+        // byte-neutral here.
+        let mut client_spatial = SpatialSim::new_client_mirror();
         let _mappings = factory_protocol::mutation::apply_universe_op(
             &mut client_universe,
+            &mut client_spatial,
             UniverseOp::SetResearchCap {
                 rt: factory_types::ResearchTypeId(5),
                 cap: Some(777),
@@ -4463,8 +4535,10 @@ mod tests {
         // revalidation): just call apply_universe_op with the same
         // bundled bitmap; assert bitmap matches.
         let mut client_universe = Universe::new_client();
+        let mut client_spatial = SpatialSim::new_client_mirror();
         let _mappings = factory_protocol::mutation::apply_universe_op(
             &mut client_universe,
+            &mut client_spatial,
             UniverseOp::UpdateResearchBlocked {
                 bitmap: expected.clone(),
             },
@@ -4554,6 +4628,7 @@ mod tests {
         let view = subsystem.view_mut();
         let _ = factory_protocol::mutation::apply_universe_op(
             view.universe,
+            view.spatial,
             UniverseOp::UpdateResearchBlocked {
                 bitmap: stale.clone(),
             },
@@ -4567,8 +4642,10 @@ mod tests {
         // But a client-mirror universe trusts the wire value — no
         // revalidation. The same stale apply lands.
         let mut client_universe = Universe::new_client();
+        let mut client_spatial = SpatialSim::new_client_mirror();
         let _ = factory_protocol::mutation::apply_universe_op(
             &mut client_universe,
+            &mut client_spatial,
             UniverseOp::UpdateResearchBlocked {
                 bitmap: stale.clone(),
             },
@@ -5219,7 +5296,8 @@ mod tests {
         let bundle = build_world_snapshot_bundle(server_universe, subsystem.sidecar(), world_id)
             .expect("world 0 exists");
         let spatial_bundle =
-            build_spatial_world_bundle(server_universe, world_id).expect("world 0 exists");
+            build_spatial_world_bundle(server_universe, subsystem.spatial(), world_id)
+                .expect("world 0 exists");
         assert_eq!(bundle.world_id, world_id);
         assert_eq!(
             bundle.segments.len(),
@@ -5235,11 +5313,13 @@ mod tests {
         // (returns the replaced `existing_segments`), then the spatial
         // bundle (consumes that list to drop stale scheduler entries).
         let mut client_universe = Universe::new_client();
+        let mut client_spatial = SpatialSim::new_client_mirror();
         client_universe.apply_universe_context(ctx);
         let existing = client_universe
             .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
-        client_universe.apply_spatial_world_bundle(
+        client_spatial.apply_spatial_world_bundle(
+            &client_universe,
             world_id,
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),
@@ -5267,12 +5347,15 @@ mod tests {
             build_world_snapshot_bundle(subsystem.universe(), subsystem.sidecar(), world_id)
                 .unwrap();
         // factory-spatial Step 5a-ii: paired spatial half.
-        let spatial_bundle = build_spatial_world_bundle(subsystem.universe(), world_id).unwrap();
+        let spatial_bundle =
+            build_spatial_world_bundle(subsystem.universe(), subsystem.spatial(), world_id)
+                .unwrap();
         let ctx = subsystem.universe().universe_context_snapshot();
 
         // Pre-populate a *different* world layout on the client side:
         // add a placeholder world and a dummy segment routed to it.
         let mut client_universe = Universe::new_client();
+        let mut client_spatial = SpatialSim::new_client_mirror();
         client_universe.apply_universe_context(ctx);
         // Now client_universe has the same world set as the server.
         // Pre-existing segments in this world (from the universe-context
@@ -5283,7 +5366,8 @@ mod tests {
         let existing = client_universe
             .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
-        client_universe.apply_spatial_world_bundle(
+        client_spatial.apply_spatial_world_bundle(
+            &client_universe,
             world_id,
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),
@@ -5295,7 +5379,8 @@ mod tests {
         let existing = client_universe
             .apply_world_snapshot(world_id, bundle.world.clone(), bundle.segments.clone())
             .expect("apply_world_snapshot succeeds for a known world");
-        client_universe.apply_spatial_world_bundle(
+        client_spatial.apply_spatial_world_bundle(
+            &client_universe,
             world_id,
             &existing,
             spatial_bundle.active_flights_touching_world.clone(),

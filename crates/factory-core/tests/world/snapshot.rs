@@ -7,6 +7,7 @@ use factory_core::logistics::StorageMode;
 use factory_core::power::PowerCycle;
 use factory_core::utils::{Endpoint, FactoryBuilder, SegmentBuilder};
 use factory_core::world::{Universe, UniverseSnapshot};
+use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, FactoryRef, FluidType, ResearchTypeId, StorageId, StorageRef};
 
 use super::super::common::{ITEM_A, ITEM_B, setup_powered_world, slot_cfg};
@@ -28,13 +29,14 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
 /// `SpatialSnapshot`). Capture it before consuming and re-apply after
 /// rehydrate so the post-round-trip universe stays bit-for-bit in
 /// lockstep with the original when both are ticked forward.
-fn snapshot_roundtrip(universe: &Universe) -> Universe {
+fn snapshot_roundtrip(universe: &Universe, spatial: &SpatialSim) -> (Universe, SpatialSim) {
     let snapshot = universe.snapshot();
-    let spatial = universe.spatial_snapshot();
+    let spatial_snap = spatial.spatial_snapshot(universe);
     let restored = roundtrip_snapshot(snapshot);
-    let mut restored = Universe::from_snapshot(restored);
-    restored.apply_spatial_snapshot(spatial);
-    restored
+    let restored = Universe::from_snapshot(restored);
+    let mut restored_spatial = SpatialSim::new();
+    restored_spatial.apply_spatial_snapshot(spatial_snap);
+    (restored, restored_spatial)
 }
 
 // =========================================================================
@@ -44,14 +46,15 @@ fn snapshot_roundtrip(universe: &Universe) -> Universe {
 #[test]
 fn empty_world_roundtrip() {
     let mut universe = Universe::new_sequential();
+    let spatial = SpatialSim::new();
     let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(restored.segment_count(), 0);
     assert_eq!(restored.current_tick(), 0);
 
     // Run restored universe — should not panic.
-    restored.run();
+    restored_spatial.tick(&mut restored);
 }
 
 // =========================================================================
@@ -61,6 +64,7 @@ fn empty_world_roundtrip() {
 #[test]
 fn simple_production_chain_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -69,11 +73,11 @@ fn simple_production_chain_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run 200 ticks to build up production.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_before = universe
@@ -82,7 +86,7 @@ fn simple_production_chain_roundtrip() {
     assert!(items_before > 0, "production should have produced items");
 
     // Snapshot, roundtrip, and restore.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Verify restored state matches.
     let restored_items = restored
@@ -96,8 +100,8 @@ fn simple_production_chain_roundtrip() {
 
     // Run both worlds for 100 more ticks and compare.
     for _ in 0..100 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let items_original = universe
@@ -119,6 +123,7 @@ fn simple_production_chain_roundtrip() {
 #[test]
 fn multi_segment_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(50_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Segment 1: source → storage
@@ -127,7 +132,7 @@ fn multi_segment_roundtrip() {
         .storage(5000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg1_id = universe.add_segment(world, seg1).unwrap();
+    let seg1_id = spatial.add_segment(&mut universe, world, seg1).unwrap();
 
     // Segment 2: different production chain.
     let seg2 = SegmentBuilder::new()
@@ -135,15 +140,15 @@ fn multi_segment_roundtrip() {
         .storage(3000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg2_id = universe.add_segment(world, seg2).unwrap();
+    let seg2_id = spatial.add_segment(&mut universe, world, seg2).unwrap();
 
     // Run 300 ticks.
     for _ in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Snapshot roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(restored.segment_count(), 2);
     assert_eq!(restored.current_tick(), universe.current_tick());
@@ -162,8 +167,8 @@ fn multi_segment_roundtrip() {
 
     // Run both 100 more ticks.
     for _ in 0..100 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     for &(sid, storage_idx) in &[(seg1_id, 0), (seg2_id, 0)] {
@@ -181,6 +186,7 @@ fn multi_segment_roundtrip() {
 #[test]
 fn processor_chain_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(100_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -194,11 +200,11 @@ fn processor_chain_roundtrip() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run long enough for processor to complete multiple cycles.
     for _ in 0..500 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_b = universe
@@ -207,7 +213,7 @@ fn processor_chain_roundtrip() {
     assert!(items_b > 0, "processor should have produced ITEM_B");
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Verify the restored universe matches state immediately, before running
     // forward. Localizes a snapshot-loss bug to "snapshot dropped items"
@@ -224,8 +230,8 @@ fn processor_chain_roundtrip() {
 
     // Run both 200 more ticks.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig = universe
@@ -247,6 +253,7 @@ fn processor_chain_roundtrip() {
 #[test]
 fn research_state_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
 
     let research_type = ResearchTypeId(0);
 
@@ -259,11 +266,11 @@ fn research_state_roundtrip() {
         )
         .build_for_world(&universe, world);
 
-    let _seg_id = universe.add_segment(world, segment).unwrap();
+    let _seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run to accumulate research.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let research_before = universe.research_points(research_type);
@@ -273,7 +280,7 @@ fn research_state_roundtrip() {
     universe.set_research_cap(research_type, 1000);
 
     // Roundtrip.
-    let restored = snapshot_roundtrip(&universe);
+    let (restored, _restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(restored.research_points(research_type), research_before);
     assert_eq!(restored.research_cap(research_type), Some(1000));
@@ -286,6 +293,7 @@ fn research_state_roundtrip() {
 #[test]
 fn snapshot_serialization_produces_nonzero_bytes() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -294,10 +302,10 @@ fn snapshot_serialization_produces_nonzero_bytes() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    universe.add_segment(world, segment).unwrap();
+    spatial.add_segment(&mut universe, world, segment).unwrap();
 
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let snapshot = universe.snapshot();
@@ -325,6 +333,7 @@ fn snapshot_serialization_produces_nonzero_bytes() {
 #[test]
 fn long_run_deterministic_after_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(50_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let segment = SegmentBuilder::new()
@@ -338,22 +347,22 @@ fn long_run_deterministic_after_roundtrip() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run to build up meaningful state.
     for _ in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Roundtrip via rkyv.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(universe.current_tick(), restored.current_tick());
 
     // Run both for 500 more ticks and verify exact match at every checkpoint.
     for tick in 0..500 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 100 == 99 {
             let orig = universe
@@ -376,6 +385,7 @@ fn long_run_deterministic_after_roundtrip() {
 #[test]
 fn emission_pending_survives_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
 
     // Use a slot limit of 1 so each storage slot holds exactly 1 item.
     // Storage has capacity=2 → holds 2 items max. Source produces 2 per cycle
@@ -387,25 +397,25 @@ fn emission_pending_survives_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run enough ticks for the storage to fill and the factory to be output-blocked
     // with a completed cycle (emission_pending set).
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_before = universe.storage_item_count(sref).unwrap();
     assert_eq!(items_before, 2, "storage should be full");
 
     // Snapshot while factory is output-blocked.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Run both worlds 200 more ticks. They should stay identical.
     for tick in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 50 == 49 {
             let orig = universe.storage_item_count(sref).unwrap();
@@ -429,6 +439,7 @@ fn emission_pending_survives_roundtrip() {
 #[test]
 fn fluid_network_roundtrip() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -457,7 +468,7 @@ fn fluid_network_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe
@@ -473,7 +484,7 @@ fn fluid_network_roundtrip() {
 
     // Run 200 ticks to produce items and consume fluid.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let sref = StorageRef::new(seg_id, StorageId::new(0));
@@ -483,7 +494,7 @@ fn fluid_network_roundtrip() {
     let (pool_before, _cap) = universe.fluid_pool_level(fluid_net).unwrap();
 
     // Snapshot roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Verify pool level matches immediately.
     let (pool_restored, _) = restored.fluid_pool_level(fluid_net).unwrap();
@@ -491,8 +502,8 @@ fn fluid_network_roundtrip() {
 
     // Run both 200 more ticks and compare.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig_items = universe.storage_item_count(sref).unwrap();
@@ -516,13 +527,13 @@ fn fluid_network_roundtrip() {
 #[test]
 fn fluid_network_generation_sidecar_roundtrip() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     // Build up a non-trivial sidecar state:
     // - slot 0: reused twice → generation 2
@@ -541,7 +552,7 @@ fn fluid_network_generation_sidecar_roundtrip() {
     assert_eq!(universe.fluid_network_generation(net_1), Some(0));
     assert_eq!(universe.fluid_network_generation(net_2), Some(0));
 
-    let restored = snapshot_roundtrip(&universe);
+    let (restored, _restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(restored.fluid_network_generation(net_0c), Some(2));
     assert_eq!(restored.fluid_network_generation(net_1), Some(0));
@@ -556,6 +567,7 @@ fn fluid_network_generation_sidecar_roundtrip() {
 #[test]
 fn fluid_brownout_roundtrip() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -584,7 +596,7 @@ fn fluid_brownout_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Small passive source (10 mB/tick) with large consumption.
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
@@ -601,16 +613,16 @@ fn fluid_brownout_roundtrip() {
 
     // Run until pool is draining.
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Snapshot during pool drain.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Run both 300 more ticks (pool may empty, satisfaction drops).
     for tick in 0..300 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 100 == 99 {
             let sref = StorageRef::new(seg_id, StorageId::new(0));
@@ -630,6 +642,7 @@ fn fluid_brownout_roundtrip() {
 #[test]
 fn router_round_robin_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → Router (splitter) → Storage A, Storage B
@@ -644,14 +657,14 @@ fn router_round_robin_roundtrip() {
         )
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref0 = StorageRef::new(seg_id, StorageId::new(0));
     let sref1 = StorageRef::new(seg_id, StorageId::new(1));
 
     // Run 200 ticks so router has distributed items unevenly
     // (round-robin index is non-zero).
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_before = universe.storage_item_count(sref0).unwrap();
@@ -669,7 +682,7 @@ fn router_round_robin_roundtrip() {
     );
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Verify items in each storage match immediately after restore (before
     // running forward). Localizes snapshot-loss bugs.
@@ -686,8 +699,8 @@ fn router_round_robin_roundtrip() {
 
     // Run both 300 more ticks.
     for tick in 0..300 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 100 == 99 {
             let orig0 = universe.storage_item_count(sref0).unwrap();
@@ -718,6 +731,7 @@ fn router_round_robin_roundtrip() {
 #[test]
 fn energy_buffer_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
 
     // Add an energy buffer with large capacity, attach to power node.
     let buffer_id = universe.world_mut(world).unwrap().add_energy_buffer(50_000);
@@ -736,11 +750,11 @@ fn energy_buffer_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    universe.add_segment(world, segment).unwrap();
+    spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run to charge the buffer.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let charge_before = universe
@@ -750,7 +764,7 @@ fn energy_buffer_roundtrip() {
     assert!(charge_before > 0, "buffer should have charged");
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     let charge_restored = restored
         .world(world)
@@ -763,8 +777,8 @@ fn energy_buffer_roundtrip() {
 
     // Run both 200 more ticks.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig_charge = universe
@@ -789,6 +803,7 @@ fn energy_buffer_roundtrip() {
 #[test]
 fn cyclic_generator_roundtrip() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -819,12 +834,12 @@ fn cyclic_generator_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to mid-cycle (tick 55 = in the "day" plateau).
     for _ in 0..55 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Capture state at snapshot time so we can verify the restore preserved
@@ -833,7 +848,7 @@ fn cyclic_generator_roundtrip() {
     let items_before = universe.storage_item_count(sref).unwrap();
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
     assert_eq!(universe.current_tick(), restored.current_tick());
     assert_eq!(
         items_before,
@@ -845,8 +860,8 @@ fn cyclic_generator_roundtrip() {
 
     // Run both through a full day/night cycle and compare.
     for tick in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 50 == 49 {
             let orig = universe.storage_item_count(sref).unwrap();
@@ -869,6 +884,7 @@ fn cyclic_generator_roundtrip() {
 #[test]
 fn active_power_buffer_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
 
     // Active buffer: capacity=10000, charge_rate=100.
     let buffer_id = universe
@@ -889,11 +905,11 @@ fn active_power_buffer_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    universe.add_segment(world, segment).unwrap();
+    spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run to partially charge the buffer.
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let charge_before = universe
@@ -903,7 +919,7 @@ fn active_power_buffer_roundtrip() {
     assert!(charge_before > 0, "active buffer should have charged");
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     let charge_restored = restored
         .world(world)
@@ -916,8 +932,8 @@ fn active_power_buffer_roundtrip() {
 
     // Run both 200 more ticks.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig = universe
@@ -942,6 +958,7 @@ fn active_power_buffer_roundtrip() {
 #[test]
 fn passive_consumer_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
 
     // Passive consumer draining 5000 from a 10000 generator → 50% satisfaction.
     let consumer_id = universe
@@ -963,20 +980,20 @@ fn passive_consumer_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Run both 200 more ticks.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig = universe.storage_item_count(sref).unwrap();
@@ -995,6 +1012,7 @@ fn passive_consumer_roundtrip() {
 #[test]
 fn storage_lifo_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → LIFO storage.
@@ -1004,19 +1022,19 @@ fn storage_lifo_roundtrip() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Fill some items.
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_before = universe.storage_item_count(sref).unwrap();
     assert!(items_before > 0, "LIFO storage should have items");
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     let items_restored = restored.storage_item_count(sref).unwrap();
     assert_eq!(
@@ -1026,8 +1044,8 @@ fn storage_lifo_roundtrip() {
 
     // Run both 200 more ticks.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     let orig = universe.storage_item_count(sref).unwrap();
@@ -1047,6 +1065,7 @@ fn storage_lifo_roundtrip() {
 #[test]
 fn belt_sleep_wake_roundtrip() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     // Source → Processor → Storage, with belts that will alternate
@@ -1062,21 +1081,21 @@ fn belt_sleep_wake_roundtrip() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let sref = StorageRef::new(seg_id, StorageId::new(0));
 
     // Run to establish sleep/wake patterns.
     for _ in 0..150 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Roundtrip.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Run both 500 more ticks — belt wake scheduling must match exactly.
     for tick in 0..500 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
 
         if tick % 100 == 99 {
             let orig = universe.storage_item_count(sref).unwrap();
@@ -1135,8 +1154,9 @@ fn assert_worlds_eq(a: &Universe, b: &Universe, context: &str) {
 /// Build a reasonably non-trivial universe: two segments, factories, storages,
 /// power consumers, and a fluid network on one segment. Used as the substrate
 /// for strong round-trip tests.
-fn build_rich_world() -> Universe {
+fn build_rich_world() -> (Universe, SpatialSim) {
     let (mut universe, world, power_node, _network) = setup_powered_world(100_000);
+    let mut spatial = SpatialSim::new();
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
     let seg1 = SegmentBuilder::new()
@@ -1147,19 +1167,19 @@ fn build_rich_world() -> Universe {
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
-    universe.add_segment(world, seg1).unwrap();
+    spatial.add_segment(&mut universe, world, seg1).unwrap();
 
     let seg2 = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 20).with_power_consumer(power_node, 80))
         .storage(3000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    universe.add_segment(world, seg2).unwrap();
+    spatial.add_segment(&mut universe, world, seg2).unwrap();
 
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
-    universe
+    (universe, spatial)
 }
 
 #[test]
@@ -1168,16 +1188,18 @@ fn strong_roundtrip_segment_equality() {
     // a universe whose segments are equal (per `Segment: PartialEq`) to the
     // original live universe. Any subsystem whose state is mutated by `run()`
     // but excluded from the snapshot would surface as a diff here.
-    let universe = build_rich_world();
-    let restored = snapshot_roundtrip(&universe);
+    let (universe, spatial) = build_rich_world();
+    let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
     assert_worlds_eq(&universe, &restored, "in-memory snapshot round-trip");
 
     // Tick both forward and re-check for divergence.
     let mut universe = universe;
+    let mut spatial = spatial;
     let mut restored = restored;
+    let mut restored_spatial = restored_spatial;
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
     assert_worlds_eq(&universe, &restored, "after 200 ticks post round-trip");
 }
@@ -1187,11 +1209,12 @@ fn strong_roundtrip_segment_equality() {
 /// ticked far enough that drones are in flight and `pending_requests` /
 /// `reserved_incoming` / `SupplierCache.entries` / `flight_arrays` all hold
 /// non-trivial state at snapshot time.
-fn build_rich_drone_world() -> Universe {
+fn build_rich_drone_world() -> (Universe, SpatialSim) {
     use factory_spatial_types::GlobalPosition;
     use factory_types::SegmentId;
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = slot_cfg(&mut universe, u16::MAX);
 
@@ -1227,7 +1250,7 @@ fn build_rich_drone_world() -> Universe {
         .attach_passive_generator(gen_1, power_node_1)
         .unwrap();
 
-    let drone_network = universe.add_drone_network();
+    let drone_network = spatial.add_drone_network();
 
     let supplier = super::super::common::build_drone_supplier_segment(
         SegmentId::new(0, 0),
@@ -1239,7 +1262,7 @@ fn build_rich_drone_world() -> Universe {
         40,
         cfg,
     );
-    universe.add_segment(world, supplier).unwrap();
+    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
     let demander = super::super::common::build_drone_demander_segment(
         SegmentId::new(1, 0),
@@ -1249,16 +1272,16 @@ fn build_rich_drone_world() -> Universe {
         GlobalPosition::at_origin(50, 0),
         cfg,
     );
-    universe.add_segment(world, demander).unwrap();
+    spatial.add_segment(&mut universe, world, demander).unwrap();
 
     // Tick past CAPACITY_BROADCAST_INTERVAL + scheduling + first flights so
     // the snapshot captures a system with populated `SupplierCache.entries`,
     // live `pending_requests`, non-zero `reserved_incoming`, and in-flight
     // drones in `flight_arrays`.
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
-    universe
+    (universe, spatial)
 }
 
 #[test]
@@ -1268,15 +1291,17 @@ fn strong_roundtrip_drone_state() {
     // SupplierCache.entries was Skip'd). Segment::eq compares DroneQueues
     // and SegmentDroneState in full, so any regression in their
     // serialization surfaces here.
-    let universe = build_rich_drone_world();
-    let restored = snapshot_roundtrip(&universe);
+    let (universe, spatial) = build_rich_drone_world();
+    let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
     assert_worlds_eq(&universe, &restored, "in-memory drone round-trip");
 
     let mut universe = universe;
+    let mut spatial = spatial;
     let mut restored = restored;
+    let mut restored_spatial = restored_spatial;
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
     assert_worlds_eq(
         &universe,
@@ -1291,26 +1316,29 @@ fn strong_roundtrip_drone_state() {
 
 #[test]
 fn save_bytes_roundtrip() {
-    let universe = build_rich_world();
+    let (universe, spatial) = build_rich_world();
 
-    let blob = universe.to_save_bytes().expect("to_save_bytes failed");
+    let blob = spatial
+        .to_save_bytes(&universe)
+        .expect("to_save_bytes failed");
     assert!(!blob.is_empty(), "save blob should be non-empty");
 
-    let reloaded = Universe::from_save_bytes(&blob).expect("from_save_bytes failed");
+    let (reloaded, _reloaded_spatial) =
+        SpatialSim::from_save_bytes(&blob).expect("from_save_bytes failed");
     assert_worlds_eq(&universe, &reloaded, "save blob round-trip");
 }
 
 #[test]
 fn save_bytes_two_clients_determinism() {
-    let universe = build_rich_world();
-    let blob = universe.to_save_bytes().unwrap();
+    let (universe, spatial) = build_rich_world();
+    let blob = spatial.to_save_bytes(&universe).unwrap();
 
-    let mut a = Universe::from_save_bytes(&blob).unwrap();
-    let mut b = Universe::from_save_bytes(&blob).unwrap();
+    let (mut a, mut a_spatial) = SpatialSim::from_save_bytes(&blob).unwrap();
+    let (mut b, mut b_spatial) = SpatialSim::from_save_bytes(&blob).unwrap();
 
     for _ in 0..200 {
-        a.run();
-        b.run();
+        a_spatial.tick(&mut a);
+        b_spatial.tick(&mut b);
     }
 
     assert_worlds_eq(&a, &b, "two worlds loaded from same blob, ticked 200");
@@ -1320,7 +1348,7 @@ fn save_bytes_two_clients_determinism() {
 fn save_bytes_rejects_bad_magic() {
     use factory_core::world::SaveError;
 
-    match Universe::from_save_bytes(b"NOTASAVEnope\x00\x00\x00\x00") {
+    match SpatialSim::from_save_bytes(b"NOTASAVEnope\x00\x00\x00\x00") {
         Err(SaveError::BadMagic) => {}
         other => panic!("expected BadMagic, got {:?}", other.err()),
     }
@@ -1331,7 +1359,7 @@ fn save_bytes_rejects_short_blob() {
     use factory_core::world::SaveError;
 
     // Too short to even contain the magic + version header.
-    match Universe::from_save_bytes(b"short") {
+    match SpatialSim::from_save_bytes(b"short") {
         Err(SaveError::BadMagic) => {}
         other => panic!("expected BadMagic for short blob, got {:?}", other.err()),
     }
@@ -1347,7 +1375,7 @@ fn save_bytes_rejects_version_mismatch() {
     // Gzip body not reached — version check fails first.
     blob.extend_from_slice(&[0u8; 16]);
 
-    match Universe::from_save_bytes(&blob) {
+    match SpatialSim::from_save_bytes(&blob) {
         Err(SaveError::VersionMismatch { found, expected }) => {
             assert_eq!(expected, SAVE_VERSION);
             assert_eq!(found, SAVE_VERSION.wrapping_add(999));
@@ -1363,12 +1391,12 @@ fn save_bytes_rejects_truncated_gzip() {
     // Valid header, then a few bytes of junk gzip body. Gzip decode should
     // fail with SaveError::Io (which, for this API, means "malformed
     // compressed payload" — the API does not touch the filesystem).
-    let universe = build_rich_world();
-    let mut blob = universe.to_save_bytes().unwrap();
+    let (universe, spatial) = build_rich_world();
+    let mut blob = spatial.to_save_bytes(&universe).unwrap();
     let header_len = 8 + 4;
     blob.truncate(header_len + 4);
 
-    match Universe::from_save_bytes(&blob).err() {
+    match SpatialSim::from_save_bytes(&blob).err() {
         Some(SaveError::Io(_)) => {}
         other => panic!("expected Io for truncated gzip, got {:?}", other),
     }
@@ -1387,6 +1415,7 @@ fn save_bytes_rejects_truncated_gzip() {
 /// refs so callers can compare across the roundtrip.
 fn build_two_world_universe() -> (
     Universe,
+    SpatialSim,
     factory_types::WorldId,
     factory_types::WorldId,
     factory_types::SegmentId,
@@ -1397,6 +1426,7 @@ fn build_two_world_universe() -> (
     use factory_spatial_types::WorldCoords;
 
     let (mut universe, world, node_a, _net_a) = setup_powered_world(50_000);
+    let mut spatial = SpatialSim::new();
     let world_a = world;
     let world_b = universe.add_world(WorldCoords::default());
     let (node_b, _net_b) =
@@ -1409,20 +1439,20 @@ fn build_two_world_universe() -> (
         .storage(2000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_a);
-    let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+    let seg_a_id = spatial.add_segment(&mut universe, world_a, seg_a).unwrap();
 
     let seg_b = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_B, 4, 30).with_power_consumer(node_b, 100))
         .storage(2000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_b);
-    let seg_b_id = universe.add_segment(world_b, seg_b).unwrap();
+    let seg_b_id = spatial.add_segment(&mut universe, world_b, seg_b).unwrap();
 
     let store_a = StorageRef::new(seg_a_id, StorageId::new(0));
     let store_b = StorageRef::new(seg_b_id, StorageId::new(0));
 
     (
-        universe, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b,
+        universe, spatial, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b,
     )
 }
 
@@ -1432,12 +1462,12 @@ fn build_two_world_universe() -> (
 /// per-world power networks).
 #[test]
 fn snapshot_round_trips_multi_world() {
-    let (mut universe, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b) =
+    let (mut universe, mut spatial, world_a, world_b, seg_a_id, seg_b_id, store_a, store_b) =
         build_two_world_universe();
 
     // Run a bit so each world has nontrivial production state.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_a = universe.storage_item_count(store_a).unwrap();
@@ -1445,11 +1475,11 @@ fn snapshot_round_trips_multi_world() {
     assert!(items_a > 0, "world A should have produced items");
     assert!(items_b > 0, "world B should have produced items");
 
-    let hash_before = universe.state_hash();
-    let restored = snapshot_roundtrip(&universe);
+    let hash_before = spatial.state_hash(&universe);
+    let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     assert_eq!(
-        restored.state_hash(),
+        restored_spatial.state_hash(&restored),
         hash_before,
         "state_hash must be invariant across snapshot round-trip"
     );
@@ -1476,8 +1506,16 @@ fn snapshot_round_trips_multi_world() {
 fn world_state_hash_per_world_determinism() {
     use factory_spatial_types::WorldCoords;
 
-    fn build(thread_count: usize) -> (Universe, factory_types::WorldId, factory_types::WorldId) {
+    fn build(
+        thread_count: usize,
+    ) -> (
+        Universe,
+        SpatialSim,
+        factory_types::WorldId,
+        factory_types::WorldId,
+    ) {
         let mut universe = Universe::new_with_threads(thread_count);
+        let mut spatial = SpatialSim::new();
         let world_a = universe.add_world(WorldCoords::default());
         let (node_a, _) =
             super::super::common::add_power_network_in(&mut universe, world_a, 50_000);
@@ -1492,20 +1530,20 @@ fn world_state_hash_per_world_determinism() {
             .storage(2000, cfg)
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world_a);
-        universe.add_segment(world_a, seg_a).unwrap();
+        spatial.add_segment(&mut universe, world_a, seg_a).unwrap();
 
         let seg_b = SegmentBuilder::new()
             .factory(FactoryBuilder::source(ITEM_B, 4, 30).with_power_consumer(node_b, 100))
             .storage(2000, cfg)
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world_b);
-        universe.add_segment(world_b, seg_b).unwrap();
+        spatial.add_segment(&mut universe, world_b, seg_b).unwrap();
 
-        (universe, world_a, world_b)
+        (universe, spatial, world_a, world_b)
     }
 
-    let (mut seq, seq_a, seq_b) = build(1);
-    let (mut par, par_a, par_b) = build(4);
+    let (mut seq, mut seq_spatial, seq_a, seq_b) = build(1);
+    let (mut par, mut par_spatial, par_a, par_b) = build(4);
 
     // Worlds get the same ids in both universes since they're allocated
     // in the same order; relying on that to compare hashes by id.
@@ -1521,8 +1559,8 @@ fn world_state_hash_per_world_determinism() {
 
     let tick_count = 500;
     for tick in 0..tick_count {
-        seq.run();
-        par.run();
+        seq_spatial.tick(&mut seq);
+        par_spatial.tick(&mut par);
         assert_eq!(
             seq.world_state_hash(seq_a),
             par.world_state_hash(par_a),
@@ -1556,6 +1594,7 @@ fn world_state_hash_observes_segment_state() {
     use factory_spatial_types::WorldCoords;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world_a = universe.add_world(WorldCoords::default());
     let (node_a, _) = super::super::common::add_power_network_in(&mut universe, world_a, 50_000);
     let world_b = universe.add_world(WorldCoords::default());
@@ -1571,14 +1610,14 @@ fn world_state_hash_observes_segment_state() {
         .storage(2000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_a);
-    universe.add_segment(world_a, seg_a).unwrap();
+    spatial.add_segment(&mut universe, world_a, seg_a).unwrap();
 
     let seg_b = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_B, 2, 30).with_power_consumer(node_b, 100))
         .storage(2000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_b);
-    universe.add_segment(world_b, seg_b).unwrap();
+    spatial.add_segment(&mut universe, world_b, seg_b).unwrap();
 
     assert_ne!(
         universe.world_state_hash(world_a),
@@ -1591,7 +1630,7 @@ fn world_state_hash_observes_segment_state() {
     // After production, the storage contents differ — also segment
     // state — so the hashes must continue to diverge as state evolves.
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     assert_ne!(
         universe.world_state_hash(world_a),
@@ -1604,21 +1643,21 @@ fn world_state_hash_observes_segment_state() {
 /// byte-identical state when run forward an equal number of ticks.
 #[test]
 fn snapshot_multi_world_determinism() {
-    let (mut universe, _world_a, _world_b, _seg_a_id, _seg_b_id, store_a, store_b) =
+    let (mut universe, mut spatial, _world_a, _world_b, _seg_a_id, _seg_b_id, store_a, store_b) =
         build_two_world_universe();
 
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
         assert_eq!(
-            universe.state_hash(),
-            restored.state_hash(),
+            spatial.state_hash(&universe),
+            restored_spatial.state_hash(&restored),
             "multi-world state diverged after restore at tick {}",
             universe.current_tick()
         );

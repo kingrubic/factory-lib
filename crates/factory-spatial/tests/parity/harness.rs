@@ -17,6 +17,7 @@ use std::path::PathBuf;
 
 use factory_core::utils::wake_trace;
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 
 /// One recorded run: the wake-event rolling hash plus the per-tick
 /// `state_hash` sequence.
@@ -40,9 +41,17 @@ impl Trajectory {
     }
 }
 
-/// Runs `ticks` iterations of a freshly built universe, invoking
-/// `between(universe, tick)` *before* each `run()` (for mid-run mutations),
-/// and captures `(state_traj, wake_traj)`.
+/// Runs `ticks` iterations of a freshly built universe paired with its
+/// `SpatialSim`, invoking `between(universe, spatial, tick)` *before*
+/// each `spatial.tick(&mut universe)` (for mid-run mutations), and
+/// captures `(state_traj, wake_traj)`.
+///
+/// factory-spatial Step 5c-ii: `Universe::run`/`state_hash` moved to
+/// `SpatialSim::tick`/`SpatialSim::state_hash`. The paired `SpatialSim`
+/// is supplied by the caller (one per scenario, persistent across the
+/// scenario's ticks) so drone state survives between ticks exactly as
+/// the pre-move single-`Universe` oracle did — a pure call-path
+/// retarget, byte-identical behavior.
 ///
 /// The wake recorder is process-global (wakes fire on pool worker threads),
 /// so `reset()` is called first and the scenario must run to completion
@@ -50,20 +59,21 @@ impl Trajectory {
 /// process, so cross-test bleed is not a concern).
 pub fn record(
     mut universe: Universe,
+    mut spatial: SpatialSim,
     ticks: u32,
-    mut between: impl FnMut(&mut Universe, u32),
+    mut between: impl FnMut(&mut Universe, &mut SpatialSim, u32),
 ) -> Trajectory {
     wake_trace::reset();
     let mut state_traj = Vec::with_capacity(ticks as usize);
     for tick in 0..ticks {
         // Stamp the recorder with the universe's real current tick so wakes
         // fired by mid-run mutations in `between` (e.g. station-removal
-        // cascade) are attributed to the applying tick. `run()` re-stamps
+        // cascade) are attributed to the applying tick. `tick()` re-stamps
         // the same value at entry.
         wake_trace::set_current_tick(universe.current_tick());
-        between(&mut universe, tick);
-        universe.run();
-        state_traj.push(universe.state_hash());
+        between(&mut universe, &mut spatial, tick);
+        spatial.tick(&mut universe);
+        state_traj.push(spatial.state_hash(&universe));
     }
     Trajectory {
         wake_traj: wake_trace::rolling_hash(),

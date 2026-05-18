@@ -11,13 +11,13 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use crate::drone::cache::SupplierCache;
-use crate::drone::effect::CancelOp;
-use crate::drone::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
-use crate::drone::transport::TransportDistance;
-use crate::drone::transport_cost::TransportCostConfig;
-use crate::power::node_graph::bump_generation_on_allocate;
-use crate::utils::DenseMap;
+use crate::cache::SupplierCache;
+use crate::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
+use crate::transport::TransportDistance;
+use crate::transport_cost::TransportCostConfig;
+use factory_core::drone::effect::CancelOp;
+use factory_core::power::node_graph::bump_generation_on_allocate;
+use factory_core::utils::DenseMap;
 use factory_spatial_types::{
     CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
 };
@@ -647,7 +647,7 @@ impl DroneNetwork {
         request: &DemandRequest,
         supplier_id: StationRef,
         supplier_slot: StationSlotId,
-        capacity: &crate::drone::cache::CachedCapacity,
+        capacity: &crate::cache::CachedCapacity,
         distance: TransportDistance,
         transport_mode: factory_types::TransportMode,
         cost_config: &TransportCostConfig,
@@ -792,7 +792,7 @@ impl DroneNetwork {
     /// `flight_arrays` to decide kill-vs-convert disposition for
     /// each touched flight.
     pub fn advance_flights(&mut self, current_tick: Ticks) {
-        use crate::drone::flight::DroneFlightState;
+        use crate::flight::DroneFlightState;
 
         // Process outbound arrivals (drones reaching destination)
         let arrived = self.flight_arrays.process_outbound_arrivals(current_tick);

@@ -9,6 +9,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, ItemType};
 
 const ITEM_A: ItemType = 1;
@@ -19,6 +20,7 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn satisfaction_increase_populates_changed_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -42,13 +44,13 @@ fn satisfaction_increase_populates_changed_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 50%
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     assert_eq!(
@@ -67,7 +69,7 @@ fn satisfaction_increase_populates_changed_factories() {
         .attach_passive_generator(_gen, power_node)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     checker.verify_world(&universe);
 
     assert_eq!(
@@ -91,6 +93,7 @@ fn satisfaction_increase_populates_changed_factories() {
 #[test]
 fn satisfaction_decrease_populates_changed_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -120,13 +123,13 @@ fn satisfaction_decrease_populates_changed_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Run a few ticks so factory is mid-cycle at 100%
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     assert_eq!(
@@ -144,7 +147,7 @@ fn satisfaction_decrease_populates_changed_factories() {
         .remove_passive_generator(gen_to_remove)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     checker.verify_world(&universe);
 
     assert_eq!(
@@ -168,6 +171,7 @@ fn satisfaction_decrease_populates_changed_factories() {
 #[test]
 fn stable_satisfaction_has_empty_changed_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -191,15 +195,15 @@ fn stable_satisfaction_has_empty_changed_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Let factory stabilise
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Run another tick with no power changes
-    universe.run();
+    spatial.tick(&mut universe);
 
     let seg = universe.segment(segment_id).expect("segment should exist");
     let seg = seg.lock().unwrap();
@@ -216,6 +220,7 @@ fn stable_satisfaction_has_empty_changed_factories() {
 #[test]
 fn multi_network_mixed_changes_populates_both() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -261,14 +266,14 @@ fn multi_network_mixed_changes_populates_both() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let factory_a = FactoryId::new(0);
     let factory_b = FactoryId::new(1);
 
     // Run a few ticks to stabilise
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -286,7 +291,7 @@ fn multi_network_mixed_changes_populates_both() {
         .remove_passive_generator(gen_b_to_remove)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     checker.verify_world(&universe);
 
     assert_eq!(
@@ -321,6 +326,7 @@ fn multi_network_mixed_changes_populates_both() {
 #[test]
 fn non_consumer_factories_excluded_from_changed() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -349,14 +355,14 @@ fn non_consumer_factories_excluded_from_changed() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let consumer_id = FactoryId::new(0);
     let unpowered_id = FactoryId::new(1);
 
     // Stabilise
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     assert_eq!(
@@ -375,7 +381,7 @@ fn non_consumer_factories_excluded_from_changed() {
         .attach_passive_generator(_gen, power_node)
         .unwrap();
 
-    universe.run();
+    spatial.tick(&mut universe);
     checker.verify_world(&universe);
 
     assert_eq!(

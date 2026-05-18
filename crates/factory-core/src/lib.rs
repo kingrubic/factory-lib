@@ -42,7 +42,8 @@ pub use factory_spatial_types;
 use crate::world::Universe;
 use factory_types::Ticks;
 
-/// Cadence at which `ServerTick` broadcasts a per-universe [`Universe::state_hash`]
+/// Cadence at which `ServerTick` broadcasts a per-universe
+/// `SpatialSim::state_hash` (factory-spatial Step 5c-ii)
 /// for client-side desync detection.
 ///
 /// Clients compare their locally-computed `state_hash` to the broadcast; a
@@ -54,8 +55,6 @@ use factory_types::Ticks;
 /// See gh #67 for the incremental (Merkle-style) hash optimisation that
 /// will eventually make per-tick hashing cheap enough to drop this
 /// cadence to 1.
-///
-/// [`Universe::state_hash`]: crate::world::Universe::state_hash
 pub const CHECKSUM_INTERVAL_TICKS: Ticks = 32;
 
 /// Owns a `Universe`. The single point of `Universe` ownership for every deployment

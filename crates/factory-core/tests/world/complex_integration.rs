@@ -27,6 +27,7 @@ use factory_core::utils::builders::{
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
@@ -54,6 +55,7 @@ const STORAGE_CAPACITY: u32 = 1000;
 #[test]
 fn drone_pipeline_survives_power_outage_on_producer() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -89,7 +91,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .unwrap();
 
     // Drone network
-    let _drone_net = universe.add_drone_network();
+    let _drone_net = spatial.add_drone_network();
 
     // Segment 0: Source factory producing ITEM_A → storage, with supplier station
     let segment_0 = SegmentBuilder::new()
@@ -99,7 +101,9 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .storage(STORAGE_CAPACITY, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Add supplier station to segment 0
     {
@@ -149,11 +153,13 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         });
         mutation.commit(universe.slot_limit_registry()).unwrap();
     }
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Phase 1: Run with full power — factory produces, items flow to storage
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let storage_items = with_segment(&universe, seg_0_id, |seg| {
@@ -177,7 +183,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     // fires; cargo lands at `return_tick` (round-trip) — give it
     // enough time for a full round trip plus scheduling overhead.
     for _ in 0..120 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let demander_before_outage = universe
@@ -207,7 +213,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     });
 
     for _ in 0..40 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let produced_after_outage = with_segment(&universe, seg_0_id, |seg| {
@@ -231,7 +237,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .unwrap();
 
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let satisfaction = universe
@@ -244,7 +250,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     );
 
     for _ in 0..20 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 }
 
@@ -258,6 +264,7 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 #[test]
 fn battery_smooths_generator_removal_and_restoration() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -291,11 +298,11 @@ fn battery_smooths_generator_removal_and_restoration() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Phase 1: Run to charge battery fully
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -321,7 +328,7 @@ fn battery_smooths_generator_removal_and_restoration() {
         .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let satisfaction_during_battery = universe
@@ -343,7 +350,7 @@ fn battery_smooths_generator_removal_and_restoration() {
 
     // Phase 3: Run 40 more ticks — battery should drain (30 + 40 > 50 tick battery life)
     for _ in 0..40 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let satisfaction_after_drain = universe
@@ -370,7 +377,7 @@ fn battery_smooths_generator_removal_and_restoration() {
         .unwrap();
 
     for _ in 0..10 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let satisfaction_restored = universe
@@ -402,6 +409,7 @@ fn battery_smooths_generator_removal_and_restoration() {
 #[test]
 fn multiple_batteries_smooth_deficit_proportionally() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -440,11 +448,11 @@ fn multiple_batteries_smooth_deficit_proportionally() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let _segment_id = universe.add_segment(world, segment).unwrap();
+    let _segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Charge batteries fully
     for _ in 0..15 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -465,7 +473,7 @@ fn multiple_batteries_smooth_deficit_proportionally() {
         .unwrap();
 
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -477,7 +485,7 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 
     // Run until batteries exhaust
     for _ in 0..80 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -498,6 +506,7 @@ fn multiple_batteries_smooth_deficit_proportionally() {
 #[test]
 fn battery_and_drone_station_share_power_network() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -523,7 +532,7 @@ fn battery_and_drone_station_share_power_network() {
         .attach_energy_buffer(buf, power_node)
         .unwrap();
 
-    let _drone_net = universe.add_drone_network();
+    let _drone_net = spatial.add_drone_network();
 
     let segment = SegmentBuilder::new()
         .factory(
@@ -532,7 +541,7 @@ fn battery_and_drone_station_share_power_network() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add a supplier station to the segment (50W charge rate)
     {
@@ -556,7 +565,7 @@ fn battery_and_drone_station_share_power_network() {
     }
 
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items = with_segment(&universe, segment_id, |seg| {
@@ -591,7 +600,7 @@ fn battery_and_drone_station_share_power_network() {
     });
 
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -979,6 +988,7 @@ fn deep_router_cascade_flows_correctly() {
 #[test]
 fn powered_factory_with_router_splitter_and_power_change() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1025,11 +1035,11 @@ fn powered_factory_with_router_splitter_and_power_change() {
             Endpoint::storage(2),
         ))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Phase 1: Full power (200W gen, 100W cons)
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0 = with_segment(&universe, segment_id, |seg| {
@@ -1071,7 +1081,7 @@ fn powered_factory_with_router_splitter_and_power_change() {
         .unwrap();
 
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_after = with_segment(&universe, segment_id, |seg| {
@@ -1107,6 +1117,7 @@ fn powered_factory_with_router_splitter_and_power_change() {
 #[test]
 fn router_distributes_to_mixed_power_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1195,10 +1206,10 @@ fn router_distributes_to_mixed_power_factories() {
         .connect_factory_to_storage(2, 1)
         .connect_factory_to_storage(3, 2)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     for _ in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_items = with_segment(&universe, segment_id, |seg| {
@@ -1241,6 +1252,7 @@ fn router_distributes_to_mixed_power_factories() {
 #[test]
 fn router_reconnect_mid_flow_preserves_items() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1283,11 +1295,11 @@ fn router_reconnect_mid_flow_preserves_items() {
             Endpoint::storage(1),
         ))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Phase 1: Let items flow normally
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_before = with_segment(&universe, segment_id, |seg| {
@@ -1338,7 +1350,7 @@ fn router_reconnect_mid_flow_preserves_items() {
 
     // Phase 3: Continue running — items should now flow to S0 and S2
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_after = with_segment(&universe, segment_id, |seg| {
@@ -1379,6 +1391,7 @@ fn battery_smooths_oscillating_power() {
     // Run with battery
     let items_with_battery = {
         let mut universe = Universe::new();
+        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1411,18 +1424,18 @@ fn battery_smooths_oscillating_power() {
             .storage(STORAGE_CAPACITY, cfg)
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
-        let segment_id = universe.add_segment(world, segment).unwrap();
+        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
         // Charge battery first
         for _ in 0..30 {
-            universe.run();
+            spatial.tick(&mut universe);
         }
 
         // Oscillate: 20 ticks on, 20 ticks off, repeat 5 times
         for _ in 0..5 {
             // Power on phase
             for _ in 0..20 {
-                universe.run();
+                spatial.tick(&mut universe);
             }
             // Remove generator
             universe
@@ -1432,7 +1445,7 @@ fn battery_smooths_oscillating_power() {
                 .unwrap();
             // Power off phase
             for _ in 0..20 {
-                universe.run();
+                spatial.tick(&mut universe);
             }
             // Re-add generator
             gen_id = universe
@@ -1454,6 +1467,7 @@ fn battery_smooths_oscillating_power() {
     // Run without battery (control)
     let items_without_battery = {
         let mut universe = Universe::new();
+        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1479,17 +1493,17 @@ fn battery_smooths_oscillating_power() {
             .storage(STORAGE_CAPACITY, cfg)
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
-        let segment_id = universe.add_segment(world, segment).unwrap();
+        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
         // Match the charging phase
         for _ in 0..30 {
-            universe.run();
+            spatial.tick(&mut universe);
         }
 
         // Same oscillation pattern
         for _ in 0..5 {
             for _ in 0..20 {
-                universe.run();
+                spatial.tick(&mut universe);
             }
             universe
                 .world_mut(world)
@@ -1497,7 +1511,7 @@ fn battery_smooths_oscillating_power() {
                 .remove_passive_generator(gen_id)
                 .unwrap();
             for _ in 0..20 {
-                universe.run();
+                spatial.tick(&mut universe);
             }
             gen_id = universe
                 .world_mut(world)
@@ -1530,6 +1544,7 @@ fn battery_smooths_oscillating_power() {
 #[test]
 fn three_segment_drone_relay_chain() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1550,8 +1565,8 @@ fn three_segment_drone_relay_chain() {
         .unwrap();
 
     // Two drone networks: one for seg0→seg1, one for seg1→seg2
-    let _drone_net_0 = universe.add_drone_network();
-    let _drone_net_1 = universe.add_drone_network();
+    let _drone_net_0 = spatial.add_drone_network();
+    let _drone_net_1 = spatial.add_drone_network();
 
     // Segment 0: Source factory → storage + supplier station
     let seg0 = SegmentBuilder::new()
@@ -1561,7 +1576,7 @@ fn three_segment_drone_relay_chain() {
         .storage(STORAGE_CAPACITY, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg0_id = universe.add_segment(world, seg0).unwrap();
+    let seg0_id = spatial.add_segment(&mut universe, world, seg0).unwrap();
 
     // Add supplier station to seg0 (drone network 0)
     {
@@ -1593,7 +1608,7 @@ fn three_segment_drone_relay_chain() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let seg1_id = universe.add_segment(world, seg1).unwrap();
+    let seg1_id = spatial.add_segment(&mut universe, world, seg1).unwrap();
 
     {
         let seg_arc = universe.segment(seg1_id).unwrap();
@@ -1639,7 +1654,7 @@ fn three_segment_drone_relay_chain() {
         ConnectionBufferArrays::new(),
         vec![],
     );
-    let seg2_id = universe.add_segment(world, seg2).unwrap();
+    let seg2_id = spatial.add_segment(&mut universe, world, seg2).unwrap();
 
     {
         let seg_arc = universe.segment(seg2_id).unwrap();
@@ -1662,7 +1677,7 @@ fn three_segment_drone_relay_chain() {
 
     // Phase 1: Produce items
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Seed the supplier station on seg0 with items from its storage
@@ -1684,7 +1699,7 @@ fn three_segment_drone_relay_chain() {
     // (round-trip + scheduling) — give it 160 ticks for a full
     // round trip plus overhead.
     for _ in 0..160 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let seg1_demander_items = universe
@@ -1720,7 +1735,7 @@ fn three_segment_drone_relay_chain() {
     // Phase 3: Run drones for second hop (seg1 → seg2). Same PULL
     // round-trip + scheduling-overhead budget as the first hop.
     for _ in 0..160 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let seg2_items = universe
@@ -1748,6 +1763,7 @@ fn three_segment_drone_relay_chain() {
 #[test]
 fn router_splits_items_to_drone_supplier_station() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1766,7 +1782,7 @@ fn router_splits_items_to_drone_supplier_station() {
         .attach_passive_generator(_gen, power_node)
         .unwrap();
 
-    let _drone_net = universe.add_drone_network();
+    let _drone_net = spatial.add_drone_network();
 
     // Source factory → Router → S0, and Router → (belt to station handled post-build)
     // For now, split to two storages to verify the router works,
@@ -1793,7 +1809,7 @@ fn router_splits_items_to_drone_supplier_station() {
             Endpoint::storage(1),
         ))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add a station to receive items that accumulate in S1
     {
@@ -1816,7 +1832,7 @@ fn router_splits_items_to_drone_supplier_station() {
     }
 
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let s0_items = with_segment(&universe, segment_id, |seg| {
@@ -1873,6 +1889,7 @@ fn router_splits_items_to_drone_supplier_station() {
 #[test]
 fn battery_absorbs_demand_spike_from_waking_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1913,12 +1930,12 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Phase 1: Charge battery fully
     // 300W gen - 200W demand = 100W surplus → 50 ticks to fill 5000J
     for _ in 0..60 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -1963,7 +1980,7 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
     // Battery has 5000J, 50W deficit → 100 ticks of battery life
     // Run 50 ticks — battery should still sustain 100%
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();
@@ -1992,7 +2009,7 @@ fn battery_absorbs_demand_spike_from_waking_factories() {
 
     // Phase 3: Run until battery drains (100 tick battery life, already used 50)
     for _ in 0..80 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let stats = universe.network_stats(network).unwrap();

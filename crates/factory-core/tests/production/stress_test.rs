@@ -41,6 +41,7 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
+use factory_spatial::SpatialSim;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemType, PowerNodeRef, SegmentId,
     SlotLimitConfigId, StorageId,
@@ -503,6 +504,7 @@ fn build_merging_segment(
 fn stress_test_dense_world() {
     // Use parallel execution with 4 threads
     let mut universe = Universe::new_with_threads(4);
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power nodes and networks
     let seg1_factories = NUM_PRODUCERS * (NUM_LAYERS + 1);
@@ -574,13 +576,19 @@ fn stress_test_dense_world() {
 
     // Build segments
     let segment_1 = build_linear_pipeline_segment(SegmentId::new(0, 0), 10000, power_node_1, cfg);
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     let segment_2 = build_linear_pipeline_segment(SegmentId::new(1, 0), 20000, power_node_2, cfg);
-    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
+    let seg_2_id = spatial
+        .add_segment(&mut universe, world, segment_2)
+        .unwrap();
 
     let segment_3 = build_merging_segment(SegmentId::new(2, 0), power_node_3, cfg);
-    let seg_3_id = universe.add_segment(world, segment_3).unwrap();
+    let seg_3_id = spatial
+        .add_segment(&mut universe, world, segment_3)
+        .unwrap();
 
     // Run simulation
     // With belt travel times properly accounted (items enter at back, travel to front):
@@ -591,7 +599,12 @@ fn stress_test_dense_world() {
     let num_ticks = 5000;
     #[cfg(not(feature = "stress-tests"))]
     let num_ticks = 1000;
-    run_checked_multi(&mut universe, &[seg_1_id, seg_2_id, seg_3_id], num_ticks);
+    run_checked_multi(
+        &mut universe,
+        &mut spatial,
+        &[seg_1_id, seg_2_id, seg_3_id],
+        num_ticks,
+    );
 
     // Verify results
 
@@ -680,6 +693,7 @@ fn stress_test_large_factory_count() {
 
     // Create universe with power network
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power node and network
     let power_node_id = {
@@ -751,12 +765,12 @@ fn stress_test_large_factory_count() {
     }
 
     let segment = builder.build_for_world(&universe, world);
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run simulation for enough ticks to produce output
     // Pipeline latency: 11 stages × 10 ticks + belt transit ≈ 200 ticks minimum
     let num_ticks = 500;
-    run_checked(&mut universe, seg_id, num_ticks);
+    run_checked(&mut universe, &mut spatial, seg_id, num_ticks);
 
     // Verify items were produced
     let seg = universe.segment(seg_id).unwrap();

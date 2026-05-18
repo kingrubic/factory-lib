@@ -44,6 +44,11 @@ pub struct SimSlot {
     pub(crate) host: SimHost,
     pub(crate) server: ServerSubsystem,
     pub(crate) sim_state: SimState,
+    /// factory-spatial Step 5c-ii: the listen-host's paired
+    /// spatial/drone driver (the client's `SpatialSim` — server-mode,
+    /// scheduler runs, server-authoritative). Held under the same sim
+    /// `Mutex` as `host`/`server`/`sim_state`.
+    pub(crate) spatial: factory_spatial::SpatialSim,
 }
 
 /// Multi-threaded wrapper around [`ListenHost`].
@@ -59,12 +64,13 @@ impl ConcurrentListenHost {
     /// (segments, power/fluid topology, observation set, server config)
     /// is preserved.
     pub fn from_inner(inner: ListenHost) -> Self {
-        let (host, server, sim_state, services) = inner.into_parts();
+        let (host, server, sim_state, services, spatial) = inner.into_parts();
         Self {
             sim: Mutex::new(SimSlot {
                 host,
                 server,
                 sim_state,
+                spatial,
             }),
             services: RwLock::new(services),
         }
@@ -78,9 +84,10 @@ impl ConcurrentListenHost {
             host,
             server,
             sim_state,
+            spatial,
         } = self.sim.into_inner();
         let services = self.services.into_inner();
-        ListenHost::from_parts(host, server, sim_state, services)
+        ListenHost::from_parts(host, server, sim_state, services, spatial)
     }
 
     /// Phase 1 (sim advance): forward `LocalClientRequest`s through the
@@ -95,8 +102,9 @@ impl ConcurrentListenHost {
             host,
             server,
             sim_state: _,
+            spatial,
         } = &mut *sim;
-        tick_sim_inner(host, server, inputs)
+        tick_sim_inner(host, server, spatial, inputs)
     }
 
     /// Phase 2 (sync render caches). Acquires both locks: sim then
@@ -109,6 +117,7 @@ impl ConcurrentListenHost {
             host,
             sim_state,
             server: _,
+            spatial: _,
         } = &mut *sim;
         sync_render_caches_inner(host, sim_state, &mut services);
     }
@@ -187,6 +196,16 @@ pub struct SimGuard<'a> {
 impl<'a> SimGuard<'a> {
     pub fn universe(&self) -> &Universe {
         self.inner.host.universe()
+    }
+    /// Paired spatial/drone driver (factory-spatial Step 5c-ii);
+    /// byte-neutral `SimSlot` field accessor parallel to
+    /// [`Self::universe`].
+    pub fn spatial(&self) -> &factory_spatial::SpatialSim {
+        &self.inner.spatial
+    }
+    /// Mutable paired spatial/drone driver. Byte-neutral.
+    pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
+        &mut self.inner.spatial
     }
     pub fn host_mut(&mut self) -> &mut SimHost {
         &mut self.inner.host

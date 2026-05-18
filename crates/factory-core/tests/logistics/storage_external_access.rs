@@ -11,6 +11,7 @@ use factory_core::logistics::{MultiStack, Stack, StorageMode};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
+use factory_spatial::SpatialSim;
 use factory_types::{StorageId, StorageRef};
 
 /// Test helper: queue + commit a single `storage_pull` and unwrap the
@@ -142,13 +143,14 @@ fn push_stacks_via_queue(
 #[test]
 fn storage_info_returns_raw_slots() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push items to populate
@@ -170,12 +172,13 @@ fn storage_info_returns_raw_slots() {
 #[test]
 fn storage_info_nonexistent_returns_none() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     assert!(
         universe
@@ -193,13 +196,14 @@ fn storage_info_nonexistent_returns_none() {
 #[test]
 fn storage_info_includes_cursor_positions() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Empty storage: no drain, fill at 0
@@ -223,12 +227,13 @@ fn storage_info_includes_cursor_positions() {
 #[test]
 fn storage_set_slot_swap_different_type() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Pre-populate slot 0
@@ -244,12 +249,13 @@ fn storage_set_slot_swap_different_type() {
 #[test]
 fn storage_set_slot_merge_same_type() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg64 = slot_cfg(&mut universe, 64);
     let segment = SegmentBuilder::new()
         .storage(10, cfg64)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 40)]);
@@ -265,12 +271,13 @@ fn storage_set_slot_merge_same_type() {
 #[test]
 fn storage_set_slot_places_at_exact_index() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Set on empty storage at index 5 → places at index 5
@@ -290,12 +297,13 @@ fn storage_set_slot_places_at_exact_index() {
 #[test]
 fn storage_take_slot_removes_stack() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -316,12 +324,13 @@ fn storage_take_slot_removes_stack() {
 #[test]
 fn storage_take_slot_empty_returns_none() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let taken = take_slot_via_queue(&mut universe, storage_ref, 0);
@@ -335,12 +344,13 @@ fn storage_take_slot_empty_returns_none() {
 #[test]
 fn storage_push_stacks_all_fit() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let overflow = push_stacks_via_queue(
@@ -355,12 +365,13 @@ fn storage_push_stacks_all_fit() {
 #[test]
 fn storage_push_stacks_with_overflow() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(2, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let overflow = push_stacks_via_queue(
@@ -383,12 +394,13 @@ fn storage_push_stacks_with_overflow() {
 #[test]
 fn storage_pull_extracts_items() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage_with_items(cfg, ITEM_A, 50)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     let pulled = pull_via_queue(&mut universe, storage_ref, 2, 10);
@@ -406,12 +418,13 @@ fn storage_pull_extracts_items() {
 #[test]
 fn storage_move_stack_to_empty_slot() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 20)]);
@@ -428,12 +441,13 @@ fn storage_move_stack_to_empty_slot() {
 #[test]
 fn storage_move_stack_swap_different_type() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -453,12 +467,13 @@ fn storage_move_stack_swap_different_type() {
 #[test]
 fn storage_move_stack_merge_same_type() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -483,12 +498,13 @@ fn storage_move_stack_merge_same_type() {
 #[test]
 fn storage_split_stack_to_empty_slot() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(&mut universe, storage_ref, &[Stack::new(ITEM_A, 20)]);
@@ -505,12 +521,13 @@ fn storage_split_stack_to_empty_slot() {
 #[test]
 fn storage_split_stack_rejects_different_type_target() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(10, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -536,6 +553,7 @@ fn storage_split_stack_rejects_different_type_target() {
 #[test]
 fn push_into_empty_storage_wakes_downstream_belt() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
@@ -547,11 +565,11 @@ fn push_into_empty_storage_wakes_downstream_belt() {
         .connect_storage_to_factory(0, 0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Let the system settle (belt + factory should be sleeping)
-    run_checked(&mut universe, segment_id, 10);
+    run_checked(&mut universe, &mut spatial, segment_id, 10);
 
     assert_eq!(universe.storage_item_count(storage_ref).unwrap(), 0);
 
@@ -560,7 +578,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
     assert!(overflow.is_empty());
 
     // Run ticks — downstream belt should wake and deliver items
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
 
     let remaining = universe.storage_item_count(storage_ref).unwrap();
     assert!(
@@ -572,6 +590,7 @@ fn push_into_empty_storage_wakes_downstream_belt() {
 #[test]
 fn pull_from_full_storage_wakes_upstream_belt() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
@@ -583,11 +602,11 @@ fn pull_from_full_storage_wakes_upstream_belt() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run until storage is full
-    run_checked(&mut universe, segment_id, 200);
+    run_checked(&mut universe, &mut spatial, segment_id, 200);
 
     let count_before = universe.storage_item_count(storage_ref).unwrap();
     assert!(count_before > 0, "storage should have items");
@@ -597,7 +616,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
     assert_eq!(universe.storage_item_count(storage_ref).unwrap(), 0);
 
     // Run more ticks — upstream belt should wake and deliver more items
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
 
     let count_after = universe.storage_item_count(storage_ref).unwrap();
     assert!(
@@ -609,6 +628,7 @@ fn pull_from_full_storage_wakes_upstream_belt() {
 #[test]
 fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let (power_node, _network) = add_power_network_in(&mut universe, world, 10_000);
@@ -620,11 +640,11 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run until source has produced items (they merge into slot 0)
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
 
     let count_b = universe
         .storage_item_count_by_type(storage_ref, ITEM_B)
@@ -647,7 +667,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     assert_eq!(info.occupied_count, 2, "storage should be full (2/2 slots)");
 
     // Clear transition flags by running one tick
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Full-merge move: merge slot 1 into slot 0 (same type), freeing one slot
     let result = move_stack_via_queue(&mut universe, storage_ref, 1, 0);
@@ -659,7 +679,7 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
     let count_after_merge = universe.storage_item_count(storage_ref).unwrap();
 
     // Run more ticks — upstream belt should wake and deliver ITEM_B items
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
 
     let count_after = universe.storage_item_count(storage_ref).unwrap();
     assert!(
@@ -676,13 +696,14 @@ fn move_stack_full_merge_on_full_storage_wakes_upstream_belt() {
 #[test]
 fn pull_fifo_returns_items_in_insertion_order() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
@@ -720,13 +741,14 @@ fn pull_fifo_returns_items_in_insertion_order() {
 #[test]
 fn pull_lifo_returns_items_in_reverse_insertion_order() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push three different item types in order: A, B, C
@@ -767,13 +789,14 @@ fn pull_lifo_returns_items_in_reverse_insertion_order() {
 #[test]
 fn pull_lifo_partial_stacks_from_back() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -808,13 +831,14 @@ fn pull_lifo_partial_stacks_from_back() {
 #[test]
 fn pull_lifo_multiple_stacks_drains_from_back() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     push_stacks_via_queue(
@@ -858,13 +882,14 @@ fn pull_lifo_multiple_stacks_drains_from_back() {
 #[test]
 fn switching_mode_mid_use_changes_extraction_direction() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Push A, B, C

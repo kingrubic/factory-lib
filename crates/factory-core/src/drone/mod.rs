@@ -7,11 +7,15 @@
 //! # Key Components
 //!
 //! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
-//! - [`FlightArrays`](crate::drone::flight::FlightArrays) - In-flight drone tracking and cargo management
-//! - [`DroneNetwork`](crate::drone::network::DroneNetwork) - Network-scoped supply/demand matching
+//! - `FlightArrays` - In-flight drone tracking and cargo management
+//!   (factory-spatial Step 5c-ii: moved to the `factory-spatial` crate)
+//! - `DroneNetwork` - Network-scoped supply/demand matching
+//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
 //! - [`Messages`](factory_spatial_types::messages) - IPC message types for queue-based communication
-//! - [`SupplierCache`](crate::drone::cache::SupplierCache) - Network-level supplier capacity cache
-//! - [`DroneQueues`](crate::drone::queues::DroneQueues) - Double-buffered IPC between segments and networks
+//! - `SupplierCache` - Network-level supplier capacity cache
+//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
+//! - `DroneQueues` - Double-buffered IPC between segments and networks
+//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
 //!
 //! # Design
 //!
@@ -65,7 +69,7 @@
 //!
 //! ## Queue Buffer Swapping
 //!
-//! [`DroneQueues`](crate::drone::queues::DroneQueues) double-buffers the
+//! `DroneQueues` (factory-spatial Step 5c-ii: in `factory-spatial`) double-buffers the
 //! segment-to-network outgoing direction:
 //!
 //! - **Outgoing buffers**: Segments write to `outgoing_*` during Phase 2
@@ -85,32 +89,34 @@
 //! +
 //! [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)
 //! — and the universe-level
-//! [`Universe::queue_cancel`](crate::world::Universe::queue_cancel)
+//! `SpatialSim::queue_cancel` (factory-spatial Step 5c-ii)
 //! cancellation queue.
 //!
 //! ## Stale Data Tolerance
 //!
-//! The network's [`SupplierCache`](crate::drone::cache::SupplierCache) is intentionally stale (updated at sync barriers).
+//! The network's `SupplierCache` (factory-spatial Step 5c-ii: in
+//! `factory-spatial`) is intentionally stale (updated at sync barriers).
 //! This enables parallel execution but means:
 //!
 //! - Scheduling decisions use cached capacities (up to one tick behind)
 //! - Multiple demands may target the same supplier in one tick
 //! - Dispatch failures are expected and handled via re-scheduling
 //!
-//! The [`DroneNetwork::handle_dispatch_failures`](crate::drone::network::DroneNetwork::handle_dispatch_failures)
-//! method moves failed demands back to pending for the next scheduling cycle.
+//! The `DroneNetwork::handle_dispatch_failures` method (factory-spatial
+//! Step 5c-ii: in `factory-spatial`)
+//! moves failed demands back to pending for the next scheduling cycle.
 
-pub mod cache;
+// factory-spatial Step 5c-ii (P-CRATE): `cache`, `flight`, `network`,
+// `queues`, `segment_spatial_state`, `transport`, `transport_cost`
+// moved to the `factory-spatial` crate (`git mv`). The generic
+// two-lane seam vocab (`effect`) + the belt-coupled core port
+// endpoint (`config`, `segment_state`, `station`) STAY here;
+// `factory_spatial::*` names them via `factory_core::drone::*`
+// (spatial→core, allowed). No `core → spatial` Cargo edge.
 pub mod config;
 pub mod effect;
-pub mod flight;
-pub mod network;
-pub mod queues;
-pub mod segment_spatial_state;
 pub mod segment_state;
 pub mod station;
-pub mod transport;
-pub mod transport_cost;
 
 pub use station::{StationInfo, StationSlotInfo};
 
@@ -165,7 +171,6 @@ impl std::error::Error for DroneError {}
 
 use factory_types::{SegmentId, Ticks};
 
-pub use cache::{CachedCapacity, SupplierCache};
 pub use config::{
     DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
 };
@@ -173,25 +178,25 @@ pub use effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
     EffectKind, EnqueuedEffect, PortSupplyObservable, StationDroneDir, StructuralEvent,
 };
-pub use flight::{
-    DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
-    ObservedFlightState,
-};
-pub use network::DroneNetwork;
-pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
-pub use segment_spatial_state::SegmentSpatialState;
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
-pub use transport::TransportDistance;
-pub use transport_cost::{TransportCostConfig, TransportCostConfigRegistry, TripCost};
+// factory-spatial Step 5c-ii: `CachedCapacity`/`SupplierCache`/
+// `DroneFlightState`/`FlightArrays`/`FlightCleanup*`/`FlightRequest`/
+// `ObservedFlightState`/`DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
+// `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/
+// `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
+// `TripCost` re-exported from `factory_spatial::*` now (the modules
+// moved there). The three network/segment timing constants below STAY
+// (`DEMAND_REQUEST_TIMEOUT` is referenced by STAY-core drone tests;
+// `factory-spatial` `use`s all three from `factory_core::drone`).
 
 /// Network-side expiry for un-schedulable `pending_demands`. After this many
 /// ticks without being matched to a supplier, the network drops the demand
 /// and emits a `DemandExpired` notification back to the originating segment.
 ///
-/// Sized to ~10 × [`queues::CAPACITY_BROADCAST_INTERVAL`] (10 ticks), so the
-/// network sees ~10 capacity-broadcast cycles from every supplier before
-/// declaring a demand un-matchable.
+/// Sized to ~10 × `factory_spatial::CAPACITY_BROADCAST_INTERVAL` (10
+/// ticks), so the network sees ~10 capacity-broadcast cycles from every
+/// supplier before declaring a demand un-matchable.
 ///
 /// Strictly less than [`DEMAND_REQUEST_TIMEOUT`]: the segment-side sweep is
 /// the safety net for true pipeline message loss, while this network-driven

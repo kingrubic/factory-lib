@@ -372,6 +372,26 @@ impl ListenHost {
         self.client.universe()
     }
 
+    /// Returns a reference to the paired spatial/drone driver
+    /// (factory-spatial Step 5c-ii). Delegates to the owned
+    /// `NetworkedClient` (the shared single-process universe is
+    /// server-authoritative — `SpatialSim::new()` runs the scheduler).
+    /// Byte-neutral.
+    pub fn spatial(&self) -> &factory_spatial::SpatialSim {
+        self.client.spatial()
+    }
+
+    /// Mutable view of the paired spatial/drone driver. Byte-neutral.
+    pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
+        self.client.spatial_mut()
+    }
+
+    /// Disjoint `(&Universe, &mut SpatialSim)` split (the standard
+    /// disjoint-field-borrow accessor; byte-neutral, 5c-ii).
+    pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut factory_spatial::SpatialSim) {
+        self.client.universe_and_spatial_mut()
+    }
+
     /// Iterates all world IDs in insertion order.
     pub fn worlds(&self) -> impl Iterator<Item = WorldId> + '_ {
         self.client.universe().worlds()
@@ -394,7 +414,16 @@ impl ListenHost {
     /// sidecar. Cannot coexist with [`client_view`](Self::client_view) because
     /// both take `&mut self`.
     pub fn server_view(&mut self) -> ServerView<'_> {
-        ServerView::new(self.client.host_mut().universe_mut(), &mut self.server)
+        // factory-spatial Step 5c-ii: `ServerView` now also bundles the
+        // paired `&mut SpatialSim`. The `Universe` and the `SpatialSim`
+        // both live in `self.client`, so a single `client.host_mut()`
+        // + `&mut self.client.spatial` would be a double mutable
+        // borrow. `client.split_mut()` yields disjoint `&mut` borrows
+        // of all four client pieces; `&mut self.server` borrows the
+        // distinct `server` field (the established disjoint-field
+        // pattern, same shape as `Self::split_mut`).
+        let (host, _sim_state, _services, spatial) = self.client.split_mut();
+        ServerView::new(host.universe_mut(), &mut self.server, spatial)
     }
 
     // -----------------------------------------------------------------------
@@ -546,7 +575,16 @@ impl ListenHost {
     /// — call [`Self::sync_render_caches`] afterwards to push the
     /// segment-level dirty bitmap state into the render caches.
     pub fn tick_sim(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        tick_sim_inner(self.client.host_mut(), &mut self.server, inputs)
+        // factory-spatial Step 5c-ii: the authoritative tick needs
+        // `&mut Universe` AND the paired `&mut SpatialSim`, both owned
+        // by `self.client`. `split_mut` yields disjoint `&mut` borrows
+        // of all four client pieces, so `host` + `spatial` can be
+        // handed to `tick_sim_inner` together (the listen-host's
+        // `SpatialSim` is the client's — server-mode via
+        // `NetworkedClient::new_standalone`, scheduler runs,
+        // server-authoritative; STOP#3c).
+        let (host, _sim_state, _services, spatial) = self.client.split_mut();
+        tick_sim_inner(host, &mut self.server, spatial, inputs)
     }
 
     /// Phase 2: walk segment dirty/removed bitmaps + post-tick executed
@@ -554,7 +592,10 @@ impl ListenHost {
     /// SimState + &mut ClientServices` — disjoint from Phase 1's
     /// `&mut Universe + &mut SimState + &mut ServerSubsystem`.
     pub fn sync_render_caches(&mut self) {
-        let (host, sim_state, services) = self.client.split_mut();
+        // `_spatial` unused here — render-cache sync is core-only
+        // (factory-spatial Step 5c-ii: `split_mut` now yields the
+        // paired `SpatialSim` too).
+        let (host, sim_state, services, _spatial) = self.client.split_mut();
         factory_client::sync_render_caches_inner(host, sim_state, services);
     }
 
@@ -568,9 +609,10 @@ impl ListenHost {
         &mut ServerSubsystem,
         &mut factory_client::SimState,
         &mut factory_client::ClientServices,
+        &mut factory_spatial::SpatialSim,
     ) {
-        let (host, sim_state, services) = self.client.split_mut();
-        (host, &mut self.server, sim_state, services)
+        let (host, sim_state, services, spatial) = self.client.split_mut();
+        (host, &mut self.server, sim_state, services, spatial)
     }
 
     /// Decomposes into the four owned sub-pieces. Used by the
@@ -584,9 +626,10 @@ impl ListenHost {
         ServerSubsystem,
         factory_client::SimState,
         factory_client::ClientServices,
+        factory_spatial::SpatialSim,
     ) {
-        let (host, sim_state, services) = self.client.into_parts();
-        (host, self.server, sim_state, services)
+        let (host, sim_state, services, spatial) = self.client.into_parts();
+        (host, self.server, sim_state, services, spatial)
     }
 
     /// Reverse of [`Self::into_parts`]. Used by the concurrent wrapper's
@@ -597,9 +640,10 @@ impl ListenHost {
         server: ServerSubsystem,
         sim_state: factory_client::SimState,
         services: factory_client::ClientServices,
+        spatial: factory_spatial::SpatialSim,
     ) -> Self {
         Self {
-            client: NetworkedClient::from_parts(host, sim_state, services),
+            client: NetworkedClient::from_parts(host, sim_state, services, spatial),
             server,
         }
     }
@@ -659,7 +703,18 @@ impl ListenHost {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
+        // factory-spatial Step 5c-ii §7.4: capture the construction-time
+        // id BEFORE `segment` is moved into the core insert (which
+        // `set_id`s it), then seed the paired `SpatialSim.segment_spatial`
+        // in lockstep — `ClientWorldMut` does core-insert + client-cache
+        // reg but can't reach `SpatialSim`, so the owner restores the
+        // lockstep here (byte-identical to the pre-move
+        // `insert_segment_internal` seed).
+        let construction_seg_id = segment.id();
         let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
+        self.client
+            .spatial_mut()
+            .seed_segment_spatial(id, construction_seg_id);
         self.server
             .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(id)
@@ -674,8 +729,15 @@ impl ListenHost {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
+        // factory-spatial Step 5c-ii §7.4: see `add_segment` — pair the
+        // SpatialSim seed in lockstep with the core insert, using the
+        // construction-time id captured pre-move.
+        let construction_seg_id = segment.id();
         self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
+        self.client
+            .spatial_mut()
+            .seed_segment_spatial(id, construction_seg_id);
         self.server
             .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(())
@@ -691,8 +753,15 @@ impl ListenHost {
         let Some(world_id) = self.client.universe().world_for_segment(segment_id) else {
             return false;
         };
-        self.world_mut_unchecked(world_id)
-            .remove_segment(segment_id)
+        let removed = self
+            .world_mut_unchecked(world_id)
+            .remove_segment(segment_id);
+        if removed {
+            // factory-spatial Step 5c-ii §7.4: drop the paired
+            // `SegmentSpatialState` in lockstep with the core remove.
+            self.client.spatial_mut().drop_segment_spatial(segment_id);
+        }
+        removed
     }
 
     /// Applies an owned [`SegmentMutationBatch`] to a segment by
@@ -1028,6 +1097,7 @@ impl ListenHost {
 pub(crate) fn tick_sim_inner(
     host: &mut factory_core::SimHost,
     server: &mut ServerSubsystem,
+    spatial: &mut factory_spatial::SpatialSim,
     inputs: Vec<LocalClientRequest>,
 ) -> Vec<LocalClientEvent> {
     // Step 1: stamp liveness for the local client so the liveness
@@ -1040,13 +1110,16 @@ pub(crate) fn tick_sim_inner(
     let mut server_out: Vec<ServerOutput> = Vec::new();
     for input in inputs {
         let input_outputs = match input {
-            LocalClientRequest::Mutation(request) => ServerView::new(host.universe_mut(), server)
-                .process(ServerInput::ClientMutation {
-                    client: LISTEN_HOST_LOCAL_CLIENT,
-                    request,
-                }),
+            LocalClientRequest::Mutation(request) => {
+                ServerView::new(host.universe_mut(), server, spatial).process(
+                    ServerInput::ClientMutation {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        request,
+                    },
+                )
+            }
             LocalClientRequest::PowerTopology(request) => {
-                ServerView::new(host.universe_mut(), server).process(
+                ServerView::new(host.universe_mut(), server, spatial).process(
                     ServerInput::ClientPowerTopology {
                         client: LISTEN_HOST_LOCAL_CLIENT,
                         request,
@@ -1056,7 +1129,7 @@ pub(crate) fn tick_sim_inner(
             LocalClientRequest::RequestResync {
                 at_tick,
                 local_checksum,
-            } => ServerView::new(host.universe_mut(), server).process(
+            } => ServerView::new(host.universe_mut(), server, spatial).process(
                 ServerInput::ClientRequestResync {
                     client: LISTEN_HOST_LOCAL_CLIENT,
                     at_tick,
@@ -1076,7 +1149,7 @@ pub(crate) fn tick_sim_inner(
     // the server outputs translated below carry every wire-protocol
     // artifact (id_mappings, item loss, etc.) the local client needs.
     {
-        let mut view = ServerView::new(host.universe_mut(), server);
+        let mut view = ServerView::new(host.universe_mut(), server, spatial);
         let tick_outputs = view.force_tick();
         server_out.extend(tick_outputs);
     }

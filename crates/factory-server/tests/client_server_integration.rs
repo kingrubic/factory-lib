@@ -2067,9 +2067,9 @@ fn determinism_two_clients_agree_on_state_hash() {
 
     let check =
         |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
-            let server_hash = server.universe().state_hash();
-            let a_hash = a.universe().state_hash();
-            let b_hash = b.universe().state_hash();
+            let server_hash = server.spatial().state_hash(server.universe());
+            let a_hash = a.spatial().state_hash(a.universe());
+            let b_hash = b.spatial().state_hash(b.universe());
             assert_eq!(
                 a_hash, server_hash,
                 "client A diverged at {label} (a={a_hash:016x}, server={server_hash:016x})",
@@ -2225,9 +2225,9 @@ fn cross_batch_refs_resolve_on_networked_clients() {
 
     let check =
         |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
-            let server_hash = server.universe().state_hash();
-            let a_hash = a.universe().state_hash();
-            let b_hash = b.universe().state_hash();
+            let server_hash = server.spatial().state_hash(server.universe());
+            let a_hash = a.spatial().state_hash(a.universe());
+            let b_hash = b.spatial().state_hash(b.universe());
             assert_eq!(
                 a_hash, server_hash,
                 "client A diverged at {label} (a={a_hash:016x}, server={server_hash:016x})",
@@ -2383,9 +2383,9 @@ fn stale_generation_filter_matches_across_server_and_clients() {
 
     let check =
         |label: &str, server: &DedicatedServer, a: &NetworkedClient, b: &NetworkedClient| {
-            let server_hash = server.universe().state_hash();
-            let a_hash = a.universe().state_hash();
-            let b_hash = b.universe().state_hash();
+            let server_hash = server.spatial().state_hash(server.universe());
+            let a_hash = a.spatial().state_hash(a.universe());
+            let b_hash = b.spatial().state_hash(b.universe());
             assert_eq!(a_hash, server_hash, "client A diverged at {label}");
             assert_eq!(b_hash, server_hash, "client B diverged at {label}");
         };
@@ -2622,9 +2622,15 @@ fn cross_batch_add_edge_multi_ref_short_circuits_identically() {
         }
         dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
         dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
-        let server_hash = server.universe().state_hash();
-        assert_eq!(client_a.universe().state_hash(), server_hash);
-        assert_eq!(client_b.universe().state_hash(), server_hash);
+        let server_hash = server.spatial().state_hash(server.universe());
+        assert_eq!(
+            client_a.spatial().state_hash(client_a.universe()),
+            server_hash
+        );
+        assert_eq!(
+            client_b.spatial().state_hash(client_b.universe()),
+            server_hash
+        );
     }
     assert!(
         saw_apply,
@@ -2724,9 +2730,9 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
         let tick_outputs = server.force_tick();
         dispatch_to_client(&mut server, &tick_outputs, handle_a, &mut client_a);
         dispatch_to_client(&mut server, &tick_outputs, handle_b, &mut client_b);
-        let server_hash = server.universe().state_hash();
-        let a_hash = client_a.universe().state_hash();
-        let b_hash = client_b.universe().state_hash();
+        let server_hash = server.spatial().state_hash(server.universe());
+        let a_hash = client_a.spatial().state_hash(client_a.universe());
+        let b_hash = client_b.spatial().state_hash(client_b.universe());
         assert_eq!(a_hash, server_hash, "client A diverged post-late-join");
         assert_eq!(
             b_hash, server_hash,
@@ -3219,9 +3225,15 @@ mod overlay_pr3 {
             h.forward_client_acks(&client_outputs);
         }
 
-        let server_hash = h.server.universe().state_hash();
-        let a_hash = h.clients[0].1.universe().state_hash();
-        let b_hash = h.clients[1].1.universe().state_hash();
+        let server_hash = h.server.spatial().state_hash(h.server.universe());
+        let a_hash = h.clients[0]
+            .1
+            .spatial()
+            .state_hash(h.clients[0].1.universe());
+        let b_hash = h.clients[1]
+            .1
+            .spatial()
+            .state_hash(h.clients[1].1.universe());
         assert_eq!(
             a_hash, server_hash,
             "client A must hash identically to server (overlay must be sim-invisible)",
@@ -3774,9 +3786,15 @@ mod overlay_pr4 {
             h.forward_client_acks(&client_outputs);
         }
 
-        let server_hash = h.server.universe().state_hash();
-        let a_hash = h.clients[0].1.universe().state_hash();
-        let b_hash = h.clients[1].1.universe().state_hash();
+        let server_hash = h.server.spatial().state_hash(h.server.universe());
+        let a_hash = h.clients[0]
+            .1
+            .spatial()
+            .state_hash(h.clients[0].1.universe());
+        let b_hash = h.clients[1]
+            .1
+            .spatial()
+            .state_hash(h.clients[1].1.universe());
         assert_eq!(
             a_hash, server_hash,
             "client A must hash identically to server (overlay must be sim-invisible)"
@@ -4405,9 +4423,15 @@ mod overlay_pr5 {
             h.forward_client_acks(&client_outputs);
         }
 
-        let server_hash = h.server.universe().state_hash();
-        let a_hash = h.clients[0].1.universe().state_hash();
-        let b_hash = h.clients[1].1.universe().state_hash();
+        let server_hash = h.server.spatial().state_hash(h.server.universe());
+        let a_hash = h.clients[0]
+            .1
+            .spatial()
+            .state_hash(h.clients[0].1.universe());
+        let b_hash = h.clients[1]
+            .1
+            .spatial()
+            .state_hash(h.clients[1].1.universe());
         assert_eq!(
             a_hash, server_hash,
             "client A must hash identically to server (overlay must be sim-invisible)"
@@ -4466,7 +4490,18 @@ mod overlay_pr6 {
             .unwrap()
             .attach_passive_generator(pg, power_node)
             .unwrap();
-        let drone_net = universe.add_drone_network();
+        // factory-spatial Step 5c-ii: drone networks moved off
+        // `Universe` to the server's paired `SpatialSim`. `add_station`
+        // below only *stores* `network_id` (a deferred u32 ref via
+        // `commit_segment_batch`; the `DroneNetwork` object need not
+        // exist yet), so the station embeds the deterministic
+        // first-network id `DroneNetworkId(0)`; the actual network is
+        // added to the server's ticking `SpatialSim` right after
+        // construction (byte-identical to the pre-move flow where the
+        // network rode in `universe` into the server — same id, same
+        // default config, same combined snapshot, scheduler resolves it
+        // by id at tick time).
+        let drone_net = DroneNetworkId(0);
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
 
         let segment = SegmentBuilder::new()
@@ -4484,6 +4519,12 @@ mod overlay_pr6 {
         add_station(&mut universe, segment_id, drone_net, power_node, cfg);
 
         let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
+        // Add the drone network to the server's owned (fresh) SpatialSim
+        // — the scheduler ticks THIS sim. First allocate on an empty
+        // SpatialSim is deterministically `DroneNetworkId(0)`, matching
+        // the id the station above embedded.
+        let _net = server.spatial_mut().add_drone_network();
+        debug_assert_eq!(_net, drone_net, "deterministic first DroneNetworkId");
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -4510,7 +4551,13 @@ mod overlay_pr6 {
                     .unwrap()
                     .attach_passive_generator(pg, pn)
                     .unwrap();
-                let drone_net = universe.add_drone_network();
+                // factory-spatial Step 5c-ii: deterministic
+                // first-network id; the `client.host_mut()` borrow here
+                // precludes `client.spatial_mut()`, so the network is
+                // added to the client's owned `SpatialSim` after this
+                // block + the `add_station` deferred-ref store (byte-
+                // identical — same id/config, scheduler resolves by id).
+                let drone_net = DroneNetworkId(0);
                 (drone_net, pn)
             };
             let client_seg = SegmentBuilder::new()
@@ -4532,6 +4579,12 @@ mod overlay_pr6 {
                 client_power_node,
                 cfg,
             );
+            // Now the `client.host_mut()` borrow is released — add the
+            // drone network to the client's owned `SpatialSim` (first
+            // allocate on its empty sim ⇒ `DroneNetworkId(0)`, matching
+            // the id the station embedded).
+            let _net = client.spatial_mut().add_drone_network();
+            debug_assert_eq!(_net, client_drone_net, "deterministic first DroneNetworkId");
             clients.push((handle, client));
         }
 
@@ -5095,9 +5148,15 @@ mod overlay_pr6 {
             h.forward_client_acks(&client_outputs);
         }
 
-        let server_hash = h.server.universe().state_hash();
-        let a_hash = h.clients[0].1.universe().state_hash();
-        let b_hash = h.clients[1].1.universe().state_hash();
+        let server_hash = h.server.spatial().state_hash(h.server.universe());
+        let a_hash = h.clients[0]
+            .1
+            .spatial()
+            .state_hash(h.clients[0].1.universe());
+        let b_hash = h.clients[1]
+            .1
+            .spatial()
+            .state_hash(h.clients[1].1.universe());
         assert_eq!(
             a_hash, server_hash,
             "client A must hash identically to server (PR6 overlay must be sim-invisible)"
@@ -5396,7 +5455,7 @@ mod subscribe_protocol_tests {
         // `SpatialUniverseContext`; feed both halves (spatial paired
         // with the core context — disjoint appliers).
         let ctx = server.universe().universe_context_snapshot();
-        let mut spatial = server.universe().spatial_universe_context();
+        let mut spatial = server.spatial().spatial_universe_context(server.universe());
         spatial.assigned_worlds = vec![world_a, world_b];
         let _ = client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
             spatial: Box::new(spatial),
@@ -5551,7 +5610,7 @@ mod subscribe_protocol_tests {
         // factory-spatial Step 5a-ii: `assigned_worlds` moved onto the
         // sibling `SpatialUniverseContext`; feed both halves.
         let ctx = server.universe().universe_context_snapshot();
-        let mut spatial = server.universe().spatial_universe_context();
+        let mut spatial = server.spatial().spatial_universe_context(server.universe());
         spatial.assigned_worlds = vec![world_a, world_b];
         let _ = client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
             spatial: Box::new(spatial),
@@ -5792,7 +5851,13 @@ mod world_removal_cascade_wire_routing {
         let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
         let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
-        let drone_network = universe.add_drone_network();
+        // factory-spatial Step 5c-ii: this helper returns a bare
+        // `Universe`; the drone network is added to the server's owned
+        // `SpatialSim` by the caller after `DedicatedServer::new`. The
+        // stations below embed the deterministic first id
+        // `DroneNetworkId(0)` (a deferred `commit_segment_batch` ref —
+        // the `DroneNetwork` object need not exist yet).
+        let drone_network = DroneNetworkId(0);
 
         let supplier_seg = build_push_supplier_segment(SegmentId::new(0, 0), sup_node, cfg);
         let supplier_seg_id = universe.add_segment(world_a, supplier_seg).unwrap();
@@ -5843,7 +5908,7 @@ mod world_removal_cascade_wire_routing {
     ) -> (DroneNetworkId, FlightId) {
         for _ in 0..max_ticks {
             let _ = server.force_tick();
-            let active: Vec<_> = server.universe().active_flights().collect();
+            let active: Vec<_> = server.spatial().active_flights().collect();
             if active.len() == 1 {
                 let af = active[0];
                 if server.current_tick() > af.flight.dispatch_tick
@@ -5856,7 +5921,7 @@ mod world_removal_cascade_wire_routing {
         panic!(
             "no mid-Outbound flight after {} ticks (active_flights={})",
             max_ticks,
-            server.universe().active_flights().count()
+            server.spatial().active_flights().count()
         );
     }
 
@@ -5870,6 +5935,12 @@ mod world_removal_cascade_wire_routing {
         let (universe, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
             build_two_world_drone_universe();
         let mut server = DedicatedServer::new(universe);
+        // factory-spatial Step 5c-ii: add the drone network to the
+        // server's owned (fresh) SpatialSim — the scheduler ticks THIS
+        // sim. First allocate ⇒ `DroneNetworkId(0)`, matching the id
+        // the helper's stations embedded.
+        let _net = server.spatial_mut().add_drone_network();
+        debug_assert_eq!(_net, _drone_net, "deterministic first DroneNetworkId");
 
         let client_a_only = ClientHandle(1);
         let _ = register_client(&mut server, client_a_only, &[world_a]);
@@ -5926,7 +5997,7 @@ mod world_removal_cascade_wire_routing {
         // genuine PUSH cross-world flight, not a degenerate case.
         // (Active flight may already be cleaned up if the apply ran
         // before we checked; lookup is best-effort.)
-        if let Some(af) = server.universe().flight(network_id, flight_id) {
+        if let Some(af) = server.spatial().flight(network_id, flight_id) {
             assert_eq!(af.flight.direction, FlightDirection::Push);
         }
 

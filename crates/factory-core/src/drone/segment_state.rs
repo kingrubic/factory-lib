@@ -7,7 +7,8 @@
 //!   reservoirs, `StationConfig`, power-consumer ids, the port's own
 //!   sleep/wake + tombstone bookkeeping) and the generic per-segment
 //!   `effect_apply_queue`. Stays in `factory-core`.
-//! * [`SegmentSpatialState`](super::segment_spatial_state::SegmentSpatialState) — the scheduler-facing state: `drone_queues`
+//! * `SegmentSpatialState` (factory-spatial Step 5c-ii: moved to the
+//!   `factory-spatial` crate) — the scheduler-facing state: `drone_queues`
 //!   (IPC double-buffer + supplier cache) and `pending_requests` (the
 //!   `RequestId → reserved_qty` ledger). Relocates to `factory-spatial`
 //!   in Step 4c-ii.
@@ -40,12 +41,19 @@ use super::effect::{
 use super::station::{SegmentStationArrays, StationSlotOps};
 
 /// Information about a demand slot that needs items.
-pub(crate) struct DemandSlotInfo {
-    pub(crate) slot_id: StationSlotId,
-    pub(crate) item_type: factory_types::ItemType,
-    pub(crate) available: u16,
-    pub(crate) min_batch_size: u16,
-    pub(crate) max_batch_size: u16,
+///
+/// `pub` STAY-core seam (factory-spatial Step 5c-ii): the return type
+/// of the now-`pub` `SegmentPortState::collect_demand_slots_with_min_batch`,
+/// consumed field-by-field by the relocated
+/// `factory_spatial::segment_spatial_state::generate_demand_requests`
+/// cross-crate. Pure visibility promotion, zero behavior (diff-gate
+/// audited).
+pub struct DemandSlotInfo {
+    pub slot_id: StationSlotId,
+    pub item_type: factory_types::ItemType,
+    pub available: u16,
+    pub min_batch_size: u16,
+    pub max_batch_size: u16,
 }
 
 // =============================================================================
@@ -57,7 +65,14 @@ pub(crate) struct DemandSlotInfo {
 #[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentPortState {
     /// Segment-local station storage (SoA for performance).
-    pub(crate) station_arrays: SegmentStationArrays,
+    ///
+    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): the relocated
+    /// `factory_spatial::segment_spatial_state` free fns
+    /// (`apply_core_effect` / `generate_demand_requests` / …) + the
+    /// `SpatialSim` cancel-lane access this field directly cross-crate
+    /// (verbatim disjoint-field-borrow bodies). Pure visibility
+    /// promotion, zero behavior (diff-gate audited).
+    pub station_arrays: SegmentStationArrays,
     /// Per-segment generic effect-apply queue (Step 1 of the
     /// factory-spatial extraction; replaces the legacy
     /// `BTreeMap<Ticks, Vec<(DroneEventKind, FlightInfo)>>`).
@@ -147,7 +162,8 @@ impl SegmentPortState {
     /// Drops queued effects whose [`CoreCorrelationId`] matches
     /// `correlation` and whose [`EffectKind`] is in `kinds`. Used by
     /// every cancellation disposition in
-    /// [`crate::world::Universe::apply_demand_expired`] — the kind
+    /// `SpatialSim::apply_demand_expired` (factory-spatial Step 5c-ii)
+    /// — the kind
     /// mask narrows to the effects the disposition sweeps
     /// (`OwnerKilledOutbound` → all four; `OwnerKilledReturning` →
     /// `Return`; `Converted` → Pickup/Delivery/Return then re-queues a
@@ -169,12 +185,15 @@ impl SegmentPortState {
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`, mirroring the legacy
     /// `slot_reserve_incoming` bool). Shared by the queued effect lane
-    /// ([`apply_core_effect`](super::segment_spatial_state::apply_core_effect)) and the in-place demand-gen
+    /// (`apply_core_effect`, factory-spatial Step 5c-ii) and the in-place demand-gen
     /// reservation — applied **in place at the same point** as the
     /// legacy `slot_reserve_incoming` (Step 1 does NOT defer it to the
     /// next tick; the deferred phase-7 form is Step 2's
     /// explicit-driver-phase work).
-    pub(crate) fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
+    // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
+    // `factory_spatial::segment_spatial_state::apply_core_effect` calls
+    // this cross-crate. Pure visibility, zero behavior.
+    pub fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
         self.station_arrays
             .slot_reserve_incoming(port.port.station, port.port.slot, qty)
     }
@@ -187,9 +206,13 @@ impl SegmentPortState {
     /// to today's synchronous read.
     ///
     /// `config(station).is_none()` ⇒ `station_present = false`, which
-    /// makes [`SegmentSpatialState::rebuild_pickup_broadcasts`](super::segment_spatial_state::SegmentSpatialState::rebuild_pickup_broadcasts) skip
+    /// makes `SegmentSpatialState::rebuild_pickup_broadcasts`
+    /// (factory-spatial Step 5c-ii) skip
     /// the push, reproducing the legacy early-return (no rebroadcast).
-    pub(crate) fn snapshot_supply_observable(
+    // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
+    // `factory_spatial::segment_spatial_state` demand-gen / capacity
+    // free fns call this cross-crate. Pure visibility, zero behavior.
+    pub fn snapshot_supply_observable(
         &self,
         station_id: StationId,
         slot_id: StationSlotId,
@@ -266,7 +289,10 @@ impl SegmentPortState {
     }
 
     /// Collects demand slot information including min_batch and max_batch for each slot.
-    pub(crate) fn collect_demand_slots_with_min_batch(
+    // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
+    // `factory_spatial::segment_spatial_state::generate_demand_requests`
+    // calls this cross-crate. Pure visibility, zero behavior.
+    pub fn collect_demand_slots_with_min_batch(
         &self,
         station_id: StationId,
     ) -> Vec<DemandSlotInfo> {

@@ -3,7 +3,7 @@
 //! Step 5a-i relocated `SegmentSpatialState` off core `Segment` and
 //! parked the drone/spatial serialized surface as sibling fields on the
 //! monolithic [`UniverseSnapshot`] /
-//! [`UniverseContext`](super::snapshot::UniverseContext) /
+//! [`UniverseContext`](factory_core::world::UniverseContext) /
 //! `WorldSnapshotBundle` carriers. Step 5a-ii **regroups** that surface
 //! into dedicated `Spatial*` siblings so the core save/wire carriers are
 //! drone-free and a sibling `factory-spatial-protocol` crate can expose
@@ -11,50 +11,51 @@
 //! `factory-spatial` crate move in 5c and α in 5b).
 //!
 //! **Pure regrouping.** Every field keeps its exact type and the
-//! producers/consumers ([`Universe::spatial_snapshot`],
-//! [`Universe::apply_spatial_snapshot`],
-//! [`Universe::spatial_universe_context`],
-//! [`Universe::apply_spatial_universe_context`],
-//! [`Universe::apply_spatial_world_bundle`]) do the **identical**
+//! producers/consumers ([`SpatialSim::spatial_snapshot`],
+//! [`SpatialSim::apply_spatial_snapshot`],
+//! [`SpatialSim::spatial_universe_context`],
+//! [`SpatialSim::apply_spatial_universe_context`],
+//! [`SpatialSim::apply_spatial_world_bundle`]) do the **identical**
 //! reads/writes in the **identical order** as the pre-5a-ii monolithic
 //! producers/consumers — only grouped into a second rkyv struct + a
 //! second wire envelope. As of factory-spatial Step 5b (P-α)
 //! `pending_demand_expired_applies` carries the **self-contained**
 //! [`CancelOp`] (was `Vec<DemandExpired>`): the cancel/expiry lane is
-//! self-contained — `Universe::cancel` reads only the op, never the
+//! self-contained — `SpatialSim::cancel` reads only the op, never the
 //! render-only `active_flights` — and the op rides these carriers so
 //! the sweep is lockstep-safe at every `drone_apply_delay` (the
 //! round-4 resolution). 5b's wake-behavior is byte-identical at the
 //! parity gate (delay=1); the rkyv element type changes (SPATIAL
 //! PROTOCOL 1→2 + SAVE 5→6) so `state_hash` / `state_traj` re-records.
 //!
-//! [`Universe::spatial_snapshot`]: super::orchestrator::Universe::spatial_snapshot
-//! [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
-//! [`Universe::spatial_universe_context`]: super::orchestrator::Universe::spatial_universe_context
-//! [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
-//! [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
+//! [`SpatialSim::spatial_snapshot`]: crate::sim::SpatialSim::spatial_snapshot
+//! [`SpatialSim::apply_spatial_snapshot`]: crate::sim::SpatialSim::apply_spatial_snapshot
+//! [`SpatialSim::spatial_universe_context`]: crate::sim::SpatialSim::spatial_universe_context
+//! [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
+//! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
-use crate::drone::transport_cost::TransportCostConfigRegistry;
-use crate::drone::{CancelOp, DroneNetwork, SegmentSpatialState};
+use crate::network::DroneNetwork;
+use crate::segment_spatial_state::SegmentSpatialState;
+use crate::sim::ActiveFlight;
+use crate::transport_cost::TransportCostConfigRegistry;
+use factory_core::drone::CancelOp;
+use factory_core::world::UniverseSnapshot;
 use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;
 use std::fmt;
 
-use super::orchestrator::ActiveFlight;
-use super::snapshot::UniverseSnapshot;
-
 /// Save-path spatial sibling of
 /// [`UniverseSnapshot`].
 ///
 /// Carries the drone/spatial state that left `UniverseSnapshot` in
-/// 5a-ii. Produced by [`Universe::spatial_snapshot`] and consumed by
-/// [`Universe::apply_spatial_snapshot`]; paired with the
+/// 5a-ii. Produced by [`SpatialSim::spatial_snapshot`] and consumed by
+/// [`SpatialSim::apply_spatial_snapshot`]; paired with the
 /// `UniverseSnapshot` in the save blob via `SaveBlob` and in the
-/// combined `Universe::state_hash`.
+/// combined `SpatialSim::state_hash`.
 ///
-/// [`Universe::spatial_snapshot`]: super::orchestrator::Universe::spatial_snapshot
-/// [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
+/// [`SpatialSim::spatial_snapshot`]: crate::sim::SpatialSim::spatial_snapshot
+/// [`SpatialSim::apply_spatial_snapshot`]: crate::sim::SpatialSim::apply_spatial_snapshot
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SpatialSnapshot {
     /// All drone networks with their IDs.
@@ -93,25 +94,25 @@ pub struct SpatialSnapshot {
 }
 
 /// Resync-wire spatial sibling of
-/// [`UniverseContext`](super::snapshot::UniverseContext).
+/// [`UniverseContext`](factory_core::world::UniverseContext).
 ///
 /// Shipped alongside `UniverseContext` at welcome (Phase 2B) and on
 /// full resync (Phase 2J). Produced by
-/// [`Universe::spatial_universe_context`] (bare extractor — leaves
+/// [`SpatialSim::spatial_universe_context`] (bare extractor — leaves
 /// [`Self::assigned_worlds`] empty and includes every entry from
-/// `Universe::active_flights` in [`Self::active_flights_projection`];
+/// `SpatialSim::active_flights` in [`Self::active_flights_projection`];
 /// per-recipient filtering happens at the server boundary) and
-/// consumed by [`Universe::apply_spatial_universe_context`].
+/// consumed by [`SpatialSim::apply_spatial_universe_context`].
 ///
 /// [`Self::assigned_worlds`] and [`Self::last_drone_apply_tick`] are
 /// **client-only** concerns: they don't map onto fields of
-/// `Universe`, so [`Universe::apply_spatial_universe_context`] does not
-/// touch them. The caller (the client's
+/// `SpatialSim`, so [`SpatialSim::apply_spatial_universe_context`] does
+/// not touch them. The caller (the client's
 /// `handle_spatial_universe_context_inner`) reads them off the context
 /// and applies them to its `SimState`.
 ///
-/// [`Universe::spatial_universe_context`]: super::orchestrator::Universe::spatial_universe_context
-/// [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
+/// [`SpatialSim::spatial_universe_context`]: crate::sim::SpatialSim::spatial_universe_context
+/// [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SpatialUniverseContext {
     /// Cursor for the client-side drone-output replay-rejection check
@@ -128,14 +129,14 @@ pub struct SpatialUniverseContext {
 
     /// All drone networks, ID-paired and serialized byte-for-byte.
     /// `network_config_ids` (the cached `DroneNetworkId →
-    /// TransportCostConfigId` map on `Universe`) is *not* carried —
-    /// [`Universe::apply_spatial_universe_context`] derives it from
+    /// TransportCostConfigId` map on `SpatialSim`) is *not* carried —
+    /// [`SpatialSim::apply_spatial_universe_context`] derives it from
     /// [`DroneNetwork::transport_cost_config_id`] the same way
-    /// [`Universe::apply_spatial_snapshot`] does, keeping the cache and
-    /// underlying networks impossible to disagree.
+    /// [`SpatialSim::apply_spatial_snapshot`] does, keeping the cache
+    /// and underlying networks impossible to disagree.
     ///
-    /// [`Universe::apply_spatial_universe_context`]: super::orchestrator::Universe::apply_spatial_universe_context
-    /// [`Universe::apply_spatial_snapshot`]: super::orchestrator::Universe::apply_spatial_snapshot
+    /// [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
+    /// [`SpatialSim::apply_spatial_snapshot`]: crate::sim::SpatialSim::apply_spatial_snapshot
     pub drone_networks: Vec<(DroneNetworkId, DroneNetwork)>,
     /// Per-slot generation sidecar for `DroneNetworkId`, paired with
     /// `drone_networks` (#83 Part B).
@@ -193,15 +194,15 @@ impl fmt::Debug for SpatialUniverseContext {
 /// rode the monolithic `WorldSnapshotBundle` in 5a-i regroup here in
 /// 5a-ii (the element type became `CancelOp` in 5b).
 ///
-/// Universe-side application uses
-/// [`Universe::apply_spatial_world_bundle`] for the `active_flights`
+/// Spatial-side application uses
+/// [`SpatialSim::apply_spatial_world_bundle`] for the `active_flights`
 /// evict-then-upsert + the `segment_spatial` install; the
 /// [`Self::pending_demand_expired_applies_touching_world`] queue path
 /// stays in the client (it forwards each entry to
-/// `Universe::queue_cancel`, exactly as the pre-5a-ii monolithic-bundle
-/// path did).
+/// `SpatialSim::queue_cancel`, exactly as the pre-5a-ii
+/// monolithic-bundle path did).
 ///
-/// [`Universe::apply_spatial_world_bundle`]: super::orchestrator::Universe::apply_spatial_world_bundle
+/// [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 #[derive(Archive, RkyvDeserialize, RkyvSerialize, Clone)]
 pub struct SpatialWorldBundle {
     pub world_id: WorldId,
@@ -259,7 +260,7 @@ impl fmt::Debug for SpatialWorldBundle {
 /// `state_traj` keeps covering the spatial state after it left
 /// `UniverseSnapshot`.
 #[derive(Archive, RkyvSerialize, RkyvDeserialize)]
-pub(crate) struct SaveBlob {
-    pub(crate) universe: UniverseSnapshot,
-    pub(crate) spatial: SpatialSnapshot,
+pub struct SaveBlob {
+    pub universe: UniverseSnapshot,
+    pub spatial: SpatialSnapshot,
 }

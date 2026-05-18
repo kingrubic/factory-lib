@@ -15,6 +15,7 @@
 use super::super::common::{TEST_CFG, build_drone_demander_segment, build_drone_supplier_segment};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     CompactPower, FactoryId, FactoryRef, FluidType, ItemType, Power, PowerNetworkRef, PowerNodeRef,
@@ -49,12 +50,13 @@ const FLUID_FACTORY_POWER: Power = 100;
 /// `expire_old_demands` path landed. Three independent power networks
 /// ensure orchestrator Phase 1 iterates more than one `PowerNetwork` and
 /// serializes them deterministically into the snapshot.
-fn build_drone_universe(thread_count: usize) -> Universe {
+fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
     let mut universe = if thread_count == 1 {
         Universe::new_sequential()
     } else {
         Universe::new_with_threads(thread_count)
     };
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = TEST_CFG;
     // Ensure TEST_CFG slot at index 0 is registered.
@@ -65,7 +67,7 @@ fn build_drone_universe(thread_count: usize) -> Universe {
     let (_node_a, power_net_a) = add_power_network(&mut universe, world, DEMANDER_GEN_POWER);
     let (_node_b, power_net_b) = add_power_network(&mut universe, world, DEMANDER_GEN_POWER);
 
-    let drone_net = universe.add_drone_network();
+    let drone_net = spatial.add_drone_network();
 
     let supplier = build_drone_supplier_segment(
         SegmentId::new(0, 0),
@@ -77,7 +79,7 @@ fn build_drone_universe(thread_count: usize) -> Universe {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    universe.add_segment(world, supplier).unwrap();
+    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
     let demander_a = build_drone_demander_segment(
         SegmentId::new(1, 0),
@@ -87,7 +89,9 @@ fn build_drone_universe(thread_count: usize) -> Universe {
         GlobalPosition::at_origin(30, 0),
         cfg,
     );
-    universe.add_segment(world, demander_a).unwrap();
+    spatial
+        .add_segment(&mut universe, world, demander_a)
+        .unwrap();
 
     let demander_b = build_drone_demander_segment(
         SegmentId::new(2, 0),
@@ -97,9 +101,11 @@ fn build_drone_universe(thread_count: usize) -> Universe {
         GlobalPosition::at_origin(-30, 0),
         cfg,
     );
-    universe.add_segment(world, demander_b).unwrap();
+    spatial
+        .add_segment(&mut universe, world, demander_b)
+        .unwrap();
 
-    universe
+    (universe, spatial)
 }
 
 fn add_power_network(
@@ -123,20 +129,20 @@ fn add_power_network(
 }
 
 fn run_drone_state_hash_determinism(thread_count: usize) {
-    let mut a = build_drone_universe(thread_count);
-    let mut b = build_drone_universe(thread_count);
+    let (mut a, mut a_s) = build_drone_universe(thread_count);
+    let (mut b, mut b_s) = build_drone_universe(thread_count);
 
     assert_eq!(
-        a.state_hash(),
-        b.state_hash(),
+        a_s.state_hash(&a),
+        b_s.state_hash(&b),
         "initial state_hash differs (threads={thread_count})"
     );
 
     for tick in 0..DRONE_TICK_COUNT {
-        a.run();
-        b.run();
-        let ha = a.state_hash();
-        let hb = b.state_hash();
+        a_s.tick(&mut a);
+        b_s.tick(&mut b);
+        let ha = a_s.state_hash(&a);
+        let hb = b_s.state_hash(&b);
         assert_eq!(
             ha, hb,
             "state_hash diverged at tick {tick} (threads={thread_count}): {ha:016x} vs {hb:016x}",
@@ -166,12 +172,12 @@ fn world_state_hash_drone_determinism_parallel() {
 /// keeps running for at least 300 ticks without panicking.
 #[test]
 fn gh68_repro_two_demanders_one_supplier() {
-    let mut universe = build_drone_universe(1);
+    let (mut universe, mut spatial) = build_drone_universe(1);
     for _ in 0..REPRO_TICK_COUNT {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     // No-op call — proves `state_hash` is reachable on the post-run universe.
-    let _ = universe.state_hash();
+    let _ = spatial.state_hash(&universe);
 }
 
 /// Sanity check: `state_hash` must observe drone-pipeline state, otherwise
@@ -182,14 +188,14 @@ fn gh68_repro_two_demanders_one_supplier() {
 /// where one tick exercises the drone-merge path.
 #[test]
 fn world_state_hash_detects_drone_mutation() {
-    let mut a = build_drone_universe(1);
-    let b = build_drone_universe(1);
+    let (mut a, mut a_s) = build_drone_universe(1);
+    let (b, b_s) = build_drone_universe(1);
 
-    assert_eq!(a.state_hash(), b.state_hash());
-    a.run();
+    assert_eq!(a_s.state_hash(&a), b_s.state_hash(&b));
+    a_s.tick(&mut a);
     assert_ne!(
-        a.state_hash(),
-        b.state_hash(),
+        a_s.state_hash(&a),
+        b_s.state_hash(&b),
         "state_hash failed to observe drone-state divergence after a single tick"
     );
 }
@@ -208,15 +214,15 @@ fn world_state_hash_detects_drone_mutation() {
 /// "always 0" is immediately visible as a much larger gap.
 #[test]
 fn drone_network_current_tick_advances_with_universe() {
-    let mut universe = build_drone_universe(1);
-    let network_arc = universe
+    let (mut universe, mut spatial) = build_drone_universe(1);
+    let network_arc = spatial
         .drone_networks_iter()
         .next()
         .map(|(_id, arc)| arc.clone())
         .expect("drone universe should have at least one network");
     const TICKS: u32 = 10;
     for _ in 0..TICKS {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     let universe_tick = universe.current_tick();
     let network_tick = network_arc
@@ -243,12 +249,13 @@ fn drone_network_current_tick_advances_with_universe() {
 /// interleave.
 ///
 /// Modeled on `tests/world/fluid.rs:fluid_consumer_consumes_each_cycle_start`.
-fn build_fluid_universe(thread_count: usize) -> Universe {
+fn build_fluid_universe(thread_count: usize) -> (Universe, SpatialSim) {
     let mut universe = if thread_count == 1 {
         Universe::new_sequential()
     } else {
         Universe::new_with_threads(thread_count)
     };
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     let power_node = factory_types::PowerNodeRef::new(
@@ -278,7 +285,7 @@ fn build_fluid_universe(thread_count: usize) -> Universe {
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
 
-        let segment_id = universe.add_segment(world, segment).unwrap();
+        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         universe
             .add_passive_production_to_network(fluid_net, 500)
@@ -294,24 +301,24 @@ fn build_fluid_universe(thread_count: usize) -> Universe {
             .unwrap();
     }
 
-    universe
+    (universe, spatial)
 }
 
 fn run_fluid_state_hash_determinism(thread_count: usize) {
-    let mut a = build_fluid_universe(thread_count);
-    let mut b = build_fluid_universe(thread_count);
+    let (mut a, mut a_s) = build_fluid_universe(thread_count);
+    let (mut b, mut b_s) = build_fluid_universe(thread_count);
 
     assert_eq!(
-        a.state_hash(),
-        b.state_hash(),
+        a_s.state_hash(&a),
+        b_s.state_hash(&b),
         "initial state_hash differs (threads={thread_count})"
     );
 
     for tick in 0..FLUID_TICK_COUNT {
-        a.run();
-        b.run();
-        let ha = a.state_hash();
-        let hb = b.state_hash();
+        a_s.tick(&mut a);
+        b_s.tick(&mut b);
+        let ha = a_s.state_hash(&a);
+        let hb = b_s.state_hash(&b);
         assert_eq!(
             ha, hb,
             "state_hash diverged at tick {tick} (threads={thread_count}): {ha:016x} vs {hb:016x}",

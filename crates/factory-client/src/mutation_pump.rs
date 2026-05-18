@@ -18,6 +18,7 @@ use factory_core::world::apply_world_ops;
 use factory_protocol::mutation::SegmentMutationScheduled;
 use factory_protocol::power_topology::WorldMutationScheduled;
 use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
+use factory_spatial::SpatialSim;
 use factory_types::{SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -288,6 +289,7 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
     universe: &mut Universe,
     sim_state: &mut crate::SimState,
     services: &mut ClientServices,
+    spatial: &mut SpatialSim,
 ) {
     let apply_tick = universe.current_tick() + 1;
     let entries = drain_due_scheduled(
@@ -296,7 +298,7 @@ pub(crate) fn apply_scheduled_universe_mutations_impl(
         "universe mutations",
     );
     for entry in entries {
-        let outcome = factory_protocol::mutation::apply_universe_op(universe, entry.op);
+        let outcome = factory_protocol::mutation::apply_universe_op(universe, spatial, entry.op);
         if let Some(removed) = outcome.world_removed {
             let _ = crate::on_world_removed_inner(sim_state, services, removed);
         }

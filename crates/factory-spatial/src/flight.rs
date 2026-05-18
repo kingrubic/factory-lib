@@ -8,7 +8,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::drone::effect::CancelFlightRef;
+use factory_core::drone::effect::CancelFlightRef;
 use factory_spatial_types::FlightDirection;
 
 // =============================================================================
@@ -111,7 +111,7 @@ pub struct ObservedFlightState {
 /// The disposition (which removal branch ran) drives the
 /// network-side decision of which segments need a `DemandExpired`
 /// emission to clear the demander's reservation — see
-/// [`crate::drone::DroneNetwork::cleanup_for_removed_station`].
+/// [`crate::network::DroneNetwork::cleanup_for_removed_station`].
 #[derive(Debug, Clone, Copy)]
 pub struct FlightCleanupEntry {
     /// Network-local identifier of the cancelled flight. Carried so

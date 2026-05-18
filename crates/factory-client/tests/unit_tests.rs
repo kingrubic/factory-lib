@@ -90,7 +90,8 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     // delivery channel). Mirrors the server-side welcome flow: server
     // emits SendUniverseContext with the authoritative subscription set;
     // client's local mirror snaps to match.
-    use factory_client::factory_core::world::{ActiveFlight, Universe, UniverseContext};
+    use factory_client::factory_core::world::{Universe, UniverseContext};
+    use factory_spatial::ActiveFlight;
 
     let mut client = NetworkedClient::new();
     let _ = client.process(ClientInput::ReceiveWelcome {
@@ -111,8 +112,9 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     // (spatial paired immediately with the core context — the two
     // appliers touch disjoint fields). Stamping `assigned_worlds` on
     // the spatial half achieves the identical client-side adoption.
+    let server_spatial = factory_spatial::SpatialSim::new();
     let ctx = server.universe_context_snapshot();
-    let mut spatial = server.spatial_universe_context();
+    let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![server_world];
 
     let sp_outputs = client.process(ClientInput::ReceiveSpatialUniverseContext {
@@ -142,7 +144,7 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
         Some(99),
     );
     assert_eq!(universe.world_count(), 1);
-    let _: Vec<&ActiveFlight> = universe.active_flights().collect();
+    let _: Vec<&ActiveFlight> = client.spatial().active_flights().collect();
     let _ = UniverseContext::clone; // type is referenced via Box above
 }
 
@@ -2747,8 +2749,9 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
     let mut server = Universe::new_sequential();
     let world_a = server.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
     let world_b = server.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
+    let server_spatial = factory_spatial::SpatialSim::new();
     let ctx = server.universe_context_snapshot();
-    let mut spatial = server.spatial_universe_context();
+    let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![world_a, world_b];
 
     let _ = client.process(ClientInput::ReceiveSpatialUniverseContext {

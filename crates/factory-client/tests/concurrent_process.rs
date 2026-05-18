@@ -57,9 +57,9 @@ fn assert_dispatch_matches(input_factory: impl Fn() -> ClientInput) {
         "outputs differ between bare and wrapped"
     );
 
-    let bare_hash = bare.universe().state_hash();
+    let bare_hash = bare.spatial().state_hash(bare.universe());
     let wrapped_inner = wrapped.into_inner();
-    let wrapped_hash = wrapped_inner.universe().state_hash();
+    let wrapped_hash = wrapped_inner.spatial().state_hash(wrapped_inner.universe());
     assert_eq!(
         bare_hash, wrapped_hash,
         "state_hash differs between bare and wrapped after dispatch"
@@ -258,9 +258,10 @@ fn process_receive_universe_context_resets_state() {
         context: Box::new(context),
     });
 
+    let wrapped_inner = wrapped.into_inner();
     assert_eq!(
-        bare.universe().state_hash(),
-        wrapped.into_inner().universe().state_hash(),
+        bare.spatial().state_hash(bare.universe()),
+        wrapped_inner.spatial().state_hash(wrapped_inner.universe()),
         "bare and concurrent apply paths must produce identical universe state",
     );
 }

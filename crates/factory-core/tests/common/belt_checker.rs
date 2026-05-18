@@ -29,6 +29,7 @@ use factory_core::logistics::Belt;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::power::PowerNetwork;
 use factory_core::world::{Segment, Universe};
+use factory_spatial::SpatialSim;
 use factory_types::{ItemType, SegmentId};
 
 // =========================================================================
@@ -214,20 +215,30 @@ fn verify_belts(snapshots: &mut Vec<BeltSnapshot>, segment: &Segment) {
 
 /// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
 /// each tick for the given segment.
-pub fn run_checked(universe: &mut Universe, segment_id: SegmentId, ticks: u32) {
+pub fn run_checked(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    segment_id: SegmentId,
+    ticks: u32,
+) {
     let mut checker = BeltOrderChecker::from_world(universe, &[segment_id]);
     for _ in 0..ticks {
-        universe.run();
+        spatial.tick(universe);
         checker.verify_world(universe);
     }
 }
 
 /// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
 /// each tick for multiple segments.
-pub fn run_checked_multi(universe: &mut Universe, segment_ids: &[SegmentId], ticks: u32) {
+pub fn run_checked_multi(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    segment_ids: &[SegmentId],
+    ticks: u32,
+) {
     let mut checker = BeltOrderChecker::from_world(universe, segment_ids);
     for _ in 0..ticks {
-        universe.run();
+        spatial.tick(universe);
         checker.verify_world(universe);
     }
 }

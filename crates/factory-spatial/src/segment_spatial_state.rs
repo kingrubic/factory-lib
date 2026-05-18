@@ -1,34 +1,35 @@
 //! Segment-local **scheduler-facing** per-segment state and the
 //! cross-struct drone free fns.
 //!
-//! Carved verbatim out of `super::segment_state` in the factory-spatial
-//! extraction (Step 5c-i-a): [`SegmentSpatialState`] (drone IPC queues +
-//! the pending-request reservation ledger) plus the disjoint-`&mut`
-//! `port`/`spatial` free fns (`apply_core_effect`,
+//! Carved verbatim out of `factory_core::drone::segment_state` in the
+//! factory-spatial extraction (Step 5c-i-a): [`SegmentSpatialState`]
+//! (drone IPC queues + the pending-request reservation ledger) plus the
+//! disjoint-`&mut` `port`/`spatial` free fns (`apply_core_effect`,
 //! `generate_demand_requests`, `process_station_demand_requests`,
 //! `maybe_broadcast_capacity_updates`, `broadcast_station_capacity`).
 //! The belt-coupled [`SegmentPortState`] core port endpoint stays in
-//! `super::segment_state`; the free fns reach it through that module.
-//! This is a pure module relocation — no statement, ordering, or
-//! arithmetic change (rkyv layout is module-path-independent).
+//! `factory_core::drone::segment_state`; the free fns reach it through
+//! that module. This is a pure module relocation — no statement,
+//! ordering, or arithmetic change (rkyv layout is
+//! module-path-independent).
 
 use std::collections::BTreeMap;
 
-use crate::power::StationPowerBuffers;
+use factory_core::power::StationPowerBuffers;
 use factory_types::{
     DroneNetworkId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use super::effect::{AppliedPortWithdraw, CoreEffect, CorePort, EnqueuedEffect, StationDroneDir};
-use super::queues::{DroneQueues, PendingRequest};
-use super::segment_state::SegmentPortState;
-use super::station::StationSlotOps;
-use super::transport_cost;
-use super::{
-    CAPACITY_BROADCAST_INTERVAL, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
+use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
+use crate::transport_cost;
+use factory_core::drone::effect::{
+    AppliedPortWithdraw, CoreEffect, CorePort, EnqueuedEffect, StationDroneDir,
 };
+use factory_core::drone::segment_state::SegmentPortState;
+use factory_core::drone::station::StationSlotOps;
+use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS};
 use factory_spatial_types::{CapacityUpdate, DemandRequest};
 
 // =============================================================================
@@ -173,7 +174,7 @@ impl SegmentSpatialState {
 /// * `StationDrone{Out}` — consume `energy`, dispatch a drone;
 ///   **no wake**. `StationDrone{In}` — return a drone, wake the
 ///   owner **unconditionally**.
-pub(crate) fn apply_core_effect(
+pub fn apply_core_effect(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
@@ -262,14 +263,17 @@ pub(crate) fn apply_core_effect(
 /// 2. Reports drone counts + energy (for PULL/PUSH decision and
 ///    per-pass scheduler reservation).
 /// 3. Submits DemandRequest to network.
-pub(crate) fn generate_demand_requests(
+pub fn generate_demand_requests(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
     current_tick: Ticks,
     power_buffers: &StationPowerBuffers,
     cost_registry: &transport_cost::TransportCostConfigRegistry,
-    network_config_ids: &crate::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
+    network_config_ids: &factory_core::utils::dense_map::DenseMap<
+        DroneNetworkId,
+        TransportCostConfigId,
+    >,
 ) {
     // Sweep stale pending requests to prevent reservation leaks. The
     // primary cancellation path is the network → segment `DemandExpired`
@@ -484,7 +488,7 @@ fn process_station_demand_requests(
 /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
 ///
 /// Suppliers advertise their available capacity so demanders can cache it locally.
-pub(crate) fn maybe_broadcast_capacity_updates(
+pub fn maybe_broadcast_capacity_updates(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
     segment: SegmentId,
@@ -582,8 +586,8 @@ fn broadcast_station_capacity(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::drone::config::{StationConfig, StationSlotConfig};
-    use crate::power::StationPowerBuffers;
+    use factory_core::drone::config::{StationConfig, StationSlotConfig};
+    use factory_core::power::StationPowerBuffers;
     use factory_spatial_types::GlobalPosition;
     use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId};
 
@@ -713,11 +717,11 @@ mod tests {
 
     fn empty_registry() -> (
         transport_cost::TransportCostConfigRegistry,
-        crate::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
+        factory_core::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         (
             transport_cost::TransportCostConfigRegistry::new(),
-            crate::utils::dense_map::DenseMap::new(),
+            factory_core::utils::dense_map::DenseMap::new(),
         )
     }
 
@@ -725,14 +729,14 @@ mod tests {
         cap: u16,
     ) -> (
         transport_cost::TransportCostConfigRegistry,
-        crate::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
+        factory_core::utils::dense_map::DenseMap<DroneNetworkId, TransportCostConfigId>,
     ) {
         let mut registry = transport_cost::TransportCostConfigRegistry::new();
         let config_id = registry.add(transport_cost::TransportCostConfig {
             max_drone_capacity: cap,
             ..transport_cost::TransportCostConfig::default()
         });
-        let mut ids = crate::utils::dense_map::DenseMap::new();
+        let mut ids = factory_core::utils::dense_map::DenseMap::new();
         ids.insert(DroneNetworkId(0), config_id);
         (registry, ids)
     }

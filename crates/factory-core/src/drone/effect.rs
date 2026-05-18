@@ -164,7 +164,7 @@ pub struct AppliedPortWithdraw {
 /// Cancel-lane op — **self-contained** as of factory-spatial Step 5b
 /// (P-α). A strict superset of [`factory_spatial_types::DemandExpired`]
 /// (the same six fields) plus the emission-composed [`CancelFlightRef`],
-/// so [`crate::world::Universe::cancel`] no longer reads the render-only
+/// so `SpatialSim::cancel` (factory-spatial Step 5c-ii) no longer reads the render-only
 /// `active_flights` registry: the sweep-segment set (step 3) and the
 /// `Converted` Return owner triple (step 5) are derived entirely from
 /// [`Self::flight`], which the server composes at emission from the
@@ -192,7 +192,8 @@ pub struct CancelOp {
     pub flight: Option<CancelFlightRef>,
 }
 
-/// The exact — and only — flight identity [`Universe::cancel`] needs
+/// The exact — and only — flight identity `SpatialSim::cancel`
+/// (factory-spatial Step 5c-ii) needs
 /// once it stops reading `active_flights`: the sweep endpoints (step 3:
 /// `src_segment`/`dst_segment`) and the `Converted` Return owner triple
 /// (step 5 / `core_effect_for(Return,…)`: `src_segment`, `src_station`,
@@ -200,8 +201,6 @@ pub struct CancelOp {
 /// live, so it equals `FlightInfo.{src.segment, dst.segment, src.local,
 /// transport_mode}` (the `src == owner` rule —
 /// `FlightArrays::owner_station_at`).
-///
-/// [`Universe::cancel`]: crate::world::Universe::cancel
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct CancelFlightRef {
     pub src_segment: SegmentId,

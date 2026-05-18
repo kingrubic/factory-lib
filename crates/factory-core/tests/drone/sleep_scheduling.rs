@@ -8,6 +8,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
@@ -25,12 +26,14 @@ const ITEM_C: ItemType = 3;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (
     Universe,
+    SpatialSim,
     WorldId,
     PowerNodeRef,
     PowerNetworkRef,
     SlotLimitConfigId,
 ) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -46,9 +49,9 @@ fn setup_world() -> (
         .unwrap()
         .attach_passive_generator(_gen, power_node)
         .unwrap();
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, world, power_node, network, cfg)
+    (universe, spatial, world, power_node, network, cfg)
 }
 
 /// Creates a second power node + network in the same universe for a second segment.
@@ -107,8 +110,12 @@ fn station_slot_reserved_incoming(
 }
 
 /// Helper to count pending requests for a segment.
-fn pending_request_count(universe: &Universe, segment_id: factory_types::SegmentId) -> usize {
-    universe
+///
+/// factory-spatial Step 5c-ii (Pass 3, §3.3): `segment_spatial(id)`
+/// moved off `Universe` onto `SpatialSim`; the helper now takes
+/// `&SpatialSim` (byte-neutral — same `pending_requests().len()`).
+fn pending_request_count(spatial: &SpatialSim, segment_id: factory_types::SegmentId) -> usize {
+    spatial
         .segment_spatial(segment_id)
         .unwrap()
         .lock()
@@ -224,14 +231,16 @@ fn multi_slot_demand_station_spec(
 /// Assert item count never exceeds capacity.
 #[test]
 fn reserved_incoming_prevents_double_dispatch() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -256,7 +265,9 @@ fn reserved_incoming_prevents_double_dispatch() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -268,7 +279,7 @@ fn reserved_incoming_prevents_double_dispatch() {
 
     // Run ticks and check invariants at each step
     for tick in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let items = station_slot_items(&universe, seg_b_id, 0, 0);
         assert!(
@@ -296,13 +307,13 @@ fn reserved_incoming_prevents_double_dispatch() {
 /// and eventually generates demand request when space >= min_batch.
 #[test]
 fn min_batch_threshold_timed_retry_after_belt_drain() {
-    let (mut universe, world, _power_node, _power_net, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, _power_net, cfg) = setup_world();
 
     // Build segment with storage
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add demand station (capacity=100, min_batch=50) → belt → storage
     let result = {
@@ -352,7 +363,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
 
     // Run a few ticks — station full, no demand
     for _ in 0..3 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Station should be asleep: slot is full, no space
@@ -363,7 +374,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
 
     // Run ticks to let belt drain items from station slot to storage
     for _ in 0..80 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Items should have started draining to storage
@@ -374,7 +385,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     // Continue running to allow the retry mechanism to work.
     let mut saw_timed_wake = false;
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let wake_tick = station_wake_at_tick(&universe, segment_id, local_id.0);
         if wake_tick != TICK_NEVER {
@@ -406,14 +417,16 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
 /// Verify reserved_incoming returns to 0 and pending_requests is empty.
 #[test]
 fn cargo_delivery_clears_reservation() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station pre-filled
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -438,7 +451,9 @@ fn cargo_delivery_clears_reservation() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -451,7 +466,7 @@ fn cargo_delivery_clears_reservation() {
     // Run until a reservation is set
     let mut reservation_was_set = false;
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
         if reserved > 0 {
@@ -466,7 +481,7 @@ fn cargo_delivery_clears_reservation() {
 
     // Continue running until delivery completes
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items = station_slot_items(&universe, seg_b_id, 0, 0);
@@ -474,7 +489,7 @@ fn cargo_delivery_clears_reservation() {
 
     // After delivery, reservation should be cleared
     let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
-    let pending = pending_request_count(&universe, seg_b_id);
+    let pending = pending_request_count(&spatial, seg_b_id);
 
     // If items + reserved <= capacity, the reservation tracking is working correctly.
     // After all deliveries complete, reserved should be 0 or match pending requests.
@@ -500,14 +515,16 @@ fn cargo_delivery_clears_reservation() {
 /// Run 500 ticks. Assert item count <= capacity at every checkpoint.
 #[test]
 fn items_never_exceed_capacity_stress() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station with lots of items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -532,7 +549,9 @@ fn items_never_exceed_capacity_stress() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -543,7 +562,7 @@ fn items_never_exceed_capacity_stress() {
     .unwrap();
 
     for tick in 0..500 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let items = station_slot_items(&universe, seg_b_id, 0, 0);
         assert!(
@@ -567,14 +586,16 @@ fn items_never_exceed_capacity_stress() {
 /// Verify reservation is cleared and slot can generate new requests.
 #[test]
 fn stale_reservation_timeout_cleanup() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station pre-filled (will be removed later)
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -599,7 +620,9 @@ fn stale_reservation_timeout_cleanup() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -612,7 +635,7 @@ fn stale_reservation_timeout_cleanup() {
     // Run until a reservation is set
     let mut reservation_seen = false;
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
         if reserved > 0 {
             reservation_seen = true;
@@ -626,16 +649,16 @@ fn stale_reservation_timeout_cleanup() {
     );
 
     // Remove the supply segment to prevent delivery
-    universe.remove_segment(seg_a_id);
+    spatial.remove_segment(&mut universe, seg_a_id);
 
     // Run past the timeout
     for _ in 0..(DEMAND_REQUEST_TIMEOUT + 50) {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // After timeout, reservations should be cleared
     let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
-    let pending = pending_request_count(&universe, seg_b_id);
+    let pending = pending_request_count(&spatial, seg_b_id);
 
     // All stale requests should have been cleaned up
     assert_eq!(
@@ -657,7 +680,7 @@ fn stale_reservation_timeout_cleanup() {
 /// without exceeding capacity.
 #[test]
 fn multi_slot_station_independent_reservations() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
     let (_power_node_c, power_net_c) = add_second_power(&mut universe, world);
 
@@ -665,7 +688,9 @@ fn multi_slot_station_independent_reservations() {
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
@@ -687,7 +712,9 @@ fn multi_slot_station_independent_reservations() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_B, 200, 4, Some(power_net_b)));
@@ -709,7 +736,9 @@ fn multi_slot_station_independent_reservations() {
     let segment_c = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_c_id = universe.add_segment(world, segment_c).unwrap();
+    let seg_c_id = spatial
+        .add_segment(&mut universe, world, segment_c)
+        .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_C, 200, 4, Some(power_net_c)));
@@ -732,7 +761,9 @@ fn multi_slot_station_independent_reservations() {
     let segment_d = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_d_id = universe.add_segment(world, segment_d).unwrap();
+    let seg_d_id = spatial
+        .add_segment(&mut universe, world, segment_d)
+        .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(multi_slot_demand_station_spec(
@@ -747,7 +778,7 @@ fn multi_slot_station_independent_reservations() {
 
     // Run and verify each slot's invariants independently
     for tick in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         for slot_idx in 0..3 {
             let items = station_slot_items(&universe, seg_d_id, 0, slot_idx);
@@ -784,14 +815,16 @@ fn multi_slot_station_independent_reservations() {
 /// and resume generating demand requests.
 #[test]
 fn full_to_not_full_resumes_demand() {
-    let (mut universe, world, _power_node, power_net, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, power_net, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station pre-filled
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net)));
@@ -813,7 +846,9 @@ fn full_to_not_full_resumes_demand() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
@@ -851,7 +886,7 @@ fn full_to_not_full_resumes_demand() {
 
     // Run a few ticks — station should be asleep (demand fully satisfied)
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
     assert!(
         !station_is_awake(&universe, seg_b_id, demand_local_id.0),
@@ -862,7 +897,7 @@ fn full_to_not_full_resumes_demand() {
     // and eventually generates demand requests (because supply is available)
     let mut resumed_demand = false;
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let items = station_slot_items(&universe, seg_b_id, demand_local_id.0, 0);
         let reserved = station_slot_reserved_incoming(&universe, seg_b_id, demand_local_id.0, 0);
@@ -904,7 +939,7 @@ fn full_to_not_full_resumes_demand() {
 /// Verify steady throughput, no permanent sleep stalls.
 #[test]
 fn high_throughput_sustained_flow() {
-    let (mut universe, world, power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node_a, power_net_a, cfg) = setup_world();
     let (power_node_b, power_net_b) = add_second_power(&mut universe, world);
     let (_power_node_c, power_net_c) = add_second_power(&mut universe, world);
 
@@ -912,7 +947,9 @@ fn high_throughput_sustained_flow() {
     let segment_a = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_a, 100))
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -932,7 +969,9 @@ fn high_throughput_sustained_flow() {
     let segment_b = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 2, 10).with_power_consumer(power_node_b, 100))
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -952,7 +991,9 @@ fn high_throughput_sustained_flow() {
     let segment_c = SegmentBuilder::new()
         .storage(5000, cfg)
         .build_for_world(&universe, world);
-    let seg_c_id = universe.add_segment(world, segment_c).unwrap();
+    let seg_c_id = spatial
+        .add_segment(&mut universe, world, segment_c)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -970,7 +1011,7 @@ fn high_throughput_sustained_flow() {
 
     // Run for 300+ ticks
     for tick in 0..400 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         // Verify capacity invariant on demand station
         let items = station_slot_items(&universe, seg_c_id, 0, 0);

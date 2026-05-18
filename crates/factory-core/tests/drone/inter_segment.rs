@@ -20,6 +20,7 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
@@ -355,6 +356,7 @@ fn build_demander_segment(
 #[test]
 fn drone_transfers_items_between_segments() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -363,7 +365,7 @@ fn drone_transfers_items_between_segments() {
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
 
     // Create drone network
-    let _drone_network_id = universe.add_drone_network();
+    let _drone_network_id = spatial.add_drone_network();
 
     // Create segment 0: produces item C (from A + B), has supplier with initial items
     let segment_0 = build_producer_segment_with_supplier(
@@ -379,7 +381,9 @@ fn drone_transfers_items_between_segments() {
         20, // Start with 20 items in supplier
         cfg,
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Create segment 1: demander for item C
     let segment_1 = build_demander_segment(
@@ -388,14 +392,16 @@ fn drone_transfers_items_between_segments() {
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run universe for enough ticks to allow drone transfers.
     // Default config: local_static_ticks=30, local_distance_per_tick=10.
     // Distance 50: 30 + ceil(50/10) = 35 ticks one-way, 70 round-trip.
     // Plus capacity broadcast interval (~10 ticks) + scheduling overhead.
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Check that segment 0 has produced items to storage
@@ -451,6 +457,7 @@ fn drone_transfers_items_between_segments() {
 #[test]
 fn multi_segment_production_chain() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -460,7 +467,7 @@ fn multi_segment_production_chain() {
     let (_power_node_2, power_net_2) = create_segment_power_network(&mut universe, world);
 
     // Create drone network
-    let _drone_network_id = universe.add_drone_network();
+    let _drone_network_id = spatial.add_drone_network();
 
     // Segment 0: A + B → C with supplier station
     let segment_0 = build_producer_segment_with_supplier(
@@ -476,7 +483,9 @@ fn multi_segment_production_chain() {
         15, // Start with 15 items
         cfg,
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: D + E → F with supplier station
     let segment_1 = build_producer_segment_with_supplier(
@@ -492,7 +501,9 @@ fn multi_segment_production_chain() {
         15, // Start with 15 items
         cfg,
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Segment 2: Demander for both C and F
     let segment_2 = build_demander_segment(
@@ -504,11 +515,13 @@ fn multi_segment_production_chain() {
         ],
         cfg,
     );
-    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
+    let seg_2_id = spatial
+        .add_segment(&mut universe, world, segment_2)
+        .unwrap();
 
     // Run for enough ticks to allow drone transfers
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Verify both producer segments are producing
@@ -733,10 +746,11 @@ fn get_station_available_drones(
 #[test]
 fn pull_mode_multi_segment_transfer() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with items (push_enabled doesn't affect segment-level scheduling)
     let segment_0 = build_push_supplier_segment(
@@ -748,7 +762,9 @@ fn pull_mode_multi_segment_transfer() {
         2,  // drones at supplier (not used in pull mode)
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander with drones (pulls from supplier)
     let segment_1 = build_demander_segment_with_drones(
@@ -758,11 +774,13 @@ fn pull_mode_multi_segment_transfer() {
         2, // Demander has drones to pull
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run enough ticks for pull scheduling to occur
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received items via pull (demander-initiated transfer)
@@ -797,10 +815,11 @@ fn pull_mode_multi_segment_transfer() {
 #[test]
 fn flight_timing_verification() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier at origin with 2 drones and 50 items.
     let segment_0 = build_push_supplier_segment(
@@ -812,7 +831,9 @@ fn flight_timing_verification() {
         2,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at distance 50 (35 ticks one-way / 70 round-trip).
     let segment_1 = build_demander_segment_with_drones(
@@ -822,7 +843,9 @@ fn flight_timing_verification() {
         2,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Track exact tick of first delivery + tick when supplier fleet refills.
     let mut first_delivery_tick: Option<u32> = None;
@@ -832,7 +855,7 @@ fn flight_timing_verification() {
 
     // Run a full round-trip plus margin: 70 + scheduling overhead.
     for tick in 0..120 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
         if demander_items > prev_demander_items && first_delivery_tick.is_none() {
@@ -892,10 +915,11 @@ fn flight_timing_verification() {
 #[test]
 fn bidirectional_transfers_between_segments() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplies ITEM_A, demands ITEM_B
     let mut segment_0 = Segment::with_id(
@@ -944,7 +968,9 @@ fn bidirectional_transfers_between_segments() {
         power_network_id: Some(power_net_0.local),
     });
     mutation.commit_default().unwrap();
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Supplies ITEM_B, demands ITEM_A
     let mut segment_1 = Segment::with_id(
@@ -993,11 +1019,13 @@ fn bidirectional_transfers_between_segments() {
         power_network_id: Some(power_net_1.local),
     });
     mutation.commit_default().unwrap();
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Segment 0's demander for B should have received items from Segment 1's supplier
@@ -1026,11 +1054,12 @@ fn bidirectional_transfers_between_segments() {
 #[test]
 fn distance_based_routing_across_segments() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
     let (_power_node_2, power_net_2) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier CLOSE at (10, 0) - distance 10 from demander
     let segment_0 = build_push_supplier_segment(
@@ -1042,7 +1071,9 @@ fn distance_based_routing_across_segments() {
         2,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Supplier FAR at (150, 0) - distance 150 from demander
     let segment_1 = build_push_supplier_segment(
@@ -1054,7 +1085,9 @@ fn distance_based_routing_across_segments() {
         2,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Segment 2: Demander at origin (0, 0) - has LIMITED drones to control test
     let segment_2 = build_demander_segment_with_drones(
@@ -1064,7 +1097,9 @@ fn distance_based_routing_across_segments() {
         1, // Only 1 drone - one trip at a time
         DroneNetworkId(0),
     );
-    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
+    let seg_2_id = spatial
+        .add_segment(&mut universe, world, segment_2)
+        .unwrap();
 
     // Run enough ticks for at least one close trip to complete.
     // Default config: local_static_ticks=30, distance_per_tick=10
@@ -1072,7 +1107,7 @@ fn distance_based_routing_across_segments() {
     // Far supplier (distance 150): 30 + ceil(150/10) = 45 ticks one-way, 90 round-trip
     // Need extra ticks for capacity broadcast + demand scheduling overhead.
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received items
@@ -1105,6 +1140,7 @@ fn distance_based_routing_across_segments() {
 #[test]
 fn multiple_drone_networks_isolation() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
@@ -1112,8 +1148,8 @@ fn multiple_drone_networks_isolation() {
     let (_power_node_3, power_net_3) = create_segment_power_network(&mut universe, world);
 
     // Create two separate drone networks
-    let _drone_net_0 = universe.add_drone_network();
-    let _drone_net_1 = universe.add_drone_network();
+    let _drone_net_0 = spatial.add_drone_network();
+    let _drone_net_1 = spatial.add_drone_network();
 
     // Network 0: Supplier for ITEM_A → Demander for ITEM_A
     let segment_0 = build_push_supplier_segment(
@@ -1125,7 +1161,9 @@ fn multiple_drone_networks_isolation() {
         2,
         DroneNetworkId(0), // Network 0
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     let segment_1 = build_demander_segment_with_drones(
         SegmentId::new(1, 0),
@@ -1134,7 +1172,9 @@ fn multiple_drone_networks_isolation() {
         2,
         DroneNetworkId(0), // Network 0
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Network 1: Supplier for ITEM_B → Demander for ITEM_B
     let segment_2 = build_push_supplier_segment(
@@ -1146,7 +1186,9 @@ fn multiple_drone_networks_isolation() {
         2,
         DroneNetworkId(1), // Network 1
     );
-    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
+    let seg_2_id = spatial
+        .add_segment(&mut universe, world, segment_2)
+        .unwrap();
 
     let segment_3 = build_demander_segment_with_drones(
         SegmentId::new(3, 0),
@@ -1155,11 +1197,13 @@ fn multiple_drone_networks_isolation() {
         2,
         DroneNetworkId(1), // Network 1
     );
-    let seg_3_id = universe.add_segment(world, segment_3).unwrap();
+    let seg_3_id = spatial
+        .add_segment(&mut universe, world, segment_3)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Network 0 demander should receive ITEM_A
@@ -1215,10 +1259,11 @@ fn multiple_drone_networks_isolation() {
 #[test]
 fn supplier_drains_through_drone_pipeline() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with 2 drones, 100 items waiting.
     let segment_0 = build_push_supplier_segment(
@@ -1230,7 +1275,9 @@ fn supplier_drains_through_drone_pipeline() {
         2,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander with plenty of drones so the demander fleet is not
     // the limiting factor on the receiving side.
@@ -1241,7 +1288,9 @@ fn supplier_drains_through_drone_pipeline() {
         5,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     assert_eq!(
         get_station_available_drones(&universe, seg_0_id, 0),
@@ -1260,7 +1309,7 @@ fn supplier_drains_through_drone_pipeline() {
     let mut first_delivery_tick: Option<u32> = None;
     let mut prev_demander = 0u16;
     for tick in 0..600 {
-        universe.run();
+        spatial.tick(&mut universe);
         let demander_items = get_station_slot_items(&universe, seg_1_id, 0, 0);
         if demander_items > prev_demander && first_delivery_tick.is_none() {
             first_delivery_tick = Some(tick);
@@ -1308,6 +1357,7 @@ fn supplier_drains_through_drone_pipeline() {
 #[test]
 fn energy_depletion_mid_operation() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create a low-power network (limited generation)
     let power_node_0 = {
@@ -1328,7 +1378,7 @@ fn energy_depletion_mid_operation() {
         .expect("power node should exist"); // Just enough for ~1-2 trips
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with limited energy capacity
     let mut segment_0 = Segment::with_id(
@@ -1363,7 +1413,9 @@ fn energy_depletion_mid_operation() {
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 100);
         mutation.commit_default().unwrap();
     }
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at distance 50 (energy cost = 50 * 2 * 10 = 1000 round trip)
     let segment_1 = build_demander_segment_with_drones(
@@ -1373,11 +1425,13 @@ fn energy_depletion_mid_operation() {
         5,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation - should transfer some items but be limited by energy
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received some items (energy allowed some trips)
@@ -1403,10 +1457,11 @@ fn energy_depletion_mid_operation() {
 #[test]
 fn demander_capacity_saturation() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with lots of items
     let segment_0 = build_push_supplier_segment(
@@ -1418,7 +1473,9 @@ fn demander_capacity_saturation() {
         5,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander with LIMITED capacity (only 50 items)
     // Note: Capacity is per-slot, not total station capacity
@@ -1431,11 +1488,13 @@ fn demander_capacity_saturation() {
         2,  // limit drones to control transfer rate
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received some items
@@ -1467,10 +1526,11 @@ fn demander_capacity_saturation() {
 #[test]
 fn min_batch_size_threshold() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with few items (below threshold)
     let segment_0 = build_push_supplier_segment(
@@ -1482,7 +1542,9 @@ fn min_batch_size_threshold() {
         2,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander with min_batch_size = 10
     let mut segment_1 = Segment::with_id(
@@ -1510,11 +1572,13 @@ fn min_batch_size_threshold() {
         power_network_id: Some(power_net_1.local),
     });
     mutation.commit_default().unwrap();
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation - supplier has only 5 items, threshold is 10
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // No transfer should occur (below threshold)
@@ -1539,7 +1603,7 @@ fn min_batch_size_threshold() {
     // batch is ~60-65 (next capacity broadcast tick after the
     // bulk-add), so allow ~140 ticks total.
     for _ in 0..120 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Now transfer should occur
@@ -1560,10 +1624,11 @@ fn min_batch_size_threshold() {
 #[test]
 fn multi_slot_station_transfers() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Station with multiple supply slots
     let mut segment_0 = Segment::with_id(
@@ -1599,7 +1664,9 @@ fn multi_slot_station_transfers() {
         mutation.station_slot_add_items(supplier_local, StationSlotId(1), 30);
         mutation.commit_default().unwrap();
     }
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Station with multiple demand slots
     let mut segment_1 = Segment::with_id(
@@ -1628,11 +1695,13 @@ fn multi_slot_station_transfers() {
         power_network_id: Some(power_net_1.local),
     });
     mutation.commit_default().unwrap();
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Both slots should have received items
@@ -1674,12 +1743,13 @@ fn multi_slot_station_transfers() {
 #[test]
 fn production_to_drone_to_consumption_chain() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Factory producing item C → Storage, with supplier station
     // Use the existing helper which creates production chain
@@ -1696,7 +1766,9 @@ fn production_to_drone_to_consumption_chain() {
         0, // Start with NO items - must be produced
         cfg,
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander for item C
     let segment_1 = build_demander_segment_with_drones(
@@ -1706,7 +1778,9 @@ fn production_to_drone_to_consumption_chain() {
         2,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Need to manually add items to the supplier station in segment 0
     // since production goes to storage, not directly to station
@@ -1723,7 +1797,7 @@ fn production_to_drone_to_consumption_chain() {
     // - Items reach storage around tick 16
     // Run 30 ticks to ensure a few items accumulate.
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Check storage has items
@@ -1749,7 +1823,7 @@ fn production_to_drone_to_consumption_chain() {
     // PULL fires; cargo lands at `return_tick` (round-trip) — give
     // it enough time for the round trip plus scheduling overhead.
     for _ in 0..160 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received items that were produced by factories
@@ -1769,6 +1843,7 @@ fn production_to_drone_to_consumption_chain() {
 #[test]
 fn power_satisfaction_impact_on_drone_operations() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create a power network with higher consumption than generation (50% satisfaction)
     let power_node_0 = {
@@ -1789,7 +1864,7 @@ fn power_satisfaction_impact_on_drone_operations() {
         .expect("power node should exist"); // Lower generation
 
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with moderate energy requirements
     let mut segment_0 = Segment::with_id(
@@ -1822,7 +1897,9 @@ fn power_satisfaction_impact_on_drone_operations() {
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
         mutation.commit_default().unwrap();
     }
-    let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let _seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander with full power
     let segment_1 = build_demander_segment_with_drones(
@@ -1832,11 +1909,13 @@ fn power_satisfaction_impact_on_drone_operations() {
         3,
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Even with reduced power satisfaction, some transfers should occur
@@ -1961,10 +2040,11 @@ fn build_global_demander_segment(
 #[test]
 fn cross_global_position_transfer_requires_global_drones() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier at global position 0 with global drones
     let segment_0 = build_global_supplier_segment(
@@ -1979,7 +2059,9 @@ fn cross_global_position_transfer_requires_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at global position 1 (different global pos!) with global drones
     let segment_1 = build_global_demander_segment(
@@ -1993,11 +2075,13 @@ fn cross_global_position_transfer_requires_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation - more ticks for cross-global-position due to scheduling overhead
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Items should have been transferred via global transport (cross-global-position)
@@ -2025,10 +2109,11 @@ fn cross_global_position_transfer_requires_global_drones() {
 #[test]
 fn cross_global_position_transfer_fails_without_global_drones() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier at global position 0 with ONLY local drones
     let segment_0 = build_global_supplier_segment(
@@ -2043,7 +2128,9 @@ fn cross_global_position_transfer_fails_without_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at global position 1 with ONLY local drones
     let segment_1 = build_global_demander_segment(
@@ -2057,11 +2144,13 @@ fn cross_global_position_transfer_fails_without_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // No transfer should occur (local drones can't cross global positions)
@@ -2090,10 +2179,11 @@ fn cross_global_position_transfer_fails_without_global_drones() {
 #[test]
 fn same_global_position_prefers_local_over_global() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier at global position 0 with both drone types
     let segment_0 = build_global_supplier_segment(
@@ -2108,7 +2198,9 @@ fn same_global_position_prefers_local_over_global() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at SAME global position with both drone types
     let segment_1 = build_global_demander_segment(
@@ -2122,13 +2214,15 @@ fn same_global_position_prefers_local_over_global() {
         },
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation long enough for a round-trip PULL delivery
     // (demander has drones → PULL fires; cargo lands at
     // `return_tick` = round-trip + scheduling overhead).
     for _ in 0..120 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Items should have been transferred
@@ -2168,6 +2262,7 @@ fn same_global_position_prefers_local_over_global() {
 #[test]
 fn no_global_fallback_for_local_trips() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create a low-power network
     let power_node_0 = {
@@ -2187,7 +2282,7 @@ fn no_global_fallback_for_local_trips() {
         .attach_passive_generator(_gen, power_node_0)
         .expect("power node should exist"); // very low power
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with both drone types
     // Local: energy_per_distance = 10, distance 100 = 2000 energy round trip (too expensive)
@@ -2223,7 +2318,9 @@ fn no_global_fallback_for_local_trips() {
         mutation.station_slot_add_items(supplier_local, StationSlotId(0), 50);
         mutation.commit_default().unwrap();
     }
-    let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let _seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at distance 100 with same config
     let mut segment_1 = Segment::with_id(
@@ -2251,11 +2348,13 @@ fn no_global_fallback_for_local_trips() {
         power_network_id: Some(power_net_1.local),
     });
     mutation.commit_default().unwrap();
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..150 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // No transfer: local is too expensive, and local trips don't fall back to global
@@ -2275,11 +2374,12 @@ fn no_global_fallback_for_local_trips() {
 #[test]
 fn mixed_fleet_cross_and_same_global_position() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
     let (_power_node_2, power_net_2) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier at global position 0 with both drone types
     // Use 100 items so both demanders can receive some (they compete for the same supplier)
@@ -2295,7 +2395,9 @@ fn mixed_fleet_cross_and_same_global_position() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at SAME global position (should use local)
     let segment_1 = build_global_demander_segment(
@@ -2309,7 +2411,9 @@ fn mixed_fleet_cross_and_same_global_position() {
         },
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Segment 2: Demander at DIFFERENT global position (must use global)
     let segment_2 = build_global_demander_segment(
@@ -2323,11 +2427,13 @@ fn mixed_fleet_cross_and_same_global_position() {
         },
         DroneNetworkId(0),
     );
-    let seg_2_id = universe.add_segment(world, segment_2).unwrap();
+    let seg_2_id = spatial
+        .add_segment(&mut universe, world, segment_2)
+        .unwrap();
 
     // Run simulation
     for _ in 0..150 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Get final item counts
@@ -2377,10 +2483,11 @@ fn mixed_fleet_cross_and_same_global_position() {
 fn global_fixed_travel_time() {
     fn first_delivery_tick(far_position: GlobalPosition) -> Option<u32> {
         let mut universe = Universe::new();
+        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
         let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-        let _drone_network = universe.add_drone_network();
+        let _drone_network = spatial.add_drone_network();
 
         let segment_0 = build_global_supplier_segment(
             SegmentId::new(0, 0),
@@ -2394,7 +2501,9 @@ fn global_fixed_travel_time() {
             },
             DroneNetworkId(0),
         );
-        let _seg_0_id = universe.add_segment(world, segment_0).unwrap();
+        let _seg_0_id = spatial
+            .add_segment(&mut universe, world, segment_0)
+            .unwrap();
 
         let segment_1 = build_global_demander_segment(
             SegmentId::new(1, 0),
@@ -2407,11 +2516,13 @@ fn global_fixed_travel_time() {
             },
             DroneNetworkId(0),
         );
-        let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+        let seg_1_id = spatial
+            .add_segment(&mut universe, world, segment_1)
+            .unwrap();
 
         let mut prev = 0u16;
         for tick in 0..120 {
-            universe.run();
+            spatial.tick(&mut universe);
             let now = get_station_slot_items(&universe, seg_1_id, 0, 0);
             if now > prev {
                 return Some(tick);
@@ -2466,10 +2577,11 @@ fn global_fixed_travel_time() {
 #[test]
 fn global_drone_returns_to_global_pool() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Supplier with ONLY global drones
     let segment_0 = build_global_supplier_segment(
@@ -2484,7 +2596,9 @@ fn global_drone_returns_to_global_pool() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at different global position
     let segment_1 = build_global_demander_segment(
@@ -2498,7 +2612,9 @@ fn global_drone_returns_to_global_pool() {
         },
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Check initial state
     {
@@ -2522,7 +2638,7 @@ fn global_drone_returns_to_global_pool() {
     // static is 30 ticks one-way) plus scheduling overhead. 120
     // ticks comfortably covers it.
     for _ in 0..120 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Items should have transferred
@@ -2650,10 +2766,11 @@ fn build_no_drone_demander_segment(
 #[test]
 fn cross_global_position_push_with_global_drones() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Push-enabled supplier at global position 0 with global drones
     let segment_0 = build_global_push_supplier_segment(
@@ -2668,7 +2785,9 @@ fn cross_global_position_push_with_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at global position 1 with NO drones (must use PUSH)
     let segment_1 = build_no_drone_demander_segment(
@@ -2678,11 +2797,13 @@ fn cross_global_position_push_with_global_drones() {
         GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(50, 0)), // global position 1 (different!)
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation - cross-global-position PUSH needs time for cache propagation
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Demander should have received items via cross-global-position PUSH
@@ -2706,10 +2827,11 @@ fn cross_global_position_push_with_global_drones() {
 #[test]
 fn cross_global_position_push_fails_without_global_drones() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
-    let _drone_network = universe.add_drone_network();
+    let _drone_network = spatial.add_drone_network();
 
     // Segment 0: Push-enabled supplier with ONLY local drones (no global)
     let segment_0 = build_global_push_supplier_segment(
@@ -2724,7 +2846,9 @@ fn cross_global_position_push_fails_without_global_drones() {
         },
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: Demander at global position 1 with NO drones
     let segment_1 = build_no_drone_demander_segment(
@@ -2734,11 +2858,13 @@ fn cross_global_position_push_fails_without_global_drones() {
         GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(50, 0)), // global position 1 (different!)
         DroneNetworkId(0),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run simulation
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // No transfer should occur (local drones can't cross global positions)
@@ -2777,13 +2903,14 @@ fn cross_global_position_push_fails_without_global_drones() {
 #[test]
 fn segment_receives_parallel_inputs_from_two_drone_networks() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
     let (_power_node_2, power_net_2) = create_segment_power_network(&mut universe, world);
 
-    let _drone_net_0 = universe.add_drone_network();
-    let _drone_net_1 = universe.add_drone_network();
+    let _drone_net_0 = spatial.add_drone_network();
+    let _drone_net_1 = spatial.add_drone_network();
 
     const SLOT_CAPACITY: u16 = 100;
     const INITIAL_ITEMS: u16 = 30;
@@ -2798,7 +2925,9 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         2,
         DroneNetworkId(0),
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Segment 1: supply ITEM_B via network 1
     let segment_1 = build_push_supplier_segment(
@@ -2810,7 +2939,9 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         2,
         DroneNetworkId(1),
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Segment 2: one demand station per network (the segment under test).
     // Station 0 demands ITEM_A on network 0.
@@ -2855,12 +2986,12 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         });
         mutation.commit_default().unwrap();
     }
-    let seg_2_id = universe.add_segment(world, seg_2).unwrap();
+    let seg_2_id = spatial.add_segment(&mut universe, world, seg_2).unwrap();
 
     // Run for enough ticks for both networks to dispatch and complete deliveries.
     // Verify the reservation invariant every tick for both slots.
     for tick in 0..150 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let seg_2_ref = universe.segment(seg_2_id).unwrap();
         let guard = seg_2_ref.lock().unwrap();

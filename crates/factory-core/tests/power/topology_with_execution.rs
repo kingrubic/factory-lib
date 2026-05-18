@@ -11,6 +11,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, FactoryRef, ItemType, PoweredEntityId, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -25,6 +26,7 @@ const ITEM_B: ItemType = 2;
 #[test]
 fn split_drops_satisfaction_for_factories_losing_generator() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -65,10 +67,10 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until both factories are producing (5-tick cycle + belt transit ≈ 8 ticks)
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_a_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -93,7 +95,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     assert_ne!(net_a, net_b);
 
     // Run one tick so satisfaction recalculates
-    run_checked(&mut universe, segment_id, 1);
+    run_checked(&mut universe, &mut spatial, segment_id, 1);
 
     let sat_a = universe
         .world(net_a.world)
@@ -110,7 +112,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
     assert_eq!(sat_b, 0, "Node B side should have 0% (no generator)");
 
     // Run more ticks — factory A should keep producing, factory B should stall
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
 
     let items_a_after = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -135,6 +137,7 @@ fn split_drops_satisfaction_for_factories_losing_generator() {
 #[test]
 fn split_transfers_online_consumption_correctly() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -173,10 +176,10 @@ fn split_transfers_online_consumption_correctly() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until both factories are online (mid-cycle)
-    run_checked(&mut universe, segment_id, 10);
+    run_checked(&mut universe, &mut spatial, segment_id, 10);
 
     // Verify both factories are online
     {
@@ -215,7 +218,7 @@ fn split_transfers_online_consumption_correctly() {
     );
 
     // Run one tick for satisfaction recalc
-    run_checked(&mut universe, segment_id, 1);
+    run_checked(&mut universe, &mut spatial, segment_id, 1);
 
     // Network A: 300W gen, 100W consumption → 100%
     let net_a = universe.network_for_node(node_a).unwrap();
@@ -245,6 +248,7 @@ fn split_transfers_online_consumption_correctly() {
 #[test]
 fn split_mid_cycle_factory_stalls_without_power() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -280,10 +284,10 @@ fn split_mid_cycle_factory_stalls_without_power() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until factory starts its cycle
-    run_checked(&mut universe, segment_id, 5);
+    run_checked(&mut universe, &mut spatial, segment_id, 5);
 
     // Verify factory is mid-cycle
     {
@@ -303,7 +307,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
         .unwrap();
 
     // Run 200 more ticks — factory should never complete
-    run_checked(&mut universe, segment_id, 200);
+    run_checked(&mut universe, &mut spatial, segment_id, 200);
 
     let items = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -316,6 +320,7 @@ fn split_mid_cycle_factory_stalls_without_power() {
 #[test]
 fn split_without_actual_split_no_effect_on_running_factories() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -366,10 +371,10 @@ fn split_without_actual_split_no_effect_on_running_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until factory is producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -392,7 +397,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
     assert_eq!(sat, POWER_SCALE, "Satisfaction should remain 100%");
 
     // Run more ticks — factory should keep producing at the same rate
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_after = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -415,6 +420,7 @@ fn split_without_actual_split_no_effect_on_running_factories() {
 #[test]
 fn merge_improves_satisfaction_for_underpowered_factory() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -454,12 +460,12 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run 10 ticks — factory starts at 50% satisfaction
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..10 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -478,7 +484,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
         .unwrap();
 
     // Run one tick for satisfaction recalc
-    universe.run();
+    spatial.tick(&mut universe);
     checker.verify_world(&universe);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
@@ -491,7 +497,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
     // Count ticks to first production
     let mut ticks_run = 11;
     for _ in 0..150 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
         ticks_run += 1;
 
@@ -524,6 +530,7 @@ fn merge_improves_satisfaction_for_underpowered_factory() {
 #[test]
 fn merge_dilutes_satisfaction_for_well_powered_factory() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -558,10 +565,10 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run — factory A produces, factory B is stalled
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_a_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -581,7 +588,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
         .unwrap();
 
     // Run more ticks
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
     let sat = universe
@@ -617,6 +624,7 @@ fn merge_dilutes_satisfaction_for_well_powered_factory() {
 #[test]
 fn merge_transfers_online_consumption_from_absorbed_network() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -659,10 +667,10 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until both are producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_a_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -682,7 +690,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
         .unwrap();
 
     // Run one tick
-    run_checked(&mut universe, segment_id, 1);
+    run_checked(&mut universe, &mut spatial, segment_id, 1);
 
     let merged_net = universe.network_for_node(node_a).unwrap();
     let sat = universe
@@ -692,7 +700,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
     assert_eq!(sat, POWER_SCALE, "Merged network should remain at 100%");
 
     // Run more ticks — both should keep producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_a_after = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -722,6 +730,7 @@ fn merge_transfers_online_consumption_from_absorbed_network() {
 #[test]
 fn remove_node_detaches_mid_cycle_factory() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -745,10 +754,10 @@ fn remove_node_detaches_mid_cycle_factory() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until factory is producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -765,7 +774,7 @@ fn remove_node_detaches_mid_cycle_factory() {
     // Run more ticks — the factory has stale network config but the network
     // now has 0 production (generator was removed with the node), so the
     // factory stalls. The universe doesn't panic.
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
 
     let items_after = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -787,6 +796,7 @@ fn remove_node_detaches_mid_cycle_factory() {
 #[test]
 fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -836,10 +846,10 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until both are producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_a_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -861,7 +871,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
     assert!(result.disconnection.did_split());
 
     // Run more ticks
-    run_checked(&mut universe, segment_id, 50);
+    run_checked(&mut universe, &mut spatial, segment_id, 50);
 
     let net_a_after = universe.network_for_node(node_a).unwrap();
     let net_c_after = universe.network_for_node(node_c).unwrap();
@@ -911,6 +921,7 @@ fn disconnect_middle_splits_and_factories_continue_with_local_generators() {
 #[test]
 fn remove_node_surviving_network_inherits_generator() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -946,10 +957,10 @@ fn remove_node_surviving_network_inherits_generator() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until factory is producing
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     let items_before = universe
         .storage_item_count(StorageRef::new(segment_id, StorageId::new(0)))
@@ -967,7 +978,7 @@ fn remove_node_surviving_network_inherits_generator() {
     assert_ne!(net_b, network, "Node B should be on a new network ID");
 
     // Run more ticks
-    run_checked(&mut universe, segment_id, 30);
+    run_checked(&mut universe, &mut spatial, segment_id, 30);
 
     // The surviving network keeps the generator → full satisfaction
     let sat_b = universe
@@ -994,6 +1005,7 @@ fn remove_node_surviving_network_inherits_generator() {
 #[test]
 fn split_affects_factories_across_segments() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1036,11 +1048,11 @@ fn split_affects_factories_across_segments() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg1_id = universe.add_segment(world, segment1).unwrap();
-    let seg2_id = universe.add_segment(world, segment2).unwrap();
+    let seg1_id = spatial.add_segment(&mut universe, world, segment1).unwrap();
+    let seg2_id = spatial.add_segment(&mut universe, world, segment2).unwrap();
 
     // Run until both are producing
-    run_checked_multi(&mut universe, &[seg1_id, seg2_id], 30);
+    run_checked_multi(&mut universe, &mut spatial, &[seg1_id, seg2_id], 30);
 
     let items_s1_before = universe
         .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0)))
@@ -1059,7 +1071,7 @@ fn split_affects_factories_across_segments() {
         .unwrap();
 
     // Run more ticks
-    run_checked_multi(&mut universe, &[seg1_id, seg2_id], 50);
+    run_checked_multi(&mut universe, &mut spatial, &[seg1_id, seg2_id], 50);
 
     let items_s1_after = universe
         .storage_item_count(StorageRef::new(seg1_id, StorageId::new(0)))
@@ -1104,6 +1116,7 @@ const CONSUMER_CYCLE: u16 = 5;
 #[test]
 fn fuel_generator_merge_provides_power_to_consumer() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1142,13 +1155,13 @@ fn fuel_generator_merge_provides_power_to_consumer() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run 20 ticks — generator starts consuming fuel on its isolated network,
     // consumer has 0% satisfaction (no generators on its network)
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..20 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1178,7 +1191,7 @@ fn fuel_generator_merge_provides_power_to_consumer() {
 
     // Run 50 more ticks — consumer should now have power and produce items
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1213,6 +1226,7 @@ fn fuel_generator_merge_provides_power_to_consumer() {
 #[test]
 fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1248,12 +1262,12 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run a few ticks to let generator start
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..10 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1268,7 +1282,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
     // 3 fuel items × 5 tick cycle = 15 ticks of generator operation.
     // Plus belt transit time. Run 200 ticks to be safe.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1289,7 +1303,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
         .unwrap();
 
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1319,6 +1333,7 @@ fn fuel_generator_merge_power_stops_when_fuel_depleted() {
 #[test]
 fn detach_running_fuel_generator_reports_capacity_offline() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1345,12 +1360,12 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until generator is mid-cycle and satisfaction is 100%
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1373,7 +1388,7 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
 
     // Run a few ticks for satisfaction to recalculate
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1389,7 +1404,7 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
 
     // Run more ticks to confirm stability (no panics from underflow)
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 }
@@ -1404,6 +1419,7 @@ fn detach_running_fuel_generator_reports_capacity_offline() {
 #[test]
 fn disconnect_splits_network_with_running_fuel_generator() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1439,12 +1455,12 @@ fn disconnect_splits_network_with_running_fuel_generator() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run until generator is mid-cycle and consumer is producing
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..30 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1467,7 +1483,7 @@ fn disconnect_splits_network_with_running_fuel_generator() {
 
     // Run a few ticks for satisfaction to recalculate
     for _ in 0..5 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1496,7 +1512,7 @@ fn disconnect_splits_network_with_running_fuel_generator() {
 
     // Run more ticks to confirm stability
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 }

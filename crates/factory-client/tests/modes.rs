@@ -3741,8 +3741,8 @@ fn manual_phases_match_convenience_tick() {
     }
 
     assert_eq!(
-        host_a.universe().state_hash(),
-        host_b.universe().state_hash(),
+        host_a.spatial().state_hash(host_a.universe()),
+        host_b.spatial().state_hash(host_b.universe()),
         "explicit tick_sim + sync_render_caches must produce identical universe state to tick()"
     );
     assert_eq!(

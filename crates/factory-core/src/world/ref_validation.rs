@@ -92,9 +92,13 @@ where
 // Currently only invoked by tests — the only `validate_*_ref`s that lean on
 // this helper (power_network / drone_network) don't have wire consumers
 // yet. The gate comes off when one does.
-#[cfg_attr(not(test), allow(dead_code))]
+// factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
+// `factory_spatial::SpatialSim::validate_drone_network_ref` (it owns
+// the moved `drone_networks` / `drone_network_generations`) calls this
+// cross-crate. Pure visibility promotion, zero behavior (diff-gate
+// audited). Re-exported from `factory_core::world` (see `world::mod`).
 #[inline]
-pub(super) fn check_dense_map_generation<K, V, R>(
+pub fn check_dense_map_generation<K, V, R>(
     map: &DenseMap<K, V>,
     generations: &[u16],
     r: R,

@@ -53,7 +53,7 @@ use std::time::Instant;
 use tracing_chrome::{ChromeLayerBuilder, TraceStyle};
 use tracing_subscriber::prelude::*;
 
-use factory_core::drone::{StationConfig, StationSlotConfig, TransportCostConfig};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{SlotLimitConfig, Stack, StackSizeConfig};
 use factory_core::utils::builders::{
     EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind, SegmentBuilder,
@@ -63,6 +63,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
+use factory_spatial::{SpatialSim, TransportCostConfig};
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNetworkRef, PowerNodeRef, SegmentId,
@@ -514,6 +515,7 @@ fn main() {
 
     // Build universe
     let mut universe = Universe::new_with_threads(config.thread_count);
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Stack size scales with N so each belt carries enough items per tick to match
@@ -525,7 +527,7 @@ fn main() {
     // Fast drone transport: 1-tick one-way, no distance scaling.
     // This decouples benchmark throughput from station spacing so efficiency
     // reflects belt/router performance rather than drone travel latency.
-    let drone_cost_id = universe.add_transport_cost_config(TransportCostConfig {
+    let drone_cost_id = spatial.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 0,
         local_energy_per_distance: 0,
         local_static_ticks: 1,
@@ -536,7 +538,7 @@ fn main() {
         global_distance_per_tick: 0,
         max_drone_capacity: 0,
     });
-    let drone_net = universe.add_drone_network_with_config(drone_cost_id);
+    let drone_net = spatial.add_drone_network_with_config(drone_cost_id);
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Power networks (one per segment)
@@ -568,36 +570,52 @@ fn main() {
 
     // Segment 0: N source factories → ITEM_1 (×1 per cycle)
     let seg0_layout = build_source_segment(n, power_nodes[0], cfg, &universe);
-    let seg0_id = universe.add_segment(world, seg0_layout.segment).unwrap();
+    let seg0_id = spatial
+        .add_segment(&mut universe, world, seg0_layout.segment)
+        .unwrap();
 
     // Segments 1-7: linear pass-through chain (each 1:1 processor)
     let seg1_layout =
         build_single_row_segment(n, ITEM_1, 1, ITEM_2, 1, power_nodes[1], cfg, &universe);
-    let seg1_id = universe.add_segment(world, seg1_layout.segment).unwrap();
+    let seg1_id = spatial
+        .add_segment(&mut universe, world, seg1_layout.segment)
+        .unwrap();
 
     let seg2_layout =
         build_single_row_segment(n, ITEM_2, 1, ITEM_3, 1, power_nodes[2], cfg, &universe);
-    let seg2_id = universe.add_segment(world, seg2_layout.segment).unwrap();
+    let seg2_id = spatial
+        .add_segment(&mut universe, world, seg2_layout.segment)
+        .unwrap();
 
     let seg3_layout =
         build_single_row_segment(n, ITEM_3, 1, ITEM_4, 1, power_nodes[3], cfg, &universe);
-    let seg3_id = universe.add_segment(world, seg3_layout.segment).unwrap();
+    let seg3_id = spatial
+        .add_segment(&mut universe, world, seg3_layout.segment)
+        .unwrap();
 
     let seg4_layout =
         build_single_row_segment(n, ITEM_4, 1, ITEM_5, 1, power_nodes[4], cfg, &universe);
-    let seg4_id = universe.add_segment(world, seg4_layout.segment).unwrap();
+    let seg4_id = spatial
+        .add_segment(&mut universe, world, seg4_layout.segment)
+        .unwrap();
 
     let seg5_layout =
         build_single_row_segment(n, ITEM_5, 1, ITEM_6, 1, power_nodes[5], cfg, &universe);
-    let seg5_id = universe.add_segment(world, seg5_layout.segment).unwrap();
+    let seg5_id = spatial
+        .add_segment(&mut universe, world, seg5_layout.segment)
+        .unwrap();
 
     let seg6_layout =
         build_single_row_segment(n, ITEM_6, 1, ITEM_7, 1, power_nodes[6], cfg, &universe);
-    let seg6_id = universe.add_segment(world, seg6_layout.segment).unwrap();
+    let seg6_id = spatial
+        .add_segment(&mut universe, world, seg6_layout.segment)
+        .unwrap();
 
     let seg7_layout =
         build_single_row_segment(n, ITEM_7, 1, FINAL_ITEM, 1, power_nodes[7], cfg, &universe);
-    let seg7_id = universe.add_segment(world, seg7_layout.segment).unwrap();
+    let seg7_id = spatial
+        .add_segment(&mut universe, world, seg7_layout.segment)
+        .unwrap();
 
     eprintln!("All 8 segments built and added to universe.");
 
@@ -797,7 +815,7 @@ fn main() {
     let start = Instant::now();
 
     for _ in 0..config.num_ticks {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let elapsed = start.elapsed();

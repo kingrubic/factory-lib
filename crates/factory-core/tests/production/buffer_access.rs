@@ -12,6 +12,7 @@ use factory_core::production::FactoryBufferPort;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
+use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, FactoryRef, ItemType};
 
 const ITEM_A: ItemType = 1;
@@ -69,8 +70,9 @@ fn factory_buffer_pull_via_queue(
 /// Helper: creates a universe with a processor factory (ITEM_A → ITEM_B)
 /// and returns (universe, segment_id, factory_ref).
 /// Uses a buffer capacity of 100 (via SlotLimitConfig).
-fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
+fn setup_processor() -> (Universe, SpatialSim, factory_types::SegmentId, FactoryRef) {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(100));
     let segment = SegmentBuilder::new()
@@ -79,9 +81,9 @@ fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
                 .with_slot_limit_config(cfg),
         )
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
-    (universe, segment_id, factory_ref)
+    (universe, spatial, segment_id, factory_ref)
 }
 
 // =========================================================================
@@ -90,7 +92,7 @@ fn setup_processor() -> (Universe, factory_types::SegmentId, FactoryRef) {
 
 #[test]
 fn push_to_input_buffer_accepted() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     let leftover = factory_buffer_push_via_queue(
         &mut universe,
@@ -109,7 +111,7 @@ fn push_to_input_buffer_accepted() {
 
 #[test]
 fn push_wrong_type_rejected_by_filter() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     // Push ITEM_B into a buffer filtered for ITEM_A
     let leftover = factory_buffer_push_via_queue(
@@ -128,7 +130,7 @@ fn push_wrong_type_rejected_by_filter() {
 
 #[test]
 fn push_respects_capacity() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
     let info = universe.factory_buffer_info(factory_ref).unwrap();
     let capacity = info.inputs[0].capacity;
 
@@ -148,7 +150,7 @@ fn push_respects_capacity() {
 
 #[test]
 fn push_to_output_buffer_accepted() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     let leftover = factory_buffer_push_via_queue(
         &mut universe,
@@ -169,7 +171,7 @@ fn push_to_output_buffer_accepted() {
 
 #[test]
 fn pull_from_empty_buffer_returns_none() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     let result =
         factory_buffer_pull_via_queue(&mut universe, factory_ref, FactoryBufferPort::Input(0), 5)
@@ -179,7 +181,7 @@ fn pull_from_empty_buffer_returns_none() {
 
 #[test]
 fn pull_from_buffer_with_items() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     // Push items first
     factory_buffer_push_via_queue(
@@ -205,7 +207,7 @@ fn pull_from_buffer_with_items() {
 
 #[test]
 fn pull_more_than_available() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     factory_buffer_push_via_queue(
         &mut universe,
@@ -234,7 +236,7 @@ fn pull_more_than_available() {
 
 #[test]
 fn push_wakes_factory_to_start_cycle() {
-    let (mut universe, segment_id, factory_ref) = setup_processor();
+    let (mut universe, mut spatial, segment_id, factory_ref) = setup_processor();
 
     // Push enough items to satisfy the recipe (needs 2 of ITEM_A)
     factory_buffer_push_via_queue(
@@ -246,7 +248,12 @@ fn push_wakes_factory_to_start_cycle() {
     .unwrap();
 
     // Run enough ticks for the factory to complete a cycle
-    run_checked(&mut universe, segment_id, u32::from(CYCLE_TICKS) + 2);
+    run_checked(
+        &mut universe,
+        &mut spatial,
+        segment_id,
+        u32::from(CYCLE_TICKS) + 2,
+    );
 
     // Output buffer should have produced items
     let info = universe.factory_buffer_info(factory_ref).unwrap();
@@ -258,7 +265,7 @@ fn push_wakes_factory_to_start_cycle() {
 
 #[test]
 fn pull_from_output_wakes_factory_to_resume() {
-    let (mut universe, segment_id, factory_ref) = setup_processor();
+    let (mut universe, mut spatial, segment_id, factory_ref) = setup_processor();
     let info = universe.factory_buffer_info(factory_ref).unwrap();
     let output_capacity = info.outputs[0].capacity;
 
@@ -274,6 +281,7 @@ fn pull_from_output_wakes_factory_to_resume() {
     // Run enough ticks to fill the output buffer completely
     run_checked(
         &mut universe,
+        &mut spatial,
         segment_id,
         (u32::from(CYCLE_TICKS) + 1) * output_capacity as u32,
     );
@@ -302,7 +310,12 @@ fn pull_from_output_wakes_factory_to_resume() {
     .unwrap();
 
     // Run more ticks — factory should resume producing
-    run_checked(&mut universe, segment_id, u32::from(CYCLE_TICKS) + 2);
+    run_checked(
+        &mut universe,
+        &mut spatial,
+        segment_id,
+        u32::from(CYCLE_TICKS) + 2,
+    );
 
     let info = universe.factory_buffer_info(factory_ref).unwrap();
     assert!(
@@ -321,7 +334,7 @@ fn push_with_wrong_factory_id_silently_skipped() {
     // `Err(EntityNotFound)` for an unknown factory id. The queued path
     // silently skips ops on missing factories — `op_results[i]` stays
     // `None`. Same intent ("wrong id never lands"), different surface.
-    let (mut universe, segment_id, _) = setup_processor();
+    let (mut universe, _spatial, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
     let result = factory_buffer_push_via_queue(
@@ -335,7 +348,7 @@ fn push_with_wrong_factory_id_silently_skipped() {
 
 #[test]
 fn pull_with_wrong_factory_id_silently_skipped() {
-    let (mut universe, segment_id, _) = setup_processor();
+    let (mut universe, _spatial, segment_id, _) = setup_processor();
     let bogus_factory = FactoryRef::new(segment_id, FactoryId::new(99));
 
     let result =
@@ -345,7 +358,7 @@ fn pull_with_wrong_factory_id_silently_skipped() {
 
 #[test]
 fn push_out_of_range_port_silently_skipped() {
-    let (mut universe, _, factory_ref) = setup_processor();
+    let (mut universe, _spatial, _, factory_ref) = setup_processor();
 
     // Factory has 1 input buffer (index 0), so index 5 is out of range.
     // The queued path silently skips when `resolve_buffer_port` returns
@@ -368,7 +381,7 @@ fn push_out_of_range_port_silently_skipped() {
 
 #[test]
 fn remove_handfed_factory_returns_unconsumed_items() {
-    let (mut universe, segment_id, factory_ref) = setup_processor();
+    let (mut universe, _spatial, segment_id, factory_ref) = setup_processor();
 
     // Hand-feed 6 items into the input buffer (recipe needs 2 per cycle)
     let leftover = factory_buffer_push_via_queue(
@@ -399,7 +412,7 @@ fn remove_handfed_factory_returns_unconsumed_items() {
 
 #[test]
 fn remove_handfed_factory_mid_production_returns_remaining_items() {
-    let (mut universe, segment_id, factory_ref) = setup_processor();
+    let (mut universe, mut spatial, segment_id, factory_ref) = setup_processor();
 
     // Hand-feed 10 items (recipe consumes 2 per 5-tick cycle)
     let leftover = factory_buffer_push_via_queue(
@@ -412,7 +425,12 @@ fn remove_handfed_factory_mid_production_returns_remaining_items() {
     assert_eq!(leftover, 0);
 
     // Run enough ticks for at least one cycle to complete
-    run_checked(&mut universe, segment_id, u32::from(CYCLE_TICKS) + 2);
+    run_checked(
+        &mut universe,
+        &mut spatial,
+        segment_id,
+        u32::from(CYCLE_TICKS) + 2,
+    );
 
     // Snapshot the buffer state — some items were consumed, some produced
     let info = universe.factory_buffer_info(factory_ref).unwrap();

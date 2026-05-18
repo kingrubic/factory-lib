@@ -3,12 +3,12 @@
 //! Contains the `Universe` struct that coordinates segments, power networks,
 //! and drone logistics into a coherent simulation tick.
 
-use crate::drone::station::StationSlotOps;
-use crate::drone::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
-use crate::drone::{
-    AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, DroneNetwork, EffectKind,
-    EnqueuedEffect, SegmentSpatialState, StationDroneDir, StationInfo, StructuralEvent,
-};
+// factory-spatial Step 5c-ii (P-CRATE): the drone-network /
+// cancel-lane / scheduler-IPC / spatial-snapshot imports left with
+// their methods (relocated to `factory_spatial::SpatialSim`). Only the
+// generic two-lane seam vocab (`StructuralEvent`) + the core port
+// endpoint observable (`StationInfo`) STAY referenced here.
+use crate::drone::{StationInfo, StructuralEvent};
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
@@ -20,201 +20,26 @@ use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
-use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial_types::{GlobalPosition, WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
-    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FlightId, FluidEntityId, FluidNodeRef,
-    ItemType, PassiveConsumerId, PassiveGeneratorId, PortId, PowerConsumerRef, PowerNetworkId,
-    PowerNetworkRef, PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId,
-    RouterRef, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageRef,
-    Ticks, TransportCostConfigId, TransportMode, WorldId,
+    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
+    PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, PowerNetworkRef,
+    PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
+    SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportMode, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 use tracing::info_span;
 
-use super::drone_coord::NetworkOutputs;
 use super::segment::Segment;
 
-// CollectedPending and NetworkOutputs structs are in drone_coord.rs
-
-/// The `EffectKind::Return` [`CoreEffect`] from just the owner triple
-/// (`src` segment + station + transport mode). Single source of truth
-/// for the Return effect shape: [`core_effect_for`]'s `Return` arm
-/// delegates here, and [`Universe::cancel`]'s `Converted` re-queue
-/// (factory-spatial Step 5b) calls it from the self-contained
-/// [`CancelFlightRef`] — so the two are value-identical *by
-/// construction* (no hand-copied-literal drift risk). The legacy
-/// `core_effect_for(Return,&FlightInfo)` read exactly these three
-/// fields (`src.segment`, `src.local`, `transport_mode`; `dir = In`,
-/// `energy = 0`), so this is byte-identical.
-///
-/// [`Universe::cancel`]: Universe::cancel
-fn core_effect_for_return(
-    src_segment: SegmentId,
-    src_station: StationId,
-    transport_mode: TransportMode,
-) -> CoreEffect {
-    CoreEffect::StationDrone {
-        owner: CorePort {
-            segment: src_segment,
-            port: PortId {
-                station: src_station,
-                slot: StationSlotId(0),
-            },
-        },
-        dir: StationDroneDir::In,
-        mode: transport_mode,
-        energy: 0,
-    }
-}
-
-/// Resolves a flight's per-effect [`CoreEffect`] for one [`EffectKind`].
-///
-/// The endpoint derivation is byte-identical to the legacy
-/// `SegmentDroneState::process_drone_event` per-direction `match`
-/// arms — the `port`/`owner` segment equals the segment
-/// [`Universe::enqueue_flight_events`] routes the effect onto, so the
-/// defensive `!= segment` guard in
-/// `crate::drone::segment_spatial_state::apply_core_effect` never trips
-/// for a correctly-routed enqueue (exactly as before).
-fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
-    match kind {
-        EffectKind::Dispatch => CoreEffect::StationDrone {
-            owner: CorePort {
-                segment: flight.src.segment,
-                port: PortId {
-                    station: flight.src.local,
-                    slot: StationSlotId(0),
-                },
-            },
-            dir: StationDroneDir::Out,
-            mode: flight.transport_mode,
-            energy: flight.energy_cost,
-        },
-        EffectKind::Return => {
-            core_effect_for_return(flight.src.segment, flight.src.local, flight.transport_mode)
-        }
-        EffectKind::Pickup => {
-            let (segment, station, slot) = match flight.direction {
-                FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
-                FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
-            };
-            CoreEffect::PortWithdraw {
-                port: CorePort {
-                    segment,
-                    port: PortId { station, slot },
-                },
-                item: flight.item_type,
-                qty: flight.quantity,
-            }
-        }
-        EffectKind::Delivery => {
-            let (segment, station, slot) = match flight.direction {
-                FlightDirection::Push => (flight.dst.segment, flight.dst.local, flight.dst_slot),
-                FlightDirection::Pull => (flight.src.segment, flight.src.local, flight.src_slot),
-            };
-            CoreEffect::PortDeposit {
-                port: CorePort {
-                    segment,
-                    port: PortId { station, slot },
-                },
-                item: flight.item_type,
-                qty: flight.quantity,
-            }
-        }
-    }
-}
-
-/// Per-disposition cancel-lane effect kind-mask — byte-identical to the
-/// legacy `kinds_to_drop` in `apply_demand_expired`.
-fn cancel_sweep_kinds(disposition: FlightDisposition) -> &'static [EffectKind] {
-    match disposition {
-        FlightDisposition::OwnerKilledOutbound => &[
-            EffectKind::Dispatch,
-            EffectKind::Pickup,
-            EffectKind::Delivery,
-            EffectKind::Return,
-        ],
-        FlightDisposition::OwnerKilledReturning => &[EffectKind::Return],
-        FlightDisposition::Converted { .. } => {
-            &[EffectKind::Pickup, EffectKind::Delivery, EffectKind::Return]
-        }
-        FlightDisposition::AgedOut => &[],
-    }
-}
-
-// =============================================================================
-// Phase 1.6 — Universe::active_flights render registry
-// =============================================================================
-
-/// Universe-level render-only entry tracking one in-flight drone.
-///
-/// Populated locally on receipt of a [`FlightInfo`] broadcast (server
-/// or client) and updated as cancellations / conversions arrive
-/// through the [`DemandExpired`] apply path. Read by renderers via
-/// [`Universe::active_flights`] / [`Universe::flight`].
-///
-/// Auto-cleaned past `flight.return_tick + small_margin` by the
-/// universe's per-tick maintenance pass — once a flight has returned,
-/// the per-segment apply path has already mutated authoritative
-/// state, so the render entry has nothing left to advertise.
-///
-/// Not part of the determinism oracle: the parent
-/// [`Universe::active_flights`] field is omitted from
-/// `UniverseSnapshot::snapshot` so render-only state stays out of
-/// per-world `state_hash`. Re-populated organically as the next
-/// tick's [`FlightInfo`] broadcasts arrive after a resync.
-///
-/// Phase 2: rkyv derives so the universe-context resync payload can
-/// ship a projection of in-flight drones to a newly-connected client
-/// — see `UniverseContext::active_flights_projection` in
-/// `factory-protocol` and the per-world filter on
-/// `WorldSnapshotBundle::active_flights_touching_world`.
-#[derive(Debug, Clone, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub struct ActiveFlight {
-    /// Original [`FlightInfo`] broadcast that opened this entry.
-    /// Renderers read coordinates / item type / quantity from here;
-    /// `dispatch_tick` / `dst_arrival_tick` / `return_tick` drive
-    /// interpolation along the leg.
-    pub flight: FlightInfo,
-    /// Current lifecycle status. Mutates from [`FlightStatus::Active`]
-    /// when a [`DemandExpired`] applies.
-    pub status: FlightStatus,
-}
-
-/// Renderer-visible lifecycle of a flight in [`ActiveFlight`].
-///
-/// Mirrors the disposition matrix in
-/// [`factory_spatial_types::FlightDisposition`]:
-///
-/// * `Active` — flight in progress per the original `FlightInfo` ticks.
-/// * `ConvertedReturning { new_return_tick }` — owner→destination
-///   path was cut (dst removed mid-Outbound). Drone is returning home
-///   empty along the original outbound travel time.
-/// * `Cancelled` — owner removed mid-Outbound; drone never arrives
-///   home. Renderer typically fades out the trail.
-/// * `DeliveryComplete` — owner removed mid-Returning; cargo was
-///   already delivered. Renderer can collapse the trail at the
-///   destination.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, rkyv::Archive, rkyv::Serialize, rkyv::Deserialize)]
-pub enum FlightStatus {
-    /// Flight is proceeding per the original `FlightInfo` schedule.
-    Active,
-    /// Mid-Outbound conversion: drone returns home empty at the
-    /// adjusted tick.
-    ConvertedReturning {
-        /// Tick at which the converted drone arrives back at `src`.
-        /// Replaces the original `return_tick` for renderer
-        /// interpolation.
-        new_return_tick: Ticks,
-    },
-    /// Owner-killed mid-Outbound: cargo lost, drone never returns.
-    Cancelled,
-    /// Owner-killed mid-Returning: cargo already delivered.
-    DeliveryComplete,
-}
+// factory-spatial Step 5c-ii (P-CRATE): the cancel-lane effect
+// helpers (`core_effect_for`, `core_effect_for_return`,
+// `cancel_sweep_kinds`) + the render-only flight registry
+// (`ActiveFlight`, `FlightStatus`) relocated VERBATIM into
+// `factory_spatial::sim` with the `SpatialSim` driver (they
+// belong with the moved cancel-lane / `active_flights` state).
 
 /// Error for operations that address entities within segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -485,10 +310,12 @@ impl World {
     /// *and* from `Segment`'s rkyv derives is excluded from the hash. Universe-level state (drone
     /// networks, research, registries, `current_tick`) is intentionally
     /// not covered here; callers that need a universe-wide checksum
-    /// should use [`Universe::state_hash`].
+    /// should use `SpatialSim::state_hash` (factory-spatial Step
+    /// 5c-ii: the combined universe-wide checksum moved to the
+    /// `factory-spatial` driver).
     ///
     /// **Quiescence**: call between simulation phases — typically
-    /// immediately before or after [`Universe::run`]. `PowerNetwork`
+    /// immediately before or after `SpatialSim::tick`. `PowerNetwork`
     /// stores cumulative-power counters as `AtomicU64`; calling
     /// `state_hash` mid-phase reads those atomics under a relaxed load
     /// and may return nondeterministic values.
@@ -552,44 +379,20 @@ pub struct Universe {
     pub(super) next_segment: usize,
 
     // Drone logistics
-    /// Drone networks indexed by `DroneNetworkId`. **DenseMap with
-    /// freelist reuse** (post-#83 Part B). Allocation goes through
-    /// `DroneNetAlloc` which wraps `DenseMap::allocate` and bumps
-    /// `drone_network_generations[idx]` on reuse. No remove path exists
-    /// today; the scaffolding is here for symmetry with `power_networks`
-    /// and readiness for a future `remove_drone_network` API.
-    pub(super) drone_networks: DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>,
-    /// Per-slot generation sidecar for `DroneNetworkId`. See
-    /// `power_network_generations` for the access pattern.
-    pub(super) drone_network_generations: Vec<u16>,
-    /// Cached mapping of drone network ID → transport cost config ID.
-    /// Updated on network add and config change, avoiding per-tick mutex locks.
-    /// Kept in strict lockstep with `drone_networks`.
-    network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>,
-    /// Per-segment scheduler-facing spatial state
-    /// (`SegmentSpatialState` = `drone_queues` + `pending_requests`),
-    /// relocated off core `Segment` in factory-spatial Step 5a-i
-    /// (Blocker B, B1) so the serialized `Segment` is drone-free.
-    ///
-    /// **`BTreeMap`, not `DenseMap`**: `SegmentId` is a composite
-    /// `{index, generation}` and does **not** implement `DenseId`
-    /// (only `define_simple_id!` newtypes do), so `DenseMap<SegmentId,
-    /// _>` would not compile. This mirrors the existing per-segment-id
-    /// pattern `World.segments: BTreeMap<SegmentId, Arc<Mutex<Segment>>>`
-    /// exactly. The interior `Mutex` (no `Arc` — Universe-owned, never
-    /// shared into the parallel pool) preserves the `&self` IPC
-    /// signatures (`collect_pending_from_segments` etc.): every
-    /// `spatial_state` touch is **sequential** (pre-phase effect-drain,
-    /// post-phase demand-gen, the scheduler IPC, cancel /
-    /// `consume_structural`), so the lock is byte-neutral and
-    /// uncontended. Never serialized directly — `snapshot()` / the
-    /// per-world bundle extract it into a `Vec<(SegmentId,
-    /// SegmentSpatialState)>` in the same world-major /
-    /// ascending-`SegmentId`-within-world order as `segment_ids()` /
-    /// `all_segments_with_ids()`. `pub(super)` so the scheduler IPC in
-    /// the sibling `world::drone_coord` module reaches it (the
-    /// established `world`-module field convention).
-    pub(super) segment_spatial: BTreeMap<SegmentId, Mutex<SegmentSpatialState>>,
+    //
+    // factory-spatial Step 5c-ii (P-CRATE): the drone/spatial runtime
+    // fields — `drone_networks`, `drone_network_generations`,
+    // `network_config_ids`, `segment_spatial`,
+    // `transport_cost_registry`, `drone_apply_delay`,
+    // `pending_drone_demand_expirations`,
+    // `pending_demand_expired_applies`, `active_flights` — moved off
+    // `Universe` onto the external `factory_spatial::SpatialSim`
+    // driver. `factory-core` is now fully topology-agnostic; the
+    // generic two-lane seam vocab (`structural_log` below,
+    // `drone::effect::*`, `drone::segment_state::SegmentPortState`,
+    // `drone::station`, `drone::config`) STAYS. There is **no**
+    // `factory-core → factory-spatial` Cargo edge — `SpatialSim`
+    // *calls* core's `pub` phase seams; core never calls into spatial.
     pub(super) current_tick: Ticks,
 
     /// Global output stack size configuration.
@@ -608,14 +411,6 @@ pub struct Universe {
     /// can share the same config (same tier). Modifying a config in the
     /// registry is instantly visible to all storages using that ID.
     slot_limit_registry: SlotLimitConfigRegistry,
-
-    /// Registry of transport cost configurations for drone networks.
-    ///
-    /// Drone networks reference configs by `TransportCostConfigId`. Multiple
-    /// networks can share the same config. Modifying a config in the registry
-    /// is immediately visible to all networks using that ID on their next
-    /// scheduling cycle.
-    transport_cost_registry: TransportCostConfigRegistry,
 
     /// Accumulated research points across all segments and ticks.
     /// Merged from segment-local counters after each tick.
@@ -667,26 +462,6 @@ pub struct Universe {
     /// `state_hash()` determinism contract.
     pub(super) is_client_mirror: bool,
 
-    /// Single-tick buffer of mutation-driven `DemandExpired` entries
-    /// awaiting emission. Populated outside the scheduler — most
-    /// commonly by `apply_commit_side_effects` when a station
-    /// removal cleans up the network — and drained at the end of
-    /// [`Universe::run_phase2`] into `NetworkOutputs.demand_expirations`
-    /// so the existing per-tick channel ships them alongside the
-    /// scheduler's age-based expiries. The wire-emit phase then
-    /// filters per client and `sync_drone_queues` pushes them into
-    /// the demander's `incoming_demand_expirations` queue, releasing
-    /// the slot reservation symmetrically on server and client.
-    ///
-    /// **Never serialized.** Snapshots and wire `UniverseContext`
-    /// payloads do not carry this field; [`Universe::snapshot`] and
-    /// [`Universe::universe_context_snapshot`] panic if the buffer
-    /// is non-empty at capture time. Embedders driving mutation
-    /// apply directly (outside `factory-server`'s tick pipeline)
-    /// must call [`Universe::run`] after any apply that may have
-    /// emitted cleanup entries before capturing a snapshot.
-    pending_drone_demand_expirations: Vec<CancelOp>,
-
     /// Generic structural-event log (factory-spatial Step 5c-i-b, the
     /// deferred `StructuralEventLog` seam). Each `commit_segment_batch`
     /// hand-off (the single `apply_commit_side_effects` site) appends
@@ -703,69 +478,6 @@ pub struct Universe {
     /// two-lane seam vocab only (`StructuralEvent`/`DroneNetworkId`) —
     /// no spatial type, no moving state — so it STAYS `factory-core`.
     structural_log: Vec<(StructuralEvent, DroneNetworkId)>,
-
-    /// Phase 1.6 wire-propagation budget for drone-flight events,
-    /// in ticks. The scheduler stamps `dispatch_tick = T_decide +
-    /// drone_apply_delay` on every emitted [`FlightInfo`]; clients
-    /// schedule the per-segment events at that tick so the wire
-    /// payload has time to land before the per-segment pre-phase
-    /// drains it.
-    ///
-    /// Floor: 1. With 0 the event would target the same tick the
-    /// scheduler runs on, but the server's segment pre-phase
-    /// drained the queue earlier in that very tick — so the event
-    /// would be stranded. Server-side ingest enforces this floor on
-    /// every set; tests can opt for the minimum directly.
-    ///
-    /// Default: 1 — the right value for listen-host (shared
-    /// universe, no wire propagation). Multi-client dedicated
-    /// servers should set this to at least the worst-case one-way
-    /// network latency in ticks.
-    drone_apply_delay: Ticks,
-
-    /// Phase 1.6 — pending [`DemandExpired`] applies, keyed by the
-    /// `apply_at_tick` the server stamped them with. Drained at the
-    /// start of each tick's segment pre-phase, before any per-flight
-    /// drone events fire, so cancellations always sweep stale
-    /// queued events ahead of would-be-stale state mutations.
-    ///
-    /// Each entry's `demander_segment` field is the segment whose
-    /// `pending_request` reservation gets released (always carried
-    /// so the [`FlightDisposition::AgedOut`] case — which has no
-    /// flight — has a target without a flight-registry lookup).
-    ///
-    /// On the server, populated by `sync_drone_queues` for every
-    /// scheduler-emitted or mutation-driven cancellation. On the
-    /// client, populated by the wire-ingest path. Both sides apply
-    /// at the same `apply_at_tick` — this is the lockstep
-    /// determinism contract for cancellations.
-    pending_demand_expired_applies: BTreeMap<Ticks, Vec<CancelOp>>,
-
-    /// Phase 1.6 render-only registry of currently active flights.
-    ///
-    /// Populated on receipt of a [`FlightInfo`] (server-local emit
-    /// path AND client wire-ingest path use the same entry-points,
-    /// so the registry shape matches across roles), and mutated
-    /// through the [`DemandExpired`] apply path. Read by renderers
-    /// to draw drones in-flight; the per-segment apply queue is
-    /// authoritative for the simulation state itself.
-    ///
-    /// Keyed by `(network_id, flight_id)` because [`FlightId`] is
-    /// network-local in this codebase (see
-    /// [`crate::drone::flight::FlightArrays`]). The composite key
-    /// keeps server and client lookups symmetric.
-    ///
-    /// Universe itself isn't `Archive`-derived ([`UniverseSnapshot`]
-    /// is the rkyv container); this field is simply omitted from the
-    /// snapshot (and therefore from every per-world `state_hash`) to
-    /// keep render-only state out of the determinism oracle. The
-    /// on-the-wire source of truth is the [`FlightInfo`] /
-    /// [`DemandExpired`] stream itself, so post-resync mirrors
-    /// converge as the next tick's broadcasts repopulate the entries
-    /// that are still in flight.
-    ///
-    /// [`UniverseSnapshot`]: super::snapshot::UniverseSnapshot
-    active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>,
 }
 
 impl Universe {
@@ -810,24 +522,15 @@ impl Universe {
             worlds: DenseMap::new(),
             segment_to_world: BTreeMap::new(),
             next_segment: 0,
-            drone_networks: DenseMap::new(),
-            drone_network_generations: Vec::new(),
-            network_config_ids: DenseMap::new(),
-            segment_spatial: BTreeMap::new(),
             current_tick: 0,
             stack_size_config: StackSizeConfig::default(),
             slot_limit_registry: SlotLimitConfigRegistry::with_unlimited().0,
-            transport_cost_registry: TransportCostConfigRegistry::new(),
             research_accumulator: DenseMap::new(),
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
             is_client_mirror,
-            pending_drone_demand_expirations: Vec::new(),
             structural_log: Vec::new(),
-            active_flights: BTreeMap::new(),
-            drone_apply_delay: 1,
-            pending_demand_expired_applies: BTreeMap::new(),
         }
     }
 
@@ -843,7 +546,7 @@ impl Universe {
 
     /// Creates a new client-mirror universe with auto-detected parallelism.
     ///
-    /// Sets [`Self::is_client_mirror`], so [`Self::run`] does not advance
+    /// Sets [`Self::is_client_mirror`], so `SpatialSim::tick` does not advance
     /// drone-network scheduler state. Embedders calling this constructor
     /// are responsible for receiving authoritative per-tick drone outputs
     /// from a server-mode universe and applying them through the
@@ -972,9 +675,11 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
-            // Drop the scheduler-facing spatial entry in lockstep
-            // (factory-spatial Step 5a-i, Blocker B).
-            self.segment_spatial.remove(seg);
+            // The lockstep scheduler-facing `segment_spatial` drop
+            // moved to `factory_spatial::SpatialSim::remove_world_cache`
+            // (factory-spatial Step 5c-ii — the paired API drops it
+            // from `SpatialSim.segment_spatial` after this core call,
+            // using the `RemovedWorldCache.segments` this returns).
         }
         Some(RemovedWorldCache { world_id, segments })
     }
@@ -1044,16 +749,11 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        // Capture the construction-time `SegmentId` *before* `set_id`
-        // overwrites it. The legacy `Segment::with_id` ctor seeded the
-        // drone-queues request-ID counter with this construction id —
-        // NOT the final registered id; `set_id` does not re-seed
-        // (segment.rs) — so the relocated seed below (factory-spatial
-        // Step 5a-i, Blocker B) must use this same value to stay
-        // byte-identical. The request-ID counter feeds `pending_requests`
-        // / scheduler ordering, so a different seed would diverge
-        // `wake_traj`.
-        let construction_seg_id = segment.id();
+        // factory-spatial Step 5c-ii: the construction-time `SegmentId`
+        // capture (`segment.id()` pre-`set_id`) that seeded the
+        // drone-queues request-ID counter moved to the paired
+        // `factory_spatial::SpatialSim::{add_segment,insert_segment}`
+        // (it captures the same value before delegating here).
         // Ensure the segment's internal ID matches the map key
         segment.set_id(id);
 
@@ -1125,19 +825,16 @@ impl Universe {
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
 
-        // Create the segment's scheduler-facing spatial state, keyed by
-        // the final registered `id`, in lockstep with `w.segments` /
-        // `segment_to_world` (factory-spatial Step 5a-i, Blocker B).
-        // The drone-queues request-ID counter is seeded with the
-        // **construction-time** SegmentId so the seeded value is
-        // byte-identical to the legacy `Segment::with_id` ctor seed.
-        // `w`'s borrow ended after the inserts above (NLL); the
-        // power-attach loop below re-fetches it.
-        let mut spatial = SegmentSpatialState::new();
-        spatial
-            .drone_queues_mut()
-            .seed_request_id_counter(construction_seg_id);
-        self.segment_spatial.insert(id, Mutex::new(spatial));
+        // factory-spatial Step 5c-ii: the per-segment
+        // `SegmentSpatialState` create + the construction-time-id
+        // drone-queues request-ID counter seed relocated VERBATIM to
+        // the paired `factory_spatial::SpatialSim::{add_segment,
+        // insert_segment}` (which captures `segment.id()` — the
+        // construction-time id, identical to the value captured here
+        // pre-`set_id` — before delegating to this core insert). The
+        // serialized `Segment` is drone-free (5a-i Blocker B) and the
+        // runtime spatial state lives on `SpatialSim` (5c-ii). No
+        // `core → spatial` Cargo edge.
 
         // Register factories in power node graph (for later detach/query operations)
         // Use FactoryRef for O(1) segment lookup when syncing power network changes
@@ -1158,44 +855,19 @@ impl Universe {
         self.worlds.get(*world_id)?.segments.get(&id).cloned()
     }
 
-    /// Returns the per-segment scheduler-facing spatial state for
-    /// locking, or `None` if no segment with `id` is registered.
-    ///
-    /// Parallel to [`Self::segment`] (which exposes the segment's
-    /// `Arc<Mutex<Segment>>`): `SegmentSpatialState` relocated off
-    /// `Segment` into `Universe.segment_spatial` in factory-spatial
-    /// Step 5a-i (Blocker B), so callers that previously did
-    /// `universe.segment(id)?.lock()?.spatial_state()` now do
-    /// `universe.segment_spatial(id)?.lock()?`.
-    pub fn segment_spatial(&self, id: SegmentId) -> Option<&Mutex<SegmentSpatialState>> {
-        debug_assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
-            "Universe::segment_spatial(id) raw-accessor read mid-tick — \
-             mutation apply populated the drone-cleanup buffer / structural \
-             log but `run()` has not yet drained + consumed it; a lock here \
-             would observe pre-consume `pending_requests` for a removed \
-             station (factory-spatial Step 5c-i-b — see `Universe::snapshot`'s \
-             guard). Production reaches `segment_spatial` via direct field \
-             access inside `run()` strictly after the tick-start \
-             `consume_structural_log` drain; this `pub` accessor is \
-             inspection-only and must observe between-tick state — call \
-             `run()` first. `debug_assert` (not `assert`): unlike the \
-             serialized capture surfaces (`snapshot` / `spatial_snapshot` / \
-             `*_context` / `segment_spatial_touching_world`) this raw \
-             accessor never feeds `state_hash`/save/wire, so it is not a \
-             byte-identity surface — the check is a debug-time contract \
-             tripwire, not a release guard."
-        );
-        self.segment_spatial.get(&id)
-    }
-
     /// Returns the total number of segments across all worlds.
     pub fn segment_count(&self) -> usize {
         self.worlds.iter().map(|(_, w)| w.segments.len()).sum()
     }
 
-    /// Returns a reference to the segment arc (without cloning). Internal use.
-    pub(super) fn segment_arc(&self, id: SegmentId) -> Option<&Arc<Mutex<Segment>>> {
+    /// Returns a reference to the segment arc (without cloning).
+    ///
+    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): the relocated
+    /// `SpatialSim` cancel-lane / pre-drain / scheduler IPC reach
+    /// segments cross-crate through this accessor (clone-free, exact
+    /// verbatim bodies). Pure visibility promotion — zero behavior
+    /// change (the diff gate audits this).
+    pub fn segment_arc(&self, id: SegmentId) -> Option<&Arc<Mutex<Segment>>> {
         let world_id = self.segment_to_world.get(&id)?;
         self.worlds.get(*world_id)?.segments.get(&id)
     }
@@ -1764,31 +1436,11 @@ impl Universe {
         )
     }
 
-    /// Validates an external `DroneNetworkId` against the per-slot
-    /// generation sidecar in `Universe.drone_network_generations` (#83
-    /// Part B).
-    ///
-    /// See [`Self::validate_power_network_ref`] for the general shape. No
-    /// remove path exists for drone networks today, so the `Mismatch`
-    /// branch is unreachable via normal operation; tests exercise it by
-    /// claiming a non-zero generation on a freshly-allocated slot.
-    //
-    // Test-only consumer today — drone networks don't have wire ops yet.
-    #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) fn validate_drone_network_ref(
-        &self,
-        id: DroneNetworkId,
-        claimed_generation: u16,
-    ) -> Result<(), super::ref_validation::StaleRefError<DroneNetworkId>> {
-        use super::ref_validation::check_dense_map_generation;
-        check_dense_map_generation(
-            &self.drone_networks,
-            &self.drone_network_generations,
-            id,
-            id,
-            claimed_generation,
-        )
-    }
+    // factory-spatial Step 5c-ii: `validate_drone_network_ref` (it
+    // reads the moved `drone_networks` / `drone_network_generations`)
+    // relocated to `factory_spatial::SpatialSim::validate_drone_network_ref`.
+    // It calls the now-`pub` STAY-core seam
+    // `factory_core::world::check_dense_map_generation` cross-crate.
 
     /// Returns the slot limit config ID for a storage.
     pub fn storage_slot_limit_config_id(&self, storage: StorageRef) -> Option<SlotLimitConfigId> {
@@ -1808,803 +1460,43 @@ impl Universe {
     // Drone Logistics
     // -------------------------------------------------------------------------
 
-    /// Adds a drone network with the given transport cost config and returns its ID.
-    ///
-    /// Allocates via `DroneNetAlloc` (post-#83 Part B), which wraps
-    /// `DenseMap::allocate` and bumps `drone_network_generations` on slot
-    /// reuse. Keeps `network_config_ids` in strict lockstep.
-    pub fn add_drone_network_with_config(
-        &mut self,
-        transport_cost_config_id: TransportCostConfigId,
-    ) -> DroneNetworkId {
-        let mut alloc = crate::drone::network::DroneNetAlloc::new(
-            &mut self.drone_networks,
-            &mut self.drone_network_generations,
-        );
-        let network = DroneNetwork::new(DroneNetworkId(0), transport_cost_config_id);
-        let id = alloc.allocate(network);
-        self.network_config_ids.insert(id, transport_cost_config_id);
-        id
-    }
-
-    /// Adds a drone network with a default transport cost config.
-    ///
-    /// Registers a default `TransportCostConfig` in the registry and creates
-    /// a network referencing it. Convenient for tests and simple setups.
-    pub fn add_drone_network(&mut self) -> DroneNetworkId {
-        let config_id = self
-            .transport_cost_registry
-            .add(TransportCostConfig::default());
-        self.add_drone_network_with_config(config_id)
-    }
-
-    /// Returns the number of drone networks.
-    pub fn drone_network_count(&self) -> usize {
-        self.drone_networks.len()
-    }
-
-    /// Iterates `(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)` over every
-    /// drone network in `DroneNetworkId` order. Iteration order is stable
-    /// across thread counts (DenseMap is index-keyed) — required for
-    /// determinism when projecting in-flight cargo for client broadcast.
-    pub fn drone_networks_iter(
-        &self,
-    ) -> impl Iterator<Item = (DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> + '_ {
-        self.drone_networks.iter()
-    }
-
-    // =========================================================================
-    // Phase 1.6 — active_flights render registry
-    // =========================================================================
-
-    /// Iterates every currently active flight in deterministic
-    /// `(network_id, flight_id)` order.
-    ///
-    /// Render-only; the per-segment apply queue and the
-    /// authoritative `flight_arrays` on each network drive simulation
-    /// state. See [`ActiveFlight`] for what each entry carries and
-    /// [`FlightStatus`] for lifecycle states.
-    pub fn active_flights(&self) -> impl Iterator<Item = &ActiveFlight> + '_ {
-        self.active_flights.values()
-    }
-
-    /// Looks up a single flight by `(network_id, flight_id)`. Returns
-    /// `None` when the flight has been auto-cleaned (past `return_tick
-    /// + small_margin`) or never existed in this mirror's view.
-    pub fn flight(&self, network_id: DroneNetworkId, flight_id: FlightId) -> Option<&ActiveFlight> {
-        self.active_flights.get(&(network_id, flight_id))
-    }
-
-    /// Inserts (or replaces) an [`ActiveFlight`] entry. Phase 1.6B/C
-    /// ingest paths call this on `FlightInfo` receipt; tests may
-    /// also use it directly. Returns the previous entry, if any —
-    /// duplicate inserts are a server bug, but we leave detection to
-    /// the caller (this method is content-addressable, idempotent
-    /// for the same `FlightInfo`).
-    pub fn upsert_active_flight(&mut self, flight: FlightInfo) -> Option<ActiveFlight> {
-        self.active_flights.insert(
-            (flight.network_id, flight.flight_id),
-            ActiveFlight {
-                flight,
-                status: FlightStatus::Active,
-            },
-        )
-    }
-
-    /// Updates the lifecycle status of an existing entry. No-op (and
-    /// returns `false`) when the entry has already been cleaned up;
-    /// the cancellation apply path is idempotent so this is fine.
-    pub fn update_flight_status(
-        &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
-        status: FlightStatus,
-    ) -> bool {
-        if let Some(entry) = self.active_flights.get_mut(&(network_id, flight_id)) {
-            entry.status = status;
-            true
-        } else {
-            false
-        }
-    }
-
-    /// Removes the named flight from the registry. Used by the
-    /// auto-cleanup pass after `return_tick` and by the explicit
-    /// remove path in cancellation flows that no longer need to be
-    /// drawn.
-    pub fn remove_active_flight(
-        &mut self,
-        network_id: DroneNetworkId,
-        flight_id: FlightId,
-    ) -> Option<ActiveFlight> {
-        self.active_flights.remove(&(network_id, flight_id))
-    }
-
-    /// Drops every flight whose effective end-tick is at or before
-    /// `current_tick - margin`. Effective end is `return_tick` for
-    /// every status except [`FlightStatus::ConvertedReturning`],
-    /// which substitutes `new_return_tick`. Margin gives the
-    /// renderer a few ticks of grace for the trail to fade.
-    pub fn cleanup_completed_flights(&mut self, current_tick: Ticks, margin: Ticks) {
-        let cutoff = current_tick.saturating_sub(margin);
-        self.active_flights.retain(|_, entry| {
-            let end_tick = match entry.status {
-                FlightStatus::ConvertedReturning { new_return_tick } => new_return_tick,
-                _ => entry.flight.return_tick,
-            };
-            end_tick > cutoff
-        });
-    }
-
-    /// Populates per-segment apply queues with the per-flight events
-    /// derived from `flight`, and inserts the flight into
-    /// [`Self::active_flights`]. Owner segment (`src`) always
-    /// receives Dispatch + Return events; cargo Pickup / Delivery
-    /// routing and timing are mode-aware via [`FlightDirection`].
-    ///
-    /// Called from sync_drone_queues on the server and from
-    /// `apply_drone_outputs` on clients. Idempotent against
-    /// duplicate calls only by virtue of `upsert_active_flight`'s
-    /// replace semantics; queue insertions are NOT deduped, so
-    /// callers must invoke this exactly once per flight.
-    ///
-    /// **Event-tick contract.**
-    ///
-    /// * **Pickup** always fires on the supplier side at
-    ///   `dispatch_tick`. This is the supply commitment: the moment
-    ///   the network's scheduler picks this supplier for this
-    ///   demand, the slot decrements so subsequent capacity
-    ///   broadcasts (and the network's supplier cache) reflect the
-    ///   reduced inventory and the scheduler can't over-match
-    ///   against the same items. For PUSH the drone physically
-    ///   leaves the supplier loaded at this tick; for PULL the
-    ///   drone hasn't reached the supplier yet — `dispatch_tick`
-    ///   here functions as a reservation tick rather than a
-    ///   physical pickup tick.
-    ///
-    /// * **Delivery** fires on the demander side at the tick the
-    ///   drone *physically arrives at the demander with cargo*:
-    ///   * `Push`: drone-with-cargo arrives at `dst` at
-    ///     `dst_arrival_tick`.
-    ///   * `Pull`: drone-with-cargo arrives home at `src` at
-    ///     `return_tick`. (For PULL, the drone reached the supplier
-    ///     at `dst_arrival_tick` — that's when Pickup logically
-    ///     materialised — and only then turns around for the
-    ///     return leg.)
-    ///
-    /// The split fixes a long-standing PULL-direction bug where
-    /// the demander appeared to receive cargo at one-way travel
-    /// time even though the drone was still flying back. Renderers
-    /// can now interpolate the drone's position correctly through
-    /// the full round trip on PULL flights.
-    pub fn enqueue_flight_events(&mut self, flight: &FlightInfo) {
-        // Direction selects which endpoint is supplier vs demander.
-        // Pickup tick is always `dispatch_tick` (supply commitment).
-        // Delivery tick is direction-dependent — see method docs.
-        let (supplier_seg, demander_seg, delivery_tick) = match flight.direction {
-            FlightDirection::Push => (
-                flight.src.segment,
-                flight.dst.segment,
-                flight.dst_arrival_tick,
-            ),
-            FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
-        };
-
-        // Pre-aggregate per-segment events so each distinct segment
-        // takes its `Mutex<Segment>` exactly once. Order within a
-        // segment is preserved by the insertion order below. Common
-        // intra-segment flights (src == dst, or supplier == owner)
-        // collapse into a single lock acquisition.
-        let mut per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> = BTreeMap::new();
-        per_segment.entry(flight.src.segment).or_default().extend([
-            (flight.dispatch_tick, EffectKind::Dispatch),
-            (flight.return_tick, EffectKind::Return),
-        ]);
-        per_segment
-            .entry(supplier_seg)
-            .or_default()
-            .push((flight.dispatch_tick, EffectKind::Pickup));
-        per_segment
-            .entry(demander_seg)
-            .or_default()
-            .push((delivery_tick, EffectKind::Delivery));
-
-        for (seg_id, events) in per_segment {
-            if let Some(seg_arc) = self.segment_arc(seg_id) {
-                let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                let port_state = seg.port_state_mut();
-                for (tick, kind) in events {
-                    port_state.enqueue_effect(
-                        tick,
-                        EnqueuedEffect {
-                            correlation: flight.request_id,
-                            kind,
-                            effect: core_effect_for(kind, flight),
-                        },
-                    );
-                }
-            }
-        }
-
-        // Render registry.
-        self.upsert_active_flight(*flight);
-    }
-
-    /// Phase 2 — returns every pending [`CancelOp`] whose apply will
-    /// touch `world_id`'s segments. Used by the per-world resync path:
-    /// subscribe-driven resync skips `SendUniverseContext` (which
-    /// carries the universe-wide map), so the per-world subset rides
-    /// `WorldSnapshotBundle` instead.
-    ///
-    /// An entry "touches" `world_id` when:
-    ///   - `demander_segment.world == world_id`, OR
-    ///   - the op's emission-composed flight ref has a `src_segment`
-    ///     or `dst_segment` belonging to `world_id` (the apply path
-    ///     sweeps both endpoints; both clients need the entry).
-    ///
-    /// factory-spatial Step 5b — derives `touches_via_flight` from the
-    /// **self-contained `CancelOp.flight`**, NOT the render-only
-    /// `active_flights` registry. This makes the per-world resync
-    /// carrier GC-independent: at `drone_apply_delay ≥ 6` a
-    /// still-pending op whose flight's render entry was already GC'd
-    /// is still routed to the non-demander endpoint world (the
-    /// round-4 resolution's delivery half). Byte-identical at delay=1
-    /// (the gate + full-gate resync tests): the render entry is live
-    /// there, and `CancelFlightRef` was composed from the same
-    /// immutable flight rows as that `FlightInfo`, so the derived
-    /// world set is identical. AgedOut (`flight == None`) ⇒
-    /// `touches_via_flight = false`, exactly as the legacy
-    /// `active_flights.get((nid, FlightId::NONE))` (always `None`)
-    /// already yielded.
-    pub fn pending_demand_expired_applies_touching_world(
-        &self,
-        world_id: WorldId,
-    ) -> Vec<CancelOp> {
-        let mut out: Vec<CancelOp> = Vec::new();
-        for entries in self.pending_demand_expired_applies.values() {
-            for cancel in entries {
-                let demander_world = self.segment_to_world.get(&cancel.demander_segment).copied();
-                let touches_via_demander = demander_world == Some(world_id);
-                let touches_via_flight = cancel.flight.is_some_and(|f| {
-                    self.segment_to_world.get(&f.src_segment).copied() == Some(world_id)
-                        || self.segment_to_world.get(&f.dst_segment).copied() == Some(world_id)
-                });
-                if touches_via_demander || touches_via_flight {
-                    out.push(*cancel);
-                }
-            }
-        }
-        out
-    }
-
-    /// Phase 2 / Step 5a-i — extracts the per-segment
-    /// `SegmentSpatialState` for every segment routed to `world_id`,
-    /// for the per-world resync bundle (`WorldSnapshotBundle.
-    /// segment_spatial_touching_world`).
-    ///
-    /// Built by scanning `segment_to_world` filtered to `world_id` —
-    /// **the identical filter and ascending-`SegmentId` order as
-    /// `factory_server::build_world_snapshot_bundle`'s `segments`
-    /// builder**, so the bundle's `segments` and
-    /// `segment_spatial_touching_world` are consistently ordered.
-    /// Mirrors [`Self::pending_demand_expired_applies_touching_world`].
-    /// Pre-B1 this state rode inside each `Segment` of
-    /// `bundle.segments`; B1 split it onto this sibling.
-    pub fn segment_spatial_touching_world(
-        &self,
-        world_id: WorldId,
-    ) -> Vec<(SegmentId, SegmentSpatialState)> {
-        assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
-            "Universe::segment_spatial_touching_world called mid-tick — \
-             mutation apply populated the drone-cleanup buffer / structural \
-             log but `run()` has not yet drained + consumed it. This \
-             per-world resync-bundle capture clones `SegmentSpatialState` \
-             (incl. `pending_requests`), which the deferred \
-             `consume_structural` retains for a removed station \
-             (factory-spatial Step 5c-i-b — see `Universe::snapshot`'s \
-             guard for the full rationale). Bundles are only valid \
-             between ticks; call `run()` before building a resync bundle."
-        );
-        self.segment_to_world
-            .iter()
-            .filter(|(_, wid)| **wid == world_id)
-            .map(|(id, _)| {
-                (
-                    *id,
-                    self.segment_spatial
-                        .get(id)
-                        .expect("segment_to_world entry references a live segment_spatial")
-                        .lock()
-                        .expect("spatial lock poisoned")
-                        .clone(),
-                )
-            })
-            .collect()
-    }
-
-    /// Phase 1.6 — schedules a self-contained [`CancelOp`] for
-    /// application at `op.apply_at_tick` (factory-spatial Step 5b —
-    /// was `queue_demand_expired_apply(DemandExpired)`). The demander's
-    /// segment + the emission-composed flight ref are carried inside
-    /// the op, so no `active_flights` lookup is needed at apply.
-    pub fn queue_cancel(&mut self, op: CancelOp) {
-        self.pending_demand_expired_applies
-            .entry(op.apply_at_tick)
-            .or_default()
-            .push(op);
-    }
-
-    /// Phase 1.6 — drains and applies every queued [`CancelOp`] whose
-    /// `apply_at_tick` matches `current_tick`. Called from the segment
-    /// pre-phase before any flight events fire, so cancellations
-    /// always sweep stale queued events first. Each op is already
-    /// self-contained (factory-spatial Step 5b) ⇒ `cancel()` is called
-    /// directly, with **no** `active_flights` read.
-    pub fn apply_due_demand_expirations(&mut self, current_tick: Ticks) {
-        let due = self
-            .pending_demand_expired_applies
-            .remove(&current_tick)
-            .unwrap_or_default();
-        for op in due {
-            self.cancel(op);
-        }
-    }
-
-    /// Phase 1.6 — wire-stable / synchronous-test cancellation ingress.
-    /// Idempotent against missing flight-registry entries.
-    ///
-    /// factory-spatial Step 5b: composes the **self-contained**
-    /// [`CancelOp`] from the wire-typed [`DemandExpired`] **plus the
-    /// caller-installed `active_flights` entry** (the flight ref the
-    /// op now carries), then applies the generic cancel lane via
-    /// [`Self::cancel`] (which itself never reads `active_flights`).
-    /// This is an *ingress-only, synchronous* read — never the
-    /// eliminated drain-time post-enqueue read. The server
-    /// scheduler/cleanup path composes at emission from `FlightArrays`
-    /// ([`crate::drone::DroneNetwork::cleanup_for_removed_station`]);
-    /// the wire client receives the already-self-contained op on the
-    /// `DroneSegmentOutputs`/resync carriers (the round-4 resolution).
-    /// For a synchronous caller that `upsert_active_flight`s then
-    /// calls this with no intervening tick / `sync_drone_queues`, the
-    /// read returns exactly that entry ⇒ byte-identical to the legacy
-    /// `cancel()` step-3 `active_flights` read. AgedOut
-    /// (`flight_id == FlightId::NONE`) ⇒ `flight: None` ⇒ step-2
-    /// return (identical).
-    pub fn apply_demand_expired(&mut self, expired: &DemandExpired) {
-        let flight = self
-            .active_flights
-            .get(&(expired.network_id, expired.flight_id))
-            .map(|af| CancelFlightRef {
-                src_segment: af.flight.src.segment,
-                dst_segment: af.flight.dst.segment,
-                src_station: af.flight.src.local,
-                transport_mode: af.flight.transport_mode,
-            });
-        self.cancel(CancelOp {
-            correlation: expired.request_id,
-            network_id: expired.network_id,
-            flight_id: expired.flight_id,
-            demander_segment: expired.demander_segment,
-            disposition: expired.disposition,
-            apply_at_tick: expired.apply_at_tick,
-            flight,
-        });
-    }
-
-    /// Generic cancel-lane apply (the [`CancelOp`] consumer). Reproduces
-    /// the legacy `apply_demand_expired` six steps in the exact same
-    /// order, against the generic per-segment effect queue:
-    ///
-    /// 1. release the demander's correlated `pending_request` (clear
-    ///    `reserved_incoming` + wake the station) — skipped for
-    ///    `OwnerKilledReturning`; the wake is **conditional** on a
-    ///    pending request actually existing;
-    /// 2. `AgedOut` stops here (no flight);
-    /// 3. pick sweep segments from the **self-contained**
-    ///    `op.flight` ref (src/dst), else the demander segment alone
-    ///    (factory-spatial Step 5b — no `active_flights` read);
-    /// 4. sweep the disposition's effect kinds for this correlation;
-    /// 5. `Converted` re-queues a `Return` (`StationDrone{In}`) at
-    ///    `new_return_tick` on `op.flight`'s `src` segment;
-    /// 6. update the render-registry flight status.
-    pub fn cancel(&mut self, op: CancelOp) {
-        // 1. Clear demander pending_request reservation. Always run
-        //    except for `OwnerKilledReturning` where cargo was
-        //    already delivered before the kill. The wake fires ONLY
-        //    when a pending request existed (conditional — pinned by
-        //    the wake_traj oracle).
-        if op.disposition != FlightDisposition::OwnerKilledReturning
-            && let Some(seg_arc) = self.segment_arc(op.demander_segment)
-        {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            // Cross-owner: `pending_requests` is the scheduler-facing
-            // spatial state, relocated to `Universe.segment_spatial` in
-            // factory-spatial Step 5a-i (Blocker B); `station_arrays` is
-            // the core port endpoint on `Segment`. The two locks are
-            // disjoint by construction and preserve the exact legacy
-            // statement order (remove → clear → wake). `BTreeMap::remove`
-            // returns the entry by value so the spatial guard drops at
-            // the end of the `let` before the port writes. Both touches
-            // are sequential (the §2 verified call-graph) ⇒ no
-            // contention / deadlock.
-            let pending = self
-                .segment_spatial
-                .get(&op.demander_segment)
-                .expect("segment_spatial entry missing for demander")
-                .lock()
-                .expect("spatial lock poisoned")
-                .pending_requests_mut()
-                .remove(&op.correlation);
-            if let Some(pending) = pending {
-                seg.port_state
-                    .station_arrays_mut()
-                    .slot_clear_incoming_reservation(
-                        pending.station_id,
-                        pending.slot_id,
-                        pending.reserved_quantity,
-                    );
-                seg.port_state
-                    .station_arrays_mut()
-                    .wake(pending.station_id, None);
-            }
-        }
-
-        // 2. AgedOut never had a flight; nothing else to do.
-        if op.disposition == FlightDisposition::AgedOut {
-            return;
-        }
-
-        // 3. Determine which segments to sweep, from the
-        //    **self-contained** op (factory-spatial Step 5b — no
-        //    `active_flights` read). `op.flight` is the
-        //    emission-composed flight ref (always `Some` for
-        //    kill/convert; `None` only for `AgedOut`, which already
-        //    returned at step 2 — so the `None` arm is unreachable
-        //    here, kept as the defensive demander-only fallback,
-        //    value-identical to the legacy registry-miss fallback).
-        //    `op.flight.{src,dst}_segment` ≡ the
-        //    `active_flights[(net,fid)].flight.{src,dst}.segment` the
-        //    deleted Read A returned (composed from the same immutable
-        //    `FlightArrays` rows; byte-identical at the gate, the
-        //    documented motivated+lockstep-safe fix at delay≥6).
-        let sweep_segments: Vec<SegmentId> = match op.flight {
-            Some(f) if f.src_segment != f.dst_segment => vec![f.src_segment, f.dst_segment],
-            Some(f) => vec![f.src_segment],
-            None => vec![op.demander_segment],
-        };
-
-        // 4. Sweep the disposition's effect kinds for this correlation.
-        //    Correlation-keyed sweep == the legacy
-        //    `(network_id, flight_id)` + kind filter (one flight ⇒ one
-        //    correlation; see `CoreCorrelationId`).
-        let kinds_to_drop = cancel_sweep_kinds(op.disposition);
-        for seg_id in &sweep_segments {
-            if let Some(seg_arc) = self.segment_arc(*seg_id) {
-                let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                seg.port_state_mut()
-                    .sweep_effects(op.correlation, kinds_to_drop);
-            }
-        }
-
-        // 5. Re-queue Return effect for Converted at the new tick,
-        //    from the self-contained `op.flight` (factory-spatial Step
-        //    5b — no `active_flights` read). The legacy
-        //    `core_effect_for(Return,&FlightInfo)` read only
-        //    `src.segment` + `src.local` + `transport_mode` (it
-        //    ignored the re-stamped `return_tick`); `core_effect_for`'s
-        //    `Return` arm and this both delegate to the shared
-        //    `core_effect_for_return`, so the effect is value-identical
-        //    to the legacy path by construction.
-        if let FlightDisposition::Converted { new_return_tick } = op.disposition
-            && let Some(f) = op.flight
-            && let Some(seg_arc) = self.segment_arc(f.src_segment)
-        {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            seg.port_state_mut().enqueue_effect(
-                new_return_tick,
-                EnqueuedEffect {
-                    correlation: op.correlation,
-                    kind: EffectKind::Return,
-                    effect: core_effect_for_return(f.src_segment, f.src_station, f.transport_mode),
-                },
-            );
-        }
-
-        // 6. Update render-registry status.
-        let new_status = match op.disposition {
-            FlightDisposition::OwnerKilledOutbound => FlightStatus::Cancelled,
-            FlightDisposition::OwnerKilledReturning => FlightStatus::DeliveryComplete,
-            FlightDisposition::Converted { new_return_tick } => {
-                FlightStatus::ConvertedReturning { new_return_tick }
-            }
-            FlightDisposition::AgedOut => return,
-        };
-        self.update_flight_status(op.network_id, op.flight_id, new_status);
-    }
-
-    /// Cleans up the named drone network's references to a removed
-    /// station. Called from `apply_commit_side_effects` for every
-    /// station the segment-mutation pipeline tombstoned that was
-    /// participating in a drone network — see
-    /// [`crate::drone::DroneNetwork::cleanup_for_removed_station`]
-    /// for the contract.
-    ///
-    /// Stamps the cleanup's [`DemandExpired`] entries onto
-    /// [`Self::pending_drone_demand_expirations`] so the next
-    /// `run_phase2` merges them into `NetworkOutputs.demand_expirations`
-    /// alongside the scheduler's age-based expiries. From there
-    /// `sync_drone_queues` enqueues each into
-    /// `pending_demand_expired_applies` keyed by
-    /// `expired.apply_at_tick`, and the wire-emit phase ships per-client
-    /// copies via the per-flight broadcast filter for the client's
-    /// symmetric cleanup. The shared apply path
-    /// (`apply_due_demand_expirations` →  `apply_demand_expired`)
-    /// releases the slot reservation on both sides.
-    ///
-    /// Silently no-ops if `network_id` is unknown (the station's
-    /// network was removed in the same mutation, or the id is stale).
-    pub(crate) fn cleanup_drone_network_for_removed_station(
-        &mut self,
-        network_id: DroneNetworkId,
-        removed: StationRef,
-    ) {
-        let Some(arc) = self.drone_networks.get(network_id) else {
-            return;
-        };
-        let drone_apply_delay = self.drone_apply_delay;
-        let current_tick = self.current_tick;
-        let demand_expirations = {
-            let mut net = arc.lock().expect("drone network lock poisoned");
-            net.cleanup_for_removed_station(removed, current_tick, drone_apply_delay)
-        };
-        self.pending_drone_demand_expirations
-            .extend(demand_expirations);
-    }
-
-    /// Drives the generic [`StructuralEvent`] seam. For each
-    /// [`StructuralEvent::PortRemoved`] a segment mutation's
-    /// `RemovalOp::Station` recorded (before the slot was tombstoned),
-    /// perform — in this exact order — the demander-side
-    /// `pending_requests` clear (relocated verbatim from the
-    /// mutation-time site) then the universe-level
-    /// [`Self::cleanup_drone_network_for_removed_station`]. Called from
-    /// [`Self::apply_commit_side_effects`] at the precise synchronous
-    /// point the inline `drone_station_removals` loop used to run, so
-    /// the clear→cleanup→(later)apply ordering — and thus the
-    /// expiry-suppression invariant — is byte-identical to the prior
-    /// in-line implementation.
-    ///
-    /// The cascade path
-    /// ([`Self::cascade_drone_state_for_removed_world`]) does **not**
-    /// route here — it performs no demander clear today; relocating it
-    /// is deferred to the factory-spatial Step-5 wire/save split.
-    /// Consumes a single drained structural-log entry (factory-spatial
-    /// Step 5c-i-b). The per-entry body is **byte-verbatim** from the
-    /// former `commit_result.structural_removals` loop interior — only
-    /// the driver moved (the single `apply_commit_side_effects` site
-    /// now appends to `structural_log`; [`Self::consume_structural_log`]
-    /// drains + calls this once per tick at tick-start). Non-`PortRemoved`
-    /// events are a no-op for this entry (was `continue` in the loop).
-    fn consume_structural(&mut self, event: StructuralEvent, network_id: DroneNetworkId) {
-        let StructuralEvent::PortRemoved(port) = event else {
-            return;
-        };
-        let station_id = port.port.station;
-        let station_ref = StationRef {
-            segment: port.segment,
-            local: station_id,
-        };
-        // Demander-side clear — relocated verbatim from the
-        // mutation-time `RemovalOp::Station` arm. Wakeless
-        // `BTreeMap::retain` on the scheduler-facing
-        // `pending_requests`, now owned by `Universe.segment_spatial`
-        // (factory-spatial Step 5a-i, Blocker B) — its own `Mutex`,
-        // trivially disjoint from the station tombstone; strictly
-        // precedes the cleanup-emit below so a later `DemandExpired`
-        // apply finds the ledger empty (expiry-suppression
-        // invariant). The spatial guard drops at the end of this
-        // block, before `cleanup_drone_network_for_removed_station`
-        // takes `&mut self` — order preserved.
-        if let Some(spatial) = self.segment_spatial.get(&port.segment) {
-            spatial
-                .lock()
-                .expect("spatial lock poisoned")
-                .pending_requests_mut()
-                .retain(|_, pending| pending.station_id != station_id);
-        }
-        // Network-side cleanup — unchanged dispatch (was the inline
-        // `drone_station_removals` loop in
-        // `apply_commit_side_effects`).
-        self.cleanup_drone_network_for_removed_station(network_id, station_ref);
-    }
+    // factory-spatial Step 5c-ii (P-CRATE): the drone-network /
+    // active_flights / cancel-lane / consume_structural-consumer /
+    // transport-cost-config / `cascade_drone_state_for_removed_world`
+    // methods relocated VERBATIM onto the external
+    // `factory_spatial::SpatialSim` driver (they own the moved
+    // runtime state). `drain_structural_log` /
+    // `structural_log_is_empty` (the generic two-lane seam) +
+    // `prepare_sync_bitmaps_all` / `run_closed_tick_core_{pre,wave}`
+    // / `advance_tick` STAY core as the `pub` phase seams the
+    // driver calls. No `core -> spatial` Cargo edge.
 
     /// Drains the generic structural-event log (factory-spatial Step
     /// 5c-i-b). `pub` STAY-core seam: the 5c-ii external `SpatialSim`
     /// driver drains here once per tick at tick-start and consumes the
     /// entries on its own (now spatial-owned) `segment_spatial` /
-    /// `drone_networks`. STAY-core vocab only (`StructuralEvent` /
-    /// `DroneNetworkId`).
+    /// `drone_networks` (the `consume_structural` /
+    /// `consume_structural_log` consumer relocated to
+    /// `factory_spatial::SpatialSim` in 5c-ii — the producer + this
+    /// drain STAY core, generic two-lane vocab only). STAY-core vocab
+    /// only (`StructuralEvent` / `DroneNetworkId`).
     pub fn drain_structural_log(&mut self) -> Vec<(StructuralEvent, DroneNetworkId)> {
         std::mem::take(&mut self.structural_log)
     }
 
-    /// Drains + consumes the structural-event log once per tick. The
-    /// 5c-i driver ([`Universe::run`]) calls this at tick-start, before
-    /// `collect_pending_from_segments` (the §3.4 P0–P3 equivalent
-    /// synchronous point — byte-identical to the former per-commit
-    /// consume). In 5c-ii the external `SpatialSim` driver replaces
-    /// this with `drain_structural_log()` + its own per-entry consume.
-    fn consume_structural_log(&mut self) {
-        for (event, network_id) in self.drain_structural_log() {
-            self.consume_structural(event, network_id);
-        }
-    }
-
-    /// Phase 3D: drives the station-removal cascade for every station
-    /// in every segment of `world_id`. For each alive station, this
-    /// calls the private `cleanup_drone_network_for_removed_station`
-    /// helper which drops the station's pending demands / dispatches /
-    /// supplier-cache entries from its drone network and emits
-    /// [`DemandExpired`] events for in-flight flights touching the
-    /// station (`OwnerKilledOutbound` / `OwnerKilledReturning` /
-    /// `Converted`, per the disposition contract in `flight.rs`).
+    /// `true` when the generic structural-event log is empty.
     ///
-    /// All emitted entries flow into
-    /// `pending_drone_demand_expirations` for the normal `run`-side
-    /// drain / broadcast / apply pipeline — including entries whose
-    /// `demander_segment` is in the world being removed. Those
-    /// intra-world entries become graceful no-ops on apply because
-    /// `apply_demand_expired` (and the wire bucketing layer) gate
-    /// segment access through `segment_arc(...)?` / `world_for_segment`
-    /// lookups that miss for dropped segments. Cross-world entries —
-    /// the load-bearing case where the cascade's caller must NOT
-    /// suppress — reach the surviving endpoint's world through the
-    /// per-flight broadcast filter and apply normally.
-    ///
-    /// No-ops if `world_id` is unknown. Used by the
-    /// `UniverseOp::RemoveWorld` apply path on the **server only**:
-    /// `factory_protocol::mutation::apply_universe_op` gates this
-    /// call with `if !universe.is_client_mirror()`, consistent with
-    /// Phase 1.5's server-authoritative drone subsystem. Client-side
-    /// drone-network state converges through the per-flight
-    /// `DemandExpired` wire path emitted by the server's `run()`
-    /// phase (broadcast filtered to recipients whose `assigned_worlds`
-    /// covers either endpoint world of the affected flight).
-    ///
-    /// [`DemandExpired`]: factory_spatial_types::DemandExpired
-    pub fn cascade_drone_state_for_removed_world(&mut self, world_id: WorldId) {
-        let Some(world) = self.worlds.get(world_id) else {
-            return;
-        };
-
-        // Snapshot (station_ref, network_id) pairs in one pass while
-        // holding immutable borrows; release before invoking the
-        // mut-self cleanup helper.
-        let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
-        for segment_arc in world.segments.values() {
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            let stations = segment.port_state().station_arrays();
-            use crate::utils::soa_lifecycle::TombstonedArrays;
-            for idx in stations.is_alive().iter_set_bits() {
-                let sid = StationId::new(idx as u16);
-                let Some(station_ref) = stations.global_id(sid) else {
-                    continue;
-                };
-                let network_id = stations.network_id(sid);
-                to_clean.push((station_ref, network_id));
-            }
-        }
-
-        for (station_ref, network_id) in to_clean {
-            self.cleanup_drone_network_for_removed_station(network_id, station_ref);
-        }
-    }
-
-    // === Transport Cost Configuration ===
-
-    /// Registers a transport cost config and returns its ID.
-    ///
-    /// Soft-validates that the static-tick floor for the config
-    /// strictly exceeds [`Self::drone_apply_delay`]; equality means
-    /// the entire flight is in the no-rescind window — flights using
-    /// the config cannot be cancelled mid-flight. Logged but not
-    /// rejected.
-    pub fn add_transport_cost_config(
-        &mut self,
-        config: TransportCostConfig,
-    ) -> TransportCostConfigId {
-        self.warn_transport_cost_config_below_apply_delay(&config);
-        self.transport_cost_registry.add(config)
-    }
-
-    /// Replaces the transport cost config at the given ID.
-    ///
-    /// Returns `true` if the ID was valid, `false` otherwise.
-    /// Soft-validation matches [`Self::add_transport_cost_config`].
-    pub fn set_transport_cost_config(
-        &mut self,
-        id: TransportCostConfigId,
-        config: TransportCostConfig,
-    ) -> bool {
-        self.warn_transport_cost_config_below_apply_delay(&config);
-        self.transport_cost_registry.set(id, config)
-    }
-
-    /// Phase 1.6 soft validation. Static-tick floors below or equal
-    /// to `drone_apply_delay` mean the entire flight lives inside
-    /// the no-rescind window; cancellation logic still executes but
-    /// the supply chain can't observe a mid-flight kill before the
-    /// drone has already landed. We log and continue rather than
-    /// reject so existing tests with tiny tick budgets keep passing.
-    fn warn_transport_cost_config_below_apply_delay(&self, config: &TransportCostConfig) {
-        let min_static = config.local_static_ticks.min(config.global_static_ticks);
-        if min_static <= self.drone_apply_delay {
-            tracing::warn!(
-                "TransportCostConfig static_ticks ({}) at or below drone_apply_delay \
-                 ({}); flights using this config cannot be cancelled mid-flight",
-                min_static,
-                self.drone_apply_delay
-            );
-        }
-    }
-
-    /// Returns the configured wire-propagation budget for drone
-    /// flight events. See the field-level docs on
-    /// [`Universe::drone_apply_delay`] for semantics.
-    pub fn drone_apply_delay(&self) -> Ticks {
-        self.drone_apply_delay
-    }
-
-    /// Sets the wire-propagation budget for drone flight events.
-    /// Clamped to the floor of 1 — a 0-tick budget would strand
-    /// events at the same tick the scheduler ran.
-    ///
-    /// Re-validates every registered [`TransportCostConfig`] so the
-    /// soft warning fires for any config whose static-tick floor is
-    /// now below the new delay — the failure mode would otherwise be
-    /// silent (cancellations land in the no-rescind window from the
-    /// next scheduling pass forward without operator notice).
-    pub fn set_drone_apply_delay(&mut self, ticks: Ticks) {
-        self.drone_apply_delay = ticks.max(1);
-        // Re-validate every existing TransportCostConfig against the
-        // new delay; cloning the registry view keeps the borrow
-        // checker happy across the helper call.
-        let configs: Vec<_> = self
-            .transport_cost_registry
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect();
-        for config in &configs {
-            self.warn_transport_cost_config_below_apply_delay(config);
-        }
-    }
-
-    /// Sets the transport cost config ID for a drone network.
-    ///
-    /// This switches which config the network uses for cost calculations.
-    /// Useful for upgrading a specific network to a faster config.
-    ///
-    /// # Panics
-    ///
-    /// Panics if the network ID is not found.
-    pub fn set_drone_network_transport_cost_config(
-        &mut self,
-        network_id: DroneNetworkId,
-        config_id: TransportCostConfigId,
-    ) {
-        self.drone_networks
-            .get(network_id)
-            .expect("drone network not found")
-            .lock()
-            .unwrap()
-            .set_transport_cost_config_id(config_id);
-        self.network_config_ids.insert(network_id, config_id);
-    }
-
-    /// Returns a reference to the transport cost config registry.
-    pub fn transport_cost_registry(&self) -> &TransportCostConfigRegistry {
-        &self.transport_cost_registry
+    /// `pub` STAY-core seam (factory-spatial Step 5c-i-b/5c-ii): the
+    /// relocated `SpatialSim` capture guards
+    /// (`spatial_snapshot` / `spatial_universe_context` /
+    /// `segment_spatial_touching_world` / the `segment_spatial(id)`
+    /// raw-accessor `debug_assert!`) assert the **core half** of the
+    /// "no `SpatialSim::tick` pending mid-capture" invariant through
+    /// this accessor (`SpatialSim` can't reach the private
+    /// `structural_log`). Pure read, zero behavior — byte-neutral
+    /// (the diff gate audits this).
+    pub fn structural_log_is_empty(&self) -> bool {
+        self.structural_log.is_empty()
     }
 
     // === Station GlobalPosition ===
@@ -2662,6 +1554,19 @@ impl Universe {
     /// Returns the current universe tick.
     pub fn current_tick(&self) -> Ticks {
         self.current_tick
+    }
+
+    /// Returns the monotonic segment-id allocation cursor.
+    ///
+    /// factory-spatial Step 5c-ii (Pass 3, §3.2): a `pub` read-only
+    /// accessor for the relocated `universe_context_tests` round-trip
+    /// assertion (which pre-move compared the `pub(super) next_segment`
+    /// field directly via `use super::*;`; relocating to a
+    /// `factory-spatial` integration test loses that path). Byte-neutral
+    /// — a §3.3-class visibility-only seam exposing the existing cursor;
+    /// no behavior change.
+    pub fn next_segment(&self) -> usize {
+        self.next_segment
     }
 
     // -------------------------------------------------------------------------
@@ -3242,9 +2147,11 @@ impl Universe {
             w.segment_ids_cache.remove(&segment);
         }
         self.segment_to_world.remove(&segment);
-        // Drop the scheduler-facing spatial entry in lockstep
-        // (factory-spatial Step 5a-i, Blocker B).
-        self.segment_spatial.remove(&segment);
+        // The lockstep scheduler-facing `segment_spatial` drop moved to
+        // `factory_spatial::SpatialSim::remove_segment` (factory-spatial
+        // Step 5c-ii — the paired API drops it from
+        // `SpatialSim.segment_spatial` then delegates here, preserving
+        // this method's `bool` return).
 
         true
     }
@@ -3253,67 +2160,19 @@ impl Universe {
     // Execution
     // -------------------------------------------------------------------------
 
-    /// Run the universe for a single tick.
+    /// Prepares per-tick sync bitmaps on all segments (clear + resize).
     ///
-    /// The in-tree driver wrapper. Owns the scheduler-facing phases and
-    /// delegates the closed deterministic core tick to
-    /// `run_closed_tick`:
-    /// 1. `prepare_sync_bitmaps` (clear + resize per-tick bitmaps).
-    /// 2. collect → `CollectedPending` snapshot (drained ahead of power;
-    ///    disjoint from it).
-    /// 3. scheduler — runs **sequentially** here, out of the segment
-    ///    parallel pass, reading only the frozen snapshot +
-    ///    `DroneNetwork` state (`is_client_mirror` gated).
-    /// 4. `run_closed_tick` — power → cancel-drain → render-GC →
-    ///    effect-drain → ∥segment pass∥ → research-merge → demand-gen →
-    ///    cleanup-merge.
-    /// 5. `sync_drone_queues` (post-core, pre-`tick++`).
-    ///
-    /// The segment pass inside `run_closed_tick` is the only remaining
-    /// parallelism; the snapshot-pure scheduler is byte-identical
-    /// whether run concurrently (old layout) or sequentially.
-    ///
-    /// After `run()`, per-tick sync bitmaps are available on each segment:
-    /// - `executed_factories_bitmap()` / `executed_belts_bitmap()` / `executed_routers_bitmap()`
-    /// - `satisfaction_changed_bitmap()` — factories with power or fluid satisfaction changes
-    ///
-    /// Returns the [`NetworkOutputs`] produced by the drone scheduler.
-    /// Server-mode universes use this to drive per-client wire fan-out
-    /// (see `docs/claude/drone-subsystem.md` §5). Client-mode universes
-    /// (`is_client_mirror == true`) skip the scheduler and return
-    /// [`NetworkOutputs::default()`] — the segment-targeted output Vecs
-    /// are empty, the `pending_*` input fields still echo back the
-    /// drained segment messages.
-    pub fn run(&mut self) -> NetworkOutputs {
-        // Multi-world is supported. Power networks are world-local
-        // (`Cross-World power connections are a type error` — see World
-        // docs); drone networks span worlds and live on `Universe`.
-        // Phase 1 / 1a iterate worlds; Phase 2 routes per-segment power
-        // lookups via `segment_to_world`.
-        let _tick_span = info_span!("world_tick", tick = self.current_tick).entered();
-
-        // Stamp the ambient tick for the write-only wake-trace recorder
-        // (no-op without `wake-trace`). Every wake fired during this tick —
-        // immediate station wakes included (they take no tick argument) — is
-        // attributed to the tick being processed.
-        crate::utils::wake_trace::set_current_tick(self.current_tick);
-
-        // factory-spatial Step 5c-i-b — structural-event log drain +
-        // consume, at tick-start, BEFORE `collect_pending_from_segments`
-        // / the scheduler. The single `apply_commit_side_effects`
-        // hand-off appended each commit's `structural_removals` here
-        // (between-tick mutation-ingress only — no `commit_segment_batch`
-        // reachable from the closed tick). Draining + consuming the
-        // FIFO batch at this synchronous point is byte-identical to the
-        // former per-commit inline consume (`step5c-design` §3.4 P0-P3:
-        // nothing in the ingress window observes a prior entry's
-        // consume side-effects; the cleanup stamps are
-        // `current_tick`-invariant; the scheduler/`collect` below
-        // observe the identical `drone_networks`/`pending_requests`).
-        // In 5c-ii the external `SpatialSim` driver replaces this with
-        // `core.drain_structural_log()` + its own per-entry consume.
-        self.consume_structural_log();
-
+    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): extracted
+    /// **verbatim** from the deleted `Universe::run`'s pre-power
+    /// `for arc in self.all_segment_arcs() { … prepare_sync_bitmaps() }`
+    /// loop (a pure delegate, like `run_closed_tick_core_{pre,wave}`).
+    /// The external `factory_spatial::SpatialSim::tick` driver calls
+    /// this at the exact prior position — before
+    /// `collect_pending_from_segments` / the power phase, which sets
+    /// `satisfaction_changed` bits. Byte-neutral extraction; zero
+    /// behavior change (the diff gate audits this). `all_segment_arcs`
+    /// stays `pub(super)` (only this seam uses it now).
+    pub fn prepare_sync_bitmaps_all(&mut self) {
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
         // Must happen before the power phase, which sets satisfaction_changed bits.
         for arc in self.all_segment_arcs() {
@@ -3321,182 +2180,6 @@ impl Universe {
                 .expect("segment lock poisoned")
                 .prepare_sync_bitmaps();
         }
-
-        // ---- Phase 1: collect → snapshot --------------------------------
-        // Drain segment outgoing drone queues into a snapshot, ahead of
-        // the closed tick's power phase. `collect` touches only segment
-        // `drone_queues` pending buffers; the power phase touches only
-        // power networks / satisfaction / power buffers — disjoint
-        // state, so collect-before-power is byte-identical to the prior
-        // power-before-collect order.
-        let collected = self.collect_pending_from_segments();
-
-        // ---- Phase 4: scheduler (sequential, out of run_per_worker) -----
-        // The scheduler reads ONLY the frozen `collected` snapshot +
-        // `DroneNetwork` state, neither of which the closed tick
-        // mutates, and its outputs are consumed only by the post-core
-        // `sync_drone_queues` below — so running it sequentially here
-        // (instead of concurrently with the segment pass) is
-        // byte-identical.
-        //
-        // `is_client_mirror` gate retained HERE in the wrapper (removal
-        // is Step 4): client mirrors skip the scheduler entirely and
-        // drop the drained snapshot (they receive authoritative drone
-        // outputs on the wire). Holey-id fixed: iterate the real
-        // `DroneNetworkId` via `drone_networks_iter` rather than an
-        // `enumerate()` index.
-        let current_tick = self.current_tick;
-        let drone_apply_delay = self.drone_apply_delay;
-        let mut outputs = if self.is_client_mirror {
-            drop(collected);
-            NetworkOutputs::default()
-        } else {
-            let drone_networks: Vec<(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> =
-                self.drone_networks_iter().collect();
-            Self::run_drone_networks_with_pending(
-                &drone_networks,
-                collected,
-                current_tick,
-                drone_apply_delay,
-                &self.transport_cost_registry,
-            )
-        };
-
-        // ---- Phase 6: closed deterministic core tick -------------------
-        // factory-spatial Step 5c-i-b: the five drone touchpoints that
-        // used to interleave inside `run_closed_tick` are now explicit
-        // driver-orchestrated phases here, invoked in the EXACT prior
-        // interleave around the drone-free, `NetworkOutputs`-free core
-        // halves; `current_tick` is constant until tick-end
-        // `advance_tick` — byte-identical to the monolithic
-        // `run_closed_tick` (`step5c-design` §3.3/§3.5). Order:
-        // power/fill -> cancel-drain -> render-GC -> effect-drain ->
-        // |segments| -> research-merge -> demand-gen -> cleanup-merge.
-
-        // -- core front half (power + fill active buffers), drone-free.
-        self.run_closed_tick_core_pre();
-
-        // -- drone: apply due cancellations BEFORE flight events so
-        // cancelled flights' queued events are swept ahead of any state
-        // mutation. Server populates the queue from `sync_drone_queues`;
-        // clients (Phase 1.6C) from the wire-ingest path.
-        self.apply_due_demand_expirations(current_tick);
-
-        // -- drone: auto-cleanup of completed flights — keep the render
-        // registry bounded across long sessions. Margin gives renderers
-        // a few ticks of grace for the trail to fade.
-        const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
-        self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
-
-        // -- core+drone pre-phase: broadcast research-blocked bitmap
-        // (core, wakeless `clone_from`) and drain the per-segment effect
-        // apply queue (drone). Verbatim from the former `run_closed_tick`
-        // pre-phase loop — same `all_segments_with_ids()` order, same
-        // per-segment single segment-lock + spatial-lock, same statement
-        // order; the deleted `Segment::drain_and_process_drone_events_at`
-        // wrapper is inlined statement-for-statement via the byte-neutral
-        // 5c-i-a `port_power_parts_mut()` disjoint accessor (the
-        // identical refs the wrapper took internally). Drone
-        // side-effects flow exclusively through this queue (server-local
-        // + client wire-ingest); cancellations applied by
-        // `apply_due_demand_expirations` above.
-        {
-            let _span = info_span!("segment_pre_phase").entered();
-            for (seg_id, segment_arc) in self.all_segments_with_ids() {
-                let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                segment.set_research_blocked(&self.research_blocked_bitmap);
-                let mut spatial = self
-                    .segment_spatial
-                    .get(&seg_id)
-                    .expect("segment_spatial entry missing")
-                    .lock()
-                    .expect("spatial lock poisoned");
-                let (port, power, id, ctick) = segment.port_power_parts_mut();
-                let effects = port.drain_effects_at(current_tick);
-                let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
-                for ee in &effects {
-                    crate::drone::segment_spatial_state::apply_core_effect(
-                        port,
-                        &mut spatial,
-                        id,
-                        power,
-                        ee,
-                        &mut applied_log,
-                    );
-                }
-                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
-            }
-        }
-
-        // -- core back half (|segment wave| + research merge), drone-free.
-        self.run_closed_tick_core_wave();
-
-        // -- drone post-gen: generate outgoing drone messages for the
-        // next tick's drone phase. Verbatim from the former
-        // `run_closed_tick` post-gen loop — same `all_segments_with_ids()`
-        // order as the pre-phase drain; the deleted
-        // `Segment::generate_demand_requests` /
-        // `maybe_broadcast_capacity_updates` wrappers inlined
-        // statement-for-statement via `port_power_parts_mut()`.
-        for (seg_id, segment_arc) in self.all_segments_with_ids() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let mut spatial = self
-                .segment_spatial
-                .get(&seg_id)
-                .expect("segment_spatial entry missing")
-                .lock()
-                .expect("spatial lock poisoned");
-            let (port, power, id, ctick) = segment.port_power_parts_mut();
-            crate::drone::segment_spatial_state::generate_demand_requests(
-                port,
-                &mut spatial,
-                id,
-                ctick,
-                &*power,
-                &self.transport_cost_registry,
-                &self.network_config_ids,
-            );
-            crate::drone::segment_spatial_state::maybe_broadcast_capacity_updates(
-                port,
-                &mut spatial,
-                id,
-                ctick,
-                &*power,
-            );
-        }
-
-        // -- drone cleanup-merge: drain mutation-driven `CancelOp`
-        // entries buffered since the previous tick (station-removal
-        // cleanup via `cleanup_drone_network_for_removed_station`) into
-        // the existing `demand_expirations` channel so `sync_drone_queues`
-        // enqueues them into `pending_demand_expired_applies` AND the
-        // wire-emit phase ships per-client copies. Drained
-        // unconditionally; the client's redundant wire copy idempotently
-        // no-ops on the already-cleared `pending_request`. Strictly
-        // after post-gen, before `sync_drone_queues` — the exact prior
-        // `run_closed_tick` position.
-        outputs
-            .demand_expirations
-            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
-
-        // ---- Sync barrier (post-core; pre-`tick++`) --------------------
-        // `sync_drone_queues` reads `self.current_tick == N`
-        // pre-increment (`drone_coord.rs` — `step5c-design` §3.3 MF1),
-        // and borrows `outputs` (Copy element types) so server-mode
-        // embedders reuse the returned struct for per-client wire
-        // fan-out.
-        self.sync_drone_queues(&outputs);
-
-        // ---- Tick clock advance (strictly after `sync_drone_queues`) ---
-        self.advance_tick();
-
-        // Per-tick sync bitmaps are now available on each segment:
-        // - sync_executed_factories / sync_executed_belts / sync_executed_routers
-        //   (populated by drain_due_into during segment.run())
-        // - sync_satisfaction_changed
-        //   (populated by wake_and_collect_power_changes during the
-        //   power phase inside run_closed_tick_core_pre)
-        outputs
     }
 
     // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
@@ -3508,8 +2191,9 @@ impl Universe {
     /// external `SpatialSim` driver calls this; it cannot name the
     /// moving `SegmentSpatialState` / `NetworkOutputs` / cancel-lane,
     /// so the five drone touchpoints that used to interleave here are
-    /// extracted into explicit driver-orchestrated phases ([`Self::run`]
-    /// in 5c-i) at the **exact** prior interleave (`step5c-design`
+    /// extracted into explicit driver-orchestrated phases
+    /// (`SpatialSim::tick` post-5c-ii) at the **exact** prior
+    /// interleave (`step5c-design`
     /// §3.3/§3.5). Body byte-verbatim from the former `run_closed_tick`
     /// PHASE 1/1a; `current_tick` is bound from `self.current_tick`
     /// (constant until tick-end [`Self::advance_tick`] — identical
@@ -3755,18 +2439,23 @@ impl Universe {
     /// concurrent segment execution) for consistent state.
     pub fn snapshot(&self) -> super::snapshot::UniverseSnapshot {
         assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
+            self.structural_log.is_empty(),
             "Universe::snapshot called mid-tick — mutation apply populated \
-             the drone-cleanup buffer / structural log but `run()` has not \
-             yet drained + consumed it (factory-spatial Step 5c-i-b: a \
+             the structural log but `SpatialSim::tick` has not yet drained \
+             + consumed it (factory-spatial Step 5c-i-b/5c-ii: a \
              station-removal commit appends to `structural_log`; the \
-             tick-start drain in `run()` runs `consume_structural`, which \
-             then populates + drains `pending_drone_demand_expirations` \
-             within that same `run()` — so a capture between a direct \
-             apply and the next `run()` would read pre-consume \
-             `drone_networks`/`pending_requests`, diverging from the \
-             post-consume state HEAD captured at commit time). Snapshots \
-             are only valid between ticks; call `run()` before snapshotting."
+             tick-start drain in `SpatialSim::tick` runs `consume_structural`, \
+             which then populates + drains the spatial-side \
+             `pending_drone_demand_expirations` within that same tick — so a \
+             capture between a direct apply and the next tick would read \
+             pre-consume `drone_networks`/`pending_requests`, diverging from \
+             the post-consume state HEAD captured at commit time). This core \
+             guard checks the `structural_log` half only — the spatial-side \
+             drone-cleanup buffer half is asserted by the paired \
+             `SpatialSim::spatial_snapshot` (it can't see core's private \
+             `structural_log`; this can't see the moved spatial buffer). \
+             Snapshots are only valid between ticks; call `SpatialSim::tick` \
+             before snapshotting."
         );
 
         let segments: Vec<_> = self
@@ -3797,70 +2486,12 @@ impl Universe {
         }
     }
 
-    /// Spatial-tier sibling of [`Self::snapshot`] (factory-spatial Step
-    /// 5a-ii). Extracts the drone/spatial serialized surface that left
-    /// [`UniverseSnapshot`](super::snapshot::UniverseSnapshot) into a
-    /// [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot).
-    /// Paired with `snapshot()` in the save blob
-    /// (`SaveBlob`) and in the
-    /// combined [`Self::state_hash`]. The reads are **identical** to
-    /// the pre-5a-ii monolithic `snapshot()` drone reads, in the
-    /// **identical** order — only grouped into this second struct.
-    pub fn spatial_snapshot(&self) -> super::spatial_snapshot::SpatialSnapshot {
-        assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
-            "Universe::spatial_snapshot called mid-tick — mutation apply \
-             populated the drone-cleanup buffer / structural log but \
-             `run()` has not yet drained + consumed it (factory-spatial \
-             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
-             rationale). Snapshots are only valid between ticks; call \
-             `run()` before snapshotting."
-        );
-
-        let drone_networks: Vec<_> = self
-            .drone_networks
-            .iter()
-            .map(|(id, arc)| {
-                let net = arc.lock().expect("drone network lock poisoned").clone();
-                (id, net)
-            })
-            .collect();
-
-        // Built with the **same `self.segment_ids()` iterator** as
-        // `snapshot()`'s `segments` ⇒ identical world-major /
-        // ascending-`SegmentId`-within-world order. This is the
-        // §2-pinned ordering: the drone bytes simply moved out of each
-        // serialized `Segment` into this sibling `Vec` (factory-spatial
-        // Step 5a-i, Blocker B) — value- and order-identical.
-        let segment_spatial: Vec<_> = self
-            .segment_ids()
-            .map(|id| {
-                let sp = self
-                    .segment_spatial
-                    .get(&id)
-                    .expect("segment_spatial entry missing for live segment")
-                    .lock()
-                    .expect("spatial lock poisoned")
-                    .clone();
-                (id, sp)
-            })
-            .collect();
-
-        super::spatial_snapshot::SpatialSnapshot {
-            drone_networks,
-            drone_network_generations: self.drone_network_generations.clone(),
-            transport_cost_registry: self.transport_cost_registry.clone(),
-            drone_apply_delay: self.drone_apply_delay,
-            pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
-            segment_spatial,
-        }
-    }
-
     /// Builds a [`UniverseContext`] capturing the universe-tier
     /// non-spatial fields. The drone/spatial half ships alongside it as
-    /// a [`SpatialUniverseContext`](super::spatial_snapshot::SpatialUniverseContext)
-    /// via [`Self::spatial_universe_context`] (factory-spatial Step
-    /// 5a-ii).
+    /// a `SpatialUniverseContext`
+    /// via `SpatialSim::spatial_universe_context` (factory-spatial Step
+    /// 5a-ii; the spatial carriers + producer moved to the
+    /// `factory-spatial` crate in 5c-ii).
     ///
     /// `research_accumulator` is intentionally not carried — see the
     /// type-level rustdoc on [`UniverseContext`] for the eventually-
@@ -3869,13 +2500,16 @@ impl Universe {
     /// [`UniverseContext`]: super::snapshot::UniverseContext
     pub fn universe_context_snapshot(&self) -> super::snapshot::UniverseContext {
         assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
+            self.structural_log.is_empty(),
             "Universe::universe_context_snapshot called mid-tick — mutation \
-             apply populated the drone-cleanup buffer / structural log but \
-             `run()` has not yet drained + consumed it (factory-spatial \
-             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
-             rationale). Snapshots are only valid between ticks; call `run()` \
-             before snapshotting."
+             apply populated the structural log but `SpatialSim::tick` has \
+             not yet drained + consumed it (factory-spatial Step \
+             5c-i-b/5c-ii — see `Universe::snapshot`'s guard for the full \
+             rationale; this core guard checks the `structural_log` half \
+             only, the spatial drone-cleanup buffer half is asserted by the \
+             paired `SpatialSim::spatial_universe_context`). Snapshots are \
+             only valid between ticks; call `SpatialSim::tick` before \
+             snapshotting."
         );
 
         let worlds: Vec<(WorldId, WorldCoords)> = self
@@ -3892,52 +2526,6 @@ impl Universe {
             research_blocked_bitmap: self.research_blocked_bitmap.clone(),
             worlds,
             next_segment: self.next_segment,
-        }
-    }
-
-    /// Spatial-tier sibling of [`Self::universe_context_snapshot`]
-    /// (factory-spatial Step 5a-ii). The bare extractor: leaves
-    /// [`SpatialUniverseContext::assigned_worlds`](super::spatial_snapshot::SpatialUniverseContext::assigned_worlds)
-    /// empty (per-recipient subscription is server-state, not universe-
-    /// state) and fills
-    /// [`SpatialUniverseContext::active_flights_projection`](super::spatial_snapshot::SpatialUniverseContext::active_flights_projection)
-    /// with the full `Universe::active_flights` registry. Per-client
-    /// filtering happens at the server boundary in Phase 2B's
-    /// `build_universe_context_snapshot` wrapper. The reads are
-    /// **identical** to the pre-5a-ii monolithic
-    /// `universe_context_snapshot()` drone reads, in the **identical**
-    /// order — only grouped into this second struct + wire envelope.
-    ///
-    /// [`SpatialUniverseContext`]: super::spatial_snapshot::SpatialUniverseContext
-    pub fn spatial_universe_context(&self) -> super::spatial_snapshot::SpatialUniverseContext {
-        assert!(
-            self.pending_drone_demand_expirations.is_empty() && self.structural_log.is_empty(),
-            "Universe::spatial_universe_context called mid-tick — mutation \
-             apply populated the drone-cleanup buffer / structural log but \
-             `run()` has not yet drained + consumed it (factory-spatial \
-             Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
-             rationale). Snapshots are only valid between ticks; call `run()` \
-             before snapshotting."
-        );
-
-        let drone_networks: Vec<(DroneNetworkId, DroneNetwork)> = self
-            .drone_networks
-            .iter()
-            .map(|(id, arc)| (id, arc.lock().expect("drone network lock poisoned").clone()))
-            .collect();
-
-        let active_flights_projection: Vec<ActiveFlight> =
-            self.active_flights.values().cloned().collect();
-
-        super::spatial_snapshot::SpatialUniverseContext {
-            last_drone_apply_tick: self.current_tick,
-            transport_cost_registry: self.transport_cost_registry.clone(),
-            drone_networks,
-            drone_network_generations: self.drone_network_generations.clone(),
-            drone_apply_delay: self.drone_apply_delay,
-            pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
-            active_flights_projection,
-            assigned_worlds: Vec::new(),
         }
     }
 
@@ -3962,8 +2550,8 @@ impl Universe {
     /// `drone_networks`, `drone_apply_delay`,
     /// `pending_demand_expired_applies`, `active_flights`) ships
     /// alongside this context as a
-    /// [`SpatialUniverseContext`](super::spatial_snapshot::SpatialUniverseContext)
-    /// and is applied via [`Self::apply_spatial_universe_context`]
+    /// `SpatialUniverseContext`
+    /// and is applied via `SpatialSim::apply_spatial_universe_context`
     /// (factory-spatial Step 5a-ii). The two appliers touch disjoint
     /// `Universe` fields, so apply order between them is immaterial.
     ///
@@ -3997,77 +2585,6 @@ impl Universe {
         // a future Phase-3 deletion lands.
         self.segment_to_world
             .retain(|_, world_id| self.worlds.contains_key(*world_id));
-    }
-
-    /// Spatial-tier sibling of [`Self::apply_universe_context`]
-    /// (factory-spatial Step 5a-ii). REPLACE-applies the drone/spatial
-    /// universe-tier half from a
-    /// [`SpatialUniverseContext`](super::spatial_snapshot::SpatialUniverseContext).
-    /// The writes are **identical** to the pre-5a-ii monolithic
-    /// `apply_universe_context` drone writes (the
-    /// `network_config_ids` rebuild from
-    /// [`DroneNetwork::transport_cost_config_id`] and the
-    /// `drone_apply_delay.max(1)` floor are **verbatim**), only split
-    /// into this second applier. Touches `Universe` fields disjoint
-    /// from `apply_universe_context`, so apply order between them is
-    /// immaterial.
-    ///
-    /// `active_flights` is populated from
-    /// `spatial.active_flights_projection` so the render registry is
-    /// immediately useful post-resync (it would otherwise rebuild only
-    /// as the next tick's [`FlightInfo`] broadcasts arrive).
-    ///
-    /// `spatial.assigned_worlds` and `spatial.last_drone_apply_tick`
-    /// are **client-only** concerns: they don't map onto fields of
-    /// `Universe`, so this method does not touch them. The caller (the
-    /// client's `handle_spatial_universe_context_inner`) reads them off
-    /// the context and applies them to its `SimState`.
-    ///
-    /// [`SpatialUniverseContext`]: super::spatial_snapshot::SpatialUniverseContext
-    pub fn apply_spatial_universe_context(
-        &mut self,
-        spatial: super::spatial_snapshot::SpatialUniverseContext,
-    ) {
-        self.transport_cost_registry = spatial.transport_cost_registry;
-        // Phase 1.6 floor: never let `drone_apply_delay` slip below 1
-        // (matches `Self::apply_spatial_snapshot` and
-        // `Self::set_drone_apply_delay`).
-        self.drone_apply_delay = spatial.drone_apply_delay.max(1);
-        self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
-        // `pending_drone_demand_expirations` is a single-tick transient
-        // and is never carried on `SpatialUniverseContext`. The local
-        // field remains empty after rehydrate (the snapshot-capture
-        // invariant on the server guarantees it was empty at emit time
-        // too).
-        self.pending_drone_demand_expirations.clear();
-
-        // Drone networks: byte-for-byte rehydrate (mirrors
-        // `apply_spatial_snapshot`). Rebuilds the `network_config_ids`
-        // cache from each network's `transport_cost_config_id()` rather
-        // than carrying it on the wire (see the field-level rustdoc on
-        // `SpatialUniverseContext::drone_networks` for the rationale).
-        self.drone_networks.clear();
-        self.network_config_ids.clear();
-        let mut drone_network_generations = spatial.drone_network_generations;
-        for (id, network) in spatial.drone_networks {
-            self.network_config_ids
-                .insert(id, network.transport_cost_config_id());
-            self.drone_networks
-                .insert(id, Arc::new(Mutex::new(network)));
-            grow_generations_to_fit(&mut drone_network_generations, id.idx());
-        }
-        self.drone_network_generations = drone_network_generations;
-
-        // `active_flights` is render-only. Replace the registry so the
-        // post-resync renderer has every flight the server believed
-        // was in flight at snapshot time. The cancellation apply path
-        // tolerates a missing entry (see `apply_demand_expired`), so a
-        // partial projection from a per-client filter is safe.
-        self.active_flights.clear();
-        for entry in spatial.active_flights_projection {
-            self.active_flights
-                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
-        }
     }
 
     /// Public setter for [`Self::current_tick`]. Used by the client
@@ -4118,9 +2635,9 @@ impl Universe {
     /// **Spatial half (factory-spatial Step 5a-ii)**: the per-world
     /// `active_flights` projection and the per-segment
     /// `SegmentSpatialState` install ride a sibling
-    /// [`SpatialWorldBundle`](super::spatial_snapshot::SpatialWorldBundle)
-    /// and are applied via [`Self::apply_spatial_world_bundle`], which
-    /// the caller invokes **after** this core apply (it reads the
+    /// `SpatialWorldBundle`
+    /// and are applied via `SpatialSim::apply_spatial_world_bundle`,
+    /// which the caller invokes **after** this core apply (it reads the
     /// post-apply `segment_to_world` for the flight-evict membership
     /// set). This method returns the `existing_segments` it dropped so
     /// the spatial applier can reproduce the exact evict set without
@@ -4211,124 +2728,6 @@ impl Universe {
         Ok(existing_segments)
     }
 
-    /// Spatial-tier sibling of [`Self::apply_world_snapshot`]
-    /// (factory-spatial Step 5a-ii). Applies the per-world drone/spatial
-    /// half from a
-    /// [`SpatialWorldBundle`](super::spatial_snapshot::SpatialWorldBundle):
-    /// the `active_flights` evict-then-upsert and the per-segment
-    /// `SegmentSpatialState` install. The writes are **identical** to
-    /// the pre-5a-ii monolithic `apply_world_snapshot` spatial writes,
-    /// only split into this second applier.
-    ///
-    /// **Must be called after** [`Self::apply_world_snapshot`] for the
-    /// same `world_id`, passing the `existing_segments` that method
-    /// returned: the flight-evict membership set is `existing_segments`
-    /// ∪ the post-apply `segment_to_world` entries for `world_id`, and
-    /// `apply_world_snapshot` is what populates the latter.
-    ///
-    /// `active_flights_touching_world` is the Phase-2I-specific render
-    /// projection — flights whose `src.world` or `dst.world` matches
-    /// `world_id`; each is upserted into `Universe::active_flights`,
-    /// mirroring the per-recipient filter from
-    /// `apply_spatial_universe_context`. Idempotent on re-apply.
-    ///
-    /// The bundle's `pending_demand_expired_applies_touching_world` is
-    /// **not** consumed here — the client forwards each self-contained
-    /// `CancelOp` to [`Self::queue_cancel`] (the pre-5a-ii
-    /// monolithic-bundle path, element type now `CancelOp`).
-    pub fn apply_spatial_world_bundle(
-        &mut self,
-        world_id: WorldId,
-        existing_segments: &[SegmentId],
-        active_flights_touching_world: Vec<ActiveFlight>,
-        segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
-    ) {
-        // Drop the old segments' scheduler-facing spatial entries in
-        // lockstep with the `world.segments.clear()` that
-        // `apply_world_snapshot` performed (factory-spatial Step 5a-i,
-        // Blocker B): pre-B1 this state rode embedded in each `Segment`
-        // that REPLACE wipes.
-        for seg_id in existing_segments {
-            self.segment_spatial.remove(seg_id);
-        }
-
-        // Install the bundle's per-segment scheduler-facing spatial
-        // state in lockstep with the segments `apply_world_snapshot`
-        // installed (factory-spatial Step 5a-i, Blocker B): pre-B1 this
-        // rode embedded in each `Segment`; B1 split it onto the
-        // bundle's `segment_spatial_touching_world` sibling (built in
-        // the same ascending-`SegmentId`/`world_id` order — see
-        // `Universe::segment_spatial_touching_world`).
-        for (id, sp) in segment_spatial_touching_world {
-            self.segment_spatial.insert(id, Mutex::new(sp));
-        }
-
-        // Evict pre-existing flight entries touching this world
-        // before upsert. Without this, flights that ended /
-        // cancelled on the server between snapshot windows persist
-        // as ghost entries (renderer iterates `active_flights` and
-        // draws drones that no longer exist server-side). Other
-        // worlds' projections are intentionally preserved — this
-        // apply is per-world, and full-resync uses
-        // `apply_spatial_universe_context` which `clear()`s the
-        // registry.
-        //
-        // Test membership against the union of (old segments removed
-        // from this world) and (new segments installed by the
-        // bundle). Old segments are gone from `segment_to_world` by
-        // now (dropped in `apply_world_snapshot`), so we use the
-        // explicit `existing_segments` set it returned.
-        let mut world_segments: std::collections::BTreeSet<SegmentId> =
-            existing_segments.iter().copied().collect();
-        // The new segment IDs were inserted into `segment_to_world`
-        // by `apply_world_snapshot` pointing to `world_id`; collect
-        // them back out for membership testing.
-        for (&seg_id, &assigned) in &self.segment_to_world {
-            if assigned == world_id {
-                world_segments.insert(seg_id);
-            }
-        }
-        self.active_flights.retain(|_, af| {
-            !world_segments.contains(&af.flight.src.segment)
-                && !world_segments.contains(&af.flight.dst.segment)
-        });
-        for entry in active_flights_touching_world {
-            self.active_flights
-                .insert((entry.flight.network_id, entry.flight.flight_id), entry);
-        }
-    }
-
-    /// Returns a 64-bit hash of the canonical universe state.
-    ///
-    /// MVP implementation: serializes the combined
-    /// `SaveBlob``{ snapshot(),
-    /// spatial_snapshot() }` via rkyv and hashes the resulting bytes
-    /// with xxh3. Correct by construction — anything excluded from
-    /// `UniverseSnapshot` **and** `SpatialSnapshot` (e.g. `#[rkyv(with =
-    /// Skip)]` fields and state rebuilt by `rebuild_derived_state`) is
-    /// correctly excluded from the hash.
-    ///
-    /// factory-spatial Step 5a-ii moved the drone/spatial state out of
-    /// `UniverseSnapshot` into `SpatialSnapshot`; hashing the combined
-    /// blob (the same blob `to_save_bytes` serializes) keeps the parity
-    /// oracle's `state_traj` covering the spatial state after the split
-    /// (a coverage regression otherwise — `state_traj` re-records once
-    /// for this intentional rkyv-shape change).
-    ///
-    /// Intended for determinism tests and lockstep desync detection.
-    /// *Canonical-but-slow*: allocates the full serialized buffer on
-    /// every call. An incremental cached-hash follow-up that preserves
-    /// this signature is tracked in gh #67.
-    pub fn state_hash(&self) -> u64 {
-        let blob = super::spatial_snapshot::SaveBlob {
-            universe: self.snapshot(),
-            spatial: self.spatial_snapshot(),
-        };
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&blob)
-            .expect("SaveBlob rkyv serialization is infallible for valid worlds");
-        xxhash_rust::xxh3::xxh3_64(&bytes)
-    }
-
     /// Returns the per-world hash for a single world, or `None` if no
     /// world with `id` exists. Thin convenience over
     /// [`World::state_hash`] for callers that hold only a [`WorldId`]
@@ -4408,173 +2807,32 @@ impl Universe {
             world.segment_ids_cache.insert(id);
         }
 
-        // factory-spatial Step 5a-ii: the drone/spatial state left
-        // `UniverseSnapshot` for the sibling `SpatialSnapshot`. This
-        // core `from_snapshot` reconstructs a Universe with **empty /
-        // floor-default** drone state; the caller follows with
-        // `apply_spatial_snapshot(blob.spatial)` (see `from_save_bytes`)
-        // to fill it. The empty defaults below match a freshly-`new()`
-        // Universe (`drone_apply_delay` floor = 1,
-        // `TransportCostConfigRegistry::default()`), so a bare
-        // `from_snapshot` (no paired spatial apply) yields a
-        // well-formed drone-free universe.
+        // factory-spatial Step 5a-ii/5c-ii: the drone/spatial state
+        // left `UniverseSnapshot` for the sibling `SpatialSnapshot`,
+        // and the runtime fields left `Universe` for the external
+        // `factory_spatial::SpatialSim` driver. The paired
+        // `SpatialSim::from_save_bytes` reconstructs `(Universe,
+        // SpatialSim)` together: it calls this `from_snapshot` then
+        // `SpatialSim::apply_spatial_snapshot(blob.spatial)`. A bare
+        // `from_snapshot` (no paired driver) yields a well-formed
+        // drone-free universe.
         Self {
             worlds,
             segment_to_world,
             next_segment: snapshot.next_segment,
-            drone_networks: DenseMap::new(),
-            drone_network_generations: Vec::new(),
-            network_config_ids: DenseMap::new(),
-            segment_spatial: BTreeMap::new(),
             current_tick: snapshot.current_tick,
             stack_size_config: snapshot.stack_size_config,
             slot_limit_registry: snapshot.slot_limit_registry,
-            transport_cost_registry: TransportCostConfigRegistry::default(),
             research_accumulator: snapshot.research_accumulator,
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             is_client_mirror: false,
-            // Single-tick transient — never carried on the snapshot.
-            // The snapshot-capture invariant on the source side
-            // guarantees it was empty at capture time.
-            pending_drone_demand_expirations: Vec::new(),
             // Structural-log is transient between-tick scratch (drained
             // every tick at tick-start); the snapshot-capture invariant
             // guarantees it was empty at capture time — restore empty.
             structural_log: Vec::new(),
-            // `active_flights` is render-only; it's omitted from
-            // `UniverseSnapshot`/`SpatialSnapshot` and rebuilds
-            // organically from the next `FlightInfo` broadcast.
-            // Post-resync, the cancellation apply path tolerates a
-            // missing registry entry by walking
-            // `expired.demander_segment` (see `apply_demand_expired`).
-            active_flights: BTreeMap::new(),
-            // Phase 1.6 floor (matches `Universe::new`); overwritten by
-            // `apply_spatial_snapshot` with `spatial.drone_apply_delay
-            // .max(1)`.
-            drone_apply_delay: 1,
-            pending_demand_expired_applies: BTreeMap::new(),
         }
-    }
-
-    /// Spatial-tier sibling of [`Self::from_snapshot`] (factory-spatial
-    /// Step 5a-ii). REPLACE-applies the drone/spatial state from a
-    /// [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot)
-    /// onto a Universe just reconstructed by `from_snapshot`. The
-    /// writes — the `network_config_ids` rebuild from
-    /// [`DroneNetwork::transport_cost_config_id`], the
-    /// `drone_apply_delay.max(1)` floor, and the `segment_spatial`
-    /// rebuild — are **verbatim** the pre-5a-ii monolithic
-    /// `from_snapshot` drone reconstruction, only split into this
-    /// second applier. `from_save_bytes` calls it immediately after
-    /// `from_snapshot(blob.universe)` with `blob.spatial`.
-    pub fn apply_spatial_snapshot(&mut self, spatial: super::spatial_snapshot::SpatialSnapshot) {
-        let mut drone_networks = DenseMap::new();
-        let mut network_config_ids = DenseMap::new();
-        let mut drone_network_generations = spatial.drone_network_generations;
-        for (id, network) in spatial.drone_networks {
-            network_config_ids.insert(id, network.transport_cost_config_id());
-            drone_networks.insert(id, Arc::new(Mutex::new(network)));
-            grow_generations_to_fit(&mut drone_network_generations, id.idx());
-        }
-        self.drone_networks = drone_networks;
-        self.network_config_ids = network_config_ids;
-        self.drone_network_generations = drone_network_generations;
-        self.transport_cost_registry = spatial.transport_cost_registry;
-        self.drone_apply_delay = spatial.drone_apply_delay.max(1);
-        self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
-
-        // Rebuild `Universe.segment_spatial` from the sibling Vec
-        // (factory-spatial Step 5a-i, Blocker B). Pre-B1 this state
-        // rode embedded in each serialized `Segment`; now it travels in
-        // `spatial.segment_spatial`, keyed back into the per-segment
-        // `BTreeMap`. Iteration here is by-id install order only — the
-        // IPC always reaches entries by explicit `SegmentId`, never via
-        // incidental `segment_spatial` traversal (§2).
-        let mut segment_spatial = BTreeMap::new();
-        for (id, sp) in spatial.segment_spatial {
-            segment_spatial.insert(id, Mutex::new(sp));
-        }
-        self.segment_spatial = segment_spatial;
-    }
-
-    /// Serializes this universe into a self-contained, versioned save blob.
-    ///
-    /// Returns a `Vec<u8>` containing the 8-byte magic [`SAVE_MAGIC`], a
-    /// little-endian [`SAVE_VERSION`], and the gzip-compressed rkyv-encoded
-    /// `SaveBlob``{ snapshot(),
-    /// spatial_snapshot() }` (factory-spatial Step 5a-ii — the
-    /// drone/spatial half rides the `spatial` field). The caller owns
-    /// the bytes and chooses the transport (write to disk, stream over
-    /// the network, store in a database, etc.). This function does not
-    /// touch the filesystem.
-    ///
-    /// [`SAVE_MAGIC`]: super::snapshot::SAVE_MAGIC
-    /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
-    pub fn to_save_bytes(&self) -> Result<Vec<u8>, super::snapshot::SaveError> {
-        use std::io::Write;
-
-        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError};
-
-        let blob = super::spatial_snapshot::SaveBlob {
-            universe: self.snapshot(),
-            spatial: self.spatial_snapshot(),
-        };
-        let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&blob)
-            .map_err(|e| SaveError::Rkyv(e.to_string()))?;
-
-        let mut out = Vec::with_capacity(SAVE_MAGIC.len() + 4 + rkyv_bytes.len() / 2);
-        out.extend_from_slice(SAVE_MAGIC);
-        out.extend_from_slice(&SAVE_VERSION.to_le_bytes());
-
-        let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-        encoder.write_all(&rkyv_bytes)?;
-        let out = encoder.finish()?;
-        Ok(out)
-    }
-
-    /// Reconstructs a `Universe` from a save blob previously produced by
-    /// [`Universe::to_save_bytes`].
-    ///
-    /// Rejects blobs with the wrong magic or a version that does not match
-    /// [`SAVE_VERSION`]. The returned universe uses a single-worker thread
-    /// pool; reconstruct via [`Universe::new_with_threads`] or
-    /// [`Universe::new_with_pool`] to restore parallelism.
-    ///
-    /// [`SAVE_VERSION`]: super::snapshot::SAVE_VERSION
-    pub fn from_save_bytes(bytes: &[u8]) -> Result<Self, super::snapshot::SaveError> {
-        use std::io::Read;
-
-        use super::snapshot::{SAVE_MAGIC, SAVE_VERSION, SaveError};
-        use super::spatial_snapshot::SaveBlob;
-
-        let header_len = SAVE_MAGIC.len() + 4;
-        if bytes.len() < header_len {
-            return Err(SaveError::BadMagic);
-        }
-        if &bytes[..SAVE_MAGIC.len()] != SAVE_MAGIC {
-            return Err(SaveError::BadMagic);
-        }
-        let mut version_bytes = [0u8; 4];
-        version_bytes.copy_from_slice(&bytes[SAVE_MAGIC.len()..header_len]);
-        let version = u32::from_le_bytes(version_bytes);
-        if version != SAVE_VERSION {
-            return Err(SaveError::VersionMismatch {
-                found: version,
-                expected: SAVE_VERSION,
-            });
-        }
-
-        let mut decoder = flate2::read::GzDecoder::new(&bytes[header_len..]);
-        let mut rkyv_bytes = Vec::new();
-        decoder.read_to_end(&mut rkyv_bytes)?;
-
-        let blob = rkyv::from_bytes::<SaveBlob, rkyv::rancor::Error>(&rkyv_bytes)
-            .map_err(|e| SaveError::Rkyv(e.to_string()))?;
-        let mut universe = Self::from_snapshot(blob.universe);
-        universe.apply_spatial_snapshot(blob.spatial);
-        Ok(universe)
     }
 }
 
@@ -4741,8 +2999,8 @@ mod storage_sidecar_tests {
         let r1 = add_storage(&universe, seg_id);
         assert_eq!(universe.storage_generation(r1), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             restored.storage_generation(r1),
             Some(1),
@@ -4902,8 +3160,8 @@ mod connection_buffer_sidecar_tests {
         let r1 = alloc_buffer(&universe, seg_id);
         assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -5062,8 +3320,8 @@ mod router_sidecar_tests {
         let r1 = alloc_router(&universe, seg_id);
         assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -5272,8 +3530,8 @@ mod belt_sidecar_tests {
         let r1 = alloc_belt(&universe, seg_id);
         assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -5534,8 +3792,8 @@ mod factory_sidecar_tests {
         let r1 = alloc_factory(&universe, seg_id, cfg);
         assert_eq!(current_generation(&universe, r1), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_generation(&restored, r1),
             Some(1),
@@ -5943,8 +4201,8 @@ mod station_sidecar_tests {
         let r = alloc_station(&universe, seg_id);
         assert_eq!(current_generation(&universe, r), Some(0));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_generation(&restored, r),
             Some(0),
@@ -5971,7 +4229,7 @@ mod world_network_sidecar_tests {
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
-    use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId};
+    use factory_types::{PowerNetworkId, SegmentId};
 
     // ---------- PowerNetworkId ----------
 
@@ -6353,8 +4611,8 @@ mod world_network_sidecar_tests {
             .unwrap();
         assert_eq!(current_power_generation(&universe, net_c), Some(1));
 
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
+        let snap = universe.snapshot();
+        let restored = Universe::from_snapshot(snap);
         assert_eq!(
             current_power_generation(&restored, net_c),
             Some(1),
@@ -6367,86 +4625,6 @@ mod world_network_sidecar_tests {
                 .unwrap_err(),
             StaleRefError::Mismatch { .. },
         ));
-    }
-
-    // ---------- DroneNetworkId ----------
-
-    fn current_drone_generation(universe: &Universe, id: DroneNetworkId) -> Option<u16> {
-        universe.drone_network_generations.get(id.idx()).copied()
-    }
-
-    #[test]
-    fn drone_fresh_allocate_starts_at_generation_zero() {
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let id = universe.add_drone_network();
-        assert_eq!(current_drone_generation(&universe, id), Some(0));
-    }
-
-    #[test]
-    fn drone_multiple_allocates_grow_sidecar_without_bumping() {
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let a = universe.add_drone_network();
-        let b = universe.add_drone_network();
-        let c = universe.add_drone_network();
-        assert_eq!(current_drone_generation(&universe, a), Some(0));
-        assert_eq!(current_drone_generation(&universe, b), Some(0));
-        assert_eq!(current_drone_generation(&universe, c), Some(0));
-        assert_eq!(universe.drone_network_generations.len(), 3);
-    }
-
-    #[test]
-    fn drone_validate_accepts_current_generation() {
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let id = universe.add_drone_network();
-        universe.validate_drone_network_ref(id, 0).unwrap();
-    }
-
-    #[test]
-    fn drone_validate_rejects_generation_mismatch_on_live_slot() {
-        // With no remove path today, synthesize a mismatch by claiming
-        // a non-zero generation on a freshly-allocated slot.
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let id = universe.add_drone_network();
-        let err = universe.validate_drone_network_ref(id, 7).unwrap_err();
-        match err {
-            StaleRefError::Mismatch {
-                claimed_generation,
-                current_generation,
-                ..
-            } => {
-                assert_eq!(claimed_generation, 7);
-                assert_eq!(current_generation, 0);
-            }
-            StaleRefError::NotFound { .. } => panic!("expected Mismatch, got NotFound"),
-        }
-    }
-
-    #[test]
-    fn drone_validate_rejects_out_of_range_with_not_found() {
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let bogus = DroneNetworkId::new(99);
-        let err = universe.validate_drone_network_ref(bogus, 0).unwrap_err();
-        assert!(matches!(err, StaleRefError::NotFound { .. }));
-    }
-
-    #[test]
-    fn drone_rkyv_roundtrip_preserves_sidecar() {
-        let mut universe = Universe::new();
-        let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-        let a = universe.add_drone_network();
-        let b = universe.add_drone_network();
-
-        let bytes = universe.to_save_bytes().unwrap();
-        let restored = Universe::from_save_bytes(&bytes).unwrap();
-        assert_eq!(current_drone_generation(&restored, a), Some(0));
-        assert_eq!(current_drone_generation(&restored, b), Some(0));
-        assert!(restored.validate_drone_network_ref(a, 0).is_ok());
-        assert!(restored.validate_drone_network_ref(b, 0).is_ok());
     }
 }
 
@@ -6775,267 +4953,5 @@ mod world_power_sidecar_tests {
         assert_eq!(core::mem::size_of::<ActivePowerBufferId>(), 4);
         assert_eq!(core::mem::size_of::<PassiveGeneratorId>(), 4);
         assert_eq!(core::mem::size_of::<CyclicGeneratorId>(), 4);
-    }
-}
-
-#[cfg(test)]
-mod universe_context_tests {
-    //! Phase 2A — `UniverseContext` extraction / apply round trip.
-    //!
-    //! Universe-tier state lifts cleanly off the server-mode `Universe`,
-    //! ships through rkyv, and reapplies onto a fresh client-mode
-    //! `Universe` with no observable difference. World per-segment /
-    //! power state is *not* covered here — that's the per-world bundle's
-    //! job (Phase 2I).
-    use super::*;
-    use crate::world::snapshot::UniverseContext;
-    use crate::world::spatial_snapshot::SpatialUniverseContext;
-    use factory_spatial_types::WorldCoords;
-    use factory_types::ResearchTypeId;
-
-    fn seeded_server_universe() -> Universe {
-        let mut universe = Universe::new();
-        let w0 = universe.add_world(WorldCoords::new(1, 2, 3));
-        let _w1 = universe.add_world(WorldCoords::new(-4, 5, 6));
-        // Touch enough universe-tier state to differentiate from a
-        // freshly constructed client universe.
-        universe.set_research_cap(ResearchTypeId(0), 1_000);
-        universe.set_research_cap(ResearchTypeId(2), 42);
-        universe.set_drone_apply_delay(3);
-        let _net = universe.add_drone_network();
-        // Stash a flight in the active_flights registry so the
-        // projection round-trip has something to carry. Build the
-        // FlightInfo directly (bypassing the scheduler) — this test
-        // exercises the wire shape, not the simulation.
-        use factory_spatial_types::GlobalPosition;
-        use factory_spatial_types::{FlightDirection, FlightInfo};
-        use factory_types::{
-            FlightId, RequestId, StationId, StationRef, StationSlotId, TransportMode,
-        };
-        let src = StationRef::new(SegmentId::new(0, 0), StationId(1));
-        let dst = StationRef::new(SegmentId::new(1, 0), StationId(2));
-        let flight = FlightInfo {
-            flight_id: FlightId(1),
-            request_id: RequestId::new(0, 0, 1),
-            network_id: DroneNetworkId(0),
-            src,
-            dst,
-            direction: FlightDirection::Push,
-            transport_mode: TransportMode::Local,
-            item_type: 7,
-            quantity: 2,
-            src_slot: StationSlotId(0),
-            dst_slot: StationSlotId(0),
-            src_pos: GlobalPosition::at_origin(0, 0),
-            dst_pos: GlobalPosition::at_origin(10, 0),
-            energy_cost: 5,
-            dispatch_tick: 0,
-            dst_arrival_tick: 4,
-            return_tick: 8,
-        };
-        universe.active_flights.insert(
-            (flight.network_id, flight.flight_id),
-            ActiveFlight {
-                flight,
-                status: FlightStatus::Active,
-            },
-        );
-        // Force-advance the cursor to a non-zero tick so
-        // `last_drone_apply_tick` and `current_tick` come back equal.
-        universe.set_current_tick(17);
-        let _ = w0;
-        universe
-    }
-
-    /// Server universe → context → fresh client universe; assert
-    /// universe-tier fields match. Per-world simulation state is
-    /// intentionally not covered (Phase 2I).
-    #[test]
-    fn universe_context_round_trip() {
-        let server = seeded_server_universe();
-        let ctx = server.universe_context_snapshot();
-        // factory-spatial Step 5a-ii: the drone/spatial universe-tier
-        // fields (`drone_apply_delay`, `drone_networks`,
-        // `network_config_ids`/`active_flights` projection) moved off
-        // `UniverseContext` onto the sibling `SpatialUniverseContext`.
-        // Round-trip + apply BOTH halves so the drone assertions below
-        // still exercise genuine wire survival (the two appliers touch
-        // disjoint fields; order between them is immaterial).
-        let spatial = server.spatial_universe_context();
-
-        // rkyv round-trip the payload — this is what'll happen over
-        // the wire in Phase 2B.
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ctx).unwrap();
-        let rt: UniverseContext =
-            rkyv::from_bytes::<UniverseContext, rkyv::rancor::Error>(&bytes).unwrap();
-        let spatial_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&spatial).unwrap();
-        let spatial_rt: SpatialUniverseContext =
-            rkyv::from_bytes::<SpatialUniverseContext, rkyv::rancor::Error>(&spatial_bytes)
-                .unwrap();
-
-        let mut client = Universe::new_client();
-        client.apply_universe_context(rt);
-        client.apply_spatial_universe_context(spatial_rt);
-
-        assert_eq!(client.current_tick, server.current_tick);
-        assert_eq!(
-            client.research_caps.get(ResearchTypeId(0)),
-            Some(&1_000),
-            "research caps must survive round-trip",
-        );
-        assert_eq!(client.research_caps.get(ResearchTypeId(2)), Some(&42));
-        assert_eq!(client.research_caps.get(ResearchTypeId(1)), None);
-        assert_eq!(client.drone_apply_delay, server.drone_apply_delay);
-        assert_eq!(client.next_segment, server.next_segment);
-        assert_eq!(
-            client.drone_networks.len(),
-            server.drone_networks.len(),
-            "drone networks rehydrate byte-for-byte",
-        );
-        assert_eq!(
-            client.network_config_ids.len(),
-            server.network_config_ids.len(),
-            "network_config_ids cache rebuilds from drone_networks on apply",
-        );
-        assert_eq!(
-            client.worlds.len(),
-            server.worlds.len(),
-            "world metadata round-trips",
-        );
-        for (id, server_world) in server.worlds.iter() {
-            let client_world = client.worlds.get(id).expect("world present after apply");
-            assert_eq!(
-                client_world.coords(),
-                server_world.coords(),
-                "coords for world {:?} survive round-trip",
-                id,
-            );
-        }
-        assert_eq!(
-            client.active_flights.len(),
-            1,
-            "active_flights_projection rehydrates the render registry",
-        );
-        assert_eq!(
-            client.research_blocked_bitmap.count_ones(),
-            server.research_blocked_bitmap.count_ones(),
-        );
-    }
-
-    /// Re-applying the same context produces no observable change in
-    /// universe-tier fields (idempotence — codex F10).
-    #[test]
-    fn universe_context_idempotent_double_apply() {
-        let server = seeded_server_universe();
-        let ctx = server.universe_context_snapshot();
-
-        let mut client = Universe::new_client();
-        client.apply_universe_context(ctx.clone());
-        let tick_after_first = client.current_tick;
-        let networks_after_first = client.drone_networks.len();
-        let flights_after_first = client.active_flights.len();
-
-        client.apply_universe_context(ctx);
-        assert_eq!(client.current_tick, tick_after_first);
-        assert_eq!(client.drone_networks.len(), networks_after_first);
-        assert_eq!(client.active_flights.len(), flights_after_first);
-    }
-
-    /// REPLACE semantics: applying a context that names an existing
-    /// world with different coords overwrites the local coords. This
-    /// is the contract that differentiates `apply_universe_context`
-    /// from `ensure_world` (which preserves existing coords).
-    #[test]
-    fn universe_context_apply_replaces_world_coords() {
-        let mut client = Universe::new_client();
-        let w = client.add_world(WorldCoords::new(0, 0, 0));
-
-        let mut ctx = client.universe_context_snapshot();
-        // Mutate the world entry in the context to a different coord.
-        let coords_in = WorldCoords::new(99, -42, 7);
-        for entry in ctx.worlds.iter_mut() {
-            if entry.0 == w {
-                entry.1 = coords_in;
-            }
-        }
-
-        client.apply_universe_context(ctx);
-        assert_eq!(
-            client.worlds.get(w).unwrap().coords(),
-            coords_in,
-            "apply must overwrite world coords (REPLACE, not ensure)",
-        );
-    }
-
-    /// Worlds present in the context but missing locally are minted
-    /// with empty per-world state. The per-world simulation slice
-    /// (segments, power networks) arrives later via
-    /// `WorldSnapshotBundle` in Phase 2I; the placeholder world is
-    /// just the metadata bucket.
-    #[test]
-    fn universe_context_apply_creates_missing_world() {
-        let server = seeded_server_universe();
-        let ctx = server.universe_context_snapshot();
-
-        let mut client = Universe::new_client();
-        assert_eq!(client.worlds.len(), 0);
-        client.apply_universe_context(ctx);
-        assert_eq!(client.worlds.len(), server.worlds.len());
-        for (id, server_world) in server.worlds.iter() {
-            assert_eq!(
-                client.worlds.get(id).unwrap().coords(),
-                server_world.coords(),
-            );
-        }
-    }
-
-    /// `set_current_tick` advances the universe cursor unconditionally.
-    /// Used by the client `ResyncComplete` apply path (Phase 2J) once
-    /// the per-world bundles have landed.
-    #[test]
-    fn set_current_tick_advances_cursor() {
-        let mut client = Universe::new_client();
-        assert_eq!(client.current_tick, 0);
-        client.set_current_tick(123);
-        assert_eq!(client.current_tick, 123);
-    }
-
-    /// The bare spatial extractor leaves `assigned_worlds` empty —
-    /// that field is filled per-recipient by Phase 2B's server-side
-    /// wrapper (`build_spatial_universe_context_snapshot`).
-    /// factory-spatial Step 5a-ii relocated it onto
-    /// `SpatialUniverseContext`.
-    #[test]
-    fn bare_extractor_leaves_assigned_worlds_empty() {
-        let server = seeded_server_universe();
-        let spatial = server.spatial_universe_context();
-        assert!(spatial.assigned_worlds.is_empty());
-    }
-
-    /// `last_drone_apply_tick` is stamped equal to `current_tick` at
-    /// extraction time (now on `SpatialUniverseContext`, 5a-ii). The
-    /// receiving client uses it to reject older buffered drone outputs
-    /// as replays.
-    #[test]
-    fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
-        let server = seeded_server_universe();
-        let spatial = server.spatial_universe_context();
-        assert_eq!(spatial.last_drone_apply_tick, server.current_tick);
-    }
-
-    /// `drone_apply_delay` floors at 1 on apply, mirroring the floor
-    /// in `Universe::set_drone_apply_delay` and the rehydrate path in
-    /// `apply_spatial_snapshot`. factory-spatial Step 5a-ii relocated
-    /// the field + the `.max(1)` floor onto
-    /// `apply_spatial_universe_context`.
-    #[test]
-    fn apply_universe_context_floors_drone_apply_delay() {
-        let server = seeded_server_universe();
-        let mut spatial = server.spatial_universe_context();
-        spatial.drone_apply_delay = 0;
-
-        let mut client = Universe::new_client();
-        client.apply_spatial_universe_context(spatial);
-        assert_eq!(client.drone_apply_delay, 1, "floor must clamp to 1");
     }
 }

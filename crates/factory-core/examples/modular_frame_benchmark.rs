@@ -23,6 +23,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{EdgeSpec, Endpoint, FactoryBuilder, RouterPortKind};
 use factory_core::utils::{SegmentBuilder, print_batch_metrics};
 use factory_core::world::{Segment, Universe};
+use factory_spatial::SpatialSim;
 use factory_types::{ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId};
 
 // === Item Types ===
@@ -517,6 +518,7 @@ fn main() {
 
     // Create universe
     let mut universe = Universe::new_with_threads(config.thread_count);
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Create power node and generator
@@ -555,7 +557,7 @@ fn main() {
             cfg,
             &universe,
         );
-        let seg_id = universe.add_segment(world, segment).unwrap();
+        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         segment_ids.push(seg_id);
     }
 
@@ -565,7 +567,7 @@ fn main() {
 
     eprintln!("Running {} ticks...", config.num_ticks);
     for _ in 0..config.num_ticks {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let elapsed = start.elapsed();

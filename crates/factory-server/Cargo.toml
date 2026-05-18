@@ -9,6 +9,11 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# factory-spatial Step 5c-ii: the embedder pairs a `SpatialSim` with
+# the `Universe` (the drone subsystem moved off `Universe` onto the
+# external driver). `universe.run()` → `spatial.tick(&mut universe)`;
+# drone-API reads → `spatial.*`.
+factory-spatial = { workspace = true }
 factory-protocol = { workspace = true }
 factory-spatial-protocol = { workspace = true }
 tracing = { workspace = true }

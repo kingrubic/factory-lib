@@ -12,8 +12,10 @@
 //!    [`Universe::from_snapshot`](crate::world::Universe::from_snapshot) — produces a plain [`UniverseSnapshot`] value.
 //!    Useful when the caller only needs round-tripping within the process
 //!    (e.g. `state_hash`, client sync, test fixtures).
-//! 2. **Versioned save blob** via [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) /
-//!    [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes) — wraps the snapshot in a header + gzip
+//! 2. **Versioned save blob** via `SpatialSim::to_save_bytes` /
+//!    `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the
+//!    combined core⊕spatial save blob moved to the `factory-spatial`
+//!    driver) — wraps the snapshot in a header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
 //!    `Vec<u8>` / `&[u8]` blobs and leaves durability concerns (atomic
@@ -49,13 +51,13 @@
 //! of a serialized type (including transitively reachable types like
 //! `Segment`) breaks the archived format. Per the project's "breaking
 //! changes are acceptable" policy, we do not implement a migration layer:
-//! bump [`SAVE_VERSION`] on any breaking change, and [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes)
+//! bump [`SAVE_VERSION`] on any breaking change, and `SpatialSim::from_save_bytes`
 //! returns [`SaveError::VersionMismatch`] on mismatched blobs.
 //!
 //! # Thread pool
 //!
 //! The worker thread pool is not persisted. [`Universe::from_snapshot`](crate::world::Universe::from_snapshot) and
-//! [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes) produce a sequential (single-worker) `Universe`;
+//! `SpatialSim::from_save_bytes` produce a sequential (single-worker) `Universe`;
 //! reconstruct via [`Universe::new_with_threads`](crate::world::Universe::new_with_threads)
 //! or [`Universe::new_with_pool`](crate::world::Universe::new_with_pool) afterwards to
 //! restore parallelism.
@@ -335,7 +337,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `transport_cost_registry`, `drone_apply_delay`,
 ///   `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
 ///   sibling) regrouped out of the monolithic `UniverseSnapshot` into
-///   the sibling [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot);
+///   the sibling `SpatialSnapshot` (factory-spatial Step 5c-ii: in
+///   the `factory-spatial` crate);
 ///   the save blob is now
 ///   `SaveBlob``{ universe,
 ///   spatial }` and `Universe::state_hash` hashes that combined blob.
@@ -365,10 +368,10 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   re-records.
 pub const SAVE_VERSION: u32 = 6;
 
-/// Error returned by [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes) / [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes).
-///
-/// [`Universe::to_save_bytes`](crate::world::Universe::to_save_bytes): super::orchestrator::Universe::to_save_bytes
-/// [`Universe::from_save_bytes`](crate::world::Universe::from_save_bytes): super::orchestrator::Universe::from_save_bytes
+/// Error returned by `SpatialSim::to_save_bytes` /
+/// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the
+/// combined core⊕spatial save blob lives on the `factory-spatial`
+/// driver; this error type stays core).
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an

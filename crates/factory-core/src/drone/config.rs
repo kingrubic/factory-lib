@@ -3,7 +3,8 @@
 //! Station configuration (`StationConfig`, `StationSlotConfig`, `DroneModeConfig`)
 //! defines per-station structure. Per-network transport cost configuration
 //! (`TransportCostConfig`, `TransportCostConfigRegistry`) lives in
-//! [`super::transport_cost`].
+//! the `factory-spatial` crate's `transport_cost` module
+//! (factory-spatial Step 5c-ii).
 
 use factory_types::{CompactEnergy, CompactPower, ItemType, SlotLimitConfigId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};

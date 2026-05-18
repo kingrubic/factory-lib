@@ -23,7 +23,8 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_core::world::{FlightStatus, StationSpec, Universe};
+use factory_core::world::{StationSpec, Universe};
+use factory_spatial::{FlightStatus, SpatialSim};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
@@ -200,6 +201,7 @@ use factory_core::logistics::SlotLimitConfigRegistry;
 /// captured flight.
 fn run_until_outbound_flight(
     universe: &mut Universe,
+    spatial: &mut SpatialSim,
     max_ticks: Ticks,
 ) -> (
     DroneNetworkId,
@@ -207,8 +209,8 @@ fn run_until_outbound_flight(
     factory_spatial_types::FlightInfo,
 ) {
     for _ in 0..max_ticks {
-        universe.run();
-        let active: Vec<_> = universe.active_flights().collect();
+        spatial.tick(universe);
+        let active: Vec<_> = spatial.active_flights().collect();
         if active.len() == 1 {
             let af = active[0];
             // Mid-Outbound: Dispatch event has fired (current_tick is
@@ -229,7 +231,7 @@ fn run_until_outbound_flight(
     panic!(
         "no mid-Outbound flight after {} ticks (active_flights={})",
         max_ticks,
-        universe.active_flights().count()
+        spatial.active_flights().count()
     );
 }
 
@@ -259,6 +261,7 @@ fn run_until_outbound_flight(
 #[test]
 fn cross_world_push_world_removal_supplier_recovers_drone() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let cfg = TEST_CFG;
 
@@ -268,7 +271,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
     let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
-    let drone_network = universe.add_drone_network();
+    let drone_network = spatial.add_drone_network();
 
     let supplier_seg = build_push_supplier_segment(
         SegmentId::new(0, 0),
@@ -279,7 +282,9 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    let supplier_seg_id = universe.add_segment(world_a, supplier_seg).unwrap();
+    let supplier_seg_id = spatial
+        .add_segment(&mut universe, world_a, supplier_seg)
+        .unwrap();
 
     let demander_seg = build_demander_segment(
         SegmentId::new(1, 0),
@@ -288,13 +293,16 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         GlobalPosition::at_origin(80, 0),
         cfg,
     );
-    let _demander_seg_id = universe.add_segment(world_b, demander_seg).unwrap();
+    let _demander_seg_id = spatial
+        .add_segment(&mut universe, world_b, demander_seg)
+        .unwrap();
 
     // Drive ticks until we have a mid-Outbound flight from A to B.
     // Defaults: local_static_ticks=30, local_distance_per_tick=10 →
     // travel ~38 ticks one-way over distance 80; dispatch typically
     // ~10-20 ticks in.
-    let (network_id, flight_id, flight_info) = run_until_outbound_flight(&mut universe, 60);
+    let (network_id, flight_id, flight_info) =
+        run_until_outbound_flight(&mut universe, &mut spatial, 60);
     assert_eq!(flight_info.src.segment, supplier_seg_id);
     assert_eq!(
         flight_info.direction,
@@ -346,10 +354,10 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // status is still `Active` and the supplier's drone counters are
     // unchanged.
     // -----------------------------------------------------------------
-    universe.cascade_drone_state_for_removed_world(world_b);
-    universe.remove_world_cache(world_b);
+    spatial.cascade_drone_state_for_removed_world(&universe, world_b);
+    spatial.remove_world_cache(&mut universe, world_b);
 
-    let af = universe
+    let af = spatial
         .flight(network_id, flight_id)
         .expect("flight still in registry after cascade");
     assert_eq!(
@@ -377,12 +385,12 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // `ConvertedReturning { new_return_tick }`, and the supplier
     // segment gets a re-queued `Return` event at `new_return_tick`.
     // -----------------------------------------------------------------
-    let apply_at_tick = universe.current_tick() + universe.drone_apply_delay();
+    let apply_at_tick = universe.current_tick() + spatial.drone_apply_delay();
     while universe.current_tick() <= apply_at_tick {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
-    let af = universe
+    let af = spatial
         .flight(network_id, flight_id)
         .expect("flight still in registry post-apply");
     let new_return_tick = match af.status {
@@ -401,7 +409,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // fires on the supplier's segment and the drone counters restore.
     // -----------------------------------------------------------------
     while universe.current_tick() <= new_return_tick + 2 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let supplier_in_flight_after = supplier_arc
@@ -434,8 +442,9 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
 /// this returns, the universe's cleanup buffer holds the cross-world
 /// `Converted` entry — the precondition for the snapshot APIs'
 /// "no mid-tick capture" assertion to fire.
-fn build_universe_with_pending_drone_cleanup() -> (Universe, WorldId) {
+fn build_universe_with_pending_drone_cleanup() -> (Universe, SpatialSim, WorldId) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let cfg = TEST_CFG;
 
@@ -445,7 +454,7 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, WorldId) {
     let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
     let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
-    let drone_network = universe.add_drone_network();
+    let drone_network = spatial.add_drone_network();
 
     let supplier_seg = build_push_supplier_segment(
         SegmentId::new(0, 0),
@@ -456,7 +465,9 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, WorldId) {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    universe.add_segment(world_a, supplier_seg).unwrap();
+    spatial
+        .add_segment(&mut universe, world_a, supplier_seg)
+        .unwrap();
 
     let demander_seg = build_demander_segment(
         SegmentId::new(1, 0),
@@ -465,42 +476,54 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, WorldId) {
         GlobalPosition::at_origin(80, 0),
         cfg,
     );
-    universe.add_segment(world_b, demander_seg).unwrap();
+    spatial
+        .add_segment(&mut universe, world_b, demander_seg)
+        .unwrap();
 
-    let _ = run_until_outbound_flight(&mut universe, 60);
-    universe.cascade_drone_state_for_removed_world(world_b);
-    (universe, world_b)
+    let _ = run_until_outbound_flight(&mut universe, &mut spatial, 60);
+    spatial.cascade_drone_state_for_removed_world(&universe, world_b);
+    (universe, spatial, world_b)
 }
 
-/// `Universe::snapshot()` must panic when the drone-cleanup buffer is
-/// non-empty. Capturing a snapshot in this state would silently drop the
-/// pending cleanup signals (the field is not serialized), so the API
-/// hard-fails instead of allowing the silent data loss.
+/// `SpatialSim::spatial_snapshot()` must panic when the drone-cleanup
+/// buffer is non-empty. Capturing a snapshot in this state would
+/// silently drop the pending cleanup signals (the field is not
+/// serialized), so the API hard-fails instead of allowing the silent
+/// data loss.
+///
+/// factory-spatial Step 5c-ii: the `pending_drone_demand_expirations`
+/// drone-cleanup buffer + its mid-tick-capture guard moved off
+/// `Universe` onto `SpatialSim`. `Universe::snapshot()` now guards only
+/// the `structural_log` half (empty after a cascade-only path, so it
+/// would not fire here); the drone-cleanup-buffer half this test
+/// exercises is asserted by the paired `SpatialSim::spatial_snapshot`.
 #[test]
-#[should_panic(expected = "Universe::snapshot called mid-tick")]
+#[should_panic(expected = "SpatialSim::spatial_snapshot called mid-tick")]
 fn snapshot_panics_with_pending_drone_cleanup() {
-    let (universe, _world_b) = build_universe_with_pending_drone_cleanup();
-    let _ = universe.snapshot();
+    let (universe, spatial, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _ = spatial.spatial_snapshot(&universe);
 }
 
-/// `Universe::universe_context_snapshot()` has the same precondition.
-/// It's the wire-payload sibling of `snapshot()`; mid-tick capture
-/// would corrupt the resync stream.
+/// `SpatialSim::spatial_universe_context()` has the same precondition.
+/// It's the wire-payload sibling of `spatial_snapshot()`; mid-tick
+/// capture would corrupt the resync stream.
 #[test]
-#[should_panic(expected = "Universe::universe_context_snapshot called mid-tick")]
+#[should_panic(expected = "SpatialSim::spatial_universe_context called mid-tick")]
 fn universe_context_snapshot_panics_with_pending_drone_cleanup() {
-    let (universe, _world_b) = build_universe_with_pending_drone_cleanup();
-    let _ = universe.universe_context_snapshot();
+    let (universe, spatial, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _ = spatial.spatial_universe_context(&universe);
 }
 
-/// After a `run()` call, the cleanup buffer drains. Snapshots in the
-/// post-run state are valid — no panic. Companion to the two panic
+/// After a `tick()` call, the cleanup buffer drains. Snapshots in the
+/// post-tick state are valid — no panic. Companion to the two panic
 /// tests above.
 #[test]
 fn snapshot_succeeds_after_run_drains_cleanup_buffer() {
-    let (mut universe, _world_b) = build_universe_with_pending_drone_cleanup();
-    let _outputs = universe.run();
+    let (mut universe, mut spatial, _world_b) = build_universe_with_pending_drone_cleanup();
+    let _outputs = spatial.tick(&mut universe);
     // Buffer drained; both snapshot APIs are now valid.
     let _ = universe.snapshot();
     let _ = universe.universe_context_snapshot();
+    let _ = spatial.spatial_snapshot(&universe);
+    let _ = spatial.spatial_universe_context(&universe);
 }

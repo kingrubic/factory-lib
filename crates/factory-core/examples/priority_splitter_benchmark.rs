@@ -22,6 +22,7 @@ use factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
 use factory_core::utils::builders::{EdgeSpec, Endpoint, RouterPortKind, SegmentBuilder};
 use factory_core::utils::print_batch_metrics;
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{BeltDistance, BeltSpeed, ItemType, SlotLimitConfigId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -189,6 +190,7 @@ fn main() {
     eprintln!();
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.set_stack_size_config(StackSizeConfig::new(1));
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -200,18 +202,18 @@ fn main() {
         &universe,
         world,
     );
-    let seg_id = universe.add_segment(world, segment).unwrap();
+    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Warmup: 100 ticks to fill pipeline
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     eprintln!("Running {} ticks...", config.num_ticks);
     let start = Instant::now();
 
     for _ in 0..config.num_ticks {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let elapsed = start.elapsed();

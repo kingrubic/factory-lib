@@ -14,6 +14,7 @@ use super::super::common::{
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{StorageId, StorageRef};
 
 // Factory timing
@@ -23,6 +24,7 @@ const ENERGY_PER_TICK: u64 = 100;
 #[test]
 fn production_chain_produces_items() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
 
     // Create a power node (4 factories at 100 energy each = 400 J/tick)
@@ -42,10 +44,10 @@ fn production_chain_produces_items() {
         &universe,
         world,
     );
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run for 100 ticks
-    run_checked(&mut universe, segment_id, 100);
+    run_checked(&mut universe, &mut spatial, segment_id, 100);
 
     // Verify power satisfaction
     assert_eq!(

@@ -2,7 +2,7 @@
 //!
 //! These tests verify the coordinate system and `TransportCostConfig` behavior.
 
-use factory_core::drone::TransportCostConfig;
+use factory_spatial::{SpatialSim, TransportCostConfig};
 use factory_spatial_types::GlobalPosition;
 
 // Note: Tests for set_station_coords/station_coords require actual stations
@@ -59,8 +59,9 @@ fn transport_cost_config_registry_via_world() {
     use factory_core::world::Universe;
 
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let config_id = universe.add_transport_cost_config(TransportCostConfig {
+    let config_id = spatial.add_transport_cost_config(TransportCostConfig {
         local_static_energy: 10,
         local_energy_per_distance: 5,
         local_static_ticks: 20,
@@ -72,13 +73,13 @@ fn transport_cost_config_registry_via_world() {
         max_drone_capacity: 0,
     });
 
-    let config = universe.transport_cost_registry().get(config_id);
+    let config = spatial.transport_cost_registry().get(config_id);
     assert_eq!(config.local_static_energy, 10);
     assert_eq!(config.global_static_energy, 200);
 
     // Create a drone network using this config
-    let _network_id = universe.add_drone_network_with_config(config_id);
-    assert_eq!(universe.drone_network_count(), 1);
+    let _network_id = spatial.add_drone_network_with_config(config_id);
+    assert_eq!(spatial.drone_network_count(), 1);
 }
 
 #[test]

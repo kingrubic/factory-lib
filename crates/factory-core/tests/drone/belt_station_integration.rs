@@ -1,14 +1,13 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
-use factory_core::drone::{
-    CAPACITY_BROADCAST_INTERVAL, StationConfig, StationSlotConfig, TransportCostConfig,
-};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_core::world::{StorageSpec, Universe};
+use factory_spatial::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig};
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
@@ -24,12 +23,14 @@ const ITEM_A: ItemType = 1;
 /// Creates a universe with power, a drone network, and a slot limit config.
 fn setup_world() -> (
     Universe,
+    SpatialSim,
     WorldId,
     PowerNodeRef,
     PowerNetworkRef,
     SlotLimitConfigId,
 ) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -45,9 +46,9 @@ fn setup_world() -> (
         .unwrap()
         .attach_passive_generator(_gen, power_node)
         .unwrap();
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, world, power_node, network, cfg)
+    (universe, spatial, world, power_node, network, cfg)
 }
 
 /// Creates a second power node + network in the same universe for a second segment.
@@ -170,7 +171,7 @@ fn demand_station_spec(
 /// (demand station → belt → storage).
 #[test]
 fn drone_delivers_items_belt_carries_to_storage() {
-    let (mut universe, world, power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node_a, power_net_a, cfg) = setup_world();
     let (power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: source factory + supply station
@@ -179,7 +180,9 @@ fn drone_delivers_items_belt_carries_to_storage() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -207,7 +210,9 @@ fn drone_delivers_items_belt_carries_to_storage() {
         .storage(1000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -230,7 +235,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
 
     // Run enough ticks for: capacity broadcast + scheduling + flight + belt travel
     for _ in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Supply station should have fewer items
@@ -266,14 +271,16 @@ fn drone_delivers_items_belt_carries_to_storage() {
 /// Belt fills empty supply station → drone fires when demand-side min_batch met.
 #[test]
 fn supply_station_fills_via_belt_then_drone_fires() {
-    let (mut universe, world, power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: source factory → belt → supply station (starts empty)
     let segment_a = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 10).with_power_consumer(power_node_a, 100))
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -295,7 +302,9 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -307,7 +316,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
 
     // Run enough ticks: factory produces, belt fills supply, drone delivers
     for _ in 0..400 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Supply station should have been populated by belt
@@ -337,13 +346,13 @@ fn supply_station_fills_via_belt_then_drone_fires() {
 /// Station should sleep (demand fully satisfied), then wake when belt drains items.
 #[test]
 fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
-    let (mut universe, world, _power_node, _power_net, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, _power_net, cfg) = setup_world();
 
     // Build segment with a storage
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add demand station → belt → storage
     let result = {
@@ -392,7 +401,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
 
     // Run a few ticks for demand evaluation
     for _ in 0..3 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Station should be asleep — demand is fully satisfied (no space_needed)
@@ -403,7 +412,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
 
     // Run more ticks — belt drains items → became_non_full fires → station wakes
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Items should have moved to storage
@@ -422,11 +431,11 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
 /// Station with demand but no supplier uses timed wake to retry.
 #[test]
 fn station_timed_wake_retries_demand() {
-    let (mut universe, world, _power_node, _power_net, _cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, _power_net, _cfg) = setup_world();
 
     // Build segment with just a demand station — no suppliers anywhere
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -447,7 +456,7 @@ fn station_timed_wake_retries_demand() {
     .unwrap();
 
     // Run 1 tick — station processes demand, finds no supplier, sleeps with timed wake
-    universe.run();
+    spatial.tick(&mut universe);
 
     // Station should be asleep with a scheduled wake
     assert!(
@@ -471,7 +480,7 @@ fn station_timed_wake_retries_demand() {
 
     // Run past the scheduled wake tick
     for _ in 0..(CAPACITY_BROADCAST_INTERVAL + 5) {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // After the timed wake fires, the station wakes, finds no supplier, and sleeps again.
@@ -494,14 +503,14 @@ fn station_timed_wake_retries_demand() {
 /// Belt should stall when slot fills up, then resume when output belt drains the slot.
 #[test]
 fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
-    let (mut universe, world, _power_node, _power_net, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, _power_net, cfg) = setup_world();
 
     // Build segment with a source storage
     let segment = SegmentBuilder::new()
         .storage(1000, cfg) // StorageId(0) — source
         .storage(1000, cfg) // StorageId(1) — destination
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Pre-fill source storage with items.
     // PR4 dropped the immediate Universe::storage_push_stacks shim;
@@ -555,7 +564,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
         .unwrap();
     // Run ticks until station slot fills up
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let slot_items = station_slot_items(&universe, segment_id, local_id.0, 0);
@@ -580,7 +589,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
 
     // Run more ticks — output belt drains slot → became_non_full → input belt wakes
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Destination storage should have items
@@ -626,12 +635,14 @@ fn setup_world_with_drone_capacity(
     max_drone_capacity: u16,
 ) -> (
     Universe,
+    SpatialSim,
     WorldId,
     PowerNodeRef,
     PowerNetworkRef,
     SlotLimitConfigId,
 ) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -652,24 +663,26 @@ fn setup_world_with_drone_capacity(
         max_drone_capacity,
         ..TransportCostConfig::default()
     };
-    let config_id = universe.add_transport_cost_config(config);
-    universe.add_drone_network_with_config(config_id);
+    let config_id = spatial.add_transport_cost_config(config);
+    spatial.add_drone_network_with_config(config_id);
 
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-    (universe, world, power_node, network, cfg)
+    (universe, spatial, world, power_node, network, cfg)
 }
 
 /// Drone delivers to sleeping station → belt wakes → items flow to storage.
 #[test]
 fn drone_delivery_wakes_sleeping_output_belt() {
-    let (mut universe, world, _power_node_a, power_net_a, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
     // Segment A: supply station pre-filled with items
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -694,7 +707,9 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -714,7 +729,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 
     // Let belts settle — output belt should go to sleep (no items in station slot)
     for _ in 0..20 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let storage_ref = StorageRef::new(seg_b_id, StorageId::new(0));
@@ -722,7 +737,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 
     // Run enough ticks for drone to deliver and belt to carry items
     for _ in 0..300 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_after = universe.storage_item_count(storage_ref).unwrap();
@@ -752,7 +767,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
 #[test]
 fn belt_respects_reserved_incoming_during_drone_flight() {
     // max_drone_capacity=50 so we get a predictable reservation amount
-    let (mut universe, world, _power_node_a, power_net_a, cfg) =
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) =
         setup_world_with_drone_capacity(50);
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
@@ -760,7 +775,9 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -786,7 +803,9 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg) // StorageId(0) — source for belt
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -827,7 +846,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     // The belt fix should prevent items from entering space reserved for drone deliveries.
     let mut saw_reservation = false;
     for tick in 0..400 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let items = station_slot_items(&universe, seg_b_id, 0, 0);
         let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
@@ -863,7 +882,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 #[test]
 fn concurrent_drone_deliveries_respect_capacity() {
     // max_drone_capacity=50 so each delivery is at most 50 items
-    let (mut universe, world, _power_node_a, power_net_a, cfg) =
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) =
         setup_world_with_drone_capacity(50);
     let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
 
@@ -871,7 +890,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
     let segment_a = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_a_id = universe.add_segment(world, segment_a).unwrap();
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -902,7 +923,9 @@ fn concurrent_drone_deliveries_respect_capacity() {
     let segment_b = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let seg_b_id = universe.add_segment(world, segment_b).unwrap();
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -918,7 +941,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
 
     // Run the simulation and verify bounded overshoot
     for tick in 0..400 {
-        universe.run();
+        spatial.tick(&mut universe);
 
         let items = station_slot_items(&universe, seg_b_id, 0, 0);
 

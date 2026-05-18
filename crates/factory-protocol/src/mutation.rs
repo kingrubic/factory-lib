@@ -708,6 +708,7 @@ pub struct AppliedUniverseMutation {
 /// [`apply_pending_universe_mutations_impl`]: ../../factory_server/index.html
 pub fn apply_universe_op(
     universe: &mut factory_core::world::Universe,
+    spatial: &mut factory_spatial::SpatialSim,
     op: UniverseOp,
 ) -> UniverseOpOutcome {
     // `UniverseOp` is `#[non_exhaustive]` for downstream consumers,
@@ -813,9 +814,9 @@ pub fn apply_universe_op(
         // as a Phase-4 follow-up if observed memory pressure surfaces.
         UniverseOp::RemoveWorld { world_id } => {
             if !universe.is_client_mirror() {
-                universe.cascade_drone_state_for_removed_world(world_id);
+                spatial.cascade_drone_state_for_removed_world(universe, world_id);
             }
-            let world_removed = universe.remove_world_cache(world_id);
+            let world_removed = spatial.remove_world_cache(universe, world_id);
             UniverseOpOutcome { world_removed }
         }
     }

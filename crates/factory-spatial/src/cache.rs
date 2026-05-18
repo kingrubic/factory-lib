@@ -9,7 +9,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::drone::transport::TransportDistance;
+use crate::transport::TransportDistance;
 use factory_spatial_types::CapacityUpdate;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode};

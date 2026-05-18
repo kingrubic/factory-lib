@@ -3,6 +3,7 @@
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
+use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, FactoryRef, PowerRole, PoweredEntityId, SegmentId};
 
 #[test]
@@ -411,7 +412,8 @@ fn network_merge_syncs_factory_configs() {
         .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(2, 10, 1).with_power_consumer(node_b, 150))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let mut spatial = SpatialSim::new();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Verify initial state
     {
@@ -479,7 +481,8 @@ fn network_split_syncs_factory_configs() {
         .factory(FactoryBuilder::source(1, 10, 1).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(2, 10, 1).with_power_consumer(node_c, 150))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let mut spatial = SpatialSim::new();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let factory_1 = FactoryId::new(0);
     let factory_2 = FactoryId::new(1);
@@ -527,7 +530,8 @@ fn attach_detach_syncs_factory_config() {
     let mut fb = FactoryBuilder::source(1, 1, 1);
     fb.power_role = PowerRole::consumer(100);
     let segment = SegmentBuilder::new().factory(fb).build();
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let mut spatial = SpatialSim::new();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -766,7 +770,8 @@ fn reject_power_independent_factory_attachment() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(1, 1, 1)) // No power participation
         .build();
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let mut spatial = SpatialSim::new();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
     let entity = PoweredEntityId::Factory(factory_ref);

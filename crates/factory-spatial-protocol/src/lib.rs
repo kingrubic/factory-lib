@@ -23,7 +23,7 @@
 //! `factory_spatial::*`; the wire byte-shape is path-independent.
 
 pub use factory_core::drone::{CancelFlightRef, CancelOp};
-pub use factory_core::world::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
+pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use factory_spatial_types::{DemandExpired, FlightInfo};
 
 use factory_types::Ticks;

@@ -4,7 +4,6 @@
 //! client and server execute identically for deterministic simulation.
 
 pub mod compiled_state;
-mod drone_coord;
 mod fluid_api;
 pub mod graph;
 
@@ -17,13 +16,18 @@ pub mod power_wire_validate;
 mod ref_validation;
 pub mod segment;
 pub mod snapshot;
-pub mod spatial_snapshot;
 pub mod validation;
 mod view;
 pub mod wire_ops;
 
+// factory-spatial Step 5c-ii (P-CRATE): `drone_coord` (the scheduler
+// IPC + `NetworkOutputs`/`CollectedPending`) and `spatial_snapshot`
+// (`SpatialSnapshot`/`SpatialUniverseContext`/`SpatialWorldBundle`/
+// `SaveBlob`) moved to the `factory-spatial` crate. Downstream names
+// them via `factory_spatial::*` (and `factory-spatial-protocol`
+// re-exports the `Spatial*` carriers from there). No `core → spatial`
+// Cargo edge.
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
-pub use drone_coord::NetworkOutputs;
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
     BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,
@@ -34,9 +38,12 @@ pub use mutation::{
     PendingRouterId, PendingStationId, PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec,
     SegmentMutation, SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
 };
+// factory-spatial Step 5c-ii: `ActiveFlight`/`FlightStatus` (the
+// render-only flight registry, tied to the moved cancel-lane) moved to
+// `factory_spatial::{ActiveFlight, FlightStatus}` with the `SpatialSim`
+// driver.
 pub use orchestrator::{
-    ActiveFlight, AddSegmentError, FlightStatus, InsertError, RemovedWorldCache,
-    SegmentEntityError, Universe, World,
+    AddSegmentError, InsertError, RemovedWorldCache, SegmentEntityError, Universe, World,
 };
 pub use power_wire_apply::{PowerTopologyApplyResult, apply_power_topology_ops, apply_world_ops};
 pub use power_wire_ops::{
@@ -44,12 +51,15 @@ pub use power_wire_ops::{
     PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
-pub use ref_validation::StaleRefError;
+// `check_dense_map_generation` re-exported as a `pub` STAY-core seam
+// (factory-spatial Step 5c-ii) so the relocated
+// `factory_spatial::SpatialSim::validate_drone_network_ref` can call
+// it cross-crate.
+pub use ref_validation::{StaleRefError, check_dense_map_generation};
 pub use segment::Segment;
 pub use snapshot::{
     SAVE_MAGIC, SAVE_VERSION, SaveError, UniverseContext, UniverseSnapshot, WorldSnapshot,
 };
-pub use spatial_snapshot::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use validation::{
     CompilationEligibility, FlowGraph, ValidationError, ValidationResult, ValidationWarning,
     validate_compilation_eligibility,

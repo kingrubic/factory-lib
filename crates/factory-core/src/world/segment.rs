@@ -187,7 +187,13 @@ pub struct Segment {
     /// Segment-local belt-coupled **core port endpoint**: station
     /// storage + the generic effect-apply queue. Stays in
     /// `factory-core` (factory-spatial extraction Step 4a).
-    pub(super) port_state: SegmentPortState,
+    ///
+    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): the relocated
+    /// `factory_spatial::SpatialSim` cancel-lane accesses this field
+    /// directly cross-crate (verbatim disjoint-field-borrow body —
+    /// `seg.port_state.station_arrays_mut()`). Pure visibility
+    /// promotion, zero behavior (diff-gate audited).
+    pub port_state: SegmentPortState,
     // Segment-local **scheduler-facing** state (`SegmentSpatialState` =
     // drone IPC queues + the pending-request reservation ledger) no
     // longer lives on `Segment`: factory-spatial Step 5a-i (Blocker B,
@@ -714,8 +720,14 @@ impl Segment {
     }
 
     /// Sets the bitmap of research types that are currently at their cap.
-    /// Called by Universe before each `run()`.
-    pub(crate) fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
+    /// Called by the `factory_spatial::SpatialSim::tick` pre-drain loop
+    /// before the closed core tick (factory-spatial Step 5c-ii).
+    ///
+    /// `pub` STAY-core seam (5c-ii): the relocated `SpatialSim::tick`
+    /// drone pre-phase calls this cross-crate (verbatim from the former
+    /// `Universe::run` pre-drain loop). Pure visibility promotion, zero
+    /// behavior (diff-gate audited).
+    pub fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
         self.research_blocked.clone_from(blocked);
     }
 

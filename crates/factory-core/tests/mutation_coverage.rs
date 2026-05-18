@@ -21,6 +21,8 @@ use factory_core::world::mutation::{
 };
 use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
 
+use factory_spatial::SpatialSim;
+
 /// Assert that `failures` has exactly one `StaleRef` entry at `op_index: 0`
 /// matching the expected kind and detail. Shared by the wire-ingress
 /// tombstone/mismatch tests so each test body stays focused on its
@@ -1029,6 +1031,7 @@ fn remove_factory_cascade_then_continue_execution() {
     use factory_types::{FactoryId, StorageId, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1055,13 +1058,13 @@ fn remove_factory_cascade_then_continue_execution() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
 
     // Run to establish steady state
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_before = universe.storage_item_count(storage_ref).unwrap();
@@ -1079,7 +1082,7 @@ fn remove_factory_cascade_then_continue_execution() {
     // Continue running — should not panic, factory 1 keeps producing
     checker.reset_from_world(&universe);
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1099,6 +1102,7 @@ fn remove_storage_cascade_then_continue_execution() {
     use factory_types::StorageRef;
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1126,13 +1130,13 @@ fn remove_storage_cascade_then_continue_execution() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_b_before = universe.storage_item_count(storage_b).unwrap();
@@ -1150,7 +1154,7 @@ fn remove_storage_cascade_then_continue_execution() {
     // Continue running — should not panic
     checker.reset_from_world(&universe);
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1170,6 +1174,7 @@ fn remove_router_cascade_then_continue_execution() {
     use factory_types::{RouterId, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1199,14 +1204,14 @@ fn remove_router_cascade_then_continue_execution() {
         )
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_a = universe.storage_item_count(storage_a).unwrap();
@@ -1228,7 +1233,7 @@ fn remove_router_cascade_then_continue_execution() {
     // Continue running — no panic
     checker.reset_from_world(&universe);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1256,6 +1261,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1275,7 +1281,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
 
     // Start with an empty segment, add one source → storage via mutation
     let segment = empty_segment();
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let commit = {
         let mut batch = SegmentMutationBatch::new();
@@ -1311,7 +1317,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     // Run 100 ticks (steady state with one source)
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_at_100 = universe.storage_item_count(storage_ref).unwrap();
@@ -1345,7 +1351,7 @@ fn add_factory_to_running_segment_integrates_into_execution() {
     // Run 100 more ticks
     checker.reset_from_world(&universe);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_at_200 = universe.storage_item_count(storage_ref).unwrap();
@@ -1371,6 +1377,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1389,7 +1396,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
         .unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Source → Belt → Storage A; Storage B exists unconnected
     let commit = {
@@ -1433,7 +1440,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     // Run 50 ticks — items flow to storage A
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_a_before = universe.storage_item_count(storage_a).unwrap();
@@ -1468,7 +1475,7 @@ fn reconnect_edge_redirects_belt_to_new_storage() {
     // Run 200 ticks — items should now flow to storage B
     checker.reset_from_world(&universe);
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1495,6 +1502,7 @@ fn remove_one_router_output_branch_other_continues() {
     use factory_types::{BeltId, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1525,14 +1533,14 @@ fn remove_one_router_output_branch_other_continues() {
         )
         .build_for_world(&universe, world);
 
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
     let storage_a = StorageRef::new(segment_id, StorageId::new(0));
     let storage_b = StorageRef::new(segment_id, StorageId::new(1));
 
     // Run to establish flow
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_a = universe.storage_item_count(storage_a).unwrap();
@@ -1554,7 +1562,7 @@ fn remove_one_router_output_branch_other_continues() {
     // Run 200 more ticks
     checker.reset_from_world(&universe);
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -1584,6 +1592,7 @@ fn lifecycle_add_run_remove_run() {
     use factory_types::{ItemBatch, StorageRef};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1602,7 +1611,7 @@ fn lifecycle_add_run_remove_run() {
         .unwrap();
 
     let segment = empty_segment();
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Phase 1: Add source → storage
     let commit = {
@@ -1643,7 +1652,7 @@ fn lifecycle_add_run_remove_run() {
     // Run 100 ticks
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_phase1 = universe.storage_item_count(storage_ref).unwrap();
@@ -1661,7 +1670,7 @@ fn lifecycle_add_run_remove_run() {
     // Run 100 more ticks — no panic, no new items
     checker.reset_from_world(&universe);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_phase2 = universe.storage_item_count(storage_ref).unwrap();
@@ -1698,7 +1707,7 @@ fn lifecycle_add_run_remove_run() {
     // Run 100 more ticks
     checker.reset_from_world(&universe);
     for _ in 0..100 {
-        universe.run();
+        spatial.tick(&mut universe);
         checker.verify_world(&universe);
     }
     let items_phase3 = universe.storage_item_count(storage_ref).unwrap();
@@ -2367,13 +2376,13 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
     let tank_id = universe.add_tank(node, 1_000).unwrap();
@@ -2433,13 +2442,13 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidTankIdRef, Universe};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     let (node, _net) = universe.add_fluid_node(seg_id).unwrap();
     let tank_id = universe.add_tank(node, 1_000).unwrap();
@@ -2486,13 +2495,13 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     let source_id = universe.add_passive_fluid_source(seg_id, 100).unwrap();
     // Free the slot, reallocate — generation bumps 0 → 1, same slot index.
@@ -2543,13 +2552,13 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
     use factory_core::world::{PassiveFluidSourceIdRef, Universe};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     let source_id = universe.add_passive_fluid_source(seg_id, 100).unwrap();
     universe
@@ -2603,6 +2612,7 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2617,12 +2627,11 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec);
@@ -2679,13 +2688,13 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     use factory_core::world::{FluidNodeIdRef, Universe};
 
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
 
     let (node_ref, _network_ref) = universe.add_fluid_node(seg_id).unwrap();
     universe.remove_fluid_node(node_ref).unwrap();
@@ -2718,6 +2727,7 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2727,12 +2737,11 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory_id = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec);
@@ -2780,6 +2789,7 @@ fn test_same_batch_fluid_port_move_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2789,12 +2799,11 @@ fn test_same_batch_fluid_port_move_succeeds() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory_id = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec);
@@ -2853,6 +2862,7 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2862,12 +2872,11 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory_id = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec);
@@ -2915,6 +2924,7 @@ fn test_disconnect_only_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2924,12 +2934,11 @@ fn test_disconnect_only_batch_succeeds() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory_id = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec);
@@ -2973,6 +2982,7 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
 
     let water: FluidType = 1;
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let mut spec = FactorySpec::simple(vec![], vec![], 10, 0, 0, cfg);
@@ -2982,12 +2992,11 @@ fn test_mixed_factory_connect_disconnect_batch_succeeds() {
         buffer_capacity: 1000 as CompactFluidVolume,
     }];
 
-    let seg_id = universe
-        .add_segment(
-            world,
-            SegmentBuilder::new().build_for_world(&universe, world),
-        )
-        .unwrap();
+    let seg_id = {
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        spatial.add_segment(&mut universe, world, segment)
+    }
+    .unwrap();
     let factory_a = {
         let mut batch = SegmentMutationBatch::new();
         let _ = batch.add_factory(spec.clone());

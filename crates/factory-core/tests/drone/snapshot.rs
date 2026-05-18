@@ -15,6 +15,7 @@ use factory_core::world::graph::{
 };
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
@@ -32,7 +33,7 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
         .expect("rkyv deserialization failed")
 }
 
-fn snapshot_roundtrip(universe: &Universe) -> Universe {
+fn snapshot_roundtrip(universe: &Universe, spatial: &SpatialSim) -> (Universe, SpatialSim) {
     // factory-spatial Step 5a-ii: `Universe::from_snapshot` produces a
     // DRONE-FREE universe (the drone/spatial half rides the sibling
     // `SpatialSnapshot`). Capture it before consuming and re-apply
@@ -40,11 +41,12 @@ fn snapshot_roundtrip(universe: &Universe) -> Universe {
     // `to_save_bytes`/`from_save_bytes` path stitches both halves
     // internally, but the in-memory snapshot API is split.
     let snapshot = universe.snapshot();
-    let spatial = universe.spatial_snapshot();
+    let spatial_snap = spatial.spatial_snapshot(universe);
     let restored = roundtrip_snapshot(snapshot);
-    let mut restored = Universe::from_snapshot(restored);
-    restored.apply_spatial_snapshot(spatial);
-    restored
+    let restored = Universe::from_snapshot(restored);
+    let mut restored_spatial = SpatialSim::new();
+    restored_spatial.apply_spatial_snapshot(spatial_snap);
+    (restored, restored_spatial)
 }
 
 fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
@@ -217,13 +219,14 @@ fn build_demander_segment(
 #[test]
 fn drone_mid_flight_roundtrip() {
     let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let (power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
     let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
 
-    let _drone_network_id = universe.add_drone_network();
+    let _drone_network_id = spatial.add_drone_network();
 
     // Supplier with 20 initial items.
     let segment_0 = build_supplier_segment(
@@ -235,7 +238,9 @@ fn drone_mid_flight_roundtrip() {
         20,
         cfg,
     );
-    let seg_0_id = universe.add_segment(world, segment_0).unwrap();
+    let seg_0_id = spatial
+        .add_segment(&mut universe, world, segment_0)
+        .unwrap();
 
     // Demander at distance 50.
     let segment_1 = build_demander_segment(
@@ -244,16 +249,18 @@ fn drone_mid_flight_roundtrip() {
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
-    let seg_1_id = universe.add_segment(world, segment_1).unwrap();
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
 
     // Run enough ticks for drones to start flying (capacity broadcast ~10 ticks
     // + scheduling + flight start).
     for _ in 0..50 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     // Snapshot while drones are mid-flight.
-    let mut restored = snapshot_roundtrip(&universe);
+    let (mut restored, mut restored_spatial) = snapshot_roundtrip(&universe, &spatial);
 
     // Pre-run bitwise check: every field that `Segment: PartialEq` covers
     // (including the serialized `pending_requests`, `reserved_incoming`, and
@@ -273,8 +280,8 @@ fn drone_mid_flight_roundtrip() {
 
     // Run both 200 more ticks — drones should complete deliveries in lockstep.
     for _ in 0..200 {
-        universe.run();
-        restored.run();
+        spatial.tick(&mut universe);
+        restored_spatial.tick(&mut restored);
     }
 
     // Post-run bitwise check: simulation stayed in sync across the delivery

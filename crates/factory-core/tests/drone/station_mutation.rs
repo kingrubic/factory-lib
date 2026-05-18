@@ -7,6 +7,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationRef,
@@ -17,8 +18,15 @@ const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
 
 /// Creates a universe with power and a drone network.
-fn setup_world() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
+fn setup_world() -> (
+    Universe,
+    SpatialSim,
+    WorldId,
+    PowerNodeRef,
+    SlotLimitConfigId,
+) {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -34,9 +42,9 @@ fn setup_world() -> (Universe, WorldId, PowerNodeRef, SlotLimitConfigId) {
         .unwrap()
         .attach_passive_generator(_gen, power_node)
         .unwrap();
-    universe.add_drone_network();
+    spatial.add_drone_network();
     let cfg = universe.add_slot_limit_config(factory_core::logistics::SlotLimitConfig::unlimited());
-    (universe, world, power_node, cfg)
+    (universe, spatial, world, power_node, cfg)
 }
 
 /// Builds a minimal segment with one source factory.
@@ -89,9 +97,9 @@ fn demand_station_spec(item: ItemType) -> StationSpec {
 
 #[test]
 fn add_station_via_mutation() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
@@ -113,9 +121,9 @@ fn add_station_via_mutation() {
 
 #[test]
 fn add_multiple_stations_in_one_batch() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
@@ -135,9 +143,9 @@ fn add_multiple_stations_in_one_batch() {
 
 #[test]
 fn add_station_with_belt_to_pending_slot() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let result = {
         let mut batch = SegmentMutationBatch::new();
@@ -169,9 +177,9 @@ fn add_station_with_belt_to_pending_slot() {
 
 #[test]
 fn station_info_returns_correct_data() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add station via mutation
     let result = {
@@ -233,9 +241,9 @@ fn station_info_returns_correct_data() {
 
 #[test]
 fn station_energy_level_starts_at_zero() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -259,9 +267,9 @@ fn station_energy_level_starts_at_zero() {
 
 #[test]
 fn station_drone_counts_matches_config() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -289,9 +297,9 @@ fn station_drone_counts_matches_config() {
 
 #[test]
 fn station_slot_add_and_remove_items() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -341,9 +349,9 @@ fn station_slot_add_items_saturates_at_u16_max() {
     // Regression for the unchecked-add path that diverged from the
     // overlay predictor's saturating semantics. Two adds whose sum
     // overflows u16 (debug panic / release wrap) must now saturate.
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -383,9 +391,9 @@ fn station_slot_add_items_saturates_at_u16_max() {
 
 #[test]
 fn station_slot_remove_items_clamps_to_available() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -424,9 +432,9 @@ fn station_slot_remove_items_clamps_to_available() {
 
 #[test]
 fn add_station_drones_increments_count() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -459,9 +467,9 @@ fn add_station_drones_increments_count() {
 
 #[test]
 fn remove_station_drones_decrements_count() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -494,9 +502,9 @@ fn remove_station_drones_decrements_count() {
 
 #[test]
 fn remove_station_drones_returns_err_when_exceeding_available() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -539,9 +547,9 @@ fn drone_count_changes_compose_within_one_batch() {
     // remove sees the post-add available count, so the final total is
     // 2 + 3 - 1 = 4. Exercises the apply-time read of available +
     // in_flight that the trio's audit-fix relies on.
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -578,9 +586,9 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     // failed earlier in the same batch must surface as DependencyFailed.
     // (AddStation today is infallible at apply time, so this tests the
     // dep-fail wiring against a tombstoned-after-removal scenario instead.)
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -619,9 +627,9 @@ fn drone_count_change_on_failed_pending_station_cascades() {
 
 #[test]
 fn station_info_returns_none_for_invalid_station() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let station_ref = StationRef {
         segment: segment_id,
@@ -638,9 +646,9 @@ fn station_info_returns_none_for_invalid_station() {
 /// regression here silently re-syncs removed stations as default entries.
 #[test]
 fn station_info_returns_none_for_tombstoned_station() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let commit = {
         let mut batch = SegmentMutationBatch::new();
@@ -680,9 +688,9 @@ fn station_info_returns_none_for_tombstoned_station() {
 
 #[test]
 fn station_slot_ops_return_none_for_invalid_slot() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -724,13 +732,13 @@ fn station_slot_ops_return_none_for_invalid_slot() {
 
 #[test]
 fn belt_to_station_slot_transfers_items() {
-    let (mut universe, world, power_node, _cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, _cfg) = setup_world();
 
     // Build segment with just a factory (no storage connection sharing the output).
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 60).with_power_consumer(power_node, 100))
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add a demand station slot connected to the factory output via belt.
     // Factory 0 produces ITEM_A → belt → station slot (demand mode receives items).
@@ -772,7 +780,7 @@ fn belt_to_station_slot_transfers_items() {
 
     // Run enough ticks for factory to produce and belt to deliver items.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let info = universe.station_info(station_ref).unwrap();
@@ -784,13 +792,13 @@ fn belt_to_station_slot_transfers_items() {
 
 #[test]
 fn station_slot_to_belt_to_storage_transfers_items() {
-    let (mut universe, world, _power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, cfg) = setup_world();
 
     // Build a segment with just a storage (no factories producing items).
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add a supply station slot connected to the storage via belt.
     let result = {
@@ -839,7 +847,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
 
     // Run enough ticks for the belt to carry items to storage.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
@@ -859,13 +867,13 @@ fn station_slot_to_belt_to_storage_transfers_items() {
 
 #[test]
 fn manual_add_items_wakes_downstream_belt() {
-    let (mut universe, world, _power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, _power_node, cfg) = setup_world();
 
     // Build segment with storage only.
     let segment = SegmentBuilder::new()
         .storage(1000, cfg)
         .build_for_world(&universe, world);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Add supply station slot → belt → storage.
     let result = {
@@ -906,7 +914,7 @@ fn manual_add_items_wakes_downstream_belt() {
 
     // Run a few ticks to stabilize — belt should go to sleep (no items).
     for _ in 0..20 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let storage_ref = StorageRef::new(segment_id, StorageId::new(0));
@@ -923,7 +931,7 @@ fn manual_add_items_wakes_downstream_belt() {
 
     // Run enough ticks for belt to carry items to storage.
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let items_after = universe.storage_item_count(storage_ref).unwrap();
@@ -939,9 +947,9 @@ fn manual_add_items_wakes_downstream_belt() {
 
 #[test]
 fn set_station_slot_item_type_updates_config() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -998,9 +1006,9 @@ fn set_station_slot_item_type_updates_config() {
 
 #[test]
 fn set_station_slot_mode_updates_config() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -1055,9 +1063,9 @@ fn set_station_slot_mode_updates_config() {
 
 #[test]
 fn set_station_slot_limit_config_id_updates_station_config() {
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();
@@ -1104,9 +1112,9 @@ fn set_station_slot_limit_config_id_updates_station_config() {
 fn set_station_slot_item_type_unknown_station_silent_skip() {
     // When a station is removed earlier in the same batch, the reconfig
     // op silently skips (matching the recipe-op cascade pattern).
-    let (mut universe, world, power_node, cfg) = setup_world();
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = universe.add_segment(world, segment).unwrap();
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();

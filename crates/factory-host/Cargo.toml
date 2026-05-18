@@ -16,6 +16,11 @@ sanity-check = [
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# factory-spatial Step 5c-ii: ListenHost shares the client's
+# `SimHost`-owned `Universe`; the paired `SpatialSim` placement for the
+# shared-universe listen-host case is a parent-adjudicated embedder
+# threading decision (see the 5c-ii Pass-1 report STOP-report).
+factory-spatial = { workspace = true }
 factory-protocol = { workspace = true }
 factory-client = { workspace = true }
 factory-server = { workspace = true }
