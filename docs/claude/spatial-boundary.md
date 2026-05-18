@@ -1,13 +1,15 @@
 # Spatial boundary — the `factory-core` ⊥ `factory-spatial` crate cut
 
-**Status: landed at 5c-ii (`93075fa`).** This is the canonical
+**Status: landed at 5d (atop 5c-ii `93075fa`).** This is the canonical
 crate-boundary / ownership reference for the factory-spatial extraction.
 Promoted from `step5c-design-woolly-zebra.md` §7 per the
-persist-design-diagrams discipline. **Maintenance clause:** when the
+persist-design-diagrams discipline; kept current through 5d
+(`step5d-design-woolly-zebra.md`). **Maintenance clause:** when the
 spatial/core boundary, the `SpatialSim` driver shape, the dev-dep
-posture, or the §7.4 segment-spatial lifecycle changes (5d repositions,
-5e test-move + the `cargo tree` CI assertion, or any later work), update
-this file in the same commit. It must stay true to the as-built tree.
+posture, or the §7.4 segment-spatial lifecycle changes (5e test-move +
+the `cargo tree` CI assertion, the Step-6 composition orchestrator, or
+any later work), update this file in the same commit. It must stay true
+to the as-built tree.
 
 ## Ownership / dependency diagram
 
@@ -91,18 +93,40 @@ this file in the same commit. It must stay true to the as-built tree.
 (drone_networks, network_config_ids, segment_spatial,
 transport_cost_registry, drone_apply_delay,
 pending_drone_demand_expirations, pending_demand_expired_applies,
-active_flights, + its own `is_client_mirror` mode). `SpatialSim::tick(
-&mut self, core: &mut Universe)` is the **verbatim relocated**
-ex-`Universe::run` body: it calls core's pub closed-tick seams
-(`run_closed_tick_core_pre`/`_core_wave`/`advance_tick`/
-`prepare_sync_bitmaps_all`/`drain_structural_log`) in the exact prior
-interleave, and runs the scheduler / cancel-lane / consume_structural /
-drone pre-drain+post-gen / sync on its own moved state. The embedders
-compose `core ⊕ SpatialSim` paired (`spatial()`/`spatial_mut()`/
-`universe_and_spatial_mut()` accessors parallel to `universe()`;
-`apply_universe_op` threads `&mut SpatialSim`); `Universe::run` is gone;
-the ex-site-#6 `is_client_mirror` run-gate dissolved into
-`SpatialSim::tick`'s scheduler gate.
+active_flights, + the `is_client_mirror` mode). **As of Step 5d the
+client-mirror mode lives SOLELY on `SpatialSim`** —
+`Universe::is_client_mirror` (the field + accessor) is **deleted**;
+`Universe::new_client*` are mode-agnostic thin aliases of `new*`
+(retained only to document embedder pairing intent). The trust-mode /
+cascade sites that read it (`apply_universe_op`'s
+`UpdateResearchBlocked` revalidate + `RemoveWorld` cascade,
+factory-server's Phase-2E detection) now read
+`SpatialSim::is_client_mirror()` (byte-identical: every embedder pairs
+`Universe`-mode with `SpatialSim`-mode by construction; the mode is
+never serialized); `Universe::sync_research_blocked_bitmap`'s
+client-mirror `assert!` is dropped (a documented contract; it had no
+client call path).
+
+`SpatialSim::tick(&mut self, core: &mut Universe)` calls core's pub
+closed-tick seams (`run_closed_tick_core_pre`/`_core_wave`/
+`advance_tick`/`prepare_sync_bitmaps_all`/`drain_structural_log`) and
+runs the scheduler / cancel-lane / consume_structural / drone
+pre-drain+post-gen on its own moved state. **Step 5d Reposition 1**
+split the former post-core `sync_drone_queues` into two phases: the
+**Phase-5 ENQUEUE** (`enqueue_outputs` — flight events + self-contained
+`CancelOp`s + the cleanup-merge) now runs **immediately after the
+scheduler, before** the closed core tick (the single ordered
+spatial→core `apply_at_tick` handoff point); the **Phase-8
+CAPACITY-BOOKKEEPING + buffer swap** (`sync_capacity_and_swap`) stays
+**unmoved** post-demand-gen (it depends on this tick's demand-gen
+`get_outgoing_capacity()` and must `swap_buffers()` after it).
+`core.advance_tick()` remains the **last** step (Reposition 3 was
+**not** done — see below). Byte-identical (parity 5/5, not re-recorded).
+The embedders compose `core ⊕ SpatialSim` paired (`spatial()`/
+`spatial_mut()`/`universe_and_spatial_mut()` accessors parallel to
+`universe()`; `apply_universe_op` threads `&mut SpatialSim`);
+`Universe::run` is gone; the ex-site-#6 run-gate is `SpatialSim::tick`'s
+scheduler gate.
 
 ## §7.4 segment-spatial lifecycle (lazy reconcile)
 
@@ -126,13 +150,62 @@ at every add/remove. Two mechanisms (AskUserQuestion 2026-05-18):
    determinism parity oracle is unaffected (it uses the explicit
    construction-id path so its entries pre-exist).
 
+## Driver phase contract & op categories (Step 5d + Step-6 future-work)
+
+**`apply_at_tick` ops vs. mechanical ops (stated principle).**
+Spatial→core writes fall in two categories the single `CoreEffect` /
+`effect_apply_queue` vocabulary blurs. **`apply_at_tick` (scheduled)
+ops** — server-authoritative, must ride the tick-keyed queue and apply
+at a deterministic future tick so the wire-fed client applies the
+identical effect at the identical tick (flight
+dispatch/pickup/delivery/return); the ≥1-tick latency is intrinsic
+here. **Mechanical ops** — both-sides-deterministic, immediate, no
+queue, no latency (the demand-gen `reserved_incoming` reserve). The
+consistent rule: tick-stamp iff server-authoritative & wire-carried for
+lockstep; apply in place via the generic pub port seam
+(`port.apply_port_reserve`) iff both sides compute it identically and
+locally.
+
+**Reposition 2 (demand-gen reserve deferral) — CANCELLED at 5d
+(verified).** The in-place reserve is *already* byte-identical AND
+lockstep-correct (`generate_demand_requests` runs unconditionally on
+both server and client — outside the `is_client_mirror` scheduler
+gate), so deferring it has **no behavioral/lockstep consumer**, and an
+empirical re-measurement reproduced the historical 4c-i capacity
+overshoot (`belt_respects_reserved_incoming_during_drone_flight` tick
+75, a permanent +1). The demand-gen reserve therefore **stays in place
+via the pub port seam** — a mechanical op, not an `apply_at_tick` op.
+
+**Reposition 3 (tick++ / explicit-phase) — DROPPED at 5d.**
+`core.advance_tick()` is already the **last** `SpatialSim::tick` step,
+which is the composition-friendly shape; moving it mid-tick would be
+anti-composable. The genuine end-state — hoisting a single trailing
+`core.advance_tick()` out of any addon into a generic orchestrator — is
+**Step-6 / construction-seam future-work**.
+
+**Multi-addon composition (Step-6 future-work, NOT 5d).**
+`SpatialSim::tick` is today a *single-addon* driver (it owns phase
+sequencing AND calls `advance_tick`). The target is a generic
+orchestrator that owns phase sequencing + a single trailing
+`core.advance_tick()` after **all** addons (drone, combat, …), with
+addons injecting at named core phases and a uniform ~1-tick
+cross-module latency accepted; the `pub` core sub-tick seams are a
+validation-era surface to be **re-encapsulated** behind that
+orchestrator. 5d deliberately keeps `advance_tick` last and the single
+crisp Phase-5 handoff point so this stays reachable, and adds **no new
+public sub-tick API**.
+
 ## Byte-identity contract
 
-5c-ii is byte-identical by construction: NO `SAVE_VERSION`(6)/
-`PROTOCOL_VERSION`(26)/`SPATIAL_PROTOCOL_VERSION`(2) bump; BOTH
-`wake_traj` AND `state_traj` byte-identical to the `1a2b5f4` goldens
-for all 5 parity scenarios — asserted, NOT re-recorded (the goldens
-`git mv`'d at git-`R100` = pure rename). The relocated parity oracle in
-`crates/factory-spatial/tests/parity/` is the authoritative
+5c-ii **and 5d** are byte-identical by construction: NO
+`SAVE_VERSION`(6)/`PROTOCOL_VERSION`(26)/`SPATIAL_PROTOCOL_VERSION`(2)
+bump; BOTH `wake_traj` AND `state_traj` byte-identical to the `1a2b5f4`
+goldens for all 5 parity scenarios — asserted, NOT re-recorded (5c-ii:
+goldens `git mv`'d at git-`R100`; 5d: pure reorder of tick-stamped
+effects + dead-flag removal, neither serialized). The relocated parity
+oracle in `crates/factory-spatial/tests/parity/` is the authoritative
 byte-identity proof; `crates/factory-core/src/utils/wake_trace.rs`
-stays `factory-core` (a pub API the relocated harness calls).
+stays `factory-core` (a pub API the relocated harness calls). The full
+`cargo nextest --features sanity-check` gate (esp.
+`drone::belt_station_integration`, the 4c-i backstop) is the mandatory
+backstop the parity oracle is **not**.

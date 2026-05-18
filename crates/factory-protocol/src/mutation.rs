@@ -747,7 +747,7 @@ pub fn apply_universe_op(
         // brings factories that had hit their cap back into the active
         // queue on the tick after the cap raise / drain.
         UniverseOp::UpdateResearchBlocked { bitmap } => {
-            if !universe.is_client_mirror() {
+            if !spatial.is_client_mirror() {
                 let proposed = universe.proposed_research_blocked_bitmap();
                 if proposed != bitmap {
                     // Stale: state moved during the apply window
@@ -813,7 +813,7 @@ pub fn apply_universe_op(
         // network state from scratch via `UniverseContext`. Tracked
         // as a Phase-4 follow-up if observed memory pressure surfaces.
         UniverseOp::RemoveWorld { world_id } => {
-            if !universe.is_client_mirror() {
+            if !spatial.is_client_mirror() {
                 spatial.cascade_drone_state_for_removed_world(universe, world_id);
             }
             let world_removed = spatial.remove_world_cache(universe, world_id);

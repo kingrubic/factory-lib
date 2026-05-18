@@ -435,33 +435,6 @@ pub struct Universe {
     /// segment→thread affinity across ticks.
     pub(super) pool: Arc<dyn SimulationPool>,
 
-    /// `true` when this universe is a client-side mirror of an
-    /// authoritative server universe. Set at construction by
-    /// [`Universe::new_client`] (and the `_with_*` variants) and never
-    /// changes for the lifetime of the universe. Server-mode universes
-    /// (the default) leave this `false`.
-    ///
-    /// When set, [`Universe::run`] skips
-    /// [`Universe::run_drone_networks_with_pending`] — the drone
-    /// scheduler is server-authoritative under the Phase 1.5 design
-    /// (see `docs/claude/drone-subsystem.md` §2). Clients receive
-    /// per-tick `FlightInfo` + self-contained `CancelOp` payloads on
-    /// the wire and apply them through
-    /// [`Universe::enqueue_flight_events`] +
-    /// [`Universe::queue_cancel`] before
-    /// `Universe::run` is called; the scheduler being a no-op on
-    /// the client is what makes the wire-applied state and the
-    /// server-locally-emitted state byte-identical at the next sync
-    /// barrier.
-    ///
-    /// See `Universe::run` for the call-time gating; the segment-side
-    /// pre-phase, parallel ticks, segment post-phase (demand
-    /// generation, capacity broadcast), and end-of-tick
-    /// `swap_buffers` are all unaffected by the flag — they run
-    /// identically on server and client to preserve the
-    /// `state_hash()` determinism contract.
-    pub(super) is_client_mirror: bool,
-
     /// Generic structural-event log (factory-spatial Step 5c-i-b, the
     /// deferred `StructuralEventLog` seam). Each `commit_segment_batch`
     /// hand-off (the single `apply_commit_side_effects` site) appends
@@ -509,15 +482,6 @@ impl Universe {
     /// at construction; callers are responsible for keeping it stable
     /// for the lifetime of the `Universe`.
     pub fn new_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
-        Self::new_with_pool_and_mode(pool, false)
-    }
-
-    /// Internal constructor: builds a universe with the given pool and
-    /// `is_client_mirror` flag. The public entry points
-    /// ([`Self::new_with_pool`], [`Self::new_client_with_pool`])
-    /// dispatch through this helper so the `Self { ... }` initializer
-    /// stays in one place.
-    fn new_with_pool_and_mode(pool: Arc<dyn SimulationPool>, is_client_mirror: bool) -> Self {
         Self {
             worlds: DenseMap::new(),
             segment_to_world: BTreeMap::new(),
@@ -529,7 +493,6 @@ impl Universe {
             research_caps: DenseMap::new(),
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
-            is_client_mirror,
             structural_log: Vec::new(),
         }
     }
@@ -544,13 +507,16 @@ impl Universe {
         Self::new_with_threads(1)
     }
 
-    /// Creates a new client-mirror universe with auto-detected parallelism.
-    ///
-    /// Sets [`Self::is_client_mirror`], so `SpatialSim::tick` does not advance
-    /// drone-network scheduler state. Embedders calling this constructor
-    /// are responsible for receiving authoritative per-tick drone outputs
-    /// from a server-mode universe and applying them through the
-    /// `Universe::ingest_*` siblings before each tick — see
+    /// Creates a new universe intended to be paired with a
+    /// client-mirror `factory_spatial::SpatialSim::new_client_mirror`
+    /// (factory-spatial Step 5d: the client-mirror *mode* lives
+    /// entirely on `SpatialSim` — the `Universe` itself is
+    /// mode-agnostic, so this is functionally identical to
+    /// [`Self::new`] and retained only to document embedder intent).
+    /// `SpatialSim::tick` does not advance drone-network scheduler
+    /// state in client-mirror mode; embedders are responsible for
+    /// receiving authoritative per-tick drone outputs from a
+    /// server-mode pair and applying them before each tick — see
     /// `docs/claude/drone-subsystem.md` §5a for the apply ordering
     /// contract.
     pub fn new_client() -> Self {
@@ -571,16 +537,12 @@ impl Universe {
         Self::new_client_with_pool(Arc::new(ThreadPool::new(effective_count)))
     }
 
-    /// Creates a client-mirror universe backed by a caller-supplied
-    /// pool. Mirrors [`Self::new_with_pool`] for the client-mode flag.
+    /// Creates a universe backed by a caller-supplied pool, intended to
+    /// be paired with a client-mirror `SpatialSim` (factory-spatial
+    /// Step 5d: functionally identical to [`Self::new_with_pool`] —
+    /// retained only to document embedder intent).
     pub fn new_client_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
-        Self::new_with_pool_and_mode(pool, true)
-    }
-
-    /// Returns `true` if this universe is a client-side mirror (no
-    /// drone-network scheduler advance — see [`Self::is_client_mirror`]).
-    pub fn is_client_mirror(&self) -> bool {
-        self.is_client_mirror
+        Self::new_with_pool(pool)
     }
 
     /// Returns whether parallel execution is enabled (more than 1 worker).
@@ -1670,25 +1632,18 @@ impl Universe {
     /// the bitmap update themselves after mutating
     /// caps / accumulator.
     ///
-    /// # Panics
+    /// # Contract
     ///
-    /// Panics on a client-mirror universe (`is_client_mirror() ==
-    /// true`). Networked clients receive bitmap updates from the
-    /// server via `UniverseOp::UpdateResearchBlocked`; calling this
-    /// method directly would replace the wire-driven value with a
-    /// locally-computed one, diverging from server-side state.
-    /// Listen-host and dedicated-server universes
-    /// (`is_client_mirror() == false`) are the only legitimate
-    /// callers.
+    /// Server-side / single-player callers only. Networked
+    /// client-mirror embedders must **not** call this — they receive
+    /// bitmap updates from the server via
+    /// `UniverseOp::UpdateResearchBlocked`; computing the bitmap
+    /// locally would diverge from server-side state. (factory-spatial
+    /// Step 5d removed the `Universe::is_client_mirror` flag and its
+    /// runtime assert; the client-mirror mode now lives on
+    /// `SpatialSim`, and clients structurally never reach this method
+    /// — there is no client call path.)
     pub fn sync_research_blocked_bitmap(&mut self) {
-        assert!(
-            !self.is_client_mirror,
-            "Universe::sync_research_blocked_bitmap called on a \
-             client-mirror universe. Networked clients receive \
-             bitmap updates via UniverseOp::UpdateResearchBlocked; \
-             calling this directly diverges from server state. \
-             Use a server-side or single-player universe instead."
-        );
         let proposed = self.proposed_research_blocked_bitmap();
         let _ = self.replace_research_blocked_bitmap(proposed);
     }
@@ -2827,7 +2782,6 @@ impl Universe {
             research_caps: snapshot.research_caps,
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
-            is_client_mirror: false,
             // Structural-log is transient between-tick scratch (drained
             // every tick at tick-start); the snapshot-capture invariant
             // guarantees it was empty at capture time — restore empty.

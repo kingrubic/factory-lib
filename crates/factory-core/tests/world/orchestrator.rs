@@ -1350,13 +1350,15 @@ fn cross_world_power_connect_errors() {
 
 /// Phase 1.5F — `client_universe_run_is_no_op_for_drone_networks`.
 ///
-/// Constructing a `Universe` via `new_client()` (or any `_with_pool` /
-/// `_with_threads` variant) sets the `is_client_mirror` flag, which
-/// gates `run_drone_networks_with_pending` off in `Universe::run`. The
-/// segment-side pre-phase, parallel ticks, and post-phase work all
-/// run normally — only the scheduler step is skipped — so the
-/// returned `NetworkOutputs` carries empty target-segment Vecs even
-/// when a network and a station are present.
+/// A `SpatialSim` built via `SpatialSim::new_client_mirror()` is in
+/// client-mirror mode, which gates the drone-network scheduler off in
+/// `SpatialSim::tick` (factory-spatial Step 5d: the client-mirror mode
+/// lives entirely on `SpatialSim`; `Universe` is mode-agnostic, so
+/// `Universe::new_client()` is now functionally identical to
+/// `Universe::new()`). The segment-side pre-phase, parallel ticks, and
+/// post-phase work all run normally — only the scheduler step is
+/// skipped — so the returned `NetworkOutputs` carries empty
+/// target-segment Vecs even when a network and a station are present.
 ///
 /// This is the load-bearing observation that lets the client trust
 /// `ServerTick.drone_outputs` as the only path drone messages enter
@@ -1366,12 +1368,8 @@ fn client_universe_run_is_no_op_for_drone_networks() {
     let mut universe = Universe::new_client();
     let mut spatial = SpatialSim::new_client_mirror();
     assert!(
-        universe.is_client_mirror(),
-        "Universe::new_client() must set is_client_mirror"
-    );
-    assert!(
         spatial.is_client_mirror(),
-        "SpatialSim::new_client_mirror() must set is_client_mirror"
+        "SpatialSim::new_client_mirror() must set client-mirror mode"
     );
     let world = universe.add_world(WorldCoords::default());
     // A drone network present so the scheduler-loop branch is reachable
@@ -1396,14 +1394,10 @@ fn client_universe_run_is_no_op_for_drone_networks() {
 
     // Server-mode counterpart: same setup, scheduler runs (outputs may
     // be empty too because there's no demand pressure, but the gate
-    // is at least reached). Spot-check that `is_client_mirror` differs.
+    // is at least reached). Spot-check that the SpatialSim mode differs.
     let mut server_universe = Universe::new_sequential();
     let server_spatial = SpatialSim::new();
     let _ = server_universe.add_world(WorldCoords::default());
-    assert!(
-        !server_universe.is_client_mirror(),
-        "Universe::new_sequential() must default to server mode"
-    );
     assert!(
         !server_spatial.is_client_mirror(),
         "SpatialSim::new() must default to server mode"

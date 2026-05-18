@@ -1376,7 +1376,20 @@ impl SpatialSim {
     /// Borrows `outputs` so the caller can keep ownership for
     /// downstream per-client wire fan-out — every payload field is
     /// `Copy`, so we iterate without consuming.
-    pub fn sync_drone_queues(&mut self, core: &Universe, outputs: &NetworkOutputs) {
+    /// factory-spatial Step 5d (Reposition 1, **Phase 5** — the single
+    /// ordered spatial→core handoff): the ENQUEUE half of the former
+    /// `sync_drone_queues`. Routes the scheduler's `outputs` (flight
+    /// events + self-contained `CancelOp`s) onto the server's own
+    /// segments. Called immediately after the scheduler + cleanup-merge
+    /// and **before** the closed core tick's cancel-drain/effect-drain.
+    /// Byte-identical to the prior post-core enqueue: every enqueued
+    /// effect/cancel is future-stamped (`≥ N+1`; `drone_apply_delay`
+    /// floored ≥ 1) so neither this tick's `drain_effects_at(N)` nor
+    /// the cancel `remove(&N)` observes it; `SpatialSim::cancel` is
+    /// `active_flights`-free; the fresh `active_flights` upsert is not
+    /// GC-eligible. Split from the capacity/swap half
+    /// ([`Self::sync_capacity_and_swap`]) so only the enqueue moves.
+    pub fn enqueue_outputs(&mut self, core: &Universe, outputs: &NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
         // Per-flight broadcast routing on the server's own
@@ -1395,6 +1408,19 @@ impl SpatialSim {
         for &cancel in &outputs.demand_expirations {
             self.queue_cancel(cancel);
         }
+    }
+
+    /// factory-spatial Step 5d (Reposition 1, **Phase 8** — UNMOVED):
+    /// the CAPACITY-BOOKKEEPING + SWAP half of the former
+    /// `sync_drone_queues`. Stays at its post-core, post-demand-gen
+    /// position because it reads `get_outgoing_capacity()` (written by
+    /// this tick's demand-gen / capacity-broadcast) and `swap_buffers()`
+    /// must publish *after* those writes so the next tick's `collect`
+    /// observes them. Keeping this half here (NOT moving it with the
+    /// enqueue half) is exactly what preserves Reposition 1's
+    /// byte-identity. Reads `core.current_tick() == N` pre-increment.
+    pub fn sync_capacity_and_swap(&mut self, core: &Universe) {
+        let _span = info_span!("sync_phase").entered();
 
         // Capacity-broadcast bookkeeping (unchanged): pull
         // outgoing_capacity from each segment, distribute back into
@@ -2082,6 +2108,27 @@ impl SpatialSim {
             )
         };
 
+        // ---- Phase 5: spatial→core ENQUEUE (the single ordered merge
+        // point — factory-spatial Step 5d Reposition 1). The
+        // cleanup-merge (mutation-driven `CancelOp`s buffered at
+        // tick-start `consume_structural`, the ONLY writer of
+        // `pending_drone_demand_expirations`) folds into `outputs`
+        // here, then `enqueue_outputs` routes flight events + cancels
+        // onto the server's segments BEFORE the closed core tick's
+        // cancel-drain / effect-drain. Byte-identical: nothing between
+        // the scheduler and the old post-core position touches
+        // `outputs` / `pending_drone_demand_expirations`; all enqueued
+        // effects/cancels are future-stamped `≥ N+1` so this tick's
+        // `drain_effects_at(N)` / cancel `remove(&N)` never see them;
+        // `cancel()` is `active_flights`-free. The capacity-bookkeeping
+        // + `swap_buffers` half stays post-demand-gen
+        // (`sync_capacity_and_swap`, Phase 8 below) — that split is
+        // what preserves byte-identity.
+        outputs
+            .demand_expirations
+            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
+        self.enqueue_outputs(core, &outputs);
+
         // ---- Phase 6: closed deterministic core tick -------------------
         // factory-spatial Step 5c-i-b/5c-ii: the five drone touchpoints
         // that used to interleave inside `run_closed_tick` are explicit
@@ -2089,9 +2136,10 @@ impl SpatialSim {
         // interleave around the drone-free, `NetworkOutputs`-free core
         // halves; `current_tick` is constant until tick-end
         // `advance_tick` — byte-identical to the monolithic
-        // `run_closed_tick` (`step5c-design` §3.3/§3.5). Order:
+        // `run_closed_tick` (`step5c-design` §3.3/§3.5). Order
+        // (Phase 5 enqueue + cleanup-merge already done above):
         // power/fill -> cancel-drain -> render-GC -> effect-drain ->
-        // |segments| -> research-merge -> demand-gen -> cleanup-merge.
+        // |segments| -> research-merge -> demand-gen -> Phase 8 sync.
 
         // -- core front half (power + fill active buffers), drone-free.
         core.run_closed_tick_core_pre();
@@ -2185,28 +2233,20 @@ impl SpatialSim {
             );
         }
 
-        // -- drone cleanup-merge: drain mutation-driven `CancelOp`
-        // entries buffered since the previous tick (station-removal
-        // cleanup via `cleanup_drone_network_for_removed_station`) into
-        // the existing `demand_expirations` channel so `sync_drone_queues`
-        // enqueues them into `pending_demand_expired_applies` AND the
-        // wire-emit phase ships per-client copies. Drained
-        // unconditionally; the client's redundant wire copy idempotently
-        // no-ops on the already-cleared `pending_request`. Strictly
-        // after post-gen, before `sync_drone_queues` — the exact prior
-        // `run_closed_tick` position.
-        outputs
-            .demand_expirations
-            .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
+        // ---- Phase 8: capacity-bookkeeping + buffer swap (post-core,
+        // post-demand-gen; UNMOVED — factory-spatial Step 5d
+        // Reposition 1 split). Reads `core.current_tick() == N`
+        // pre-increment; pulls `get_outgoing_capacity()` (written by
+        // this tick's demand-gen above) and `swap_buffers()` so the
+        // next tick's `collect` observes them. Deliberately NOT moved
+        // with the Phase-5 enqueue half — that data dependency + the
+        // post-demand-gen publish timing are exactly what byte-identity
+        // requires. (The cleanup-merge + flight/cancel enqueue already
+        // ran at Phase 5; `outputs` is returned unchanged for the
+        // server embedder's per-client wire fan-out.)
+        self.sync_capacity_and_swap(core);
 
-        // ---- Sync barrier (post-core; pre-`tick++`) --------------------
-        // `sync_drone_queues` reads `core.current_tick() == N`
-        // pre-increment (`step5c-design` §3.3 MF1), and borrows
-        // `outputs` (Copy element types) so server-mode embedders reuse
-        // the returned struct for per-client wire fan-out.
-        self.sync_drone_queues(core, &outputs);
-
-        // ---- Tick clock advance (strictly after `sync_drone_queues`) ---
+        // ---- Tick clock advance (strictly after the Phase-8 sync) ----
         core.advance_tick();
 
         // Per-tick sync bitmaps are now available on each segment:

@@ -3182,10 +3182,10 @@ fn execute_tick_impl(
     // cancel — see `apply_pending_universe_mutations_impl` and the
     // `HandleFamily::Universe` arm of `cancel_scheduled` respectively.
     //
-    // `is_client_mirror` builds never run this detection: clients
-    // drive their bitmap state from the wire payload (trust-mode
-    // apply).
-    if !universe.is_client_mirror() {
+    // Client-mirror builds never run this detection: clients drive
+    // their bitmap state from the wire payload (trust-mode apply). The
+    // mode lives on `SpatialSim` post-factory-spatial-5d.
+    if !spatial.is_client_mirror() {
         let proposed = universe.proposed_research_blocked_bitmap();
         let current_bitmap = universe.research_blocked_bitmap();
         let target_matches_pending = server
