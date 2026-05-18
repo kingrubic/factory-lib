@@ -279,6 +279,24 @@ pub struct SpatialSim {
     /// set, [`Self::tick`] skips the scheduler entirely (clients receive
     /// authoritative drone outputs on the wire).
     is_client_mirror: bool,
+    /// **Non-projected transient scratch** (factory-spatial Step 6a-i).
+    /// This driver tick's drone [`NetworkOutputs`], assigned (overwrite)
+    /// in [`Addon::decide`](crate::composition::Addon::decide) exactly
+    /// where the ex-`tick` local `outputs` was built, and drained by
+    /// [`Self::take_outputs`] — the public output-recovery path when
+    /// `SpatialSim` is composed under
+    /// [`CompositionDriver`](crate::composition::CompositionDriver)
+    /// directly (or via [`Self::tick`], which wraps run+take).
+    ///
+    /// It replaces a `tick` *local*: it never crosses a tick boundary
+    /// (taken before `CompositionDriver::run` returns) and is **not**
+    /// read by `spatial_snapshot()` / any `SpatialSnapshot` /
+    /// `SaveBlob` / resync projection, so it is excluded by
+    /// construction from `state_hash` / `to_save_bytes` / the wire —
+    /// `SpatialSim` is not `#[derive(Archive)]`; the hash/save path is
+    /// the hand-written `spatial_snapshot(core)` projection, which 6a-i
+    /// does not modify. Byte-identity is therefore preserved.
+    last_outputs: NetworkOutputs,
 }
 
 impl SpatialSim {
@@ -297,6 +315,7 @@ impl SpatialSim {
             pending_demand_expired_applies: BTreeMap::new(),
             active_flights: BTreeMap::new(),
             is_client_mirror: false,
+            last_outputs: NetworkOutputs::default(),
         }
     }
 
@@ -315,6 +334,27 @@ impl SpatialSim {
     /// drone-network scheduler advance).
     pub fn is_client_mirror(&self) -> bool {
         self.is_client_mirror
+    }
+
+    /// Takes this driver tick's drone [`NetworkOutputs`] (flight
+    /// events, cancels, and the `pending_*` echo). The public
+    /// output-recovery path for embedders that compose `SpatialSim`
+    /// with their own [`Addon`](crate::composition::Addon) under
+    /// [`CompositionDriver::run`](crate::composition::CompositionDriver::run)
+    /// directly:
+    ///
+    /// ```ignore
+    /// CompositionDriver::run(core, &mut [&mut spatial, &mut my_addon]);
+    /// let drone_outputs = spatial.take_outputs(); // == SpatialSim::tick's return
+    /// ```
+    ///
+    /// [`Self::tick`] is exactly `run([self]); take_outputs()`. Call
+    /// once per driver tick, immediately after `run`; returns
+    /// [`NetworkOutputs::default`] if called twice or before any `run`.
+    /// Byte-identity-neutral — a `mem::take` of the non-projected
+    /// `last_outputs` scratch (see the field doc).
+    pub fn take_outputs(&mut self) -> NetworkOutputs {
+        std::mem::take(&mut self.last_outputs)
     }
 }
 
@@ -2030,11 +2070,44 @@ impl SpatialSim {
     /// are empty, the `pending_*` input fields still echo back the
     /// drained segment messages.
     pub fn tick(&mut self, core: &mut Universe) -> NetworkOutputs {
-        // Multi-world is supported. Power networks are world-local
-        // (`Cross-World power connections are a type error` — see World
-        // docs); drone networks span worlds and live on `SpatialSim`.
-        let _tick_span = info_span!("world_tick", tick = core.current_tick()).entered();
+        // factory-spatial Step 6a-i: the single-addon delegation. The
+        // ex-`tick` body is a verbatim statement partition across the
+        // four [`crate::composition::Addon`] hooks below (zero statement
+        // reordering); [`crate::composition::CompositionDriver::run`]
+        // owns the `world_tick` span + the four `pub` core seams +
+        // the single trailing `core.advance_tick()` — byte-identical to
+        // the prior monolithic body (the `1a2b5f4` parity goldens HOLD,
+        // asserted not re-recorded). `&mut [self as &mut dyn Addon]`'s
+        // reborrow ends when `run` returns, so the post-`run`
+        // `take_outputs()` is a fresh borrow.
+        //
+        // After the tick, per-tick sync bitmaps are available on each
+        // segment (sync_executed_factories/belts/routers from
+        // `segment.run()`; sync_satisfaction_changed from the power
+        // phase inside `run_closed_tick_core_pre`) — embedders read them
+        // post-`tick`, unchanged from the prior contract.
+        crate::composition::CompositionDriver::run(
+            core,
+            &mut [self as &mut dyn crate::composition::Addon],
+        );
+        self.take_outputs()
+    }
+}
 
+/// The drone subsystem as a composition [`Addon`](crate::composition::Addon)
+/// (factory-spatial Step 6a-i). Every statement below is the **verbatim
+/// partition** of the ex-`SpatialSim::tick` body across the four hooks
+/// at the boundaries the four `pub` core seams create — no statement
+/// changes position relative to any other statement or any seam. The
+/// orchestrator ([`crate::composition::CompositionDriver::run`]) runs
+/// `prepare_sync_bitmaps_all` after `pre_core_structural`,
+/// `run_closed_tick_core_pre` after `decide`,
+/// `run_closed_tick_core_wave` after `core_effect_phase`, and the
+/// single trailing `advance_tick` after `post_core` — exactly the prior
+/// `cb6a3ba`/5d interleave. Byte-identical (the `1a2b5f4` parity
+/// goldens HOLD, asserted not re-recorded).
+impl crate::composition::Addon for SpatialSim {
+    fn pre_core_structural(&mut self, core: &mut Universe) {
         // factory-spatial Step 5c-ii §7.4 (AskUserQuestion #3): keep
         // `segment_spatial` in lockstep with `core`'s live segment set
         // before any per-segment access below. O(1) in the common
@@ -2045,7 +2118,11 @@ impl SpatialSim {
         // Stamp the ambient tick for the write-only wake-trace recorder
         // (no-op without `wake-trace`). Every wake fired during this tick —
         // immediate station wakes included (they take no tick argument) — is
-        // attributed to the tick being processed.
+        // attributed to the tick being processed. factory-spatial Step
+        // 6a-i: kept in-hook, AFTER `reconcile_segment_spatial` (zero
+        // statement reorder vs. the ex-`tick`); orchestrator-ambient
+        // ownership is documented Step-6 future work for a true
+        // multi-addon production case.
         factory_core::utils::wake_trace::set_current_tick(core.current_tick());
 
         // factory-spatial Step 5c-i-b — structural-event log drain +
@@ -2063,11 +2140,9 @@ impl SpatialSim {
         for (event, network_id) in core.drain_structural_log() {
             self.consume_structural(core, event, network_id);
         }
+    }
 
-        // Prepare per-tick sync bitmaps on all segments (clear + resize).
-        // Must happen before the power phase, which sets satisfaction_changed bits.
-        core.prepare_sync_bitmaps_all();
-
+    fn decide(&mut self, core: &mut Universe) {
         // ---- Phase 1: collect → snapshot --------------------------------
         // Drain segment outgoing drone queues into a snapshot, ahead of
         // the closed tick's power phase. `collect` touches only segment
@@ -2129,20 +2204,27 @@ impl SpatialSim {
             .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
         self.enqueue_outputs(core, &outputs);
 
-        // ---- Phase 6: closed deterministic core tick -------------------
-        // factory-spatial Step 5c-i-b/5c-ii: the five drone touchpoints
-        // that used to interleave inside `run_closed_tick` are explicit
-        // driver-orchestrated phases here, invoked in the EXACT prior
-        // interleave around the drone-free, `NetworkOutputs`-free core
-        // halves; `current_tick` is constant until tick-end
-        // `advance_tick` — byte-identical to the monolithic
-        // `run_closed_tick` (`step5c-design` §3.3/§3.5). Order
-        // (Phase 5 enqueue + cleanup-merge already done above):
-        // power/fill -> cancel-drain -> render-GC -> effect-drain ->
-        // |segments| -> research-merge -> demand-gen -> Phase 8 sync.
+        // factory-spatial Step 6a-i: stash this driver tick's outputs
+        // into the non-projected `last_outputs` scratch (was the
+        // ex-`tick` local, returned at the end). NOT read by
+        // `core_effect_phase` / `post_core` (verified: `outputs` is
+        // untouched after this point in the ex-`tick`); recovered by
+        // [`SpatialSim::take_outputs`] after the orchestrator's `run`.
+        // Byte-identity: `spatial_snapshot()` does not read it, so it
+        // never enters `state_hash` / `to_save_bytes` / resync.
+        self.last_outputs = outputs;
+    }
 
-        // -- core front half (power + fill active buffers), drone-free.
-        core.run_closed_tick_core_pre();
+    fn core_effect_phase(&mut self, core: &mut Universe) {
+        // factory-spatial Step 6a-i: re-read `core.current_tick()`.
+        // Provably == the value `decide` computed: the only seam the
+        // orchestrator runs between `decide` and here is
+        // `run_closed_tick_core_pre()`, which does NOT advance the
+        // clock — only the single trailing `advance_tick()` does (the
+        // codex-validated "current_tick constant until trailing
+        // advance_tick" invariant, `step5c-design` §3.3). Byte-identical
+        // to the ex-`tick` local.
+        let current_tick = core.current_tick();
 
         // -- drone: apply due cancellations BEFORE flight events so
         // cancelled flights' queued events are swept ahead of any state
@@ -2167,7 +2249,8 @@ impl SpatialSim {
         // identical refs the wrapper took internally). Drone
         // side-effects flow exclusively through this queue (server-local
         // + client wire-ingest); cancellations applied by
-        // `apply_due_demand_expirations` above.
+        // `apply_due_demand_expirations` above. Runs after the
+        // orchestrator's `run_closed_tick_core_pre()`.
         {
             let _span = info_span!("segment_pre_phase").entered();
             for (seg_id, segment_arc) in core.all_segments_with_ids() {
@@ -2195,17 +2278,17 @@ impl SpatialSim {
                 spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
             }
         }
+    }
 
-        // -- core back half (|segment wave| + research merge), drone-free.
-        core.run_closed_tick_core_wave();
-
+    fn post_core(&mut self, core: &mut Universe) {
         // -- drone post-gen: generate outgoing drone messages for the
         // next tick's drone phase. Verbatim from the former
         // `run_closed_tick` post-gen loop — same `all_segments_with_ids()`
         // order as the pre-phase drain; the deleted
         // `Segment::generate_demand_requests` /
         // `maybe_broadcast_capacity_updates` wrappers inlined
-        // statement-for-statement via `port_power_parts_mut()`.
+        // statement-for-statement via `port_power_parts_mut()`. Runs
+        // after the orchestrator's `run_closed_tick_core_wave()`.
         for (seg_id, segment_arc) in core.all_segments_with_ids() {
             let mut segment = segment_arc.lock().expect("segment lock poisoned");
             let mut spatial = self
@@ -2242,19 +2325,8 @@ impl SpatialSim {
         // with the Phase-5 enqueue half — that data dependency + the
         // post-demand-gen publish timing are exactly what byte-identity
         // requires. (The cleanup-merge + flight/cancel enqueue already
-        // ran at Phase 5; `outputs` is returned unchanged for the
-        // server embedder's per-client wire fan-out.)
+        // ran at Phase 5; the orchestrator's single trailing
+        // `core.advance_tick()` runs strictly after this sync.)
         self.sync_capacity_and_swap(core);
-
-        // ---- Tick clock advance (strictly after the Phase-8 sync) ----
-        core.advance_tick();
-
-        // Per-tick sync bitmaps are now available on each segment:
-        // - sync_executed_factories / sync_executed_belts / sync_executed_routers
-        //   (populated by drain_due_into during segment.run())
-        // - sync_satisfaction_changed
-        //   (populated by wake_and_collect_power_changes during the
-        //   power phase inside run_closed_tick_core_pre)
-        outputs
     }
 }

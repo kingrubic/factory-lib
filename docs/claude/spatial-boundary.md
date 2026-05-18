@@ -1,15 +1,16 @@
 # Spatial boundary — the `factory-core` ⊥ `factory-spatial` crate cut
 
-**Status: landed at 5d (atop 5c-ii `93075fa`).** This is the canonical
+**Status: landed at 6a-i (atop 5e `51e917d`).** This is the canonical
 crate-boundary / ownership reference for the factory-spatial extraction.
 Promoted from `step5c-design-woolly-zebra.md` §7 per the
 persist-design-diagrams discipline; kept current through 5d
-(`step5d-design-woolly-zebra.md`). **Maintenance clause:** when the
-spatial/core boundary, the `SpatialSim` driver shape, the dev-dep
-posture, or the §7.4 segment-spatial lifecycle changes (5e test-move +
-the `cargo tree` CI assertion, the Step-6 composition orchestrator, or
-any later work), update this file in the same commit. It must stay true
-to the as-built tree.
+(`step5d-design-woolly-zebra.md`) and the Step-6 composition
+orchestrator (`step6-design-woolly-zebra.md`). **Maintenance clause:**
+when the spatial/core boundary, the `SpatialSim` driver shape /
+`CompositionDriver`+`Addon` composition seam, the dev-dep posture, or
+the §7.4 segment-spatial lifecycle changes (the `cargo tree` CI
+assertion landed 5e, a future second addon, or any later work), update
+this file in the same commit. It must stay true to the as-built tree.
 
 ## Ownership / dependency diagram
 
@@ -150,7 +151,7 @@ at every add/remove. Two mechanisms (AskUserQuestion 2026-05-18):
    determinism parity oracle is unaffected (it uses the explicit
    construction-id path so its entries pre-exist).
 
-## Driver phase contract & op categories (Step 5d + Step-6 future-work)
+## Driver phase contract & op categories (Step 5d + Step-6 as-built)
 
 **`apply_at_tick` ops vs. mechanical ops (stated principle).**
 Spatial→core writes fall in two categories the single `CoreEffect` /
@@ -183,26 +184,61 @@ anti-composable. The genuine end-state — hoisting a single trailing
 `core.advance_tick()` out of any addon into a generic orchestrator — is
 **Step-6 / construction-seam future-work**.
 
-**Multi-addon composition (Step-6 future-work, NOT 5d).**
-`SpatialSim::tick` is today a *single-addon* driver (it owns phase
-sequencing AND calls `advance_tick`). The target is a generic
-orchestrator that owns phase sequencing + a single trailing
-`core.advance_tick()` after **all** addons (drone, combat, …), with
-addons injecting at named core phases and a uniform ~1-tick
-cross-module latency accepted; the `pub` core sub-tick seams are a
-validation-era surface to be **re-encapsulated** behind that
-orchestrator. 5d deliberately keeps `advance_tick` last and the single
-crisp Phase-5 handoff point so this stays reachable, and adds **no new
-public sub-tick API**.
+**Multi-addon composition (as-built, Step 6a-i).** The generic
+orchestrator is realized: `factory_spatial::composition::{Addon,
+CompositionDriver}`. `CompositionDriver::run(core, &mut [&mut dyn
+Addon])` owns the closed-core seam skeleton — `prepare_sync_bitmaps_all`
+→ (addons `decide`) → `run_closed_tick_core_pre` → (addons
+`core_effect_phase`) → `run_closed_tick_core_wave` → (addons
+`post_core`) → **a single trailing `core.advance_tick()` after ALL
+addons** — plus the `pre_core_structural` hook before
+`prepare_sync_bitmaps_all` and the per-tick `world_tick` span. `Addon`
+is a 4-hook trait; addons run in slice order at every phase
+(deterministic registration order). `SpatialSim` is the sole
+*production* `Addon`; `SpatialSim::tick` is now exactly
+`CompositionDriver::run(core, &mut [self]); self.take_outputs()` — a
+**verbatim statement partition** of the old `tick` body across the four
+hooks (zero statement reordering), byte-identical (the `1a2b5f4` parity
+goldens HOLD; §"Byte-identity contract"). Drone `NetworkOutputs` are
+recovered via the new `pub SpatialSim::take_outputs()` — the public
+output-recovery path when `SpatialSim` is composed under
+`CompositionDriver` directly by an external embedder; `take_outputs`
+drains the non-projected `last_outputs` scratch (excluded from
+`spatial_snapshot`/`state_hash`/`to_save_bytes`/resync by construction —
+`SpatialSim` is not `#[derive(Archive)]`; the save path is the
+hand-written `spatial_snapshot(core)` projection, unchanged). The five
+`pub` core sub-tick seams **stay `pub`** (consumed cross-crate by the
+orchestrator): re-encapsulating them needs a *core-side* trait =
+speculative API with no concrete consumer (combat is a settled separate
+64 Hz subsystem feeding back via `SegmentMutationRequest`; construction
+drones are an upper-layer `schedule_server_mutation` concern — neither
+is a sub-tick phase-injection addon), so it is **deliberately deferred**
+until a real second *spatial* sim is designed. `factory-core` gains
+**no** `Addon`/`CompositionDriver` knowledge, **no** new public API,
+**no** Cargo edge — the closed-core proof (`cargo tree -e normal -p
+factory-core ⊅ factory-spatial`, `tests/closed_core_boundary.rs`) is
+untouched. **Channel-ownership contract:** each core→addon channel
+(`drain_structural_log`, the per-segment effect queue) has exactly one
+consuming addon; a generic fan-out to multiple consumers is out of
+scope until a second channel-consuming addon exists. The composition
+test (`crates/factory-spatial/tests/composition.rs`, Step 6a-ii) is the
+executable proof: phase order + single trailing advance, addon
+isolation + `take_outputs` recovery equality, cross-addon ordering,
+negative control.
 
 ## Byte-identity contract
 
-5c-ii **and 5d** are byte-identical by construction: NO
+5c-ii, 5d **and 6a-i** are byte-identical by construction: NO
 `SAVE_VERSION`(6)/`PROTOCOL_VERSION`(26)/`SPATIAL_PROTOCOL_VERSION`(2)
 bump; BOTH `wake_traj` AND `state_traj` byte-identical to the `1a2b5f4`
 goldens for all 5 parity scenarios — asserted, NOT re-recorded (5c-ii:
 goldens `git mv`'d at git-`R100`; 5d: pure reorder of tick-stamped
-effects + dead-flag removal, neither serialized). The relocated parity
+effects + dead-flag removal, neither serialized; 6a-i: a verbatim
+statement partition of `SpatialSim::tick` across the four `Addon`
+hooks + a non-projected `last_outputs` scratch field — the orchestrator
+preserves the exact prior statement/seam interleave, and
+`spatial_snapshot`/the save path are unchanged so nothing enters
+rkyv/xxh3/resync). The relocated parity
 oracle in `crates/factory-spatial/tests/parity/` is the authoritative
 byte-identity proof; `crates/factory-core/src/utils/wake_trace.rs`
 stays `factory-core` (a pub API the relocated harness calls). The full

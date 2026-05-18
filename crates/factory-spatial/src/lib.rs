@@ -20,6 +20,7 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
+pub mod composition;
 pub mod drone_coord;
 pub mod flight;
 pub mod network;
@@ -31,6 +32,7 @@ pub mod transport;
 pub mod transport_cost;
 
 pub use cache::{CachedCapacity, SupplierCache};
+pub use composition::{Addon, CompositionDriver};
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
