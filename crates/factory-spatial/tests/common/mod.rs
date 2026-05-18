@@ -25,13 +25,14 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
+use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
-    Power, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId, StorageId,
-    WorldId,
+    Power, PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationRef, StationSlotId,
+    StorageId, WorldId,
 };
 
 /// Config ID for the test registry's u16::MAX slot limit (copy of
@@ -353,4 +354,65 @@ pub fn build_drone_zero_drone_demander_segment(
     mutation.commit(&registry).unwrap();
 
     segment
+}
+
+// =============================================================================
+// Station Slot Item Helpers (queued migration of dropped immediates)
+// =============================================================================
+//
+// factory-spatial Step 5e (P-TESTMOVE): DUPLICATED VERBATIM from
+// `factory-core/tests/common/mod.rs` for the relocated drone integration
+// tests (`tests/drone/**`). These two helpers are SHARED — they are also
+// used by surviving factory-core tests (`tests/world/orchestrator.rs`,
+// `tests/world/complex_integration.rs`), so the factory-core originals
+// STAY; per the 5c-ii test-helper-duplication precedent the helper is
+// copied (not moved) into this second test crate. Bodies are byte-verbatim
+// `027845b`; only the crate-internal `use` paths route through the
+// cross-crate `factory_core::` form already established above.
+
+/// Test helper: queue + commit a single `station_slot_add_items`.
+/// Returns `Some(new_count)` from `OpResult::StationSlotAddItems`, or
+/// `None` if the op was silently skipped (invalid station / out-of-range
+/// slot). Mirrors the dropped immediate
+/// `Universe::station_slot_add_items`'s `Option<u16>` return.
+pub fn station_slot_add_items_via_queue(
+    universe: &mut Universe,
+    station: StationRef,
+    slot: StationSlotId,
+    quantity: u16,
+) -> Option<u16> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.station_slot_add_items(station.local, slot, quantity);
+    let commit = universe
+        .commit_segment_batch(station.segment, batch)
+        .expect("segment exists")
+        .expect("station_slot_add_items should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StationSlotAddItems(new_count)) => Some(new_count),
+        None => None,
+        other => panic!("expected OpResult::StationSlotAddItems, got {other:?}"),
+    }
+}
+
+/// Test helper: queue + commit a single `station_slot_remove_items`.
+/// Returns `Some(removed)` from `OpResult::StationSlotRemoveItems`, or
+/// `None` if the op was silently skipped. Mirrors the dropped immediate
+/// `Universe::station_slot_remove_items`'s `Option<u16>` return.
+pub fn station_slot_remove_items_via_queue(
+    universe: &mut Universe,
+    station: StationRef,
+    slot: StationSlotId,
+    quantity: u16,
+) -> Option<u16> {
+    let mut batch = SegmentMutationBatch::new();
+    batch.station_slot_remove_items(station.local, slot, quantity);
+    let commit = universe
+        .commit_segment_batch(station.segment, batch)
+        .expect("segment exists")
+        .expect("station_slot_remove_items should not fail at commit level");
+    match commit.op_results.into_iter().next().flatten() {
+        Some(OpResult::StationSlotRemoveItems(removed)) => Some(removed),
+        None => None,
+        other => panic!("expected OpResult::StationSlotRemoveItems, got {other:?}"),
+    }
 }
