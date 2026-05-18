@@ -22,6 +22,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Server Roadmap](docs/claude/server-roadmap.md) — phased roadmap for `factory-server`: tiered mutation wire types (Segment / World / Universe), per-client world subscription, broadcast filtering, universe-level mutation audit, bootstrap-grace lockstep
 - [Drone Subsystem](docs/claude/drone-subsystem.md) — server-authoritative drone-network architecture; post-Phase-1.6 wire envelope (`DroneSegmentOutputs { flights: Vec<FlightInfo>, demand_expirations: Vec<DemandExpired> }`, broadcast-per-flight); per-segment apply queue keyed by tick; `Universe::active_flights` render-only registry; `drone_apply_delay` knob; bundle-level replay rejection via `ServerTick.tick`; snapshot policy
 - [Universe-Mutation Audit](docs/claude/universe-mutation-audit.md) — per-slice catalogue of universe-level mutable state: current mutators, wire-coverage status, sibling-family decisions for future `UniverseOp` variants
+- [Spatial Boundary](docs/claude/spatial-boundary.md) — the `factory-core` ⊥ `factory-spatial` crate cut (landed 5c-ii): ownership/dependency diagram, the dev-only `factory-core→factory-spatial` edge + `cargo tree -e normal` closed-core proof, the `SpatialSim` driver, the §7.4 segment-spatial lazy-reconcile, byte-identity contract. Keep current with the boundary (maintenance clause inside)
 
 ## Build and Test Commands
 
