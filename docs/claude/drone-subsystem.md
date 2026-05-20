@@ -17,6 +17,17 @@
 > `SpatialSim::active_flights`; and the scheduler/`DroneNetwork`/
 > `FlightArrays`/`pending_requests`/cancel-lane all live in
 > `factory-spatial`. `factory-core` is the closed, drone-free sim.
+>
+> **Next phase (per-station state):** the residual per-station drone
+> state (reservoir `available_*`/`in_flight_*`, station-level
+> `is_awake`/`wake_at_tick`, `network_id`, `coordinates`, the
+> `StationConfig` drone-count slice) still lives in
+> `factory-core/src/drone/station.rs` as the Step-5c-ii *"`pub`
+> STAY-core seam"*. Its planned move to `factory-spatial`'s per-segment
+> state, the deletion of `CoreEffect::StationDrone` in favor of a generic
+> `PortEnergyWithdraw`, the pure-core observable projection, and the
+> carrier-clean `StructuralEvent` log are specified in
+> [`closed-core-boundary.md`](closed-core-boundary.md).
 
 Design-of-record for the cross-segment / cross-world drone scheduler and its server / client responsibility split. Companion to [`server-roadmap.md`](server-roadmap.md) (the wire-protocol and phasing context) and [`networking.md`](networking.md) (the per-tick wire envelope inventory).
 

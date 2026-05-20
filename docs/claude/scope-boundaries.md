@@ -17,7 +17,11 @@ library and owns everything outside the sim.
   generic `composition::{Addon, CompositionDriver}` orchestrator. Why this
   is a hard crate cut (not a module) and how a future spatial-style
   subsystem layers the same way (as an `Addon`, never inside
-  `factory-core`) is [`spatial-boundary.md`](spatial-boundary.md).
+  `factory-core`) is [`spatial-boundary.md`](spatial-boundary.md). The
+  architectural rule that decides what belongs in core (the
+  substrate-vs-consumer litmus) and the target seam vocabulary the next
+  phase folds the residual per-station logistics state behind are in
+  [`closed-core-boundary.md`](closed-core-boundary.md).
 - Deterministic tick execution and multi-world orchestration via `Universe`
   (the closed core); the per-tick driver loop is the embedder running the
   `factory-spatial` `CompositionDriver` / `SpatialSim::tick`.

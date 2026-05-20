@@ -245,3 +245,18 @@ stays `factory-core` (a pub API the relocated harness calls). The full
 `cargo nextest --features sanity-check` gate (esp.
 `drone::belt_station_integration`, the 4c-i backstop) is the mandatory
 backstop the parity oracle is **not**.
+
+## Next phase
+
+The target boundary completes the cut: the Step-5c-ii *"`pub` STAY-core
+seam"* (`crates/factory-core/src/drone/segment_state.rs:66`) is the
+known IOU — `SegmentStationArrays` still carries the per-station drone
+reservoir, station-level `is_awake`/`wake_at_tick`, `network_ids`,
+`coordinates`, and the `StationConfig` drone-count slice, all
+logistics-domain. The target design — substrate-vs-consumer litmus,
+agent-agnostic seam vocabulary (`CoreEffect::StationDrone` deleted in
+favor of a generic `PortEnergyWithdraw`), pure-core observable
+projection, carrier-clean `StructuralEvent` log — is
+[`closed-core-boundary.md`](closed-core-boundary.md). When that lands the diagram
+above moves to its substrate↔consumer form and this doc's `pub`
+station_arrays note is retired.

@@ -1,0 +1,333 @@
+# Closed-core boundary — the `factory-core` ⊥ consumer cut (target design)
+
+**Status (2026-05-20): design-of-target.** This doc specifies the
+target seam between the closed `factory-core` deterministic substrate
+and N consumer layers (today: `factory-spatial`; potential later
+consumers in the same shape: combat per-tick port I/O, construction
+fleets, manual-ferry tooling). The as-built Steps 0–6 boundary is
+[`spatial-boundary.md`](spatial-boundary.md); this doc is the next
+phase — completing the cut that Step 5c-ii deferred (`SegmentPortState`
+is a *"`pub` STAY-core seam"* per `factory-core/src/drone/segment_state.rs:66`)
+by folding the residual logistics-domain state out of `factory-core`
+behind a substrate-only seam.
+
+**Maintenance clause:** when the litmus, the seam vocabulary
+(`CoreEffect`/observable projection/`StructuralEvent` carrier), the
+two-ingress taxonomy, or the substrate↔consumer state partition
+changes — including any future consumer added under the same model —
+update this file in the same commit. The litmus is the rule future
+contributors apply when classifying new state.
+
+## 1. The litmus
+
+A piece of state belongs in `factory-core` (the substrate) **iff**:
+
+> **(1)** core's own per-tick simulation reads it to decide what to
+> do, **or**
+>
+> **(2)** extracting it would require expanding the seam vocabulary
+> with new substrate-level primitives.
+
+State that fails both — read only by consumers (to decide what to push
+to the substrate) **and** extractable behind the existing generic seam
+— is consumer-domain.
+
+The two parts catch different cases:
+
+- **Part 1 (the read test, operational):** who reads it for what
+  purpose. If only the consumer's logic depends on it, it's
+  consumer-domain regardless of where it's currently stored. "Who
+  reads" means whose deterministic tick is observably different
+  without it; storing-but-never-reading-for-decisions does not
+  count.
+- **Part 2 (the seam-contraction test, consistency):** a genuine
+  extraction makes the seam vocabulary *shrink* (consumer-specific
+  terms disappear) or stay the same (only generic graph terms
+  remain). If extraction would force the seam to *grow* with new
+  substrate concepts, the thing itself is substrate.
+
+### Validation (including the proxy-breaking case)
+
+The naïve "manual-fallback" framing — *could a player ferrying items
+by hand replace this?* — is a useful intuition but breaks on belts
+(players could approximate continuous flow with constant
+attention; that doesn't mean belts can be cleanly extracted). The
+two-part test is the criterion the proxy was approximating.
+
+| Item | Part 1: read by core's tick? | Part 2: extraction contracts the seam? | Verdict |
+|---|---|---|---|
+| Belts (item positions, motion, fullness) | **Yes** — belt-flow loop every tick | **No** — would expand seam with belt internals | **substrate** |
+| Item slots (`StationSlotConfig`, `reserved_incoming`, fullness flags) | **Yes** — port/belt logic every tick | **No** — port concept itself would externalize | **substrate** |
+| Power consumer slot (`power_consumer_id`) + buffer + charge math | **Yes** — power-network tick every step | **No** — power network would learn external-consumer concepts | **substrate** |
+| `StationConfig.{energy_buffer_capacity, energy_charge_rate, slots, slot_limit_config_id}` | **Yes** — read by power tick / port logic | **No** | **substrate** |
+| Drone reservoir (`available_*_drones`, `in_flight_*_drones`) | **No** — only spatial reads (dispatch decisions) | **Yes** — `CoreEffect::StationDrone` *disappears* | consumer |
+| Station-level `is_awake` / `wake_at_tick` | **No** — only spatial reads (demand-gen wake) | **Yes** | consumer |
+| `network_id` (drone-network membership) | **No** — only spatial reads | **Yes** | consumer |
+| `coordinates` (per-station storage) | **No** — only spatial reads (distance match) | **Yes** | consumer |
+| `StationConfig.{local_drones, global_drones}` (drone-count config) | **No** — only the conservation invariant reads it | **Yes** — invariant moves with reservoir | consumer |
+
+Belts and item slots correctly classify as substrate; the rest is the
+**target leave-set** (everything currently in `SegmentStationArrays`
+that today fails the litmus by part 1 *and* extracts under part 2).
+
+The litmus answers *correct placement*, not *priority*. Something can
+classify as consumer-domain cleanly and still cost meaningful refactor
+work to relocate; cost is tracked in the open-items list (§8), not
+re-litigated against the litmus.
+
+## 2. The seam vocabulary
+
+The seam is **agent-agnostic**: it names only substrate concepts —
+`{port, node, item, energy, qty}` — and never an agent (drone, bot,
+hand). This is what makes N consumers structurally possible and what
+the part-2 litmus enforces.
+
+### 2.1 Outside → core (effects, exhaustive)
+
+```
+PortReserve      { port, qty }                — reserve incoming capacity.        No wake.
+PortDeposit      { port, item, qty }          — add items.                        Wakes intrinsically.
+PortWithdraw     { port, item, qty }          — remove items; record observable.  No wake.
+PortEnergyWithdraw { node, qty }              — debit a node's power buffer.      No wake.
+StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
+```
+
+Compared to today's `crates/factory-core/src/drone/effect.rs`:
+`CoreEffect::StationDrone` (with `StationDroneDir` and `mode:
+TransportMode`) is **deleted**. The Out-side energy debit becomes the
+generic `PortEnergyWithdraw`; the Out-side reservoir decrement and
+the In-side reservoir increment + scheduler wake are spatial-internal
+(no core effect — a bare drone return moves nothing in the graph;
+`core_effect_for_return` in `crates/factory-spatial/src/sim.rs`
+already carries `energy: 0`).
+
+### 2.2 Core → outside (observability projection)
+
+Core emits a **purely-core** port projection — no consumer
+vocabulary:
+
+```
+PortObservable {
+    port_identity,
+    available, push_enabled, station_present,    // slot/port state
+    available_energy,                             // power buffer
+    became_non_full, became_non_empty,            // capacity transitions
+    // — no coordinates, no network_id, no drone counts —
+}
+```
+
+Each consumer maintains its **own per-station agent index**
+(`{coordinates, network_id, reservoir, ...}` for the drone consumer)
+and **joins** core's projection with its index by port id to form
+its scheduling input. Today the observable mixes core and spatial
+fields (`PortSupplyObservable` in `effect.rs:142-151` carries
+`coordinates`/`network_id`/`available_local/global_drones`); under
+the target design the consumer composes those from its own state.
+
+### 2.3 Structural events
+
+The `StructuralEvent` log is **carrier-clean**:
+
+```rust
+// Target:
+structural_log: Vec<StructuralEvent>          // port-lifecycle ONLY
+
+// Current (orchestrator.rs:453):
+structural_log: Vec<(StructuralEvent, DroneNetworkId)>   // dual-vocab — Step 5c-i-b residue
+```
+
+Spatial joins `port → network_id` from its own per-station index
+before its cleanup runs. The per-commit ordering contract (clear
+demander `pending_requests` *then* drone-network cleanup) is
+preserved because the join happens in spatial, on spatial's data,
+in spatial's order.
+
+### 2.4 Wake
+
+**No raw "wake this entity" core primitive.** Every core wake is
+intrinsic to a real graph mutation: `PortDeposit` wakes (items
+arrived); item-buffer charging wakes via the power tick;
+`PortWithdraw` does not wake (belt re-flow is core's internal
+`became_non_full` flag, not a seam concern); `PortReserve` does
+not wake (a reservation is a promise). The sole present
+counterexample is the drone-return wake — and that wake leaves
+with the reservoir to the spatial scheduler. After the cut, every
+remaining core wake follows a substrate mutation.
+
+## 3. State partition
+
+The substrate↔consumer cut, made concrete:
+
+```
+   ┌─────────────────── factory-core (SUBSTRATE) ───────────────────┐
+   │                                                                 │
+   │   Belts, factories, routers, fluid networks, power networks     │
+   │   Port item slots (StationSlotConfig, reserved_incoming,        │
+   │     became_non_*, slot state SoA)                               │
+   │   Power consumer node (power_consumer_id, energy buffer,        │
+   │     energy_buffer_capacity, energy_charge_rate)                 │
+   │   Item-graph & power-graph deterministic tick                   │
+   │   global_ids (entity identity for replication)                  │
+   │   StationConfig::{slots, slot_limit_config_id,                  │
+   │                   energy_buffer_capacity, energy_charge_rate}   │
+   │   PortObservable producer + StructuralEvent log                 │
+   │                                                                 │
+   └─────────────────────────────────────────────────────────────────┘
+                              ↑↓  generic seam (§2)
+   ┌───────────── consumer crate (e.g. factory-spatial) ─────────────┐
+   │                                                                 │
+   │   Per-station agent index, per-segment SoA:                     │
+   │   • drone reservoir (available_*, in_flight_*)                  │
+   │   • is_awake, wake_at_tick (logistics-scheduling wake state)    │
+   │   • network_id, coordinates                                     │
+   │   • DroneModeConfig (the moved StationConfig slice)             │
+   │   Scheduler: DroneNetwork / FlightArrays / SupplierCache /      │
+   │              DroneQueues (already here from Steps 0–6)          │
+   │   pending_requests, demand-gen, capacity broadcast              │
+   │   Cancel lane (CancelOp / CancelFlightRef)                      │
+   │   Spatial wire: SpatialTick / DroneSegmentOutputs               │
+   │     — gains a per-segment drone-count projection                │
+   │   Player wire op: SetStationDroneCount                          │
+   │     (moves from factory-protocol to factory-spatial-protocol)   │
+   │                                                                 │
+   └─────────────────────────────────────────────────────────────────┘
+```
+
+`StationConfig` is split: the slot/energy fields stay core
+(factory-graph properties); the drone-count fields (`local_drones`,
+`global_drones`) leave with the reservoir, because the conservation
+invariant `available + in_flight == drone_count`
+(`station.rs:1657-1672`) lives entirely on the moving side
+post-cut.
+
+## 4. Two-ingress taxonomy
+
+The codebase has exactly two ingress classes into the substrate; new
+work picks the one matching its shape, not a third:
+
+| | **Mutation API** | **Effect seam (this doc)** |
+|---|---|---|
+| Surface | `SegmentMutationBatch` / `commit_segment_batch` / `schedule_server_mutation` | `CoreEffect` + per-segment apply queue |
+| Cadence | Discrete, player-paced or upper-layer | High-frequency, per-tick |
+| Failure | Can fail (validation, ABA refs) | Cannot fail (clamp / brownout) |
+| Example consumers | Player ops; combat-as-`SegmentMutationRequest`; construction's `schedule_server_mutation` | Drone logistics; any future per-tick port I/O |
+| Wire | `factory-protocol` (or `factory-spatial-protocol` for consumer-domain ops) | Spatial wire carriers per consumer |
+
+A consumer that does **per-tick port I/O at existing ports** uses the
+effect seam. A consumer that does **discrete validatable
+structural/config edits** uses the mutation API. The drone subsystem
+is the first effect-seam consumer; combat and construction sit on the
+mutation API today and were verified (codex C8) not to need the
+effect seam.
+
+## 5. Multi-consumer extensibility
+
+Step 6 (`composition::{Addon, CompositionDriver}` in
+`factory-spatial/src/composition.rs`) makes ≥2 effect-seam consumers
+*structurally* possible. The agent-agnostic seam vocabulary makes
+that *semantically* sound: each consumer (a) owns its agent state,
+(b) reads only the pure-core observable + its own join, (c) emits
+only the §2.1 effects.
+
+### Ordering is the orchestrator's responsibility
+
+Cross-consumer determinism is a property of the orchestrator, not the
+queue. `CompositionDriver` runs Addons in a fixed order; each Addon's
+`decide` phase pushes its effects via standard `Vec::push` into the
+per-segment apply queue (`BTreeMap<Ticks, Vec<EnqueuedEffect>>`,
+`segment_state.rs:94-103`). The resulting inner-`Vec` naturally
+interleaves consumers in deterministic order without any queue-level
+discriminator — the within-Vec push order is sufficient because the
+orchestrator guarantees a deterministic across-Addon push order
+(Step 6a-ii's `tests/composition.rs` "cross-addon A-before-B
+ordering" test is the executable proof). No factory-lib-side change
+is required to support N consumers: the embedder/orchestrator owns
+enqueue timing, and apply remains FIFO within each `(tick, segment)`
+bucket.
+
+## 6. Data-layout constraints
+
+To honor when the detailed design is written. None of these are
+new — they preserve the existing per-segment-pinned-thread model:
+
+- The consumer's per-station index/reservoir lives as **per-segment
+  SoA inside the consumer's per-segment state** (e.g. spatial's
+  `SegmentSpatialState` — already per-segment, already
+  `BTreeMap<SegmentId, Mutex<…>>` from Step 5a-i). Dispatch/return
+  bookkeeping is then a local op on the segment's own consumer state,
+  co-located with where its effects apply on the segment's pinned
+  thread.
+- The non-local part (cross-segment / cross-network matching) stays
+  at universe level (`DroneNetwork`) and **emits per-segment effect
+  batches**. The local part (apply into the segment's slot SoA,
+  consumed by that segment's machines) runs on the segment's pinned
+  thread.
+- **Batch effects by target segment before apply** — touch each
+  segment's lock + cache lines once per tick, not once per flight.
+  The per-flight-`BTreeMap`-lookup pattern is the explicit
+  anti-pattern.
+
+## 7. Current vs target (the gap)
+
+As of `dce896d` (Step 6 closeout) the residual entanglement is:
+
+- `CoreEffect::StationDrone` + `StationDroneDir` in
+  `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
+  seam.
+- `SegmentStationArrays` (`factory-core/src/drone/station.rs`)
+  carries the reservoir, `is_awake`/`wake_at_tick`, `network_ids`,
+  `coordinates` — all fail the litmus by part 1, all extract under
+  part 2.
+- `StationConfig` mixes substrate fields (slots, energy buffer,
+  charge rate) with consumer fields (drone counts).
+- `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
+  consumer fields.
+- `Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
+  (`orchestrator.rs:453`) is dual-vocab.
+- `SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
+  rather than `factory-spatial-protocol`.
+- `factory-client/src/station_cache.rs` reads drone counts via core
+  segment-sync (`StationInfo`) rather than the spatial wire.
+
+The target is the §3 partition. Every gap item is independently
+mechanical given the litmus + the §2 seam.
+
+## 8. Open items (known work)
+
+The cut is feasible by the litmus; the work below is the known cost:
+
+1. **`SetStationDroneCount` wire-op relocation** to
+   `factory-spatial-protocol`, including its ABA-validated station
+   reference (the existing validation surface reuses).
+2. **Client replication path** — counts source from a new per-segment
+   drone-count projection on `SpatialTick`/`DroneSegmentOutputs`
+   instead of `StationInfo` segment-sync. Same *kind* of work as
+   Step 5a-ii. Largest single work item.
+3. **Per-segment SoA column layout** of the spatial-side station
+   index — concrete column placement, alignment, and the
+   conservation-invariant move.
+4. **`StructuralEvent` carrier cleanup** — `structural_log` becomes
+   `Vec<StructuralEvent>` (port-only); spatial joins
+   `port → network_id` from its index pre-cleanup. Per-commit
+   ordering contract (`pending_requests` clear *then* drone-network
+   cleanup) preserved on the spatial side.
+
+Note: an earlier draft listed an "inter-consumer ordering key" item
+here. That was over-engineering — see §5: cross-consumer determinism
+falls out of the orchestrator's fixed Addon order + `Vec::push`, no
+queue-level discriminator needed.
+
+Save/protocol/spatial-protocol version bumps are expected and
+acceptable — byte-identity is not the target for this cut (the
+`spatial-boundary.md` posture: "byte-identity not mandatory but
+divergence must be motivated ∧ lockstep-safe").
+
+## See also
+
+- [`spatial-boundary.md`](spatial-boundary.md) — as-built Steps 0–6
+  boundary (authoritative for current placement).
+- [`drone-subsystem.md`](drone-subsystem.md) — pre-extraction
+  drone-network design-of-record; scheduler/wire rationale stands,
+  per-station-state placement supersedes via this doc + spatial-boundary.
+- [`scope-boundaries.md`](scope-boundaries.md) — what this library
+  is and isn't (substrate ≠ renderer / engine).
