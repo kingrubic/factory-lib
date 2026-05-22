@@ -104,7 +104,7 @@ fn add_station_via_mutation() {
     let result = {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -129,7 +129,7 @@ fn add_multiple_stations_in_one_batch() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
         batch.add_station(demand_station_spec(ITEM_B));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -158,7 +158,7 @@ fn add_station_with_belt_to_pending_slot() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -199,7 +199,7 @@ fn station_info_returns_correct_data() {
             network_id: DroneNetworkId(0),
             power_network_id: None,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -215,7 +215,7 @@ fn station_info_returns_correct_data() {
         local: local_id,
     };
 
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
 
     // Config fields
     assert_eq!(info.config.slots.len(), 2);
@@ -248,7 +248,7 @@ fn station_energy_level_starts_at_zero() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -274,7 +274,7 @@ fn station_drone_counts_matches_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -304,7 +304,7 @@ fn station_slot_add_and_remove_items() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -326,7 +326,7 @@ fn station_slot_add_and_remove_items() {
     assert_eq!(new_count, 10);
 
     // Verify via station_info
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert_eq!(info.slots[0].item_count, 10);
 
     // Remove 3
@@ -340,7 +340,7 @@ fn station_slot_add_and_remove_items() {
     assert_eq!(removed, 3);
 
     // Verify count is now 7
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert_eq!(info.slots[0].item_count, 7);
 }
 
@@ -356,7 +356,7 @@ fn station_slot_add_items_saturates_at_u16_max() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -385,7 +385,7 @@ fn station_slot_add_items_saturates_at_u16_max() {
     .unwrap();
     assert_eq!(second, u16::MAX, "second add must saturate, not panic/wrap");
 
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert_eq!(info.slots[0].item_count, u16::MAX);
 }
 
@@ -398,7 +398,7 @@ fn station_slot_remove_items_clamps_to_available() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -422,7 +422,7 @@ fn station_slot_remove_items_clamps_to_available() {
     assert_eq!(removed, 5);
 
     // Slot should be empty
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert_eq!(info.slots[0].item_count, 0);
 }
 
@@ -439,7 +439,7 @@ fn add_station_drones_increments_count() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -474,7 +474,7 @@ fn remove_station_drones_decrements_count() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -509,7 +509,7 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -554,7 +554,7 @@ fn drone_count_changes_compose_within_one_batch() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -593,7 +593,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -603,7 +603,7 @@ fn drone_count_change_on_failed_pending_station_cascades() {
         batch.remove_station(StationId::new(0));
         // Remove the station, then in a later batch try to mutate its drone count
         // by its tombstoned StationId — must silently skip (no failure recorded).
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -635,7 +635,7 @@ fn station_info_returns_none_for_invalid_station() {
         segment: segment_id,
         local: StationId::new(99),
     };
-    assert!(universe.station_info(station_ref).is_none());
+    assert!(spatial.station_info(&universe, station_ref).is_none());
 }
 
 /// `station_info` must return `None` for a tombstoned-but-in-bounds id.
@@ -653,7 +653,7 @@ fn station_info_returns_none_for_tombstoned_station() {
     let commit = {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -668,20 +668,20 @@ fn station_info_returns_none_for_tombstoned_station() {
         local: station_local,
     };
     assert!(
-        universe.station_info(station_ref).is_some(),
+        spatial.station_info(&universe, station_ref).is_some(),
         "live station must report info"
     );
 
     {
         let mut batch = SegmentMutationBatch::new();
         batch.remove_station_only(station_local);
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
     assert!(
-        universe.station_info(station_ref).is_none(),
+        spatial.station_info(&universe, station_ref).is_none(),
         "tombstoned station must not return ghost StationInfo"
     );
 }
@@ -695,7 +695,7 @@ fn station_slot_ops_return_none_for_invalid_slot() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -762,7 +762,7 @@ fn belt_to_station_slot_transfers_items() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -783,7 +783,7 @@ fn belt_to_station_slot_transfers_items() {
         spatial.tick(&mut universe);
     }
 
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert!(
         info.slots[0].item_count > 0,
         "Items should have been transferred from belt into station slot"
@@ -821,7 +821,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -858,7 +858,7 @@ fn station_slot_to_belt_to_storage_transfers_items() {
     );
 
     // Station slot should have fewer items than we started with.
-    let info = universe.station_info(station_ref).unwrap();
+    let info = spatial.station_info(&universe, station_ref).unwrap();
     assert!(
         info.slots[0].item_count < 50,
         "Station slot should have been drained by belt transfer"
@@ -896,7 +896,7 @@ fn manual_add_items_wakes_downstream_belt() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -954,7 +954,7 @@ fn set_station_slot_item_type_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -964,7 +964,7 @@ fn set_station_slot_item_type_updates_config() {
         local: StationId::new(0),
     };
     assert_eq!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .item_type,
         Some(ITEM_A)
@@ -980,7 +980,7 @@ fn set_station_slot_item_type_updates_config() {
     .unwrap();
 
     assert_eq!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .item_type,
         Some(ITEM_B),
@@ -997,7 +997,7 @@ fn set_station_slot_item_type_updates_config() {
     .unwrap();
 
     assert_eq!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .item_type,
         None
@@ -1013,7 +1013,7 @@ fn set_station_slot_mode_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1024,7 +1024,7 @@ fn set_station_slot_mode_updates_config() {
     };
     // Initial mode is Supply { push_enabled: true }.
     assert!(matches!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .mode,
         SlotMode::Supply { push_enabled: true }
@@ -1039,7 +1039,7 @@ fn set_station_slot_mode_updates_config() {
     .unwrap()
     .unwrap();
     assert!(matches!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .mode,
         SlotMode::Demand
@@ -1054,7 +1054,7 @@ fn set_station_slot_mode_updates_config() {
     .unwrap()
     .unwrap();
     assert!(matches!(
-        universe.station_info(station_ref).unwrap().slots[0]
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
             .config
             .mode,
         SlotMode::Disabled
@@ -1070,7 +1070,7 @@ fn set_station_slot_limit_config_id_updates_station_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1082,8 +1082,8 @@ fn set_station_slot_limit_config_id_updates_station_config() {
         segment: segment_id,
         local: StationId::new(0),
     };
-    let initial_id = universe
-        .station_info(station_ref)
+    let initial_id = spatial
+        .station_info(&universe, station_ref)
         .unwrap()
         .config
         .slot_limit_config_id;
@@ -1098,8 +1098,8 @@ fn set_station_slot_limit_config_id_updates_station_config() {
     .unwrap();
 
     assert_eq!(
-        universe
-            .station_info(station_ref)
+        spatial
+            .station_info(&universe, station_ref)
             .unwrap()
             .config
             .slot_limit_config_id,
@@ -1119,7 +1119,7 @@ fn set_station_slot_item_type_unknown_station_silent_skip() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A));
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1130,7 +1130,7 @@ fn set_station_slot_item_type_unknown_station_silent_skip() {
         // Remove the station and immediately try to reconfigure it in a later
         // batch — the reconfig must not return an error (the station is gone
         // and silent-skip matches the existing recipe-op semantics).
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();

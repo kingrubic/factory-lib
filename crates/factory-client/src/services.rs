@@ -20,7 +20,9 @@ use factory_types::{
 use crate::active_power_buffer_cache::ActivePowerBufferCacheEntry;
 use crate::belt_cache::LocalBeltCache;
 use crate::buffer_cache::SegmentBufferCache;
-use crate::entity_cache::{EntityCache, SyncFromSegment, SyncFromWorldRef};
+use crate::entity_cache::{
+    EntityCache, SyncFromSegment, SyncFromSegmentAndSpatial, SyncFromWorldRef,
+};
 use crate::factory_buffer_state_cache::FactoryBufferStateCacheEntry;
 use crate::factory_cache::FactoryCacheEntry;
 use crate::fluid_buffer_cache::FluidBufferCacheEntry;
@@ -762,6 +764,7 @@ impl ClientServices {
         &mut self,
         world_id: Option<WorldId>,
         segment: &Segment,
+        spatial: &factory_spatial::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -945,7 +948,9 @@ impl ClientServices {
                     cache.mark_dirty(id);
                 }
             }
-            cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
+            spatial.with_segment_spatial(segment_id, |sp| {
+                cache.sync_dirty_from_segment_and_spatial(segment, sp, slot_limit_registry, tick)
+            });
         }
 
         // --- Belts (mutation-time) ---
@@ -1000,6 +1005,7 @@ impl ClientServices {
     pub fn sync_entities(
         &mut self,
         segment: &mut Segment,
+        spatial: &factory_spatial::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -1084,7 +1090,7 @@ impl ClientServices {
         // (avoids one HashMap probe per segment per tick — matches the
         // belt / factory paths above).
         if self.station_caches.contains_key(&segment_id) {
-            self.sync_stations(segment, slot_limit_registry, tick);
+            self.sync_stations(segment, spatial, slot_limit_registry, tick);
         }
         // Sync routers (dirty-only via `cache_tracking.router_dirty`;
         // stale ids pruned in-place).
@@ -1459,6 +1465,7 @@ impl ClientServices {
     pub fn sync_stations(
         &mut self,
         segment: &Segment,
+        spatial: &factory_spatial::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -1476,7 +1483,9 @@ impl ClientServices {
                 cache.mark_dirty(id);
             }
         }
-        cache.sync_dirty_from_segment(segment, slot_limit_registry, tick);
+        spatial.with_segment_spatial(segment_id, |sp| {
+            cache.sync_dirty_from_segment_and_spatial(segment, sp, slot_limit_registry, tick)
+        });
     }
 
     /// Returns the number of segments with station caches.
@@ -1495,6 +1504,7 @@ impl ClientServices {
     pub fn sync_single_station(
         &mut self,
         universe: &Universe,
+        spatial: &factory_spatial::SpatialSim,
         segment_id: SegmentId,
         station_id: StationId,
     ) {
@@ -1508,7 +1518,16 @@ impl ClientServices {
             && cache.is_observed(station_id)
         {
             let entry = cache.get_or_create(station_id);
-            if !entry.sync_from_segment(station_id, &segment, slot_limit_registry, tick) {
+            let synced = spatial.with_segment_spatial(segment_id, |sp| {
+                entry.sync_from_segment_and_spatial(
+                    station_id,
+                    &segment,
+                    sp,
+                    slot_limit_registry,
+                    tick,
+                )
+            });
+            if synced == Some(false) {
                 cache.remove(station_id);
                 cache.unobserve(station_id);
             }
@@ -1523,7 +1542,12 @@ impl ClientServices {
     /// dirty bits set, so the dirty-only `sync_stations` path would skip
     /// them. Same rationale as `sync_observed_routers` /
     /// `sync_observed_storages`.
-    pub fn sync_observed_stations(&mut self, universe: &Universe, segment_id: SegmentId) {
+    pub fn sync_observed_stations(
+        &mut self,
+        universe: &Universe,
+        spatial: &factory_spatial::SpatialSim,
+        segment_id: SegmentId,
+    ) {
         let Some(segment_arc) = universe.segment(segment_id) else {
             return;
         };
@@ -1536,7 +1560,9 @@ impl ClientServices {
         if cache.observed().is_empty() {
             return;
         }
-        cache.sync_from_segment(&segment, slot_limit_registry, tick);
+        spatial.with_segment_spatial(segment_id, |sp| {
+            cache.sync_from_segment_and_spatial(&segment, sp, slot_limit_registry, tick)
+        });
     }
 
     // === Router Cache Operations ===

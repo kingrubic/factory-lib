@@ -107,8 +107,6 @@ fn drone_pipeline_survives_power_outage_on_producer() {
 
     // Add supplier station to segment 0
     {
-        let seg_arc = universe.segment(seg_0_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
         let supplier_config = StationConfig::new(
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
@@ -116,18 +114,21 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         .with_drones(3)
         .with_energy_buffer_capacity(1000)
         .with_charge_rate(100);
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_0.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     // Segment 1: Demander station for ITEM_A
-    let mut segment_1 = Segment::with_id(
+    let segment_1 = Segment::with_id(
         SegmentId::new(1, 0),
         vec![],
         FactoryArrays::new(),
@@ -143,19 +144,22 @@ fn drone_pipeline_survives_power_outage_on_producer() {
     .with_drones(3)
     .with_energy_buffer_capacity(1000)
     .with_charge_rate(100);
+    let seg_1_id = spatial
+        .add_segment(&mut universe, world, segment_1)
+        .unwrap();
     {
-        let mut mutation = segment_1.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_1.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
+            .unwrap()
+            .unwrap();
     }
-    let seg_1_id = spatial
-        .add_segment(&mut universe, world, segment_1)
-        .unwrap();
 
     // Phase 1: Run with full power — factory produces, items flow to storage
     for _ in 0..60 {
@@ -545,8 +549,6 @@ fn battery_and_drone_station_share_power_network() {
 
     // Add a supplier station to the segment (50W charge rate)
     {
-        let seg_arc = universe.segment(segment_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
         let station_config = StationConfig::new(
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
@@ -554,14 +556,17 @@ fn battery_and_drone_station_share_power_network() {
         .with_drones(2)
         .with_energy_buffer_capacity(500)
         .with_charge_rate(50);
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: station_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(network.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     for _ in 0..100 {
@@ -1580,10 +1585,8 @@ fn three_segment_drone_relay_chain() {
 
     // Add supplier station to seg0 (drone network 0)
     {
-        let seg_arc = universe.segment(seg0_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
@@ -1595,7 +1598,10 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg0_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     // Segment 1: Demander (from net 0) + supplier (on net 1) — relay point
@@ -1611,12 +1617,9 @@ fn three_segment_drone_relay_chain() {
     let seg1_id = spatial.add_segment(&mut universe, world, seg1).unwrap();
 
     {
-        let seg_arc = universe.segment(seg1_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-
-        let mut mutation = seg.begin_mutation();
+        let mut batch = SegmentMutationBatch::new();
         // Demander on drone network 0
-        mutation.add_station(StationSpec {
+        batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
@@ -1629,7 +1632,7 @@ fn three_segment_drone_relay_chain() {
             power_network_id: Some(power_net.local),
         });
         // Supplier on drone network 1
-        mutation.add_station(StationSpec {
+        batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
@@ -1641,7 +1644,10 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg1_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     // Segment 2: Demander (from net 1) — final destination
@@ -1657,10 +1663,8 @@ fn three_segment_drone_relay_chain() {
     let seg2_id = spatial.add_segment(&mut universe, world, seg2).unwrap();
 
     {
-        let seg_arc = universe.segment(seg2_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
@@ -1672,7 +1676,10 @@ fn three_segment_drone_relay_chain() {
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, seg2_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     // Phase 1: Produce items
@@ -1813,10 +1820,8 @@ fn router_splits_items_to_drone_supplier_station() {
 
     // Add a station to receive items that accumulate in S1
     {
-        let seg_arc = universe.segment(segment_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
             config: StationConfig::new(
                 vec![StationSlotConfig::supply(ITEM_A, 200, true)],
                 SlotLimitConfigId(0),
@@ -1828,7 +1833,10 @@ fn router_splits_items_to_drone_supplier_station() {
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
         });
-        mutation.commit(universe.slot_limit_registry()).unwrap();
+        spatial
+            .commit_segment_batch_paired(&mut universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
     }
 
     for _ in 0..200 {

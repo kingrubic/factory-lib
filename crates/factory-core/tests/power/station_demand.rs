@@ -4,6 +4,7 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
 use factory_core::power::POWER_SCALE;
 use factory_core::production::FactoryArrays;
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
@@ -47,7 +48,7 @@ fn station_charging_counts_as_demand() {
 
     let _drone_network = spatial.add_drone_network();
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
@@ -56,6 +57,7 @@ fn station_charging_counts_as_demand() {
         ConnectionBufferArrays::new(),
         vec![],
     );
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let station_config = StationConfig::new(
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
@@ -63,16 +65,17 @@ fn station_charging_counts_as_demand() {
     )
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
-    let mut mutation = segment.begin_mutation();
-    mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
     });
-    mutation.commit(universe.slot_limit_registry()).unwrap();
-
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    spatial
+        .commit_segment_batch_paired(&mut universe, segment_id, batch)
+        .unwrap()
+        .unwrap();
 
     // Tick 1: satisfaction calculated (no consumption yet → 100%),
     //         station buffer charges and reports 100W online.
@@ -148,7 +151,7 @@ fn station_demand_causes_brownout() {
 
     let _drone_network = spatial.add_drone_network();
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
@@ -157,6 +160,7 @@ fn station_demand_causes_brownout() {
         ConnectionBufferArrays::new(),
         vec![],
     );
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let station_config = StationConfig::new(
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
@@ -165,16 +169,17 @@ fn station_demand_causes_brownout() {
     .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
-    let mut mutation = segment.begin_mutation();
-    mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
     });
-    mutation.commit(universe.slot_limit_registry()).unwrap();
-
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    spatial
+        .commit_segment_batch_paired(&mut universe, segment_id, batch)
+        .unwrap()
+        .unwrap();
 
     // Tick 1: station charges, reports 1000W online
     spatial.tick(&mut universe);
@@ -220,7 +225,7 @@ fn remove_segment_cleans_up_station_demand() {
 
     let _drone_network = spatial.add_drone_network();
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         SegmentId::new(0, 0),
         vec![],
         FactoryArrays::new(),
@@ -229,6 +234,7 @@ fn remove_segment_cleans_up_station_demand() {
         ConnectionBufferArrays::new(),
         vec![],
     );
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     let station_config = StationConfig::new(
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
@@ -237,16 +243,17 @@ fn remove_segment_cleans_up_station_demand() {
     .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
-    let mut mutation = segment.begin_mutation();
-    mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
         config: station_config,
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
     });
-    mutation.commit(universe.slot_limit_registry()).unwrap();
-
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    spatial
+        .commit_segment_batch_paired(&mut universe, segment_id, batch)
+        .unwrap()
+        .unwrap();
 
     // Run a couple ticks so station goes online
     spatial.tick(&mut universe);

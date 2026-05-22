@@ -1252,7 +1252,10 @@ fn build_rich_drone_world() -> (Universe, SpatialSim) {
 
     let drone_network = spatial.add_drone_network();
 
-    let supplier = super::super::common::build_drone_supplier_segment(
+    super::super::common::build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(0, 0),
         power_node_0,
         power_net_0,
@@ -1262,9 +1265,11 @@ fn build_rich_drone_world() -> (Universe, SpatialSim) {
         40,
         cfg,
     );
-    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
-    let demander = super::super::common::build_drone_demander_segment(
+    super::super::common::build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(1, 0),
         power_net_1,
         drone_network,
@@ -1272,7 +1277,6 @@ fn build_rich_drone_world() -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(50, 0),
         cfg,
     );
-    spatial.add_segment(&mut universe, world, demander).unwrap();
 
     // Tick past CAPACITY_BROADCAST_INTERVAL + scheduling + first flights so
     // the snapshot captures a system with populated `SupplierCache.entries`,

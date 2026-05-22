@@ -69,7 +69,10 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
 
     let drone_net = spatial.add_drone_network();
 
-    let supplier = build_drone_supplier_segment(
+    build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(0, 0),
         power_node_supplier,
         power_net_supplier,
@@ -79,9 +82,11 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
-    let demander_a = build_drone_demander_segment(
+    build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(1, 0),
         power_net_a,
         drone_net,
@@ -89,11 +94,11 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(30, 0),
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world, demander_a)
-        .unwrap();
 
-    let demander_b = build_drone_demander_segment(
+    build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(2, 0),
         power_net_b,
         drone_net,
@@ -101,9 +106,6 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(-30, 0),
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world, demander_b)
-        .unwrap();
 
     (universe, spatial)
 }

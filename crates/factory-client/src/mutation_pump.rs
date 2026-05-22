@@ -34,10 +34,11 @@ use crate::services::ClientServices;
 /// the same bitmaps once per segment for every tick.
 pub(crate) fn apply_commit_cache_effects_impl(
     universe: &Universe,
+    spatial: &SpatialSim,
     services: &mut ClientServices,
     segment_id: SegmentId,
 ) {
-    apply_dirty_segment_effects(universe, services, segment_id);
+    apply_dirty_segment_effects(universe, spatial, services, segment_id);
 }
 
 /// Same-frame coherency: lock `segment_id` and walk the segment's full
@@ -54,6 +55,7 @@ pub(crate) fn apply_commit_cache_effects_impl(
 /// will be added between now and `sync_entities`.
 pub(crate) fn apply_dirty_segment_effects(
     universe: &Universe,
+    spatial: &SpatialSim,
     services: &mut ClientServices,
     segment_id: SegmentId,
 ) {
@@ -63,7 +65,13 @@ pub(crate) fn apply_dirty_segment_effects(
     let segment = segment_arc.lock().expect("segment lock poisoned");
     let tick = segment.current_tick();
     let world_id = universe.world_for_segment(segment_id);
-    services.apply_dirty_caches(world_id, &segment, universe.slot_limit_registry(), tick);
+    services.apply_dirty_caches(
+        world_id,
+        &segment,
+        spatial,
+        universe.slot_limit_registry(),
+        tick,
+    );
 }
 
 /// Drop entries from `handle_mappings` whose `apply_at_tick +
@@ -134,6 +142,7 @@ fn drain_due_scheduled<T>(
 /// session that cites that handle via `PendingInScheduled` can resolve.
 pub(crate) fn apply_scheduled_mutations_impl(
     universe: &mut Universe,
+    spatial: &mut SpatialSim,
     scheduled: &mut BTreeMap<Ticks, Vec<SegmentMutationScheduled>>,
     handle_mappings: &mut HashMap<ScheduledMutationHandle, AppliedMappings>,
     apply_ticks: &mut HashMap<ScheduledMutationHandle, Ticks>,
@@ -175,6 +184,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // from the server's segment state.
         let outcome = match factory_protocol::mutation::apply_wire_segment_batch(
             universe,
+            spatial,
             &*handle_mappings,
             segment_id,
             mutation.operations,

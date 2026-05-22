@@ -248,15 +248,24 @@ backstop the parity oracle is **not**.
 
 ## Next phase
 
-The target boundary completes the cut: the Step-5c-ii *"`pub` STAY-core
-seam"* (`crates/factory-core/src/drone/segment_state.rs:66`) is the
-known IOU — `SegmentStationArrays` still carries the per-station drone
-reservoir, station-level `is_awake`/`wake_at_tick`, `network_ids`,
-`coordinates`, and the `StationConfig` drone-count slice, all
-logistics-domain. The target design — substrate-vs-consumer litmus,
-agent-agnostic seam vocabulary (`CoreEffect::StationDrone` deleted in
-favor of a generic `PortEnergyWithdraw`), pure-core observable
-projection, carrier-clean `StructuralEvent` log — is
-[`closed-core-boundary.md`](closed-core-boundary.md). When that lands the diagram
-above moves to its substrate↔consumer form and this doc's `pub`
-station_arrays note is retired.
+Phase 7 ([`closed-core-boundary.md`](closed-core-boundary.md))
+completes the cut behind the Step-5c-ii *"`pub` STAY-core seam"*
+(`crates/factory-core/src/drone/segment_state.rs:66`). **Phase 7a-i has
+landed** (GH #102): the per-station `network_ids` / `coordinates`
+columns relocated out of `SegmentStationArrays` into the spatial-owned
+`SegmentStationSpatialIndex` — a column-mirror inside
+`SegmentSpatialState`, seeded in lockstep by the new
+`SpatialSim::commit_segment_batch_paired` (the paired commit that
+bookends core's `commit_segment_batch`); a transitional
+`NetworkIdResolver` keeps `apply_removal`'s `(PortRemoved, network_id)`
+carrier whole pending #107. `SAVE_VERSION` 6→7,
+`SPATIAL_PROTOCOL_VERSION` 2→3, `PROTOCOL_VERSION` unchanged.
+
+The remaining IOU: `SegmentStationArrays` still carries the per-station
+drone reservoir, station-level `is_awake`/`wake_at_tick`, and the
+`StationConfig` drone-count slice (GH #103/#104), plus the agent-vocab
+seam cleanup — `CoreEffect::StationDrone` → generic `PortEnergyWithdraw`,
+pure-core observable projection, carrier-clean `StructuralEvent` log
+(#105–#109). When the whole phase lands the diagram above moves to its
+substrate↔consumer form and this doc's `pub` station_arrays note is
+retired.

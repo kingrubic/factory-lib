@@ -2557,6 +2557,7 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
 fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
     use factory_spatial_types::{FlightDirection, FlightInfo};
     use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
@@ -2573,19 +2574,30 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
     let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
 
-    let mut dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
-    let mut mutation = dest_seg.begin_mutation();
-    mutation.add_station(StationSpec {
+    // Phase 7a-i (closed-core boundary): a station-bearing bare
+    // `commit_default` now panics. Build the segment empty, attach it
+    // through the client (which seeds the paired `SegmentSpatialState`),
+    // then add the station via the client's paired
+    // `commit_segment_batch` (routes through
+    // `SpatialSim::commit_segment_batch_paired`).
+    let dest_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let dest_seg_id = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(dest_seg)
+        .unwrap();
+    let mut station_batch = SegmentMutationBatch::new();
+    station_batch.add_station(StationSpec {
         config: station_cfg,
         coordinates: coords,
         network_id: drone_net,
         power_network_id: None,
     });
-    mutation.commit_default().unwrap();
-    let dest_seg_id = client
+    client
         .world_mut(world_id)
         .unwrap()
-        .add_segment(dest_seg)
+        .commit_segment_batch(dest_seg_id, station_batch)
+        .unwrap()
         .unwrap();
     let dest_station = StationRef::new(dest_seg_id, StationId(0));
 

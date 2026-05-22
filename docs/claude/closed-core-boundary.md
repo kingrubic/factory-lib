@@ -269,15 +269,19 @@ new — they preserve the existing per-segment-pinned-thread model:
 
 ## 7. Current vs target (the gap)
 
-As of `dce896d` (Step 6 closeout) the residual entanglement is:
+Phase 7a-i (#102) has landed: per-station `network_ids` / `coordinates`
+relocated out of `SegmentStationArrays` to the spatial-owned
+`factory_spatial::SegmentStationSpatialIndex` (a column-mirror inside
+`SegmentSpatialState`, seeded by `SpatialSim::commit_segment_batch_paired`).
+The residual entanglement is now:
 
 - `CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
   seam.
 - `SegmentStationArrays` (`factory-core/src/drone/station.rs`)
-  carries the reservoir, `is_awake`/`wake_at_tick`, `network_ids`,
-  `coordinates` — all fail the litmus by part 1, all extract under
-  part 2.
+  still carries the reservoir and `is_awake`/`wake_at_tick` — both
+  fail the litmus by part 1, both extract under part 2 (#103/#104).
+  `network_ids` / `coordinates` are **done** (#102).
 - `StationConfig` mixes substrate fields (slots, energy buffer,
   charge rate) with consumer fields (drone counts).
 - `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and

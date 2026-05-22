@@ -63,6 +63,38 @@ pub struct StationSlotInfo {
     pub reserved_incoming: u16,
 }
 
+/// The `factory-core`-owned half of [`StationInfo`] — every field
+/// except `coordinates` / `network_id`, which relocated to
+/// `factory_spatial::SegmentStationSpatialIndex` (Phase 7a-i,
+/// closed-core boundary).
+///
+/// Built by [`crate::world::Segment::station_info_core_fields`];
+/// `factory_spatial::SpatialSim::station_info` joins it with the
+/// spatial-side `coordinates` / `network_id` to rebuild the full
+/// [`StationInfo`]. Transitional shape — #109 reworks the client's
+/// `StationInfo` sourcing.
+#[derive(Debug, Clone, Default)]
+pub struct StationInfoCoreFields {
+    /// Station configuration.
+    pub config: StationConfig,
+    /// Current energy buffer level (Joules).
+    pub energy_level: CompactEnergy,
+    /// Energy buffer capacity (Joules).
+    pub energy_capacity: CompactEnergy,
+    /// Energy charge rate (J/tick at 100% satisfaction).
+    pub energy_charge_rate: CompactPower,
+    /// Per-slot state.
+    pub slots: Vec<StationSlotInfo>,
+    /// Available local drones.
+    pub available_local_drones: u16,
+    /// In-flight local drones.
+    pub in_flight_local_drones: u16,
+    /// Available global drones.
+    pub available_global_drones: u16,
+    /// In-flight global drones.
+    pub in_flight_global_drones: u16,
+}
+
 // =============================================================================
 // StationSlots - Per-Station SoA Storage for Slot State
 // =============================================================================
@@ -707,10 +739,10 @@ pub struct SegmentStationArrays {
     slot_states: Vec<StationSlots>,
 
     // === WARM PATH (scheduling decisions) ===
-    /// 2D coordinates for distance calculation.
-    coordinates: Vec<GlobalPosition>,
-    /// Drone network membership.
-    network_ids: Vec<DroneNetworkId>,
+    // Phase 7a-i (closed-core boundary): the per-station `coordinates`
+    // and `network_ids` columns relocated to
+    // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
+    // scheduler reads them; core's deterministic tick never does.
     /// Segment-local power consumer ID.
     power_consumer_ids: Vec<PowerConsumerId>,
 
@@ -731,7 +763,7 @@ pub struct SegmentStationArrays {
     dead_count: usize,
 }
 
-// NOTE: `SegmentStationArrays::add` is hand-rolled (it takes 5 arguments), so
+// NOTE: `SegmentStationArrays::add` is hand-rolled (it takes 3 arguments), so
 // every column named below must also appear in BOTH branches of `add` (reuse
 // and append) to keep the parallel arrays in lockstep. Column drift is caught
 // centrally by `TombstonedArrays::check_column_lens_against` under the
@@ -749,8 +781,6 @@ impl_tombstoned_arrays!(
         available_global_drones,
         in_flight_global_drones,
         slot_states,
-        coordinates,
-        network_ids,
         power_consumer_ids,
         configs,
         global_ids
@@ -786,8 +816,6 @@ impl SegmentStationArrays {
         &mut self,
         segment: SegmentId,
         config: StationConfig,
-        coordinates: GlobalPosition,
-        network_id: DroneNetworkId,
         power_consumer_id: PowerConsumerId,
     ) -> StationId {
         let local_drones = config.local_drones.drone_count;
@@ -807,8 +835,6 @@ impl SegmentStationArrays {
             self.available_global_drones[idx] = global_drones;
             self.in_flight_global_drones[idx] = 0;
             self.slot_states[idx] = station_slots;
-            self.coordinates[idx] = coordinates;
-            self.network_ids[idx] = network_id;
             self.power_consumer_ids[idx] = power_consumer_id;
             self.configs[idx] = config;
             self.global_ids[idx] = StationRef { segment, local };
@@ -827,8 +853,6 @@ impl SegmentStationArrays {
             self.available_global_drones.push(global_drones);
             self.in_flight_global_drones.push(0);
             self.slot_states.push(station_slots);
-            self.coordinates.push(coordinates);
-            self.network_ids.push(network_id);
             self.power_consumer_ids.push(power_consumer_id);
             self.configs.push(config);
             self.global_ids.push(StationRef { segment, local });
@@ -1156,25 +1180,9 @@ impl SegmentStationArrays {
             || self.available_drones_for_mode(id, TransportMode::Global) > 0
     }
 
-    /// Returns the coordinates of a station.
-    #[inline]
-    pub fn coordinates(&self, id: StationId) -> GlobalPosition {
-        self.coordinates.get(id.idx()).copied().unwrap_or_default()
-    }
-
-    /// Sets the coordinates for a station.
-    #[inline]
-    pub fn set_coordinates(&mut self, id: StationId, coords: GlobalPosition) {
-        if let Some(c) = self.coordinates.get_mut(id.idx()) {
-            *c = coords;
-        }
-    }
-
-    /// Returns the drone network ID for a station.
-    #[inline]
-    pub fn network_id(&self, id: StationId) -> DroneNetworkId {
-        self.network_ids.get(id.idx()).copied().unwrap_or_default()
-    }
+    // Phase 7a-i (closed-core boundary): `coordinates` / `set_coordinates`
+    // / `network_id` accessors removed with the relocated columns — read
+    // them via `factory_spatial::SegmentStationSpatialIndex` instead.
 
     /// Returns the power consumer ID for a station.
     #[inline]
@@ -1341,13 +1349,6 @@ impl SegmentStationArrays {
                 slots.set_became_non_full(sl);
             }
         }
-    }
-
-    /// Calculates the distance to a target coordinate.
-    ///
-    /// Returns `None` if the station and target are in different dimensions.
-    pub fn distance_to(&self, station_id: StationId, target: GlobalPosition) -> Option<f32> {
-        self.coordinates(station_id).local_distance_to(&target)
     }
 
     /// Returns an iterator over all awake station IDs.
@@ -1638,8 +1639,6 @@ impl SegmentStationArrays {
             len,
             "in_flight_global_drones length mismatch"
         );
-        debug_assert_eq!(self.coordinates.len(), len, "coordinates length mismatch");
-        debug_assert_eq!(self.network_ids.len(), len, "network_ids length mismatch");
         debug_assert_eq!(
             self.power_consumer_ids.len(),
             len,
@@ -1865,10 +1864,7 @@ mod tests {
     // =========================================================================
 
     use super::super::config::{DroneModeConfig, StationSlotConfig};
-    use factory_spatial_types::GlobalPosition;
-    use factory_types::{
-        DroneNetworkId, PowerConsumerId, SegmentId, SlotLimitConfigId, TransportMode,
-    };
+    use factory_types::{PowerConsumerId, SegmentId, SlotLimitConfigId, TransportMode};
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots
     /// and `local_drones` local drones.
@@ -1893,10 +1889,6 @@ mod tests {
         SegmentId::new(0, 0)
     }
 
-    fn test_coords() -> GlobalPosition {
-        GlobalPosition::at_origin(10, 20)
-    }
-
     // ---- add() initializes all fields correctly ----
 
     #[test]
@@ -1905,8 +1897,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(2, 5),
-            test_coords(),
-            DroneNetworkId(1),
             PowerConsumerId::new(7),
         );
 
@@ -1921,8 +1911,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 3, 2),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -1937,30 +1925,11 @@ mod tests {
     }
 
     #[test]
-    fn segment_station_add_initializes_coordinates_and_network() {
-        let mut arrays = SegmentStationArrays::new();
-        let coords = GlobalPosition::at_origin(42, 99);
-        let id = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            coords,
-            DroneNetworkId(5),
-            PowerConsumerId::new(3),
-        );
-
-        assert_eq!(arrays.coordinates(id), coords);
-        assert_eq!(arrays.network_id(id), DroneNetworkId(5));
-        assert_eq!(arrays.power_consumer_id(id), PowerConsumerId::new(3));
-    }
-
-    #[test]
     fn segment_station_add_initializes_slots() {
         let mut arrays = SegmentStationArrays::new();
         let id = arrays.add(
             test_segment_id(),
             simple_config(3, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -1978,15 +1947,11 @@ mod tests {
         let id0 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
         let id1 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2003,8 +1968,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2036,22 +1999,16 @@ mod tests {
         let id0 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
         let id1 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
         let _id2 = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2074,8 +2031,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2105,8 +2060,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2151,8 +2104,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 0, 2),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2187,8 +2138,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0), // zero drones
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2202,8 +2151,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 2, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2229,8 +2176,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 2),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2250,8 +2195,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 0, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2269,8 +2212,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 1),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2303,8 +2244,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 2),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2322,8 +2261,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 5),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2341,8 +2278,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 4),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2366,8 +2301,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 0, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2387,8 +2320,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2415,8 +2346,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 2), // 2 local, 0 global
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2429,8 +2358,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 0, 3), // 0 local, 3 global
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2443,8 +2370,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 2, 3),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2457,8 +2382,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             simple_config(1, 0), // 0 local, 0 global
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 
@@ -2471,8 +2394,6 @@ mod tests {
         let id = arrays.add(
             test_segment_id(),
             dual_mode_config(1, 1, 1),
-            test_coords(),
-            DroneNetworkId(0),
             PowerConsumerId::new(0),
         );
 

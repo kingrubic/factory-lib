@@ -6,9 +6,10 @@
 // factory-spatial Step 5c-ii (P-CRATE): the drone-network /
 // cancel-lane / scheduler-IPC / spatial-snapshot imports left with
 // their methods (relocated to `factory_spatial::SpatialSim`). Only the
-// generic two-lane seam vocab (`StructuralEvent`) + the core port
-// endpoint observable (`StationInfo`) STAY referenced here.
-use crate::drone::{StationInfo, StructuralEvent};
+// generic two-lane seam vocab (`StructuralEvent`) STAYs referenced
+// here. Phase 7a-i: `Universe::station_coords` / `station_info` left
+// too — the joined accessors are on `factory_spatial::SpatialSim`.
+use crate::drone::StructuralEvent;
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
 use crate::logistics::{
@@ -20,7 +21,7 @@ use crate::utils::WakeableArrays;
 use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
-use factory_spatial_types::{GlobalPosition, WorldCoords, WorldGeometry};
+use factory_spatial_types::{WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
@@ -677,6 +678,11 @@ impl Universe {
     }
 
     /// Adds a segment to the specified world with an auto-generated ID.
+    ///
+    /// Phase 7a-i (closed-core boundary): pass a **station-empty**
+    /// `Segment` — stations carry spatial-owned state and must be added
+    /// via `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// after attachment.
     pub fn add_segment(
         &mut self,
         world_id: WorldId,
@@ -689,6 +695,9 @@ impl Universe {
     }
 
     /// Inserts a segment with a specific ID into the specified world.
+    ///
+    /// Phase 7a-i (closed-core boundary): pass a **station-empty**
+    /// `Segment` — see [`Self::add_segment`].
     pub fn insert_segment(
         &mut self,
         world_id: WorldId,
@@ -711,6 +720,24 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
+        // Phase 7a-i (closed-core boundary): a segment must be inserted
+        // station-empty. Stations carry spatial-owned state
+        // (`coordinates` / `network_id` in
+        // `factory_spatial::SegmentStationSpatialIndex`) that only
+        // `SpatialSim::commit_segment_batch_paired` can seed — a
+        // detached `Segment` with pre-added stations would silently
+        // lose those fields. In-tree embedders always pass empty
+        // segments (`SegmentBuilder` has no `station(...)` method);
+        // save/load + subscribe-resync bulk-install `SegmentSpatialState`
+        // by a separate path. Add stations via the paired API after
+        // insertion.
+        #[cfg(feature = "sanity-check")]
+        debug_assert_eq!(
+            segment.port_state().station_arrays().len(),
+            0,
+            "insert a station-empty Segment — add stations via \
+             SpatialSim::commit_segment_batch_paired after attachment (Phase 7a-i)"
+        );
         // factory-spatial Step 5c-ii: the construction-time `SegmentId`
         // capture (`segment.id()` pre-`set_id`) that seeded the
         // drone-queues request-ID counter moved to the paired
@@ -1461,25 +1488,13 @@ impl Universe {
         self.structural_log.is_empty()
     }
 
-    // === Station GlobalPosition ===
-
-    /// Gets the coordinates of a drone station.
-    ///
-    /// Returns None if the segment or station doesn't exist.
-    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
-        self.segment_arc(station.segment)?
-            .lock()
-            .unwrap()
-            .station_coords(station.local)
-    }
-
-    /// Returns observed state of a station.
-    pub fn station_info(&self, station: StationRef) -> Option<StationInfo> {
-        self.segment_arc(station.segment)?
-            .lock()
-            .unwrap()
-            .station_info(station.local)
-    }
+    // Phase 7a-i (closed-core boundary): `Universe::station_coords` /
+    // `Universe::station_info` are deleted — `coordinates` / `network_id`
+    // relocated to `factory_spatial::SegmentStationSpatialIndex`, and
+    // `factory-core` cannot reach `factory-spatial`. The joined
+    // accessors live on `factory_spatial::SpatialSim::{station_coords,
+    // station_info}`, which compose `Segment::station_info_core_fields`
+    // with the spatial-side fields.
 
     /// Returns the number of stations in a segment.
     pub fn station_count(&self, segment: SegmentId) -> Option<usize> {
@@ -1794,6 +1809,15 @@ impl Universe {
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
     ///
+    /// Phase 7a-i (closed-core boundary): this bare entry is for
+    /// spatial-less callers and `debug_assert`s (under `sanity-check`)
+    /// that the batch carries no station adds or removals — station
+    /// lifecycle must mirror into the spatial-owned
+    /// `SegmentStationSpatialIndex` via
+    /// `factory_spatial::SpatialSim::commit_segment_batch_paired` (the
+    /// canonical entry, which drives
+    /// [`Self::commit_segment_batch_with_network_id_resolver`]).
+    ///
     /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
     #[allow(clippy::result_large_err)]
     pub fn commit_segment_batch(
@@ -1803,6 +1827,33 @@ impl Universe {
     ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
         self.commit_segment_locked(segment, |seg, registry| {
             super::mutation::SegmentMutation::from_batch(seg, batch).commit(registry)
+        })
+    }
+
+    /// **Transitional — removed by #107** (see
+    /// [`NetworkIdResolver`](super::mutation::NetworkIdResolver)).
+    ///
+    /// Spatial-aware sibling of [`Self::commit_segment_batch`]: drives
+    /// the commit with `resolver` so `apply_removal` can source a
+    /// removed station's relocated `network_id` from the spatial-owned
+    /// `SegmentStationSpatialIndex`. Used by
+    /// `factory_spatial::SpatialSim::commit_segment_batch_paired` — the
+    /// canonical commit entry for spatial-using callers.
+    ///
+    /// **Any new caller is a regression** — #107 deletes the resolver
+    /// when `structural_log` becomes carrier-clean.
+    ///
+    /// Returns [`None`] if `segment` isn't in the universe.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch_with_network_id_resolver(
+        &mut self,
+        segment: SegmentId,
+        batch: super::mutation::SegmentMutationBatch,
+        resolver: &super::mutation::NetworkIdResolver<'_>,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
+        self.commit_segment_locked(segment, |seg, registry| {
+            super::mutation::SegmentMutation::from_batch(seg, batch)
+                .commit_with_resolver(registry, resolver)
         })
     }
 
@@ -3948,8 +3999,7 @@ mod station_sidecar_tests {
     use crate::drone::config::{StationConfig, StationSlotConfig};
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
-    use factory_spatial_types::GlobalPosition;
-    use factory_types::{DroneNetworkId, SegmentId, SlotLimitConfigId, StationId, StationRef};
+    use factory_types::{SegmentId, SlotLimitConfigId, StationId, StationRef};
 
     fn make_world_with_segment() -> (Universe, SegmentId) {
         let mut universe = Universe::new();
@@ -3979,12 +4029,7 @@ mod station_sidecar_tests {
     fn alloc_station(universe: &Universe, seg_id: SegmentId) -> StationRef {
         let seg_arc = universe.segment(seg_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
-        seg.add_station(
-            test_station_config(),
-            GlobalPosition::at_origin(0, 0),
-            DroneNetworkId(0),
-            None,
-        )
+        seg.add_station(test_station_config(), None)
     }
 
     fn remove_station(universe: &Universe, r: StationRef) -> bool {

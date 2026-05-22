@@ -188,7 +188,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
         // Add supply station with pre-filled items
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -228,7 +228,7 @@ fn drone_delivers_items_belt_carries_to_storage() {
             belt_speed: 128,
         });
         // Add demand station connected to a second storage via belt
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -293,7 +293,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
             belt_speed: 128,
         });
         // Add supply station connected to factory output via belt
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -309,7 +309,7 @@ fn supply_station_fills_via_belt_then_drone_fires() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 100, 10, 2, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -375,7 +375,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -450,7 +450,7 @@ fn station_timed_wake_retries_demand() {
             network_id: DroneNetworkId(0),
             power_network_id: None,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -551,7 +551,7 @@ fn belt_sleeps_when_station_slot_full_wakes_when_space_opens() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -687,7 +687,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 100, 3, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -722,7 +722,7 @@ fn drone_delivery_wakes_sleeping_output_belt() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -782,7 +782,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -818,7 +818,7 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -900,7 +900,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
         batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
         // Supply station 1: 100 items available (same coordinates for simplicity)
         batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -930,7 +930,7 @@ fn concurrent_drone_deliveries_respect_capacity() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();

@@ -5,6 +5,22 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 
+[features]
+default = []
+# Forwards the runtime-invariant `debug_assert!` gate to the
+# simulation crates so `cargo nextest run -p factory-server
+# --features sanity-check` exercises the same checks as the
+# workspace-level per-commit gate (the station-aware
+# `SpatialSim::commit_segment_batch_paired` index-length assert, the
+# closed-core bare-commit station guard, etc.). `factory-client` is a
+# dev-dependency — the feature flows to the integration tests that
+# build `NetworkedClient`s.
+sanity-check = [
+    "factory-core/sanity-check",
+    "factory-spatial/sanity-check",
+    "factory-client/sanity-check",
+]
+
 [dependencies]
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }

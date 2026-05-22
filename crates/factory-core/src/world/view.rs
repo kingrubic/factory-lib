@@ -44,7 +44,7 @@
 
 use std::sync::{Arc, Mutex};
 
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial_types::WorldCoords;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, EnergyBufferId,
     FactoryFluidPort, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeId, FluidNodeRef,
@@ -57,7 +57,6 @@ use factory_types::{
 use super::mutation::{CommitFailures, CommitResult};
 use super::orchestrator::{AddSegmentError, InsertError, Universe, World};
 use super::segment::Segment;
-use crate::drone::StationInfo;
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidFlushResult,
     FluidNetworkError, FluidNetworkStats, FluidNodeError, FluidNodeRemovalResult,
@@ -280,12 +279,13 @@ impl<'a> WorldRef<'a> {
         self.universe.storage_slot_limit_config_id(storage)
     }
 
-    pub fn station_info(&self, station: StationRef) -> Option<StationInfo> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe.station_info(station)
-    }
+    // Phase 7a-i (closed-core boundary): `WorldRef::station_info` /
+    // `WorldRef::station_coords` deleted with `Universe::station_info` /
+    // `Universe::station_coords` — `coordinates` / `network_id`
+    // relocated to `factory_spatial::SegmentStationSpatialIndex`.
+    // `factory-client` exposes `ClientWorldRef::{station_info,
+    // station_coords}` siblings that join the spatial-side fields from
+    // the client's local `SpatialSim`.
 
     pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
         if !self.contains_segment(station.segment) {
@@ -303,13 +303,6 @@ impl<'a> WorldRef<'a> {
             return None;
         }
         self.universe.station_drone_counts(station, mode)
-    }
-
-    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe.station_coords(station)
     }
 
     // -------------------------------------------------------------------------

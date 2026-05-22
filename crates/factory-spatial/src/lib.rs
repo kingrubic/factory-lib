@@ -26,6 +26,7 @@ pub mod flight;
 pub mod network;
 pub mod queues;
 pub mod segment_spatial_state;
+pub mod segment_station_spatial_index;
 pub mod sim;
 pub mod spatial_snapshot;
 pub mod transport;
@@ -41,6 +42,7 @@ pub use flight::{
 pub use network::DroneNetwork;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;
+pub use segment_station_spatial_index::SegmentStationSpatialIndex;
 pub use sim::{ActiveFlight, FlightStatus, SpatialSim};
 pub use spatial_snapshot::{SaveBlob, SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use transport::TransportDistance;

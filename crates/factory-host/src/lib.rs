@@ -592,11 +592,10 @@ impl ListenHost {
     /// SimState + &mut ClientServices` — disjoint from Phase 1's
     /// `&mut Universe + &mut SimState + &mut ServerSubsystem`.
     pub fn sync_render_caches(&mut self) {
-        // `_spatial` unused here — render-cache sync is core-only
-        // (factory-spatial Step 5c-ii: `split_mut` now yields the
-        // paired `SpatialSim` too).
-        let (host, sim_state, services, _spatial) = self.client.split_mut();
-        factory_client::sync_render_caches_inner(host, sim_state, services);
+        // factory-spatial Phase 7a-i: render-cache sync now joins the
+        // paired `SpatialSim` for station `coordinates` / `network_id`.
+        let (host, sim_state, services, spatial) = self.client.split_mut();
+        factory_client::sync_render_caches_inner(host, sim_state, services, spatial);
     }
 
     /// Returns disjoint `&mut` borrows of the four top-level pieces. Used by

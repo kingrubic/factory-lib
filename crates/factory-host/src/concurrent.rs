@@ -117,9 +117,9 @@ impl ConcurrentListenHost {
             host,
             sim_state,
             server: _,
-            spatial: _,
+            spatial,
         } = &mut *sim;
-        sync_render_caches_inner(host, sim_state, &mut services);
+        sync_render_caches_inner(host, sim_state, &mut services, spatial);
     }
 
     /// Convenience: [`Self::tick_sim`] then overlay dispatch then
@@ -164,8 +164,10 @@ impl ConcurrentListenHost {
     {
         let mut sim = self.sim.lock();
         let mut services = self.services.write();
-        sim.host.universe().world(world)?;
-        let mut obs = ObservationMut::from_parts(&mut services, sim.host.universe_mut(), world);
+        let SimSlot { host, spatial, .. } = &mut *sim;
+        host.universe().world(world)?;
+        let mut obs =
+            ObservationMut::from_parts(&mut services, host.universe_mut(), spatial, world);
         Some(f(&mut obs))
     }
 

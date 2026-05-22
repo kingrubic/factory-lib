@@ -245,7 +245,7 @@ fn reserved_incoming_prevents_double_dispatch() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -272,7 +272,7 @@ fn reserved_incoming_prevents_double_dispatch() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 50, 1, 4, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -337,7 +337,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(segment_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -431,7 +431,7 @@ fn cargo_delivery_clears_reservation() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -458,7 +458,7 @@ fn cargo_delivery_clears_reservation() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -529,7 +529,7 @@ fn items_never_exceed_capacity_stress() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 500, 4, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -556,7 +556,7 @@ fn items_never_exceed_capacity_stress() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 20, 1, 4, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -600,7 +600,7 @@ fn stale_reservation_timeout_cleanup() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 100, 2, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -627,7 +627,7 @@ fn stale_reservation_timeout_cleanup() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(demand_station_spec(ITEM_A, 50, 1, 2, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -694,7 +694,7 @@ fn multi_slot_station_independent_reservations() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net_a)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -718,7 +718,7 @@ fn multi_slot_station_independent_reservations() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_B, 200, 4, Some(power_net_b)));
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -742,7 +742,7 @@ fn multi_slot_station_independent_reservations() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_C, 200, 4, Some(power_net_c)));
-        universe.commit_segment_batch(seg_c_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_c_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -771,7 +771,7 @@ fn multi_slot_station_independent_reservations() {
             4,
             Some(power_net_d),
         ));
-        universe.commit_segment_batch(seg_d_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_d_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -828,7 +828,7 @@ fn full_to_not_full_resumes_demand() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(supply_station_spec(ITEM_A, 200, 4, Some(power_net)));
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -860,7 +860,7 @@ fn full_to_not_full_resumes_demand() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -960,7 +960,7 @@ fn high_throughput_sustained_flow() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_a_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -982,7 +982,7 @@ fn high_throughput_sustained_flow() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_b_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1004,7 +1004,7 @@ fn high_throughput_sustained_flow() {
             belt_length: 1280,
             belt_speed: 128,
         });
-        universe.commit_segment_batch(seg_c_id, batch)
+        spatial.commit_segment_batch_paired(&mut universe, seg_c_id, batch)
     }
     .unwrap()
     .unwrap();

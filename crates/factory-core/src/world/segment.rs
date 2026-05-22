@@ -1,5 +1,5 @@
 use crate::drone::config::StationConfig;
-use crate::drone::{SegmentPortState, StationInfo, StationSlotInfo};
+use crate::drone::{SegmentPortState, StationInfoCoreFields, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -18,12 +18,10 @@ use crate::utils::dense_map::DenseMap;
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::{CacheTracking, TombstonedArrays, WakeableArrays};
 use crate::world::graph::{GraphEdge, GraphNode};
-use factory_spatial_types::GlobalPosition;
 pub use factory_types::NodeId;
 use factory_types::{
-    BeltId, CompactEnergy, DenseId, DroneNetworkId, FactoryId, FluidNetworkId, PowerNetworkId,
-    ResearchTypeId, RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks,
-    TransportMode,
+    BeltId, CompactEnergy, DenseId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
+    RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks, TransportMode,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1225,8 +1223,6 @@ impl Segment {
     pub(in crate::world) fn add_station(
         &mut self,
         config: StationConfig,
-        coordinates: GlobalPosition,
-        network_id: DroneNetworkId,
         power_network_id: Option<PowerNetworkId>,
     ) -> StationRef {
         // Register station as power consumer using the segment-local index
@@ -1238,10 +1234,11 @@ impl Segment {
             StationId::new(local_idx),
         );
 
-        // Add to station arrays with segment ID for StationRef construction
-        let local =
-            self.port_state
-                .add_station(self.id, config, coordinates, network_id, consumer_id);
+        // Add to station arrays with segment ID for StationRef construction.
+        // Phase 7a-i: `coordinates` / `network_id` no longer flow through
+        // core — `SpatialSim::commit_segment_batch_paired` mirrors them
+        // into the spatial-owned `SegmentStationSpatialIndex`.
+        let local = self.port_state.add_station(self.id, config, consumer_id);
 
         StationRef {
             segment: self.id,
@@ -1858,26 +1855,24 @@ impl Segment {
             .wake(station_id, Some(&mut self.cache_tracking));
     }
 
-    /// Gets the coordinates of a station in this segment.
+    /// Returns the `factory-core`-owned half of a station's observable
+    /// state — every [`StationInfo`](crate::drone::StationInfo) field **except** `coordinates` /
+    /// `network_id`, which relocated to
+    /// `factory_spatial::SegmentStationSpatialIndex` in Phase 7a-i
+    /// (closed-core boundary). `None` if the id is out of range or
+    /// refers to a tombstoned slot.
     ///
-    /// Returns None if the station does not exist.
-    pub fn station_coords(&self, station_id: StationId) -> Option<GlobalPosition> {
-        if (station_id.0 as usize) < self.port_state.station_arrays().len() {
-            Some(self.port_state.station_arrays().coordinates(station_id))
-        } else {
-            None
-        }
-    }
-
-    /// Returns observed state of a station, or `None` if the id is
-    /// out of range or refers to a tombstoned slot.
+    /// `factory_spatial::SpatialSim::station_info` joins this with the
+    /// spatial-side `coordinates` / `network_id` to rebuild the full
+    /// `StationInfo` (the ex-`Segment::station_info` /
+    /// `Segment::station_coords` callers moved there).
     ///
     /// Liveness is checked via the `is_alive` bitmap before any field
     /// reads — `arrays.config(id)` is a plain `Vec::get` that would
     /// otherwise return a default-initialized `StationConfig` for a
     /// tombstoned-but-in-bounds slot, silently producing a "ghost"
-    /// `StationInfo`.
-    pub fn station_info(&self, id: StationId) -> Option<StationInfo> {
+    /// `StationInfoCoreFields`.
+    pub fn station_info_core_fields(&self, id: StationId) -> Option<StationInfoCoreFields> {
         let arrays = self.port_state.station_arrays();
         if !arrays.is_valid(id) {
             return None;
@@ -1899,9 +1894,7 @@ impl Segment {
             })
             .collect();
 
-        Some(StationInfo {
-            coordinates: arrays.coordinates(id),
-            network_id: arrays.network_id(id),
+        Some(StationInfoCoreFields {
             energy_level: self.power_buffers.buffer_level(consumer_id),
             energy_capacity: config.energy_buffer_capacity,
             energy_charge_rate: config.energy_charge_rate,

@@ -116,7 +116,15 @@ pub struct SpatialTick {
 ///   emission-composed flight ref). `factory_core::world::SAVE_VERSION`
 ///   5→6; `factory_protocol::PROTOCOL_VERSION` **unchanged** (no
 ///   `factory-protocol` serialized type carries drone state post-5a).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 2;
+/// - `3`: factory-spatial Phase 7a-i (closed-core boundary) — the
+///   per-station `coordinates` / `network_ids` columns relocated out
+///   of `factory-core`'s `SegmentStationArrays` into the spatial-owned
+///   `SegmentStationSpatialIndex` inside `SegmentSpatialState`, which
+///   rides the `SpatialSnapshot` / `SpatialWorldBundle` carriers.
+///   `factory_core::world::SAVE_VERSION` 6→7;
+///   `factory_protocol::PROTOCOL_VERSION` **unchanged** (`StationInfo`
+///   keeps its wire shape, joined spatial-side).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 3;
 
 #[cfg(test)]
 mod tests {

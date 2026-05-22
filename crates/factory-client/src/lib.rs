@@ -640,6 +640,10 @@ pub struct NetworkedClient {
 pub struct ClientView<'a> {
     universe: &'a mut Universe,
     services: &'a mut ClientServices,
+    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// alongside `universe` so [`Self::commit_segment_batch`] routes
+    /// through [`SpatialSim::commit_segment_batch_paired`].
+    spatial: &'a mut SpatialSim,
 }
 
 impl NetworkedClient {
@@ -742,6 +746,7 @@ impl NetworkedClient {
         ClientView {
             universe: self.host.universe_mut(),
             services: &mut self.services,
+            spatial: &mut self.spatial,
         }
     }
 
@@ -843,7 +848,12 @@ impl NetworkedClient {
     /// resync, post-tick `sync_entities`). Future MT designs must serialize
     /// Phase 2 against any other path that holds the same segment lock.
     pub fn sync_render_caches(&mut self) {
-        sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
+        sync_render_caches_inner(
+            &self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            &self.spatial,
+        );
     }
 
     /// Returns a world-scoped read facade (core reads + cache reads). Returns
@@ -867,6 +877,7 @@ impl NetworkedClient {
             core,
             &mut self.services,
             &mut self.sim_state.requests,
+            &mut self.spatial,
             awaiting_resync,
         ))
     }
@@ -886,6 +897,7 @@ impl NetworkedClient {
         Some(ObservationMut::new(
             &mut self.services,
             self.host.universe_mut(),
+            &self.spatial,
             id,
         ))
     }
@@ -1578,7 +1590,12 @@ impl NetworkedClient {
             &mut self.services,
             &mut self.spatial,
         ));
-        sync_render_caches_inner(&self.host, &mut self.sim_state, &mut self.services);
+        sync_render_caches_inner(
+            &self.host,
+            &mut self.sim_state,
+            &mut self.services,
+            &self.spatial,
+        );
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         outputs.extend(handle_tick_post_sync_phase_inner(
             &self.host,
@@ -1601,10 +1618,18 @@ impl Default for NetworkedClient {
 }
 
 impl<'a> ClientView<'a> {
-    /// Constructs a `ClientView` from disjoint `&mut Universe` and
-    /// `&mut ClientServices` borrows.
-    pub fn new(universe: &'a mut Universe, services: &'a mut ClientServices) -> Self {
-        Self { universe, services }
+    /// Constructs a `ClientView` from disjoint `&mut Universe`,
+    /// `&mut ClientServices`, and `&mut SpatialSim` borrows.
+    pub fn new(
+        universe: &'a mut Universe,
+        services: &'a mut ClientServices,
+        spatial: &'a mut SpatialSim,
+    ) -> Self {
+        Self {
+            universe,
+            services,
+            spatial,
+        }
     }
 
     /// Applies an owned [`SegmentMutationBatch`] and synchronizes
@@ -1622,7 +1647,9 @@ impl<'a> ClientView<'a> {
         segment_id: SegmentId,
         batch: SegmentMutationBatch,
     ) -> Option<Result<CommitResult, CommitFailures>> {
-        let result = self.universe.commit_segment_batch(segment_id, batch);
+        let result = self
+            .spatial
+            .commit_segment_batch_paired(self.universe, segment_id, batch);
         self.pump_cache_for_commit(segment_id, &result);
         result
     }
@@ -1640,6 +1667,7 @@ impl<'a> ClientView<'a> {
         if result.is_some() {
             mutation_pump::apply_commit_cache_effects_impl(
                 self.universe,
+                self.spatial,
                 self.services,
                 segment_id,
             );
@@ -1692,6 +1720,7 @@ pub fn tick_sim_inner(
     );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
+        spatial,
         &mut sim_state.requests.scheduled_mutations,
         &mut sim_state.requests.handle_mappings,
         &mut sim_state.requests.handle_mapping_apply_ticks,
@@ -2163,8 +2192,9 @@ pub fn sync_render_caches_inner(
     host: &factory_core::SimHost,
     sim_state: &mut SimState,
     services: &mut ClientServices,
+    spatial: &SpatialSim,
 ) {
-    post_tick_sync(host.universe(), sim_state, services);
+    post_tick_sync(host.universe(), spatial, sim_state, services);
 }
 
 /// Phase 2 post-tick sync: walks every segment's bitmap-driven dirty +
@@ -2179,6 +2209,7 @@ pub fn sync_render_caches_inner(
 /// for every read.
 pub(crate) fn post_tick_sync(
     universe: &Universe,
+    spatial: &SpatialSim,
     sim_state: &mut SimState,
     services: &mut ClientServices,
 ) {
@@ -2194,8 +2225,14 @@ pub(crate) fn post_tick_sync(
             // Process bitmap-driven mutation-time deltas (dirty + removed)
             // first, then post-tick execution/satisfaction state. Both share
             // the same per-segment lock cycle.
-            services.apply_dirty_caches(world_id, &segment, universe.slot_limit_registry(), tick);
-            services.sync_entities(&mut segment, universe.slot_limit_registry(), tick);
+            services.apply_dirty_caches(
+                world_id,
+                &segment,
+                spatial,
+                universe.slot_limit_registry(),
+                tick,
+            );
+            services.sync_entities(&mut segment, spatial, universe.slot_limit_registry(), tick);
         }
     }
     let tick = universe.current_tick();

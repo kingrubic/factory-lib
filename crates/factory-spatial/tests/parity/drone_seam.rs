@@ -53,7 +53,10 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
 
     let drone_net = spatial.add_drone_network();
 
-    let supplier = build_drone_supplier_segment(
+    build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(0, 0),
         power_node_supplier,
         power_net_supplier,
@@ -63,9 +66,11 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
-    let demander_a = build_drone_demander_segment(
+    build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(1, 0),
         power_net_a,
         drone_net,
@@ -73,11 +78,11 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(30, 0),
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world, demander_a)
-        .unwrap();
 
-    let demander_b = build_drone_demander_segment(
+    build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(2, 0),
         power_net_b,
         drone_net,
@@ -85,9 +90,6 @@ fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(-30, 0),
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world, demander_b)
-        .unwrap();
 
     (universe, spatial)
 }
@@ -128,7 +130,10 @@ fn build_supplier_demander_universe() -> (Universe, SpatialSim) {
 
     let drone_net = spatial.add_drone_network();
 
-    let supplier = build_drone_supplier_segment(
+    build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(0, 0),
         power_node_supplier,
         power_net_supplier,
@@ -138,9 +143,11 @@ fn build_supplier_demander_universe() -> (Universe, SpatialSim) {
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    spatial.add_segment(&mut universe, world, supplier).unwrap();
 
-    let demander = build_drone_demander_segment(
+    build_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(1, 0),
         power_net_a,
         drone_net,
@@ -148,7 +155,6 @@ fn build_supplier_demander_universe() -> (Universe, SpatialSim) {
         GlobalPosition::at_origin(30, 0),
         cfg,
     );
-    spatial.add_segment(&mut universe, world, demander).unwrap();
 
     (universe, spatial)
 }
@@ -178,7 +184,7 @@ fn station_removal_mid_flight() {
         if mid_outbound {
             let mut batch = SegmentMutationBatch::new();
             batch.remove_station(StationId::new(0));
-            u.commit_segment_batch(SegmentId::new(0, 0), batch)
+            s.commit_segment_batch_paired(u, SegmentId::new(0, 0), batch)
                 .expect("supplier segment exists")
                 .expect("supplier station removal commits");
             removed = true;
@@ -208,7 +214,10 @@ fn build_cross_world_push_universe() -> (Universe, SpatialSim, factory_types::Wo
 
     let drone_net = spatial.add_drone_network();
 
-    let supplier = build_drone_push_supplier_segment(
+    build_drone_push_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world_a,
         SegmentId::new(0, 0),
         sup_node,
         sup_net,
@@ -218,11 +227,11 @@ fn build_cross_world_push_universe() -> (Universe, SpatialSim, factory_types::Wo
         SUPPLIER_INITIAL_ITEMS,
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world_a, supplier)
-        .unwrap();
 
-    let demander = build_drone_zero_drone_demander_segment(
+    build_drone_zero_drone_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world_b,
         SegmentId::new(1, 0),
         dem_net,
         drone_net,
@@ -230,9 +239,6 @@ fn build_cross_world_push_universe() -> (Universe, SpatialSim, factory_types::Wo
         GlobalPosition::at_origin(80, 0),
         cfg,
     );
-    spatial
-        .add_segment(&mut universe, world_b, demander)
-        .unwrap();
 
     (universe, spatial, world_b)
 }

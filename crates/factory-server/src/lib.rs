@@ -870,6 +870,20 @@ impl DedicatedServer {
         (self.host.universe(), &mut self.spatial)
     }
 
+    /// Disjoint `(&mut Universe, &mut SpatialSim)` split.
+    ///
+    /// **Test-support accessor** (Phase 7a-i, closed-core boundary).
+    /// `SpatialSim::commit_segment_batch_paired` — the canonical
+    /// station-aware commit — needs `&mut Universe` *and*
+    /// `&mut SpatialSim` simultaneously; [`Self::universe_and_spatial_mut`]
+    /// only lends `&Universe`. Integration tests that install stations
+    /// onto a freshly-constructed server's owned `SpatialSim` use this.
+    /// `host` and `spatial` are distinct fields ⇒ the two `&mut`s are
+    /// borrow-disjoint. Byte-neutral.
+    pub fn universe_and_spatial_both_mut(&mut self) -> (&mut Universe, &mut SpatialSim) {
+        (self.host.universe_mut(), &mut self.spatial)
+    }
+
     /// Returns the current simulation tick.
     pub fn current_tick(&self) -> Ticks {
         self.host.universe().current_tick()
@@ -3136,7 +3150,7 @@ fn execute_tick_impl(
     let AppliedSegmentMutationsOutcome {
         applied,
         rejections: apply_rejections,
-    } = apply_pending_mutations_impl(universe, server);
+    } = apply_pending_mutations_impl(universe, server, spatial);
 
     // Apply pending power-topology requests in the same pre-tick slot so
     // both wire families observe a deterministic apply order across
@@ -3385,6 +3399,7 @@ struct AppliedSegmentMutationsOutcome {
 fn apply_pending_mutations_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
 ) -> AppliedSegmentMutationsOutcome {
     // Mutations are keyed by apply_at_tick = accepted_at_tick + delay.
     // current_tick() is the tick *about* to run (universe.run() increments it afterward).
@@ -3414,7 +3429,7 @@ fn apply_pending_mutations_impl(
         let request_id = mutation.wire.request_id;
         let segment_id = mutation.wire.segment_id;
         let originator = mutation.originator;
-        let result = apply_single_mutation(universe, &server.handle_index, mutation);
+        let result = apply_single_mutation(universe, spatial, &server.handle_index, mutation);
 
         match result {
             Ok(applied_mutation) => {
@@ -3527,6 +3542,7 @@ impl factory_protocol::resolver::HandleMappingLookup for HandleIndexView<'_> {
 
 fn apply_single_mutation(
     universe: &mut Universe,
+    spatial: &mut SpatialSim,
     handle_index: &HashMap<ScheduledMutationHandle, HandleIndexEntry>,
     mutation: ScheduledMutation,
 ) -> Result<AppliedSegmentMutation, SegmentMutationErrorKind> {
@@ -3554,6 +3570,7 @@ fn apply_single_mutation(
     // load-bearing for lockstep determinism (#75 follow-up).
     let outcome = match factory_protocol::mutation::apply_wire_segment_batch(
         universe,
+        spatial,
         &HandleIndexView {
             index: handle_index,
         },

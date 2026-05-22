@@ -30,13 +30,14 @@ pub mod wire_ops;
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
 pub use graph::{GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode};
 pub use mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, CommitFailures, CommitResult,
-    CompactionResult, ConnectionTarget, DroneCountChange, EndpointChange, FactoryIdRef,
-    FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef, ItemLossReport, MutationError,
-    OpResult, OperationFailure, PassiveFluidSourceIdRef, PendingBeltId, PendingEdgeSpec,
-    PendingFactoryId, PendingFluidNodeId, PendingFluidTankId, PendingPassiveFluidSourceId,
-    PendingRouterId, PendingStationId, PendingStorageId, RecipeChangeInfo, RouterIdRef, RouterSpec,
-    SegmentMutation, SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, BuilderStationRef, CommitFailures,
+    CommitResult, CompactionResult, ConnectionTarget, DroneCountChange, EndpointChange,
+    FactoryIdRef, FactorySpec, FailureKind, FluidNodeIdRef, FluidTankIdRef, ItemLossReport,
+    MutationError, NetworkIdResolver, OpResult, OperationFailure, PassiveFluidSourceIdRef,
+    PendingBeltId, PendingEdgeSpec, PendingFactoryId, PendingFluidNodeId, PendingFluidTankId,
+    PendingPassiveFluidSourceId, PendingRouterId, PendingStationId, PendingStorageId,
+    RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, SegmentMutationBatch, StationIdRef,
+    StationSpec, StorageIdRef, StorageSpec,
 };
 // factory-spatial Step 5c-ii: `ActiveFlight`/`FlightStatus` (the
 // render-only flight registry, tied to the moved cancel-lane) moved to

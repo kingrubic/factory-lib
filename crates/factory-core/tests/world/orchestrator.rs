@@ -13,7 +13,7 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::utils::WakeableArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_core::world::mutation::{FactorySpec, StationSpec};
+use factory_core::world::mutation::{FactorySpec, SegmentMutationBatch, StationSpec};
 use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
@@ -851,16 +851,17 @@ fn drone_logistics_end_to_end() {
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
     let supplier_global_id = {
-        let seg_arc = universe.segment(segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        let pending = mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        let pending = batch.add_station(StationSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id.local),
         });
-        let result = mutation.commit_default().unwrap();
+        let result = spatial
+            .commit_segment_batch_paired(&mut universe, segment, batch)
+            .unwrap()
+            .unwrap();
         let local = result.station(pending).unwrap();
         factory_types::StationRef {
             segment: SegmentId::new(0, 0),
@@ -884,16 +885,17 @@ fn drone_logistics_end_to_end() {
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
     let demander_global_id = {
-        let seg_arc = universe.segment(segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        let pending = mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        let pending = batch.add_station(StationSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id.local),
         });
-        let result = mutation.commit_default().unwrap();
+        let result = spatial
+            .commit_segment_batch_paired(&mut universe, segment, batch)
+            .unwrap()
+            .unwrap();
         let local = result.station(pending).unwrap();
         factory_types::StationRef {
             segment: SegmentId::new(0, 0),
@@ -999,18 +1001,19 @@ fn segment_local_capacity_broadcasting() {
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
 
-    // Get mutable segment and add station
+    // Add station via the spatial-aware paired commit
     let supplier_global_id = {
-        let seg_arc = universe.segment(segment_0_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        let pending = mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        let pending = batch.add_station(StationSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(10, 20),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id.local),
         });
-        let result = mutation.commit_default().unwrap();
+        let result = spatial
+            .commit_segment_batch_paired(&mut universe, segment_0_id, batch)
+            .unwrap()
+            .unwrap();
         let local = result.station(pending).unwrap();
         factory_types::StationRef {
             segment: SegmentId::new(0, 0),
@@ -1454,16 +1457,17 @@ fn setup_supplier_demander() -> (
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let supplier_ref = {
-        let seg_arc = universe.segment(segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        let pending = mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        let pending = batch.add_station(StationSpec {
             config: supplier_config,
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id.local),
         });
-        let result = mutation.commit_default().unwrap();
+        let result = spatial
+            .commit_segment_batch_paired(&mut universe, segment, batch)
+            .unwrap()
+            .unwrap();
         let local = result.station(pending).unwrap();
         factory_types::StationRef {
             segment: SegmentId::new(0, 0),
@@ -1484,16 +1488,17 @@ fn setup_supplier_demander() -> (
     .with_drones(1)
     .with_energy_buffer_capacity(1000);
     let demander_ref = {
-        let seg_arc = universe.segment(segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        let pending = mutation.add_station(StationSpec {
+        let mut batch = SegmentMutationBatch::new();
+        let pending = batch.add_station(StationSpec {
             config: demander_config,
             coordinates: GlobalPosition::at_origin(30, 40),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_network_id.local),
         });
-        let result = mutation.commit_default().unwrap();
+        let result = spatial
+            .commit_segment_batch_paired(&mut universe, segment, batch)
+            .unwrap()
+            .unwrap();
         let local = result.station(pending).unwrap();
         factory_types::StationRef {
             segment: SegmentId::new(0, 0),
@@ -1545,16 +1550,17 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
         "test setup should produce a pending request on the demander side; got 0",
     );
 
-    // Remove the supplier mid-flight via Universe::commit_segment_batch
-    // — which runs `apply_commit_side_effects` AFTER the segment commit
-    // and dispatches `cleanup_drone_network_for_removed_station` for
-    // the tombstoned station. The segment-only `begin_mutation` /
-    // `commit_default` path skips side-effects, so without this the
-    // network cleanup never runs and the bug doesn't reproduce.
+    // Remove the supplier mid-flight via the spatial-aware paired commit
+    // — which drives core's commit (running `apply_commit_side_effects`
+    // AFTER the segment commit, dispatching
+    // `cleanup_drone_network_for_removed_station` for the tombstoned
+    // station). The segment-only `begin_mutation` / `commit_default`
+    // path skips side-effects, so without this the network cleanup never
+    // runs and the bug doesn't reproduce.
     let mut batch = factory_core::world::SegmentMutationBatch::new();
     batch.remove_station(supplier_ref.local);
-    universe
-        .commit_segment_batch(segment, batch)
+    spatial
+        .commit_segment_batch_paired(&mut universe, segment, batch)
         .expect("segment must exist")
         .expect("commit must succeed");
     let _ = spatial.tick(&mut universe);
@@ -1631,11 +1637,12 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     // Remove the supplier — converts the in-flight Outbound to
     // Returning at current_tick + travel_ticks.
     {
-        let seg_arc = universe.segment(segment).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let mut mutation = seg.begin_mutation();
-        mutation.remove_station(supplier_ref.local);
-        mutation.commit_default().unwrap();
+        let mut batch = SegmentMutationBatch::new();
+        batch.remove_station(supplier_ref.local);
+        spatial
+            .commit_segment_batch_paired(&mut universe, segment, batch)
+            .unwrap()
+            .unwrap();
     }
 
     // Run enough ticks for the converted-Returning flight to arrive

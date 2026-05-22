@@ -5,14 +5,14 @@
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
-    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
-    SlotLimitConfigRegistry, Storage,
+    Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage,
 };
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::FactoryBuilder;
 use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
+use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_spatial::SpatialSim;
@@ -49,14 +49,6 @@ fn snapshot_roundtrip(universe: &Universe, spatial: &SpatialSim) -> (Universe, S
     (restored, restored_spatial)
 }
 
-fn build_test_registry(max_id: SlotLimitConfigId) -> SlotLimitConfigRegistry {
-    let mut registry = SlotLimitConfigRegistry::new();
-    for _ in 0..=max_id.0 {
-        registry.add(SlotLimitConfig::unlimited());
-    }
-    registry
-}
-
 fn create_segment_power_network(
     universe: &mut Universe,
     world: WorldId,
@@ -81,7 +73,15 @@ fn create_segment_power_network(
 }
 
 /// Builds a source segment with a supplier drone station.
+///
+/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// through [`SpatialSim::commit_segment_batch_paired`]; returns the
+/// assigned [`SegmentId`].
+#[allow(clippy::too_many_arguments)]
 fn build_supplier_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_node: PowerNodeRef,
     power_net: PowerNetworkRef,
@@ -89,7 +89,7 @@ fn build_supplier_segment(
     coords: GlobalPosition,
     initial_items: u16,
     cfg: SlotLimitConfigId,
-) -> Segment {
+) -> SegmentId {
     let mut factory_arrays = FactoryArrays::new();
     let factory_0 = {
         let config = FactoryBuilder::source(output, 1, CYCLE_TICKS)
@@ -132,7 +132,7 @@ fn build_supplier_segment(
         ),
     )];
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         segment_id,
         belts,
         factory_arrays,
@@ -142,41 +142,47 @@ fn build_supplier_segment(
         edges,
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("supplier segment add should succeed");
+
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_station(StationSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net.local),
     });
-    let registry = build_test_registry(cfg);
-    let result = mutation.commit(&registry).unwrap();
-    let supplier_local = result.station(pending).unwrap();
-
     if initial_items > 0 {
-        let mut mutation = segment.begin_mutation();
-        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
-        mutation
-            .commit(&registry)
-            .expect("station_slot_add_items should commit");
+        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
     }
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("supplier segment present")
+        .expect("supplier station add should commit");
 
-    segment
+    seg_id
 }
 
+/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the
+/// stations through [`SpatialSim::commit_segment_batch_paired`]; returns
+/// the assigned [`SegmentId`].
 fn build_demander_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_net: PowerNetworkRef,
     demand_items: &[(ItemType, GlobalPosition)],
     cfg: SlotLimitConfigId,
-) -> Segment {
-    let mut segment = Segment::with_id(
+) -> SegmentId {
+    let segment = Segment::with_id(
         segment_id,
         vec![],
         FactoryArrays::new(),
@@ -186,6 +192,11 @@ fn build_demander_segment(
         vec![],
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("demander segment add should succeed");
+
+    let mut batch = SegmentMutationBatch::new();
     for (item_type, coords) in demand_items {
         let demander_config = StationConfig::new(
             vec![StationSlotConfig::demand(*item_type, 100)],
@@ -193,18 +204,19 @@ fn build_demander_segment(
         )
         .with_drones(2)
         .with_energy_buffer_capacity(1000);
-        let mut mutation = segment.begin_mutation();
-        mutation.add_station(StationSpec {
+        batch.add_station(StationSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
         });
-        let registry = build_test_registry(cfg);
-        mutation.commit(&registry).unwrap();
     }
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("demander segment present")
+        .expect("demander station adds should commit");
 
-    segment
+    seg_id
 }
 
 // =========================================================================
@@ -229,7 +241,10 @@ fn drone_mid_flight_roundtrip() {
     let _drone_network_id = spatial.add_drone_network();
 
     // Supplier with 20 initial items.
-    let segment_0 = build_supplier_segment(
+    let seg_0_id = build_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(0, 0),
         power_node_0,
         power_net_0,
@@ -238,20 +253,17 @@ fn drone_mid_flight_roundtrip() {
         20,
         cfg,
     );
-    let seg_0_id = spatial
-        .add_segment(&mut universe, world, segment_0)
-        .unwrap();
 
     // Demander at distance 50.
-    let segment_1 = build_demander_segment(
+    let seg_1_id = build_demander_segment(
+        &mut spatial,
+        &mut universe,
+        world,
         SegmentId::new(1, 0),
         power_net_1,
         &[(ITEM_C, GlobalPosition::at_origin(50, 0))],
         cfg,
     );
-    let seg_1_id = spatial
-        .add_segment(&mut universe, world, segment_1)
-        .unwrap();
 
     // Run enough ticks for drones to start flying (capacity broadcast ~10 ticks
     // + scheduling + flight start).

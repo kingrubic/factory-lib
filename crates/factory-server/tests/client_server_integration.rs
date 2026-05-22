@@ -4453,8 +4453,7 @@ mod overlay_pr6 {
     use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
     use factory_spatial_types::GlobalPosition;
     use factory_types::{
-        DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, StationId,
-        StationSlotId, WorldId,
+        DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, StationId, StationSlotId, WorldId,
     };
 
     const ITEM_X: ItemType = 7;
@@ -4480,7 +4479,7 @@ mod overlay_pr6 {
             world,
             universe.world_mut(world).unwrap().add_power_node(),
         );
-        let _power_net = universe.network_for_node(power_node).unwrap();
+        let power_net = universe.network_for_node(power_node).unwrap();
         let pg = universe
             .world_mut(world)
             .unwrap()
@@ -4492,18 +4491,21 @@ mod overlay_pr6 {
             .unwrap();
         // factory-spatial Step 5c-ii: drone networks moved off
         // `Universe` to the server's paired `SpatialSim`. `add_station`
-        // below only *stores* `network_id` (a deferred u32 ref via
-        // `commit_segment_batch`; the `DroneNetwork` object need not
-        // exist yet), so the station embeds the deterministic
-        // first-network id `DroneNetworkId(0)`; the actual network is
-        // added to the server's ticking `SpatialSim` right after
-        // construction (byte-identical to the pre-move flow where the
-        // network rode in `universe` into the server — same id, same
-        // default config, same combined snapshot, scheduler resolves it
-        // by id at tick time).
+        // below only *stores* `network_id` (a deferred u32 ref; the
+        // `DroneNetwork` object need not exist yet), so the station
+        // embeds the deterministic first-network id `DroneNetworkId(0)`;
+        // the actual network is added to the server's ticking
+        // `SpatialSim` right after construction (same id, same default
+        // config, scheduler resolves it by id at tick time).
         let drone_net = DroneNetworkId(0);
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
 
+        // Phase 7a-i (closed-core boundary): build the segment
+        // station-empty and install it AFTER the server is
+        // constructed, through the server's owned `SpatialSim` — both
+        // so the bare-commit station guard is satisfied and so the
+        // spatial-side `station_index` is seeded on the *same*
+        // `SpatialSim` the scheduler ticks.
         let segment = SegmentBuilder::new()
             .factory(
                 FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
@@ -4511,20 +4513,26 @@ mod overlay_pr6 {
             )
             .storage(SLOT_CAP as u32, cfg)
             .build_for_world(&universe, world);
-        let segment_id = universe.add_segment(world, segment).unwrap();
-
-        // Add the station on the server universe so the lockstep state
-        // is identical across participants (clients add the same station
-        // below).
-        add_station(&mut universe, segment_id, drone_net, power_node, cfg);
 
         let mut server = DedicatedServer::with_min_apply_latency(universe, min_apply_latency);
         // Add the drone network to the server's owned (fresh) SpatialSim
         // — the scheduler ticks THIS sim. First allocate on an empty
         // SpatialSim is deterministically `DroneNetworkId(0)`, matching
-        // the id the station above embedded.
+        // the id the station below embeds.
         let _net = server.spatial_mut().add_drone_network();
         debug_assert_eq!(_net, drone_net, "deterministic first DroneNetworkId");
+
+        // Install the segment + station through the server's owned
+        // `SpatialSim` (`add_segment` seeds the `SegmentSpatialState`;
+        // `add_station` paired-commits so the station is mirrored into
+        // the spatial `station_index`). Lockstep: clients install the
+        // identical segment + station below.
+        let segment_id = {
+            let (u, s) = server.universe_and_spatial_both_mut();
+            let segment_id = s.add_segment(u, world, segment).unwrap();
+            add_station(u, s, segment_id, drone_net, power_net, cfg);
+            segment_id
+        };
 
         let mut clients = Vec::new();
         for i in 0..num_clients {
@@ -4534,14 +4542,14 @@ mod overlay_pr6 {
             let mut client = NetworkedClient::new_standalone();
             client.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
             client.set_client_id(factory_protocol::ClientId(handle.0));
-            let (client_drone_net, client_power_node) = {
+            let (client_drone_net, client_power_net) = {
                 let universe = client.host_mut().universe_mut();
                 // `new_standalone()` already pre-allocated WORLD.
                 let pn = factory_types::PowerNodeRef::new(
                     WORLD,
                     universe.world_mut(WORLD).unwrap().add_power_node(),
                 );
-                let _ = universe.network_for_node(pn).unwrap();
+                let power_net = universe.network_for_node(pn).unwrap();
                 let pg = universe
                     .world_mut(WORLD)
                     .unwrap()
@@ -4552,14 +4560,17 @@ mod overlay_pr6 {
                     .attach_passive_generator(pg, pn)
                     .unwrap();
                 // factory-spatial Step 5c-ii: deterministic
-                // first-network id; the `client.host_mut()` borrow here
-                // precludes `client.spatial_mut()`, so the network is
-                // added to the client's owned `SpatialSim` after this
-                // block + the `add_station` deferred-ref store (byte-
-                // identical — same id/config, scheduler resolves by id).
+                // first-network id; the network is added to the
+                // client's owned `SpatialSim` below (same id/config,
+                // scheduler resolves by id — and the client mirror's
+                // scheduler never runs anyway).
                 let drone_net = DroneNetworkId(0);
-                (drone_net, pn)
+                (drone_net, power_net)
             };
+            // Add the drone network to the client's owned (mirror)
+            // `SpatialSim` first — frees the `host_mut()` borrow.
+            let _net = client.spatial_mut().add_drone_network();
+            debug_assert_eq!(_net, client_drone_net, "deterministic first DroneNetworkId");
             let client_seg = SegmentBuilder::new()
                 .factory(
                     FactoryBuilder::processor(vec![(ITEM_X, 1)], vec![(ITEM_X, 1)], 5)
@@ -4567,24 +4578,41 @@ mod overlay_pr6 {
                 )
                 .storage(SLOT_CAP as u32, cfg)
                 .build_for_world(client.universe(), WORLD);
+            // Phase 7a-i (closed-core boundary): the client's
+            // `ClientWorldMut::insert_segment` installs into core only;
+            // seed the paired `SegmentSpatialState` (with the
+            // construction-time id, captured before the move) so the
+            // client's `commit_segment_batch` — which routes through
+            // `SpatialSim::commit_segment_batch_paired` — mirrors the
+            // station into the client's spatial `station_index`,
+            // keeping it lockstep-equal to the server.
+            let client_seg_construction_id = client_seg.id();
             client
                 .world_mut(WORLD)
                 .unwrap()
                 .insert_segment(segment_id, client_seg)
                 .unwrap();
-            add_station(
-                client.host_mut().universe_mut(),
-                segment_id,
-                client_drone_net,
-                client_power_node,
-                cfg,
-            );
-            // Now the `client.host_mut()` borrow is released — add the
-            // drone network to the client's owned `SpatialSim` (first
-            // allocate on its empty sim ⇒ `DroneNetworkId(0)`, matching
-            // the id the station embedded).
-            let _net = client.spatial_mut().add_drone_network();
-            debug_assert_eq!(_net, client_drone_net, "deterministic first DroneNetworkId");
+            client
+                .spatial_mut()
+                .seed_segment_spatial(segment_id, client_seg_construction_id);
+            let mut station_batch = SegmentMutationBatch::new();
+            station_batch.add_station(StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
+                    cfg,
+                )
+                .with_drones(2)
+                .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: client_drone_net,
+                power_network_id: Some(client_power_net.local),
+            });
+            client
+                .world_mut(WORLD)
+                .unwrap()
+                .commit_segment_batch(segment_id, station_batch)
+                .unwrap()
+                .unwrap();
             clients.push((handle, client));
         }
 
@@ -4597,14 +4625,21 @@ mod overlay_pr6 {
         }
     }
 
+    /// Phase 7a-i (closed-core boundary): a station-bearing batch must
+    /// be committed through `SpatialSim::commit_segment_batch_paired`
+    /// so the spatial-side `station_index` mirrors `coordinates` /
+    /// `network_id` — a bare `Universe::commit_segment_batch` panics
+    /// under `sanity-check`. `segment` must already carry a
+    /// `SegmentSpatialState` entry in `spatial` (installed via
+    /// `SpatialSim::add_segment` / `insert_segment`).
     fn add_station(
         universe: &mut Universe,
+        spatial: &mut factory_spatial::SpatialSim,
         segment: SegmentId,
         drone_net: DroneNetworkId,
-        power_node: PowerNodeRef,
+        power_net: PowerNetworkRef,
         cfg: SlotLimitConfigId,
     ) {
-        let power_net: PowerNetworkRef = universe.network_for_node(power_node).unwrap();
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(
@@ -4617,8 +4652,8 @@ mod overlay_pr6 {
             network_id: drone_net,
             power_network_id: Some(power_net.local),
         });
-        universe
-            .commit_segment_batch(segment, batch)
+        spatial
+            .commit_segment_batch_paired(universe, segment, batch)
             .unwrap()
             .unwrap();
     }
@@ -5767,10 +5802,17 @@ mod world_removal_cascade_wire_routing {
     }
 
     /// Add a PUSH-enabled supplier station + pre-staged items via the
-    /// orchestrator's commit_segment_batch path. Two-step because the
+    /// Phase-7a-i station-aware paired commit
+    /// (`SpatialSim::commit_segment_batch_paired` — a bare
+    /// `Universe::commit_segment_batch` of a station-bearing batch
+    /// panics under `sanity-check`; the paired path also mirrors the
+    /// station's distinct `coordinates` into the spatial `station_index`
+    /// the drone scheduler reads). `segment_id` must already carry a
+    /// `SegmentSpatialState` entry in `spatial`. Two-step because the
     /// segment-builder doesn't take StationSpec.
     fn add_push_supplier_station(
         universe: &mut Universe,
+        spatial: &mut factory_spatial::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -5788,20 +5830,23 @@ mod world_removal_cascade_wire_routing {
             network_id: drone_network,
             power_network_id: Some(power_net.local),
         });
-        let result = universe
-            .commit_segment_batch(segment_id, batch)
+        let result = spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
         let station_local = result.added_stations[0].as_ref().unwrap().0;
 
+        // Pre-stage items — a station-free batch; routed through the
+        // paired path too (it handles non-station batches as a plain
+        // core commit, no spatial mirror).
         let mut batch = SegmentMutationBatch::new();
         batch.station_slot_add_items(
             factory_core::world::StationIdRef::existing(station_local, 0),
             StationSlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );
-        universe
-            .commit_segment_batch(segment_id, batch)
+        spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
 
@@ -5810,6 +5855,7 @@ mod world_removal_cascade_wire_routing {
 
     fn add_demander_station(
         universe: &mut Universe,
+        spatial: &mut factory_spatial::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -5827,14 +5873,25 @@ mod world_removal_cascade_wire_routing {
             network_id: drone_network,
             power_network_id: Some(power_net.local),
         });
-        universe
-            .commit_segment_batch(segment_id, batch)
+        spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
             .unwrap()
             .unwrap();
     }
 
-    fn build_two_world_drone_universe() -> (
-        Universe,
+    /// Builds a two-world drone universe and wraps it in a constructed
+    /// [`DedicatedServer`].
+    ///
+    /// Phase 7a-i (closed-core boundary): stations must be committed
+    /// through `SpatialSim::commit_segment_batch_paired` on the *same*
+    /// `SpatialSim` the scheduler ticks — and the supplier/demander sit
+    /// at distinct coordinates, so the spatial `station_index` seed is
+    /// load-bearing for the cross-world drone flight. The server is
+    /// therefore constructed here (with its fresh `SpatialSim`), the
+    /// drone network allocated on it, and the segments + stations
+    /// installed through it.
+    fn build_two_world_drone_server() -> (
+        DedicatedServer,
         WorldId,
         WorldId,
         SegmentId,
@@ -5851,25 +5908,9 @@ mod world_removal_cascade_wire_routing {
         let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
         let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
 
-        // factory-spatial Step 5c-ii: this helper returns a bare
-        // `Universe`; the drone network is added to the server's owned
-        // `SpatialSim` by the caller after `DedicatedServer::new`. The
-        // stations below embed the deterministic first id
-        // `DroneNetworkId(0)` (a deferred `commit_segment_batch` ref —
-        // the `DroneNetwork` object need not exist yet).
-        let drone_network = DroneNetworkId(0);
-
+        // Build the segment shells (station-empty); they are installed
+        // through the server's `SpatialSim` below.
         let supplier_seg = build_push_supplier_segment(SegmentId::new(0, 0), sup_node, cfg);
-        let supplier_seg_id = universe.add_segment(world_a, supplier_seg).unwrap();
-        add_push_supplier_station(
-            &mut universe,
-            supplier_seg_id,
-            drone_network,
-            sup_net,
-            GlobalPosition::at_origin(0, 0),
-        );
-
-        // Empty segment for demander; add station via commit_segment_batch.
         let demander_seg = Segment::with_id(
             SegmentId::new(1, 0),
             vec![],
@@ -5879,17 +5920,47 @@ mod world_removal_cascade_wire_routing {
             ConnectionBufferArrays::new(),
             vec![],
         );
-        let demander_seg_id = universe.add_segment(world_b, demander_seg).unwrap();
-        add_demander_station(
-            &mut universe,
-            demander_seg_id,
+
+        let mut server = DedicatedServer::new(universe);
+        // factory-spatial Step 5c-ii: the drone network rides the
+        // server's owned (fresh) `SpatialSim` — first allocate ⇒
+        // deterministic `DroneNetworkId(0)`, the id the stations embed.
+        let drone_network = server.spatial_mut().add_drone_network();
+        debug_assert_eq!(
             drone_network,
-            dem_net,
-            GlobalPosition::at_origin(80, 0),
+            DroneNetworkId(0),
+            "deterministic first DroneNetworkId"
         );
 
+        // Install segments + stations through the server's `SpatialSim`
+        // (`add_segment` seeds the `SegmentSpatialState`; the paired
+        // station commits mirror the distinct coordinates into the
+        // spatial `station_index`).
+        let (supplier_seg_id, demander_seg_id) = {
+            let (u, s) = server.universe_and_spatial_both_mut();
+            let supplier_seg_id = s.add_segment(u, world_a, supplier_seg).unwrap();
+            add_push_supplier_station(
+                u,
+                s,
+                supplier_seg_id,
+                drone_network,
+                sup_net,
+                GlobalPosition::at_origin(0, 0),
+            );
+            let demander_seg_id = s.add_segment(u, world_b, demander_seg).unwrap();
+            add_demander_station(
+                u,
+                s,
+                demander_seg_id,
+                drone_network,
+                dem_net,
+                GlobalPosition::at_origin(80, 0),
+            );
+            (supplier_seg_id, demander_seg_id)
+        };
+
         (
-            universe,
+            server,
             world_a,
             world_b,
             supplier_seg_id,
@@ -5932,15 +6003,13 @@ mod world_removal_cascade_wire_routing {
     /// A-only client's `SendTick` would not contain it.
     #[test]
     fn cross_world_push_removal_routes_converted_to_supplier_only_client() {
-        let (universe, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
-            build_two_world_drone_universe();
-        let mut server = DedicatedServer::new(universe);
-        // factory-spatial Step 5c-ii: add the drone network to the
-        // server's owned (fresh) SpatialSim — the scheduler ticks THIS
-        // sim. First allocate ⇒ `DroneNetworkId(0)`, matching the id
-        // the helper's stations embedded.
-        let _net = server.spatial_mut().add_drone_network();
-        debug_assert_eq!(_net, _drone_net, "deterministic first DroneNetworkId");
+        // Phase 7a-i (closed-core boundary): the helper now returns a
+        // constructed `DedicatedServer` — segments + stations are
+        // installed through its owned `SpatialSim` (the drone scheduler
+        // needs the spatial-side `station_index` correctly seeded for
+        // the supplier/demander coordinate split).
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
+            build_two_world_drone_server();
 
         let client_a_only = ClientHandle(1);
         let _ = register_client(&mut server, client_a_only, &[world_a]);

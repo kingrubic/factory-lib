@@ -29,6 +29,7 @@
 use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks, TransportMode,
 };
@@ -212,15 +213,21 @@ impl SegmentPortState {
     // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
     // `factory_spatial::segment_spatial_state` demand-gen / capacity
     // free fns call this cross-crate. Pure visibility, zero behavior.
+    ///
+    /// Phase 7a-i (closed-core boundary): `coordinates` / `network_id`
+    /// are passed in by the caller
+    /// (`factory_spatial::segment_spatial_state::apply_core_effect`,
+    /// sourced from the spatial-owned `SegmentStationSpatialIndex`) —
+    /// they no longer live on the core station SoA. The mixed
+    /// `PortSupplyObservable` field shape is preserved pending #106.
     pub fn snapshot_supply_observable(
         &self,
         station_id: StationId,
         slot_id: StationSlotId,
         power_buffers: &StationPowerBuffers,
+        coordinates: GlobalPosition,
+        network_id: DroneNetworkId,
     ) -> PortSupplyObservable {
-        let coordinates = self.station_arrays.coordinates(station_id);
-        let network_id = self.station_arrays.network_id(station_id);
-
         let available = self
             .station_arrays
             .slot_available_to_supply(station_id, slot_id)
@@ -280,12 +287,12 @@ impl SegmentPortState {
         &mut self,
         segment: SegmentId,
         config: StationConfig,
-        coordinates: factory_spatial_types::GlobalPosition,
-        network_id: DroneNetworkId,
         consumer_id: PowerConsumerId,
     ) -> StationId {
-        self.station_arrays
-            .add(segment, config, coordinates, network_id, consumer_id)
+        // Phase 7a-i: `coordinates` / `network_id` no longer ride the
+        // core station SoA — they are mirrored into the spatial-owned
+        // `SegmentStationSpatialIndex` by `SpatialSim::commit_segment_batch_paired`.
+        self.station_arrays.add(segment, config, consumer_id)
     }
 
     /// Collects demand slot information including min_batch and max_batch for each slot.

@@ -99,7 +99,17 @@ fn storage_ref_from_other_world_returns_none() {
 fn station_ref_from_other_world_returns_none() {
     let (client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
     let st_a = StationRef::new(seg_a, StationId::new(0));
-    assert!(client.world(world_b).unwrap().station_info(st_a).is_none());
+    // Phase 7a-i (closed-core boundary): `WorldRef::station_info` /
+    // `station_coords` were deleted (`coordinates`/`network_id`
+    // relocated to `factory_spatial`). `station_energy_level` is the
+    // surviving per-world station accessor — it still carries the
+    // cross-world `contains_segment` guard, so a `StationRef` into
+    // world A's segment resolves to `None` through world B's facade,
+    // exactly like the sibling factory/router/storage tests above.
+    assert_eq!(
+        client.world(world_b).unwrap().station_energy_level(st_a),
+        None
+    );
 }
 
 #[test]

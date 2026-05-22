@@ -14,17 +14,23 @@
 //! `SpatialSim`'s, `self.<core>` becomes `core.<…>()`) and module
 //! paths. No logic, ordering, or arithmetic change.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
+use factory_core::drone::StationInfo;
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind,
     EnqueuedEffect, StationDroneDir,
 };
 use factory_core::drone::station::StationSlotOps;
-use factory_core::world::Universe;
-use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
+use factory_core::world::{
+    BuilderStationRef, CommitFailures, CommitResult, PendingStationId, SegmentMutationBatch,
+    Universe,
+};
+use factory_spatial_types::{
+    DemandExpired, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
+};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
     TransportCostConfigId, TransportMode, WorldId,
@@ -1146,12 +1152,26 @@ impl SpatialSim {
             let segment = segment_arc.lock().expect("segment lock poisoned");
             let stations = segment.port_state().station_arrays();
             use factory_core::utils::soa_lifecycle::TombstonedArrays;
+            // Phase 7a-i (closed-core boundary): `network_id` relocated
+            // to the spatial-owned `station_index`. Lock the paired
+            // `SegmentSpatialState` (segment-then-spatial order); a
+            // station-bearing segment always has a `segment_spatial`
+            // entry — the paired commit API that adds stations requires
+            // it — so a missing entry ⇒ no live stations and the inner
+            // loop is empty.
+            let spatial_guard = self
+                .segment_spatial
+                .get(&seg_id)
+                .map(|m| m.lock().expect("spatial lock poisoned"));
             for idx in stations.is_alive().iter_set_bits() {
                 let sid = StationId::new(idx as u16);
                 let Some(station_ref) = stations.global_id(sid) else {
                     continue;
                 };
-                let network_id = stations.network_id(sid);
+                let network_id = spatial_guard
+                    .as_ref()
+                    .map(|s| s.station_index().network_id(sid))
+                    .unwrap_or_default();
                 to_clean.push((station_ref, network_id));
             }
         }
@@ -1872,6 +1892,211 @@ impl SpatialSim {
 }
 
 // =============================================================================
+// Station commit + joined station accessors (Phase 7a-i — closed-core
+// boundary). The paired commit bookends `factory-core`'s commit so the
+// spatial-owned `SegmentStationSpatialIndex` mirrors station lifecycle;
+// the joined accessors replace the deleted `Universe::station_{info,
+// coords}`, composing core's pure half with the spatial-side fields.
+// =============================================================================
+
+impl SpatialSim {
+    /// Canonical commit entry for spatial-using callers (Phase 7a-i,
+    /// closed-core boundary). Bookends `factory-core`'s commit so the
+    /// spatial-owned `SegmentStationSpatialIndex` mirrors station
+    /// lifecycle in lockstep with core's `SegmentStationArrays`:
+    ///
+    /// 1. Pre-extract each station add's `(coordinates, network_id)`
+    ///    seed and pre-snapshot the `network_id` of every `Existing`-ref
+    ///    removal — both **before** `batch` is moved into core's commit.
+    /// 2. Drive core's commit with a `NetworkIdResolver` closure so
+    ///    `apply_removal`'s station arm can still build the
+    ///    `(PortRemoved, network_id)` carrier (transitional — #107).
+    /// 3. Mirror each successful station add into the spatial
+    ///    `station_index`, in core's `StationId`-assignment order.
+    ///
+    /// Returns `None` if `segment` isn't in the universe (mirrors
+    /// [`factory_core::world::Universe::commit_segment_batch`]).
+    ///
+    /// Once a 2nd `Addon` consumer needs structural hooks, generalise to
+    /// `Addon::on_commit_pre/post`.
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch_paired(
+        &mut self,
+        core: &mut Universe,
+        segment: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        // 0. `commit_segment_batch_paired` runs BETWEEN ticks (player
+        //    ops / wire apply) — before the tick-start
+        //    `reconcile_segment_spatial`. A segment added via a bare
+        //    embedder path (`ClientWorldMut::add_segment`,
+        //    `DedicatedServer::new` over a pre-populated universe) has
+        //    no `segment_spatial` entry yet, so the station mirror in
+        //    step 4 would silently skip and lose `coordinates` /
+        //    `network_id`. Extend the §7.4 lazy-reconcile safety net to
+        //    the commit entry point so the entry always exists.
+        #[cfg(feature = "sanity-check")]
+        if !self.segment_spatial.contains_key(&segment)
+            && let Some(seg_arc) = core.segment_arc(segment)
+        {
+            // A missing spatial entry is only sound for a station-EMPTY
+            // core segment (lazy-seed an empty `SegmentSpatialState`). A
+            // station-bearing one means lockstep broke — the relocated
+            // columns cannot be reconstructed.
+            let core_station_count = seg_arc
+                .lock()
+                .expect("segment lock poisoned")
+                .port_state()
+                .station_arrays()
+                .len();
+            debug_assert_eq!(
+                core_station_count, 0,
+                "commit_segment_batch_paired: segment has core stations but no \
+                 SegmentSpatialState — spatial lockstep broken",
+            );
+        }
+        self.reconcile_segment_spatial(core);
+        // 1a. Per-add seed data keyed by `PendingStationId` — for the
+        //     post-commit mirror AND the resolver's `Pending` arm.
+        let add_seeds: HashMap<PendingStationId, (GlobalPosition, DroneNetworkId)> =
+            batch.station_specs_by_pending_id().collect();
+        // 1b. The `PendingStationId` order matching `added_stations`.
+        let add_pending_order: Vec<PendingStationId> =
+            batch.station_pending_ids_in_order().collect();
+        // 2. Pre-snapshot network_ids for `Existing`-ref removals — read
+        //    from the spatial index BEFORE core's commit tombstones the
+        //    slot. `Pending`-ref removals resolve via `add_seeds`.
+        let pre_remove_network_ids: BTreeMap<StationId, DroneNetworkId> =
+            match self.segment_spatial.get(&segment) {
+                Some(m) => {
+                    let s = m.lock().expect("spatial lock poisoned");
+                    batch
+                        .station_removals_iter()
+                        .filter_map(|r| match r {
+                            BuilderStationRef::Existing(sid) => {
+                                Some((sid, s.station_index().network_id(sid)))
+                            }
+                            BuilderStationRef::Pending(_) => None,
+                        })
+                        .collect()
+                }
+                None => BTreeMap::new(),
+            };
+        // 3. Drive core's commit with the resolver — routes by removal-ref
+        //    variant so a same-batch add-then-remove of a `Pending`
+        //    station resolves from `add_seeds`.
+        let resolver = |r: BuilderStationRef, sid: StationId| -> Option<DroneNetworkId> {
+            match r {
+                BuilderStationRef::Existing(_) => pre_remove_network_ids.get(&sid).copied(),
+                BuilderStationRef::Pending(p) => add_seeds.get(&p).map(|(_, n)| *n),
+            }
+        };
+        let result = core.commit_segment_batch_with_network_id_resolver(segment, batch, &resolver);
+        // 4. Mirror successful station adds into the spatial index, in
+        //    core's `StationId`-assignment order (`added_stations` is
+        //    indexed by `PendingStationId`, and station adds run before
+        //    removals, so reuses precede tail-pushes — each `add` is a
+        //    reuse-overwrite or the immediate tail).
+        if let Some(commit) = result.as_ref().map(|r| match r {
+            Ok(cr) => cr,
+            Err(cf) => &cf.partial_result,
+        }) {
+            // sanity-check only: read core's post-commit length BEFORE
+            // taking the spatial guard (segment-then-spatial lock order;
+            // outside `sanity-check` the extra lock is compiled out).
+            #[cfg(feature = "sanity-check")]
+            let core_len_post = core
+                .segment_arc(segment)
+                .expect("segment present immediately post-commit")
+                .lock()
+                .expect("segment lock poisoned")
+                .port_state()
+                .station_arrays()
+                .len();
+            if let Some(m) = self.segment_spatial.get(&segment) {
+                let mut s = m.lock().expect("spatial lock poisoned");
+                for (idx, station) in commit.added_stations.iter().enumerate() {
+                    if let Some((sid, _gen)) = station {
+                        let pending = add_pending_order[idx];
+                        let (coords, network_id) = add_seeds[&pending];
+                        s.station_index_mut().add(*sid, coords, network_id);
+                    }
+                }
+                #[cfg(feature = "sanity-check")]
+                debug_assert_eq!(
+                    s.station_index().len(),
+                    core_len_post,
+                    "spatial station_index length drifted from core station_arrays",
+                );
+            }
+        }
+        result
+    }
+
+    /// Coordinates of a station — the Phase-7a-i joined replacement for
+    /// the deleted `Universe::station_coords`. Validates the station
+    /// against `core` first (an out-of-range or tombstoned `StationId`,
+    /// or an absent segment, yields `None` — matching the deleted
+    /// accessor's contract), then reads `coordinates` from the spatial
+    /// `station_index` via [`Self::station_info`].
+    pub fn station_coords(&self, core: &Universe, station: StationRef) -> Option<GlobalPosition> {
+        self.station_info(core, station)
+            .map(|info| info.coordinates)
+    }
+
+    /// Observed state of a station — the Phase-7a-i joined replacement
+    /// for the deleted `Universe::station_info`. Composes
+    /// `Segment::station_info_core_fields` (the core-owned half) with
+    /// the spatial-owned `coordinates` / `network_id`. `None` if the
+    /// segment/station is absent or tombstoned.
+    pub fn station_info(&self, core: &Universe, station: StationRef) -> Option<StationInfo> {
+        // Lock the core segment FIRST (segment-then-spatial order),
+        // extract the owned core half, release, then lock spatial.
+        let core_fields = core
+            .segment_arc(station.segment)?
+            .lock()
+            .expect("segment lock poisoned")
+            .station_info_core_fields(station.local)?;
+        let spatial = self
+            .segment_spatial
+            .get(&station.segment)?
+            .lock()
+            .expect("spatial lock poisoned");
+        Some(StationInfo {
+            coordinates: spatial.station_index().coordinates(station.local),
+            network_id: spatial.station_index().network_id(station.local),
+            config: core_fields.config,
+            energy_level: core_fields.energy_level,
+            energy_capacity: core_fields.energy_capacity,
+            energy_charge_rate: core_fields.energy_charge_rate,
+            slots: core_fields.slots,
+            available_local_drones: core_fields.available_local_drones,
+            in_flight_local_drones: core_fields.in_flight_local_drones,
+            available_global_drones: core_fields.available_global_drones,
+            in_flight_global_drones: core_fields.in_flight_global_drones,
+        })
+    }
+
+    /// Locks a segment's [`SegmentSpatialState`] and lends it to `f`.
+    /// `None` if `seg_id` has no spatial state. The closure form keeps
+    /// the `Mutex` guard internal — used by `factory-client`'s station
+    /// cache-sync to read the spatial-side `station_index` for the
+    /// Phase-7a-i `coordinates` / `network_id` join.
+    pub fn with_segment_spatial<R>(
+        &self,
+        seg_id: SegmentId,
+        f: impl FnOnce(&SegmentSpatialState) -> R,
+    ) -> Option<R> {
+        let guard = self
+            .segment_spatial
+            .get(&seg_id)?
+            .lock()
+            .expect("spatial lock poisoned");
+        Some(f(&guard))
+    }
+}
+
+// =============================================================================
 // Segment-lifecycle paired API (§7.3/§7.4 — the seed needs the
 // construction-time id, only visible at the `Segment` hand-off)
 // =============================================================================
@@ -1884,6 +2109,11 @@ impl SpatialSim {
     /// with the **construction-time** `SegmentId` (captured before
     /// `core.add_segment` calls `set_id`), so the seeded value is
     /// byte-identical to the legacy `Segment::with_id` ctor seed.
+    ///
+    /// Phase 7a-i (closed-core boundary): pass a **station-empty**
+    /// `Segment` — `core.add_segment`'s insertion-boundary
+    /// `debug_assert` enforces it. Add stations via
+    /// [`Self::commit_segment_batch_paired`] after attachment.
     pub fn add_segment(
         &mut self,
         core: &mut Universe,
@@ -1902,6 +2132,9 @@ impl SpatialSim {
     /// Inserts a segment with a specific ID into `world_id`, pairing
     /// the core install with the per-segment `SegmentSpatialState`
     /// seed (the construction-time id, as in [`Self::add_segment`]).
+    ///
+    /// Phase 7a-i: pass a **station-empty** `Segment` — see
+    /// [`Self::add_segment`].
     pub fn insert_segment(
         &mut self,
         core: &mut Universe,

@@ -29,6 +29,7 @@ use std::hash::Hash;
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::WorldRef;
 use factory_core::world::segment::Segment;
+use factory_spatial::SegmentSpatialState;
 use factory_types::Ticks;
 
 /// Trait for entity IDs used in observation caches.
@@ -84,6 +85,28 @@ pub trait SyncFromSegment {
         &mut self,
         id: Self::Id,
         segment: &Segment,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) -> bool;
+}
+
+/// Sibling of [`SyncFromSegment`] for cache entries that also need
+/// spatial-owned per-station state (Phase 7a-i, closed-core boundary).
+/// Currently only `StationCacheEntry` — its cached `StationInfo`
+/// carries `coordinates` / `network_id`, which relocated to
+/// `factory_spatial::SegmentStationSpatialIndex`.
+///
+/// Migrate other entries here when they need spatial state; do **not**
+/// extend [`SyncFromSegment`] with a spatial parameter — that would
+/// force every implementer (router, storage, …) to carry an unused
+/// argument, breaking the per-entity sync abstraction.
+pub trait SyncFromSegmentAndSpatial {
+    type Id: EntityId;
+    fn sync_from_segment_and_spatial(
+        &mut self,
+        id: Self::Id,
+        segment: &Segment,
+        spatial: &SegmentSpatialState,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) -> bool;
@@ -381,6 +404,57 @@ where
     ) {
         self.sync_dirty_with(|id, entry| {
             entry.sync_from_segment(id, segment, slot_limit_registry, tick)
+        });
+    }
+}
+
+impl<Id, Entry> EntityCache<Id, Entry>
+where
+    Id: EntityId,
+    Entry: Default + SyncFromSegmentAndSpatial<Id = Id>,
+{
+    /// Spatial-aware sibling of [`EntityCache::sync_from_segment`]
+    /// (Phase 7a-i): joins `segment` with the segment's
+    /// `SegmentSpatialState` for every observed id. Prune-on-`false`
+    /// contract identical to `sync_from_segment`.
+    pub fn sync_from_segment_and_spatial(
+        &mut self,
+        segment: &Segment,
+        spatial: &SegmentSpatialState,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
+        let Self {
+            observed, entries, ..
+        } = self;
+        let mut prune: Vec<Id> = Vec::new();
+        for &id in observed.iter() {
+            let entry = entries.entry(id).or_default();
+            if !entry.sync_from_segment_and_spatial(id, segment, spatial, slot_limit_registry, tick)
+            {
+                prune.push(id);
+            }
+        }
+        if !prune.is_empty() {
+            for id in &prune {
+                entries.remove(id);
+            }
+            observed.retain(|id| prune.binary_search(id).is_err());
+        }
+    }
+
+    /// Spatial-aware sibling of [`EntityCache::sync_dirty_from_segment`]
+    /// (Phase 7a-i). Drains the dirty set; same prune-on-`false`
+    /// contract.
+    pub fn sync_dirty_from_segment_and_spatial(
+        &mut self,
+        segment: &Segment,
+        spatial: &SegmentSpatialState,
+        slot_limit_registry: &SlotLimitConfigRegistry,
+        tick: Ticks,
+    ) {
+        self.sync_dirty_with(|id, entry| {
+            entry.sync_from_segment_and_spatial(id, segment, spatial, slot_limit_registry, tick)
         });
     }
 }

@@ -208,6 +208,11 @@ pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
     requests: &'a mut ClientRequestBookkeeping,
+    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// alongside `core` so [`Self::commit_segment_batch`] can route
+    /// through [`factory_spatial::SpatialSim::commit_segment_batch_paired`]
+    /// (the canonical station-aware commit).
+    spatial: &'a mut factory_spatial::SpatialSim,
     /// Phase 2H — snapshot of `SimState.awaiting_resync` at the
     /// `world_mut()` entry point. Forwarded to [`WorldMutator`] so
     /// player-input gates can fire without a fresh `SimState`
@@ -220,12 +225,14 @@ impl<'a> ClientWorldMut<'a> {
         core: WorldMut<'a>,
         services: &'a mut ClientServices,
         requests: &'a mut ClientRequestBookkeeping,
+        spatial: &'a mut factory_spatial::SpatialSim,
         awaiting_resync: bool,
     ) -> Self {
         Self {
             core,
             services,
             requests,
+            spatial,
             awaiting_resync,
         }
     }
@@ -327,7 +334,19 @@ impl<'a> ClientWorldMut<'a> {
         batch: SegmentMutationBatch,
     ) -> Option<Result<CommitResult, CommitFailures>> {
         self.assert_not_resyncing("commit_segment_batch");
-        let result = self.core.commit_segment_batch(segment, batch);
+        // Cross-world guard (mirrors `WorldMut::commit_segment_batch`):
+        // `SpatialSim::commit_segment_batch_paired` only checks
+        // universe membership, so a segment in a *different* world of
+        // the same universe would otherwise commit through this
+        // per-world facade. Reject it here to keep the documented
+        // "Returns `None` if the segment does not belong to this
+        // world" contract.
+        if !self.core.view().contains_segment(segment) {
+            return None;
+        }
+        let result =
+            self.spatial
+                .commit_segment_batch_paired(self.core.universe_mut(), segment, batch);
         self.pump_cache_for_commit(segment, &result);
         result
     }
@@ -343,6 +362,7 @@ impl<'a> ClientWorldMut<'a> {
         if result.is_some() {
             crate::mutation_pump::apply_commit_cache_effects_impl(
                 self.core.universe_mut(),
+                self.spatial,
                 self.services,
                 segment,
             );
@@ -867,6 +887,10 @@ impl<'a> ObservationRef<'a> {
 pub struct ObservationMut<'a> {
     services: &'a mut ClientServices,
     universe: &'a mut Universe,
+    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// alongside `universe` so station-observation syncs can join the
+    /// spatial-owned `coordinates` / `network_id`.
+    spatial: &'a factory_spatial::SpatialSim,
     world_id: WorldId,
 }
 
@@ -874,11 +898,13 @@ impl<'a> ObservationMut<'a> {
     pub(crate) fn new(
         services: &'a mut ClientServices,
         universe: &'a mut Universe,
+        spatial: &'a factory_spatial::SpatialSim,
         world_id: WorldId,
     ) -> Self {
         Self {
             services,
             universe,
+            spatial,
             world_id,
         }
     }
@@ -892,9 +918,10 @@ impl<'a> ObservationMut<'a> {
     pub fn from_parts(
         services: &'a mut ClientServices,
         universe: &'a mut Universe,
+        spatial: &'a factory_spatial::SpatialSim,
         world_id: WorldId,
     ) -> Self {
-        Self::new(services, universe, world_id)
+        Self::new(services, universe, spatial, world_id)
     }
 
     pub fn id(&self) -> WorldId {
@@ -1064,7 +1091,8 @@ impl<'a> ObservationMut<'a> {
             return;
         }
         self.services.set_observed_stations(segment, ids);
-        self.services.sync_observed_stations(self.universe, segment);
+        self.services
+            .sync_observed_stations(self.universe, self.spatial, segment);
     }
 
     /// Adds a single station to the observation set and immediately syncs its
@@ -1076,7 +1104,7 @@ impl<'a> ObservationMut<'a> {
         }
         self.services.observe_station(segment, id);
         self.services
-            .sync_single_station(self.universe, segment, id);
+            .sync_single_station(self.universe, self.spatial, segment, id);
     }
 
     /// Removes a station from the observation set and drops its cache entry.
@@ -1397,11 +1425,13 @@ impl<'a> ObservationMut<'a> {
         for seg in existing_stations {
             let new_ids = stations_by_segment.remove(&seg).unwrap_or_default();
             self.services.set_observed_stations(seg, &new_ids);
-            self.services.sync_observed_stations(self.universe, seg);
+            self.services
+                .sync_observed_stations(self.universe, self.spatial, seg);
         }
         for (seg, ids) in stations_by_segment {
             self.services.set_observed_stations(seg, &ids);
-            self.services.sync_observed_stations(self.universe, seg);
+            self.services
+                .sync_observed_stations(self.universe, self.spatial, seg);
         }
 
         // Routers — same per-segment diff pattern as stations with eager sync.

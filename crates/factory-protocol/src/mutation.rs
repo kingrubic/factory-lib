@@ -189,7 +189,9 @@ pub enum WireApplyError {
 ///    refs as `is_dependency_failure: true` cascades.
 /// 4. Apply: lowers the post-filter `effective_ops` into a
 ///    `SegmentMutationBatch` via `apply_ops_to_batch`, then submits it
-///    through `universe.commit_segment_batch`.
+///    through `spatial.commit_segment_batch_paired` (Phase 7a-i — the
+///    paired commit mirrors station lifecycle into the spatial-owned
+///    `SegmentStationSpatialIndex`).
 /// 5. Re-key: builds `SegmentIdMappings` keyed by original wire kind-position
 ///    so cross-batch refs from later batches resolve correctly.
 ///
@@ -198,6 +200,7 @@ pub enum WireApplyError {
 /// `SegmentOp` slice they broadcast / received.
 pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     universe: &mut factory_core::world::Universe,
+    spatial: &mut factory_spatial::SpatialSim,
     handle_lookup: &H,
     segment_id: SegmentId,
     mut operations: Vec<SegmentOp>,
@@ -261,7 +264,10 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     // window to commit only.
     let mut batch = SegmentMutationBatch::new();
     apply_ops_to_batch(&mut batch, &effective_ops);
-    let result = universe.commit_segment_batch(segment_id, batch);
+    // Phase 7a-i (closed-core boundary): route through the spatial
+    // paired commit so the spatial-owned `SegmentStationSpatialIndex`
+    // mirrors any station adds/removes in lockstep with core.
+    let result = spatial.commit_segment_batch_paired(universe, segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
         Some(Err(cf)) => (cf.partial_result, cf.failures),

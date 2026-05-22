@@ -340,7 +340,9 @@ struct SimpleSegmentLayout {
 ///
 /// Belt: collection_storage → supply_slot (items flow out via drone).
 /// Returns the local station index (0-based, sequential per segment).
+#[allow(clippy::too_many_arguments)]
 fn add_supply_station(
+    spatial: &mut SpatialSim,
     universe: &mut Universe,
     seg_id: SegmentId,
     item: ItemType,
@@ -369,9 +371,9 @@ fn add_supply_station(
         belt_length: SUPPLY_BELT_LEN,
         belt_speed: BELT_SPEED,
     });
-    let result = universe
-        .commit_segment_batch(seg_id, batch)
-        .expect("commit_segment_batch should succeed")
+    let result = spatial
+        .commit_segment_batch_paired(universe, seg_id, batch)
+        .expect("commit_segment_batch_paired should succeed")
         .expect("mutation should commit");
 
     result
@@ -386,7 +388,9 @@ fn add_supply_station(
 ///
 /// Belt: demand_slot → demand_storage (delivered items flow in from drone).
 /// Returns the local station index.
+#[allow(clippy::too_many_arguments)]
 fn add_demand_station(
+    spatial: &mut SpatialSim,
     universe: &mut Universe,
     seg_id: SegmentId,
     item: ItemType,
@@ -415,9 +419,9 @@ fn add_demand_station(
         belt_length: SUPPLY_BELT_LEN,
         belt_speed: BELT_SPEED,
     });
-    let result = universe
-        .commit_segment_batch(seg_id, batch)
-        .expect("commit_segment_batch should succeed")
+    let result = spatial
+        .commit_segment_batch_paired(universe, seg_id, batch)
+        .expect("commit_segment_batch_paired should succeed")
         .expect("mutation should commit");
 
     result
@@ -626,6 +630,7 @@ fn main() {
 
     // --- Segment 0: exports ITEM_1 (storage 0) to Seg 1 ---
     let seg0_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg0_id,
         ITEM_1,
@@ -637,6 +642,7 @@ fn main() {
 
     // --- Segment 1: imports ITEM_1, exports ITEM_2 ---
     let _seg1_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg1_id,
         ITEM_1,
@@ -646,6 +652,7 @@ fn main() {
         GlobalPosition::at_origin(300, 0),
     );
     let _seg1_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg1_id,
         ITEM_2,
@@ -657,6 +664,7 @@ fn main() {
 
     // --- Segment 2: imports ITEM_2, exports ITEM_3 ---
     let _seg2_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg2_id,
         ITEM_2,
@@ -666,6 +674,7 @@ fn main() {
         GlobalPosition::at_origin(600, 0),
     );
     let _seg2_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg2_id,
         ITEM_3,
@@ -677,6 +686,7 @@ fn main() {
 
     // --- Segment 3: imports ITEM_3, exports ITEM_4 ---
     let _seg3_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg3_id,
         ITEM_3,
@@ -686,6 +696,7 @@ fn main() {
         GlobalPosition::at_origin(900, 0),
     );
     let _seg3_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg3_id,
         ITEM_4,
@@ -697,6 +708,7 @@ fn main() {
 
     // --- Segment 4: imports ITEM_4, exports ITEM_5 ---
     let _seg4_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg4_id,
         ITEM_4,
@@ -706,6 +718,7 @@ fn main() {
         GlobalPosition::at_origin(1200, 0),
     );
     let _seg4_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg4_id,
         ITEM_5,
@@ -717,6 +730,7 @@ fn main() {
 
     // --- Segment 5: imports ITEM_5, exports ITEM_6 ---
     let _seg5_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg5_id,
         ITEM_5,
@@ -726,6 +740,7 @@ fn main() {
         GlobalPosition::at_origin(1500, 0),
     );
     let _seg5_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg5_id,
         ITEM_6,
@@ -737,6 +752,7 @@ fn main() {
 
     // --- Segment 6: imports ITEM_6, exports ITEM_7 ---
     let _seg6_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg6_id,
         ITEM_6,
@@ -746,6 +762,7 @@ fn main() {
         GlobalPosition::at_origin(1800, 0),
     );
     let _seg6_supply = add_supply_station(
+        &mut spatial,
         &mut universe,
         seg6_id,
         ITEM_7,
@@ -757,6 +774,7 @@ fn main() {
 
     // --- Segment 7: imports ITEM_7 (storage 0), no export ---
     let _seg7_demand = add_demand_station(
+        &mut spatial,
         &mut universe,
         seg7_id,
         ITEM_7,

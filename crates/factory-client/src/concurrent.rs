@@ -140,9 +140,11 @@ impl ConcurrentNetworkedClient {
         let mut sim = self.sim.lock();
         let mut services = self.services.write();
         let SimSlot {
-            host, sim_state, ..
+            host,
+            sim_state,
+            spatial,
         } = &mut *sim;
-        sync_render_caches_inner(host, sim_state, &mut services);
+        sync_render_caches_inner(host, sim_state, &mut services, spatial);
     }
 
     /// Convenience: [`Self::tick_sim`] then [`Self::sync_render_caches`].
@@ -233,7 +235,7 @@ impl ConcurrentNetworkedClient {
 
                 // Sync phase. Re-uses the outer services-write guard
                 // (Phase-3 hardening acquired it for the sim phase).
-                sync_render_caches_inner(host, sim_state, &mut services);
+                sync_render_caches_inner(host, sim_state, &mut services, spatial);
 
                 // Post-sync wire bookkeeping. Overlay reconciliation
                 // (compares predictions against authoritative
@@ -539,8 +541,10 @@ impl ConcurrentNetworkedClient {
         // ObservationMut::new doesn't itself check; the per-method
         // `contains_segment` check inside it relies on the world being
         // present.
-        sim.host.universe().world(world)?;
-        let mut obs = ObservationMut::from_parts(&mut services, sim.host.universe_mut(), world);
+        let SimSlot { host, spatial, .. } = &mut *sim;
+        host.universe().world(world)?;
+        let mut obs =
+            ObservationMut::from_parts(&mut services, host.universe_mut(), spatial, world);
         Some(f(&mut obs))
     }
 

@@ -118,7 +118,7 @@ pub mod effect;
 pub mod segment_state;
 pub mod station;
 
-pub use station::{StationInfo, StationSlotInfo};
+pub use station::{StationInfo, StationInfoCoreFields, StationSlotInfo};
 
 /// Error types for drone station operations.
 #[derive(Debug, Clone, PartialEq, Eq)]

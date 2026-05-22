@@ -23,6 +23,7 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
+use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
 use factory_core::drone::effect::{
     AppliedPortWithdraw, CoreEffect, CorePort, EnqueuedEffect, StationDroneDir,
@@ -56,6 +57,14 @@ pub struct SegmentSpatialState {
     /// `flight_arrays`, which are also serialized and reference the same
     /// [`RequestId`]s.
     pending_requests: BTreeMap<RequestId, PendingRequest>,
+    /// Per-station spatial column-mirror — `coordinates` / `network_ids`
+    /// relocated out of `factory-core`'s `SegmentStationArrays` by the
+    /// closed-core boundary (Phase 7a-i). Column-mirror only:
+    /// `factory-core` owns the `StationId` lifecycle; this index is
+    /// written in lockstep by
+    /// [`crate::SpatialSim::commit_segment_batch_paired`]. Lockstep
+    /// invariant: `station_index.len() == port_state.station_arrays().len()`.
+    station_index: SegmentStationSpatialIndex,
 }
 
 impl Default for SegmentSpatialState {
@@ -70,6 +79,7 @@ impl SegmentSpatialState {
         Self {
             drone_queues: DroneQueues::new(),
             pending_requests: BTreeMap::new(),
+            station_index: SegmentStationSpatialIndex::new(),
         }
     }
 
@@ -91,6 +101,21 @@ impl SegmentSpatialState {
 
     pub fn pending_requests_mut(&mut self) -> &mut BTreeMap<RequestId, PendingRequest> {
         &mut self.pending_requests
+    }
+
+    /// Read access to the per-station spatial column-mirror
+    /// (`coordinates` / `network_id`). **Public** so `factory-client`'s
+    /// station cache-sync (`SyncFromSegmentAndSpatial`) can join these
+    /// onto core's `StationInfo` fields cross-crate (Phase 7a-i).
+    pub fn station_index(&self) -> &SegmentStationSpatialIndex {
+        &self.station_index
+    }
+
+    /// Mutable access to the per-station spatial column-mirror — used by
+    /// [`crate::SpatialSim::commit_segment_batch_paired`] to mirror
+    /// station adds in lockstep with core's `SegmentStationArrays`.
+    pub(crate) fn station_index_mut(&mut self) -> &mut SegmentStationSpatialIndex {
+        &mut self.station_index
     }
 
     /// Generates a new unique request ID via monotonic counter.
@@ -199,8 +224,19 @@ pub fn apply_core_effect(
             }
             port.station_arrays
                 .remove_items(cp.port.station, cp.port.slot, qty);
-            let observable =
-                port.snapshot_supply_observable(cp.port.station, cp.port.slot, power_buffers);
+            // Phase 7a-i: `coordinates`/`network_id` relocated to the
+            // spatial-owned `station_index`; pass them into core's pure
+            // observable builder (the mixed `PortSupplyObservable` shape
+            // is preserved pending #106).
+            let coords = spatial.station_index.coordinates(cp.port.station);
+            let network_id = spatial.station_index.network_id(cp.port.station);
+            let observable = port.snapshot_supply_observable(
+                cp.port.station,
+                cp.port.slot,
+                power_buffers,
+                coords,
+                network_id,
+            );
             log.push(AppliedPortWithdraw {
                 port: cp,
                 item,
@@ -329,7 +365,9 @@ pub fn generate_demand_requests(
             continue;
         }
 
-        let network_id = port.station_arrays.network_id(station_id);
+        // Phase 7a-i: `network_id` relocated out of `SegmentStationArrays`
+        // to the spatial-owned `station_index` column-mirror.
+        let network_id = spatial.station_index.network_id(station_id);
         let max_drone_capacity = network_config_ids
             .get(network_id)
             .and_then(|&config_id| cost_registry.try_get(config_id))
@@ -368,8 +406,11 @@ fn process_station_demand_requests(
     power_buffers: &StationPowerBuffers,
     max_drone_capacity: u16,
 ) -> bool {
-    let network_id = port.station_arrays.network_id(station_id);
-    let demander_coords = port.station_arrays.coordinates(station_id);
+    // Phase 7a-i: `network_id` / `coordinates` relocated out of
+    // `SegmentStationArrays` to the spatial-owned `station_index`
+    // column-mirror; `power_consumer_id` stays core (substrate).
+    let network_id = spatial.station_index.network_id(station_id);
+    let demander_coords = spatial.station_index.coordinates(station_id);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
 
     // Drone availability for both modes. Counts (not flags) so the
@@ -539,8 +580,10 @@ fn broadcast_station_capacity(
         return;
     }
 
-    let coordinates = port.station_arrays.coordinates(station_id);
-    let network_id = port.station_arrays.network_id(station_id);
+    // Phase 7a-i: `coordinates` / `network_id` relocated out of
+    // `SegmentStationArrays` to the spatial-owned `station_index`.
+    let coordinates = spatial.station_index.coordinates(station_id);
+    let network_id = spatial.station_index.network_id(station_id);
 
     // Station-level info (shared across all slots)
     let available_local_drones = port.station_arrays.available_drones(station_id);
@@ -620,12 +663,14 @@ mod tests {
             config.energy_charge_rate,
             StationId::new(0),
         );
-        port.add_station(
-            segment_id(),
-            config,
+        // Phase 7a-i: core's `add_station` no longer takes coordinates /
+        // network_id; the spatial `station_index` mirrors them so the
+        // demand-gen reads (`network_id` / `coordinates`) resolve.
+        let station_id = port.add_station(segment_id(), config, consumer_id);
+        spatial.station_index.add(
+            station_id,
             GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
-            consumer_id,
         );
 
         power_buffers.add_energy(consumer_id, 10000);

@@ -90,8 +90,8 @@ fn station_coords_returns_construction_position() {
         GlobalPosition::at_origin(10, 20),
         Some(power_net),
     ));
-    let result = universe
-        .commit_segment_batch(segment_id, batch)
+    let result = spatial
+        .commit_segment_batch_paired(&mut universe, segment_id, batch)
         .unwrap()
         .unwrap();
 
@@ -103,6 +103,6 @@ fn station_coords_returns_construction_position() {
         .unwrap();
     let station_ref = StationRef::new(segment_id, station_local);
 
-    let coords = universe.station_coords(station_ref).unwrap();
+    let coords = spatial.station_coords(&universe, station_ref).unwrap();
     assert_eq!(coords, GlobalPosition::at_origin(10, 20));
 }

@@ -64,7 +64,7 @@ mod cascade_remap_drone_tests {
         let drone_net = spatial.add_drone_network();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
-        let seg_id = universe.add_segment(world, segment).unwrap();
+        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         let power_net = universe.network_for_node(power_node).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
@@ -79,7 +79,7 @@ mod cascade_remap_drone_tests {
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
             });
-            universe.commit_segment_batch(seg_id, batch)
+            spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
         .unwrap()
         .unwrap();
@@ -174,7 +174,7 @@ mod cascade_remap_drone_tests {
         let drone_net = spatial.add_drone_network();
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
-        let seg_id = universe.add_segment(world, segment).unwrap();
+        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
         let power_net = universe.network_for_node(power_node).unwrap();
         {
             let mut batch = SegmentMutationBatch::new();
@@ -189,7 +189,7 @@ mod cascade_remap_drone_tests {
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
             });
-            universe.commit_segment_batch(seg_id, batch)
+            spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
         .unwrap()
         .unwrap();
@@ -198,7 +198,7 @@ mod cascade_remap_drone_tests {
             let mut batch = SegmentMutationBatch::new();
             batch.remove_station(station_id);
             // Remove and re-add the station to bump the generation.
-            universe.commit_segment_batch(seg_id, batch)
+            spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
         .unwrap()
         .unwrap();
@@ -215,7 +215,7 @@ mod cascade_remap_drone_tests {
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
             });
-            universe.commit_segment_batch(seg_id, batch)
+            spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
         .unwrap()
         .unwrap();

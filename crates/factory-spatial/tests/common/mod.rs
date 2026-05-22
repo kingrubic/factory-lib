@@ -28,6 +28,7 @@ use factory_core::world::graph::{
 use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
+use factory_spatial::SpatialSim;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
@@ -83,8 +84,16 @@ pub const DRONE_HELPER_ENERGY_PER_TICK: u64 = 100;
 /// station's slot is pre-filled so drone flights can begin as soon as the
 /// demander exists. Intended for save/load round-trip tests that need
 /// in-flight drone state to survive snapshotting.
+///
+/// Phase 7a-i (closed-core boundary): the segment is attached through
+/// [`SpatialSim::add_segment`] and the station is added via
+/// [`SpatialSim::commit_segment_batch_paired`] — the helper returns the
+/// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_drone_supplier_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_node: PowerNodeRef,
     power_net: PowerNetworkRef,
@@ -93,7 +102,7 @@ pub fn build_drone_supplier_segment(
     coords: GlobalPosition,
     initial_items: u16,
     cfg: SlotLimitConfigId,
-) -> Segment {
+) -> SegmentId {
     let mut factory_arrays = FactoryArrays::new();
     let factory_0 = {
         let config = FactoryBuilder::source(item_type, 1, DRONE_HELPER_CYCLE_TICKS)
@@ -136,7 +145,7 @@ pub fn build_drone_supplier_segment(
         ),
     )];
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         segment_id,
         belts,
         factory_arrays,
@@ -146,46 +155,54 @@ pub fn build_drone_supplier_segment(
         edges,
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("supplier segment add should succeed");
+
     let supplier_config = StationConfig::new(
         vec![StationSlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_station(StationSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
     });
-    let registry = build_test_slot_limit_registry(cfg);
-    let result = mutation.commit(&registry).unwrap();
-    let supplier_local = result.station(pending).unwrap();
-
     if initial_items > 0 {
-        let mut mutation = segment.begin_mutation();
-        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
-        mutation
-            .commit(&registry)
-            .expect("station_slot_add_items should commit");
+        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
     }
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("supplier segment present")
+        .expect("supplier station add should commit");
 
-    segment
+    seg_id
 }
 
 /// Builds a segment containing a demander drone station (at `coords`) for
 /// `item_type`, with a backing storage to absorb deliveries. Pairs with
 /// [`build_drone_supplier_segment`].
+///
+/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// through [`SpatialSim::commit_segment_batch_paired`]; returns the
+/// assigned [`SegmentId`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_drone_demander_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     item_type: ItemType,
     coords: GlobalPosition,
     cfg: SlotLimitConfigId,
-) -> Segment {
-    let mut segment = Segment::with_id(
+) -> SegmentId {
+    let segment = Segment::with_id(
         segment_id,
         vec![],
         FactoryArrays::new(),
@@ -195,23 +212,29 @@ pub fn build_drone_demander_segment(
         vec![],
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("demander segment add should succeed");
+
     let demander_config = StationConfig::new(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
     .with_drones(2)
     .with_energy_buffer_capacity(1000);
-    let mut mutation = segment.begin_mutation();
-    mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
     });
-    let registry = build_test_slot_limit_registry(cfg);
-    mutation.commit(&registry).unwrap();
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("demander segment present")
+        .expect("demander station add should commit");
 
-    segment
+    seg_id
 }
 
 /// PUSH-enabled supplier segment (`push_enabled=true`, `with_drones(2)`):
@@ -222,8 +245,15 @@ pub fn build_drone_demander_segment(
 /// cascade converts an in-flight PUSH trip rather than killing it.
 ///
 /// Pairs with [`build_drone_zero_drone_demander_segment`].
+///
+/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// through [`SpatialSim::commit_segment_batch_paired`]; returns the
+/// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_drone_push_supplier_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_node: PowerNodeRef,
     power_net: PowerNetworkRef,
@@ -232,7 +262,7 @@ pub fn build_drone_push_supplier_segment(
     coords: GlobalPosition,
     initial_items: u16,
     cfg: SlotLimitConfigId,
-) -> Segment {
+) -> SegmentId {
     let mut factory_arrays = FactoryArrays::new();
     let factory_0 = {
         let config = FactoryBuilder::source(item_type, 1, DRONE_HELPER_CYCLE_TICKS)
@@ -275,7 +305,7 @@ pub fn build_drone_push_supplier_segment(
         ),
     )];
 
-    let mut segment = Segment::with_id(
+    let segment = Segment::with_id(
         segment_id,
         belts,
         factory_arrays,
@@ -285,6 +315,10 @@ pub fn build_drone_push_supplier_segment(
         edges,
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("push supplier segment add should succeed");
+
     // PUSH-enabled supplier: push_enabled=true so the supplier (= owner =
     // `src`) initiates the flight on its own drones.
     let supplier_config = StationConfig::new(
@@ -293,41 +327,45 @@ pub fn build_drone_push_supplier_segment(
     )
     .with_drones(2)
     .with_energy_buffer_capacity(10_000);
-    let mut mutation = segment.begin_mutation();
-    let pending = mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_station(StationSpec {
         config: supplier_config,
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
     });
-    let registry = build_test_slot_limit_registry(cfg);
-    let result = mutation.commit(&registry).unwrap();
-    let supplier_local = result.station(pending).unwrap();
-
     if initial_items > 0 {
-        let mut mutation = segment.begin_mutation();
-        mutation.station_slot_add_items(supplier_local, StationSlotId(0), initial_items);
-        mutation
-            .commit(&registry)
-            .expect("station_slot_add_items should commit");
+        batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
     }
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("push supplier segment present")
+        .expect("push supplier station add should commit");
 
-    segment
+    seg_id
 }
 
 /// Demander segment with **zero drones** so it cannot PULL — forces the
 /// paired [`build_drone_push_supplier_segment`] to be the dispatching
 /// owner (deterministic PUSH direction). Mirror of the demander in
 /// `tests/drone/world_removal_cascade.rs`.
+///
+/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// through [`SpatialSim::commit_segment_batch_paired`]; returns the
+/// assigned [`SegmentId`].
+#[allow(clippy::too_many_arguments)]
 pub fn build_drone_zero_drone_demander_segment(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
     segment_id: SegmentId,
     power_net: PowerNetworkRef,
     drone_network: DroneNetworkId,
     item_type: ItemType,
     coords: GlobalPosition,
     cfg: SlotLimitConfigId,
-) -> Segment {
-    let mut segment = Segment::with_id(
+) -> SegmentId {
+    let segment = Segment::with_id(
         segment_id,
         vec![],
         FactoryArrays::new(),
@@ -337,23 +375,29 @@ pub fn build_drone_zero_drone_demander_segment(
         vec![],
     );
 
+    let seg_id = spatial
+        .add_segment(core, world, segment)
+        .expect("zero-drone demander segment add should succeed");
+
     let demander_config = StationConfig::new(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
     .with_drones(0)
     .with_energy_buffer_capacity(10_000);
-    let mut mutation = segment.begin_mutation();
-    mutation.add_station(StationSpec {
+    let mut batch = SegmentMutationBatch::new();
+    batch.add_station(StationSpec {
         config: demander_config,
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
     });
-    let registry = build_test_slot_limit_registry(cfg);
-    mutation.commit(&registry).unwrap();
+    spatial
+        .commit_segment_batch_paired(core, seg_id, batch)
+        .expect("zero-drone demander segment present")
+        .expect("zero-drone demander station add should commit");
 
-    segment
+    seg_id
 }
 
 // =============================================================================
