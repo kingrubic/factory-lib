@@ -13,8 +13,7 @@ use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, ItemType, PowerConsumerId,
-    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TICK_NEVER, Ticks,
-    TransportMode,
+    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -715,17 +714,20 @@ pub trait StationSlotOps {
 ///
 /// The hand-rolled `add` and `remove_station` are the only sanctioned
 /// slot-lifecycle mutators and must honor the atomicity contract documented
-/// in `crates/factory-core/src/utils/soa_lifecycle.rs`. `WakeableArrays` is
-/// not impl'd here, so the semantic `wake_at_tick` field tracks scheduled
-/// station wakes independent of slot liveness.
+/// in `crates/factory-core/src/utils/soa_lifecycle.rs`.
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
-    /// Is this station awake (has pending work)?
-    is_awake: Vec<bool>,
-    /// Scheduled wake tick (if sleeping).
-    /// Uses `TICK_NEVER` to indicate no wake is scheduled.
-    wake_at_tick: Vec<Ticks>,
+    // Phase 7a-ii (closed-core boundary): the per-station `is_awake`
+    // and `wake_at_tick` SoA columns relocated to
+    // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
+    // scheduler reads/writes them; core's deterministic tick never
+    // does. Core sites that previously fired
+    // `SegmentStationArrays::wake` now record onto two transitional
+    // wake channels (`CommitResult.stations_woken` for commit-time
+    // mutation-apply helpers; `Segment.pending_station_wakes` for the
+    // per-tick `wake_station_slot_neighbors` + `wake_station` sites)
+    // that `SpatialSim` drains; both retired by #106.
     /// Number of local drones currently available at this station.
     available_local_drones: Vec<u16>,
     /// Number of local drones currently in flight from this station.
@@ -774,8 +776,6 @@ impl_tombstoned_arrays!(
     narrow,
     u16,
     columns = [
-        wake_at_tick,
-        is_awake,
         available_local_drones,
         in_flight_local_drones,
         available_global_drones,
@@ -828,8 +828,10 @@ impl SegmentStationArrays {
             let local = StationId::new(reuse_idx);
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
-            self.is_awake[idx] = true;
-            self.wake_at_tick[idx] = TICK_NEVER;
+            // Phase 7a-ii: `is_awake`/`wake_at_tick` reuse-branch
+            // overwrites moved to `SegmentStationSpatialIndex::add`
+            // (spatial-owned). `SpatialSim::commit_segment_batch_paired`
+            // calls them in lockstep with this `add`.
             self.available_local_drones[idx] = local_drones;
             self.in_flight_local_drones[idx] = 0;
             self.available_global_drones[idx] = global_drones;
@@ -841,13 +843,13 @@ impl SegmentStationArrays {
             self.dead_count -= 1;
             local
         } else {
-            let idx = self.is_awake.len();
+            let idx = self.generations.len();
             let local = StationId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(0);
-            self.is_awake.push(true); // Start awake
-            self.wake_at_tick.push(TICK_NEVER);
+            // Phase 7a-ii: `is_awake`/`wake_at_tick` tail-push moved
+            // to `SegmentStationSpatialIndex::add` (spatial-owned).
             self.available_local_drones.push(local_drones);
             self.in_flight_local_drones.push(0);
             self.available_global_drones.push(global_drones);
@@ -886,10 +888,13 @@ impl SegmentStationArrays {
             return false;
         }
         let idx = id.idx();
-        // Clear semantic wake state so a tombstoned slot can't be iterated
-        // as "awake" by awake_stations.
-        self.is_awake[idx] = false;
-        self.wake_at_tick[idx] = TICK_NEVER;
+        // Phase 7a-ii: `is_awake`/`wake_at_tick` clears moved with the
+        // columns to `factory_spatial::SegmentStationSpatialIndex`.
+        // The spatial index leaves removed slots' wake state stale
+        // (no-op removal); demand-gen's explicit `is_valid` skip
+        // prevents reads on tombstoned slots, and slot reuse via
+        // `free_list.pop_first()` overwrites all four spatial columns
+        // through the spatial-side `add` reuse branch.
         // Drop all heap owned by this slot: StationSlots' inner Vecs and
         // StationConfig.slots. `add` overwrites both on reuse.
         self.slot_states[idx] = StationSlots::default();
@@ -899,93 +904,9 @@ impl SegmentStationArrays {
         self.mark_removed(id);
         #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
-            t.mark_station_removed(self.is_awake.len(), id);
+            t.mark_station_removed(self.generations.len(), id);
         }
         true
-    }
-
-    /// Returns whether a station is awake.
-    #[inline]
-    pub fn is_awake(&self, id: StationId) -> bool {
-        self.is_awake.get(id.idx()).copied().unwrap_or(false)
-    }
-
-    /// Wakes a station and clears any pending timed wake (redundant once awake).
-    ///
-    /// `tracking` (if `Some`) gets the station's `station_dirty` bit
-    /// set unconditionally — the caller invoking wake signals that
-    /// observable state changed (e.g. items added, drone count
-    /// adjusted). Pass `None` for server-only builds, or for internal
-    /// idempotent re-wakes that genuinely have no observable effect
-    /// (e.g. drone-subsystem callbacks that segment-level orchestration
-    /// already covered).
-    #[inline]
-    pub fn wake(&mut self, id: StationId, tracking: Option<&mut crate::utils::CacheTracking>) {
-        let idx = id.idx();
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
-        if let Some(slot) = self.is_awake.get_mut(idx) {
-            *slot = true;
-        }
-        if let Some(slot) = self.wake_at_tick.get_mut(idx) {
-            *slot = TICK_NEVER;
-        }
-        #[cfg(feature = "client-cache-tracking")]
-        if let Some(t) = tracking {
-            t.mark_station_dirty(self.is_awake.len(), id);
-        }
-        // Write-only wake-trace (no-op without `wake-trace`). Recorded on
-        // every call — station wake is unconditional, so "did Delivery wake
-        // the demander" is exactly "was this called", which the parity gate
-        // must pin per disposition / event kind.
-        crate::utils::wake_trace::record_immediate(
-            crate::utils::wake_trace::WakeKind::Station,
-            idx as u32,
-        );
-    }
-
-    /// Puts a station to sleep.
-    #[inline]
-    pub fn sleep(&mut self, id: StationId) {
-        if let Some(slot) = self.is_awake.get_mut(id.idx()) {
-            *slot = false;
-        }
-    }
-
-    /// Returns the wake_at_tick for a station.
-    /// Returns `TICK_NEVER` if no wake is scheduled.
-    #[inline]
-    pub fn wake_at_tick(&self, id: StationId) -> Ticks {
-        self.wake_at_tick
-            .get(id.idx())
-            .copied()
-            .unwrap_or(TICK_NEVER)
-    }
-
-    /// Schedules a timed wake for a station.
-    ///
-    /// Uses min-wins semantics: keeps the earlier of the existing and new wake tick.
-    #[inline]
-    pub fn schedule_wake(&mut self, id: StationId, tick: Ticks) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
-            && tick < *slot
-        {
-            *slot = tick;
-            // Write-only wake-trace (no-op without `wake-trace`).
-            crate::utils::wake_trace::record(
-                crate::utils::wake_trace::WakeKind::StationScheduled,
-                id.idx() as u32,
-                tick,
-            );
-        }
-    }
-
-    /// Clears any pending timed wake for a station.
-    #[inline]
-    pub fn clear_scheduled_wake(&mut self, id: StationId) {
-        if let Some(slot) = self.wake_at_tick.get_mut(id.idx()) {
-            *slot = TICK_NEVER;
-        }
     }
 
     /// Returns true if any demand slot has available_to_receive >= min_batch_size.
@@ -1351,18 +1272,14 @@ impl SegmentStationArrays {
         }
     }
 
-    /// Returns an iterator over all awake station IDs.
-    ///
-    /// Skips tombstoned slots (bitmap-accelerated via `is_alive`) and filters
-    /// to `is_awake = true`. Tombstoned slots have `is_awake` cleared by
-    /// `remove_station`, but the bitmap check is the authoritative liveness
-    /// gate and matches the iteration pattern used by other tombstoned SoAs.
-    pub fn awake_stations(&self) -> impl Iterator<Item = StationId> + '_ {
-        self.is_alive
-            .iter_set_bits()
-            .filter(|&idx| self.is_awake[idx])
-            .map(|idx| StationId::new(idx as u16))
-    }
+    // Phase 7a-ii (closed-core boundary): `awake_stations()` deleted
+    // (zero production callers; only `spatial::segment_spatial_state::
+    // generate_demand_requests` iterated stations, and it iterates via
+    // `0..station_arrays().len()` with an explicit `is_valid` skip +
+    // `spatial.station_index.is_awake(id)` check — no dependency on a
+    // core-side `awake_stations()` accessor). The ex-method read
+    // `is_awake`, which relocated to
+    // `factory_spatial::SegmentStationSpatialIndex`.
 
     /// Returns demand slots that need items (have space and are in demand mode).
     /// Skips unconfigured slots.
@@ -1617,8 +1534,12 @@ impl SegmentStationArrays {
     /// Validates parallel array consistency and drone bookkeeping invariants.
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
-        let len = self.is_awake.len();
-        debug_assert_eq!(self.wake_at_tick.len(), len, "wake_at_tick length mismatch");
+        // Phase 7a-ii: `is_awake` / `wake_at_tick` length checks moved
+        // with the columns to
+        // `factory_spatial::SegmentStationSpatialIndex::len()` (which
+        // debug_asserts all four spatial columns' lengths). The canonical
+        // length here is `generations.len()` (matches `len()`).
+        let len = self.generations.len();
         debug_assert_eq!(
             self.available_local_drones.len(),
             len,
@@ -1891,19 +1812,10 @@ mod tests {
 
     // ---- add() initializes all fields correctly ----
 
-    #[test]
-    fn segment_station_add_initializes_wake_state() {
-        let mut arrays = SegmentStationArrays::new();
-        let id = arrays.add(
-            test_segment_id(),
-            simple_config(2, 5),
-            PowerConsumerId::new(7),
-        );
-
-        // Stations start awake with no scheduled wake.
-        assert!(arrays.is_awake(id));
-        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
-    }
+    // Phase 7a-ii: `segment_station_add_initializes_wake_state` moved
+    // (with the underlying columns) to
+    // `crates/factory-spatial/src/segment_station_spatial_index.rs`
+    // `add_initializes_wake_state_to_awake_and_never_scheduled`.
 
     #[test]
     fn segment_station_add_initializes_drones() {
@@ -1960,97 +1872,16 @@ mod tests {
         assert_eq!(arrays.len(), 2);
     }
 
-    // ---- wake() / sleep() toggle is_awake ----
-
-    #[test]
-    fn segment_station_wake_sleep_toggle() {
-        let mut arrays = SegmentStationArrays::new();
-        let id = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            PowerConsumerId::new(0),
-        );
-
-        // Starts awake.
-        assert!(arrays.is_awake(id));
-
-        // Sleep puts it to sleep.
-        arrays.sleep(id);
-        assert!(!arrays.is_awake(id));
-
-        // Wake brings it back.
-        arrays.wake(id, None);
-        assert!(arrays.is_awake(id));
-
-        // Double-sleep is idempotent.
-        arrays.sleep(id);
-        arrays.sleep(id);
-        assert!(!arrays.is_awake(id));
-
-        // Double-wake is idempotent.
-        arrays.wake(id, None);
-        arrays.wake(id, None);
-        assert!(arrays.is_awake(id));
-    }
-
-    #[test]
-    fn segment_station_awake_stations_iterator() {
-        let mut arrays = SegmentStationArrays::new();
-        let id0 = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            PowerConsumerId::new(0),
-        );
-        let id1 = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            PowerConsumerId::new(0),
-        );
-        let _id2 = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            PowerConsumerId::new(0),
-        );
-
-        // All start awake.
-        assert_eq!(arrays.awake_stations().count(), 3);
-
-        // Sleep station 1.
-        arrays.sleep(id1);
-        let awake: Vec<_> = arrays.awake_stations().collect();
-        assert_eq!(awake.len(), 2);
-        assert!(awake.contains(&id0));
-        assert!(!awake.contains(&id1));
-    }
-
-    // ---- schedule_wake() sets wake_at_tick ----
-
-    #[test]
-    fn segment_station_schedule_wake() {
-        let mut arrays = SegmentStationArrays::new();
-        let id = arrays.add(
-            test_segment_id(),
-            simple_config(1, 0),
-            PowerConsumerId::new(0),
-        );
-
-        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
-
-        arrays.schedule_wake(id, 100);
-        assert_eq!(arrays.wake_at_tick(id), 100);
-
-        // Min-wins: earlier tick replaces later tick.
-        arrays.schedule_wake(id, 42);
-        assert_eq!(arrays.wake_at_tick(id), 42);
-
-        // Min-wins: later tick does NOT replace earlier tick.
-        arrays.schedule_wake(id, 200);
-        assert_eq!(arrays.wake_at_tick(id), 42);
-
-        // Use clear_scheduled_wake() for explicit reset.
-        arrays.clear_scheduled_wake(id);
-        assert_eq!(arrays.wake_at_tick(id), TICK_NEVER);
-    }
+    // Phase 7a-ii: `segment_station_wake_sleep_toggle` and
+    // `segment_station_schedule_wake` moved (with the `wake`/`sleep`/
+    // `schedule_wake` methods) to
+    // `crates/factory-spatial/src/segment_station_spatial_index.rs`
+    // as `wake_sleep_toggle_is_idempotent` and
+    // `schedule_wake_uses_min_wins_semantics`. The
+    // `segment_station_awake_stations_iterator` test deleted (no
+    // replacement — `awake_stations()` had no production caller and
+    // was removed; spatial demand-gen iterates
+    // `0..station_arrays().len()` with an explicit `is_valid` skip).
 
     // ---- dispatch_drone_for_mode / return_drone_for_mode symmetry ----
 

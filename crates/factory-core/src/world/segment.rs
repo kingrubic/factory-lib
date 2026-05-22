@@ -208,6 +208,32 @@ pub struct Segment {
     /// Accumulated metrics for batch execution (reset manually or per-run).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) batch_metrics: BatchExecutionMetrics,
+    /// **Transitional, removed by #106.** Stations whose `is_awake`
+    /// core would have set (via the ex-`SegmentStationArrays::wake`)
+    /// during this tick — pushed by per-tick core paths after the
+    /// Phase 7a-ii relocation: `wake_station_slot_neighbors`'s
+    /// upstream branch and the `wake_station` pub method (the only
+    /// caller of which is `prepare_and_run_segment`, for
+    /// power-buffer-charged stations). `factory_spatial::SpatialSim::
+    /// post_core` drains this `Vec` per-segment via `std::mem::take`
+    /// before `generate_demand_requests` reads `is_awake`, and
+    /// applies `spatial.station_index.wake(sid)` for each entry.
+    ///
+    /// Empty at every tick boundary by construction (filled in
+    /// `run_closed_tick_core_wave`, drained in `post_core`, both
+    /// inside one `CompositionDriver::run`). `#[rkyv(with = Skip)]`
+    /// ⇒ excluded from snapshot / save / `state_hash`. The optional
+    /// sanity-check assert in `SpatialSim::pre_core_structural` (head
+    /// of every tick) enforces "empty at tick start" — catches an
+    /// undriven core tick or a missed drain.
+    ///
+    /// #106 makes `PortObservable` expose `became_non_*` +
+    /// `available_energy`, and spatial wakes its own stations from
+    /// observables; this `Vec` and its drain MUST be deleted in the
+    /// same commit. Any new drain point (or new pusher routing through
+    /// it) is a regression.
+    #[rkyv(with = rkyv::with::Skip)]
+    pub pending_station_wakes: Vec<StationId>,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -577,6 +603,10 @@ impl Segment {
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
+            // Phase 7a-ii: transitional core→spatial wake channel
+            // (empty at every tick boundary; drained in
+            // `SpatialSim::post_core`).
+            pending_station_wakes: Vec::new(),
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -1828,11 +1858,19 @@ impl Segment {
             }
         }
         if wake_upstream {
-            // Space opened in a demand slot → wake the station for demand re-evaluation.
-            // wake folds in the cache dirty mark.
-            self.port_state
-                .station_arrays_mut()
-                .wake(station_id, Some(&mut self.cache_tracking));
+            // Space opened in a demand slot → request a station wake
+            // for demand re-evaluation. Phase 7a-ii (closed-core
+            // boundary): `is_awake` moved to
+            // `factory_spatial::SegmentStationSpatialIndex`, so push
+            // the wake request onto the transitional per-segment
+            // channel (`SpatialSim::post_core` drains it before
+            // `generate_demand_requests` reads `is_awake`). The cache
+            // dirty mark is already covered by
+            // `execute_station_slot:1751` — the unconditional
+            // `self.mark_station_dirty(station_id)` there is the sole
+            // caller-side mark, and this fn is `pub(super)` with
+            // `execute_station_slot:1785` as its sole call site.
+            self.pending_station_wakes.push(station_id);
 
             if let Some(belts) = self.station_slot_input_belts.get(&key) {
                 let belt_sleep_arrays = &mut self.belt_sleep_arrays;
@@ -1845,14 +1883,18 @@ impl Segment {
         }
     }
 
-    /// Wakes a station (marks as awake for current tick).
-    ///
-    /// Note: Station arrays still use the is_awake model (not yet migrated to wake_at_tick).
-    /// wake folds in the cache dirty mark.
+    /// Requests a station wake for the current tick + marks the cache
+    /// dirty. Phase 7a-ii (closed-core boundary): `is_awake` lives on
+    /// `factory_spatial::SegmentStationSpatialIndex`, so the wake is
+    /// recorded on the per-segment
+    /// [`Segment::pending_station_wakes`] channel (drained by
+    /// `SpatialSim::post_core` before `generate_demand_requests` reads
+    /// `is_awake`). The cache dirty mark is unbundled from the
+    /// (ex-`SegmentStationArrays::wake`) `wake(.., Some(tracking))`
+    /// call and made explicit here.
     pub fn wake_station(&mut self, station_id: StationId) {
-        self.port_state
-            .station_arrays_mut()
-            .wake(station_id, Some(&mut self.cache_tracking));
+        self.mark_station_dirty(station_id);
+        self.pending_station_wakes.push(station_id);
     }
 
     /// Returns the `factory-core`-owned half of a station's observable

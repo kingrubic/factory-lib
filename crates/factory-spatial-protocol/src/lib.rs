@@ -124,7 +124,17 @@ pub struct SpatialTick {
 ///   `factory_core::world::SAVE_VERSION` 6→7;
 ///   `factory_protocol::PROTOCOL_VERSION` **unchanged** (`StationInfo`
 ///   keeps its wire shape, joined spatial-side).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 3;
+/// - `4`: factory-spatial Phase 7a-ii (closed-core boundary) — the
+///   per-station `is_awake` / `wake_at_tick` SoA columns relocated out
+///   of `SegmentStationArrays` into the same spatial-owned
+///   `SegmentStationSpatialIndex` (now 4 columns: 2 mirrored + 2
+///   spatial-owned-mutable). Two transitional core→spatial wake
+///   channels (commit-time `CommitResult.stations_woken`; tick-time
+///   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch)
+///   route the ex-core writes. `factory_core::world::SAVE_VERSION`
+///   7→8; `factory_protocol::PROTOCOL_VERSION` **unchanged**
+///   (`StationInfo` carries no wake state).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 4;
 
 #[cfg(test)]
 mod tests {

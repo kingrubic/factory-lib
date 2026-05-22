@@ -376,7 +376,25 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   shape (joined spatial-side). Simulation behavior is byte-identical
 ///   (wake_traj unchanged); the rkyv layout changes so `state_traj`
 ///   re-records.
-pub const SAVE_VERSION: u32 = 7;
+/// - `8`: factory-spatial Phase 7a-ii (closed-core boundary) — the
+///   per-station `is_awake` / `wake_at_tick` SoA columns relocated out
+///   of `SegmentStationArrays` to the spatial-owned
+///   `factory_spatial::SegmentStationSpatialIndex` (extending the
+///   7a-i index). Two transitional core→spatial write-channels
+///   (`CommitResult.stations_woken` for commit-time mutation-apply
+///   helpers; `Segment.pending_station_wakes` `#[rkyv(with = Skip)]`
+///   scratch for the per-tick `wake_station_slot_neighbors` +
+///   `wake_station` paths) thread the writes; `SpatialSim::commit_segment_
+///   batch_paired` + `SpatialSim::post_core` drain them. Both retired
+///   by #106. `UniverseSnapshot` segments lose two more SoA columns;
+///   the spatial save (`SpatialSnapshot`, `SPATIAL_PROTOCOL_VERSION`
+///   3→4) gains them. `factory-protocol`'s `PROTOCOL_VERSION` is
+///   **unchanged** — `StationInfo` carries no wake state. Wake_traj is
+///   byte-identical (`wake_trace::current_tick` is set once per tick
+///   and the per-tick bucket is sorted before hashing; the channel
+///   drains stay within one ambient tick); `state_traj` re-records at
+///   the SAVE bump.
+pub const SAVE_VERSION: u32 = 8;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

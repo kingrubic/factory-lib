@@ -31,6 +31,7 @@ use factory_core::drone::effect::{
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS};
+use factory_core::utils::TombstonedArrays;
 use factory_spatial_types::{CapacityUpdate, DemandRequest};
 
 // =============================================================================
@@ -257,7 +258,9 @@ pub fn apply_core_effect(
                     pending.reserved_quantity,
                 );
             }
-            port.station_arrays.wake(cp.port.station, None);
+            // Phase 7a-ii: `is_awake` relocated to the spatial-owned
+            // `station_index`.
+            spatial.station_index.wake(cp.port.station);
             true
         }
         CoreEffect::StationDrone {
@@ -279,7 +282,8 @@ pub fn apply_core_effect(
                 StationDroneDir::In => {
                     port.station_arrays
                         .return_drone_for_mode(owner.port.station, mode);
-                    port.station_arrays.wake(owner.port.station, None);
+                    // Phase 7a-ii: `is_awake` relocated to spatial index.
+                    spatial.station_index.wake(owner.port.station);
                 }
             }
             true
@@ -321,7 +325,16 @@ pub fn generate_demand_requests(
     // notification was dropped on the way back — both genuine
     // pipeline-message-loss bugs worth surfacing in debug builds.
     // Production cleanup still runs so the station can recover.
+    //
+    // Phase 7a-ii: pre-hoist disjoint `&mut` borrows of
+    // `port.station_arrays` and `spatial.station_index` so the
+    // `spatial.pending_requests.retain(...)` closure can mutate both
+    // without conflicting with the outer `&mut spatial.pending_requests`
+    // receiver borrow — Rust 2024 disjoint capture allows this because
+    // `pending_requests` and `station_index` are disjoint fields of
+    // `spatial`.
     let station_arrays = &mut port.station_arrays;
+    let station_index = &mut spatial.station_index;
     spatial.pending_requests.retain(|request_id, pr| {
         if current_tick.wrapping_sub(pr.submitted_at) > DEMAND_REQUEST_TIMEOUT {
             debug_assert!(
@@ -336,7 +349,8 @@ pub fn generate_demand_requests(
                 pr.slot_id,
                 pr.reserved_quantity,
             );
-            station_arrays.wake(pr.station_id, None);
+            // Phase 7a-ii: wake the demander on the spatial-owned index.
+            station_index.wake(pr.station_id);
             false
         } else {
             true
@@ -346,22 +360,34 @@ pub fn generate_demand_requests(
     for station_idx in 0..port.station_arrays.len() {
         let station_id = StationId::new(station_idx as u16);
 
-        // Process timed wakes
-        if port.station_arrays.wake_at_tick(station_id) <= current_tick {
-            port.station_arrays.wake(station_id, None);
+        // Phase 7a-ii: explicit liveness skip BEFORE reading
+        // `is_awake` / `wake_at_tick` — stale spatial wake state on a
+        // tombstoned slot is never read (lets
+        // `SegmentStationSpatialIndex` removal stay a no-op). Behavior-
+        // identical to the prior implicit skip (dead slot had
+        // `wake_at_tick == TICK_NEVER` so no timed wake; `is_awake ==
+        // false` so the loop body continued anyway).
+        if !port.station_arrays.is_valid(station_id) {
+            continue;
         }
 
-        if !port.station_arrays.is_awake(station_id) {
+        // Process timed wakes
+        if spatial.station_index.wake_at_tick(station_id) <= current_tick {
+            spatial.station_index.wake(station_id);
+        }
+
+        if !spatial.station_index.is_awake(station_id) {
             continue;
         }
 
         // No actionable demand → sleep (with timed retry for sub-threshold demand)
         if !port.station_arrays.has_actionable_demand(station_id) {
             if port.station_arrays.has_sub_threshold_demand(station_id) {
-                port.station_arrays
+                spatial
+                    .station_index
                     .schedule_wake(station_id, current_tick + SUB_THRESHOLD_DEMAND_RETRY_TICKS);
             }
-            port.station_arrays.sleep(station_id);
+            spatial.station_index.sleep(station_id);
             continue;
         }
 
@@ -384,11 +410,12 @@ pub fn generate_demand_requests(
         );
 
         // Always sleep after processing — wake on events or timed retry
-        port.station_arrays.sleep(station_id);
+        spatial.station_index.sleep(station_id);
 
         if !generated {
             // Had demand space but no supplier in cache → timed retry
-            port.station_arrays
+            spatial
+                .station_index
                 .schedule_wake(station_id, current_tick + CAPACITY_BROADCAST_INTERVAL + 1);
         }
     }

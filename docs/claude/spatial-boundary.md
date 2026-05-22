@@ -250,22 +250,47 @@ backstop the parity oracle is **not**.
 
 Phase 7 ([`closed-core-boundary.md`](closed-core-boundary.md))
 completes the cut behind the Step-5c-ii *"`pub` STAY-core seam"*
-(`crates/factory-core/src/drone/segment_state.rs:66`). **Phase 7a-i has
-landed** (GH #102): the per-station `network_ids` / `coordinates`
-columns relocated out of `SegmentStationArrays` into the spatial-owned
-`SegmentStationSpatialIndex` — a column-mirror inside
-`SegmentSpatialState`, seeded in lockstep by the new
-`SpatialSim::commit_segment_batch_paired` (the paired commit that
-bookends core's `commit_segment_batch`); a transitional
-`NetworkIdResolver` keeps `apply_removal`'s `(PortRemoved, network_id)`
-carrier whole pending #107. `SAVE_VERSION` 6→7,
-`SPATIAL_PROTOCOL_VERSION` 2→3, `PROTOCOL_VERSION` unchanged.
+(`crates/factory-core/src/drone/segment_state.rs:66`). **Phases 7a-i
+and 7a-ii have landed.**
+
+- **Phase 7a-i** (GH #102): the per-station `network_ids` /
+  `coordinates` columns relocated out of `SegmentStationArrays` into
+  the spatial-owned `SegmentStationSpatialIndex` — a column-mirror
+  inside `SegmentSpatialState`, seeded in lockstep by the new
+  `SpatialSim::commit_segment_batch_paired` (the paired commit that
+  bookends core's `commit_segment_batch`); a transitional
+  `NetworkIdResolver` keeps `apply_removal`'s `(PortRemoved,
+  network_id)` carrier whole pending #107. `SAVE_VERSION` 6→7,
+  `SPATIAL_PROTOCOL_VERSION` 2→3.
+- **Phase 7a-ii** (GH #103): the per-station `is_awake` /
+  `wake_at_tick` SoA columns relocated out of `SegmentStationArrays`
+  into the same `SegmentStationSpatialIndex` (now 4 columns: 2
+  mirrored + 2 spatial-owned-mutable). Unlike 7a-i these are
+  **mutable** — spatial demand-gen writes them every tick, and 5
+  core-site writers (3 commit-time mutation-apply helpers in
+  `mutation.rs` + 2 tick-time sites in `segment.rs`:
+  `wake_station_slot_neighbors` upstream + `wake_station`) reach the
+  spatial-owned state through two transitional write-channels:
+  `CommitResult.stations_woken` (commit) and a per-`Segment`
+  `pending_station_wakes: Vec<StationId>` `#[rkyv(with = Skip)]`
+  scratch (tick, drained in `SpatialSim::post_core`). Both retired by
+  #106. `mark_station_dirty` stays 100% core-side (called explicitly
+  at the unbundled sites). `generate_demand_requests` gains an
+  explicit `is_valid` skip so removal stays a no-op. `SAVE_VERSION`
+  7→8, `SPATIAL_PROTOCOL_VERSION` 3→4, `PROTOCOL_VERSION` unchanged.
+  Wake_traj BYTE-IDENTICAL (asserted not re-recorded; verified by
+  git-diff — zero `wake` line changes across all 5 parity goldens;
+  `disposition_apply_matrix.txt` entirely unchanged as the negative
+  control). The byte-identity rests on `wake_trace::current_tick`
+  being set once per production tick (`sim.rs:2359`) plus the
+  per-tick bucket being sorted before hashing — relocating a
+  `record_immediate` to a later point within the same tick / same
+  `commit_segment_batch_paired` keeps the bucket value identical.
 
 The remaining IOU: `SegmentStationArrays` still carries the per-station
-drone reservoir, station-level `is_awake`/`wake_at_tick`, and the
-`StationConfig` drone-count slice (GH #103/#104), plus the agent-vocab
-seam cleanup — `CoreEffect::StationDrone` → generic `PortEnergyWithdraw`,
-pure-core observable projection, carrier-clean `StructuralEvent` log
-(#105–#109). When the whole phase lands the diagram above moves to its
-substrate↔consumer form and this doc's `pub` station_arrays note is
-retired.
+drone reservoir, and the `StationConfig` drone-count slice (GH #104),
+plus the agent-vocab seam cleanup — `CoreEffect::StationDrone` →
+generic `PortEnergyWithdraw`, pure-core observable projection,
+carrier-clean `StructuralEvent` log (#105–#109). When the whole phase
+lands the diagram above moves to its substrate↔consumer form and this
+doc's `pub` station_arrays note is retired.

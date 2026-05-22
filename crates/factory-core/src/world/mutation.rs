@@ -1538,6 +1538,28 @@ pub struct CommitResult {
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
     pub removed_stations: Vec<StationId>,
+    /// **Transitional, removed by #106.** Stations whose `is_awake`
+    /// core would have set (via the ex-`SegmentStationArrays::wake`)
+    /// during this commit — populated by the per-op apply helpers
+    /// `apply_station_slot_add_items`, `apply_station_slot_remove_items`,
+    /// `apply_station_drone_count_op`. The Phase 7a-ii closed-core-
+    /// boundary cut moved `is_awake` to
+    /// `factory_spatial::SegmentStationSpatialIndex`, so core can no
+    /// longer write the wake state itself; instead it records the
+    /// woken station id here and `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// drains this vec after its add-mirror loop and applies
+    /// `spatial.station_index.wake(sid)` (slot exists because adds
+    /// mirror first). Bare `Universe::commit_segment_batch` /
+    /// `SegmentMutation::commit_default` (test-only, spatial-less)
+    /// callers receive the field and ignore it harmlessly — no
+    /// `is_awake` to lose.
+    ///
+    /// #106 makes `PortObservable` expose `became_non_*` +
+    /// `available_energy`, and spatial wakes its own stations from
+    /// observables; this vec and its drain MUST be deleted in the
+    /// same commit as that change. Any new caller / any new tunnel of
+    /// `stations_woken` through additional APIs is a regression.
+    pub stations_woken: Vec<StationId>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
     /// tombstoned by this mutation, each paired with the station's
     /// pre-tombstone drone-network id. The caller
@@ -3143,7 +3165,7 @@ impl SegmentMutationBatch {
             if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
-            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change) {
+            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change, &mut result) {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -6435,7 +6457,14 @@ fn apply_station_slot_add_items(
         return;
     };
     arrays.add_items(station_id, slot, quantity);
-    arrays.wake(station_id, Some(&mut segment.cache_tracking));
+    // Phase 7a-ii (closed-core boundary): `is_awake` relocated to
+    // `factory_spatial::SegmentStationSpatialIndex`; record the wake
+    // request on `CommitResult.stations_woken` (drained by
+    // `SpatialSim::commit_segment_batch_paired`) and mark the cache
+    // dirty explicitly (replaces the ex-`wake(.., Some(cache_tracking))`
+    // bundle).
+    segment.mark_station_dirty(station_id);
+    result.stations_woken.push(station_id);
     // Saturating mirrors `StationSlots::add_items` and the overlay
     // predictor; defense-in-depth against u16 overflow on wire input.
     result.op_results[op_index] = Some(OpResult::StationSlotAddItems(
@@ -6467,7 +6496,11 @@ fn apply_station_slot_remove_items(
     };
     let removed = quantity.min(count);
     arrays.remove_items(station_id, slot, removed);
-    arrays.wake(station_id, Some(&mut segment.cache_tracking));
+    // Phase 7a-ii (closed-core boundary): see comment in
+    // `apply_station_slot_add_items` — record wake on `result.stations_woken`
+    // and mark cache dirty explicitly.
+    segment.mark_station_dirty(station_id);
+    result.stations_woken.push(station_id);
     result.op_results[op_index] = Some(OpResult::StationSlotRemoveItems(removed));
 }
 
@@ -6522,6 +6555,7 @@ fn apply_station_drone_count_op(
     sid: StationId,
     mode: TransportMode,
     change: DroneCountChange,
+    result: &mut CommitResult,
 ) -> Result<(), MutationError> {
     let arrays = segment.port_state.station_arrays_mut();
     let available = arrays.available_drones_for_mode(sid, mode);
@@ -6548,7 +6582,11 @@ fn apply_station_drone_count_op(
             source: e,
         }
     })?;
-    arrays.wake(sid, Some(&mut segment.cache_tracking));
+    // Phase 7a-ii (closed-core boundary): see comment in
+    // `apply_station_slot_add_items` — record wake on
+    // `result.stations_woken` and mark cache dirty explicitly.
+    segment.mark_station_dirty(sid);
+    result.stations_woken.push(sid);
     Ok(())
 }
 

@@ -269,19 +269,30 @@ new — they preserve the existing per-segment-pinned-thread model:
 
 ## 7. Current vs target (the gap)
 
-Phase 7a-i (#102) has landed: per-station `network_ids` / `coordinates`
-relocated out of `SegmentStationArrays` to the spatial-owned
-`factory_spatial::SegmentStationSpatialIndex` (a column-mirror inside
-`SegmentSpatialState`, seeded by `SpatialSim::commit_segment_batch_paired`).
-The residual entanglement is now:
+Phases 7a-i (#102) and 7a-ii (#103) have landed: per-station
+`network_ids` / `coordinates` (7a-i) AND `is_awake` / `wake_at_tick`
+(7a-ii) relocated out of `SegmentStationArrays` to the spatial-owned
+`factory_spatial::SegmentStationSpatialIndex` (now a 4-column
+per-station index inside `SegmentSpatialState`, seeded for
+coords/network_id by `SpatialSim::commit_segment_batch_paired` and
+written for wake state by demand-gen + two transitional core→spatial
+wake channels — `CommitResult.stations_woken` and
+`Segment.pending_station_wakes` — both retired by #106). The residual
+entanglement is now:
 
 - `CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
   seam.
 - `SegmentStationArrays` (`factory-core/src/drone/station.rs`)
-  still carries the reservoir and `is_awake`/`wake_at_tick` — both
-  fail the litmus by part 1, both extract under part 2 (#103/#104).
-  `network_ids` / `coordinates` are **done** (#102).
+  still carries the drone reservoir (`available_*` / `in_flight_*`)
+  — fails the litmus by part 1, extracts under part 2 (#104).
+  `network_ids` / `coordinates` / `is_awake` / `wake_at_tick` are
+  **done** (#102 / #103).
+- The transitional `CommitResult.stations_woken` field +
+  `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
+  (added in 7a-ii to bridge core→spatial wake state) — retired by
+  #106 (pure-core `PortObservable` `became_non_*` + `available_energy`
+  projection lets spatial wake its own stations from observables).
 - `StationConfig` mixes substrate fields (slots, energy buffer,
   charge rate) with consumer fields (drone counts).
 - `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and

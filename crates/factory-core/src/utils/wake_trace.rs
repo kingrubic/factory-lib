@@ -29,9 +29,15 @@ pub enum WakeKind {
     Router = 1,
     /// `BeltSleepArrays::wake` (belts, incl. station-slot belt neighbours).
     Belt = 2,
-    /// `SegmentStationArrays::wake` — immediate station wake (no target tick).
+    /// `factory_spatial::SegmentStationSpatialIndex::wake` — immediate
+    /// station wake (no target tick). Pre-Phase 7a-ii: was
+    /// `SegmentStationArrays::wake` in `factory-core`; the wake state
+    /// moved with the columns to the spatial-owned index but the
+    /// discriminant stays `3` (golden-pinned, NEVER renumber).
     Station = 3,
-    /// `SegmentStationArrays::schedule_wake` — timed station wake.
+    /// `factory_spatial::SegmentStationSpatialIndex::schedule_wake` —
+    /// timed station wake (pre-Phase 7a-ii: `SegmentStationArrays::schedule_wake`;
+    /// discriminant `4` is golden-pinned).
     StationScheduled = 4,
 }
 

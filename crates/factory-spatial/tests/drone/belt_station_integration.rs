@@ -88,35 +88,35 @@ fn station_slot_items(
         .unwrap_or(0)
 }
 
-/// Helper to check if a station is awake.
+/// Helper to check if a station is awake. Phase 7a-ii: reads from the
+/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
 fn station_is_awake(
-    universe: &Universe,
+    spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
     station_idx: u16,
 ) -> bool {
-    universe
-        .segment(segment_id)
+    spatial
+        .segment_spatial(segment_id)
         .unwrap()
         .lock()
         .unwrap()
-        .port_state()
-        .station_arrays()
+        .station_index()
         .is_awake(StationId::new(station_idx))
 }
 
-/// Helper to read station wake_at_tick.
+/// Helper to read station wake_at_tick. Phase 7a-ii: reads from the
+/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
 fn station_wake_at_tick(
-    universe: &Universe,
+    spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
     station_idx: u16,
 ) -> u32 {
-    universe
-        .segment(segment_id)
+    spatial
+        .segment_spatial(segment_id)
         .unwrap()
         .lock()
         .unwrap()
-        .port_state()
-        .station_arrays()
+        .station_index()
         .wake_at_tick(StationId::new(station_idx))
 }
 
@@ -406,7 +406,7 @@ fn station_sleeps_when_demand_satisfied_wakes_on_belt_drain() {
 
     // Station should be asleep — demand is fully satisfied (no space_needed)
     assert!(
-        !station_is_awake(&universe, segment_id, local_id.0),
+        !station_is_awake(&spatial, segment_id, local_id.0),
         "Station should be asleep when demand slot is full"
     );
 
@@ -460,11 +460,11 @@ fn station_timed_wake_retries_demand() {
 
     // Station should be asleep with a scheduled wake
     assert!(
-        !station_is_awake(&universe, segment_id, 0),
+        !station_is_awake(&spatial, segment_id, 0),
         "Station should be asleep after finding no supplier"
     );
 
-    let wake_tick = station_wake_at_tick(&universe, segment_id, 0);
+    let wake_tick = station_wake_at_tick(&spatial, segment_id, 0);
     assert_ne!(
         wake_tick, TICK_NEVER,
         "Station should have a timed wake scheduled"
@@ -486,7 +486,7 @@ fn station_timed_wake_retries_demand() {
     // After the timed wake fires, the station wakes, finds no supplier, and sleeps again.
     // But it should have processed at least once. Verify the wake_at_tick has been updated
     // (new timed retry scheduled, not the old one).
-    let new_wake_tick = station_wake_at_tick(&universe, segment_id, 0);
+    let new_wake_tick = station_wake_at_tick(&spatial, segment_id, 0);
     assert!(
         new_wake_tick > wake_tick || new_wake_tick == TICK_NEVER,
         "Station should have re-evaluated and scheduled a new wake (old={wake_tick}, new={new_wake_tick})"

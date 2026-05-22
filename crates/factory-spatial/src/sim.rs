@@ -906,9 +906,23 @@ impl SpatialSim {
                         pending.slot_id,
                         pending.reserved_quantity,
                     );
-                seg.port_state
-                    .station_arrays_mut()
-                    .wake(pending.station_id, None);
+                // Phase 7a-ii (closed-core boundary): `is_awake`
+                // relocated to the spatial-owned `station_index`. The
+                // earlier spatial guard above (line ~893-900) was
+                // dropped at the end of its `let` binding (the
+                // `pending_requests_mut().remove(...)` returns the
+                // entry by value), so re-lock `segment_spatial` here
+                // for the spatial wake. Locks acquired sequentially:
+                // segment is already held, spatial is re-acquired and
+                // released within this block — no nested-spatial
+                // contention.
+                self.segment_spatial
+                    .get(&op.demander_segment)
+                    .expect("segment_spatial entry missing for demander")
+                    .lock()
+                    .expect("spatial lock poisoned")
+                    .station_index_mut()
+                    .wake(pending.station_id);
             }
         }
 
@@ -2022,6 +2036,20 @@ impl SpatialSim {
                         s.station_index_mut().add(*sid, coords, network_id);
                     }
                 }
+                // Phase 7a-ii channel A drain: apply commit-time station
+                // wakes onto the spatial-owned `is_awake` after the
+                // add-mirror (so any same-batch Pending station's slot
+                // exists before its wake fires). The wake's
+                // `wake_trace::record_immediate(WakeKind::Station, idx)`
+                // emits in the same ambient `wake_trace::current_tick`
+                // the ex-`SegmentStationArrays::wake` would have used
+                // (no `set_current_tick` happens between core's commit
+                // and this synchronous drain) ⇒ same bucket, same
+                // sorted multiset ⇒ wake_traj byte-identical.
+                // Transitional, retired by #106.
+                for &sid in &commit.stations_woken {
+                    s.station_index_mut().wake(sid);
+                }
                 #[cfg(feature = "sanity-check")]
                 debug_assert_eq!(
                     s.station_index().len(),
@@ -2348,6 +2376,24 @@ impl crate::composition::Addon for SpatialSim {
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
 
+        // Phase 7a-ii sanity-check: `Segment.pending_station_wakes` is
+        // the transitional core→spatial wake channel filled during
+        // `run_closed_tick_core_wave` and drained in `post_core`. It
+        // is empty at every tick boundary by construction. A non-empty
+        // entry here means either the previous tick's `post_core` did
+        // not run (broken driver) or a new push site bypassed the
+        // contract — both regressions.
+        #[cfg(feature = "sanity-check")]
+        for (seg_id, seg_arc) in core.all_segments_with_ids() {
+            let seg = seg_arc.lock().expect("segment lock poisoned");
+            debug_assert!(
+                seg.pending_station_wakes.is_empty(),
+                "Segment.pending_station_wakes non-empty at tick start for segment {seg_id:?} \
+                 (len={}) — last tick's post_core didn't drain it, OR a new pusher leaked",
+                seg.pending_station_wakes.len(),
+            );
+        }
+
         // Stamp the ambient tick for the write-only wake-trace recorder
         // (no-op without `wake-trace`). Every wake fired during this tick —
         // immediate station wakes included (they take no tick argument) — is
@@ -2530,6 +2576,24 @@ impl crate::composition::Addon for SpatialSim {
                 .expect("segment_spatial entry missing")
                 .lock()
                 .expect("spatial lock poisoned");
+            // Phase 7a-ii channel B drain: apply core's tick-time
+            // station-wake requests (pushed by `wake_station_slot_
+            // neighbors` upstream + `wake_station` during
+            // `run_closed_tick_core_wave`) onto the spatial-owned
+            // `is_awake` BEFORE `generate_demand_requests` reads it.
+            // `mem::take` releases the `&mut segment` field borrow so
+            // the subsequent `segment.port_power_parts_mut()` can
+            // acquire its multi-field borrow. The wake's
+            // `wake_trace::record_immediate(WakeKind::Station, idx)`
+            // emits in the same ambient `wake_trace::current_tick` the
+            // ex-core-side `wake()` would have used (set once in
+            // `pre_core_structural`; not advanced by `advance_tick`) ⇒
+            // same bucket, same sorted multiset ⇒ wake_traj
+            // byte-identical. Transitional, retired by #106.
+            let pending_wakes = std::mem::take(&mut segment.pending_station_wakes);
+            for sid in pending_wakes {
+                spatial.station_index_mut().wake(sid);
+            }
             let (port, power, id, ctick) = segment.port_power_parts_mut();
             crate::segment_spatial_state::generate_demand_requests(
                 port,

@@ -124,35 +124,35 @@ fn pending_request_count(spatial: &SpatialSim, segment_id: factory_types::Segmen
         .len()
 }
 
-/// Helper to check if a station is awake.
+/// Helper to check if a station is awake. Phase 7a-ii: reads from the
+/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
 fn station_is_awake(
-    universe: &Universe,
+    spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
     station_idx: u16,
 ) -> bool {
-    universe
-        .segment(segment_id)
+    spatial
+        .segment_spatial(segment_id)
         .unwrap()
         .lock()
         .unwrap()
-        .port_state()
-        .station_arrays()
+        .station_index()
         .is_awake(StationId::new(station_idx))
 }
 
-/// Helper to read station wake_at_tick.
+/// Helper to read station wake_at_tick. Phase 7a-ii: reads from the
+/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
 fn station_wake_at_tick(
-    universe: &Universe,
+    spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
     station_idx: u16,
 ) -> u32 {
-    universe
-        .segment(segment_id)
+    spatial
+        .segment_spatial(segment_id)
         .unwrap()
         .lock()
         .unwrap()
-        .port_state()
-        .station_arrays()
+        .station_index()
         .wake_at_tick(StationId::new(station_idx))
 }
 
@@ -368,7 +368,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
 
     // Station should be asleep: slot is full, no space
     assert!(
-        !station_is_awake(&universe, segment_id, local_id.0),
+        !station_is_awake(&spatial, segment_id, local_id.0),
         "Station should be asleep when demand slot is full"
     );
 
@@ -387,7 +387,7 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
     for _ in 0..100 {
         spatial.tick(&mut universe);
 
-        let wake_tick = station_wake_at_tick(&universe, segment_id, local_id.0);
+        let wake_tick = station_wake_at_tick(&spatial, segment_id, local_id.0);
         if wake_tick != TICK_NEVER {
             saw_timed_wake = true;
         }
@@ -889,7 +889,7 @@ fn full_to_not_full_resumes_demand() {
         spatial.tick(&mut universe);
     }
     assert!(
-        !station_is_awake(&universe, seg_b_id, demand_local_id.0),
+        !station_is_awake(&spatial, seg_b_id, demand_local_id.0),
         "Station should be asleep when demand slot is full"
     );
 
@@ -1045,8 +1045,8 @@ fn high_throughput_sustained_flow() {
     // with no scheduled wake if there are items available to request
     let demand_reserved = station_slot_reserved_incoming(&universe, seg_c_id, 0, 0);
     let demand_space = 50u16.saturating_sub(demand_items + demand_reserved);
-    let wake_tick = station_wake_at_tick(&universe, seg_c_id, 0);
-    let is_awake = station_is_awake(&universe, seg_c_id, 0);
+    let wake_tick = station_wake_at_tick(&spatial, seg_c_id, 0);
+    let is_awake = station_is_awake(&spatial, seg_c_id, 0);
 
     if demand_space > 0 {
         // If there's space, station should either be awake or have a scheduled wake
