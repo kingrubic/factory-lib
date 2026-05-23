@@ -444,7 +444,23 @@ pub struct UnsubscribeWorld {
 ///   changes ⇒ `PROTOCOL_VERSION` bumps. `factory_core::world::SAVE_VERSION`
 ///   8→9; `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 4→5
 ///   (the relocated columns ride the spatial snapshot).
-pub const PROTOCOL_VERSION: u32 = 27;
+/// - `28`: factory-spatial Phase 7b (closed-core boundary, #105) —
+///   substrate seam agent-vocab cleanup. `CoreEffect::StationDrone` (with
+///   `StationDroneDir`, mode, energy) deleted from
+///   `factory-core/src/drone/effect.rs`; replaced by the substrate-only
+///   `CoreEffect::PortEnergyWithdraw { node, qty }` (energy half) plus
+///   spatial-side `SchedulerEventKind::{Dispatch | Return}` on
+///   `factory-spatial`'s new `SegmentSpatialState.scheduler_apply_queue`
+///   (reservoir + wake half). `EffectKind` renames + reduces:
+///   `Dispatch → EnergyWithdraw`, `Pickup → Withdraw`, `Delivery →
+///   Deposit`, `Return` dropped. The wire bump tracks the changed
+///   `EnqueuedEffect` rkyv shape, which rides
+///   `WorldSnapshotBundle.segments` via `Segment.port_state.effect_apply_queue`.
+///   `factory_core::world::SAVE_VERSION` 9→10;
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 5→6
+///   (`SegmentSpatialState.scheduler_apply_queue` rides
+///   `SpatialSnapshot.segment_spatial`).
+pub const PROTOCOL_VERSION: u32 = 28;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

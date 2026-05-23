@@ -314,19 +314,43 @@ foundation" set is complete.**
   (`SegmentOp::AddStation` carries the widened `StationSpec`).
   Wake_traj BYTE-IDENTICAL.
 
-The remaining IOU: the agent-vocab seam cleanup —
-`CoreEffect::StationDrone` → generic `PortEnergyWithdraw`, pure-core
-observable projection, carrier-clean `StructuralEvent` log,
-SetStationDroneCount wire-op relocation (#105–#109). When the whole
-phase lands the diagram above moves to its substrate↔consumer form
-and this doc's `pub` station_arrays note is retired.
+- **Phase 7b** (GH #105 — Commit B): substrate seam agent-vocab
+  cleanup. `CoreEffect::StationDrone` (with `StationDroneDir`, `mode:
+  TransportMode`, `energy: CompactEnergy`) deleted; replaced by the
+  substrate-only `CoreEffect::PortEnergyWithdraw { node, qty }` (the
+  energy debit half) plus spatial-side
+  `factory_spatial::segment_spatial_state::SchedulerApplyEvent` on a
+  new `SegmentSpatialState.scheduler_apply_queue: BTreeMap<Ticks,
+  Vec<SchedulerApplyEvent>>` field (the agent-side reservoir
+  bookkeeping + return-tick wake — kinds `Dispatch { owner, mode }` /
+  `Return { owner, mode }`). `EffectKind` substrate kind tag
+  renamed + reduced to `{EnergyWithdraw, Withdraw, Deposit}` (was
+  `{Dispatch, Pickup, Delivery, Return}`). Cancel-lane uses a
+  parallel `SchedulerEventKindTag`-keyed spatial sweep alongside the
+  substrate `EffectKind`-keyed `sweep_effects`. Pre-phase drain
+  drains both queues at the same tick (substrate first). wake_traj
+  BYTE-IDENTICAL — return-wake fires from the spatial drain at the
+  same ambient `wake_trace::current_tick` bucket the deleted
+  `StationDrone In` arm used (the
+  `pre_core_structural`-set / `advance_tick`-bumped tick is
+  unchanged across `core_effect_phase`); state_traj re-records once
+  at the bump. `SAVE_VERSION` 9→10, `SPATIAL_PROTOCOL_VERSION` 5→6,
+  `PROTOCOL_VERSION` 27→28 (the changed `EnqueuedEffect` shape rides
+  `WorldSnapshotBundle.segments`).
+
+The remaining IOU: pure-core observable projection (#106),
+carrier-clean `StructuralEvent` log (#107), SetStationDroneCount
+wire-op relocation (#108), client replication path (#109). When the
+whole phase lands the diagram above moves to its substrate↔consumer
+form and this doc's `pub` station_arrays note is retired.
 
 Wake_traj byte-identity rests on `wake_trace::current_tick` being
 set once per production tick (`sim.rs`'s `pre_core_structural` hook)
 plus the per-tick bucket being sorted before hashing — relocating a
 `record_immediate` to a later point within the same tick / same
-`commit_segment_batch_paired` keeps the bucket value identical. Both
-7a-ii (wake state) and 7a-iii (drone-count) commits asserted
-wake_traj NOT re-recorded; verified by git-diff — zero `wake` line
-changes across all 5 parity goldens; `disposition_apply_matrix.txt`
-entirely unchanged as the negative control.
+`commit_segment_batch_paired` keeps the bucket value identical. Phase
+7a-ii (wake state), 7a-iii (drone-count), and 7b (substrate seam
+agent-vocab) all asserted wake_traj NOT re-recorded; verified by
+git-diff — zero `wake` line changes across all 5 parity goldens;
+`disposition_apply_matrix.txt` entirely unchanged as the negative
+control.

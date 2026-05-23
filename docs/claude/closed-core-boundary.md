@@ -92,14 +92,26 @@ PortEnergyWithdraw { node, qty }              — debit a node's power buffer.  
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 ```
 
-Compared to today's `crates/factory-core/src/drone/effect.rs`:
+`crates/factory-core/src/drone/effect.rs` (as of Phase 7b / #105):
 `CoreEffect::StationDrone` (with `StationDroneDir` and `mode:
-TransportMode`) is **deleted**. The Out-side energy debit becomes the
+TransportMode`) is **deleted**. The Out-side energy debit became the
 generic `PortEnergyWithdraw`; the Out-side reservoir decrement and
 the In-side reservoir increment + scheduler wake are spatial-internal
-(no core effect — a bare drone return moves nothing in the graph;
-`core_effect_for_return` in `crates/factory-spatial/src/sim.rs`
-already carries `energy: 0`).
+events on
+[`factory_spatial::SegmentSpatialState`](../../crates/factory-spatial/src/segment_spatial_state.rs)'s
+new `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>`
+field (kinds: `Dispatch { owner, mode }` / `Return { owner, mode }`).
+A bare drone return moves nothing in the substrate (no items, no
+energy — `energy: 0` on the deleted `core_effect_for_return`), so its
+spatial-only event composition is value-preserving by construction.
+
+The substrate kind tag `EffectKind` similarly shrinks to substrate
+vocabulary: `{EnergyWithdraw, Withdraw, Deposit}` (one per cancellable
+substrate-effect variant). `PortReserve` is applied in-place by
+demand-gen and never enqueued onto `effect_apply_queue`, so it has no
+kind discriminant. Agent-side cancel-lane sweeps go through a parallel
+spatial-side `SchedulerEventKindTag` (`{Dispatch, Return}`) on the
+consumer's queue.
 
 ### 2.2 Core → outside (observability projection)
 
@@ -149,10 +161,16 @@ intrinsic to a real graph mutation: `PortDeposit` wakes (items
 arrived); item-buffer charging wakes via the power tick;
 `PortWithdraw` does not wake (belt re-flow is core's internal
 `became_non_full` flag, not a seam concern); `PortReserve` does
-not wake (a reservation is a promise). The sole present
-counterexample is the drone-return wake — and that wake leaves
-with the reservoir to the spatial scheduler. After the cut, every
-remaining core wake follows a substrate mutation.
+not wake (a reservation is a promise); `PortEnergyWithdraw` does
+not wake (an energy debit is not a graph mutation per se — the
+substrate clamp / brownout updates a buffer level but doesn't
+schedule any logistics work). Phase 7b (#105) confirmed this end
+state: the drone-return wake left with the reservoir to the
+spatial scheduler (it fires from
+`factory_spatial::segment_spatial_state::apply_scheduler_event`'s
+`SchedulerEventKind::Return` arm — agent-domain, not substrate).
+After the cut, every remaining core wake follows a substrate
+mutation.
 
 ## 3. State partition
 
@@ -334,9 +352,12 @@ then re-sorts to preserve the merged ordering.
 
 The residual entanglement is now:
 
-- `CoreEffect::StationDrone` + `StationDroneDir` in
+- ~~`CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
-  seam. Deleted by #105.
+  seam.~~ **Closed by #105** (Phase 7b — substrate variant deleted;
+  energy debit became the generic `CoreEffect::PortEnergyWithdraw`;
+  reservoir + return-wake became spatial-side `SchedulerApplyEvent`
+  on `factory_spatial::SegmentSpatialState.scheduler_apply_queue`).
 - The transitional `CommitResult.stations_woken` field +
   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
   (7a-ii) — retired by #106 (pure-core `PortObservable`

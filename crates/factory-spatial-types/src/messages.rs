@@ -250,8 +250,10 @@ pub struct DemandRequest {
 ///
 /// **Inert post-Phase-1.6.** The reservation-based scheduler (`fulfill_demand`)
 /// pre-decrements supplier drones+energy in the `SupplierCache` and tracks
-/// PULL-side demander drones in a per-pass map, so the `StationDrone{Out}`
-/// (ex `Dispatch`) effect is infallible. No callsite emits
+/// PULL-side demander drones in a per-pass map, so the dispatch-tick
+/// substrate `PortEnergyWithdraw` + spatial `SchedulerEventKind::Dispatch`
+/// pair (post-Phase-7b — was the single `CoreEffect::StationDrone Out`
+/// pre-#105) is infallible. No callsite emits
 /// `DispatchFailure` today; the type and the
 /// `DroneNetwork::handle_dispatch_failures` path are kept to preserve the IPC
 /// channel shape and ease re-introduction if a runtime recovery loop is ever

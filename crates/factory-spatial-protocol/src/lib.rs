@@ -155,7 +155,25 @@ pub struct SpatialTick {
 ///   `factory_core::world::SAVE_VERSION` 8→9;
 ///   `factory_protocol::PROTOCOL_VERSION` 26→27
 ///   (`SegmentOp::AddStation` carries the widened `StationSpec`).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 5;
+/// - `6`: factory-spatial Phase 7b (closed-core boundary, #105) — the
+///   substrate seam agent-vocab cleanup. The deleted
+///   `CoreEffect::StationDrone` (substrate) split into two halves: the
+///   energy debit stays substrate as `CoreEffect::PortEnergyWithdraw`
+///   (the `SAVE_VERSION 9 → 10` half of the bump); the agent-side
+///   reservoir mutation + return-tick wake migrate to a new
+///   per-segment spatial queue
+///   `SegmentSpatialState.scheduler_apply_queue: BTreeMap<Ticks,
+///   Vec<SchedulerApplyEvent>>` (the SPATIAL_PROTOCOL bump tracked
+///   here). Events carry `SchedulerEventKind::{Dispatch{owner,mode} |
+///   Return{owner,mode}}` and are drained at the same tick as the
+///   substrate effects in `SpatialSim::core_effect_phase`'s pre-phase
+///   loop. Cancel-lane uses a parallel `SchedulerEventKindTag`-keyed
+///   sweep alongside the substrate `EffectKind`-keyed
+///   `sweep_effects`. `factory_core::world::SAVE_VERSION` 9→10;
+///   `factory_protocol::PROTOCOL_VERSION` 27→28
+///   (`WorldSnapshotBundle.segments` carries `Segment` with the
+///   changed `EnqueuedEffect` shape).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 6;
 
 #[cfg(test)]
 mod tests {

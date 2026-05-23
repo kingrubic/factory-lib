@@ -36,11 +36,14 @@ use tracing::info_span;
 use super::segment::Segment;
 
 // factory-spatial Step 5c-ii (P-CRATE): the cancel-lane effect
-// helpers (`core_effect_for`, `core_effect_for_return`,
-// `cancel_sweep_kinds`) + the render-only flight registry
-// (`ActiveFlight`, `FlightStatus`) relocated VERBATIM into
-// `factory_spatial::sim` with the `SpatialSim` driver (they
+// helpers (`core_effect_for`, `cancel_sweep_kinds`) + the render-only
+// flight registry (`ActiveFlight`, `FlightStatus`) relocated VERBATIM
+// into `factory_spatial::sim` with the `SpatialSim` driver (they
 // belong with the moved cancel-lane / `active_flights` state).
+// Phase 7b (#105): `core_effect_for_return` deleted entirely (return
+// is now a spatial-only event in `factory_spatial::sim`, composed
+// via `return_scheduler_event`); the substrate seam carries no
+// agent-vocab variants.
 
 /// Error for operations that address entities within segments.
 #[derive(Debug, Clone, PartialEq, Eq)]

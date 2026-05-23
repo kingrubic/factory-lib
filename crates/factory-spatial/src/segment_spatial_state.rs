@@ -26,13 +26,80 @@ use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
 use factory_core::drone::effect::{
-    AppliedPortWithdraw, CoreEffect, CorePort, EnqueuedEffect, StationDroneDir,
+    AppliedPortWithdraw, CoreCorrelationId, CoreEffect, CorePort, EnqueuedEffect,
 };
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS};
 use factory_core::utils::TombstonedArrays;
 use factory_spatial_types::{CapacityUpdate, DemandRequest};
+
+// =============================================================================
+// SchedulerApplyEvent — spatial-side agent-domain queue entries
+// (Phase 7b: the agent-vocab side of the seam split out of CoreEffect)
+// =============================================================================
+
+/// Spatial-internal scheduler events drained at the same tick as the
+/// substrate's `effect_apply_queue`. Carries the drone-domain
+/// mutations that previously rode `CoreEffect::StationDrone` (deleted
+/// in Phase 7b / #105): the dispatch-tick reservoir decrement and the
+/// return-tick reservoir increment + scheduler wake.
+///
+/// Stays entirely spatial — `factory-core` never sees these. The
+/// per-tick drain runs after the substrate effect drain inside the
+/// same per-segment lock acquisition (see
+/// [`apply_scheduler_event`] + the pre-phase drain in
+/// `SpatialSim::core_effect_phase`).
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct SchedulerApplyEvent {
+    /// Same `CoreCorrelationId` as the substrate effects for this
+    /// flight — one flight ⇒ one correlation, so the cancel-lane
+    /// sweep (per [`SegmentSpatialState::sweep_scheduler_events`])
+    /// filters consistently across substrate + spatial queues.
+    pub correlation: CoreCorrelationId,
+    pub kind: SchedulerEventKind,
+}
+
+/// Spatial-side agent-domain event kind. Replaces the deleted
+/// `CoreEffect::StationDrone { dir: StationDroneDir, .. }` substrate
+/// variant (Phase 7b / #105): the per-agent mutations move out of the
+/// substrate seam entirely into this consumer-owned queue.
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum SchedulerEventKind {
+    /// Dispatch-tick reservoir decrement (ex `StationDrone Out`'s
+    /// `dispatch_drone_for_mode` half). The energy debit moved to the
+    /// substrate `CoreEffect::PortEnergyWithdraw`; this event handles
+    /// only the agent-side reservoir bookkeeping. No wake.
+    Dispatch { owner: PortId, mode: TransportMode },
+    /// Return-tick reservoir increment + owner wake (ex
+    /// `StationDrone In`). No substrate effect at return-tick (a bare
+    /// drone return moves nothing in the graph — codex C3-validated).
+    Return { owner: PortId, mode: TransportMode },
+}
+
+/// Discriminant-only tag for [`SegmentSpatialState::sweep_scheduler_events`]
+/// cancel-lane masking. Parallels [`factory_core::drone::EffectKind`]'s
+/// role for the substrate queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
+pub enum SchedulerEventKindTag {
+    Dispatch,
+    Return,
+}
+
+impl SchedulerEventKind {
+    /// Discriminant tag for cancel-lane masking.
+    #[inline]
+    pub fn tag(&self) -> SchedulerEventKindTag {
+        match self {
+            SchedulerEventKind::Dispatch { .. } => SchedulerEventKindTag::Dispatch,
+            SchedulerEventKind::Return { .. } => SchedulerEventKindTag::Return,
+        }
+    }
+}
+
+// Bring PortId into local scope for SchedulerEventKind's enum variants
+// without disturbing the existing TransportMode import above.
+use factory_types::PortId;
 
 // =============================================================================
 // SegmentSpatialState — the scheduler-facing per-segment state
@@ -66,6 +133,22 @@ pub struct SegmentSpatialState {
     /// [`crate::SpatialSim::commit_segment_batch_paired`]. Lockstep
     /// invariant: `station_index.len() == port_state.station_arrays().len()`.
     station_index: SegmentStationSpatialIndex,
+    /// Spatial-side per-tick scheduler apply queue (Phase 7b / #105).
+    /// Carries the drone-domain mutations that previously rode
+    /// `CoreEffect::StationDrone` — dispatch-tick reservoir decrement
+    /// and return-tick reservoir increment + scheduler wake. The
+    /// substrate queue (`SegmentPortState::effect_apply_queue`) now
+    /// names only `{PortReserve, PortDeposit, PortWithdraw,
+    /// PortEnergyWithdraw}`. Drained at each tick after the substrate
+    /// effects in `SpatialSim::core_effect_phase`'s pre-phase drain;
+    /// cancel-lane sweeps it in parallel to the substrate sweep via
+    /// [`Self::sweep_scheduler_events`].
+    ///
+    /// **BTreeMap** for deterministic per-tick iteration (same
+    /// rationale as `pending_requests`). rkyv'd so save/load preserves
+    /// pending dispatches/returns across snapshots, contributing to
+    /// the `SPATIAL_PROTOCOL_VERSION 5 → 6` bump.
+    scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
 }
 
 impl Default for SegmentSpatialState {
@@ -81,7 +164,53 @@ impl SegmentSpatialState {
             drone_queues: DroneQueues::new(),
             pending_requests: BTreeMap::new(),
             station_index: SegmentStationSpatialIndex::new(),
+            scheduler_apply_queue: BTreeMap::new(),
         }
+    }
+
+    // =========================================================================
+    // SchedulerApplyEvent queue (Phase 7b — the spatial side of the
+    // post-7b split substrate / spatial effect queues)
+    // =========================================================================
+
+    /// Enqueues a spatial-side scheduler event at `tick`. Called by
+    /// [`crate::SpatialSim::enqueue_flight_events`] (dispatch-tick and
+    /// return-tick events for a freshly-emitted flight) and by
+    /// [`crate::SpatialSim::cancel`]'s Converted re-queue (return-tick
+    /// event at the new return tick).
+    pub fn enqueue_scheduler_event(&mut self, tick: Ticks, event: SchedulerApplyEvent) {
+        self.scheduler_apply_queue
+            .entry(tick)
+            .or_default()
+            .push(event);
+    }
+
+    /// Drains all spatial-side scheduler events for `tick`. Empty
+    /// vec if none pending. Called by `SpatialSim::core_effect_phase`'s
+    /// pre-phase drain in parallel to the substrate drain.
+    pub fn drain_scheduler_events_at(&mut self, tick: Ticks) -> Vec<SchedulerApplyEvent> {
+        self.scheduler_apply_queue.remove(&tick).unwrap_or_default()
+    }
+
+    /// Cancel-lane sweep: removes every entry matching `correlation`
+    /// whose kind tag is in `kinds`. Parallels
+    /// [`factory_core::drone::SegmentPortState::sweep_effects`] for the
+    /// substrate queue; called by `SpatialSim::cancel`'s sweep loop in
+    /// the same per-segment iteration that sweeps the substrate side.
+    pub fn sweep_scheduler_events(
+        &mut self,
+        correlation: CoreCorrelationId,
+        kinds: &[SchedulerEventKindTag],
+    ) {
+        if kinds.is_empty() {
+            return;
+        }
+        for events in self.scheduler_apply_queue.values_mut() {
+            events.retain(|e| {
+                !(e.correlation == correlation && kinds.iter().any(|k| e.kind.tag() == *k))
+            });
+        }
+        self.scheduler_apply_queue.retain(|_, v| !v.is_empty());
     }
 
     // =========================================================================
@@ -179,7 +308,7 @@ impl SegmentSpatialState {
 
 /// Applies a single generic [`CoreEffect`] against this segment's
 /// port + spatial state. The caller routes effects to the owning
-/// segment; effects whose port/owner segment doesn't match `segment`
+/// segment; effects whose port/node segment doesn't match `segment`
 /// are silently no-ops (defensive guard against misrouted enqueues —
 /// byte-identical to the legacy per-kind `!= segment` returns).
 ///
@@ -188,18 +317,21 @@ impl SegmentSpatialState {
 /// demand-gen caller uses it to `break` on a vanished slot —
 /// mirroring the legacy `slot_reserve_incoming` bool).
 ///
-/// Per-variant effect (each byte-identical to the matching arm of
-/// the legacy `process_drone_event` / demand-gen reserve):
+/// Per-variant effect (each substrate-only after Phase 7b — agent
+/// vocab moved to [`apply_scheduler_event`]):
 /// * `PortReserve` — `+= reserved_incoming`; **no wake**.
 /// * `PortWithdraw` — `-= item_count`; append an
 ///   [`AppliedPortWithdraw`] to `log` for the capacity
 ///   reconstruction; **no wake**.
 /// * `PortDeposit` — `+= item_count`; clear the correlated
 ///   incoming reservation iff a pending request exists; wake the
-///   port **unconditionally**.
-/// * `StationDrone{Out}` — consume `energy`, dispatch a drone;
-///   **no wake**. `StationDrone{In}` — return a drone, wake the
-///   owner **unconditionally**.
+///   port **unconditionally** (intrinsic to items arriving — see
+///   `closed-core-boundary.md` §2.4 "no raw 'wake this entity' core
+///   primitive").
+/// * `PortEnergyWithdraw` — debit `qty` from the node's power
+///   buffer (clamp / brownout); **no wake**. No agent-domain
+///   side-effects — the dispatch-tick reservoir decrement is a
+///   separate [`SchedulerApplyEvent`] on `spatial.scheduler_apply_queue`.
 pub fn apply_core_effect(
     port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
@@ -271,34 +403,61 @@ pub fn apply_core_effect(
             spatial.station_index.wake(cp.port.station);
             true
         }
-        CoreEffect::StationDrone {
-            owner,
-            dir,
-            mode,
-            energy,
-        } => {
-            if owner.segment != segment {
+        CoreEffect::PortEnergyWithdraw { node, qty } => {
+            if node.segment != segment {
                 return false;
             }
-            match dir {
-                StationDroneDir::Out => {
-                    let consumer_id = port.station_arrays.power_consumer_id(owner.port.station);
-                    power_buffers.consume_amount(consumer_id, energy);
-                    // Phase 7a-iii: reservoir relocated to spatial index.
-                    spatial
-                        .station_index
-                        .dispatch_drone_for_mode(owner.port.station, mode);
-                }
-                StationDroneDir::In => {
-                    // Phase 7a-iii: reservoir relocated to spatial index.
-                    spatial
-                        .station_index
-                        .return_drone_for_mode(owner.port.station, mode);
-                    // Phase 7a-ii: `is_awake` relocated to spatial index.
-                    spatial.station_index.wake(owner.port.station);
-                }
-            }
+            // Phase 7b (#105): substrate-only energy debit. Byte-identical
+            // to the deleted `StationDrone Out` arm's
+            // `power_buffers.consume_amount(consumer_id, energy)` call —
+            // same consumer lookup, same buffer, same clamp / brownout
+            // semantics. The agent-side reservoir decrement that the old
+            // arm did inline now lives in [`apply_scheduler_event`]'s
+            // `SchedulerEventKind::Dispatch` arm, applied at the same
+            // tick by the post-substrate spatial drain.
+            let consumer_id = port.station_arrays.power_consumer_id(node.port.station);
+            power_buffers.consume_amount(consumer_id, qty);
             true
+        }
+    }
+}
+
+/// Applies a single spatial-side [`SchedulerApplyEvent`] against this
+/// segment's spatial state. Counterpart to [`apply_core_effect`] for
+/// the agent-domain side of the post-Phase-7b split. Called by
+/// `SpatialSim::core_effect_phase`'s pre-phase drain immediately
+/// after the substrate effects for the same tick.
+///
+/// Per-kind effect:
+/// * `Dispatch { owner, mode }` — `dispatch_drone_for_mode` (reservoir
+///   decrement). **No wake** (matches the deleted `StationDrone Out`
+///   arm's behavior).
+/// * `Return { owner, mode }` — `return_drone_for_mode` (reservoir
+///   increment) + `wake(owner.station)` (matches the deleted
+///   `StationDrone In` arm).
+///
+/// No `owner.segment != segment` guard — scheduler events are always
+/// enqueued onto the owner segment by
+/// `SpatialSim::enqueue_flight_events` (targets `flight.src.segment`
+/// for Dispatch/Return) and by the Converted re-queue in
+/// `SpatialSim::cancel` (uses `f.src_segment`). There is no
+/// misrouting path that needs a defensive guard.
+pub fn apply_scheduler_event(
+    spatial: &mut SegmentSpatialState,
+    _segment: SegmentId,
+    event: &SchedulerApplyEvent,
+) {
+    match event.kind {
+        SchedulerEventKind::Dispatch { owner, mode } => {
+            spatial
+                .station_index
+                .dispatch_drone_for_mode(owner.station, mode);
+        }
+        SchedulerEventKind::Return { owner, mode } => {
+            spatial
+                .station_index
+                .return_drone_for_mode(owner.station, mode);
+            spatial.station_index.wake(owner.station);
         }
     }
 }

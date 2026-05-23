@@ -201,8 +201,8 @@ impl SegmentPortState {
     /// is built from, in the **same read order** as the legacy
     /// `broadcast_slot_capacity`. Captured immediately after a
     /// `PortWithdraw`'s item-count decrement so any same-tick earlier
-    /// `StationDrone` on this station is already reflected — identical
-    /// to today's synchronous read.
+    /// substrate effect on this station is already reflected —
+    /// identical to today's synchronous read.
     ///
     /// `config(station).is_none()` ⇒ `station_present = false`, which
     /// makes `SegmentSpatialState::rebuild_pickup_broadcasts`

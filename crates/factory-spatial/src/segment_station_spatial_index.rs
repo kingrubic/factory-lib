@@ -16,9 +16,10 @@
 //!   `Segment.pending_station_wakes` scratch, both retired by #106).
 //! * `available_local_drones` / `in_flight_local_drones` /
 //!   `available_global_drones` / `in_flight_global_drones` (drone
-//!   reservoir) — **spatial-owned-mutable** (Phase 7a-iii); written by
-//!   `apply_core_effect` `StationDrone` arm (dispatch/return) +
-//!   `commit_segment_batch_paired`'s Channel-A drain (`set_drone_count`).
+//!   reservoir) — **spatial-owned-mutable** (Phase 7a-iii); post-Phase-7b
+//!   written by `apply_scheduler_event` (dispatch / return — the
+//!   relocated agent-domain half of the deleted `CoreEffect::StationDrone`)
+//!   + `commit_segment_batch_paired`'s Channel-A drain (`set_drone_count`).
 //! * `local_drones_config` / `global_drones_config` (per-mode
 //!   drone-count config rows) — **spatial-owned-mutable** (Phase
 //!   7a-iii); written by `add` (init from `StationSpec.{local|global}_drones`)
@@ -330,9 +331,10 @@ impl SegmentStationSpatialIndex {
     /// Dispatches a drone for a specific transport mode (decrements
     /// available, increments in-flight). Returns true if successful.
     /// Ex `SegmentStationArrays::dispatch_drone_for_mode`, relocated
-    /// Phase 7a-iii. Spatial-side caller:
-    /// [`crate::segment_spatial_state::apply_core_effect`]'s
-    /// `CoreEffect::StationDrone Out` arm.
+    /// Phase 7a-iii. Spatial-side caller (post-Phase-7b):
+    /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
+    /// `SchedulerEventKind::Dispatch` arm (the relocated agent-domain
+    /// half of the deleted `CoreEffect::StationDrone Out`).
     pub(crate) fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
@@ -350,9 +352,10 @@ impl SegmentStationSpatialIndex {
     /// Returns a drone for a specific transport mode (increments
     /// available, decrements in-flight). Ex
     /// `SegmentStationArrays::return_drone_for_mode`, relocated Phase
-    /// 7a-iii. Spatial-side caller:
-    /// [`crate::segment_spatial_state::apply_core_effect`]'s
-    /// `CoreEffect::StationDrone In` arm.
+    /// 7a-iii. Spatial-side caller (post-Phase-7b):
+    /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
+    /// `SchedulerEventKind::Return` arm (the relocated agent-domain
+    /// half of the deleted `CoreEffect::StationDrone In`).
     pub(crate) fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);

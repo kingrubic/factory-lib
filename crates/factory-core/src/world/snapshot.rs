@@ -422,7 +422,30 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   relocated wake — `spatial.station_index.wake(sid)` on success —
 ///   fires within the same ambient `wake_trace::current_tick`
 ///   bucket); `state_traj` re-records at the SAVE bump.
-pub const SAVE_VERSION: u32 = 9;
+/// - `10`: factory-spatial Phase 7b (closed-core boundary, #105) —
+///   substrate seam agent-vocab cleanup. `CoreEffect::StationDrone`
+///   (with `StationDroneDir`, `mode: TransportMode`,
+///   `energy: CompactEnergy`) deleted; `CoreEffect::PortEnergyWithdraw
+///   { node: CorePort, qty: CompactEnergy }` added (the substrate
+///   energy debit half of the deleted variant). `EffectKind` variants
+///   renamed and reduced: `Dispatch → EnergyWithdraw`, `Pickup →
+///   Withdraw`, `Delivery → Deposit`, `Return` dropped (no substrate
+///   side post-#105). The agent-side mutations (drone reservoir
+///   decrement at dispatch_tick + reservoir increment + wake at
+///   return_tick) move to a new spatial-side queue
+///   `SegmentSpatialState.scheduler_apply_queue: BTreeMap<Ticks,
+///   Vec<SchedulerApplyEvent>>` in `factory-spatial` (the
+///   `SPATIAL_PROTOCOL_VERSION 5 → 6` bump). The bundled wire
+///   replication path (`WorldSnapshotBundle.segments` carries
+///   `Segment` with the changed `EnqueuedEffect` shape) means
+///   `factory-protocol`'s `PROTOCOL_VERSION 27 → 28` bumps in parallel.
+///   wake_traj BYTE-IDENTICAL — return-tick wake fires in
+///   `apply_scheduler_event(Return)` at the same ambient
+///   `wake_trace::current_tick` bucket the legacy `StationDrone In`
+///   apply used (`SpatialSim::pre_core_structural` sets the tick;
+///   `core_effect_phase` runs both drains before any `advance_tick`).
+///   `state_traj` re-records once at the bump.
+pub const SAVE_VERSION: u32 = 10;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

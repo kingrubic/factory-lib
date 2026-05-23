@@ -20,7 +20,7 @@ use std::sync::{Arc, Mutex};
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind,
-    EnqueuedEffect, StationDroneDir,
+    EnqueuedEffect,
 };
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DroneError, StationInfo};
@@ -41,67 +41,70 @@ use tracing::info_span;
 
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
-use crate::segment_spatial_state::SegmentSpatialState;
+use crate::segment_spatial_state::{
+    SchedulerApplyEvent, SchedulerEventKind, SchedulerEventKindTag, SegmentSpatialState,
+};
 use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 
-/// The `EffectKind::Return` [`CoreEffect`] from just the owner triple
+/// The Return-side spatial scheduler event from just the owner triple
 /// (`src` segment + station + transport mode). Single source of truth
-/// for the Return effect shape: [`core_effect_for`]'s `Return` arm
-/// delegates here, and [`SpatialSim::cancel`]'s `Converted` re-queue
-/// (factory-spatial Step 5b) calls it from the self-contained
-/// [`CancelFlightRef`] — so the two are value-identical *by
-/// construction* (no hand-copied-literal drift risk). The legacy
-/// `core_effect_for(Return,&FlightInfo)` read exactly these three
-/// fields (`src.segment`, `src.local`, `transport_mode`; `dir = In`,
-/// `energy = 0`), so this is byte-identical.
+/// for the Return-tick shape: the Converted re-queue in
+/// [`SpatialSim::cancel`] composes it from a self-contained
+/// [`CancelFlightRef`] so the two construction sites are
+/// value-identical *by construction* (no hand-copied-literal drift
+/// risk).
 ///
-/// [`SpatialSim::cancel`]: SpatialSim::cancel
-fn core_effect_for_return(
-    src_segment: SegmentId,
+/// Phase 7b (#105) — replaces the deleted `core_effect_for_return`
+/// substrate helper (which built a `CoreEffect::StationDrone In` at
+/// the return tick). Return is now a spatial-only event: no substrate
+/// side, just the reservoir increment + scheduler wake encoded in
+/// [`SchedulerEventKind::Return`]. Per closed-core-boundary §2.4 the
+/// "drone-return wake leaves with the reservoir to the spatial
+/// scheduler" — this function implements exactly that.
+fn return_scheduler_event(
+    correlation: factory_core::drone::effect::CoreCorrelationId,
     src_station: StationId,
     transport_mode: TransportMode,
-) -> CoreEffect {
-    CoreEffect::StationDrone {
-        owner: CorePort {
-            segment: src_segment,
-            port: PortId {
+) -> SchedulerApplyEvent {
+    SchedulerApplyEvent {
+        correlation,
+        kind: SchedulerEventKind::Return {
+            owner: PortId {
                 station: src_station,
                 slot: StationSlotId(0),
             },
+            mode: transport_mode,
         },
-        dir: StationDroneDir::In,
-        mode: transport_mode,
-        energy: 0,
     }
 }
 
-/// Resolves a flight's per-effect [`CoreEffect`] for one [`EffectKind`].
+/// Resolves a flight's per-effect [`CoreEffect`] for one substrate
+/// [`EffectKind`]. Post-Phase-7b: only the three substrate-side kinds
+/// (`EnergyWithdraw` / `Withdraw` / `Deposit`) — the agent-side
+/// Dispatch / Return reservoir bookkeeping rides spatial-side
+/// scheduler events composed by [`SpatialSim::enqueue_flight_events`]
+/// directly (not via this function).
 ///
 /// The endpoint derivation is byte-identical to the legacy
 /// `SegmentDroneState::process_drone_event` per-direction `match`
-/// arms — the `port`/`owner` segment equals the segment
+/// arms — the `port`/`node` segment equals the segment
 /// [`SpatialSim::enqueue_flight_events`] routes the effect onto, so the
 /// defensive `!= segment` guard in
 /// `crate::segment_spatial_state::apply_core_effect` never trips
 /// for a correctly-routed enqueue (exactly as before).
 fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
     match kind {
-        EffectKind::Dispatch => CoreEffect::StationDrone {
-            owner: CorePort {
+        EffectKind::EnergyWithdraw => CoreEffect::PortEnergyWithdraw {
+            node: CorePort {
                 segment: flight.src.segment,
                 port: PortId {
                     station: flight.src.local,
                     slot: StationSlotId(0),
                 },
             },
-            dir: StationDroneDir::Out,
-            mode: flight.transport_mode,
-            energy: flight.energy_cost,
+            qty: flight.energy_cost,
         },
-        EffectKind::Return => {
-            core_effect_for_return(flight.src.segment, flight.src.local, flight.transport_mode)
-        }
-        EffectKind::Pickup => {
+        EffectKind::Withdraw => {
             let (segment, station, slot) = match flight.direction {
                 FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
                 FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
@@ -115,7 +118,7 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
                 qty: flight.quantity,
             }
         }
-        EffectKind::Delivery => {
+        EffectKind::Deposit => {
             let (segment, station, slot) = match flight.direction {
                 FlightDirection::Push => (flight.dst.segment, flight.dst.local, flight.dst_slot),
                 FlightDirection::Pull => (flight.src.segment, flight.src.local, flight.src_slot),
@@ -132,21 +135,56 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
     }
 }
 
-/// Per-disposition cancel-lane effect kind-mask — byte-identical to the
-/// legacy `kinds_to_drop` in `apply_demand_expired`.
-fn cancel_sweep_kinds(disposition: FlightDisposition) -> &'static [EffectKind] {
+/// Per-disposition cancel-lane masks (Phase 7b — split substrate /
+/// spatial mirrors the post-#105 dual-queue model). The two halves
+/// are swept independently in `SpatialSim::cancel`:
+/// `seg.port_state_mut().sweep_effects(correlation, masks.substrate)`
+/// + `spatial.sweep_scheduler_events(correlation, masks.spatial)`.
+///
+/// Per-disposition correspondence to the deleted `cancel_sweep_kinds`
+/// returning `&[EffectKind]`:
+/// * `OwnerKilledOutbound` (was `[Dispatch, Pickup, Delivery, Return]`)
+///   ⇒ substrate `[EnergyWithdraw, Withdraw, Deposit]` + spatial
+///   `[Dispatch, Return]`.
+/// * `OwnerKilledReturning` (was `[Return]`) ⇒ substrate `[]` +
+///   spatial `[Return]` (return-tick has no substrate side post-#105).
+/// * `Converted { .. }` (was `[Pickup, Delivery, Return]`) ⇒ substrate
+///   `[Withdraw, Deposit]` + spatial `[Return]`.
+/// * `AgedOut` (was `[]`) ⇒ both empty.
+struct CancelMasks {
+    substrate: &'static [EffectKind],
+    spatial: &'static [SchedulerEventKindTag],
+}
+
+impl CancelMasks {
+    const EMPTY: Self = Self {
+        substrate: &[],
+        spatial: &[],
+    };
+}
+
+fn cancel_sweep_kinds(disposition: FlightDisposition) -> CancelMasks {
     match disposition {
-        FlightDisposition::OwnerKilledOutbound => &[
-            EffectKind::Dispatch,
-            EffectKind::Pickup,
-            EffectKind::Delivery,
-            EffectKind::Return,
-        ],
-        FlightDisposition::OwnerKilledReturning => &[EffectKind::Return],
-        FlightDisposition::Converted { .. } => {
-            &[EffectKind::Pickup, EffectKind::Delivery, EffectKind::Return]
-        }
-        FlightDisposition::AgedOut => &[],
+        FlightDisposition::OwnerKilledOutbound => CancelMasks {
+            substrate: &[
+                EffectKind::EnergyWithdraw,
+                EffectKind::Withdraw,
+                EffectKind::Deposit,
+            ],
+            spatial: &[
+                SchedulerEventKindTag::Dispatch,
+                SchedulerEventKindTag::Return,
+            ],
+        },
+        FlightDisposition::OwnerKilledReturning => CancelMasks {
+            substrate: &[],
+            spatial: &[SchedulerEventKindTag::Return],
+        },
+        FlightDisposition::Converted { .. } => CancelMasks {
+            substrate: &[EffectKind::Withdraw, EffectKind::Deposit],
+            spatial: &[SchedulerEventKindTag::Return],
+        },
+        FlightDisposition::AgedOut => CancelMasks::EMPTY,
     }
 }
 
@@ -615,26 +653,39 @@ impl SpatialSim {
             FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
         };
 
-        // Pre-aggregate per-segment events so each distinct segment
-        // takes its `Mutex<Segment>` exactly once. Order within a
-        // segment is preserved by the insertion order below. Common
-        // intra-segment flights (src == dst, or supplier == owner)
-        // collapse into a single lock acquisition.
-        let mut per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> = BTreeMap::new();
-        per_segment.entry(flight.src.segment).or_default().extend([
-            (flight.dispatch_tick, EffectKind::Dispatch),
-            (flight.return_tick, EffectKind::Return),
-        ]);
-        per_segment
+        // Phase 7b (#105): substrate queue now carries only `{EnergyWithdraw,
+        // Withdraw, Deposit}` (renamed from `{Dispatch, Pickup, Delivery}`
+        // — substrate vocab). The Return-tick reservoir mutation moved
+        // to the spatial-side scheduler queue (no substrate side), and
+        // the dispatch-tick reservoir decrement also rides spatial —
+        // only the energy debit stays on the substrate
+        // (`PortEnergyWithdraw`).
+        //
+        // Pre-aggregate per-segment substrate events so each distinct
+        // segment takes its `Mutex<Segment>` exactly once. Order
+        // within a segment is preserved by insertion order — substrate
+        // emissions land before the same-tick agent-side dispatch
+        // reservoir mutation (the substrate drain runs first; see
+        // `core_effect_phase`).
+        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> =
+            BTreeMap::new();
+        // Dispatch-tick on src segment: substrate energy debit.
+        substrate_per_segment
+            .entry(flight.src.segment)
+            .or_default()
+            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw));
+        // Pickup-tick (= dispatch_tick) on supplier: substrate cargo withdraw.
+        substrate_per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((flight.dispatch_tick, EffectKind::Pickup));
-        per_segment
+            .push((flight.dispatch_tick, EffectKind::Withdraw));
+        // Delivery-tick on demander: substrate cargo deposit.
+        substrate_per_segment
             .entry(demander_seg)
             .or_default()
-            .push((delivery_tick, EffectKind::Delivery));
+            .push((delivery_tick, EffectKind::Deposit));
 
-        for (seg_id, events) in per_segment {
+        for (seg_id, events) in substrate_per_segment {
             if let Some(seg_arc) = core.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 let port_state = seg.port_state_mut();
@@ -649,6 +700,31 @@ impl SpatialSim {
                     );
                 }
             }
+        }
+
+        // Spatial-side scheduler events on `flight.src.segment` (the
+        // owner). Dispatch reservoir decrement at dispatch_tick; Return
+        // reservoir increment + wake at return_tick. Phase 7b — the
+        // agent-domain half of the deleted `CoreEffect::StationDrone`.
+        if let Some(spatial_mut) = self.segment_spatial.get(&flight.src.segment) {
+            let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
+            spatial.enqueue_scheduler_event(
+                flight.dispatch_tick,
+                SchedulerApplyEvent {
+                    correlation: flight.request_id,
+                    kind: SchedulerEventKind::Dispatch {
+                        owner: PortId {
+                            station: flight.src.local,
+                            slot: StationSlotId(0),
+                        },
+                        mode: flight.transport_mode,
+                    },
+                },
+            );
+            spatial.enqueue_scheduler_event(
+                flight.return_tick,
+                return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
+            );
         }
 
         // Render registry.
@@ -867,9 +943,12 @@ impl SpatialSim {
     /// 3. pick sweep segments from the **self-contained**
     ///    `op.flight` ref (src/dst), else the demander segment alone
     ///    (factory-spatial Step 5b — no `active_flights` read);
-    /// 4. sweep the disposition's effect kinds for this correlation;
-    /// 5. `Converted` re-queues a `Return` (`StationDrone{In}`) at
-    ///    `new_return_tick` on `op.flight`'s `src` segment;
+    /// 4. sweep the disposition's substrate AND spatial kind-masks for
+    ///    this correlation (Phase 7b dual queue);
+    /// 5. `Converted` re-queues a `Return` spatial scheduler event
+    ///    (`SchedulerEventKind::Return`) at `new_return_tick` on
+    ///    `op.flight`'s `src` segment — no substrate effect at
+    ///    return-tick post-#105;
     /// 6. update the render-registry flight status.
     pub fn cancel(&mut self, core: &Universe, op: CancelOp) {
         // 1. Clear demander pending_request reservation. Always run
@@ -951,40 +1030,48 @@ impl SpatialSim {
             None => vec![op.demander_segment],
         };
 
-        // 4. Sweep the disposition's effect kinds for this correlation.
-        //    Correlation-keyed sweep == the legacy
+        // 4. Sweep the disposition's substrate AND spatial kinds for
+        //    this correlation. Phase 7b (#105): the post-#105 dual-queue
+        //    model means cancel runs two parallel sweeps per segment —
+        //    substrate via `seg.port_state_mut().sweep_effects` (the
+        //    `{EnergyWithdraw, Withdraw, Deposit}` masks for any same-tick
+        //    energy/cargo effects) and spatial via
+        //    `spatial.sweep_scheduler_events` (the `{Dispatch, Return}`
+        //    masks for the agent-side reservoir bookkeeping that's now
+        //    spatial-only). Correlation-keyed sweep == the legacy
         //    `(network_id, flight_id)` + kind filter (one flight ⇒ one
         //    correlation; see `CoreCorrelationId`).
-        let kinds_to_drop = cancel_sweep_kinds(op.disposition);
+        let masks = cancel_sweep_kinds(op.disposition);
         for seg_id in &sweep_segments {
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 seg.port_state_mut()
-                    .sweep_effects(op.correlation, kinds_to_drop);
+                    .sweep_effects(op.correlation, masks.substrate);
+            }
+            if let Some(spatial_mut) = self.segment_spatial.get(seg_id) {
+                let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
+                sp.sweep_scheduler_events(op.correlation, masks.spatial);
             }
         }
 
-        // 5. Re-queue Return effect for Converted at the new tick,
-        //    from the self-contained `op.flight` (factory-spatial Step
-        //    5b — no `active_flights` read). The legacy
-        //    `core_effect_for(Return,&FlightInfo)` read only
-        //    `src.segment` + `src.local` + `transport_mode` (it
-        //    ignored the re-stamped `return_tick`); `core_effect_for`'s
-        //    `Return` arm and this both delegate to the shared
-        //    `core_effect_for_return`, so the effect is value-identical
-        //    to the legacy path by construction.
+        // 5. Re-queue Return event for Converted at the new tick, from
+        //    the self-contained `op.flight` (factory-spatial Step 5b —
+        //    no `active_flights` read). Phase 7b (#105): Return is now
+        //    a spatial-only event (no substrate side). Composed via
+        //    `return_scheduler_event` from the same self-contained
+        //    triple (`src_segment` / `src_station` / `transport_mode`)
+        //    that the legacy `core_effect_for_return` read, so the
+        //    re-queue is value-identical to the legacy spatial-side
+        //    effect by construction. (Substrate `Return` was dropped
+        //    in #105 — no substrate enqueue at the new return_tick.)
         if let FlightDisposition::Converted { new_return_tick } = op.disposition
             && let Some(f) = op.flight
-            && let Some(seg_arc) = core.segment_arc(f.src_segment)
+            && let Some(spatial_mut) = self.segment_spatial.get(&f.src_segment)
         {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            seg.port_state_mut().enqueue_effect(
+            let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
+            sp.enqueue_scheduler_event(
                 new_return_tick,
-                EnqueuedEffect {
-                    correlation: op.correlation,
-                    kind: EffectKind::Return,
-                    effect: core_effect_for_return(f.src_segment, f.src_station, f.transport_mode),
-                },
+                return_scheduler_event(op.correlation, f.src_station, f.transport_mode),
             );
         }
 
@@ -2716,7 +2803,24 @@ impl crate::composition::Addon for SpatialSim {
                     .lock()
                     .expect("spatial lock poisoned");
                 let (port, power, id, ctick) = segment.port_power_parts_mut();
+                // Phase 7b (#105): drain substrate effects FIRST, then
+                // spatial scheduler events. Within-tick observable state
+                // is invariant — reservoir + cargo slot are independent
+                // fields — so end-of-tick state_traj is unchanged. The
+                // substrate-first ordering preserves the legacy
+                // `PortEnergyWithdraw` (ex `StationDrone Out`'s energy
+                // half) → `PortWithdraw` (cargo) order on the substrate
+                // side; the post-substrate spatial drain runs the
+                // dispatch reservoir decrement at the same tick the
+                // legacy code did, just sequenced after the cargo
+                // withdraw instead of before. wake_traj is
+                // byte-identical: return-tick wake fires in
+                // `apply_scheduler_event(Return)` at the same ambient
+                // `wake_trace::current_tick` bucket the legacy
+                // `StationDrone In` apply used (no `set_current_tick`
+                // between `pre_core_structural` and here).
                 let effects = port.drain_effects_at(current_tick);
+                let scheduler_events = spatial.drain_scheduler_events_at(current_tick);
                 let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
                 for ee in &effects {
                     crate::segment_spatial_state::apply_core_effect(
@@ -2727,6 +2831,9 @@ impl crate::composition::Addon for SpatialSim {
                         ee,
                         &mut applied_log,
                     );
+                }
+                for se in &scheduler_events {
+                    crate::segment_spatial_state::apply_scheduler_event(&mut spatial, id, se);
                 }
                 spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
             }
