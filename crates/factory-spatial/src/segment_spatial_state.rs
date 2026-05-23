@@ -22,6 +22,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
+use crate::observable_join::PortSupplyJoined;
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
@@ -265,11 +266,19 @@ impl SegmentSpatialState {
     /// not scheduler-gated).
     pub fn rebuild_pickup_broadcasts(&mut self, log: &[AppliedPortWithdraw], tick: Ticks) {
         for entry in log {
-            let obs = &entry.observable;
-            if !obs.station_present {
+            if !entry.observable.station_present {
                 // == legacy `broadcast_slot_capacity` `config None` early return.
                 continue;
             }
+            // Phase 7c (#106): join the pure-core observable with
+            // this segment's per-station spatial index to recover the
+            // 4 spatial-domain fields (`coordinates`, `network_id`,
+            // `available_local/global_drones`) that pre-7c rode the
+            // mixed `PortSupplyObservable`. One O(1) `station_index`
+            // lookup per pickup — same per-pickup cost as the pre-7c
+            // pre-extracted-spatial-fields pattern.
+            let joined =
+                PortSupplyJoined::from_observable_and_index(entry.observable, &self.station_index);
             let update = CapacityUpdate {
                 supplier: StationRef {
                     segment: entry.port.segment,
@@ -277,14 +286,14 @@ impl SegmentSpatialState {
                 },
                 slot_id: entry.port.port.slot,
                 item_type: entry.item,
-                available: obs.available,
-                coordinates: obs.coordinates,
-                network_id: obs.network_id,
+                available: joined.observable.available,
+                coordinates: joined.coordinates,
+                network_id: joined.network_id,
                 tick,
-                push_enabled: obs.push_enabled,
-                available_local_drones: obs.available_local_drones,
-                available_global_drones: obs.available_global_drones,
-                available_energy: obs.available_energy,
+                push_enabled: joined.observable.push_enabled,
+                available_local_drones: joined.available_local_drones,
+                available_global_drones: joined.available_global_drones,
+                available_energy: joined.observable.available_energy,
             };
             self.drone_queues.push_capacity_update(update);
         }
@@ -357,26 +366,18 @@ pub fn apply_core_effect(
             }
             port.station_arrays
                 .remove_items(cp.port.station, cp.port.slot, qty);
-            // Phase 7a-i: `coordinates`/`network_id` relocated to the
-            // spatial-owned `station_index`; pass them into core's pure
-            // observable builder.
-            // Phase 7a-iii: `available_local_drones`/`available_global_drones`
-            // also relocated; pass them in from the spatial index. The
-            // mixed `PortSupplyObservable` shape is preserved pending #106.
-            let coords = spatial.station_index.coordinates(cp.port.station);
-            let network_id = spatial.station_index.network_id(cp.port.station);
-            let available_local_drones = spatial.station_index.available_drones(cp.port.station);
-            let available_global_drones = spatial
-                .station_index
-                .available_drones_for_mode(cp.port.station, TransportMode::Global);
-            let observable = port.snapshot_supply_observable(
+            // Phase 7c (#106): pure-core observable; spatial join
+            // happens consumer-side in `rebuild_pickup_broadcasts` via
+            // `PortSupplyJoined::from_observable_and_index`. The 4
+            // spatial-domain fields (`coordinates`, `network_id`,
+            // `available_local/global_drones`) that pre-7c had to be
+            // pre-extracted spatial-side and passed in to
+            // `snapshot_supply_observable` are no longer named in core.
+            let observable = port.snapshot_port_observable(
+                segment,
                 cp.port.station,
                 cp.port.slot,
                 power_buffers,
-                coords,
-                network_id,
-                available_local_drones,
-                available_global_drones,
             );
             log.push(AppliedPortWithdraw {
                 port: cp,

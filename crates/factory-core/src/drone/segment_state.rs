@@ -29,14 +29,11 @@
 use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
-use factory_spatial_types::GlobalPosition;
-use factory_types::{DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks};
+use factory_types::{PortId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
-use super::effect::{
-    CoreCorrelationId, CorePort, EffectKind, EnqueuedEffect, PortSupplyObservable,
-};
+use super::effect::{CoreCorrelationId, CorePort, EffectKind, EnqueuedEffect, PortObservable};
 use super::station::{SegmentStationArrays, StationSlotOps};
 
 /// Information about a demand slot that needs items.
@@ -197,57 +194,63 @@ impl SegmentPortState {
             .slot_reserve_incoming(port.port.station, port.port.slot, qty)
     }
 
-    /// Snapshots the exact port-supply observables a `CapacityUpdate`
-    /// is built from, in the **same read order** as the legacy
-    /// `broadcast_slot_capacity`. Captured immediately after a
-    /// `PortWithdraw`'s item-count decrement so any same-tick earlier
-    /// substrate effect on this station is already reflected —
-    /// identical to today's synchronous read.
+    /// Phase 7c (#106): snapshots the **pure-core**
+    /// [`PortObservable`] projection for a station slot —
+    /// substrate-only fields, no agent vocab. Replaces the pre-7c
+    /// `snapshot_supply_observable` which returned the mixed
+    /// `PortSupplyObservable`; the 4 spatial-domain fields the legacy
+    /// observable carried (`coordinates`, `network_id`,
+    /// `available_local_drones`, `available_global_drones`) are now
+    /// joined consumer-side via
+    /// `factory_spatial::observable_join::PortSupplyJoined::from_observable_and_index`.
     ///
+    /// Captured immediately after a substrate mutation (e.g. a
+    /// `PortWithdraw`'s item-count decrement) so any same-tick earlier
+    /// substrate effect on this station is already reflected.
     /// `config(station).is_none()` ⇒ `station_present = false`, which
-    /// makes `SegmentSpatialState::rebuild_pickup_broadcasts`
-    /// (factory-spatial Step 5c-ii) skip
-    /// the push, reproducing the legacy early-return (no rebroadcast).
+    /// makes the spatial consumer skip the push (matching the legacy
+    /// early-return).
+    ///
+    /// The transition bits (`became_non_full`, `became_non_empty`) are
+    /// read **non-destructively** via
+    /// [`crate::drone::station::StationSlots::became_non_full_at`] /
+    /// [`crate::drone::station::StationSlots::became_non_empty_at`] —
+    /// the intra-core belt-wake path still owns the destructive
+    /// `check_and_clear_transitions` consume contract. The caller
+    /// (`wake_station_slot_neighbors` post-consume) overrides these
+    /// fields from its just-consumed `(wake_downstream, wake_upstream)`
+    /// locals when those represent the authoritative transition state.
     // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
     // `factory_spatial::segment_spatial_state` demand-gen / capacity
     // free fns call this cross-crate. Pure visibility, zero behavior.
-    ///
-    /// Phase 7a-i (closed-core boundary): `coordinates` / `network_id`
-    /// are passed in by the caller
-    /// (`factory_spatial::segment_spatial_state::apply_core_effect`,
-    /// sourced from the spatial-owned `SegmentStationSpatialIndex`) —
-    /// they no longer live on the core station SoA.
-    ///
-    /// Phase 7a-iii (closed-core boundary): `available_local_drones` /
-    /// `available_global_drones` are also passed in by the caller (same
-    /// source — the reservoir relocated). The mixed
-    /// `PortSupplyObservable` field shape is preserved pending #106.
-    #[allow(clippy::too_many_arguments)]
-    pub fn snapshot_supply_observable(
+    pub fn snapshot_port_observable(
         &self,
+        segment: SegmentId,
         station_id: StationId,
         slot_id: StationSlotId,
         power_buffers: &StationPowerBuffers,
-        coordinates: GlobalPosition,
-        network_id: DroneNetworkId,
-        available_local_drones: u16,
-        available_global_drones: u16,
-    ) -> PortSupplyObservable {
+    ) -> PortObservable {
+        let port = CorePort {
+            segment,
+            port: PortId {
+                station: station_id,
+                slot: slot_id,
+            },
+        };
         let available = self
             .station_arrays
             .slot_available_to_supply(station_id, slot_id)
             .unwrap_or(0);
 
         let Some(config) = self.station_arrays.config(station_id) else {
-            return PortSupplyObservable {
+            return PortObservable {
+                port,
                 station_present: false,
                 available: 0,
                 push_enabled: false,
-                available_local_drones: 0,
-                available_global_drones: 0,
-                coordinates,
-                network_id,
                 available_energy: 0,
+                became_non_full: false,
+                became_non_empty: false,
             };
         };
 
@@ -259,15 +262,23 @@ impl SegmentPortState {
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = power_buffers.buffer_level(consumer_id);
 
-        PortSupplyObservable {
+        let (became_non_empty, became_non_full) = self
+            .station_arrays
+            .station_slots(station_id)
+            .map(|slots| {
+                let sl = slot_id.0 as usize;
+                (slots.became_non_empty_at(sl), slots.became_non_full_at(sl))
+            })
+            .unwrap_or((false, false));
+
+        PortObservable {
+            port,
             station_present: true,
             available,
             push_enabled,
-            available_local_drones,
-            available_global_drones,
-            coordinates,
-            network_id,
             available_energy,
+            became_non_full,
+            became_non_empty,
         }
     }
 

@@ -2110,8 +2110,9 @@ impl SpatialSim {
         //    indexed by `PendingStationId`, and station adds run before
         //    removals, so reuses precede tail-pushes — each `add` is a
         //    reuse-overwrite or the immediate tail). Then drain the
-        //    two transitional channels (`stations_woken` from #103,
-        //    `pending_drone_count_ops` from Phase 7a-iii).
+        //    Phase-7c port-observable wake channel (replaces the pre-7c
+        //    `stations_woken` channel from #103) AND the
+        //    `pending_drone_count_ops` channel (from Phase 7a-iii).
         //
         // Phase 7a-iii: `successful_dirty_marks` collects the StationIds
         // of drone-count ops that applied successfully; we defer their
@@ -2214,19 +2215,27 @@ impl SpatialSim {
                         }
                     }
                 }
-                // Phase 7a-ii channel A drain: apply commit-time station
-                // wakes onto the spatial-owned `is_awake` after the
-                // add-mirror (so any same-batch Pending station's slot
-                // exists before its wake fires). The wake's
+                // Phase 7c (#106): apply commit-time station wakes
+                // onto the spatial-owned `is_awake` after the add-mirror
+                // (so any same-batch Pending station's slot exists
+                // before its wake fires). The observables ride
+                // `CommitResult.port_observables` (return-value field,
+                // pushed by `apply_station_slot_*` helpers in
+                // `factory_core::world::mutation`) — no segment lock
+                // needed for the drain, only the spatial guard. Bare
+                // callers receive the field and ignore it harmlessly
+                // (same contract as the pre-7c `stations_woken`).
+                // The wake's
                 // `wake_trace::record_immediate(WakeKind::Station, idx)`
                 // emits in the same ambient `wake_trace::current_tick`
-                // the ex-`SegmentStationArrays::wake` would have used
-                // (no `set_current_tick` happens between core's commit
-                // and this synchronous drain) ⇒ same bucket, same
-                // sorted multiset ⇒ wake_traj byte-identical.
-                // Transitional, retired by #106.
-                for &sid in &cr_mut.stations_woken {
-                    s.station_index_mut().wake(sid);
+                // the pre-7c `stations_woken` drain (and the
+                // pre-7a-ii `SegmentStationArrays::wake` before it)
+                // would have used (no `set_current_tick` happens
+                // between core's commit and this synchronous drain) ⇒
+                // same bucket, same sorted multiset ⇒ wake_traj
+                // BYTE-IDENTICAL.
+                for obs in &cr_mut.port_observables {
+                    s.station_index_mut().wake(obs.port.port.station);
                 }
                 #[cfg(feature = "sanity-check")]
                 debug_assert_eq!(
@@ -2637,21 +2646,30 @@ impl crate::composition::Addon for SpatialSim {
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
 
-        // Phase 7a-ii sanity-check: `Segment.pending_station_wakes` is
-        // the transitional core→spatial wake channel filled during
-        // `run_closed_tick_core_wave` and drained in `post_core`. It
-        // is empty at every tick boundary by construction. A non-empty
-        // entry here means either the previous tick's `post_core` did
-        // not run (broken driver) or a new push site bypassed the
-        // contract — both regressions.
+        // Phase 7c (#106): `Segment.port_observables` is the post-7c
+        // **tick-time** wake channel — filled during
+        // `run_closed_tick_core_wave` by `wake_station_slot_neighbors`
+        // upstream + `wake_station`; drained in `post_core` via
+        // `take_port_observables()`. The commit-time half rides
+        // `CommitResult.port_observables` (return-value Vec on
+        // `commit_segment_batch_paired`'s commit pass) and never
+        // touches this field — so the "empty at tick start"
+        // invariant holds even across mutation-ingress between
+        // ticks. A non-empty entry here means either the previous
+        // tick's `post_core` did not run (broken driver) or a new
+        // push site bypassed the contract — both regressions. Field
+        // is `pub(super)` + `port_observables_len_for_sanity_check`
+        // is the narrow public accessor for this check (drain uses
+        // the sibling `take_port_observables()`).
         #[cfg(feature = "sanity-check")]
         for (seg_id, seg_arc) in core.all_segments_with_ids() {
             let seg = seg_arc.lock().expect("segment lock poisoned");
+            let port_observables_len = seg.port_observables_len_for_sanity_check();
             debug_assert!(
-                seg.pending_station_wakes.is_empty(),
-                "Segment.pending_station_wakes non-empty at tick start for segment {seg_id:?} \
-                 (len={}) — last tick's post_core didn't drain it, OR a new pusher leaked",
-                seg.pending_station_wakes.len(),
+                port_observables_len == 0,
+                "Segment.port_observables non-empty at tick start for segment {seg_id:?} \
+                 (len={port_observables_len}) — last tick's post_core didn't drain it, OR a \
+                 new pusher leaked",
             );
         }
 
@@ -2832,10 +2850,25 @@ impl crate::composition::Addon for SpatialSim {
                         &mut applied_log,
                     );
                 }
+                // Phase 7c (#106): rebuild pickup broadcasts BEFORE
+                // apply_scheduler_event runs. The pre-7c mixed
+                // `PortSupplyObservable` had `available_local_drones` /
+                // `available_global_drones` baked in at apply time
+                // (before Dispatch could decrement them); post-7c the
+                // observable is pure-core and the join happens here at
+                // rebuild — so we must rebuild BEFORE the scheduler
+                // events decrement available_drones (via
+                // `apply_scheduler_event(Dispatch)`'s
+                // `dispatch_drone_for_mode`). Within-tick ordering
+                // shift only — apply_scheduler_event itself is unmoved
+                // relative to apply_core_effect's wake() calls;
+                // wake_traj BYTE-IDENTICAL. state_traj BYTE-IDENTICAL
+                // (the joined values in CapacityUpdate now match the
+                // pre-7c snapshot-at-apply-time values exactly).
+                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
                 for se in &scheduler_events {
                     crate::segment_spatial_state::apply_scheduler_event(&mut spatial, id, se);
                 }
-                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
             }
         }
     }
@@ -2857,23 +2890,31 @@ impl crate::composition::Addon for SpatialSim {
                 .expect("segment_spatial entry missing")
                 .lock()
                 .expect("spatial lock poisoned");
-            // Phase 7a-ii channel B drain: apply core's tick-time
-            // station-wake requests (pushed by `wake_station_slot_
-            // neighbors` upstream + `wake_station` during
-            // `run_closed_tick_core_wave`) onto the spatial-owned
-            // `is_awake` BEFORE `generate_demand_requests` reads it.
-            // `mem::take` releases the `&mut segment` field borrow so
-            // the subsequent `segment.port_power_parts_mut()` can
-            // acquire its multi-field borrow. The wake's
+            // Phase 7c (#106): drain the post-7c
+            // `Segment.port_observables` channel — the **tick-time**
+            // wake channel (replaces the pre-7c `pending_station_wakes`
+            // 1:1 with the StationId now riding a `PortObservable`
+            // carrier). The commit-time half is separate and drains
+            // synchronously inside `commit_segment_batch_paired` from
+            // `CommitResult.port_observables`; this drain does not
+            // see commit-time pushes.
+            //
+            // Apply station wakes onto the spatial-owned `is_awake`
+            // BEFORE `generate_demand_requests` reads it. The
+            // `take_port_observables()` accessor's mem::take semantics
+            // release the `&mut segment` field borrow so the
+            // subsequent `segment.port_power_parts_mut()` can acquire
+            // its multi-field borrow. The wake's
             // `wake_trace::record_immediate(WakeKind::Station, idx)`
             // emits in the same ambient `wake_trace::current_tick` the
-            // ex-core-side `wake()` would have used (set once in
+            // pre-7c `pending_station_wakes` drain (and the ex-core-side
+            // `wake()` before it) would have used (set once in
             // `pre_core_structural`; not advanced by `advance_tick`) ⇒
             // same bucket, same sorted multiset ⇒ wake_traj
-            // byte-identical. Transitional, retired by #106.
-            let pending_wakes = std::mem::take(&mut segment.pending_station_wakes);
-            for sid in pending_wakes {
-                spatial.station_index_mut().wake(sid);
+            // BYTE-IDENTICAL.
+            let observables = segment.take_port_observables();
+            for obs in observables {
+                spatial.station_index_mut().wake(obs.port.port.station);
             }
             let (port, power, id, ctick) = segment.port_power_parts_mut();
             crate::segment_spatial_state::generate_demand_requests(

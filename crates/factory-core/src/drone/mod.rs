@@ -179,7 +179,7 @@ use factory_types::{SegmentId, Ticks};
 pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
 pub use effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
-    EffectKind, EnqueuedEffect, PortSupplyObservable, StructuralEvent,
+    EffectKind, EnqueuedEffect, PortObservable, StructuralEvent,
 };
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;

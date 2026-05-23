@@ -1,5 +1,5 @@
 use crate::drone::config::StationConfig;
-use crate::drone::{SegmentPortState, StationInfoCoreFields, StationSlotInfo};
+use crate::drone::{PortObservable, SegmentPortState, StationInfoCoreFields, StationSlotInfo};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -208,38 +208,52 @@ pub struct Segment {
     /// Accumulated metrics for batch execution (reset manually or per-run).
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) batch_metrics: BatchExecutionMetrics,
-    /// **Transitional, removed by #106.** Stations whose `is_awake`
-    /// core would have set (via the ex-`SegmentStationArrays::wake`)
-    /// during this tick — pushed by per-tick core paths after the
-    /// Phase 7a-ii relocation: `wake_station_slot_neighbors`'s
-    /// upstream branch and the `wake_station` pub method (the only
-    /// caller of which is `prepare_and_run_segment`, for
-    /// power-buffer-charged stations). `factory_spatial::SpatialSim::
-    /// post_core` drains this `Vec` per-segment via `std::mem::take`
-    /// before `generate_demand_requests` reads `is_awake`, and
-    /// applies `spatial.station_index.wake(sid)` for each entry.
+    /// Phase 7c (#106): post-7c **tick-time** wake channel — the
+    /// per-segment per-tick log of [`PortObservable`] events from
+    /// tick-time wake sites. Replaces the pre-7c
+    /// `pending_station_wakes: Vec<StationId>` (1:1 retitling with
+    /// the observable carrying transition bits + field values).
+    ///
+    /// **Counterpart**: the commit-time half lives on
+    /// `crate::world::mutation::CommitResult.port_observables` (a
+    /// return-value field on the bare commit path; bare callers
+    /// ignore it harmlessly). Same observable type, two different
+    /// ownership/drain regimes — split because commingling on
+    /// `Segment` leaked across bare-commit boundaries and tripped the
+    /// `SpatialSim::pre_core_structural` sanity-check.
+    ///
+    /// **Tick-time push sites (2)**:
+    /// * `wake_station_slot_neighbors` upstream branch (only when
+    ///   `wake_upstream == became_non_full` is true at the per-slot
+    ///   destructive consume).
+    /// * `wake_station` (unconditional per call, sole caller
+    ///   `prepare_and_run_segment` for power-buffer-charged stations).
+    ///
+    /// One push per pre-7c `pending_station_wakes.push` site —
+    /// cardinality preserved → wake_traj BYTE-IDENTICAL.
+    ///
+    /// **Drain**: `factory_spatial::SpatialSim::post_core` calls
+    /// `take_port_observables()` per segment before
+    /// `generate_demand_requests` reads spatial `is_awake`, and
+    /// applies `spatial.station_index.wake(obs.port.port.station)`
+    /// per event.
     ///
     /// Empty at every tick boundary by construction (filled in
     /// `run_closed_tick_core_wave`, drained in `post_core`, both
     /// inside one `CompositionDriver::run`). `#[rkyv(with = Skip)]`
-    /// ⇒ excluded from snapshot / save / `state_hash`. The optional
-    /// sanity-check assert in `SpatialSim::pre_core_structural` (head
-    /// of every tick) enforces "empty at tick start" — catches an
-    /// undriven core tick or a missed drain.
+    /// ⇒ excluded from snapshot / save / `state_hash`. The
+    /// sanity-check assert in `SpatialSim::pre_core_structural`
+    /// enforces "empty at tick start" via
+    /// [`Self::port_observables_len_for_sanity_check`].
     ///
-    /// #106 makes `PortObservable` expose `became_non_*` +
-    /// `available_energy`, and spatial wakes its own stations from
-    /// observables; this `Vec` and its drain MUST be deleted in the
-    /// same commit — **including the temporarily-widened `pub`
-    /// visibility below**, which exists only so
-    /// `factory_spatial::SpatialSim::post_core`'s `mem::take` drain
-    /// can reach the field cross-crate (sibling transient fields like
-    /// [`Segment::batch_metrics`] are `pub(super)` because they have
-    /// no cross-crate consumer; this field's `pub` is the deliberate
-    /// transitional exception). Any new drain point (or new pusher
-    /// routing through it) is a regression.
+    /// **Visibility**: `pub(super)` for core-local push callers; the
+    /// cross-crate drain uses the `pub fn take_port_observables(&mut self)`
+    /// method accessor below (NOT a widened `pub` field — narrower
+    /// than the pre-7c `pending_station_wakes` exception, which made
+    /// the field itself `pub`). This closes the §7 maintenance-clause
+    /// IOU on `pending_station_wakes` `pub`-visibility.
     #[rkyv(with = rkyv::with::Skip)]
-    pub pending_station_wakes: Vec<StationId>,
+    pub(super) port_observables: Vec<PortObservable>,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -609,10 +623,15 @@ impl Segment {
             // Batch execution (will be computed below alongside execution_order)
             batch_schedule: BatchSchedule::default(),
             batch_metrics: BatchExecutionMetrics::default(),
-            // Phase 7a-ii: transitional core→spatial wake channel
-            // (empty at every tick boundary; drained in
-            // `SpatialSim::post_core`).
-            pending_station_wakes: Vec::new(),
+            // Phase 7c (#106): post-7c tick-time wake channel;
+            // replaces the pre-7c `pending_station_wakes` (1:1
+            // retitling with the StationId now riding a
+            // `PortObservable` carrier). Tick-time pushes only —
+            // commit-time observables ride
+            // `CommitResult.port_observables` (return-value Vec).
+            // Empty at every tick boundary; drained in
+            // `SpatialSim::post_core` via `take_port_observables()`.
+            port_observables: Vec::new(),
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -1864,19 +1883,33 @@ impl Segment {
             }
         }
         if wake_upstream {
-            // Space opened in a demand slot → request a station wake
-            // for demand re-evaluation. Phase 7a-ii (closed-core
-            // boundary): `is_awake` moved to
-            // `factory_spatial::SegmentStationSpatialIndex`, so push
-            // the wake request onto the transitional per-segment
-            // channel (`SpatialSim::post_core` drains it before
-            // `generate_demand_requests` reads `is_awake`). The cache
-            // dirty mark is already covered by
-            // `execute_station_slot:1751` — the unconditional
-            // `self.mark_station_dirty(station_id)` there is the sole
-            // caller-side mark, and this fn is `pub(super)` with
-            // `execute_station_slot:1785` as its sole call site.
-            self.pending_station_wakes.push(station_id);
+            // Space opened in a slot → request a station wake for
+            // demand re-evaluation. Phase 7c (#106): replaces the
+            // pre-7c `pending_station_wakes.push(station_id)` with a
+            // [`PortObservable`] push onto the post-7c
+            // [`Segment::port_observables`] channel. The observable is
+            // snapshot from the just-consumed slot state via
+            // [`SegmentPortState::snapshot_port_observable`] — the
+            // snapshot reads `became_non_*` non-destructively
+            // (`check_and_clear_transitions` has already cleared the
+            // bools at this point), so we override
+            // `became_non_full`/`became_non_empty` from the
+            // just-consumed `(wake_upstream, wake_downstream)` locals
+            // to carry the authoritative transition state to the
+            // consumer (codex round-1 GO confirmation: this preserves
+            // ordering vs reshuffling the bool clear). The cache
+            // dirty mark is already covered by `execute_station_slot`'s
+            // unconditional `self.mark_station_dirty(station_id)`.
+            let observable = {
+                let segment_id = self.id();
+                let port = &self.port_state;
+                let power = &self.power_buffers;
+                let mut obs = port.snapshot_port_observable(segment_id, station_id, slot_id, power);
+                obs.became_non_full = wake_upstream;
+                obs.became_non_empty = wake_downstream;
+                obs
+            };
+            self.port_observables.push(observable);
 
             if let Some(belts) = self.station_slot_input_belts.get(&key) {
                 let belt_sleep_arrays = &mut self.belt_sleep_arrays;
@@ -1890,17 +1923,60 @@ impl Segment {
     }
 
     /// Requests a station wake for the current tick + marks the cache
-    /// dirty. Phase 7a-ii (closed-core boundary): `is_awake` lives on
-    /// `factory_spatial::SegmentStationSpatialIndex`, so the wake is
-    /// recorded on the per-segment
-    /// [`Segment::pending_station_wakes`] channel (drained by
-    /// `SpatialSim::post_core` before `generate_demand_requests` reads
-    /// `is_awake`). The cache dirty mark is unbundled from the
-    /// (ex-`SegmentStationArrays::wake`) `wake(.., Some(tracking))`
+    /// dirty. Phase 7c (#106): the wake is recorded as a
+    /// [`PortObservable`] push onto the post-7c
+    /// `Segment.port_observables` channel (replaces the pre-7c
+    /// `pending_station_wakes.push(station_id)`). The observable
+    /// targets `StationSlotId(0)` — station-level wake (matches
+    /// [`crate::drone::CorePort`]'s `StationSlotId(0)` convention for
+    /// station-level identity, e.g. the energy-buffer endpoint of
+    /// [`crate::drone::CoreEffect::PortEnergyWithdraw`]). Transition
+    /// bits are `false` (this is an unconditional wake, not a
+    /// transition-driven one) — the consumer wakes per observable
+    /// regardless of bits, matching today's `wake_station`-driven
+    /// unconditional wake. The cache dirty mark is unbundled from
+    /// the (ex-`SegmentStationArrays::wake`) `wake(.., Some(tracking))`
     /// call and made explicit here.
     pub fn wake_station(&mut self, station_id: StationId) {
         self.mark_station_dirty(station_id);
-        self.pending_station_wakes.push(station_id);
+        let observable = {
+            let segment_id = self.id();
+            let port = &self.port_state;
+            let power = &self.power_buffers;
+            port.snapshot_port_observable(segment_id, station_id, StationSlotId(0), power)
+        };
+        self.port_observables.push(observable);
+    }
+
+    /// Phase 7c (#106): cross-crate drain of the per-segment
+    /// **tick-time** [`PortObservable`] log. Called by
+    /// `factory_spatial::SpatialSim::post_core` to apply tick-time
+    /// station wakes onto the spatial-owned `is_awake`. The
+    /// counterpart commit-time channel rides
+    /// `crate::world::mutation::CommitResult.port_observables` (a
+    /// return-value Vec, drained synchronously inside
+    /// `SpatialSim::commit_segment_batch_paired`) — that Vec is
+    /// separate and does NOT flow through this accessor.
+    ///
+    /// Returns the current `Vec<PortObservable>` and replaces the
+    /// field with an empty Vec — the post-drain invariant is that
+    /// `port_observables.is_empty()`. The `pub` accessor is the
+    /// narrower replacement for the pre-7c
+    /// `pub pending_station_wakes` field exception: external callers
+    /// observe only the drain operation, not the field's existence.
+    pub fn take_port_observables(&mut self) -> Vec<PortObservable> {
+        std::mem::take(&mut self.port_observables)
+    }
+
+    /// Phase 7c (#106): non-destructive length read of the
+    /// `port_observables` field for the
+    /// `factory_spatial::SpatialSim::pre_core_structural` "empty at
+    /// tick boundary" sanity-check. Returns the current Vec length
+    /// without taking ownership; cross-crate-callable via this
+    /// narrower `pub` accessor (so we don't have to widen the field
+    /// itself to `pub`).
+    pub fn port_observables_len_for_sanity_check(&self) -> usize {
+        self.port_observables.len()
     }
 
     /// Returns the `factory-core`-owned half of a station's observable

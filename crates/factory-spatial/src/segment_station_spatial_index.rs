@@ -11,9 +11,14 @@
 //! * `is_awake`, `wake_at_tick` (logistics-scheduling wake state) —
 //!   **spatial-owned-mutable** (Phase 7a-ii); written by demand-gen
 //!   (`segment_spatial_state::generate_demand_requests`), by per-segment
-//!   effect application, and by the two transitional core→spatial
-//!   wake channels (`CommitResult.stations_woken` + the per-segment
-//!   `Segment.pending_station_wakes` scratch, both retired by #106).
+//!   effect application, and by the post-#106 wake channels:
+//!   commit-time (`CommitResult.port_observables`) drained in
+//!   `commit_segment_batch_paired`; tick-time
+//!   (`Segment.port_observables`) drained in `post_core`. Each drained
+//!   observable's `port.port.station` is wake()d on the spatial-owned
+//!   `is_awake` (1:1 retitling of the pre-7c StationId channels —
+//!   `CommitResult.stations_woken` + `Segment.pending_station_wakes`
+//!   — with the StationId now riding a `PortObservable` carrier).
 //! * `available_local_drones` / `in_flight_local_drones` /
 //!   `available_global_drones` / `in_flight_global_drones` (drone
 //!   reservoir) — **spatial-owned-mutable** (Phase 7a-iii); post-Phase-7b

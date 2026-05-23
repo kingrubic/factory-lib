@@ -418,6 +418,28 @@ impl StationSlots {
         Some((non_empty, non_full))
     }
 
+    /// Phase 7c (#106): non-destructive read of `became_non_empty` for
+    /// a slot. Returns `false` if `slot_idx` is out of bounds. Used by
+    /// [`crate::drone::SegmentPortState::snapshot_port_observable`] to
+    /// fold transition bits into the pure-core [`crate::drone::PortObservable`]
+    /// projection without disturbing the destructive consume contract
+    /// of [`Self::check_and_clear_transitions`] (which the intra-core
+    /// belt-wake path still relies on).
+    #[inline]
+    pub fn became_non_empty_at(&self, slot_idx: usize) -> bool {
+        self.became_non_empty
+            .get(slot_idx)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    /// Phase 7c (#106): non-destructive read of `became_non_full` for
+    /// a slot. See [`Self::became_non_empty_at`] for the contract.
+    #[inline]
+    pub fn became_non_full_at(&self, slot_idx: usize) -> bool {
+        self.became_non_full.get(slot_idx).copied().unwrap_or(false)
+    }
+
     // -------------------------------------------------------------------------
     // Buffer Topology
     // -------------------------------------------------------------------------
@@ -715,11 +737,16 @@ pub struct SegmentStationArrays {
     // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
     // scheduler reads/writes them; core's deterministic tick never
     // does. Core sites that previously fired
-    // `SegmentStationArrays::wake` now record onto two transitional
-    // wake channels (`CommitResult.stations_woken` for commit-time
-    // mutation-apply helpers; `Segment.pending_station_wakes` for the
-    // per-tick `wake_station_slot_neighbors` + `wake_station` sites)
-    // that `SpatialSim` drains; both retired by #106.
+    // `SegmentStationArrays::wake` push `PortObservable` events onto
+    // two **post-#106** wake channels: commit-time
+    // (`CommitResult::port_observables` for the per-op apply helpers
+    // in `world/mutation.rs`) and tick-time
+    // (`Segment::port_observables` for the per-tick
+    // `wake_station_slot_neighbors` + `wake_station` sites);
+    // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
+    // them respectively. These replaced the pre-7c transitional
+    // `CommitResult.stations_woken` + `Segment.pending_station_wakes`
+    // (deleted by #106).
     //
     // Phase 7a-iii (closed-core boundary): the per-station drone
     // reservoir (4 `available_*` / `in_flight_*` columns) AND the

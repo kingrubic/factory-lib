@@ -155,8 +155,11 @@ use crate::Ticks;
 /// being **sorted before hashing** is what makes
 /// `record_immediate` relocations within the same tick / same
 /// `commit_segment_batch_paired` wake_traj-byte-identical (the
-/// load-bearing claim for Phase 7a-ii's [`crate::world::Segment::pending_station_wakes`]
-/// and `CommitResult::stations_woken` transitional drain channels).
+/// load-bearing claim for Phase 7c's
+/// `crate::world::Segment.port_observables` tick-time wake channel
+/// and [`crate::world::mutation::CommitResult::port_observables`]
+/// commit-time wake channel — the post-7c replacements for the pre-7c
+/// `pending_station_wakes` / `stations_woken` channels).
 /// **Do not call this mid-tick from an addon** — doing so would change
 /// the bucket and break the byte-identity argument.
 #[inline]

@@ -24,10 +24,19 @@
 //!   per cancellable substrate-effect variant. Agent-side scheduler
 //!   events use a separate kind enum
 //!   (`factory_spatial::segment_spatial_state::SchedulerEventKindTag`).
+//! * [`PortObservable`] — Phase 7c (#106): the pure-core port-supply
+//!   observable projection, replacing the pre-7c mixed
+//!   `PortSupplyObservable`. Carries substrate-only fields
+//!   (`{port, station_present, available, push_enabled,
+//!   available_energy, became_non_full, became_non_empty}`). Consumed
+//!   by `AppliedPortWithdraw` for capacity rebroadcast (joined
+//!   consumer-side into `CapacityUpdate`) AND by the
+//!   `Segment.port_observables` wake channel (drained by
+//!   `factory_spatial::SpatialSim`'s commit-time + tick-time paths).
 //! * [`AppliedPortWithdraw`] — the per-tick ephemeral log core appends,
 //!   one per applied [`CoreEffect::PortWithdraw`], in exact application
 //!   order, so the capacity rebroadcast can be reconstructed
-//!   byte-identically.
+//!   byte-identically. Carries a [`PortObservable`] post-7c.
 //! * [`CancelOp`] — the cancel-lane translation target of a
 //!   [`factory_spatial_types::DemandExpired`].
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
@@ -35,9 +44,10 @@
 //! Phase 7b's `SAVE_VERSION 9 → 10` bump reflects the variant set
 //! changing (`StationDrone` deleted, `PortEnergyWithdraw` added; the
 //! `EffectKind` rename); the SPATIAL_PROTOCOL bump tracks the new
-//! spatial-side scheduler queue field.
+//! spatial-side scheduler queue field. Phase 7c (#106) is byte-neutral
+//! — the observable split is in-memory only (no rkyv derive on
+//! `PortObservable` / `AppliedPortWithdraw`).
 
-use factory_spatial_types::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId, StationId,
     Ticks, TransportMode,
@@ -138,35 +148,60 @@ pub struct EnqueuedEffect {
     pub effect: CoreEffect,
 }
 
-/// The exact inputs `broadcast_slot_capacity` reads to build a
-/// `CapacityUpdate`. `station_present == false` reproduces today's
-/// `config(station).is_none()` early-return (no rebroadcast pushed).
+/// The pure-core port observable projection (Phase 7c / #106): names
+/// only substrate concepts — `{port, station_present, available,
+/// push_enabled, available_energy, became_non_*}`. **No agent vocab**
+/// (no coordinates, no network_id, no drone counts) — those are
+/// composed consumer-side via
+/// `factory_spatial::observable_join::PortSupplyJoined`
+/// from the consumer's per-station index.
 ///
-/// Captured **immediately after** the item-count decrement so any
-/// same-tick earlier substrate effect on this station is already
-/// reflected — identical to today's synchronous read inside
-/// `broadcast_slot_capacity`.
+/// Captured **immediately after** the underlying substrate mutation
+/// (e.g. a `PortWithdraw` item-count decrement) so any same-tick
+/// earlier substrate effect on this station is already reflected.
+/// `station_present == false` reproduces today's `config(station).is_none()`
+/// early-return (no rebroadcast pushed by the spatial consumer).
+///
+/// Used by:
+/// 1. [`AppliedPortWithdraw`] for the capacity-rebroadcast
+///    reconstruction (joined consumer-side into `CapacityUpdate`).
+/// 2. The post-#106 wake channel (`crate::world::Segment.port_observables`)
+///    — every wake-source push site captures the post-mutation slot
+///    state, and the spatial drain calls `wake()` per event.
 #[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PortSupplyObservable {
+pub struct PortObservable {
+    pub port: CorePort,
     pub station_present: bool,
     pub available: u16,
     pub push_enabled: bool,
-    pub available_local_drones: u16,
-    pub available_global_drones: u16,
-    pub coordinates: GlobalPosition,
-    pub network_id: DroneNetworkId,
     pub available_energy: CompactEnergy,
+    /// `true` iff the slot went from `item_count >= capacity` to
+    /// `item_count < capacity` since the last per-slot consume.
+    /// Today's intra-core belt-wake reads the per-slot bool storage
+    /// destructively; this field carries the same signal for the
+    /// spatial consumer.
+    pub became_non_full: bool,
+    /// `true` iff the slot went from empty to non-empty since the
+    /// last per-slot consume.
+    pub became_non_empty: bool,
 }
 
 /// Per-tick ephemeral record core appends during the effect-lane drain,
 /// one per applied [`CoreEffect::PortWithdraw`], in exact application
 /// order. **Not serialized** — pure within-tick scratch, consumed the
 /// same tick by the capacity-rebroadcast reconstruction.
+///
+/// Phase 7c (#106): the embedded observable is the pure-core
+/// [`PortObservable`] (was the mixed `PortSupplyObservable` pre-7c).
+/// The 4 spatial-domain fields the legacy mixed observable carried
+/// (`coordinates`, `network_id`, `available_local_drones`,
+/// `available_global_drones`) are now joined consumer-side via
+/// `factory_spatial::observable_join::PortSupplyJoined`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppliedPortWithdraw {
     pub port: CorePort,
     pub item: ItemType,
-    pub observable: PortSupplyObservable,
+    pub observable: PortObservable,
 }
 
 /// Cancel-lane op — **self-contained** as of factory-spatial Step 5b

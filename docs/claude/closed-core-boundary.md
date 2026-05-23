@@ -118,12 +118,15 @@ consumer's queue.
 Core emits a **purely-core** port projection — no consumer
 vocabulary:
 
-```
-PortObservable {
-    port_identity,
-    available, push_enabled, station_present,    // slot/port state
-    available_energy,                             // power buffer
-    became_non_full, became_non_empty,            // capacity transitions
+```rust
+pub struct PortObservable {
+    pub port: CorePort,                           // (segment, station, slot)
+    pub station_present: bool,
+    pub available: u16,
+    pub push_enabled: bool,
+    pub available_energy: CompactEnergy,
+    pub became_non_full: bool,
+    pub became_non_empty: bool,
     // — no coordinates, no network_id, no drone counts —
 }
 ```
@@ -131,10 +134,21 @@ PortObservable {
 Each consumer maintains its **own per-station agent index**
 (`{coordinates, network_id, reservoir, ...}` for the drone consumer)
 and **joins** core's projection with its index by port id to form
-its scheduling input. Today the observable mixes core and spatial
-fields (`PortSupplyObservable` in `effect.rs:142-151` carries
-`coordinates`/`network_id`/`available_local/global_drones`); under
-the target design the consumer composes those from its own state.
+its scheduling input. Phase 7c (#106) landed this: core's
+[`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
+is the pure-core projection;
+[`factory_spatial::observable_join::PortSupplyJoined`](../../crates/factory-spatial/src/observable_join.rs)
+is the consumer-side join (drone consumer's `{coordinates, network_id,
+available_local_drones, available_global_drones}` composed from the
+per-segment `SegmentStationSpatialIndex`). The pre-7c mixed
+`PortSupplyObservable` was deleted along with the channel-rename
+follow-on (`CommitResult.stations_woken` →
+`CommitResult.port_observables: Vec<PortObservable>` and
+`Segment.pending_station_wakes` → `Segment.port_observables:
+Vec<PortObservable>`); the spatial `SpatialSim` drains both
+post-7c channels and calls `station_index.wake(obs.port.port.station)`
+per event (1:1 retitling, wake-cardinality preserved → wake_traj
+BYTE-IDENTICAL, no version bumps).
 
 ### 2.3 Structural events
 

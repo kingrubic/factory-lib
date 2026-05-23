@@ -24,6 +24,7 @@ pub mod composition;
 pub mod drone_coord;
 pub mod flight;
 pub mod network;
+pub mod observable_join;
 pub mod queues;
 pub mod segment_spatial_state;
 pub mod segment_station_spatial_index;
@@ -40,6 +41,7 @@ pub use flight::{
     ObservedFlightState,
 };
 pub use network::DroneNetwork;
+pub use observable_join::PortSupplyJoined;
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;
 pub use segment_station_spatial_index::SegmentStationSpatialIndex;

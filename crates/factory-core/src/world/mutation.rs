@@ -57,7 +57,9 @@
 //!
 //! Recipe and buffer changes are reported in [`CommitResult::recipe_changes`].
 
-use crate::drone::{CorePort, DroneError, SlotMode, StationConfig, StructuralEvent};
+use crate::drone::{
+    CorePort, DroneError, PortObservable, SlotMode, StationConfig, StructuralEvent,
+};
 use crate::fluid::{
     FluidConnectionMutationResult, FluidDisconnectionMutationResult, FluidNodeError,
     FluidNodeRemovalResult, PassiveFluidSourceError,
@@ -1538,28 +1540,35 @@ pub struct CommitResult {
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
     pub removed_stations: Vec<StationId>,
-    /// **Transitional, removed by #106.** Stations whose `is_awake`
-    /// core would have set (via the ex-`SegmentStationArrays::wake`)
-    /// during this commit — populated by the per-op apply helpers
-    /// `apply_station_slot_add_items`, `apply_station_slot_remove_items`,
-    /// `apply_station_drone_count_op`. The Phase 7a-ii closed-core-
-    /// boundary cut moved `is_awake` to
-    /// `factory_spatial::SegmentStationSpatialIndex`, so core can no
-    /// longer write the wake state itself; instead it records the
-    /// woken station id here and `factory_spatial::SpatialSim::commit_segment_batch_paired`
-    /// drains this vec after its add-mirror loop and applies
-    /// `spatial.station_index.wake(sid)` (slot exists because adds
-    /// mirror first). Bare `Universe::commit_segment_batch` /
+    /// Phase 7c (#106): post-7c commit-time wake channel — replaces
+    /// the pre-7c `stations_woken: Vec<StationId>`. PortObservables
+    /// pushed by the per-op apply helpers (`apply_station_slot_add_items`,
+    /// `apply_station_slot_remove_items`) during the inner commit pass.
+    /// One push per apply call, unconditional (matches the pre-7c
+    /// `stations_woken.push(station_id)` cardinality).
+    ///
+    /// **Drain**: `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// drains this Vec after its add-mirror loop and applies
+    /// `spatial.station_index.wake(obs.port.port.station)` per
+    /// observable — same wake_trace ambient-tick bucket the pre-7c
+    /// `stations_woken` drain used; wake_traj BYTE-IDENTICAL.
+    ///
+    /// **Bare-caller behavior**: bare `Universe::commit_segment_batch` /
     /// `SegmentMutation::commit_default` (test-only, spatial-less)
     /// callers receive the field and ignore it harmlessly — no
-    /// `is_awake` to lose.
+    /// `is_awake` to lose (matches the pre-7c `stations_woken`
+    /// bare-caller contract; this is the load-bearing reason the
+    /// commit-time channel rides `CommitResult` rather than
+    /// `Segment.port_observables` — the latter would leak across
+    /// bare-commit boundaries and trip the
+    /// `SpatialSim::pre_core_structural` sanity-check).
     ///
-    /// #106 makes `PortObservable` expose `became_non_*` +
-    /// `available_energy`, and spatial wakes its own stations from
-    /// observables; this vec and its drain MUST be deleted in the
-    /// same commit as that change. Any new caller / any new tunnel of
-    /// `stations_woken` through additional APIs is a regression.
-    pub stations_woken: Vec<StationId>,
+    /// **Separate from `Segment.port_observables`**: this is the
+    /// commit-time half; the tick-time half lives on
+    /// `Segment.port_observables` (filled during
+    /// `run_closed_tick_core_wave`, drained in `SpatialSim::post_core`).
+    /// Same observable type, two different ownership/drain regimes.
+    pub port_observables: Vec<PortObservable>,
     /// **Transitional, removed by #108.** Per-op records produced by
     /// `apply_station_drone_count_op` so the spatial-side per-station
     /// drone reservoir + drone-count config (relocated by Phase 7a-iii
@@ -1572,8 +1581,10 @@ pub struct CommitResult {
     ///
     /// `SpatialSim::commit_segment_batch_paired` drains this AFTER
     /// the add-mirror loop (so newly-Pending stations have their
-    /// spatial columns seeded before the drain) and BEFORE the
-    /// `stations_woken` drain. On success: spatial-side
+    /// spatial columns seeded before the drain) and AFTER the
+    /// hoisted `take_port_observables()` for Phase 7c (#106) — the
+    /// observable drain replaced the pre-7c `stations_woken` drain.
+    /// On success: spatial-side
     /// `set_drone_count`, then `station_index.wake(sid)` inline, then
     /// a post-spatial-drop `segment.mark_stations_dirty_batch(...)`.
     /// On failure (`InsufficientAvailableDrones` /
@@ -6617,14 +6628,33 @@ fn apply_station_slot_add_items(
         return;
     };
     arrays.add_items(station_id, slot, quantity);
-    // Phase 7a-ii (closed-core boundary): `is_awake` relocated to
-    // `factory_spatial::SegmentStationSpatialIndex`; record the wake
-    // request on `CommitResult.stations_woken` (drained by
-    // `SpatialSim::commit_segment_batch_paired`) and mark the cache
-    // dirty explicitly (replaces the ex-`wake(.., Some(cache_tracking))`
-    // bundle).
     segment.mark_station_dirty(station_id);
-    result.stations_woken.push(station_id);
+    // Phase 7c (#106): push a `PortObservable` onto
+    // `result.port_observables` instead of the pre-7c
+    // `result.stations_woken.push(station_id)`. Commit-time channel
+    // — rides `CommitResult` (return value), bare callers ignore
+    // harmlessly. The tick-time channel
+    // (`Segment.port_observables`) is separate; commingling them
+    // would leak commit-time observables across bare-commit
+    // boundaries and trip `SpatialSim::pre_core_structural`'s
+    // sanity-check.
+    //
+    // The observable captures the slot's post-add state (including
+    // any `became_non_empty` transition naturally read from the
+    // bools, non-destructively).
+    // `SpatialSim::commit_segment_batch_paired` drains this Vec
+    // inside its spatial-guard block AFTER the add-mirror loop so
+    // any same-batch Pending station's spatial slot exists before
+    // its wake fires. The wake fires in the same ambient
+    // `wake_trace::current_tick` bucket the pre-7c `stations_woken`
+    // drain used → wake_traj BYTE-IDENTICAL.
+    let observable = {
+        let segment_id = segment.id();
+        let port = &segment.port_state;
+        let power = &segment.power_buffers;
+        port.snapshot_port_observable(segment_id, station_id, slot, power)
+    };
+    result.port_observables.push(observable);
     // Saturating mirrors `StationSlots::add_items` and the overlay
     // predictor; defense-in-depth against u16 overflow on wire input.
     result.op_results[op_index] = Some(OpResult::StationSlotAddItems(
@@ -6656,11 +6686,15 @@ fn apply_station_slot_remove_items(
     };
     let removed = quantity.min(count);
     arrays.remove_items(station_id, slot, removed);
-    // Phase 7a-ii (closed-core boundary): see comment in
-    // `apply_station_slot_add_items` — record wake on `result.stations_woken`
-    // and mark cache dirty explicitly.
     segment.mark_station_dirty(station_id);
-    result.stations_woken.push(station_id);
+    // Phase 7c (#106): see `apply_station_slot_add_items` above.
+    let observable = {
+        let segment_id = segment.id();
+        let port = &segment.port_state;
+        let power = &segment.power_buffers;
+        port.snapshot_port_observable(segment_id, station_id, slot, power)
+    };
+    result.port_observables.push(observable);
     result.op_results[op_index] = Some(OpResult::StationSlotRemoveItems(removed));
 }
 
@@ -6718,8 +6752,8 @@ fn apply_storage_mode(
 ///
 /// **NO dirty/wake at this step** — matches today's behavior where a
 /// failing `set_drone_count` short-circuits before
-/// `mark_station_dirty` / `stations_woken.push`. Both side effects
-/// move to the spatial drain's on-success arm + post-drain pass.
+/// `mark_station_dirty` / wake-push. Both side effects move to the
+/// spatial drain's on-success arm + post-drain pass.
 /// Infallible at this layer (the `Result` return is kept for
 /// signature parity with the apply-dispatch loop, but the body cannot
 /// fail).

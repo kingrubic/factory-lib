@@ -338,11 +338,52 @@ foundation" set is complete.**
   `PROTOCOL_VERSION` 27→28 (the changed `EnqueuedEffect` shape rides
   `WorldSnapshotBundle.segments`).
 
-The remaining IOU: pure-core observable projection (#106),
-carrier-clean `StructuralEvent` log (#107), SetStationDroneCount
-wire-op relocation (#108), client replication path (#109). When the
-whole phase lands the diagram above moves to its substrate↔consumer
-form and this doc's `pub` station_arrays note is retired.
+- **Phase 7c** (GH #106): observable split + channel retirement.
+  `PortSupplyObservable` (the pre-7c 8-field mixed substrate+consumer
+  observable) deleted; replaced by the pure-core
+  [`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
+  (7 fields: `{port, station_present, available, push_enabled,
+  available_energy, became_non_full, became_non_empty}`) + the
+  consumer-side
+  [`factory_spatial::PortSupplyJoined`](../../crates/factory-spatial/src/observable_join.rs)
+  (joins core observable with per-segment
+  `SegmentStationSpatialIndex`'s 4 spatial-domain fields:
+  `coordinates`, `network_id`, `available_local_drones`,
+  `available_global_drones`). The two pre-7c transitional wake
+  channels (`CommitResult.stations_woken` + `Segment.pending_station_wakes`)
+  are deleted and replaced by `Vec<PortObservable>` channels at the
+  same two ownership sites (`CommitResult.port_observables` for
+  commit-time, `Segment.port_observables` for tick-time —
+  `#[rkyv(with = Skip)]`, `pub(super)` field + the `pub fn
+  take_port_observables()` method accessor that closes the §7
+  maintenance-clause IOU on `pending_station_wakes`'s widened `pub`).
+  `apply_station_slot_{add,remove}_items` push to
+  `CommitResult.port_observables`; `wake_station_slot_neighbors`
+  upstream + `wake_station` push to `Segment.port_observables`.
+  `SpatialSim::commit_segment_batch_paired` drains the commit-time
+  Vec; `SpatialSim::post_core` drains the tick-time Vec; both call
+  `station_index.wake(obs.port.port.station)` per event. `rebuild_pickup_broadcasts`
+  reordered BEFORE `apply_scheduler_event` in `core_effect_phase`
+  so the join in `PortSupplyJoined::from_observable_and_index`
+  reads `available_drones` BEFORE `Dispatch` decrements it (matches
+  the pre-7c "snapshot-at-PortWithdraw-apply-time" timing exactly).
+  **No version bumps** (`PortObservable`/`AppliedPortWithdraw`/the
+  two channels are all in-memory or `#[rkyv(with = Skip)]`).
+  **wake_traj BYTE-IDENTICAL** (same per-site emit cardinality, same
+  ambient tick bucket — verified parity 5/5 NOT re-recorded);
+  **state_traj BYTE-IDENTICAL** (the rebuild reorder restores pre-7c
+  capture timing). The `StationSlots.became_non_*: Vec<bool>`
+  cleanup originally folded into #106 was deferred — analysis (see
+  #106 design comment §(c)) showed the bools are the per-slot
+  per-tick dedup substrate for the intra-core belt-wake path;
+  deleting them would either keep equivalent bookkeeping under a new
+  name or change wake cardinality. Tracked as #111 (defer-eligible).
+
+The remaining IOU: carrier-clean `StructuralEvent` log (#107),
+SetStationDroneCount wire-op relocation (#108), client replication
+path (#109). When the whole phase lands the diagram above moves to
+its substrate↔consumer form and this doc's `pub` station_arrays note
+is retired.
 
 Wake_traj byte-identity rests on `wake_trace::current_tick` being
 set once per production tick (`sim.rs`'s `pre_core_structural` hook)
