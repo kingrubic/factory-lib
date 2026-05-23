@@ -64,7 +64,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_spatial::{SpatialSim, TransportCostConfig};
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltSpeed, DroneNetworkId, ItemType, PowerNetworkRef, PowerNodeRef, SegmentId,
     SlotLimitConfigId, StationId, StationSlotId, StorageId, StorageRef,
@@ -358,12 +358,13 @@ fn add_supply_station(
             vec![StationSlotConfig::supply(item, STATION_CAPACITY, true)],
             SlotLimitConfigId(0),
         )
-        .with_drones(STATION_DRONES)
         .with_energy_buffer_capacity(STATION_ENERGY)
         .with_charge_rate(STATION_CHARGE),
         coordinates: coords,
         network_id: drone_net,
         power_network_id: power_local,
+        local_drones: DroneModeConfig::new(STATION_DRONES),
+        global_drones: DroneModeConfig::default(),
     });
     batch.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::storage(collection_storage_id),
@@ -406,12 +407,13 @@ fn add_demand_station(
             vec![StationSlotConfig::demand(item, STATION_CAPACITY)],
             SlotLimitConfigId(0),
         )
-        .with_drones(STATION_DRONES)
         .with_energy_buffer_capacity(STATION_ENERGY)
         .with_charge_rate(STATION_CHARGE),
         coordinates: coords,
         network_id: drone_net,
         power_network_id: power_local,
+        local_drones: DroneModeConfig::new(STATION_DRONES),
+        global_drones: DroneModeConfig::default(),
     });
     batch.add_edge(PendingEdgeSpec {
         from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),

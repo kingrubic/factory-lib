@@ -430,7 +430,21 @@ pub struct UnsubscribeWorld {
 ///   regrouping — `pending_demand_expired_applies` stays
 ///   `Vec<DemandExpired>` (the element-type change is α / 5b);
 ///   simulation behavior byte-identical (wake_traj unchanged).
-pub const PROTOCOL_VERSION: u32 = 26;
+/// - `27`: factory-spatial Phase 7a-iii (closed-core boundary) —
+///   `SegmentOp::AddStation` carries the widened `StationSpec`. Phase
+///   7a-iii relocates the per-station drone reservoir + the
+///   `StationConfig` drone-count slice (`local_drones` /
+///   `global_drones`) to `factory_spatial`'s
+///   `SegmentStationSpatialIndex`. `StationSpec` gains 2 new top-level
+///   fields (`local_drones: DroneModeConfig`,
+///   `global_drones: DroneModeConfig`) so the wire `AddStation` op
+///   still carries the data; `StationConfig` shrinks to substrate-only
+///   (slots, energy buffer, charge rate, slot-limit-config-id). The
+///   rkyv layout of `SegmentOp::AddStation { spec: StationSpec }`
+///   changes ⇒ `PROTOCOL_VERSION` bumps. `factory_core::world::SAVE_VERSION`
+///   8→9; `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 4→5
+///   (the relocated columns ride the spatial snapshot).
+pub const PROTOCOL_VERSION: u32 = 27;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

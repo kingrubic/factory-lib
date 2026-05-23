@@ -8,7 +8,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId};
 
 const ITEM_A: ItemType = 1;
@@ -63,7 +63,6 @@ fn station_charging_counts_as_demand() {
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(1)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -71,6 +70,8 @@ fn station_charging_counts_as_demand() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(1),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
@@ -166,7 +167,6 @@ fn station_demand_causes_brownout() {
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
     let mut batch = SegmentMutationBatch::new();
@@ -175,6 +175,8 @@ fn station_demand_causes_brownout() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(1),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)
@@ -240,7 +242,6 @@ fn remove_segment_cleans_up_station_demand() {
         vec![StationSlotConfig::supply(ITEM_A, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(1)
     .with_energy_buffer_capacity(10000)
     .with_charge_rate(1000);
     let mut batch = SegmentMutationBatch::new();
@@ -249,6 +250,8 @@ fn remove_segment_cleans_up_station_demand() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(1),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, segment_id, batch)

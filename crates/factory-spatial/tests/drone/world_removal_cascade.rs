@@ -26,7 +26,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::{FlightStatus, SpatialSim};
-use factory_spatial_types::{GlobalPosition, WorldCoords};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
@@ -142,7 +142,6 @@ fn build_push_supplier_segment(
         vec![StationSlotConfig::supply(ITEM_X, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(SUPPLIER_DRONES)
     .with_energy_buffer_capacity(10_000);
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
@@ -150,6 +149,8 @@ fn build_push_supplier_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
@@ -194,7 +195,6 @@ fn build_demander_segment(
         vec![StationSlotConfig::demand(ITEM_X, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(0)
     .with_energy_buffer_capacity(10_000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -202,6 +202,8 @@ fn build_demander_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::default(),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -340,22 +342,22 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         StationId::new(idx as u16)
     };
 
-    let supplier_in_flight_before = supplier_arc
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
+    let supplier_in_flight_before = spatial
+        .with_segment_spatial(supplier_seg_id, |s| {
+            s.station_index()
+                .in_flight_drones_for_mode(supplier_local, TransportMode::Local)
+        })
+        .unwrap_or(0);
     assert_eq!(
         supplier_in_flight_before, 1,
         "supplier should have exactly one drone in flight pre-cascade",
     );
-    let supplier_available_before = supplier_arc
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .available_drones_for_mode(supplier_local, TransportMode::Local);
+    let supplier_available_before = spatial
+        .with_segment_spatial(supplier_seg_id, |s| {
+            s.station_index()
+                .available_drones_for_mode(supplier_local, TransportMode::Local)
+        })
+        .unwrap_or(0);
     assert_eq!(
         supplier_available_before,
         SUPPLIER_DRONES - 1,
@@ -383,12 +385,12 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
          transition happens at apply_at_tick, not at cascade",
     );
 
-    let supplier_in_flight_post_cascade = supplier_arc
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
+    let supplier_in_flight_post_cascade = spatial
+        .with_segment_spatial(supplier_seg_id, |s| {
+            s.station_index()
+                .in_flight_drones_for_mode(supplier_local, TransportMode::Local)
+        })
+        .unwrap_or(0);
     assert_eq!(
         supplier_in_flight_post_cascade, supplier_in_flight_before,
         "in_flight counter must NOT change immediately after cascade — \
@@ -428,23 +430,23 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
         spatial.tick(&mut universe);
     }
 
-    let supplier_in_flight_after = supplier_arc
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .in_flight_drones_for_mode(supplier_local, TransportMode::Local);
+    let supplier_in_flight_after = spatial
+        .with_segment_spatial(supplier_seg_id, |s| {
+            s.station_index()
+                .in_flight_drones_for_mode(supplier_local, TransportMode::Local)
+        })
+        .unwrap_or(0);
     assert_eq!(
         supplier_in_flight_after, 0,
         "supplier in_flight must drain to zero after the re-queued Return \
          processes (was {supplier_in_flight_before} pre-cascade)",
     );
-    let supplier_available_after = supplier_arc
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .available_drones_for_mode(supplier_local, TransportMode::Local);
+    let supplier_available_after = spatial
+        .with_segment_spatial(supplier_seg_id, |s| {
+            s.station_index()
+                .available_drones_for_mode(supplier_local, TransportMode::Local)
+        })
+        .unwrap_or(0);
     assert_eq!(
         supplier_available_after, SUPPLIER_DRONES,
         "supplier available_drones must restore to {SUPPLIER_DRONES} \

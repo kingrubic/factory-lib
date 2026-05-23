@@ -78,7 +78,7 @@ use crate::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use crate::world::segment::NO_EDGE;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
@@ -1560,6 +1560,37 @@ pub struct CommitResult {
     /// same commit as that change. Any new caller / any new tunnel of
     /// `stations_woken` through additional APIs is a regression.
     pub stations_woken: Vec<StationId>,
+    /// **Transitional, removed by #108.** Per-op records produced by
+    /// `apply_station_drone_count_op` so the spatial-side per-station
+    /// drone reservoir + drone-count config (relocated by Phase 7a-iii
+    /// of the closed-core boundary) can apply the
+    /// `SetStationDroneCount` mutation cross-crate. Each entry is
+    /// `(op_index, station, mode, change)` — `op_index` so any
+    /// spatial-side validation failure can re-link to the original op
+    /// in `CommitFailures.failures`; `station` the resolved
+    /// `StationId`; `mode` + `change` the requested mutation.
+    ///
+    /// `SpatialSim::commit_segment_batch_paired` drains this AFTER
+    /// the add-mirror loop (so newly-Pending stations have their
+    /// spatial columns seeded before the drain) and BEFORE the
+    /// `stations_woken` drain. On success: spatial-side
+    /// `set_drone_count`, then `station_index.wake(sid)` inline, then
+    /// a post-spatial-drop `segment.mark_stations_dirty_batch(...)`.
+    /// On failure (`InsufficientAvailableDrones` /
+    /// `InFlightDronesExceedCount`): the failure merges into
+    /// `CommitFailures.failures` (`Ok`→`Err` promotion or extend, with
+    /// op_index-ascending sort post-merge). Bare `commit_segment_batch`
+    /// callers (public spatial-less embedder paths) receive the field
+    /// but ignore it — bare callers debug-assert no
+    /// `SetStationDroneCount` ops in the batch under `sanity-check`.
+    ///
+    /// #108 makes `SetStationDroneCount` a `factory-spatial-protocol`
+    /// wire op applied directly via a spatial mutation API; this
+    /// channel and the field-pushing core helper both delete in the
+    /// same commit as #108. Any new caller / any new tunnel of
+    /// `pending_drone_count_ops` through additional APIs is a
+    /// regression.
+    pub pending_drone_count_ops: Vec<(usize, StationId, TransportMode, DroneCountChange)>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
     /// tombstoned by this mutation, each paired with the station's
     /// pre-tombstone drone-network id. The caller
@@ -1946,9 +1977,19 @@ pub struct RouterSpec {
 /// Wraps `StationConfig` with placement and network information.
 /// Belt connections to station slots can reference the pending station
 /// via `BeltEndpointRef::pending_station_slot`.
+///
+/// Phase 7a-iii (closed-core boundary): the drone-count slice
+/// (`local_drones` / `global_drones`) lives here as top-level fields
+/// — `StationConfig` (substrate-only) no longer carries them. Same
+/// precedent as `coordinates` / `network_id` (relocated by Phase 7a-i):
+/// they ride on `StationSpec` so the wire `AddStation` op carries the
+/// data, but the storage column lives on
+/// `factory_spatial::SegmentStationSpatialIndex`. The paired commit API
+/// (`SpatialSim::commit_segment_batch_paired`) pre-extracts the
+/// drone-count fields into its `add_seeds` before driving core's commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationSpec {
-    /// Station configuration (slots, drones, energy buffer, charge rate).
+    /// Station configuration (slots, energy buffer, charge rate, slot-limit-config-id).
     pub config: StationConfig,
     /// 2D coordinates for distance-based drone matching.
     pub coordinates: GlobalPosition,
@@ -1957,6 +1998,42 @@ pub struct StationSpec {
     /// Power network for energy buffer charging.
     /// `None` means the station has no power source (buffer won't charge).
     pub power_network_id: Option<PowerNetworkId>,
+    /// Local drone configuration (same global position transport).
+    /// Phase 7a-iii: spatial-side storage; rides on `StationSpec` so the
+    /// wire `AddStation` op carries the data.
+    pub local_drones: DroneModeConfig,
+    /// Global drone configuration (cross-position transport).
+    pub global_drones: DroneModeConfig,
+}
+
+impl StationSpec {
+    /// Sets the number of local drones (Local-mode convenience —
+    /// ex-`StationConfig::with_drones` moved here in Phase 7a-iii).
+    pub fn with_drones(mut self, count: u16) -> Self {
+        self.local_drones.drone_count = count;
+        self
+    }
+
+    /// Sets the local drone configuration (ex-`StationConfig::with_local_drones`
+    /// moved here in Phase 7a-iii).
+    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
+        self.local_drones = config;
+        self
+    }
+
+    /// Sets the global drone configuration (ex-`StationConfig::with_global_drones`
+    /// moved here in Phase 7a-iii).
+    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
+        self.global_drones = config;
+        self
+    }
+
+    /// Returns the total number of drones (local + global) configured
+    /// for this station (ex-`StationConfig::total_drones` moved here in
+    /// Phase 7a-iii).
+    pub fn total_drones(&self) -> u16 {
+        self.local_drones.drone_count + self.global_drones.drone_count
+    }
 }
 
 // =============================================================================
@@ -2609,17 +2686,25 @@ impl<'a> SegmentMutation<'a> {
         // Phase 7a-i (closed-core boundary): a bare (spatial-less)
         // commit must not carry station adds or removals — the
         // spatial-owned `SegmentStationSpatialIndex` cannot mirror them.
+        // Phase 7a-iii: also forbid `SetStationDroneCount` — the
+        // reservoir + drone-count config relocated, and the spatial
+        // drain (`SpatialSim::commit_segment_batch_paired`'s Channel-A
+        // pass) is the only place that can apply the mutation. A bare
+        // commit would silently drop the reservoir write.
         // Station-bearing commits go through
         // `factory_spatial::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
         debug_assert!(
             batch.station_adds_iter().next().is_none()
-                && batch.station_removals_iter().next().is_none(),
+                && batch.station_removals_iter().next().is_none()
+                && batch.station_drone_count_ops_iter().next().is_none(),
             "bare SegmentMutation::commit / commit_default / Universe::commit_segment_batch \
-             called with station adds or removals — use \
+             called with station adds, removals, or SetStationDroneCount ops — use \
              SpatialSim::commit_segment_batch_paired so the spatial-side station_index can \
-             mirror coordinates/network_id. The remove-side reason (network_id resolver) is \
-             transitional until #107; the add-side reason (column-mirror seeding) is permanent."
+             mirror coordinates/network_id/reservoir. The remove-side reason (network_id \
+             resolver) is transitional until #107; the add-side reason (column-mirror seeding) \
+             is permanent; the SetStationDroneCount reason (spatial-side apply) is transitional \
+             until #108."
         );
         let (result, failures) = batch.commit_inner(segment, registry, None);
         if failures.is_empty() {
@@ -2685,15 +2770,38 @@ impl SegmentMutationBatch {
     // decomposition happens later inside `commit_inner` via
     // `categorize_operations`, which walks `pending` in this same order.
 
-    /// Iterates `(PendingStationId, (coordinates, network_id))` for each
-    /// queued station add, in input (builder-call) order.
+    /// Iterates
+    /// `(PendingStationId, (coordinates, network_id, local_drones, global_drones))`
+    /// for each queued station add, in input (builder-call) order.
+    ///
+    /// Phase 7a-iii: the tuple widened from `(coords, network_id)` to
+    /// also carry `local_drones` / `global_drones` (`DroneModeConfig`)
+    /// so `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
+    /// can seed the relocated reservoir + drone-count config columns
+    /// on `SegmentStationSpatialIndex`.
     pub fn station_specs_by_pending_id(
         &self,
-    ) -> impl Iterator<Item = (PendingStationId, (GlobalPosition, DroneNetworkId))> + '_ {
+    ) -> impl Iterator<
+        Item = (
+            PendingStationId,
+            (
+                GlobalPosition,
+                DroneNetworkId,
+                DroneModeConfig,
+                DroneModeConfig,
+            ),
+        ),
+    > + '_ {
         self.pending.iter().filter_map(|op| match op {
-            PendingOperation::AddStation { pending_id, spec } => {
-                Some((*pending_id, (spec.coordinates, spec.network_id)))
-            }
+            PendingOperation::AddStation { pending_id, spec } => Some((
+                *pending_id,
+                (
+                    spec.coordinates,
+                    spec.network_id,
+                    spec.local_drones,
+                    spec.global_drones,
+                ),
+            )),
             _ => None,
         })
     }
@@ -2715,6 +2823,19 @@ impl SegmentMutationBatch {
     pub fn station_removals_iter(&self) -> impl Iterator<Item = BuilderStationRef> + '_ {
         self.pending.iter().filter_map(|op| match op {
             PendingOperation::RemoveStation { station, .. } => Some(*station),
+            _ => None,
+        })
+    }
+
+    /// Iterates one `()` per queued `PendingOperation::SetStationDroneCount`
+    /// op — for the bare-`commit` `sanity-check` debug_assert. After Phase
+    /// 7a-iii (closed-core boundary) bare callers must not carry these ops
+    /// because the reservoir relocated to `factory-spatial`'s
+    /// `SegmentStationSpatialIndex`; without the paired API's Channel-A
+    /// drain the mutation would be silently dropped.
+    pub fn station_drone_count_ops_iter(&self) -> impl Iterator<Item = ()> + '_ {
+        self.pending.iter().filter_map(|op| match op {
+            PendingOperation::SetStationDroneCount { .. } => Some(()),
             _ => None,
         })
     }
@@ -3165,7 +3286,9 @@ impl SegmentMutationBatch {
             if !segment.port_state().station_arrays().is_valid(sid) {
                 continue;
             }
-            if let Err(e) = apply_station_drone_count_op(segment, sid, mode, change, &mut result) {
+            if let Err(e) =
+                apply_station_drone_count_op(segment, op_index, sid, mode, change, &mut result)
+            {
                 failures.push((
                     op_index,
                     OperationFailure {
@@ -6542,51 +6665,40 @@ fn apply_storage_mode(
     Ok(())
 }
 
-/// Applies a queued [`PendingOperation::SetStationDroneCount`] op:
-/// reads current `available` + `in_flight` for `mode`, resolves the
-/// requested change to a target total, and writes it via
-/// `set_drone_count`. Wakes the station so the next tick re-evaluates
-/// dispatch with the new pool size — single helper means a consistent
-/// wake-vs-dirty contract across set / add / remove (the prior
-/// immediate trio drifted: `add` woke the station, `set` and `remove`
-/// only marked dirty).
+/// Records a queued [`PendingOperation::SetStationDroneCount`] op for
+/// the spatial-side drain.
+///
+/// Phase 7a-iii (closed-core boundary): the drone reservoir +
+/// drone-count config relocated to
+/// `factory_spatial::SegmentStationSpatialIndex`. Core can no longer
+/// read or write the reservoir — validation (`InsufficientAvailableDrones`,
+/// `InFlightDronesExceedCount`) and the actual `set_drone_count` apply
+/// both happen spatial-side in
+/// `SpatialSim::commit_segment_batch_paired`'s Channel-A drain. This
+/// helper records the resolved op onto a transitional channel; the
+/// spatial drain consumes it and (on success only) wakes the station
+/// + marks dirty.
+///
+/// **NO dirty/wake at this step** — matches today's behavior where a
+/// failing `set_drone_count` short-circuits before
+/// `mark_station_dirty` / `stations_woken.push`. Both side effects
+/// move to the spatial drain's on-success arm + post-drain pass.
+/// Infallible at this layer (the `Result` return is kept for
+/// signature parity with the apply-dispatch loop, but the body cannot
+/// fail).
+#[allow(clippy::unnecessary_wraps)]
 fn apply_station_drone_count_op(
     segment: &mut Segment,
+    op_index: usize,
     sid: StationId,
     mode: TransportMode,
     change: DroneCountChange,
     result: &mut CommitResult,
 ) -> Result<(), MutationError> {
-    let arrays = segment.port_state.station_arrays_mut();
-    let available = arrays.available_drones_for_mode(sid, mode);
-    let in_flight = arrays.in_flight_drones_for_mode(sid, mode);
-    let new_total = match change {
-        DroneCountChange::Set(count) => count,
-        DroneCountChange::Add(count) => available + in_flight + count,
-        DroneCountChange::Remove(count) => {
-            if count > available {
-                return Err(MutationError::StationDroneOperationFailed {
-                    station: sid,
-                    source: DroneError::InsufficientAvailableDrones {
-                        available,
-                        requested: count,
-                    },
-                });
-            }
-            available + in_flight - count
-        }
-    };
-    arrays.set_drone_count(sid, mode, new_total).map_err(|e| {
-        MutationError::StationDroneOperationFailed {
-            station: sid,
-            source: e,
-        }
-    })?;
-    // Phase 7a-ii (closed-core boundary): see comment in
-    // `apply_station_slot_add_items` — record wake on
-    // `result.stations_woken` and mark cache dirty explicitly.
-    segment.mark_station_dirty(sid);
-    result.stations_woken.push(sid);
+    let _ = segment; // mark_dirty deferred to the spatial drain's post-pass
+    result
+        .pending_drone_count_ops
+        .push((op_index, sid, mode, change));
     Ok(())
 }
 
@@ -9033,8 +9145,8 @@ mod tests {
 
     #[test]
     fn test_remove_station_reports_slot_items() {
-        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_spatial_types::GlobalPosition;
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -9047,11 +9159,12 @@ mod tests {
                 config: StationConfig::new(
                     vec![StationSlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
-                )
-                .with_local_drones(DroneModeConfig::new(1)),
+                ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
             });
             mutation.commit_default_with_resolver(&|_, _| None).unwrap();
             pending
@@ -9097,8 +9210,8 @@ mod tests {
 
     #[test]
     fn test_remove_station_cascade_drops_connected_belts() {
-        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_spatial_types::GlobalPosition;
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -9111,11 +9224,12 @@ mod tests {
                 config: StationConfig::new(
                     vec![StationSlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
-                )
-                .with_local_drones(DroneModeConfig::new(1)),
+                ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
@@ -9147,8 +9261,8 @@ mod tests {
 
     #[test]
     fn test_remove_station_only_leaves_belts_dangling() {
-        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_spatial_types::GlobalPosition;
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::{DroneNetworkId, ItemType};
 
         let mut segment = empty_segment();
@@ -9160,11 +9274,12 @@ mod tests {
                 config: StationConfig::new(
                     vec![StationSlotConfig::supply(ITEM, 100, false)],
                     TEST_CONFIG_ID,
-                )
-                .with_local_drones(DroneModeConfig::new(1)),
+                ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {
@@ -9862,8 +9977,8 @@ mod tests {
     fn segment_with_supply_slot_and_outbound_belt(
         item: factory_types::ItemType,
     ) -> (Segment, ConnectionBufferId) {
-        use crate::drone::{DroneModeConfig, StationConfig, StationSlotConfig};
-        use factory_spatial_types::GlobalPosition;
+        use crate::drone::{StationConfig, StationSlotConfig};
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::DroneNetworkId;
 
         let mut segment = empty_segment();
@@ -9873,11 +9988,12 @@ mod tests {
                 config: StationConfig::new(
                     vec![StationSlotConfig::supply(item, 100, false)],
                     TEST_CONFIG_ID,
-                )
-                .with_local_drones(DroneModeConfig::new(1)),
+                ),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: DroneNetworkId(0),
                 power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
             });
             let storage = mutation.add_storage(StorageSpec::new(100, TEST_CONFIG_ID));
             mutation.add_edge(BuilderPendingEdgeSpec {

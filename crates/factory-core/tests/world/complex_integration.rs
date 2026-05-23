@@ -28,7 +28,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
 };
@@ -111,7 +111,6 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         )
-        .with_drones(3)
         .with_energy_buffer_capacity(1000)
         .with_charge_rate(100);
         let mut batch = SegmentMutationBatch::new();
@@ -120,6 +119,8 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_0.local),
+            local_drones: DroneModeConfig::new(3),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, seg_0_id, batch)
@@ -141,7 +142,6 @@ fn drone_pipeline_survives_power_outage_on_producer() {
         vec![StationSlotConfig::demand(ITEM_A, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(3)
     .with_energy_buffer_capacity(1000)
     .with_charge_rate(100);
     let seg_1_id = spatial
@@ -154,6 +154,8 @@ fn drone_pipeline_survives_power_outage_on_producer() {
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net_1.local),
+            local_drones: DroneModeConfig::new(3),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
@@ -553,7 +555,6 @@ fn battery_and_drone_station_share_power_network() {
             vec![StationSlotConfig::supply(ITEM_A, 100, true)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(500)
         .with_charge_rate(50);
         let mut batch = SegmentMutationBatch::new();
@@ -562,6 +563,8 @@ fn battery_and_drone_station_share_power_network() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(network.local),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, segment_id, batch)
@@ -1591,12 +1594,13 @@ fn three_segment_drone_relay_chain() {
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(5),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, seg0_id, batch)
@@ -1624,12 +1628,13 @@ fn three_segment_drone_relay_chain() {
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(5),
+            global_drones: DroneModeConfig::default(),
         });
         // Supplier on drone network 1
         batch.add_station(StationSpec {
@@ -1637,12 +1642,13 @@ fn three_segment_drone_relay_chain() {
                 vec![StationSlotConfig::supply(ITEM_A, 100, true)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
             coordinates: GlobalPosition::at_origin(30, 0),
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(5),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, seg1_id, batch)
@@ -1669,12 +1675,13 @@ fn three_segment_drone_relay_chain() {
                 vec![StationSlotConfig::demand(ITEM_A, 100)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(5)
             .with_energy_buffer_capacity(2000)
             .with_charge_rate(200),
             coordinates: GlobalPosition::at_origin(60, 0),
             network_id: DroneNetworkId(1),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(5),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, seg2_id, batch)
@@ -1826,12 +1833,13 @@ fn router_splits_items_to_drone_supplier_station() {
                 vec![StationSlotConfig::supply(ITEM_A, 200, true)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(3)
             .with_energy_buffer_capacity(1000)
             .with_charge_rate(100),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(3),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(&mut universe, segment_id, batch)

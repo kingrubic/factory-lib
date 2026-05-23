@@ -9,7 +9,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
     StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, WorldId,
@@ -168,12 +168,13 @@ fn supply_station_spec(
             vec![StationSlotConfig::supply(item, capacity, true)],
             SlotLimitConfigId(0),
         )
-        .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network.map(|r| r.local),
+        local_drones: DroneModeConfig::new(drones),
+        global_drones: DroneModeConfig::default(),
     }
 }
 
@@ -190,12 +191,13 @@ fn demand_station_spec(
             vec![StationSlotConfig::demand(item, capacity).with_min_batch_size(min_batch)],
             SlotLimitConfigId(0),
         )
-        .with_drones(drones)
         .with_energy_buffer_capacity(10_000)
         .with_charge_rate(1000),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network.map(|r| r.local),
+        local_drones: DroneModeConfig::new(drones),
+        global_drones: DroneModeConfig::default(),
     }
 }
 
@@ -213,12 +215,13 @@ fn multi_slot_demand_station_spec(
         .collect();
     StationSpec {
         config: StationConfig::new(slot_configs, SlotLimitConfigId(0))
-            .with_drones(drones)
             .with_energy_buffer_capacity(10_000)
             .with_charge_rate(1000),
         coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         power_network_id: power_network.map(|r| r.local),
+        local_drones: DroneModeConfig::new(drones),
+        global_drones: DroneModeConfig::default(),
     }
 }
 
@@ -323,12 +326,13 @@ fn min_batch_threshold_timed_retry_after_belt_drain() {
                 vec![StationSlotConfig::demand(ITEM_A, 100).with_min_batch_size(50)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(2)
             .with_energy_buffer_capacity(10_000)
             .with_charge_rate(1000),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             power_network_id: None,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
 
         batch.add_edge(PendingEdgeSpec {

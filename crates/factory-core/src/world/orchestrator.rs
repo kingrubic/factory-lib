@@ -27,7 +27,7 @@ use factory_types::{
     DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, PowerNetworkRef,
     PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
-    SlotLimitConfigId, StationRef, StorageRef, Ticks, TransportMode, WorldId,
+    SlotLimitConfigId, StationRef, StorageRef, Ticks, WorldId,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -1516,17 +1516,10 @@ impl Universe {
             .station_energy_level(station.local)
     }
 
-    /// Returns (available, in_flight, total) drone counts for a station.
-    pub fn station_drone_counts(
-        &self,
-        station: StationRef,
-        mode: TransportMode,
-    ) -> Option<(u16, u16, u16)> {
-        self.segment_arc(station.segment)?
-            .lock()
-            .unwrap()
-            .station_drone_counts(station.local, mode)
-    }
+    // Phase 7a-iii (closed-core boundary): `Universe::station_drone_counts`
+    // deleted with the reservoir relocation. The joined accessor lives on
+    // `factory_spatial::SpatialSim::station_drone_counts` (joins the live
+    // `(available, in_flight)` from the spatial-owned `SegmentStationSpatialIndex`).
 
     /// Returns the current universe tick.
     pub fn current_tick(&self) -> Ticks {
@@ -4021,7 +4014,6 @@ mod station_sidecar_tests {
             ],
             SlotLimitConfigId(0),
         )
-        .with_drones(1)
         .with_energy_buffer_capacity(1_000)
         .with_charge_rate(10)
     }

@@ -1,10 +1,8 @@
-//! Per-station spatial column-mirror (closed-core boundary, Phases 7a-i + 7a-ii).
+//! Per-station spatial column-mirror (closed-core boundary, Phases 7a-i / 7a-ii / 7a-iii).
 //!
-//! [`SegmentStationSpatialIndex`] holds the per-station columns that the
-//! closed-core boundary relocated out of
-//! `factory_core::drone::station::SegmentStationArrays`. As of 7a-ii it
-//! is no longer "column-mirror only": it is the **spatial-owned
-//! per-station index**, split by ownership semantics:
+//! [`SegmentStationSpatialIndex`] is the **spatial-owned per-station
+//! index** — the closed-core boundary's full per-station
+//! consumer-domain projection. After 7a-iii it holds 10 SoA columns:
 //!
 //! * `coordinates` (drone distance matching), `network_ids`
 //!   (drone-network membership) — **mirrored** from core's
@@ -16,8 +14,21 @@
 //!   effect application, and by the two transitional core→spatial
 //!   wake channels (`CommitResult.stations_woken` + the per-segment
 //!   `Segment.pending_station_wakes` scratch, both retired by #106).
+//! * `available_local_drones` / `in_flight_local_drones` /
+//!   `available_global_drones` / `in_flight_global_drones` (drone
+//!   reservoir) — **spatial-owned-mutable** (Phase 7a-iii); written by
+//!   `apply_core_effect` `StationDrone` arm (dispatch/return) +
+//!   `commit_segment_batch_paired`'s Channel-A drain (`set_drone_count`).
+//! * `local_drones_config` / `global_drones_config` (per-mode
+//!   drone-count config rows) — **spatial-owned-mutable** (Phase
+//!   7a-iii); written by `add` (init from `StationSpec.{local|global}_drones`)
+//!   and by `set_drone_count` (config-mirror so the conservation
+//!   invariant holds). The conservation invariant
+//!   `available + in_flight == drone_count` is now a spatial-side
+//!   `sanity_check_against_is_alive` assertion (relocated from core's
+//!   `SegmentStationArrays::sanity_check`).
 //!
-//! All four columns fail the closed-core litmus by part 1 — only the
+//! All 10 columns fail the closed-core litmus by part 1 — only the
 //! spatial scheduler reads them; `factory-core`'s deterministic tick
 //! never does (see `docs/claude/closed-core-boundary.md`).
 //!
@@ -31,18 +42,26 @@
 //! gates its per-station loop on `is_valid` *before* reading
 //! `is_awake` / `wake_at_tick`, so the stale-after-remove window is
 //! never observed (slot reuse via core's `free_list.pop_first()`
-//! overwrites all four columns through this struct's
-//! `add` reuse branch — fresh wake state).
+//! overwrites all 10 columns through this struct's
+//! `add` reuse branch — fresh state).
 
-use factory_spatial_types::GlobalPosition;
-use factory_types::{DroneNetworkId, StationId, TICK_NEVER, Ticks};
+use factory_core::drone::DroneError;
+use factory_core::utils::PackedBitmap;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_types::{DroneNetworkId, StationId, TICK_NEVER, Ticks, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Spatial-owned per-station index — see the module docs.
 ///
-/// Four columns:
+/// Ten columns:
 /// * `coordinates` / `network_ids` — mirrored from core (Phase 7a-i).
 /// * `is_awake` / `wake_at_tick` — spatial-owned-mutable (Phase 7a-ii).
+/// * `available_local_drones` / `in_flight_local_drones` /
+///   `available_global_drones` / `in_flight_global_drones` — drone
+///   reservoir; spatial-owned-mutable (Phase 7a-iii).
+/// * `local_drones_config` / `global_drones_config` — per-mode
+///   drone-count config; spatial-owned-mutable (Phase 7a-iii); the
+///   conservation invariant's RHS.
 ///
 /// Lockstep invariant: `len() == port_state.station_arrays().len()`.
 /// Core's `SegmentStationArrays` is the authoritative `StationId`
@@ -65,6 +84,30 @@ pub struct SegmentStationSpatialIndex {
     /// Spatial-owned-mutable (ex `SegmentStationArrays.wake_at_tick`,
     /// relocated Phase 7a-ii).
     wake_at_tick: Vec<Ticks>,
+    /// Number of local drones currently available at this station.
+    /// Spatial-owned-mutable (ex `SegmentStationArrays.available_local_drones`,
+    /// relocated Phase 7a-iii).
+    available_local_drones: Vec<u16>,
+    /// Number of local drones currently in flight from this station.
+    /// Spatial-owned-mutable (ex `SegmentStationArrays.in_flight_local_drones`,
+    /// relocated Phase 7a-iii).
+    in_flight_local_drones: Vec<u16>,
+    /// Number of global drones currently available at this station.
+    /// Spatial-owned-mutable (ex `SegmentStationArrays.available_global_drones`,
+    /// relocated Phase 7a-iii).
+    available_global_drones: Vec<u16>,
+    /// Number of global drones currently in flight from this station.
+    /// Spatial-owned-mutable (ex `SegmentStationArrays.in_flight_global_drones`,
+    /// relocated Phase 7a-iii).
+    in_flight_global_drones: Vec<u16>,
+    /// Local drone-count config (the conservation invariant's RHS for
+    /// the Local mode). Mirrored by `set_drone_count`; relocated from
+    /// `StationConfig.local_drones` (Phase 7a-iii).
+    local_drones_config: Vec<DroneModeConfig>,
+    /// Global drone-count config (the conservation invariant's RHS for
+    /// the Global mode). Mirrored by `set_drone_count`; relocated from
+    /// `StationConfig.global_drones` (Phase 7a-iii).
+    global_drones_config: Vec<DroneModeConfig>,
 }
 
 impl SegmentStationSpatialIndex {
@@ -179,14 +222,16 @@ impl SegmentStationSpatialIndex {
         }
     }
 
-    /// Mirrors a station add: writes `coords` / `network_id` and
-    /// initializes `is_awake = true` / `wake_at_tick = TICK_NEVER` at
-    /// the `StationId` core's `SegmentStationArrays::add` just returned
-    /// — matching core's `add` ex-init (`station.rs:831-832` reuse
-    /// branch / `:849-850` tail branch, pre-relocation). Tail-pushes
-    /// when `idx == len()`; overwrites in place when `idx < len()`
+    /// Mirrors a station add: writes `coords` / `network_id` /
+    /// `local_drones` / `global_drones` config and initializes
+    /// `is_awake = true` / `wake_at_tick = TICK_NEVER` / reservoir
+    /// (`available_* = drone_count`, `in_flight_* = 0`) at the
+    /// `StationId` core's `SegmentStationArrays::add` just returned —
+    /// matching core's `add` ex-init pre-7a-iii (`station.rs:831-838`
+    /// reuse branch / `:849-856` tail branch). Tail-pushes when
+    /// `idx == len()`; overwrites in place when `idx < len()`
     /// (core reused a freed slot via `free_list.pop_first()` — slot
-    /// reuse yields fresh wake state).
+    /// reuse yields fresh wake + reservoir state).
     ///
     /// Callers MUST invoke this in core's `StationId`-assignment order
     /// so every `idx` is either a reuse (`< len`) or the immediate tail
@@ -198,13 +243,23 @@ impl SegmentStationSpatialIndex {
         id: StationId,
         coords: GlobalPosition,
         network_id: DroneNetworkId,
+        local_drones: DroneModeConfig,
+        global_drones: DroneModeConfig,
     ) {
         let idx = id.idx();
+        let init_local = local_drones.drone_count;
+        let init_global = global_drones.drone_count;
         if idx < self.coordinates.len() {
             self.coordinates[idx] = coords;
             self.network_ids[idx] = network_id;
             self.is_awake[idx] = true;
             self.wake_at_tick[idx] = TICK_NEVER;
+            self.available_local_drones[idx] = init_local;
+            self.in_flight_local_drones[idx] = 0;
+            self.available_global_drones[idx] = init_global;
+            self.in_flight_global_drones[idx] = 0;
+            self.local_drones_config[idx] = local_drones;
+            self.global_drones_config[idx] = global_drones;
         } else {
             debug_assert_eq!(
                 idx,
@@ -215,6 +270,169 @@ impl SegmentStationSpatialIndex {
             self.network_ids.push(network_id);
             self.is_awake.push(true);
             self.wake_at_tick.push(TICK_NEVER);
+            self.available_local_drones.push(init_local);
+            self.in_flight_local_drones.push(0);
+            self.available_global_drones.push(init_global);
+            self.in_flight_global_drones.push(0);
+            self.local_drones_config.push(local_drones);
+            self.global_drones_config.push(global_drones);
+        }
+    }
+
+    /// Returns the number of available local drones (Local-mode
+    /// convenience reader; ex `SegmentStationArrays::available_drones`,
+    /// relocated Phase 7a-iii).
+    #[inline]
+    pub fn available_drones(&self, id: StationId) -> u16 {
+        self.available_local_drones
+            .get(id.idx())
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Returns the number of available drones for a specific transport
+    /// mode (ex `SegmentStationArrays::available_drones_for_mode`,
+    /// relocated Phase 7a-iii).
+    #[inline]
+    pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+        let (available, _) = self.drone_arrays_for_mode(mode);
+        available.get(id.idx()).copied().unwrap_or(0)
+    }
+
+    /// Returns the number of in-flight drones for a specific transport
+    /// mode (ex `SegmentStationArrays::in_flight_drones_for_mode`,
+    /// relocated Phase 7a-iii).
+    #[inline]
+    pub fn in_flight_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+        let (_, in_flight) = self.drone_arrays_for_mode(mode);
+        in_flight.get(id.idx()).copied().unwrap_or(0)
+    }
+
+    /// Returns the per-mode drone-count config total (the conservation
+    /// invariant's RHS for this `(id, mode)`). New Phase 7a-iii.
+    #[inline]
+    pub fn drone_count_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
+        let cfg = match mode {
+            TransportMode::Local => self.local_drones_config.get(id.idx()),
+            TransportMode::Global => self.global_drones_config.get(id.idx()),
+        };
+        cfg.map(|c| c.drone_count).unwrap_or(0)
+    }
+
+    /// Returns whether any drone is available (local or global). Ex
+    /// `SegmentStationArrays::has_any_drone`, relocated Phase 7a-iii.
+    #[inline]
+    pub fn has_any_drone(&self, id: StationId) -> bool {
+        self.available_drones_for_mode(id, TransportMode::Local) > 0
+            || self.available_drones_for_mode(id, TransportMode::Global) > 0
+    }
+
+    /// Dispatches a drone for a specific transport mode (decrements
+    /// available, increments in-flight). Returns true if successful.
+    /// Ex `SegmentStationArrays::dispatch_drone_for_mode`, relocated
+    /// Phase 7a-iii. Spatial-side caller:
+    /// [`crate::segment_spatial_state::apply_core_effect`]'s
+    /// `CoreEffect::StationDrone Out` arm.
+    pub(crate) fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
+        let idx = id.idx();
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
+        if idx >= available.len() {
+            return false;
+        }
+        if available[idx] == 0 {
+            return false;
+        }
+        available[idx] -= 1;
+        in_flight[idx] += 1;
+        true
+    }
+
+    /// Returns a drone for a specific transport mode (increments
+    /// available, decrements in-flight). Ex
+    /// `SegmentStationArrays::return_drone_for_mode`, relocated Phase
+    /// 7a-iii. Spatial-side caller:
+    /// [`crate::segment_spatial_state::apply_core_effect`]'s
+    /// `CoreEffect::StationDrone In` arm.
+    pub(crate) fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
+        let idx = id.idx();
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
+        if idx >= in_flight.len() {
+            return;
+        }
+        if in_flight[idx] > 0 {
+            in_flight[idx] -= 1;
+            available[idx] += 1;
+        }
+    }
+
+    /// Sets the total drone count for the given transport mode.
+    /// Adjusts available drones by the delta (`new_count - current_total`)
+    /// and mirrors the new total onto `{local|global}_drones_config[idx]`
+    /// so the conservation invariant `available + in_flight ==
+    /// drone_count` (asserted by `sanity_check_against_is_alive`) holds.
+    /// Returns the previous total count.
+    ///
+    /// # Errors
+    ///
+    /// Returns `DroneError::InFlightDronesExceedCount` if `new_count`
+    /// is less than the number of in-flight drones (cannot recall
+    /// drones mid-flight). Ex `SegmentStationArrays::set_drone_count`,
+    /// relocated Phase 7a-iii. Sole spatial-side caller:
+    /// [`crate::SpatialSim::commit_segment_batch_paired`]'s Channel-A
+    /// drain.
+    pub(crate) fn set_drone_count(
+        &mut self,
+        id: StationId,
+        mode: TransportMode,
+        new_count: u16,
+    ) -> Result<u16, DroneError> {
+        let idx = id.idx();
+        let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
+        let avail = available.get(idx).copied().unwrap_or(0);
+        let flying = in_flight.get(idx).copied().unwrap_or(0);
+        let old_total = avail + flying;
+        if new_count < flying {
+            return Err(DroneError::InFlightDronesExceedCount {
+                in_flight: flying,
+                requested: new_count,
+            });
+        }
+        available[idx] = new_count - flying;
+        // Mirror the new total onto the spatial-owned drone-count
+        // config so the conservation invariant `available + in_flight
+        // == config.drone_count` (asserted by sanity_check) holds.
+        let cfg_slot = match mode {
+            TransportMode::Local => &mut self.local_drones_config[idx],
+            TransportMode::Global => &mut self.global_drones_config[idx],
+        };
+        cfg_slot.drone_count = new_count;
+        Ok(old_total)
+    }
+
+    /// Returns mutable references to (available, in_flight) drone arrays
+    /// for a mode. Internal helper for the dispatch/return/set_drone_count
+    /// methods.
+    #[inline]
+    fn drone_arrays_for_mode_mut(&mut self, mode: TransportMode) -> (&mut Vec<u16>, &mut Vec<u16>) {
+        match mode {
+            TransportMode::Local => (
+                &mut self.available_local_drones,
+                &mut self.in_flight_local_drones,
+            ),
+            TransportMode::Global => (
+                &mut self.available_global_drones,
+                &mut self.in_flight_global_drones,
+            ),
+        }
+    }
+
+    /// Returns references to (available, in_flight) drone arrays for a
+    /// mode. Internal helper for the read accessors.
+    #[inline]
+    fn drone_arrays_for_mode(&self, mode: TransportMode) -> (&Vec<u16>, &Vec<u16>) {
+        match mode {
+            TransportMode::Local => (&self.available_local_drones, &self.in_flight_local_drones),
+            TransportMode::Global => (&self.available_global_drones, &self.in_flight_global_drones),
         }
     }
 
@@ -226,6 +444,12 @@ impl SegmentStationSpatialIndex {
         debug_assert_eq!(self.coordinates.len(), self.network_ids.len());
         debug_assert_eq!(self.coordinates.len(), self.is_awake.len());
         debug_assert_eq!(self.coordinates.len(), self.wake_at_tick.len());
+        debug_assert_eq!(self.coordinates.len(), self.available_local_drones.len());
+        debug_assert_eq!(self.coordinates.len(), self.in_flight_local_drones.len());
+        debug_assert_eq!(self.coordinates.len(), self.available_global_drones.len());
+        debug_assert_eq!(self.coordinates.len(), self.in_flight_global_drones.len());
+        debug_assert_eq!(self.coordinates.len(), self.local_drones_config.len());
+        debug_assert_eq!(self.coordinates.len(), self.global_drones_config.len());
         self.coordinates.len()
     }
 
@@ -234,6 +458,39 @@ impl SegmentStationSpatialIndex {
     pub fn is_empty(&self) -> bool {
         self.coordinates.is_empty()
     }
+
+    /// Conservation invariant: `available + in_flight == drone_count`
+    /// for every live slot, both modes. Relocated wholesale from
+    /// `SegmentStationArrays::sanity_check` (the moving fields are now
+    /// all spatial-owned). `is_alive` is core-owned; pass it in so the
+    /// liveness gate stays authoritative.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check_against_is_alive(&self, is_alive: &PackedBitmap) {
+        // Column-length parity is asserted by `len()`; call it once to
+        // trigger the debug_asserts.
+        let _ = self.len();
+        for i in is_alive.iter_set_bits() {
+            let local_total = self.available_local_drones[i] + self.in_flight_local_drones[i];
+            let cfg_local = self.local_drones_config[i].drone_count;
+            debug_assert_eq!(
+                local_total, cfg_local,
+                "station {i}: local drones available ({}) + in_flight ({}) != config ({})",
+                self.available_local_drones[i], self.in_flight_local_drones[i], cfg_local
+            );
+            let global_total = self.available_global_drones[i] + self.in_flight_global_drones[i];
+            let cfg_global = self.global_drones_config[i].drone_count;
+            debug_assert_eq!(
+                global_total, cfg_global,
+                "station {i}: global drones available ({}) + in_flight ({}) != config ({})",
+                self.available_global_drones[i], self.in_flight_global_drones[i], cfg_global
+            );
+        }
+    }
+
+    /// No-op when sanity-check feature is disabled.
+    #[cfg(not(feature = "sanity-check"))]
+    #[inline]
+    pub fn sanity_check_against_is_alive(&self, _is_alive: &PackedBitmap) {}
 }
 
 #[cfg(test)]
@@ -251,7 +508,13 @@ mod tests {
     fn populated(n: u16) -> SegmentStationSpatialIndex {
         let mut idx = SegmentStationSpatialIndex::new();
         for i in 0..n {
-            idx.add(sid(i), GlobalPosition::default(), DroneNetworkId::default());
+            idx.add(
+                sid(i),
+                GlobalPosition::default(),
+                DroneNetworkId::default(),
+                DroneModeConfig::default(),
+                DroneModeConfig::default(),
+            );
         }
         idx
     }

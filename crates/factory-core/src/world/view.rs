@@ -51,7 +51,7 @@ use factory_types::{
     FluidRate, FluidTankId, FluidTankRef, FluidVolume, ItemType, PassiveConsumerId,
     PassiveFluidSourceId, PassiveGeneratorId, PowerNetworkId, PowerNetworkRef, PowerNodeId,
     PowerNodeRef, PoweredEntityId, RouterRef, SegmentId, SlotLimitConfigId, StationRef, StorageRef,
-    TransportMode, WorldId,
+    WorldId,
 };
 
 use super::mutation::{CommitFailures, CommitResult};
@@ -294,16 +294,11 @@ impl<'a> WorldRef<'a> {
         self.universe.station_energy_level(station)
     }
 
-    pub fn station_drone_counts(
-        &self,
-        station: StationRef,
-        mode: TransportMode,
-    ) -> Option<(u16, u16, u16)> {
-        if !self.contains_segment(station.segment) {
-            return None;
-        }
-        self.universe.station_drone_counts(station, mode)
-    }
+    // Phase 7a-iii (closed-core boundary): `WorldRef::station_drone_counts`
+    // deleted with `Universe::station_drone_counts`. The joined accessor
+    // lives on `factory_spatial::SpatialSim::station_drone_counts`;
+    // `factory-client` exposes `ClientWorldRef::station_drone_counts` that
+    // joins from the client's local `SpatialSim` mirror.
 
     // -------------------------------------------------------------------------
     // Power reads. Networks/nodes live per-world; `PowerNetworkRef` /

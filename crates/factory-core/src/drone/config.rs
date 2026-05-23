@@ -1,10 +1,13 @@
 //! Configuration types for drone logistics stations.
 //!
-//! Station configuration (`StationConfig`, `StationSlotConfig`, `DroneModeConfig`)
-//! defines per-station structure. Per-network transport cost configuration
-//! (`TransportCostConfig`, `TransportCostConfigRegistry`) lives in
-//! the `factory-spatial` crate's `transport_cost` module
-//! (factory-spatial Step 5c-ii).
+//! Station configuration (`StationConfig`, `StationSlotConfig`) defines
+//! per-station structure. The drone-count slice (`DroneModeConfig`)
+//! relocated to `factory-spatial-types` by Phase 7a-iii of the
+//! closed-core boundary (consumer-domain — only the spatial scheduler
+//! reads `drone_count` for the conservation invariant). Per-network
+//! transport cost configuration (`TransportCostConfig`,
+//! `TransportCostConfigRegistry`) lives in the `factory-spatial`
+//! crate's `transport_cost` module (factory-spatial Step 5c-ii).
 
 use factory_types::{CompactEnergy, CompactPower, ItemType, SlotLimitConfigId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -200,41 +203,27 @@ impl StationSlotConfig {
 // Station Configuration
 // =============================================================================
 
-/// Configuration for a drone mode (Local or Global).
-///
-/// Each station can have separate drone fleets for local (same global position)
-/// and global (cross-position) transport. Cost parameters (energy per distance,
-/// speed) are per-network via `TransportCostConfig`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct DroneModeConfig {
-    /// Number of drones in this fleet.
-    pub drone_count: u16,
-}
+// `DroneModeConfig` relocated to `factory-spatial-types` by Phase 7a-iii
+// of the closed-core boundary (it is the conservation-invariant RHS;
+// consumer-domain). Callers `use factory_spatial_types::DroneModeConfig`.
 
-impl DroneModeConfig {
-    /// Creates a new drone mode configuration.
-    pub fn new(drone_count: u16) -> Self {
-        Self { drone_count }
-    }
-}
-
-/// Immutable configuration for a logistics station.
+/// Immutable configuration for a logistics station — substrate-only.
 ///
-/// Cost parameters (energy per distance, drone speed) are per-network
-/// via `TransportCostConfig`, not per-station.
+/// Phase 7a-iii (closed-core boundary): the drone-count slice
+/// (`local_drones` / `global_drones`, both `DroneModeConfig`) moved to
+/// `factory-spatial`'s `SegmentStationSpatialIndex`. `StationConfig`
+/// retains only the substrate fields that core's per-tick simulation
+/// reads (slots — port logic; energy buffer / charge rate — power
+/// tick; slot-limit config id — port logic).
 ///
-/// `Default` is derived so that `SegmentStationArrays::remove_station` can
-/// swap in `StationConfig::default()` on tombstone, freeing the `slots`
-/// heap without needing to enumerate every field. Any future heap-owning
-/// field added here is automatically cleared on removal.
+/// `Default` is derived so that `SegmentStationArrays::remove_station`
+/// can swap in `StationConfig::default()` on tombstone, freeing the
+/// `slots` heap without needing to enumerate every field. Any future
+/// heap-owning field added here is automatically cleared on removal.
 #[derive(Debug, Clone, Default, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationConfig {
     /// Slot configurations for this station.
     pub slots: Vec<StationSlotConfig>,
-    /// Local drone configuration (same global position transport).
-    pub local_drones: DroneModeConfig,
-    /// Global drone configuration (cross-position transport).
-    pub global_drones: DroneModeConfig,
     /// Energy buffer capacity (shared between local and global drones).
     pub energy_buffer_capacity: CompactEnergy,
     /// Power draw rate for charging the energy buffer (J/tick at 100% satisfaction).
@@ -248,31 +237,18 @@ impl StationConfig {
     pub fn new(slots: Vec<StationSlotConfig>, slot_limit_config_id: SlotLimitConfigId) -> Self {
         Self {
             slots,
-            local_drones: DroneModeConfig::default(),
-            global_drones: DroneModeConfig::default(),
             energy_buffer_capacity: 1000,
             energy_charge_rate: 100,
             slot_limit_config_id,
         }
     }
 
-    /// Sets the number of local drones.
-    pub fn with_drones(mut self, count: u16) -> Self {
-        self.local_drones.drone_count = count;
-        self
-    }
-
-    /// Sets the local drone configuration.
-    pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
-        self.local_drones = config;
-        self
-    }
-
-    /// Sets the global drone configuration.
-    pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
-        self.global_drones = config;
-        self
-    }
+    // Phase 7a-iii (closed-core boundary): `with_drones` /
+    // `with_local_drones` / `with_global_drones` / `total_drones`
+    // deleted with the drone-count slice. Set them via
+    // `StationSpec::with_drones` / `with_local_drones` /
+    // `with_global_drones` instead — the wire-spec carries the
+    // (now-spatial-side) drone-count fields directly.
 
     /// Sets the energy buffer capacity.
     pub fn with_energy_buffer_capacity(mut self, capacity: CompactEnergy) -> Self {
@@ -285,10 +261,5 @@ impl StationConfig {
     pub fn with_charge_rate(mut self, rate: CompactPower) -> Self {
         self.energy_charge_rate = rate;
         self
-    }
-
-    /// Returns the total number of drones (local + global).
-    pub fn total_drones(&self) -> u16 {
-        self.local_drones.drone_count + self.global_drones.drone_count
     }
 }

@@ -17,19 +17,20 @@
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
 
-use factory_core::drone::StationInfo;
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind,
     EnqueuedEffect, StationDroneDir,
 };
 use factory_core::drone::station::StationSlotOps;
+use factory_core::drone::{DroneError, StationInfo};
+use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    BuilderStationRef, CommitFailures, CommitResult, PendingStationId, SegmentMutationBatch,
-    Universe,
+    BuilderStationRef, CommitFailures, CommitResult, DroneCountChange, FailureKind, MutationError,
+    OperationFailure, PendingStationId, SegmentMutationBatch, Universe,
 };
 use factory_spatial_types::{
-    DemandExpired, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
+    DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
 use factory_types::{
     DroneNetworkId, FlightId, PortId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
@@ -1972,8 +1973,18 @@ impl SpatialSim {
         self.reconcile_segment_spatial(core);
         // 1a. Per-add seed data keyed by `PendingStationId` — for the
         //     post-commit mirror AND the resolver's `Pending` arm.
-        let add_seeds: HashMap<PendingStationId, (GlobalPosition, DroneNetworkId)> =
-            batch.station_specs_by_pending_id().collect();
+        //     Phase 7a-iii: tuple widened to also carry the drone-count
+        //     config (`local_drones` / `global_drones`) so the
+        //     add-mirror loop seeds the relocated reservoir columns.
+        let add_seeds: HashMap<
+            PendingStationId,
+            (
+                GlobalPosition,
+                DroneNetworkId,
+                DroneModeConfig,
+                DroneModeConfig,
+            ),
+        > = batch.station_specs_by_pending_id().collect();
         // 1b. The `PendingStationId` order matching `added_stations`.
         let add_pending_order: Vec<PendingStationId> =
             batch.station_pending_ids_in_order().collect();
@@ -2002,18 +2013,32 @@ impl SpatialSim {
         let resolver = |r: BuilderStationRef, sid: StationId| -> Option<DroneNetworkId> {
             match r {
                 BuilderStationRef::Existing(_) => pre_remove_network_ids.get(&sid).copied(),
-                BuilderStationRef::Pending(p) => add_seeds.get(&p).map(|(_, n)| *n),
+                BuilderStationRef::Pending(p) => add_seeds.get(&p).map(|(_, n, _, _)| *n),
             }
         };
-        let result = core.commit_segment_batch_with_network_id_resolver(segment, batch, &resolver);
+        let mut result =
+            core.commit_segment_batch_with_network_id_resolver(segment, batch, &resolver);
         // 4. Mirror successful station adds into the spatial index, in
         //    core's `StationId`-assignment order (`added_stations` is
         //    indexed by `PendingStationId`, and station adds run before
         //    removals, so reuses precede tail-pushes — each `add` is a
-        //    reuse-overwrite or the immediate tail).
-        if let Some(commit) = result.as_ref().map(|r| match r {
+        //    reuse-overwrite or the immediate tail). Then drain the
+        //    two transitional channels (`stations_woken` from #103,
+        //    `pending_drone_count_ops` from Phase 7a-iii).
+        //
+        // Phase 7a-iii: `successful_dirty_marks` collects the StationIds
+        // of drone-count ops that applied successfully; we defer their
+        // `segment.mark_station_dirty(sid)` calls to a post-spatial-drop
+        // pass to preserve segment-then-spatial lock order (the spatial
+        // guard is alive throughout this block).
+        let mut successful_dirty_marks: Vec<StationId> = Vec::new();
+        // `spatial_failures` carries op-index-keyed errors from the
+        // Channel-A drain. Merged into the returned `Result` at the
+        // end (Ok→Err promotion or extend; sorted by op_index ascending).
+        let mut spatial_failures: Vec<(usize, OperationFailure)> = Vec::new();
+        if let Some(cr_mut) = result.as_mut().map(|r| match r {
             Ok(cr) => cr,
-            Err(cf) => &cf.partial_result,
+            Err(cf) => &mut cf.partial_result,
         }) {
             // sanity-check only: read core's post-commit length BEFORE
             // taking the spatial guard (segment-then-spatial lock order;
@@ -2029,11 +2054,75 @@ impl SpatialSim {
                 .len();
             if let Some(m) = self.segment_spatial.get(&segment) {
                 let mut s = m.lock().expect("spatial lock poisoned");
-                for (idx, station) in commit.added_stations.iter().enumerate() {
+                for (idx, station) in cr_mut.added_stations.iter().enumerate() {
                     if let Some((sid, _gen)) = station {
                         let pending = add_pending_order[idx];
-                        let (coords, network_id) = add_seeds[&pending];
-                        s.station_index_mut().add(*sid, coords, network_id);
+                        let (coords, network_id, local_drones, global_drones) = add_seeds[&pending];
+                        s.station_index_mut().add(
+                            *sid,
+                            coords,
+                            network_id,
+                            local_drones,
+                            global_drones,
+                        );
+                    }
+                }
+                // Phase 7a-iii Channel-A drain: validate + apply
+                // `SetStationDroneCount` ops against the spatial-owned
+                // reservoir + drone-count config. ON SUCCESS: wake
+                // spatial-side inline (so wake_trace lands in the same
+                // ambient `wake_trace::current_tick` bucket as today's
+                // apply did) + record sid for the post-drop mark_dirty
+                // pass. ON FAILURE (`InsufficientAvailableDrones` /
+                // `InFlightDronesExceedCount`): no wake, no dirty — matches
+                // today's pre-7a-iii `apply_station_drone_count_op` early-Err
+                // behavior at `mutation.rs:6568-6573` / `:6579`. Transitional,
+                // retired by #108.
+                let pending_ops = std::mem::take(&mut cr_mut.pending_drone_count_ops);
+                for (op_index, sid, mode, change) in pending_ops {
+                    let available = s.station_index().available_drones_for_mode(sid, mode);
+                    let in_flight = s.station_index().in_flight_drones_for_mode(sid, mode);
+                    let new_total = match change {
+                        DroneCountChange::Set(c) => c,
+                        DroneCountChange::Add(c) => available + in_flight + c,
+                        DroneCountChange::Remove(c) if c > available => {
+                            spatial_failures.push((
+                                op_index,
+                                OperationFailure {
+                                    kind: FailureKind::Direct,
+                                    error: MutationError::StationDroneOperationFailed {
+                                        station: sid,
+                                        source: DroneError::InsufficientAvailableDrones {
+                                            available,
+                                            requested: c,
+                                        },
+                                    },
+                                },
+                            ));
+                            continue;
+                        }
+                        DroneCountChange::Remove(c) => available + in_flight - c,
+                    };
+                    match s.station_index_mut().set_drone_count(sid, mode, new_total) {
+                        Ok(_) => {
+                            // Wake spatial-side immediately so the
+                            // `wake_trace` record lands in the same
+                            // ambient bucket as today's apply did.
+                            s.station_index_mut().wake(sid);
+                            successful_dirty_marks.push(sid);
+                        }
+                        Err(e) => {
+                            spatial_failures.push((
+                                op_index,
+                                OperationFailure {
+                                    kind: FailureKind::Direct,
+                                    error: MutationError::StationDroneOperationFailed {
+                                        station: sid,
+                                        source: e,
+                                    },
+                                },
+                            ));
+                        }
                     }
                 }
                 // Phase 7a-ii channel A drain: apply commit-time station
@@ -2047,7 +2136,7 @@ impl SpatialSim {
                 // and this synchronous drain) ⇒ same bucket, same
                 // sorted multiset ⇒ wake_traj byte-identical.
                 // Transitional, retired by #106.
-                for &sid in &commit.stations_woken {
+                for &sid in &cr_mut.stations_woken {
                     s.station_index_mut().wake(sid);
                 }
                 #[cfg(feature = "sanity-check")]
@@ -2057,6 +2146,41 @@ impl SpatialSim {
                     "spatial station_index length drifted from core station_arrays",
                 );
             }
+        }
+        // 5. Post-spatial-drop pass: mark dirty for the successfully-
+        //    mutated drone-count stations. Re-acquires the core segment
+        //    lock (segment-then-spatial order, since spatial dropped
+        //    above). One batched call amortizes `arena_len` reads.
+        //    Transitional, retired by #108.
+        if !successful_dirty_marks.is_empty()
+            && let Some(segment_arc) = core.segment_arc(segment)
+        {
+            let mut seg = segment_arc.lock().expect("segment lock poisoned");
+            seg.mark_stations_dirty_batch(&successful_dirty_marks);
+        }
+        // 6. Merge spatial_failures into the returned Result. The post-
+        //    merge sort by op_index ascending supersedes today's
+        //    bin-major failure ordering with a deterministic
+        //    op-index-keyed contract (codex round-1 MF2 / round-2 SF
+        //    fold). first_direct() and Display iteration become
+        //    op-index ordered.
+        if !spatial_failures.is_empty() {
+            result = match result {
+                Some(Ok(cr)) => {
+                    let mut failures = spatial_failures;
+                    failures.sort_by_key(|(idx, _)| *idx);
+                    Some(Err(CommitFailures {
+                        partial_result: cr,
+                        failures,
+                    }))
+                }
+                Some(Err(mut cf)) => {
+                    cf.failures.extend(spatial_failures);
+                    cf.failures.sort_by_key(|(idx, _)| *idx);
+                    Some(Err(cf))
+                }
+                None => None,
+            };
         }
         result
     }
@@ -2075,8 +2199,10 @@ impl SpatialSim {
     /// Observed state of a station — the Phase-7a-i joined replacement
     /// for the deleted `Universe::station_info`. Composes
     /// `Segment::station_info_core_fields` (the core-owned half) with
-    /// the spatial-owned `coordinates` / `network_id`. `None` if the
-    /// segment/station is absent or tombstoned.
+    /// the spatial-owned `coordinates` / `network_id` (Phase 7a-i) and
+    /// the spatial-owned `available_*` / `in_flight_*` drone counts
+    /// (Phase 7a-iii). `None` if the segment/station is absent or
+    /// tombstoned.
     pub fn station_info(&self, core: &Universe, station: StationRef) -> Option<StationInfo> {
         // Lock the core segment FIRST (segment-then-spatial order),
         // extract the owned core half, release, then lock spatial.
@@ -2090,19 +2216,61 @@ impl SpatialSim {
             .get(&station.segment)?
             .lock()
             .expect("spatial lock poisoned");
+        let idx = spatial.station_index();
         Some(StationInfo {
-            coordinates: spatial.station_index().coordinates(station.local),
-            network_id: spatial.station_index().network_id(station.local),
+            coordinates: idx.coordinates(station.local),
+            network_id: idx.network_id(station.local),
             config: core_fields.config,
             energy_level: core_fields.energy_level,
             energy_capacity: core_fields.energy_capacity,
             energy_charge_rate: core_fields.energy_charge_rate,
             slots: core_fields.slots,
-            available_local_drones: core_fields.available_local_drones,
-            in_flight_local_drones: core_fields.in_flight_local_drones,
-            available_global_drones: core_fields.available_global_drones,
-            in_flight_global_drones: core_fields.in_flight_global_drones,
+            available_local_drones: idx
+                .available_drones_for_mode(station.local, TransportMode::Local),
+            in_flight_local_drones: idx
+                .in_flight_drones_for_mode(station.local, TransportMode::Local),
+            available_global_drones: idx
+                .available_drones_for_mode(station.local, TransportMode::Global),
+            in_flight_global_drones: idx
+                .in_flight_drones_for_mode(station.local, TransportMode::Global),
         })
+    }
+
+    /// Returns `(available, in_flight, total)` drone counts for a
+    /// station — the Phase-7a-iii joined replacement for the deleted
+    /// `Universe::station_drone_counts` / `WorldRef::station_drone_counts`.
+    /// Validates the station against `core` first (an out-of-range or
+    /// tombstoned `StationId`, or an absent segment, yields `None` —
+    /// matching the deleted accessor's contract), then reads
+    /// `available` / `in_flight` from the spatial `station_index`.
+    pub fn station_drone_counts(
+        &self,
+        core: &Universe,
+        station: StationRef,
+        mode: TransportMode,
+    ) -> Option<(u16, u16, u16)> {
+        // Validate against core's liveness first — `is_valid` gates the
+        // tombstoned-slot case (matching the deleted accessor's `None`
+        // return for out-of-range or tombstoned station ids).
+        let core_segment = core.segment_arc(station.segment)?;
+        let core_seg = core_segment.lock().expect("segment lock poisoned");
+        if !core_seg
+            .port_state()
+            .station_arrays()
+            .is_valid(station.local)
+        {
+            return None;
+        }
+        drop(core_seg);
+        let spatial = self
+            .segment_spatial
+            .get(&station.segment)?
+            .lock()
+            .expect("spatial lock poisoned");
+        let idx = spatial.station_index();
+        let available = idx.available_drones_for_mode(station.local, mode);
+        let in_flight = idx.in_flight_drones_for_mode(station.local, mode);
+        Some((available, in_flight, available + in_flight))
     }
 
     /// Locks a segment's [`SegmentSpatialState`] and lends it to `f`.

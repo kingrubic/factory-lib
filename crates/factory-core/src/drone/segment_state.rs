@@ -30,9 +30,7 @@ use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
 use factory_spatial_types::GlobalPosition;
-use factory_types::{
-    DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks, TransportMode,
-};
+use factory_types::{DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
@@ -218,8 +216,13 @@ impl SegmentPortState {
     /// are passed in by the caller
     /// (`factory_spatial::segment_spatial_state::apply_core_effect`,
     /// sourced from the spatial-owned `SegmentStationSpatialIndex`) —
-    /// they no longer live on the core station SoA. The mixed
+    /// they no longer live on the core station SoA.
+    ///
+    /// Phase 7a-iii (closed-core boundary): `available_local_drones` /
+    /// `available_global_drones` are also passed in by the caller (same
+    /// source — the reservoir relocated). The mixed
     /// `PortSupplyObservable` field shape is preserved pending #106.
+    #[allow(clippy::too_many_arguments)]
     pub fn snapshot_supply_observable(
         &self,
         station_id: StationId,
@@ -227,6 +230,8 @@ impl SegmentPortState {
         power_buffers: &StationPowerBuffers,
         coordinates: GlobalPosition,
         network_id: DroneNetworkId,
+        available_local_drones: u16,
+        available_global_drones: u16,
     ) -> PortSupplyObservable {
         let available = self
             .station_arrays
@@ -251,13 +256,8 @@ impl SegmentPortState {
             .get(slot_id.0 as usize)
             .is_some_and(|s| s.is_push_enabled());
 
-        let available_local_drones = self.station_arrays.available_drones(station_id);
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
         let available_energy = power_buffers.buffer_level(consumer_id);
-
-        let available_global_drones = self
-            .station_arrays
-            .available_drones_for_mode(station_id, TransportMode::Global);
 
         PortSupplyObservable {
             station_present: true,

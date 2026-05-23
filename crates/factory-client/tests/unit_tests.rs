@@ -2558,7 +2558,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
-    use factory_spatial_types::{FlightDirection, FlightInfo};
+    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightInfo};
     use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         DroneNetworkId, FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId,
@@ -2592,6 +2592,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
         coordinates: coords,
         network_id: drone_net,
         power_network_id: None,
+        local_drones: DroneModeConfig::default(),
+        global_drones: DroneModeConfig::default(),
     });
     client
         .world_mut(world_id)

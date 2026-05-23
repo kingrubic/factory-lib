@@ -42,7 +42,7 @@ mod cascade_remap_drone_tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{OpResult, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial_types::GlobalPosition;
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
@@ -73,11 +73,12 @@ mod cascade_remap_drone_tests {
                     vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                     cfg,
                 )
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
             });
             spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
@@ -152,7 +153,7 @@ mod cascade_remap_drone_tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::StationSpec;
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial_types::GlobalPosition;
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition};
         use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
@@ -183,11 +184,12 @@ mod cascade_remap_drone_tests {
                     vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                     cfg,
                 )
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
             });
             spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }
@@ -209,11 +211,12 @@ mod cascade_remap_drone_tests {
                     vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                     cfg,
                 )
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 power_network_id: Some(power_net.local),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
             });
             spatial.commit_segment_batch_paired(&mut universe, seg_id, batch)
         }

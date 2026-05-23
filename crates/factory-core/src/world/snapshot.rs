@@ -394,7 +394,35 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   and the per-tick bucket is sorted before hashing; the channel
 ///   drains stay within one ambient tick); `state_traj` re-records at
 ///   the SAVE bump.
-pub const SAVE_VERSION: u32 = 8;
+/// - `9`: factory-spatial Phase 7a-iii (closed-core boundary) — the
+///   per-station drone reservoir (4 `available_*` / `in_flight_*` SoA
+///   columns) AND the `StationConfig` drone-count slice
+///   (`local_drones` / `global_drones`, both `DroneModeConfig`)
+///   relocated out of `SegmentStationArrays`/`StationConfig` to the
+///   spatial-owned `factory_spatial::SegmentStationSpatialIndex`
+///   (extending the 7a-ii index to 10 columns total). The
+///   conservation invariant `available + in_flight == drone_count`
+///   moves with the data to the spatial-side
+///   `sanity_check_against_is_alive`. A new transitional channel
+///   `CommitResult.pending_drone_count_ops` threads
+///   `SetStationDroneCount` ops from core's apply (`apply_station_drone_count_op`
+///   becomes a pure push — no dirty/wake; the spatial drain validates
+///   and applies, and on success wakes and marks dirty); the channel
+///   retires by #108 (when the wire op relocates to
+///   factory-spatial-protocol). `StationSpec` gains 2 new top-level
+///   fields (`local_drones` / `global_drones`); `StationConfig`
+///   shrinks to substrate-only; `StationInfoCoreFields` drops 4 drone
+///   count fields (joined spatial-side via `SpatialSim::station_info`).
+///   `DroneModeConfig` relocates to `factory-spatial-types` (leaf).
+///   `UniverseSnapshot` segments lose 4 reservoir SoA columns and 2
+///   `StationConfig` fields; the spatial save (`SpatialSnapshot`,
+///   `SPATIAL_PROTOCOL_VERSION` 4→5) gains them. `factory-protocol`'s
+///   `PROTOCOL_VERSION` 26→27 — `SegmentOp::AddStation` carries the
+///   widened `StationSpec`. Wake_traj is byte-identical (the
+///   relocated wake — `spatial.station_index.wake(sid)` on success —
+///   fires within the same ambient `wake_trace::current_tick`
+///   bucket); `state_traj` re-records at the SAVE bump.
+pub const SAVE_VERSION: u32 = 9;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

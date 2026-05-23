@@ -171,9 +171,12 @@ impl std::error::Error for DroneError {}
 
 use factory_types::{SegmentId, Ticks};
 
-pub use config::{
-    DisplacedItems, DroneModeConfig, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig,
-};
+// Phase 7a-iii: `DroneModeConfig` moved to `factory-spatial-types` (it
+// is the conservation-invariant RHS — consumer-domain). Callers `use
+// factory_spatial_types::DroneModeConfig` explicitly; the
+// re-export from `factory_core::drone` was dropped to make the
+// substrate↔consumer boundary explicit at the import line.
+pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
 pub use effect::{
     AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
     EffectKind, EnqueuedEffect, PortSupplyObservable, StationDroneDir, StructuralEvent,

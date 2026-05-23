@@ -250,8 +250,9 @@ backstop the parity oracle is **not**.
 
 Phase 7 ([`closed-core-boundary.md`](closed-core-boundary.md))
 completes the cut behind the Step-5c-ii *"`pub` STAY-core seam"*
-(`crates/factory-core/src/drone/segment_state.rs:66`). **Phases 7a-i
-and 7a-ii have landed.**
+(`crates/factory-core/src/drone/segment_state.rs:66`). **Phases 7a-i,
+7a-ii, and 7a-iii have all landed — the 7a "state relocation
+foundation" set is complete.**
 
 - **Phase 7a-i** (GH #102): the per-station `network_ids` /
   `coordinates` columns relocated out of `SegmentStationArrays` into
@@ -264,33 +265,68 @@ and 7a-ii have landed.**
   `SPATIAL_PROTOCOL_VERSION` 2→3.
 - **Phase 7a-ii** (GH #103): the per-station `is_awake` /
   `wake_at_tick` SoA columns relocated out of `SegmentStationArrays`
-  into the same `SegmentStationSpatialIndex` (now 4 columns: 2
-  mirrored + 2 spatial-owned-mutable). Unlike 7a-i these are
-  **mutable** — spatial demand-gen writes them every tick, and 5
-  core-site writers (3 commit-time mutation-apply helpers in
-  `mutation.rs` + 2 tick-time sites in `segment.rs`:
-  `wake_station_slot_neighbors` upstream + `wake_station`) reach the
-  spatial-owned state through two transitional write-channels:
-  `CommitResult.stations_woken` (commit) and a per-`Segment`
-  `pending_station_wakes: Vec<StationId>` `#[rkyv(with = Skip)]`
-  scratch (tick, drained in `SpatialSim::post_core`). Both retired by
-  #106. `mark_station_dirty` stays 100% core-side (called explicitly
-  at the unbundled sites). `generate_demand_requests` gains an
-  explicit `is_valid` skip so removal stays a no-op. `SAVE_VERSION`
-  7→8, `SPATIAL_PROTOCOL_VERSION` 3→4, `PROTOCOL_VERSION` unchanged.
-  Wake_traj BYTE-IDENTICAL (asserted not re-recorded; verified by
-  git-diff — zero `wake` line changes across all 5 parity goldens;
-  `disposition_apply_matrix.txt` entirely unchanged as the negative
-  control). The byte-identity rests on `wake_trace::current_tick`
-  being set once per production tick (`sim.rs:2359`) plus the
-  per-tick bucket being sorted before hashing — relocating a
-  `record_immediate` to a later point within the same tick / same
-  `commit_segment_batch_paired` keeps the bucket value identical.
+  into the same `SegmentStationSpatialIndex` (4 columns: 2 mirrored +
+  2 spatial-owned-mutable). Unlike 7a-i these are **mutable** —
+  spatial demand-gen writes them every tick, and 5 core-site writers
+  (3 commit-time mutation-apply helpers in `mutation.rs` + 2
+  tick-time sites in `segment.rs`: `wake_station_slot_neighbors`
+  upstream + `wake_station`) reach the spatial-owned state through
+  two transitional write-channels: `CommitResult.stations_woken`
+  (commit) and a per-`Segment` `pending_station_wakes: Vec<StationId>`
+  `#[rkyv(with = Skip)]` scratch (tick, drained in
+  `SpatialSim::post_core`). Both retired by #106.
+  `mark_station_dirty` stays 100% core-side (called explicitly at
+  the unbundled sites). `generate_demand_requests` gains an explicit
+  `is_valid` skip so removal stays a no-op. `SAVE_VERSION` 7→8,
+  `SPATIAL_PROTOCOL_VERSION` 3→4, `PROTOCOL_VERSION` unchanged.
+  Wake_traj BYTE-IDENTICAL.
+- **Phase 7a-iii** (GH #104): the per-station drone reservoir (4
+  `available_*` / `in_flight_*` SoA columns) AND the `StationConfig`
+  drone-count slice (`local_drones` / `global_drones`, both
+  `DroneModeConfig`) relocated out of
+  `SegmentStationArrays`/`StationConfig` into the same
+  `SegmentStationSpatialIndex` (now 10 columns: 2 mirrored + 8
+  spatial-owned-mutable). The conservation invariant
+  `available + in_flight == drone_count` moves with the data to the
+  spatial-side `SegmentStationSpatialIndex::sanity_check_against_is_alive`.
+  `DroneModeConfig` relocates to `factory-spatial-types` (leaf — same
+  precedent as `GlobalPosition`). `StationSpec` gains 2 new top-level
+  fields (`local_drones` / `global_drones`) so the wire `AddStation`
+  op carries the data; `StationConfig` shrinks to substrate-only;
+  `StationInfoCoreFields` drops 4 drone count fields (joined
+  spatial-side via `SpatialSim::station_info`). `Universe::station_drone_counts`
+  / `WorldRef::station_drone_counts` delete; the joined accessor is
+  `SpatialSim::station_drone_counts(core, station, mode)`.
+  `apply_station_drone_count_op` becomes a single push to a new
+  transitional `CommitResult.pending_drone_count_ops` channel
+  (no dirty/wake at apply time — matches today's "no side effects on
+  validation failure" behavior); the spatial drain in
+  `SpatialSim::commit_segment_batch_paired` validates + applies + ON
+  SUCCESS calls `s.station_index_mut().wake(sid)` inline AND records
+  the sid for a post-spatial-drop
+  `segment.mark_stations_dirty_batch(...)` pass. Spatial-side
+  failures merge into the returned `CommitFailures` (Ok→Err
+  promotion or extend), sorted by op_index ascending after merge.
+  `Segment::mark_stations_dirty_batch` is a new transitional `pub`
+  API so factory-spatial can cross-crate mark dirty after the
+  drain's on-success arm. Retired by #108. `SAVE_VERSION` 8→9,
+  `SPATIAL_PROTOCOL_VERSION` 4→5, `PROTOCOL_VERSION` 26→27
+  (`SegmentOp::AddStation` carries the widened `StationSpec`).
+  Wake_traj BYTE-IDENTICAL.
 
-The remaining IOU: `SegmentStationArrays` still carries the per-station
-drone reservoir, and the `StationConfig` drone-count slice (GH #104),
-plus the agent-vocab seam cleanup — `CoreEffect::StationDrone` →
-generic `PortEnergyWithdraw`, pure-core observable projection,
-carrier-clean `StructuralEvent` log (#105–#109). When the whole phase
-lands the diagram above moves to its substrate↔consumer form and this
-doc's `pub` station_arrays note is retired.
+The remaining IOU: the agent-vocab seam cleanup —
+`CoreEffect::StationDrone` → generic `PortEnergyWithdraw`, pure-core
+observable projection, carrier-clean `StructuralEvent` log,
+SetStationDroneCount wire-op relocation (#105–#109). When the whole
+phase lands the diagram above moves to its substrate↔consumer form
+and this doc's `pub` station_arrays note is retired.
+
+Wake_traj byte-identity rests on `wake_trace::current_tick` being
+set once per production tick (`sim.rs`'s `pre_core_structural` hook)
+plus the per-tick bucket being sorted before hashing — relocating a
+`record_immediate` to a later point within the same tick / same
+`commit_segment_batch_paired` keeps the bucket value identical. Both
+7a-ii (wake state) and 7a-iii (drone-count) commits asserted
+wake_traj NOT re-recorded; verified by git-diff — zero `wake` line
+changes across all 5 parity goldens; `disposition_apply_matrix.txt`
+entirely unchanged as the negative control.

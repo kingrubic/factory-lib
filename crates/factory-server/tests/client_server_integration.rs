@@ -4451,7 +4451,7 @@ mod overlay_pr6 {
     use factory_core::logistics::Stack;
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::{FactoryIdRef, StationIdRef, StorageIdRef};
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, StationId, StationSlotId, WorldId,
     };
@@ -4601,11 +4601,12 @@ mod overlay_pr6 {
                     vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                     cfg,
                 )
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: client_drone_net,
                 power_network_id: Some(client_power_net.local),
+                local_drones: DroneModeConfig::new(2),
+                global_drones: DroneModeConfig::default(),
             });
             client
                 .world_mut(WORLD)
@@ -4646,11 +4647,12 @@ mod overlay_pr6 {
                 vec![StationSlotConfig::supply(ITEM_X, SLOT_CAP, false)],
                 cfg,
             )
-            .with_drones(2)
             .with_energy_buffer_capacity(1000),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(universe, segment, batch)
@@ -5706,7 +5708,7 @@ mod world_removal_cascade_wire_routing {
     use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
     use factory_core::world::segment::Segment;
     use factory_protocol::mutation::UniverseOp;
-    use factory_spatial_types::{FlightDirection, FlightDisposition};
+    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightDisposition};
     use factory_spatial_types::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,
@@ -5824,11 +5826,12 @@ mod world_removal_cascade_wire_routing {
                 vec![StationSlotConfig::supply(ITEM_X, 100, true)], // push_enabled=true
                 SlotLimitConfigId(0),
             )
-            .with_drones(SUPPLIER_DRONES)
             .with_energy_buffer_capacity(10_000),
             coordinates: coords,
             network_id: drone_network,
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(SUPPLIER_DRONES),
+            global_drones: DroneModeConfig::default(),
         });
         let result = spatial
             .commit_segment_batch_paired(universe, segment_id, batch)
@@ -5867,11 +5870,12 @@ mod world_removal_cascade_wire_routing {
                 vec![StationSlotConfig::demand(ITEM_X, 100)],
                 SlotLimitConfigId(0),
             )
-            .with_drones(0)
             .with_energy_buffer_capacity(10_000),
             coordinates: coords,
             network_id: drone_network,
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         spatial
             .commit_segment_batch_paired(universe, segment_id, batch)

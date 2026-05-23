@@ -21,7 +21,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
@@ -295,7 +295,6 @@ fn build_producer_segment_with_supplier(
         vec![StationSlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier = batch.add_station(StationSpec {
@@ -303,6 +302,8 @@ fn build_producer_segment_with_supplier(
         coordinates: station_coords,
         network_id: DroneNetworkId(0),
         power_network_id: Some(power.network_id.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
@@ -350,13 +351,14 @@ fn build_demander_segment(
             vec![StationSlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(1000);
         batch.add_station(StationSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
             power_network_id: Some(network_id.local),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
     }
     spatial
@@ -633,7 +635,6 @@ fn build_push_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     ) // push_enabled = true
-    .with_drones(num_drones)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier = batch.add_station(StationSpec {
@@ -641,6 +642,8 @@ fn build_push_supplier_segment(
         coordinates: station_coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(num_drones),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
@@ -689,13 +692,14 @@ fn build_demander_segment_with_drones(
             vec![StationSlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         )
-        .with_drones(num_drones)
         .with_energy_buffer_capacity(1000);
         batch.add_station(StationSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: drone_network,
             power_network_id: Some(network_id.local),
+            local_drones: DroneModeConfig::new(num_drones),
+            global_drones: DroneModeConfig::default(),
         });
     }
     spatial
@@ -742,7 +746,6 @@ fn build_demander_segment_with_capacity(
         vec![StationSlotConfig::demand(item_type, slot_capacity)],
         SlotLimitConfigId(0),
     )
-    .with_drones(num_drones)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -750,6 +753,8 @@ fn build_demander_segment_with_capacity(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(num_drones),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -778,19 +783,24 @@ fn get_station_slot_items(
 }
 
 /// Helper to get available drones from a station.
+///
+/// Phase 7a-iii: the reservoir relocated to `factory-spatial`; this
+/// reads via `SpatialSim::with_segment_spatial` and the spatial
+/// `station_index` accessor. `universe` is retained as a tag so the
+/// helper signature still names the core — but no fields on it are
+/// read (the spatial side owns the reservoir).
 fn get_station_available_drones(
-    universe: &Universe,
+    _universe: &Universe,
+    spatial: &SpatialSim,
     segment_id: SegmentId,
     station_idx: u16,
 ) -> u16 {
-    universe
-        .segment(segment_id)
-        .unwrap()
-        .lock()
-        .unwrap()
-        .port_state()
-        .station_arrays()
-        .available_drones(StationId::new(station_idx))
+    spatial
+        .with_segment_spatial(segment_id, |s| {
+            s.station_index()
+                .available_drones(StationId::new(station_idx))
+        })
+        .unwrap_or(0)
 }
 
 // ============================================================================
@@ -920,7 +930,7 @@ fn flight_timing_verification() {
 
         if first_delivery_tick.is_some()
             && fleet_refilled_tick.is_none()
-            && get_station_available_drones(&universe, seg_0_id, 0) == 2
+            && get_station_available_drones(&universe, &spatial, seg_0_id, 0) == 2
         {
             fleet_refilled_tick = Some(tick);
         }
@@ -996,13 +1006,11 @@ fn bidirectional_transfers_between_segments() {
         vec![StationSlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let demander_b_config = StationConfig::new(
         vec![StationSlotConfig::demand(ITEM_B, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier_a = batch.add_station(StationSpec {
@@ -1010,12 +1018,16 @@ fn bidirectional_transfers_between_segments() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     batch.add_station(StationSpec {
         config: demander_b_config,
         coordinates: GlobalPosition::at_origin(0, 10),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     batch.station_slot_add_items(pending_supplier_a, StationSlotId(0), 30);
     spatial
@@ -1042,13 +1054,11 @@ fn bidirectional_transfers_between_segments() {
         vec![StationSlotConfig::supply(ITEM_B, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let demander_a_config = StationConfig::new(
         vec![StationSlotConfig::demand(ITEM_A, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier_b = batch.add_station(StationSpec {
@@ -1056,12 +1066,16 @@ fn bidirectional_transfers_between_segments() {
         coordinates: GlobalPosition::at_origin(100, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_1.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     batch.add_station(StationSpec {
         config: demander_a_config,
         coordinates: GlobalPosition::at_origin(100, 10),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_1.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     batch.station_slot_add_items(pending_supplier_b, StationSlotId(0), 30);
     spatial
@@ -1339,7 +1353,7 @@ fn supplier_drains_through_drone_pipeline() {
     );
 
     assert_eq!(
-        get_station_available_drones(&universe, seg_0_id, 0),
+        get_station_available_drones(&universe, &spatial, seg_0_id, 0),
         2,
         "Supplier should start with 2 drones"
     );
@@ -1389,7 +1403,7 @@ fn supplier_drains_through_drone_pipeline() {
 
     // Verify both supplier drones are home (recovery from in-flight state).
     assert_eq!(
-        get_station_available_drones(&universe, seg_0_id, 0),
+        get_station_available_drones(&universe, &spatial, seg_0_id, 0),
         2,
         "All supplier drones should have returned home after pipeline drained"
     );
@@ -1446,7 +1460,6 @@ fn energy_depletion_mid_operation() {
         vec![StationSlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(5) // lots of drones
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
     let mut batch = SegmentMutationBatch::new();
@@ -1455,6 +1468,8 @@ fn energy_depletion_mid_operation() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(5), // lots of drones
+        global_drones: DroneModeConfig::default(),
     });
     batch.station_slot_add_items(pending_supplier, StationSlotId(0), 100);
     spatial
@@ -1610,7 +1625,6 @@ fn min_batch_size_threshold() {
         ],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -1618,6 +1632,8 @@ fn min_batch_size_threshold() {
         coordinates: GlobalPosition::at_origin(50, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_1.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
@@ -1698,7 +1714,6 @@ fn multi_slot_station_transfers() {
         ],
         SlotLimitConfigId(0),
     )
-    .with_drones(4)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending_supplier = batch.add_station(StationSpec {
@@ -1706,6 +1721,8 @@ fn multi_slot_station_transfers() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(4),
+        global_drones: DroneModeConfig::default(),
     });
     batch.station_slot_add_items(pending_supplier, StationSlotId(0), 30);
     batch.station_slot_add_items(pending_supplier, StationSlotId(1), 30);
@@ -1734,7 +1751,6 @@ fn multi_slot_station_transfers() {
         ],
         SlotLimitConfigId(0),
     )
-    .with_drones(4)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -1742,6 +1758,8 @@ fn multi_slot_station_transfers() {
         coordinates: GlobalPosition::at_origin(50, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_1.local),
+        local_drones: DroneModeConfig::new(4),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
@@ -1932,7 +1950,6 @@ fn power_satisfaction_impact_on_drone_operations() {
         vec![StationSlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(3)
     .with_energy_buffer_capacity(500)
     .with_charge_rate(50);
     let mut batch = SegmentMutationBatch::new();
@@ -1941,6 +1958,8 @@ fn power_satisfaction_impact_on_drone_operations() {
         coordinates: GlobalPosition::at_origin(0, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(3),
+        global_drones: DroneModeConfig::default(),
     });
     batch.station_slot_add_items(pending_supplier, StationSlotId(0), 50);
     spatial
@@ -1990,7 +2009,6 @@ fn power_satisfaction_impact_on_drone_operations() {
 // Global Transport Mode Tests
 // ============================================================================
 
-use factory_core::drone::DroneModeConfig;
 use factory_types::TransportMode;
 
 /// Helper to build a supplier segment with global drone capability.
@@ -2029,8 +2047,6 @@ fn build_global_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_local_drones(DroneModeConfig::new(drones.local_drones))
-    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
     let mut batch = SegmentMutationBatch::new();
@@ -2039,6 +2055,8 @@ fn build_global_supplier_segment(
         coordinates: station_coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(drones.local_drones),
+        global_drones: DroneModeConfig::new(drones.global_drones),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
@@ -2086,8 +2104,6 @@ fn build_global_demander_segment(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
-    .with_local_drones(DroneModeConfig::new(drones.local_drones))
-    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
     let mut batch = SegmentMutationBatch::new();
@@ -2096,6 +2112,8 @@ fn build_global_demander_segment(
         coordinates: station_coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(drones.local_drones),
+        global_drones: DroneModeConfig::new(drones.global_drones),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -2309,13 +2327,12 @@ fn same_global_position_prefers_local_over_global() {
 
     // Both local and global drones should still be available (or just global)
     // because local is preferred for same-global-position
-    let seg_0_ref = universe.segment(seg_0_id).unwrap();
-    let seg_0_guard = seg_0_ref.lock().unwrap();
-    let global_drones_seg0 = seg_0_guard
-        .port_state()
-        .station_arrays()
-        .available_drones_for_mode(StationId::new(0), TransportMode::Global);
-    drop(seg_0_guard);
+    let global_drones_seg0 = spatial
+        .with_segment_spatial(seg_0_id, |s| {
+            s.station_index()
+                .available_drones_for_mode(StationId::new(0), TransportMode::Global)
+        })
+        .unwrap_or(0);
 
     // If local was used, global drones should remain mostly unused
     // (might have one in flight as fallback, but generally global should be preserved)
@@ -2377,8 +2394,6 @@ fn no_global_fallback_for_local_trips() {
         vec![StationSlotConfig::supply(ITEM_A, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_local_drones(DroneModeConfig::new(2))
-    .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
     let mut batch = SegmentMutationBatch::new();
@@ -2387,6 +2402,8 @@ fn no_global_fallback_for_local_trips() {
         coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_0.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::new(2),
     });
     batch.station_slot_add_items(pending_supplier, StationSlotId(0), 50);
     spatial
@@ -2412,8 +2429,6 @@ fn no_global_fallback_for_local_trips() {
         vec![StationSlotConfig::demand(ITEM_A, 100)],
         SlotLimitConfigId(0),
     )
-    .with_local_drones(DroneModeConfig::new(2))
-    .with_global_drones(DroneModeConfig::new(2))
     .with_energy_buffer_capacity(200)
     .with_charge_rate(20);
     let mut batch = SegmentMutationBatch::new();
@@ -2422,6 +2437,8 @@ fn no_global_fallback_for_local_trips() {
         coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(100, 0)), // distance 100
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_1.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::new(2),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_1_id, batch)
@@ -2694,16 +2711,15 @@ fn global_drone_returns_to_global_pool() {
 
     // Check initial state
     {
-        let seg_0_ref = universe.segment(seg_0_id).unwrap();
-        let seg_0_guard = seg_0_ref.lock().unwrap();
-        let initial_global = seg_0_guard
-            .port_state()
-            .station_arrays()
-            .available_drones_for_mode(StationId::new(0), TransportMode::Global);
-        let initial_local = seg_0_guard
-            .port_state()
-            .station_arrays()
-            .available_drones(StationId::new(0));
+        let (initial_global, initial_local) = spatial
+            .with_segment_spatial(seg_0_id, |s| {
+                let idx = s.station_index();
+                (
+                    idx.available_drones_for_mode(StationId::new(0), TransportMode::Global),
+                    idx.available_drones(StationId::new(0)),
+                )
+            })
+            .unwrap_or((0, 0));
         assert_eq!(initial_global, 1, "Should start with 1 global drone");
         assert_eq!(initial_local, 0, "Should have no local drones");
     }
@@ -2723,16 +2739,15 @@ fn global_drone_returns_to_global_pool() {
 
     // Global drone should be back in the global pool
     {
-        let seg_1_ref = universe.segment(seg_1_id).unwrap();
-        let seg_1_guard = seg_1_ref.lock().unwrap();
-        let final_global = seg_1_guard
-            .port_state()
-            .station_arrays()
-            .available_drones_for_mode(StationId::new(0), TransportMode::Global);
-        let final_local = seg_1_guard
-            .port_state()
-            .station_arrays()
-            .available_drones(StationId::new(0));
+        let (final_global, final_local) = spatial
+            .with_segment_spatial(seg_1_id, |s| {
+                let idx = s.station_index();
+                (
+                    idx.available_drones_for_mode(StationId::new(0), TransportMode::Global),
+                    idx.available_drones(StationId::new(0)),
+                )
+            })
+            .unwrap_or((0, 0));
 
         // Global drone should have returned to global pool (at demander since PULL mode)
         // or supplier (if PUSH mode was used)
@@ -2788,8 +2803,6 @@ fn build_global_push_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     ) // push_enabled
-    .with_local_drones(DroneModeConfig::new(drones.local_drones))
-    .with_global_drones(DroneModeConfig::new(drones.global_drones))
     .with_energy_buffer_capacity(2000)
     .with_charge_rate(200);
     let mut batch = SegmentMutationBatch::new();
@@ -2798,6 +2811,8 @@ fn build_global_push_supplier_segment(
         coordinates: station_coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::new(drones.local_drones),
+        global_drones: DroneModeConfig::new(drones.global_drones),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending_supplier, StationSlotId(0), initial_items);
@@ -2845,7 +2860,6 @@ fn build_no_drone_demander_segment(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(0) // NO drones!
     .with_energy_buffer_capacity(100)
     .with_charge_rate(10);
     let mut batch = SegmentMutationBatch::new();
@@ -2854,6 +2868,8 @@ fn build_no_drone_demander_segment(
         coordinates: station_coords,
         network_id: drone_network,
         power_network_id: Some(network_id.local),
+        local_drones: DroneModeConfig::default(), // NO drones!
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -3065,22 +3081,24 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
             vec![StationSlotConfig::demand(ITEM_A, SLOT_CAPACITY)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(1000),
         coordinates: GlobalPosition::at_origin(50, 0),
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net_2.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     batch.add_station(StationSpec {
         config: StationConfig::new(
             vec![StationSlotConfig::demand(ITEM_B, SLOT_CAPACITY)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(1000),
         coordinates: GlobalPosition::at_origin(50, 100),
         network_id: DroneNetworkId(1),
         power_network_id: Some(power_net_2.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(&mut universe, seg_2_id, batch)

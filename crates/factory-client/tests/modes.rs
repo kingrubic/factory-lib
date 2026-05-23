@@ -3767,7 +3767,7 @@ fn manual_phases_match_convenience_tick() {
 fn station_cache_round_trip_populates_after_observe_and_tick() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -3784,11 +3784,12 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     };
@@ -3869,7 +3870,7 @@ fn station_cache_round_trip_populates_after_observe_and_tick() {
 fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationSlotId, Ticks};
 
     let mut host = ListenHost::new();
@@ -3885,19 +3886,21 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
             config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
         batch.add_station(StationSpec {
             config: StationConfig::new(vec![StationSlotConfig::supply(2, 100, false)], cfg)
-                .with_drones(2)
                 .with_energy_buffer_capacity(1000),
             coordinates: GlobalPosition::at_origin(10, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -3958,7 +3961,7 @@ fn station_cache_dirty_only_isolates_mutation_to_one_entry() {
 fn station_cache_unobserve_drops_entry() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -3975,6 +3978,8 @@ fn station_cache_unobserve_drops_entry() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4016,7 +4021,7 @@ fn station_cache_unobserve_drops_entry() {
 fn station_cache_pruned_on_removal_commit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -4034,6 +4039,8 @@ fn station_cache_pruned_on_removal_commit() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4093,6 +4100,8 @@ fn station_cache_pruned_on_removal_commit() {
             coordinates: GlobalPosition::at_origin(5, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4138,7 +4147,7 @@ fn station_cache_set_observation_populates_via_declarative_api() {
     use factory_client::ObservationSet;
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationRef};
 
     let mut host = ListenHost::new();
@@ -4157,6 +4166,8 @@ fn station_cache_set_observation_populates_via_declarative_api() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }
@@ -4191,7 +4202,7 @@ fn station_cache_set_observation_drops_unobserved_stations() {
     use factory_client::ObservationSet;
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{StationId, StationRef};
 
     let mut host = ListenHost::new();
@@ -4210,6 +4221,8 @@ fn station_cache_set_observation_drops_unobserved_stations() {
                 coordinates: GlobalPosition::at_origin(0, 0),
                 network_id: drone_net,
                 power_network_id: None,
+                local_drones: DroneModeConfig::default(),
+                global_drones: DroneModeConfig::default(),
             });
             host.client_view().commit_segment_batch(segment_id, batch)
         }
@@ -4259,7 +4272,7 @@ fn station_cache_set_observation_drops_unobserved_stations() {
 fn station_cache_clear_observation_drops_stations() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::StationId;
 
     let mut host = ListenHost::new();
@@ -4276,6 +4289,8 @@ fn station_cache_clear_observation_drops_stations() {
             coordinates: GlobalPosition::at_origin(0, 0),
             network_id: drone_net,
             power_network_id: None,
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
         });
         host.client_view().commit_segment_batch(segment_id, batch)
     }

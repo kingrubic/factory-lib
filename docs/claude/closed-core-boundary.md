@@ -269,39 +269,61 @@ new — they preserve the existing per-segment-pinned-thread model:
 
 ## 7. Current vs target (the gap)
 
-Phases 7a-i (#102) and 7a-ii (#103) have landed: per-station
-`network_ids` / `coordinates` (7a-i) AND `is_awake` / `wake_at_tick`
-(7a-ii) relocated out of `SegmentStationArrays` to the spatial-owned
-`factory_spatial::SegmentStationSpatialIndex` (now a 4-column
-per-station index inside `SegmentSpatialState`, seeded for
-coords/network_id by `SpatialSim::commit_segment_batch_paired` and
-written for wake state by demand-gen + two transitional core→spatial
-wake channels — `CommitResult.stations_woken` and
-`Segment.pending_station_wakes` — both retired by #106). The residual
-entanglement is now:
+Phases 7a-i (#102), 7a-ii (#103), and 7a-iii (#104) have landed: per-station
+`network_ids` / `coordinates` (7a-i), `is_awake` / `wake_at_tick`
+(7a-ii), AND the drone reservoir (4 `available_*` / `in_flight_*`
+SoA columns) + `StationConfig` drone-count slice
+(`local_drones` / `global_drones`, both `DroneModeConfig`) (7a-iii)
+all relocated out of `SegmentStationArrays`/`StationConfig` to the
+spatial-owned `factory_spatial::SegmentStationSpatialIndex` (now a
+10-column per-station index inside `SegmentSpatialState` — 2 mirrored
+coords/network_id, 8 spatial-owned-mutable: 2 wake + 4 reservoir + 2
+drone-count config). The conservation invariant
+`available + in_flight == drone_count` lives in the spatial-side
+`SegmentStationSpatialIndex::sanity_check_against_is_alive`.
+`DroneModeConfig` relocated to `factory-spatial-types` (leaf).
+`StationSpec` gained 2 new top-level fields (`local_drones` /
+`global_drones`) so the wire `AddStation` op carries the data;
+`StationConfig` shrank to substrate-only (slots / energy buffer /
+charge rate / slot-limit-config-id); `StationInfoCoreFields` dropped
+4 drone count fields (joined spatial-side via
+`SpatialSim::station_info`). Three transitional core→spatial channels
+bridge the migration:
+- `CommitResult.stations_woken` (7a-ii) and
+  `Segment.pending_station_wakes` (7a-ii) — wake state, retired by #106.
+- `CommitResult.pending_drone_count_ops` (7a-iii) — drone-count ops,
+  retired by #108. Core's `apply_station_drone_count_op` pushes only;
+  `SpatialSim::commit_segment_batch_paired`'s Channel-A drain
+  validates + applies + (on success) wakes + marks dirty. Failed ops
+  produce neither wake nor dirty (matches the today's behavior where
+  failing `set_drone_count` short-circuits).
+- `Segment::mark_stations_dirty_batch` (7a-iii) — a new `pub` API
+  added solely so `factory-spatial`'s drain can cross-crate mark dirty
+  after a successful drone-count apply; visibility may revert to
+  `pub(crate)` (or method deleted) in the same commit as #108.
+
+The residual entanglement is now:
 
 - `CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
-  seam.
-- `SegmentStationArrays` (`factory-core/src/drone/station.rs`)
-  still carries the drone reservoir (`available_*` / `in_flight_*`)
-  — fails the litmus by part 1, extracts under part 2 (#104).
-  `network_ids` / `coordinates` / `is_awake` / `wake_at_tick` are
-  **done** (#102 / #103).
+  seam. Deleted by #105.
 - The transitional `CommitResult.stations_woken` field +
   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
-  (added in 7a-ii to bridge core→spatial wake state) — retired by
-  #106 (pure-core `PortObservable` `became_non_*` + `available_energy`
-  projection lets spatial wake its own stations from observables).
-  **#106 must additionally revert `Segment.pending_station_wakes`'s
-  widened `pub` visibility** — it was made `pub` (vs the `pub(super)`
-  convention of every other `#[rkyv(with = Skip)]` field on `Segment`)
-  solely to expose the field to `factory_spatial::SpatialSim::post_core`'s
-  cross-crate `mem::take` drain; when the field is deleted, the
-  visibility exception goes with it. The field doc-comment captures
-  this contract.
-- `StationConfig` mixes substrate fields (slots, energy buffer,
-  charge rate) with consumer fields (drone counts).
+  (7a-ii) — retired by #106 (pure-core `PortObservable`
+  `became_non_*` + `available_energy` projection lets spatial wake
+  its own stations from observables). **#106 must additionally
+  revert `Segment.pending_station_wakes`'s widened `pub` visibility** —
+  it was made `pub` (vs the `pub(super)` convention of every other
+  `#[rkyv(with = Skip)]` field on `Segment`) solely to expose the
+  field to `factory_spatial::SpatialSim::post_core`'s cross-crate
+  `mem::take` drain; when the field is deleted, the visibility
+  exception goes with it. The field doc-comment captures this contract.
+- The transitional `CommitResult.pending_drone_count_ops` field +
+  `Segment::mark_stations_dirty_batch` `pub` API (7a-iii) — retired
+  by #108 (`SetStationDroneCount` becomes a `factory-spatial-protocol`
+  wire op applied directly via a spatial mutation API; the channel
+  and the field-pushing core helper both delete, and
+  `mark_stations_dirty_batch` may revert to `pub(crate)` or be removed).
 - `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
   consumer fields.
 - `Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
@@ -309,7 +331,8 @@ entanglement is now:
 - `SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
   rather than `factory-spatial-protocol`.
 - `factory-client/src/station_cache.rs` reads drone counts via core
-  segment-sync (`StationInfo`) rather than the spatial wire.
+  segment-sync (`StationInfo`, joined spatial-side) rather than the
+  spatial wire.
 
 The target is the §3 partition. Every gap item is independently
 mechanical given the litmus + the §2 seam.

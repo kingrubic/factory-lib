@@ -16,7 +16,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType, Power,
     PowerNetworkId, PowerNetworkRef, PowerNodeId, PowerNodeRef, SegmentId, SlotLimitConfigId,
@@ -188,7 +188,6 @@ pub fn build_drone_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
@@ -196,6 +195,8 @@ pub fn build_drone_supplier_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
@@ -241,7 +242,6 @@ pub fn build_drone_demander_segment(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -249,6 +249,8 @@ pub fn build_drone_demander_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)
@@ -258,7 +260,7 @@ pub fn build_drone_demander_segment(
     seg_id
 }
 
-/// PUSH-enabled supplier segment (`push_enabled=true`, `with_drones(2)`):
+/// PUSH-enabled supplier segment (`push_enabled=true`, `local_drones: DroneModeConfig::new(2)`):
 /// the supplier station is the flight owner (`src`) and dispatches on its
 /// own drones. Mirror of the proven construction in
 /// `tests/drone/world_removal_cascade.rs` — used by the cross-world
@@ -344,7 +346,6 @@ pub fn build_drone_push_supplier_segment(
         vec![StationSlotConfig::supply(item_type, 100, true)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(10_000);
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
@@ -352,6 +353,8 @@ pub fn build_drone_push_supplier_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
@@ -398,7 +401,6 @@ pub fn build_drone_zero_drone_demander_segment(
         vec![StationSlotConfig::demand(item_type, 100)],
         SlotLimitConfigId(0),
     )
-    .with_drones(0)
     .with_energy_buffer_capacity(10_000);
     let mut batch = SegmentMutationBatch::new();
     batch.add_station(StationSpec {
@@ -406,6 +408,8 @@ pub fn build_drone_zero_drone_demander_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::default(),
+        global_drones: DroneModeConfig::default(),
     });
     spatial
         .commit_segment_batch_paired(core, seg_id, batch)

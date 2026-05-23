@@ -21,7 +21,7 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, CompactEnergy, DenseId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
-    RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks, TransportMode,
+    RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -1904,16 +1904,18 @@ impl Segment {
     }
 
     /// Returns the `factory-core`-owned half of a station's observable
-    /// state — every [`StationInfo`](crate::drone::StationInfo) field **except** `coordinates` /
-    /// `network_id`, which relocated to
-    /// `factory_spatial::SegmentStationSpatialIndex` in Phase 7a-i
-    /// (closed-core boundary). `None` if the id is out of range or
+    /// state — every [`StationInfo`](crate::drone::StationInfo) field
+    /// **except** `coordinates` / `network_id` (relocated Phase 7a-i)
+    /// and the 4 drone count fields (relocated Phase 7a-iii), which
+    /// all live on `factory_spatial::SegmentStationSpatialIndex` under
+    /// the closed-core boundary. `None` if the id is out of range or
     /// refers to a tombstoned slot.
     ///
     /// `factory_spatial::SpatialSim::station_info` joins this with the
-    /// spatial-side `coordinates` / `network_id` to rebuild the full
-    /// `StationInfo` (the ex-`Segment::station_info` /
-    /// `Segment::station_coords` callers moved there).
+    /// spatial-side `coordinates` / `network_id` / 4 drone counts to
+    /// rebuild the full `StationInfo` (the ex-`Segment::station_info` /
+    /// `Segment::station_coords` / `Segment::station_drone_counts`
+    /// callers all moved there).
     ///
     /// Liveness is checked via the `is_alive` bitmap before any field
     /// reads — `arrays.config(id)` is a plain `Vec::get` that would
@@ -1946,10 +1948,6 @@ impl Segment {
             energy_level: self.power_buffers.buffer_level(consumer_id),
             energy_capacity: config.energy_buffer_capacity,
             energy_charge_rate: config.energy_charge_rate,
-            available_local_drones: arrays.available_drones_for_mode(id, TransportMode::Local),
-            in_flight_local_drones: arrays.in_flight_drones_for_mode(id, TransportMode::Local),
-            available_global_drones: arrays.available_drones_for_mode(id, TransportMode::Global),
-            in_flight_global_drones: arrays.in_flight_drones_for_mode(id, TransportMode::Global),
             config,
             slots,
         })
@@ -1965,20 +1963,9 @@ impl Segment {
         Some(self.power_buffers.buffer_level(consumer_id))
     }
 
-    /// Returns (available, in_flight, total) drone counts for a station.
-    pub fn station_drone_counts(
-        &self,
-        id: StationId,
-        mode: TransportMode,
-    ) -> Option<(u16, u16, u16)> {
-        let arrays = self.port_state.station_arrays();
-        if (id.0 as usize) >= arrays.len() {
-            return None;
-        }
-        let available = arrays.available_drones_for_mode(id, mode);
-        let in_flight = arrays.in_flight_drones_for_mode(id, mode);
-        Some((available, in_flight, available + in_flight))
-    }
+    // Phase 7a-iii (closed-core boundary): `station_drone_counts` deleted —
+    // the reservoir relocated to `factory_spatial::SegmentStationSpatialIndex`;
+    // the joined accessor lives on `factory_spatial::SpatialSim::station_drone_counts`.
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
@@ -2267,6 +2254,30 @@ impl Segment {
     pub(crate) fn mark_station_dirty(&mut self, id: StationId) {
         self.cache_tracking
             .mark_station_dirty(self.port_state.station_arrays().len(), id);
+    }
+
+    /// Marks a batch of stations dirty for client-cache sync.
+    ///
+    /// **Transitional `pub` API** added by Phase 7a-iii (closed-core
+    /// boundary) so `factory-spatial`'s
+    /// `SpatialSim::commit_segment_batch_paired` can mark dirty
+    /// cross-crate after its Channel-A `pending_drone_count_ops` drain
+    /// on success (the reservoir mutation moved spatial-side; the
+    /// cache-tracking stays core-side). Wraps the existing
+    /// `pub(crate) mark_station_dirty` with batched per-id calls; one
+    /// `arena_len` read amortizes the indirection.
+    ///
+    /// Retired by #108 — when `SetStationDroneCount` becomes a
+    /// `factory-spatial-protocol` wire op the apply moves wholly
+    /// spatial-side and core-side dirty-marking is no longer needed.
+    /// Visibility may revert to `pub(crate)` (or method deleted) in
+    /// the same commit as #108. **Any new cross-crate caller is a
+    /// regression.**
+    pub fn mark_stations_dirty_batch(&mut self, ids: &[StationId]) {
+        let arena_len = self.port_state.station_arrays().len();
+        for &id in ids {
+            self.cache_tracking.mark_station_dirty(arena_len, id);
+        }
     }
 
     /// Marks a belt dirty for mutation-time cache sync. Disjoint from belt

@@ -220,6 +220,40 @@ impl WorldGeometry {
     }
 }
 
+/// Per-mode drone-fleet configuration — `{drone_count: u16}`.
+///
+/// Relocated from `factory-core/src/drone/config.rs` by Phase 7a-iii of
+/// the closed-core boundary (the conservation invariant
+/// `available + in_flight == drone_count` is consumer-domain: only the
+/// spatial scheduler reads it). Placed in `factory-spatial-types` (leaf
+/// crate) so the `factory-core` `StationSpec` wire-op carrier can name
+/// it cross-crate without a `factory-core → factory-spatial` normal-dep
+/// edge — matches the existing `GlobalPosition` precedent.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+pub struct DroneModeConfig {
+    /// Number of drones in this fleet.
+    pub drone_count: u16,
+}
+
+impl DroneModeConfig {
+    /// Creates a new drone mode configuration.
+    pub const fn new(drone_count: u16) -> Self {
+        Self { drone_count }
+    }
+}
+
 /// IPC message types for queue-based drone logistics (relocated
 /// **verbatim** out of `factory-core`'s `drone::messages` in the
 /// factory-spatial extraction Step 5c-i-a — leaf-only deps, same

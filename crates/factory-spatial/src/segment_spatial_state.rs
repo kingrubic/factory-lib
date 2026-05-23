@@ -227,16 +227,24 @@ pub fn apply_core_effect(
                 .remove_items(cp.port.station, cp.port.slot, qty);
             // Phase 7a-i: `coordinates`/`network_id` relocated to the
             // spatial-owned `station_index`; pass them into core's pure
-            // observable builder (the mixed `PortSupplyObservable` shape
-            // is preserved pending #106).
+            // observable builder.
+            // Phase 7a-iii: `available_local_drones`/`available_global_drones`
+            // also relocated; pass them in from the spatial index. The
+            // mixed `PortSupplyObservable` shape is preserved pending #106.
             let coords = spatial.station_index.coordinates(cp.port.station);
             let network_id = spatial.station_index.network_id(cp.port.station);
+            let available_local_drones = spatial.station_index.available_drones(cp.port.station);
+            let available_global_drones = spatial
+                .station_index
+                .available_drones_for_mode(cp.port.station, TransportMode::Global);
             let observable = port.snapshot_supply_observable(
                 cp.port.station,
                 cp.port.slot,
                 power_buffers,
                 coords,
                 network_id,
+                available_local_drones,
+                available_global_drones,
             );
             log.push(AppliedPortWithdraw {
                 port: cp,
@@ -276,11 +284,15 @@ pub fn apply_core_effect(
                 StationDroneDir::Out => {
                     let consumer_id = port.station_arrays.power_consumer_id(owner.port.station);
                     power_buffers.consume_amount(consumer_id, energy);
-                    port.station_arrays
+                    // Phase 7a-iii: reservoir relocated to spatial index.
+                    spatial
+                        .station_index
                         .dispatch_drone_for_mode(owner.port.station, mode);
                 }
                 StationDroneDir::In => {
-                    port.station_arrays
+                    // Phase 7a-iii: reservoir relocated to spatial index.
+                    spatial
+                        .station_index
                         .return_drone_for_mode(owner.port.station, mode);
                     // Phase 7a-ii: `is_awake` relocated to spatial index.
                     spatial.station_index.wake(owner.port.station);
@@ -436,6 +448,8 @@ fn process_station_demand_requests(
     // Phase 7a-i: `network_id` / `coordinates` relocated out of
     // `SegmentStationArrays` to the spatial-owned `station_index`
     // column-mirror; `power_consumer_id` stays core (substrate).
+    // Phase 7a-iii: drone reservoir reads also relocated to the
+    // spatial-owned `station_index`.
     let network_id = spatial.station_index.network_id(station_id);
     let demander_coords = spatial.station_index.coordinates(station_id);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
@@ -444,9 +458,9 @@ fn process_station_demand_requests(
     // network's `schedule_pull_trips` can reserve drones across
     // multiple matched demands from this demander in a single
     // scheduling pass.
-    let available_local_drones = port.station_arrays.available_drones(station_id);
-    let available_global_drones = port
-        .station_arrays
+    let available_local_drones = spatial.station_index.available_drones(station_id);
+    let available_global_drones = spatial
+        .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
     let available_energy = power_buffers.buffer_level(consumer_id);
 
@@ -609,13 +623,14 @@ fn broadcast_station_capacity(
 
     // Phase 7a-i: `coordinates` / `network_id` relocated out of
     // `SegmentStationArrays` to the spatial-owned `station_index`.
+    // Phase 7a-iii: drone reservoir reads also relocated.
     let coordinates = spatial.station_index.coordinates(station_id);
     let network_id = spatial.station_index.network_id(station_id);
 
     // Station-level info (shared across all slots)
-    let available_local_drones = port.station_arrays.available_drones(station_id);
-    let available_global_drones = port
-        .station_arrays
+    let available_local_drones = spatial.station_index.available_drones(station_id);
+    let available_global_drones = spatial
+        .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
     let available_energy = power_buffers.buffer_level(consumer_id);
@@ -658,7 +673,7 @@ mod tests {
     use super::*;
     use factory_core::drone::config::{StationConfig, StationSlotConfig};
     use factory_core::power::StationPowerBuffers;
-    use factory_spatial_types::GlobalPosition;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{DroneNetworkId, PowerNetworkId, SegmentId, SlotLimitConfigId, StationId};
 
     fn segment_id() -> SegmentId {
@@ -680,7 +695,6 @@ mod tests {
         }
 
         let config = StationConfig::new(vec![slot_config], SlotLimitConfigId(0))
-            .with_drones(3)
             .with_energy_buffer_capacity(10000)
             .with_charge_rate(1000);
 
@@ -693,11 +707,16 @@ mod tests {
         // Phase 7a-i: core's `add_station` no longer takes coordinates /
         // network_id; the spatial `station_index` mirrors them so the
         // demand-gen reads (`network_id` / `coordinates`) resolve.
+        // Phase 7a-iii: drone-count config also rides on the spatial
+        // index (`local_drones` / `global_drones` columns) instead of
+        // `StationConfig`.
         let station_id = port.add_station(segment_id(), config, consumer_id);
         spatial.station_index.add(
             station_id,
             GlobalPosition::at_origin(0, 0),
             DroneNetworkId(0),
+            DroneModeConfig::new(3),
+            DroneModeConfig::default(),
         );
 
         power_buffers.add_energy(consumer_id, 10000);

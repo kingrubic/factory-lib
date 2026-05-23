@@ -93,9 +93,12 @@ impl SyncFromSegmentAndSpatial for StationCacheEntry {
 
     /// Phase 7a-i (closed-core boundary): rebuilds the cached
     /// [`StationInfo`] by joining core's `station_info_core_fields`
-    /// (config / energy / slots / drone counts) with the spatial-owned
-    /// `coordinates` / `network_id` from the segment's `station_index`.
-    /// Returns `false` (prune) if the station is gone from the segment.
+    /// (config / energy / slots) with the spatial-owned `coordinates` /
+    /// `network_id` from the segment's `station_index`.
+    /// Phase 7a-iii (closed-core boundary): the 4 drone count fields
+    /// also join spatial-side — they relocated with the reservoir to
+    /// `SegmentStationSpatialIndex`. Returns `false` (prune) if the
+    /// station is gone from the segment.
     fn sync_from_segment_and_spatial(
         &mut self,
         id: StationId,
@@ -107,18 +110,23 @@ impl SyncFromSegmentAndSpatial for StationCacheEntry {
         let Some(core) = segment.station_info_core_fields(id) else {
             return false;
         };
+        let idx = spatial.station_index();
         self.info = StationInfo {
-            coordinates: spatial.station_index().coordinates(id),
-            network_id: spatial.station_index().network_id(id),
+            coordinates: idx.coordinates(id),
+            network_id: idx.network_id(id),
             config: core.config,
             energy_level: core.energy_level,
             energy_capacity: core.energy_capacity,
             energy_charge_rate: core.energy_charge_rate,
             slots: core.slots,
-            available_local_drones: core.available_local_drones,
-            in_flight_local_drones: core.in_flight_local_drones,
-            available_global_drones: core.available_global_drones,
-            in_flight_global_drones: core.in_flight_global_drones,
+            available_local_drones: idx
+                .available_drones_for_mode(id, factory_types::TransportMode::Local),
+            in_flight_local_drones: idx
+                .in_flight_drones_for_mode(id, factory_types::TransportMode::Local),
+            available_global_drones: idx
+                .available_drones_for_mode(id, factory_types::TransportMode::Global),
+            in_flight_global_drones: idx
+                .in_flight_drones_for_mode(id, factory_types::TransportMode::Global),
         };
         self.sync_tick = tick;
         true

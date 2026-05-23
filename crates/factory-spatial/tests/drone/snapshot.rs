@@ -16,7 +16,7 @@ use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe, UniverseSnapshot};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, DroneNetworkId, FactoryId, ITEM_SIZE, ItemType,
     PowerNetworkRef, PowerNodeRef, SegmentId, SlotLimitConfigId, StationSlotId, StorageId, WorldId,
@@ -150,7 +150,6 @@ fn build_supplier_segment(
         vec![StationSlotConfig::supply(output, 100, false)],
         SlotLimitConfigId(0),
     )
-    .with_drones(2)
     .with_energy_buffer_capacity(1000);
     let mut batch = SegmentMutationBatch::new();
     let pending = batch.add_station(StationSpec {
@@ -158,6 +157,8 @@ fn build_supplier_segment(
         coordinates: coords,
         network_id: DroneNetworkId(0),
         power_network_id: Some(power_net.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     });
     if initial_items > 0 {
         batch.station_slot_add_items(pending, StationSlotId(0), initial_items);
@@ -202,13 +203,14 @@ fn build_demander_segment(
             vec![StationSlotConfig::demand(*item_type, 100)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(1000);
         batch.add_station(StationSpec {
             config: demander_config,
             coordinates: *coords,
             network_id: DroneNetworkId(0),
             power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
         });
     }
     spatial

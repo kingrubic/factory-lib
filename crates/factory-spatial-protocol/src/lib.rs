@@ -134,7 +134,28 @@ pub struct SpatialTick {
 ///   route the ex-core writes. `factory_core::world::SAVE_VERSION`
 ///   7→8; `factory_protocol::PROTOCOL_VERSION` **unchanged**
 ///   (`StationInfo` carries no wake state).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 4;
+/// - `5`: factory-spatial Phase 7a-iii (closed-core boundary) — the
+///   per-station drone reservoir (4 `available_*` / `in_flight_*` SoA
+///   columns) AND the `StationConfig` drone-count slice (`local_drones` /
+///   `global_drones`, both `DroneModeConfig`) relocated out of
+///   `SegmentStationArrays`/`StationConfig` into the same spatial-owned
+///   `SegmentStationSpatialIndex` (now 10 columns: 2 mirrored + 8
+///   spatial-owned-mutable). The conservation invariant
+///   `available + in_flight == drone_count` moves with the data to the
+///   spatial-side `sanity_check_against_is_alive`. A new transitional
+///   channel `CommitResult.pending_drone_count_ops` threads
+///   `SetStationDroneCount` ops from core's apply (which becomes a
+///   pure push — no dirty/wake) into the spatial drain's on-success
+///   wake + post-spatial-drop `mark_stations_dirty_batch` pass.
+///   `DroneModeConfig` relocates to `factory-spatial-types` (leaf).
+///   `StationSpec` widens with 2 top-level fields (`local_drones` /
+///   `global_drones`); `StationConfig` shrinks to substrate-only;
+///   `StationInfoCoreFields` drops 4 drone count fields (joined
+///   spatial-side via `SpatialSim::station_info`).
+///   `factory_core::world::SAVE_VERSION` 8→9;
+///   `factory_protocol::PROTOCOL_VERSION` 26→27
+///   (`SegmentOp::AddStation` carries the widened `StationSpec`).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 5;
 
 #[cfg(test)]
 mod tests {

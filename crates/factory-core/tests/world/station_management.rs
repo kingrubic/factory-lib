@@ -11,7 +11,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{DroneNetworkId, ItemType, SlotLimitConfigId, StationRef, WorldId};
 
 const ITEM_A: ItemType = 1;
@@ -54,11 +54,12 @@ fn supply_station(
             vec![StationSlotConfig::supply(item, 100, true)],
             SlotLimitConfigId(0),
         )
-        .with_drones(2)
         .with_energy_buffer_capacity(10_000),
         coordinates: coords,
         network_id: DroneNetworkId(0),
         power_network_id: power.map(|r| r.local),
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
     }
 }
 
