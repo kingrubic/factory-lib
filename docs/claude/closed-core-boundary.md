@@ -302,6 +302,38 @@ bridge the migration:
   after a successful drone-count apply; visibility may revert to
   `pub(crate)` (or method deleted) in the same commit as #108.
 
+### Failure ordering: **sequence order** (the new paradigm)
+
+7a-iii promotes a side-effect of the Channel-A merge to an explicit
+contract: **`CommitFailures.failures` is returned in sequence order**
+(ascending `op_index` = the order operations were pushed to the
+batch). `SpatialSim::commit_segment_batch_paired` sorts the merged
+Vec by `op_index` after extending core's failures with the spatial
+drain's failures, so `CommitFailures::first_direct()` returns the
+smallest-`op_index` Direct failure and `Display` iteration walks
+failures in send order.
+
+This aligns the server-side merge contract with the client-side
+overlay paradigm already documented in
+[`overlay.md`](overlay.md) §"In-batch composition and apply order":
+the overlay walks wire ops in send order and indexes predictions by
+the original wire `op_index`. Pre-7a-iii, the server's
+`commit_inner` produced failures in bin-major order (a side effect
+of `categorize_operations`'s kind-bucketed processing), which
+sometimes-but-not-always matched send order for cross-bin
+mixed-failure batches — `overlay.md:96-98` flagged this as
+"drift … documented best-effort". Sequence order is the desired
+paradigm; this is the first commit to invoke it explicitly. The sort
+applied here only fires for the Channel-A merge path
+(`SpatialSim::commit_segment_batch_paired` with spatial-side
+failures present); pure-core / bare-API failure batches still return
+in `commit_inner`'s bin-major order. **Closing that gap (sort in
+`commit_inner`) is the next paradigm-ingestion step** when the
+contract is re-audited beyond #104; bare-API callers are
+spatial-less embedder paths today, so the bin-major leak is bounded
+to those callers (in-tree production code routes through the paired
+API).
+
 The residual entanglement is now:
 
 - `CoreEffect::StationDrone` + `StationDroneDir` in

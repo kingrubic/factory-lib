@@ -1578,11 +1578,17 @@ pub struct CommitResult {
     /// a post-spatial-drop `segment.mark_stations_dirty_batch(...)`.
     /// On failure (`InsufficientAvailableDrones` /
     /// `InFlightDronesExceedCount`): the failure merges into
-    /// `CommitFailures.failures` (`Ok`→`Err` promotion or extend, with
-    /// op_index-ascending sort post-merge). Bare `commit_segment_batch`
-    /// callers (public spatial-less embedder paths) receive the field
-    /// but ignore it — bare callers debug-assert no
-    /// `SetStationDroneCount` ops in the batch under `sanity-check`.
+    /// `CommitFailures.failures` (`Ok`→`Err` promotion or extend),
+    /// then sorted by `op_index` ascending — i.e. **sequence order**
+    /// (the order operations were pushed to the batch). The sort
+    /// supersedes the pre-7a-iii incidental bin-major ordering with
+    /// the explicit "failures returned in send order" contract:
+    /// `CommitFailures::first_direct()` returns the smallest-`op_index`
+    /// Direct failure; `Display` iteration walks failures in send
+    /// order. Bare `commit_segment_batch` callers (public spatial-less
+    /// embedder paths) receive the field but ignore it — bare callers
+    /// debug-assert no `SetStationDroneCount` ops in the batch under
+    /// `sanity-check`.
     ///
     /// #108 makes `SetStationDroneCount` a `factory-spatial-protocol`
     /// wire op applied directly via a spatial mutation API; this

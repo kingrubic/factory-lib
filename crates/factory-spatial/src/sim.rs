@@ -2034,7 +2034,9 @@ impl SpatialSim {
         let mut successful_dirty_marks: Vec<StationId> = Vec::new();
         // `spatial_failures` carries op-index-keyed errors from the
         // Channel-A drain. Merged into the returned `Result` at the
-        // end (Ok→Err promotion or extend; sorted by op_index ascending).
+        // end (Ok→Err promotion or extend), then sorted by `op_index`
+        // ascending so the returned `failures` Vec is in **sequence
+        // order** (the order operations were pushed to the batch).
         let mut spatial_failures: Vec<(usize, OperationFailure)> = Vec::new();
         if let Some(cr_mut) = result.as_mut().map(|r| match r {
             Ok(cr) => cr,
@@ -2158,12 +2160,16 @@ impl SpatialSim {
             let mut seg = segment_arc.lock().expect("segment lock poisoned");
             seg.mark_stations_dirty_batch(&successful_dirty_marks);
         }
-        // 6. Merge spatial_failures into the returned Result. The post-
-        //    merge sort by op_index ascending supersedes today's
-        //    bin-major failure ordering with a deterministic
-        //    op-index-keyed contract (codex round-1 MF2 / round-2 SF
-        //    fold). first_direct() and Display iteration become
-        //    op-index ordered.
+        // 6. Merge spatial_failures into the returned Result and sort
+        //    by `op_index` ascending — i.e. **sequence order**, the
+        //    order operations were pushed to the batch. This supersedes
+        //    today's incidental bin-major failure ordering with the
+        //    explicit "failures returned in send order" contract
+        //    (codex round-1 MF2 / round-2 SF fold). `first_direct()`
+        //    returns the smallest-`op_index` Direct failure; `Display`
+        //    iteration walks sends in order. Sort applies on every
+        //    Channel-A merge path so pure-spatial-failure batches and
+        //    mixed core+spatial batches both observe sequence order.
         if !spatial_failures.is_empty() {
             result = match result {
                 Some(Ok(cr)) => {
