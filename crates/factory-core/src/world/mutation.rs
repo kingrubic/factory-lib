@@ -3653,6 +3653,21 @@ impl SegmentMutationBatch {
             }
         }
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
+        // Phase 7b (Commit A): completes the **sequence-order** contract
+        // documented in `docs/claude/closed-core-boundary.md` §7 — failures
+        // are returned in send order (ascending `op_index` = the order
+        // operations were pushed to the batch). The Channel-A merge sort
+        // in `SpatialSim::commit_segment_batch_paired` (Phase 7a-iii) was
+        // the first commit to invoke this paradigm explicitly; before
+        // this sort, the bare path returned in `categorize_operations`'s
+        // bin-major order — a side effect that happened to align with
+        // send order for current tests but is not guaranteed across all
+        // cross-bin dependency chains. Applying the sort here makes
+        // EVERY commit path (paired AND bare) return sequence-ordered
+        // failures uniformly: `CommitFailures::first_direct()` returns
+        // the smallest-`op_index` Direct failure, and `Display` iteration
+        // walks failures in send order.
+        failures.sort_by_key(|(idx, _)| *idx);
         (result, failures)
     }
 }
@@ -4687,7 +4702,23 @@ impl SegmentMutationBatch {
 /// iterate `failures`.
 #[derive(Debug, Clone)]
 pub struct CommitFailures {
-    /// Operations that failed, with their original index in the pending list.
+    /// Operations that failed, with their original index in the pending
+    /// list, **returned in sequence order** (ascending `op_index` = the
+    /// order operations were pushed to the batch). The sort applies
+    /// uniformly across all commit paths:
+    /// - bare `commit` / `commit_segment_batch[_with_network_id_resolver]`
+    ///   sort inside `commit_inner` immediately before return (Phase 7b
+    ///   Commit A);
+    /// - `SpatialSim::commit_segment_batch_paired` extends with
+    ///   spatial-side failures then sorts (Phase 7a-iii).
+    ///
+    /// `CommitFailures::first_direct()` therefore returns the
+    /// smallest-`op_index` `Direct` failure (the first send-order
+    /// Direct failure), and `Display` iteration walks failures in send
+    /// order. Aligns with the client-side overlay paradigm documented
+    /// in [`overlay.md`](../../../docs/claude/overlay.md) §"In-batch
+    /// composition and apply order" and the `closed-core-boundary.md`
+    /// §7 paragraph on sequence-order.
     pub failures: Vec<(usize, OperationFailure)>,
     /// Partial `CommitResult` for the ops that committed cleanly. The
     /// segment reflects the changes described here.

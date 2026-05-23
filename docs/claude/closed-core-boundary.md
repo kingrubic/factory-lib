@@ -321,18 +321,16 @@ the original wire `op_index`. Pre-7a-iii, the server's
 `commit_inner` produced failures in bin-major order (a side effect
 of `categorize_operations`'s kind-bucketed processing), which
 sometimes-but-not-always matched send order for cross-bin
-mixed-failure batches — `overlay.md:96-98` flagged this as
-"drift … documented best-effort". Sequence order is the desired
-paradigm; this is the first commit to invoke it explicitly. The sort
-applied here only fires for the Channel-A merge path
-(`SpatialSim::commit_segment_batch_paired` with spatial-side
-failures present); pure-core / bare-API failure batches still return
-in `commit_inner`'s bin-major order. **Closing that gap (sort in
-`commit_inner`) is the next paradigm-ingestion step** when the
-contract is re-audited beyond #104; bare-API callers are
-spatial-less embedder paths today, so the bin-major leak is bounded
-to those callers (in-tree production code routes through the paired
-API).
+mixed-failure batches. **7a-iii invoked the paradigm at the
+paired-merge layer; Phase 7b (Commit A) closed the remaining gap by
+sorting inside `commit_inner` itself** so every commit path (paired
+AND bare) returns failures in sequence order uniformly.
+`CommitFailures::first_direct()` therefore returns the
+smallest-`op_index` `Direct` failure on every path, and `Display`
+iteration walks failures in send order. The Channel-A merge sort in
+`SpatialSim::commit_segment_batch_paired` is retained: it extends
+core's already-sorted failures with the spatial drain's failures,
+then re-sorts to preserve the merged ordering.
 
 The residual entanglement is now:
 
