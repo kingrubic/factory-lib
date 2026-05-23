@@ -293,6 +293,13 @@ entanglement is now:
   (added in 7a-ii to bridge core→spatial wake state) — retired by
   #106 (pure-core `PortObservable` `became_non_*` + `available_energy`
   projection lets spatial wake its own stations from observables).
+  **#106 must additionally revert `Segment.pending_station_wakes`'s
+  widened `pub` visibility** — it was made `pub` (vs the `pub(super)`
+  convention of every other `#[rkyv(with = Skip)]` field on `Segment`)
+  solely to expose the field to `factory_spatial::SpatialSim::post_core`'s
+  cross-crate `mem::take` drain; when the field is deleted, the
+  visibility exception goes with it. The field doc-comment captures
+  this contract.
 - `StationConfig` mixes substrate fields (slots, energy buffer,
   charge rate) with consumer fields (drone counts).
 - `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and

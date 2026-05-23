@@ -143,10 +143,22 @@ mod imp {
 
 use crate::Ticks;
 
-/// Sets the ambient tick for subsequent immediate station wakes. Called at
-/// `Universe::run` entry; the harness may also call it around between-tick
-/// mutation batches so mutation-cascade wakes are stamped with the applying
-/// tick.
+/// Sets the ambient tick for subsequent immediate station wakes. The
+/// sole production caller is `factory_spatial::SpatialSim::pre_core_structural`
+/// (`crates/factory-spatial/src/sim.rs`, the composition
+/// orchestrator's first hook — `Universe::run` was deleted in
+/// factory-spatial Step 5d). The parity-test harness also sets it
+/// explicitly at scenario boundaries (`crates/factory-spatial/tests/parity/`)
+/// for scenario isolation; those are not within-tick advances.
+///
+/// **Setting this once per production tick** + the per-tick bucket
+/// being **sorted before hashing** is what makes
+/// `record_immediate` relocations within the same tick / same
+/// `commit_segment_batch_paired` wake_traj-byte-identical (the
+/// load-bearing claim for Phase 7a-ii's [`crate::world::Segment::pending_station_wakes`]
+/// and `CommitResult::stations_woken` transitional drain channels).
+/// **Do not call this mid-tick from an addon** — doing so would change
+/// the bucket and break the byte-identity argument.
 #[inline]
 pub fn set_current_tick(tick: Ticks) {
     #[cfg(feature = "wake-trace")]

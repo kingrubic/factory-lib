@@ -230,8 +230,14 @@ pub struct Segment {
     /// #106 makes `PortObservable` expose `became_non_*` +
     /// `available_energy`, and spatial wakes its own stations from
     /// observables; this `Vec` and its drain MUST be deleted in the
-    /// same commit. Any new drain point (or new pusher routing through
-    /// it) is a regression.
+    /// same commit — **including the temporarily-widened `pub`
+    /// visibility below**, which exists only so
+    /// `factory_spatial::SpatialSim::post_core`'s `mem::take` drain
+    /// can reach the field cross-crate (sibling transient fields like
+    /// [`Segment::batch_metrics`] are `pub(super)` because they have
+    /// no cross-crate consumer; this field's `pub` is the deliberate
+    /// transitional exception). Any new drain point (or new pusher
+    /// routing through it) is a regression.
     #[rkyv(with = rkyv::with::Skip)]
     pub pending_station_wakes: Vec<StationId>,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
