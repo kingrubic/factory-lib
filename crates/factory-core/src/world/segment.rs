@@ -2334,21 +2334,32 @@ impl Segment {
 
     /// Marks a batch of stations dirty for client-cache sync.
     ///
-    /// **Transitional `pub` API** added by Phase 7a-iii (closed-core
-    /// boundary) so `factory-spatial`'s
-    /// `SpatialSim::commit_segment_batch_paired` can mark dirty
-    /// cross-crate after its Channel-A `pending_drone_count_ops` drain
-    /// on success (the reservoir mutation moved spatial-side; the
-    /// cache-tracking stays core-side). Wraps the existing
+    /// **Permanent cross-cutting cache-update API.** Added by Phase 7a-iii
+    /// (closed-core boundary) so `factory-spatial`'s
+    /// `SpatialSim::commit_segment_batch_paired` could mark dirty
+    /// cross-crate after its Channel-A drain; **re-classified by Phase 7e
+    /// (#108)** as permanent cache infrastructure, not transitional
+    /// (the original `Retired by #108 — any new cross-crate caller is a
+    /// regression` framing was over-optimistic). Wraps the existing
     /// `pub(crate) mark_station_dirty` with batched per-id calls; one
     /// `arena_len` read amortizes the indirection.
     ///
-    /// Retired by #108 — when `SetStationDroneCount` becomes a
-    /// `factory-spatial-protocol` wire op the apply moves wholly
-    /// spatial-side and core-side dirty-marking is no longer needed.
-    /// Visibility may revert to `pub(crate)` (or method deleted) in
-    /// the same commit as #108. **Any new cross-crate caller is a
-    /// regression.**
+    /// **Why permanent**: `cache_tracking` is cross-cutting client-cache
+    /// infrastructure, not part of the substrate↔consumer state cut.
+    /// The bitmap data lives core-side (where the station entity
+    /// identity lives); both core-internal mutations (slot ops, wakes
+    /// via `pub(crate) mark_station_dirty`) and cross-crate spatial
+    /// mutations (the post-#108 spatial wire pipeline via this method)
+    /// need to mark dirty when state the cache reads changes.
+    /// `factory-spatial`'s `SpatialSim::apply_station_drone_count_change`
+    /// is the canonical post-#108 caller; the pre-#108 Channel-A drain
+    /// in `commit_segment_batch_paired` retires when #108 deletes the
+    /// channel.
+    ///
+    /// `#109` (the spatial-wire `station_counts` projection for the
+    /// client cache) may eventually obviate the marker for drone-count
+    /// cache entries specifically by changing the cache source; this
+    /// surface stays usable until then.
     pub fn mark_stations_dirty_batch(&mut self, ids: &[StationId]) {
         let arena_len = self.port_state.station_arrays().len();
         for &id in ids {

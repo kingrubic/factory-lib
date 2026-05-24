@@ -1258,9 +1258,18 @@ impl Universe {
     /// per-slot generation sidecar inside `SegmentStationArrays` (#83
     /// Part B).
     ///
-    /// See [`Self::validate_factory_ref`] for the general shape and error
-    /// semantics.
-    pub(super) fn validate_station_ref(
+    /// Returns `Ok(())` on a live + matching-generation slot, `Err(StaleRefError::NotFound)`
+    /// if the segment is gone or the slot is tombstoned, `Err(StaleRefError::Mismatch)`
+    /// if the slot is alive but the generation has bumped since the
+    /// caller captured it.
+    ///
+    /// **Public cross-crate ABA primitive** (Phase 7e — promoted from
+    /// `pub(super)` so `factory-spatial-protocol`'s
+    /// `apply_wire_spatial_segment_batch` can validate `StationWireRef`s
+    /// against the server's current per-slot generation sidecar without
+    /// reaching through the `validate_wire_ops` wrapper — the spatial
+    /// wire ops are a different enum so the wrapper doesn't apply).
+    pub fn validate_station_ref(
         &self,
         r: StationRef,
         claimed_generation: u16,

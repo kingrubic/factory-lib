@@ -466,36 +466,17 @@ pub const PROTOCOL_VERSION: u32 = 28;
 // Scheduled-mutation identity + origin
 // =============================================================================
 
-/// Wire-format client identifier. Carried on
-/// [`ScheduledMutationOrigin::Client`] so every client on the broadcast
-/// receiver side can see which client originated a given mutation.
-///
-/// Corresponds 1:1 with factory-server's `ClientHandle(u64)` (a server-
-/// internal type) but is a distinct wire type so the protocol crate does
-/// not depend on factory-server. Conversions live at the server boundary.
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct ClientId(pub u64);
-
-// `ScheduledMutationHandle` + `SERVER_ORIGIN_PREFIX` live in
-// `factory-types` so `factory-core` can name the type from
-// `FactoryIdRef::PendingInScheduled { handle, op_index }` and the
-// siblings. Re-exported here so existing `factory_protocol::{…}` import
-// paths keep working.
-pub use factory_types::{SERVER_ORIGIN_PREFIX, ScheduledMutationHandle};
-
-/// Origin of a scheduled mutation, carried on every broadcast so
-/// non-originators can distinguish player-driven mutations from server-
-/// driven ones (relevant for animation cues, UI presentation, logging).
-#[derive(Archive, Deserialize, Serialize, Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ScheduledMutationOrigin {
-    /// Player-originated via a networked client.
-    Client(ClientId),
-    /// Server-originated via
-    /// `ServerSubsystem::schedule_server_mutation` /
-    /// `schedule_server_power_topology` (upper-layer game rules, NPC
-    /// actions, timed events, construction-drone dispatch).
-    Server,
-}
+// `ClientId`, `ScheduledMutationOrigin`, `ScheduledMutationHandle`, and
+// `SERVER_ORIGIN_PREFIX` all live in `factory-types` (the leaf
+// primitives crate) so both `factory-protocol` and
+// `factory-spatial-protocol` can name them without either depending on
+// the other. `ClientId` + `ScheduledMutationOrigin` were lifted by
+// Phase 7e (#108) of the closed-core boundary; the others predated.
+// Re-exported here so existing `factory_protocol::{ClientId,
+// ScheduledMutationOrigin, ...}` import paths keep working.
+pub use factory_types::{
+    ClientId, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
+};
 
 /// Why a scheduled mutation was cancelled. Open enum shape so future
 /// reasons (drift-triggered rollback etc.) can land without widening

@@ -1443,3 +1443,59 @@ impl ScheduledMutationHandle {
         self.prefix() == SERVER_ORIGIN_PREFIX
     }
 }
+
+/// Network client identifier. Composed by `factory_server` when a client
+/// connects; included in [`ScheduledMutationOrigin::Client`] so every
+/// client on the broadcast receiver side can see which client originated
+/// a given mutation.
+///
+/// Corresponds 1:1 with factory-server's `ClientHandle(u64)` (a server-
+/// internal type) but is a distinct wire type so the protocol crate does
+/// not depend on factory-server. Conversions live at the server boundary.
+///
+/// Lives in `factory-types` (the leaf primitives crate) so both
+/// `factory-protocol` and `factory-spatial-protocol` can name it without
+/// either depending on the other (Phase 7e — closed-core boundary lift).
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    Hash,
+)]
+pub struct ClientId(pub u64);
+
+/// Origin of a scheduled mutation, carried on every broadcast so
+/// non-originators can distinguish player-driven mutations from server-
+/// driven ones (relevant for animation cues, UI presentation, logging).
+///
+/// Lives in `factory-types` (the leaf primitives crate) for the same
+/// reason as [`ClientId`]: both protocol crates name it without depending
+/// on each other (Phase 7e — closed-core boundary lift).
+#[derive(
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+    Serialize,
+    Deserialize,
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+)]
+pub enum ScheduledMutationOrigin {
+    /// Player-originated via a networked client.
+    Client(ClientId),
+    /// Server-originated via
+    /// `ServerSubsystem::schedule_server_mutation` /
+    /// `schedule_server_power_topology` (upper-layer game rules, NPC
+    /// actions, timed events, construction-drone dispatch).
+    Server,
+}

@@ -2421,7 +2421,7 @@ pub(crate) enum PendingOperation {
 ///
 /// Public + rkyv-derivable so the wire `SegmentOp::SetStationDroneCount`
 /// variant can carry the same enum across the network.
-#[derive(Debug, Clone, Copy, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DroneCountChange {
     /// Absolute new total (matches the old immediate
     /// `set_station_drone_count`). Fails with

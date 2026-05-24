@@ -22,6 +22,8 @@
 //! `pub use factory_core::world::Spatial*` lines re-point to
 //! `factory_spatial::*`; the wire byte-shape is path-independent.
 
+pub mod mutation;
+
 pub use factory_core::drone::{CancelFlightRef, CancelOp};
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use factory_spatial_types::{DemandExpired, FlightInfo};
@@ -173,7 +175,21 @@ pub struct SpatialTick {
 ///   `factory_protocol::PROTOCOL_VERSION` 27→28
 ///   (`WorldSnapshotBundle.segments` carries `Segment` with the
 ///   changed `EnqueuedEffect` shape).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 6;
+/// - `7`: factory-spatial Phase 7e Commit A (closed-core boundary, #108)
+///   — additive spatial mutation wire envelope. New [`mutation`] module
+///   carries `SpatialSegmentOp` (with `SetStationDroneCount` variant),
+///   `StationWireRef` (External-only validated ref), the envelope
+///   types (`SpatialSegmentMutationRequest` / `Scheduled` / `Rejected`
+///   / `Applied`), `SpatialOperationFailureInfo`,
+///   `SpatialMutationRejectionReason`, `SpatialWireApplyError`. Plus
+///   `apply_wire_spatial_segment_batch` — the apply pipeline. **No
+///   `SpatialTick` shape change in this version** (Commit A is
+///   byte-additive for existing callers; Commit B (#108) wires up
+///   server/client integration and adds
+///   `SpatialTick.spatial_segment_mutations_applied`, bumping to
+///   version 8). `factory_core::world::SAVE_VERSION` unchanged;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 7;
 
 #[cfg(test)]
 mod tests {

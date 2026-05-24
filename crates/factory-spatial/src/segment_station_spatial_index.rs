@@ -385,9 +385,12 @@ impl SegmentStationSpatialIndex {
     /// Returns `DroneError::InFlightDronesExceedCount` if `new_count`
     /// is less than the number of in-flight drones (cannot recall
     /// drones mid-flight). Ex `SegmentStationArrays::set_drone_count`,
-    /// relocated Phase 7a-iii. Sole spatial-side caller:
-    /// [`crate::SpatialSim::commit_segment_batch_paired`]'s Channel-A
-    /// drain.
+    /// relocated Phase 7a-iii. Spatial-side callers:
+    /// (1) [`crate::SpatialSim::commit_segment_batch_paired`]'s
+    /// Channel-A drain (retired by #108 Commit B); (2) Phase 7e
+    /// Commit A's [`crate::SpatialSim::apply_station_drone_count_change`]
+    /// pub seam (the post-#108 cross-crate callable path used by
+    /// `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`).
     pub(crate) fn set_drone_count(
         &mut self,
         id: StationId,

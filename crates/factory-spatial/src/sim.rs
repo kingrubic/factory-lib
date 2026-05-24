@@ -2398,6 +2398,87 @@ impl SpatialSim {
         Some((available, in_flight, available + in_flight))
     }
 
+    /// Apply a drone-count change to a station's spatial-side reservoir.
+    /// Called by `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+    /// (the post-#108 spatial wire pipeline) and any other caller that
+    /// needs to mutate the reservoir cross-crate. Encapsulates the
+    /// private `station_index_mut` / `set_drone_count` / `wake`
+    /// mutators + the cross-crate `Segment::mark_stations_dirty_batch`
+    /// cache-update call (the kept cross-cutting cache infra surface
+    /// from closed-core-boundary §7 / Phase 7e §(a)).
+    ///
+    /// Returns the per-station-id error (`DroneError`) on validation
+    /// failure (`InsufficientAvailableDrones` / `InFlightDronesExceedCount`).
+    /// Returns `Ok(())` if the segment is absent or the station is
+    /// tombstoned at apply time — mirrors today's `is_valid`-gated
+    /// silent-skip behavior at `mutation.rs:3296-3301`. The internal
+    /// `is_valid` guard is **defensive** (R2-S1 fold): without it, an
+    /// invalid `StationId` from a buggy caller would panic on
+    /// `available[idx]` indexing in `set_drone_count`. Caller-side
+    /// `Universe::validate_station_ref` still runs first to catch
+    /// generation-stale refs as per-op failures; this guard catches
+    /// the tombstoned-station case for **all** callers.
+    ///
+    /// Lock order (segment-then-spatial, mirroring
+    /// [`Self::commit_segment_batch_paired`]):
+    /// 1. Acquire segment lock briefly to read `is_valid`; drop.
+    /// 2. Acquire spatial lock to compute `new_total`, call
+    ///    `set_drone_count`, `wake`; drop.
+    /// 3. Re-acquire segment lock to call `mark_stations_dirty_batch`;
+    ///    drop.
+    ///
+    /// No nested locks at any point.
+    pub fn apply_station_drone_count_change(
+        &mut self,
+        core: &Universe,
+        segment: SegmentId,
+        sid: StationId,
+        mode: TransportMode,
+        change: DroneCountChange,
+    ) -> Result<(), DroneError> {
+        // R2-S1 fold: defensive is_valid guard. Without this, an invalid
+        // StationId (e.g. tombstoned slot) would panic in `set_drone_count`
+        // at `available[idx]`. Mirrors the silent-skip at mutation.rs:3296-3301.
+        let Some(core_segment_arc) = core.segment_arc(segment) else {
+            return Ok(());
+        };
+        {
+            let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
+            if !core_seg.port_state().station_arrays().is_valid(sid) {
+                return Ok(());
+            }
+        }
+        // Phase 1: spatial-side reservoir mutation + wake.
+        let Some(m) = self.segment_spatial.get(&segment) else {
+            return Ok(());
+        };
+        {
+            let mut s = m.lock().expect("spatial lock poisoned");
+            let available = s.station_index().available_drones_for_mode(sid, mode);
+            let in_flight = s.station_index().in_flight_drones_for_mode(sid, mode);
+            let new_total = match change {
+                DroneCountChange::Set(c) => c,
+                DroneCountChange::Add(c) => available + in_flight + c,
+                DroneCountChange::Remove(c) if c > available => {
+                    return Err(DroneError::InsufficientAvailableDrones {
+                        available,
+                        requested: c,
+                    });
+                }
+                DroneCountChange::Remove(c) => available + in_flight - c,
+            };
+            s.station_index_mut()
+                .set_drone_count(sid, mode, new_total)?;
+            // On success: wake spatial-side immediately (same ambient
+            // wake_trace::current_tick bucket as today's Channel-A drain).
+            s.station_index_mut().wake(sid);
+        }
+        // Phase 2: post-spatial-drop, cross-crate cache-dirty mark.
+        let mut seg = core_segment_arc.lock().expect("segment lock poisoned");
+        seg.mark_stations_dirty_batch(&[sid]);
+        Ok(())
+    }
+
     /// Locks a segment's [`SegmentSpatialState`] and lends it to `f`.
     /// `None` if `seg_id` has no spatial state. The closure form keeps
     /// the `Mutex` guard internal — used by `factory-client`'s station
