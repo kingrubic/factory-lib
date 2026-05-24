@@ -255,7 +255,17 @@ impl SpatialTick {
 ///   [`mutation::SpatialMutationRejectionReason`] gains an
 ///   `AwaitingResync` variant (mirrors
 ///   `factory_protocol::mutation::SegmentMutationErrorKind::AwaitingResync`).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 8;
+/// - `9`: factory-spatial Phase 7e-followup cleanup — drop the
+///   `CrossWorldSegment` variant from
+///   [`mutation::SpatialMutationRejectionReason`]. The variant was
+///   added by `SPATIAL_PROTOCOL_VERSION 8` for structural symmetry
+///   with `factory_protocol::mutation::SegmentMutationErrorKind`, but
+///   it is unreachable from `SpatialSegmentMutationRequest` (which
+///   carries only `segment_id`, not an explicit `world_id` that could
+///   mismatch the segment's actual owner). Never constructed, never
+///   matched on — dead code at apply time. `factory_core::world::SAVE_VERSION`
+///   unchanged; `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 9;
 
 #[cfg(test)]
 mod tests {

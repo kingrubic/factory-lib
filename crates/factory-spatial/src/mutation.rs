@@ -222,14 +222,6 @@ pub enum SpatialMutationRejectionReason {
     UnknownWorld,
     /// Segment id not present in the universe at schedule time.
     UnknownSegment,
-    /// Segment exists but belongs to a different world than the
-    /// caller intended. Currently unreachable from
-    /// [`SpatialSegmentMutationRequest`] (which carries only
-    /// `segment_id`, no explicit `world_id` to mismatch); kept for
-    /// structural symmetry with `factory_protocol`'s segment-mutation
-    /// rejection enum and to future-proof against request shapes that
-    /// add an explicit `world_id`.
-    CrossWorldSegment,
     /// Originating client lacked authorization for the target world
     /// (segment's owning world not in `assigned_worlds`).
     Unauthorized,
@@ -242,6 +234,15 @@ pub enum SpatialMutationRejectionReason {
     /// `awaiting_resync` flag should normally catch the request before
     /// it reaches the wire.
     AwaitingResync,
+    // Note: there is no `CrossWorldSegment` variant. The
+    // segment-family rejection enum carries it because
+    // `SegmentMutationRequest` historically grew a `world_id` field
+    // that could mismatch the segment's actual owner; the spatial
+    // request shape (`SpatialSegmentMutationRequest`) carries only
+    // `segment_id`, so the owning world is derived via
+    // `world_for_segment` — a mismatch can't happen. If a future
+    // request-shape change adds an explicit `world_id`, re-introduce
+    // this variant with a `SPATIAL_PROTOCOL_VERSION` bump.
 }
 
 /// Server → originating client only — schedule-time rejection.
