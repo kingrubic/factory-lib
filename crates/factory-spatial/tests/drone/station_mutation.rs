@@ -5,7 +5,8 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
+    BeltEndpointRef, ConnectionTarget, DroneCountChange, PendingEdgeSpec, SegmentMutationBatch,
+    StationSpec,
 };
 use factory_spatial::SpatialSim;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
@@ -430,7 +431,15 @@ fn station_slot_remove_items_clamps_to_available() {
 }
 
 // =========================================================================
-// Drone Management: add_station_drones / remove_station_drones
+// Drone Management — Phase 7e Commit B (#108): the
+// `batch.{add,remove,set}_station_drone_count*` builders were retired
+// with the wire-op relocation to factory-spatial-protocol. These tests
+// now exercise the post-#108 spatial-side apply API directly
+// (`SpatialSim::apply_station_drone_count_change`, the same pub seam
+// that the new `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+// delegates into). Direct-seam tests preserve the semantics coverage
+// (success/failure/composition/tombstone) without depending on the
+// wire envelope.
 // =========================================================================
 
 #[test]
@@ -452,14 +461,16 @@ fn add_station_drones_increments_count() {
         local: StationId::new(0),
     };
 
-    {
-        let mut batch = SegmentMutationBatch::new();
-        batch.add_station_drones(station_ref.local, TransportMode::Local, 3);
-        // Start with 2 local drones, add 3 more
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .expect("add_station_drones must succeed");
+    // Start with 2 local drones, add 3 more — total 5.
+    spatial
+        .apply_station_drone_count_change(
+            &universe,
+            segment_id,
+            station_ref.local,
+            TransportMode::Local,
+            DroneCountChange::Add(3),
+        )
+        .expect("add_station_drone_count_change must succeed");
 
     let (available, _, total) = spatial
         .station_drone_counts(&universe, station_ref, TransportMode::Local)
@@ -487,14 +498,16 @@ fn remove_station_drones_decrements_count() {
         local: StationId::new(0),
     };
 
-    {
-        let mut batch = SegmentMutationBatch::new();
-        batch.remove_station_drones(station_ref.local, TransportMode::Local, 1);
-        // Start with 2 local drones, remove 1
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .expect("remove_station_drones must succeed");
+    // Start with 2 local drones, remove 1 → total 1.
+    spatial
+        .apply_station_drone_count_change(
+            &universe,
+            segment_id,
+            station_ref.local,
+            TransportMode::Local,
+            DroneCountChange::Remove(1),
+        )
+        .expect("remove must succeed");
 
     let (available, _, total) = spatial
         .station_drone_counts(&universe, station_ref, TransportMode::Local)
@@ -522,34 +535,33 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
         local: StationId::new(0),
     };
 
-    // Try to remove 5 when only 2 available — must surface as a commit failure
-    // (StationDroneOperationFailed wrapping InsufficientAvailableDrones).
-    let cf = {
-        let mut batch = SegmentMutationBatch::new();
-        batch.remove_station_drones(station_ref.local, TransportMode::Local, 5);
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .expect_err("over-remove must fail commit");
-    assert_eq!(cf.failures.len(), 1);
+    // Try to remove 5 when only 2 available — must return DroneError
+    // (the wire path wraps this in SpatialOperationFailureInfo; the
+    // direct seam returns the typed DroneError).
+    let err = spatial
+        .apply_station_drone_count_change(
+            &universe,
+            segment_id,
+            station_ref.local,
+            TransportMode::Local,
+            DroneCountChange::Remove(5),
+        )
+        .expect_err("over-remove must fail");
     assert!(matches!(
-        cf.failures[0].1.error,
-        factory_core::world::mutation::MutationError::StationDroneOperationFailed {
-            source: factory_core::drone::DroneError::InsufficientAvailableDrones {
-                available: 2,
-                requested: 5,
-            },
-            ..
+        err,
+        factory_core::drone::DroneError::InsufficientAvailableDrones {
+            available: 2,
+            requested: 5,
         }
     ));
 }
 
 #[test]
 fn drone_count_changes_compose_within_one_batch() {
-    // Queue add(3), then remove(1) in the same batch and commit. The
-    // remove sees the post-add available count, so the final total is
-    // 2 + 3 - 1 = 4. Exercises the apply-time read of available +
-    // in_flight that the trio's audit-fix relies on.
+    // Two sequential apply calls compose: add(3) then remove(1) on
+    // a starting total of 2 → final total 4. Same composition semantics
+    // as the pre-#108 batched form; the per-call apply re-reads
+    // available+in_flight each time.
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -567,14 +579,24 @@ fn drone_count_changes_compose_within_one_batch() {
         local: StationId::new(0),
     };
 
-    {
-        let mut batch = SegmentMutationBatch::new();
-        batch.add_station_drones(station_ref.local, TransportMode::Local, 3);
-        batch.remove_station_drones(station_ref.local, TransportMode::Local, 1);
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .expect("batched add+remove must succeed");
+    spatial
+        .apply_station_drone_count_change(
+            &universe,
+            segment_id,
+            station_ref.local,
+            TransportMode::Local,
+            DroneCountChange::Add(3),
+        )
+        .expect("add must succeed");
+    spatial
+        .apply_station_drone_count_change(
+            &universe,
+            segment_id,
+            station_ref.local,
+            TransportMode::Local,
+            DroneCountChange::Remove(1),
+        )
+        .expect("remove must succeed");
 
     let (available, _, total) = spatial
         .station_drone_counts(&universe, station_ref, TransportMode::Local)
@@ -585,10 +607,10 @@ fn drone_count_changes_compose_within_one_batch() {
 
 #[test]
 fn drone_count_change_on_failed_pending_station_cascades() {
-    // A drone-count change targeting a pending station whose AddStation
-    // failed earlier in the same batch must surface as DependencyFailed.
-    // (AddStation today is infallible at apply time, so this tests the
-    // dep-fail wiring against a tombstoned-after-removal scenario instead.)
+    // A drone-count change targeting a tombstoned station must
+    // silent-skip (the R2-S1 internal `is_valid` guard in
+    // `apply_station_drone_count_change` mirrors the pre-#108
+    // `is_valid`-gated silent-skip at `mutation.rs:3296-3301`).
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -604,22 +626,23 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.remove_station(StationId::new(0));
-        // Remove the station, then in a later batch try to mutate its drone count
-        // by its tombstoned StationId — must silently skip (no failure recorded).
         spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
 
-    let result = {
-        let mut batch = SegmentMutationBatch::new();
-        batch.add_station_drones(StationId::new(0), TransportMode::Local, 5);
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap();
+    // Drone-count change on a tombstoned station: silent-skip via
+    // the apply seam's internal `is_valid` guard.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Add(5),
+    );
     assert!(
         result.is_ok(),
-        "drone count change on tombstoned station must silent-skip, got {:?}",
+        "tombstoned station must silent-skip, got {:?}",
         result.err()
     );
 }

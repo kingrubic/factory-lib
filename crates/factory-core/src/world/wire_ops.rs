@@ -15,17 +15,17 @@ use crate::drone::SlotMode;
 use crate::logistics::{RouterPortSlot, Stack, StorageMode};
 use crate::production::{FactoryBufferPort, Recipe};
 use crate::world::mutation::{
-    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, DroneCountChange,
-    FactoryIdRef, FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef,
-    PendingBeltId, PendingEdgeSpec, PendingFluidTankId, RouterIdRef, RouterSpec, SegmentMutation,
-    StationIdRef, StationSpec, StorageIdRef, StorageSpec,
+    BeltEnd, BeltEndpointRef, BeltIdRef, BufferedNodeRef, ConnectionTarget, FactoryIdRef,
+    FactorySpec, FluidNodeIdRef, FluidTankIdRef, PassiveFluidSourceIdRef, PendingBeltId,
+    PendingEdgeSpec, PendingFluidTankId, RouterIdRef, RouterSpec, SegmentMutation, StationIdRef,
+    StationSpec, StorageIdRef, StorageSpec,
 };
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
     BeltRef, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef, FluidVolume,
     ItemType, PassiveFluidSourceRef, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef, TransportMode,
+    StationSlotId, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -245,18 +245,6 @@ pub enum SegmentOp {
     SetStorageMode {
         storage: StorageIdRef,
         mode: StorageMode,
-    },
-    /// Change a station's drone count for one [`TransportMode`]. Maps
-    /// to `SegmentMutation::{set_station_drone_count, add_station_drones,
-    /// remove_station_drones}` — the [`DroneCountChange`] discriminant
-    /// picks set/add/remove. Fails apply with
-    /// `MutationError::StationDroneOperationFailed` wrapping a
-    /// `DroneError` if the resulting total is below the in-flight
-    /// floor (Set/Remove) at apply time.
-    SetStationDroneCount {
-        station: StationIdRef,
-        mode: TransportMode,
-        change: DroneCountChange,
     },
     /// Pull items from a storage as multi-stacks. Maps to
     /// `SegmentMutationBatch::storage_pull`. The pulled stacks land in
@@ -570,13 +558,6 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             }
             SegmentOp::SetStorageMode { storage, mode } => {
                 m.set_storage_mode(*storage, *mode);
-            }
-            SegmentOp::SetStationDroneCount {
-                station,
-                mode,
-                change,
-            } => {
-                m.set_station_drone_count_change(*station, *mode, *change);
             }
             SegmentOp::StoragePull {
                 storage,
@@ -897,7 +878,6 @@ fn validate_op_at_index(
         | SegmentOp::SetStationSlotItemType { station, .. }
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::SetStationDroneCount { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
         | SegmentOp::StationSlotRemoveItems { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
@@ -1253,7 +1233,6 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::SetStationSlotLimitConfigId { .. }
         | SegmentOp::SetStorageSlotLimitConfigId { .. }
         | SegmentOp::SetStorageMode { .. }
-        | SegmentOp::SetStationDroneCount { .. }
         | SegmentOp::StoragePull { .. }
         | SegmentOp::StorageSetSlot { .. }
         | SegmentOp::StorageTakeSlot { .. }
@@ -1522,7 +1501,6 @@ mod cascade_remap_tests {
                 | SegmentOp::SetStationSlotLimitConfigId { .. }
                 | SegmentOp::SetStorageSlotLimitConfigId { .. }
                 | SegmentOp::SetStorageMode { .. }
-                | SegmentOp::SetStationDroneCount { .. }
                 | SegmentOp::StoragePull { .. }
                 | SegmentOp::StorageSetSlot { .. }
                 | SegmentOp::StorageTakeSlot { .. }

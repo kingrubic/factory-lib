@@ -337,20 +337,32 @@ drone-count config). The conservation invariant
 `StationConfig` shrank to substrate-only (slots / energy buffer /
 charge rate / slot-limit-config-id); `StationInfoCoreFields` dropped
 4 drone count fields (joined spatial-side via
-`SpatialSim::station_info`). Three transitional core→spatial channels
-bridge the migration:
+`SpatialSim::station_info`). The transitional core→spatial channels
+introduced during 7a:
 - `CommitResult.stations_woken` (7a-ii) and
   `Segment.pending_station_wakes` (7a-ii) — wake state, retired by #106.
-- `CommitResult.pending_drone_count_ops` (7a-iii) — drone-count ops,
-  retired by #108. Core's `apply_station_drone_count_op` pushes only;
-  `SpatialSim::commit_segment_batch_paired`'s Channel-A drain
-  validates + applies + (on success) wakes + marks dirty. Failed ops
-  produce neither wake nor dirty (matches the today's behavior where
-  failing `set_drone_count` short-circuits).
-- `Segment::mark_stations_dirty_batch` (7a-iii) — a new `pub` API
-  added solely so `factory-spatial`'s drain can cross-crate mark dirty
-  after a successful drone-count apply; visibility may revert to
-  `pub(crate)` (or method deleted) in the same commit as #108.
+- ~~`CommitResult.pending_drone_count_ops` (7a-iii) — drone-count ops,
+  retired by #108.~~ **Retired by Phase 7e Commit B (#108).** The
+  channel + `apply_station_drone_count_op` + the bare-commit
+  assertion's `SetStationDroneCount` arm + the
+  `PendingOperation::SetStationDroneCount` variant + the four legacy
+  builder methods + the spatial-side Channel-A drain all deleted in
+  Commit B. The post-#108 spatial wire op
+  (`factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`)
+  applies directly via the pub
+  `SpatialSim::apply_station_drone_count_change` seam — no core
+  bridging required.
+- `Segment::mark_stations_dirty_batch` (7a-iii) — **re-classified by
+  Phase 7e Commit B (#108) as permanent cross-cutting cache infra**,
+  NOT retired. The new pub
+  `SpatialSim::apply_station_drone_count_change` seam is the
+  canonical post-#108 cross-crate caller (same shape as the pre-#108
+  Channel-A drain caller); `cache_tracking` is auxiliary client-cache
+  infrastructure (not part of the substrate↔consumer state cut), so
+  the cross-crate marker is legitimate permanent surface (§(a) Phase
+  7e analysis). #109's spatial-wire `station_counts` projection may
+  obviate the marker for drone-count cache entries specifically (by
+  changing the cache source).
 
 ### Failure ordering: **sequence order** (the new paradigm)
 
@@ -401,12 +413,30 @@ The residual entanglement is now:
   field to `factory_spatial::SpatialSim::post_core`'s cross-crate
   `mem::take` drain; when the field is deleted, the visibility
   exception goes with it. The field doc-comment captures this contract.
-- The transitional `CommitResult.pending_drone_count_ops` field +
+- ~~The transitional `CommitResult.pending_drone_count_ops` field +
   `Segment::mark_stations_dirty_batch` `pub` API (7a-iii) — retired
-  by #108 (`SetStationDroneCount` becomes a `factory-spatial-protocol`
-  wire op applied directly via a spatial mutation API; the channel
-  and the field-pushing core helper both delete, and
-  `mark_stations_dirty_batch` may revert to `pub(crate)` or be removed).
+  by #108~~ — **partially closed by #108 (Phase 7e Commit A `af64cd4`
+  + Commit B):** the channel + the field-pushing core helper
+  (`apply_station_drone_count_op`) + the bare-commit assertion's
+  `SetStationDroneCount` arm + the `PendingOperation` variant +
+  the four builder methods (`set_station_drone_count` /
+  `add_station_drones` / `remove_station_drones` /
+  `set_station_drone_count_change`) + `station_drone_ops` bin all
+  **deleted by Commit B**. `Segment::mark_stations_dirty_batch`
+  **re-classified as permanent cross-cutting cache infra** (Phase 7e
+  §(a) analysis); the new pub
+  `SpatialSim::apply_station_drone_count_change` seam is the
+  canonical post-#108 caller. **Not closed: the server/client
+  wire-envelope integration** (`pending_spatial_segment_mutations` /
+  `HandleFamily::SpatialSegment` / `apply_pending_spatial_mutations_impl`
+  / `ServerInput::ClientSpatialMutation` / client `scheduled_spatial`
+  / `apply_scheduled_spatial_mutations_impl` / `SpatialTick.spatial_segment_mutations_applied`
+  / `SpatialWorldBundle.pending_spatial_segment_mutations` /
+  `AppliedMappings::SpatialSegment`). The wire op exists in
+  `factory_spatial_protocol::mutation` and is directly testable via
+  `apply_wire_spatial_segment_batch` but is not yet plumbed through
+  `factory-server` / `factory-client` — follow-up commit will land
+  the integration.
 - ~~`PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
   consumer fields.~~ **Closed by #106** (Phase 7c — split into the
   pure-core `PortObservable` + the consumer-side `PortSupplyJoined`
@@ -419,8 +449,16 @@ The residual entanglement is now:
   `port → network_id` join hits the just-tombstoned slot's value
   before any subsequent commit can reuse it — equivalent safety to
   the pre-#107 eager capture).
-- `SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
-  rather than `factory-spatial-protocol`.
+- ~~`SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
+  rather than `factory-spatial-protocol`.~~ **Closed by #108** (Phase
+  7e Commit A `af64cd4` + Commit B): the wire op variant relocated to
+  `factory_spatial_protocol::mutation::SpatialSegmentOp`; the apply
+  pipeline (`apply_wire_spatial_segment_batch` + the new pub
+  `SpatialSim::apply_station_drone_count_change` seam) replaces the
+  factory-core/factory-protocol-side `SegmentOp::SetStationDroneCount`
+  variant + Channel-A drain. Server/client wire-envelope integration
+  is deferred to a follow-up commit (see §7 transitional accounting
+  for the deferred surfaces).
 - `factory-client/src/station_cache.rs` reads drone counts via core
   segment-sync (`StationInfo`, joined spatial-side) rather than the
   spatial wire.
@@ -432,9 +470,18 @@ mechanical given the litmus + the §2 seam.
 
 The cut is feasible by the litmus; the work below is the known cost:
 
-1. **`SetStationDroneCount` wire-op relocation** to
+1. ~~**`SetStationDroneCount` wire-op relocation** to
    `factory-spatial-protocol`, including its ABA-validated station
-   reference (the existing validation surface reuses).
+   reference (the existing validation surface reuses).~~ **Closed by
+   #108** (Phase 7e Commit A `af64cd4` + Commit B). The new wire op
+   `factory_spatial_protocol::mutation::SpatialSegmentOp::SetStationDroneCount`
+   carries `StationWireRef` (External-only); validation uses pub
+   `Universe::validate_station_ref`; apply uses pub
+   `SpatialSim::apply_station_drone_count_change`. Cross-batch ref
+   support dropped (Phase 7e — `StationSpec` already carries initial
+   drone counts so the AddStation + same-batch SetStationDroneCount
+   pattern has a workaround). Server/client wire-envelope integration
+   deferred to a follow-up commit.
 2. **Client replication path** — counts source from a new per-segment
    drone-count projection on `SpatialTick`/`DroneSegmentOutputs`
    instead of `StationInfo` segment-sync. Same *kind* of work as

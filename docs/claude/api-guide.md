@@ -657,7 +657,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | **Stations** (world-scoped) | | |
 | Set station coords | factory-client | `client.world_mut(world).unwrap().set_station_coords(station, coords)` |
 | Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
-| Set drone count | factory-client | `client.world_mut(world).unwrap().set_station_drone_count(station, mode, count)` |
+| Set drone count (wire op) | factory-spatial-protocol | `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch(&universe, &mut spatial, segment_id, vec![SpatialSegmentOp::SetStationDroneCount { station: StationWireRef { id, generation }, mode, change: DroneCountChange::Set(count) }])` — Phase 7e Commit B (#108) relocated this from `factory-protocol::SegmentOp::SetStationDroneCount` to `factory-spatial-protocol::mutation::SpatialSegmentOp::SetStationDroneCount`. Direct in-process callers use the pub `SpatialSim::apply_station_drone_count_change` seam; **server/client wire-envelope integration is deferred to a follow-up commit** — no factory-client convenience wrapper yet. |
 | **Energy Buffers** | | |
 | Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }])` |
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |

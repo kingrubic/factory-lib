@@ -757,10 +757,14 @@ pub struct SegmentStationArrays {
     // never does. The conservation invariant
     // `available + in_flight == drone_count` moved with the data to
     // the spatial-side `sanity_check_against_is_alive`.
-    // `apply_station_drone_count_op` (mutation.rs) writes to a new
-    // transitional `CommitResult.pending_drone_count_ops` channel
-    // drained by `SpatialSim::commit_segment_batch_paired`; the channel
-    // is retired by #108.
+    // Phase 7e Commit B (#108) retired the transitional
+    // `CommitResult.pending_drone_count_ops` channel + the
+    // `apply_station_drone_count_op` core helper + the `SegmentOp::SetStationDroneCount`
+    // wire op variant. The post-#108 spatial wire op
+    // (`factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`)
+    // applies directly via the pub
+    // `SpatialSim::apply_station_drone_count_change` seam — no core
+    // bridging.
     /// Per-station slot state. One `StationSlots` entry per slot (live or
     /// tombstoned). Dead slots hold an empty `StationSlots::default()`.
     slot_states: Vec<StationSlots>,

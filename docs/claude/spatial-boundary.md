@@ -297,19 +297,22 @@ foundation" set is complete.**
   spatial-side via `SpatialSim::station_info`). `Universe::station_drone_counts`
   / `WorldRef::station_drone_counts` delete; the joined accessor is
   `SpatialSim::station_drone_counts(core, station, mode)`.
-  `apply_station_drone_count_op` becomes a single push to a new
-  transitional `CommitResult.pending_drone_count_ops` channel
-  (no dirty/wake at apply time — matches today's "no side effects on
+  `apply_station_drone_count_op` was a single push to a transitional
+  `CommitResult.pending_drone_count_ops` channel
+  (no dirty/wake at apply time — matched the "no side effects on
   validation failure" behavior); the spatial drain in
-  `SpatialSim::commit_segment_batch_paired` validates + applies + ON
-  SUCCESS calls `s.station_index_mut().wake(sid)` inline AND records
-  the sid for a post-spatial-drop
+  `SpatialSim::commit_segment_batch_paired` validated + applied + ON
+  SUCCESS called `s.station_index_mut().wake(sid)` inline AND
+  recorded the sid for a post-spatial-drop
   `segment.mark_stations_dirty_batch(...)` pass. Spatial-side
-  failures merge into the returned `CommitFailures` (Ok→Err
+  failures merged into the returned `CommitFailures` (Ok→Err
   promotion or extend), sorted by op_index ascending after merge.
-  `Segment::mark_stations_dirty_batch` is a new transitional `pub`
-  API so factory-spatial can cross-crate mark dirty after the
-  drain's on-success arm. Retired by #108. `SAVE_VERSION` 8→9,
+  `Segment::mark_stations_dirty_batch` was added as a transitional
+  `pub` API so factory-spatial could cross-crate mark dirty after the
+  drain's on-success arm. **Phase 7e Commit B (#108) retired the
+  channel + apply helper + drain + builders + bare-commit arm; the
+  `mark_stations_dirty_batch` API stays pub (re-classified as
+  permanent cross-cutting cache infra).** `SAVE_VERSION` 8→9,
   `SPATIAL_PROTOCOL_VERSION` 4→5, `PROTOCOL_VERSION` 26→27
   (`SegmentOp::AddStation` carries the widened `StationSpec`).
   Wake_traj BYTE-IDENTICAL.
@@ -434,8 +437,71 @@ foundation" set is complete.**
   `DemandExpired.apply_at_tick` and FIFO order at tick T+1
   `decide()` merge).
 
-The remaining IOU: SetStationDroneCount wire-op relocation (#108),
-client replication path (#109). When the whole phase lands the
+- **Phase 7e** (GH #108): `SetStationDroneCount` wire-op relocation
+  from `factory_core::world::wire_ops::SegmentOp` to
+  `factory_spatial_protocol::mutation::SpatialSegmentOp`. **Two
+  commits, both landed:**
+  - **Commit A** `af64cd4` — additive infrastructure: new
+    `SpatialSegmentOp` enum + `StationWireRef` (External-only ref) +
+    envelope types (`SpatialSegmentMutationRequest` /
+    `Scheduled` / `Rejected` / `AppliedSpatialSegmentMutation`) +
+    `SpatialOperationFailureInfo` / `SpatialMutationRejectionReason` /
+    `SpatialWireApplyError` in factory-spatial-protocol; new pub
+    `apply_wire_spatial_segment_batch` apply pipeline; new pub
+    `SpatialSim::apply_station_drone_count_change` seam (encapsulates
+    private `station_index_mut` / `set_drone_count` / `wake` mutators
+    + cross-crate `Segment::mark_stations_dirty_batch` cache-update
+    call, with R2-S1 internal `is_valid` guard); promoted
+    `Universe::validate_station_ref` from `pub(super)` to `pub`;
+    lifted `ClientId` + `ScheduledMutationOrigin` from
+    `factory-protocol` to `factory-types` (leaf). 8 direct tests
+    (success + stale-ref + DroneError + SegmentMissing + mixed
+    ordering + tombstoned-station + direct-seam is_valid guard +
+    Set(0)). `SPATIAL_PROTOCOL_VERSION` 6 → 7 (additive). All
+    existing callers untouched (byte-additive).
+  - **Commit B** — switch + retirement: delete
+    `SegmentOp::SetStationDroneCount` variant + 5 reference sites in
+    `factory_core::world::wire_ops`; delete 3 resolver pattern arms
+    in `factory_protocol::resolver`; delete
+    `PendingOperation::SetStationDroneCount` + 4 builder methods
+    (`set_station_drone_count` / `add_station_drones` /
+    `remove_station_drones` / `set_station_drone_count_change`) +
+    `apply_station_drone_count_op` + `station_drone_ops` bin in
+    `commit_inner` + `station_drone_count_ops_iter`; delete
+    `CommitResult.pending_drone_count_ops` field; delete bare-commit
+    assertion's `SetStationDroneCount` arm + message text; delete
+    Channel-A drain in `SpatialSim::commit_segment_batch_paired`
+    (the `successful_dirty_marks` / `spatial_failures` orchestration
+    + post-drop `mark_stations_dirty_batch` pass tied to it).
+    Migrate 5 in-process tests in
+    `crates/factory-spatial/tests/drone/station_mutation.rs` from the
+    deleted `batch.{add,remove,set}_station_drone_count*` builders to
+    the new pub `SpatialSim::apply_station_drone_count_change` seam.
+    `Segment::mark_stations_dirty_batch` re-documented as **permanent
+    cross-cutting cache infra** (was originally "transitional, retired
+    by #108" — the re-classification is the Phase 7e §(a) finding:
+    cache_tracking is auxiliary client-cache infrastructure, not
+    part of the substrate↔consumer state cut; both core-internal and
+    spatial-internal mutations need to mark stations dirty for cache
+    refresh). `PROTOCOL_VERSION` 28 → 29 (SegmentOp loses a variant
+    — rkyv layout shifts); `SAVE_VERSION` + `SPATIAL_PROTOCOL_VERSION`
+    unchanged (server/client wire-envelope integration deferred to
+    a follow-up commit). **Wake_traj BYTE-IDENTICAL** (no wake-site
+    moves; the spatial-side seam wakes at the same ambient
+    `wake_trace::current_tick` as the pre-#108 Channel-A drain
+    did); **state_traj BYTE-IDENTICAL** (no parity-golden test
+    exercises SetStationDroneCount).
+
+The remaining IOU: client replication path (#109) +
+**server/client wire-envelope integration for the new spatial wire op
+family** (the deferred Phase 7e Commit B scope — `pending_spatial_segment_mutations`
+on ServerSubsystem, `HandleFamily::SpatialSegment`,
+`apply_pending_spatial_mutations_impl`, `ServerInput::ClientSpatialMutation`,
+matching ServerOutput broadcast/reject variants, client
+`scheduled_spatial` queue + apply pipeline, ClientInput
+ingress variants, `SpatialTick.spatial_segment_mutations_applied`,
+`SpatialWorldBundle.pending_spatial_segment_mutations` for resync,
+`AppliedMappings::SpatialSegment`). When the whole phase lands the
 diagram above moves to its substrate↔consumer form and this doc's
 `pub` station_arrays note is retired.
 

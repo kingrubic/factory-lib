@@ -403,13 +403,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   (extending the 7a-ii index to 10 columns total). The
 ///   conservation invariant `available + in_flight == drone_count`
 ///   moves with the data to the spatial-side
-///   `sanity_check_against_is_alive`. A new transitional channel
-///   `CommitResult.pending_drone_count_ops` threads
+///   `sanity_check_against_is_alive`. A transitional channel
+///   `CommitResult.pending_drone_count_ops` threaded
 ///   `SetStationDroneCount` ops from core's apply (`apply_station_drone_count_op`
-///   becomes a pure push — no dirty/wake; the spatial drain validates
-///   and applies, and on success wakes and marks dirty); the channel
-///   retires by #108 (when the wire op relocates to
-///   factory-spatial-protocol). `StationSpec` gains 2 new top-level
+///   was a pure push — no dirty/wake; the spatial drain validated
+///   and applied, and on success woke and marked dirty); **Phase 7e
+///   Commit B (#108) retired the channel together with the apply
+///   helper and the wire-op variant** — the wire op relocated to
+///   `factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`,
+///   applied directly via the pub
+///   `SpatialSim::apply_station_drone_count_change` seam (no core
+///   bridging). `StationSpec` gains 2 new top-level
 ///   fields (`local_drones` / `global_drones`); `StationConfig`
 ///   shrinks to substrate-only; `StationInfoCoreFields` drops 4 drone
 ///   count fields (joined spatial-side via `SpatialSim::station_info`).

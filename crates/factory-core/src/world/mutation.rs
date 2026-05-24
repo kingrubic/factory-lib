@@ -86,7 +86,7 @@ use factory_types::{
     FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
     FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceId, PortId, Power,
     PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
-    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationSlotId, StorageId, TransportMode,
+    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationSlotId, StorageId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -1569,45 +1569,6 @@ pub struct CommitResult {
     /// `run_closed_tick_core_wave`, drained in `SpatialSim::post_core`).
     /// Same observable type, two different ownership/drain regimes.
     pub port_observables: Vec<PortObservable>,
-    /// **Transitional, removed by #108.** Per-op records produced by
-    /// `apply_station_drone_count_op` so the spatial-side per-station
-    /// drone reservoir + drone-count config (relocated by Phase 7a-iii
-    /// of the closed-core boundary) can apply the
-    /// `SetStationDroneCount` mutation cross-crate. Each entry is
-    /// `(op_index, station, mode, change)` — `op_index` so any
-    /// spatial-side validation failure can re-link to the original op
-    /// in `CommitFailures.failures`; `station` the resolved
-    /// `StationId`; `mode` + `change` the requested mutation.
-    ///
-    /// `SpatialSim::commit_segment_batch_paired` drains this AFTER
-    /// the add-mirror loop (so newly-Pending stations have their
-    /// spatial columns seeded before the drain) and AFTER the
-    /// hoisted `take_port_observables()` for Phase 7c (#106) — the
-    /// observable drain replaced the pre-7c `stations_woken` drain.
-    /// On success: spatial-side
-    /// `set_drone_count`, then `station_index.wake(sid)` inline, then
-    /// a post-spatial-drop `segment.mark_stations_dirty_batch(...)`.
-    /// On failure (`InsufficientAvailableDrones` /
-    /// `InFlightDronesExceedCount`): the failure merges into
-    /// `CommitFailures.failures` (`Ok`→`Err` promotion or extend),
-    /// then sorted by `op_index` ascending — i.e. **sequence order**
-    /// (the order operations were pushed to the batch). The sort
-    /// supersedes the pre-7a-iii incidental bin-major ordering with
-    /// the explicit "failures returned in send order" contract:
-    /// `CommitFailures::first_direct()` returns the smallest-`op_index`
-    /// Direct failure; `Display` iteration walks failures in send
-    /// order. Bare `commit_segment_batch` callers (public spatial-less
-    /// embedder paths) receive the field but ignore it — bare callers
-    /// debug-assert no `SetStationDroneCount` ops in the batch under
-    /// `sanity-check`.
-    ///
-    /// #108 makes `SetStationDroneCount` a `factory-spatial-protocol`
-    /// wire op applied directly via a spatial mutation API; this
-    /// channel and the field-pushing core helper both delete in the
-    /// same commit as #108. Any new caller / any new tunnel of
-    /// `pending_drone_count_ops` through additional APIs is a
-    /// regression.
-    pub pending_drone_count_ops: Vec<(usize, StationId, TransportMode, DroneCountChange)>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
     /// tombstoned by this mutation. The caller — post-7d this is
     /// `SpatialSim::commit_segment_batch_paired`'s tail drain via
@@ -2312,19 +2273,6 @@ pub(crate) enum PendingOperation {
         storage: BuilderStorageRef,
         mode: StorageMode,
     },
-    /// Change a station's drone count for a given [`TransportMode`]. The
-    /// `change` selects between absolute set, additive add, and
-    /// available-only remove — the apply helper resolves the new total
-    /// at apply time after reading current available + in-flight, so
-    /// queueing several changes in one batch composes correctly.
-    /// Failures (insufficient available drones, in-flight overflow on
-    /// shrink) surface as
-    /// [`MutationError::StationDroneOperationFailed`].
-    SetStationDroneCount {
-        station: BuilderStationRef,
-        mode: TransportMode,
-        change: DroneCountChange,
-    },
     /// Pull items from a storage as multi-stacks. The pulled stacks land
     /// in [`CommitResult::op_results`] at the op's `op_index` as
     /// `Some(OpResult::StoragePull(...))`. Routes through the queued
@@ -2416,11 +2364,16 @@ pub(crate) enum PendingOperation {
     },
 }
 
-/// How a queued `SetStationDroneCount` mutates the station's drone count
-/// for one [`TransportMode`].
+/// How a `SetStationDroneCount` spatial wire op mutates the station's
+/// drone count for one [`TransportMode`](factory_types::TransportMode).
 ///
-/// Public + rkyv-derivable so the wire `SegmentOp::SetStationDroneCount`
-/// variant can carry the same enum across the network.
+/// Public + rkyv-derivable so the wire
+/// `factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`
+/// variant can carry the same enum across the network. (Phase 7e Commit B
+/// — the variant relocated from `factory-core`'s `SegmentOp` to
+/// `factory-spatial-protocol`'s `SpatialSegmentOp` per closed-core
+/// boundary §3; this enum stays on `factory-core` because it's a
+/// generic payload shape, not a wire op.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DroneCountChange {
     /// Absolute new total (matches the old immediate
@@ -2714,32 +2667,29 @@ impl<'a> SegmentMutation<'a> {
         // Phase 7a-i (closed-core boundary): a bare (spatial-less)
         // commit must not carry station adds or removals — the
         // spatial-owned `SegmentStationSpatialIndex` cannot mirror them.
-        // Phase 7a-iii: also forbid `SetStationDroneCount` — the
-        // reservoir + drone-count config relocated, and the spatial
-        // drain (`SpatialSim::commit_segment_batch_paired`'s Channel-A
-        // pass) is the only place that can apply the mutation. A bare
-        // commit would silently drop the reservoir write.
         // Phase 7d (#107): the remove-side reason transmuted —
         // `NetworkIdResolver` retired, but
         // `SpatialSim::consume_structural` (driven from
         // `commit_segment_batch_paired`'s tail drain) still needs the
         // spatial-side `station_index.network_id(sid)` lookup, which
-        // requires station_index entries to have been seeded. The
-        // restriction stays in place; only the reason text updates.
+        // requires station_index entries to have been seeded. Both
+        // reasons are permanent. (Phase 7e Commit B (#108) deleted the
+        // third arm — `SetStationDroneCount` no longer lives in
+        // `PendingOperation`, so the assertion has nothing to forbid
+        // for it; the spatial wire op rides
+        // `factory_spatial_protocol::SpatialSegmentOp` instead.)
         // Station-bearing commits go through
         // `factory_spatial::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
         debug_assert!(
             batch.station_adds_iter().next().is_none()
-                && batch.station_removals_iter().next().is_none()
-                && batch.station_drone_count_ops_iter().next().is_none(),
+                && batch.station_removals_iter().next().is_none(),
             "bare SegmentMutation::commit / commit_default / Universe::commit_segment_batch \
-             called with station adds, removals, or SetStationDroneCount ops — use \
+             called with station adds or removals — use \
              SpatialSim::commit_segment_batch_paired so the spatial-side station_index can \
              mirror coordinates/network_id/reservoir. The remove-side reason (spatial-side \
              network_id lookup in SpatialSim::consume_structural) is permanent; the add-side \
-             reason (column-mirror seeding) is permanent; the SetStationDroneCount reason \
-             (spatial-side apply) is transitional until #108."
+             reason (column-mirror seeding) is permanent."
         );
         let (result, failures) = batch.commit_inner(segment, registry);
         if failures.is_empty() {
@@ -2760,17 +2710,17 @@ impl<'a> SegmentMutation<'a> {
     /// cannot construct a `SpatialSim`.
     ///
     /// **The bare-commit assertion's reasons are STILL IN PLACE
-    /// post-#107**, just transmuted — not dissolved by the
-    /// `NetworkIdResolver` retirement: (1) column-mirror seeding for
-    /// station adds (permanent — `SegmentStationSpatialIndex::add`
-    /// needs the spec data); (2) `station_index.network_id(sid)`
-    /// lookup at `SpatialSim::consume_structural` time for station
-    /// removes (permanent — supersedes the pre-#107 "resolver"
-    /// reason); (3) reservoir / drone-count apply for
-    /// `SetStationDroneCount` ops (transitional until #108). This
-    /// bypass does NOT seed or update spatial-side state — it relies
-    /// on callers to either be `SpatialSim::commit_segment_batch_paired`
-    /// (the canonical seeder) or be a spatial-less test (no spatial
+    /// post-#108**, just narrowed — Phase 7e Commit B deleted the
+    /// SetStationDroneCount arm (the wire op + builders + apply moved
+    /// to `factory-spatial-protocol`), leaving the two permanent
+    /// reasons: (1) column-mirror seeding for station adds
+    /// (`SegmentStationSpatialIndex::add` needs the spec data);
+    /// (2) `station_index.network_id(sid)` lookup at
+    /// `SpatialSim::consume_structural` time for station removes
+    /// (supersedes the pre-#107 "resolver" reason). This bypass does
+    /// NOT seed or update spatial-side state — it relies on callers
+    /// to either be `SpatialSim::commit_segment_batch_paired` (the
+    /// canonical seeder) or be a spatial-less test (no spatial
     /// consumer to satisfy). **Not for production embedder use.**
     #[allow(clippy::result_large_err)]
     pub fn commit_no_assert(
@@ -2863,19 +2813,6 @@ impl SegmentMutationBatch {
     pub fn station_removals_iter(&self) -> impl Iterator<Item = BuilderStationRef> + '_ {
         self.pending.iter().filter_map(|op| match op {
             PendingOperation::RemoveStation { station, .. } => Some(*station),
-            _ => None,
-        })
-    }
-
-    /// Iterates one `()` per queued `PendingOperation::SetStationDroneCount`
-    /// op — for the bare-`commit` `sanity-check` debug_assert. After Phase
-    /// 7a-iii (closed-core boundary) bare callers must not carry these ops
-    /// because the reservoir relocated to `factory-spatial`'s
-    /// `SegmentStationSpatialIndex`; without the paired API's Channel-A
-    /// drain the mutation would be silently dropped.
-    pub fn station_drone_count_ops_iter(&self) -> impl Iterator<Item = ()> + '_ {
-        self.pending.iter().filter_map(|op| match op {
-            PendingOperation::SetStationDroneCount { .. } => Some(()),
             _ => None,
         })
     }
@@ -3278,39 +3215,12 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // Station drone-count changes (set / add / remove). Each op
-        // re-reads available + in-flight at apply time so multiple
-        // changes in one batch compose. Same dep_failed → resolve +
-        // is_valid silent-skip shape as the slot ops above.
-        for (op_index, station_ref, mode, change) in ops.station_drone_ops {
-            if let Some(dep_error) = station_ref_dep_failed(&station_ref, &failed_stations) {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: dep_error,
-                        kind: FailureKind::DependencyFailed,
-                    },
-                ));
-                continue;
-            }
-            let Some(sid) = station_ref.resolve(&result.added_stations) else {
-                continue;
-            };
-            if !segment.port_state().station_arrays().is_valid(sid) {
-                continue;
-            }
-            if let Err(e) =
-                apply_station_drone_count_op(segment, op_index, sid, mode, change, &mut result)
-            {
-                failures.push((
-                    op_index,
-                    OperationFailure {
-                        error: e,
-                        kind: FailureKind::Direct,
-                    },
-                ));
-            }
-        }
+        // Phase 7e Commit B (#108): the `station_drone_ops` bin is
+        // gone — `SetStationDroneCount` relocated to
+        // `factory_spatial_protocol::SpatialSegmentOp`. The spatial
+        // wire pipeline drives the apply directly via
+        // `SpatialSim::apply_station_drone_count_change`; no
+        // `PendingOperation` for it lands here.
         // Storage item ops (pull + 5 write ops, PR3+PR4). Apply in
         // **wire order** within the bin — categorize_operations
         // pushed them in op_index order, so the natural iteration
@@ -4449,86 +4359,14 @@ impl SegmentMutationBatch {
     }
 
     // =========================================================================
-    // Drone Queued Operations (interspersed with immediate station-slot ops in
-    // the original layout — kept here in the queued impl block per refactor)
+    // Drone Queued Operations: relocated by Phase 7e Commit B (#108) to
+    // `factory-spatial-protocol`'s wire op + apply pipeline. The four
+    // legacy builders (`set_station_drone_count`, `add_station_drones`,
+    // `remove_station_drones`, `set_station_drone_count_change`) are
+    // deleted; callers issue the spatial wire op via
+    // `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+    // (or, in production, route through the spatial mutation envelope).
     // =========================================================================
-
-    /// Queues a change to a station's absolute drone count for `mode`.
-    ///
-    /// Resolves at apply time. Fails the queued op with
-    /// [`MutationError::StationDroneOperationFailed`] wrapping
-    /// [`DroneError::InFlightDronesExceedCount`] if the requested total
-    /// is below the in-flight count for `mode` at apply time.
-    pub fn set_station_drone_count(
-        &mut self,
-        station: impl Into<BuilderStationRef>,
-        mode: TransportMode,
-        count: u16,
-    ) -> &mut Self {
-        self.pending.push(PendingOperation::SetStationDroneCount {
-            station: station.into(),
-            mode,
-            change: DroneCountChange::Set(count),
-        });
-        self
-    }
-
-    /// Queues an increase to a station's drone count for `mode`. The
-    /// new total is computed at apply time as
-    /// `available + in_flight + count`. Always succeeds at apply time
-    /// (the in-flight floor is unchanged when growing).
-    pub fn add_station_drones(
-        &mut self,
-        station: impl Into<BuilderStationRef>,
-        mode: TransportMode,
-        count: u16,
-    ) -> &mut Self {
-        self.pending.push(PendingOperation::SetStationDroneCount {
-            station: station.into(),
-            mode,
-            change: DroneCountChange::Add(count),
-        });
-        self
-    }
-
-    /// Queues a decrease to a station's drone count for `mode`. Removes
-    /// only from the available (non-in-flight) pool. Fails the queued
-    /// op with [`MutationError::StationDroneOperationFailed`] wrapping
-    /// [`DroneError::InsufficientAvailableDrones`] if `count` exceeds
-    /// available at apply time.
-    pub fn remove_station_drones(
-        &mut self,
-        station: impl Into<BuilderStationRef>,
-        mode: TransportMode,
-        count: u16,
-    ) -> &mut Self {
-        self.pending.push(PendingOperation::SetStationDroneCount {
-            station: station.into(),
-            mode,
-            change: DroneCountChange::Remove(count),
-        });
-        self
-    }
-
-    /// Queues a drone-count change with an explicit [`DroneCountChange`]
-    /// — used by the wire executor (`SegmentOp::SetStationDroneCount`)
-    /// to forward set/add/remove without dispatching on the variant. The
-    /// three typed wrappers ([`Self::set_station_drone_count`],
-    /// [`Self::add_station_drones`], [`Self::remove_station_drones`])
-    /// remain the preferred direct-call surface.
-    pub fn set_station_drone_count_change(
-        &mut self,
-        station: impl Into<BuilderStationRef>,
-        mode: TransportMode,
-        change: DroneCountChange,
-    ) -> &mut Self {
-        self.pending.push(PendingOperation::SetStationDroneCount {
-            station: station.into(),
-            mode,
-            change,
-        });
-        self
-    }
 
     /// Queues a storage pull. The pulled stacks land in
     /// [`CommitResult::op_results`] at this op's index as
@@ -4835,7 +4673,6 @@ struct CategorizedOps {
     fluid_port_output_disconnects: Vec<(usize, BuilderFactoryRef, u8)>,
     station_slot_ops: Vec<(usize, StationSlotOp)>,
     storage_slot_ops: Vec<(usize, StorageSlotOp)>,
-    station_drone_ops: Vec<(usize, BuilderStationRef, TransportMode, DroneCountChange)>,
     /// Consolidated bin for the 6 storage item ops (pull + 5 writes).
     /// Filled in wire order; commit_inner iterates in that order.
     /// See `StorageItemOp` doc for the rationale.
@@ -4889,7 +4726,6 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
     let mut fluid_port_output_disconnects = Vec::new();
     let mut station_slot_ops = Vec::new();
     let mut storage_slot_ops = Vec::new();
-    let mut station_drone_ops = Vec::new();
     let mut storage_item_ops: Vec<(usize, StorageItemOp)> = Vec::new();
     let mut factory_buffer_item_ops: Vec<(usize, FactoryBufferItemOp)> = Vec::new();
     let mut station_slot_item_ops: Vec<(usize, StationSlotItemOp)> = Vec::new();
@@ -5086,13 +4922,6 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
             PendingOperation::SetStorageMode { storage, mode } => {
                 storage_slot_ops.push((op_index, StorageSlotOp::SetMode(storage, mode)));
             }
-            PendingOperation::SetStationDroneCount {
-                station,
-                mode,
-                change,
-            } => {
-                station_drone_ops.push((op_index, station, mode, change));
-            }
             PendingOperation::StoragePull {
                 storage,
                 max_stacks,
@@ -5232,7 +5061,6 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
         fluid_port_output_disconnects,
         station_slot_ops,
         storage_slot_ops,
-        station_drone_ops,
         storage_item_ops,
         factory_buffer_item_ops,
         station_slot_item_ops,
@@ -6729,43 +6557,6 @@ fn apply_storage_mode(
         .ok_or(MutationError::StorageNotFound(sid))?;
     storage.set_mode(new_mode);
     segment.mark_storage_dirty(sid);
-    Ok(())
-}
-
-/// Records a queued [`PendingOperation::SetStationDroneCount`] op for
-/// the spatial-side drain.
-///
-/// Phase 7a-iii (closed-core boundary): the drone reservoir +
-/// drone-count config relocated to
-/// `factory_spatial::SegmentStationSpatialIndex`. Core can no longer
-/// read or write the reservoir — validation (`InsufficientAvailableDrones`,
-/// `InFlightDronesExceedCount`) and the actual `set_drone_count` apply
-/// both happen spatial-side in
-/// `SpatialSim::commit_segment_batch_paired`'s Channel-A drain. This
-/// helper records the resolved op onto a transitional channel; the
-/// spatial drain consumes it and (on success only) wakes the station
-/// + marks dirty.
-///
-/// **NO dirty/wake at this step** — matches today's behavior where a
-/// failing `set_drone_count` short-circuits before
-/// `mark_station_dirty` / wake-push. Both side effects move to the
-/// spatial drain's on-success arm + post-drain pass.
-/// Infallible at this layer (the `Result` return is kept for
-/// signature parity with the apply-dispatch loop, but the body cannot
-/// fail).
-#[allow(clippy::unnecessary_wraps)]
-fn apply_station_drone_count_op(
-    segment: &mut Segment,
-    op_index: usize,
-    sid: StationId,
-    mode: TransportMode,
-    change: DroneCountChange,
-    result: &mut CommitResult,
-) -> Result<(), MutationError> {
-    let _ = segment; // mark_dirty deferred to the spatial drain's post-pass
-    result
-        .pending_drone_count_ops
-        .push((op_index, sid, mode, change));
     Ok(())
 }
 

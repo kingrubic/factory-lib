@@ -26,8 +26,8 @@ use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DroneError, StationInfo};
 use factory_core::utils::TombstonedArrays;
 use factory_core::world::{
-    CommitFailures, CommitResult, DroneCountChange, FailureKind, MutationError, OperationFailure,
-    PendingStationId, SegmentMutationBatch, Universe,
+    CommitFailures, CommitResult, DroneCountChange, PendingStationId, SegmentMutationBatch,
+    Universe,
 };
 use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
@@ -2106,21 +2106,14 @@ impl SpatialSim {
         //    removals, so reuses precede tail-pushes — each `add` is a
         //    reuse-overwrite or the immediate tail). Then drain the
         //    Phase-7c port-observable wake channel (replaces the pre-7c
-        //    `stations_woken` channel from #103) AND the
-        //    `pending_drone_count_ops` channel (from Phase 7a-iii).
+        //    `stations_woken` channel from #103).
         //
-        // Phase 7a-iii: `successful_dirty_marks` collects the StationIds
-        // of drone-count ops that applied successfully; we defer their
-        // `segment.mark_station_dirty(sid)` calls to a post-spatial-drop
-        // pass to preserve segment-then-spatial lock order (the spatial
-        // guard is alive throughout this block).
-        let mut successful_dirty_marks: Vec<StationId> = Vec::new();
-        // `spatial_failures` carries op-index-keyed errors from the
-        // Channel-A drain. Merged into the returned `Result` at the
-        // end (Ok→Err promotion or extend), then sorted by `op_index`
-        // ascending so the returned `failures` Vec is in **sequence
-        // order** (the order operations were pushed to the batch).
-        let mut spatial_failures: Vec<(usize, OperationFailure)> = Vec::new();
+        // Phase 7e Commit B (#108): the Channel-A drain for
+        // `SetStationDroneCount` is gone — the wire op relocated to
+        // `factory-spatial-protocol` and applies directly via
+        // `SpatialSim::apply_station_drone_count_change`. No more
+        // `successful_dirty_marks` / `spatial_failures` orchestration
+        // for it; the result flows through from core unchanged.
         if let Some(cr_mut) = result.as_mut().map(|r| match r {
             Ok(cr) => cr,
             Err(cf) => &mut cf.partial_result,
@@ -2150,64 +2143,6 @@ impl SpatialSim {
                             local_drones,
                             global_drones,
                         );
-                    }
-                }
-                // Phase 7a-iii Channel-A drain: validate + apply
-                // `SetStationDroneCount` ops against the spatial-owned
-                // reservoir + drone-count config. ON SUCCESS: wake
-                // spatial-side inline (so wake_trace lands in the same
-                // ambient `wake_trace::current_tick` bucket as today's
-                // apply did) + record sid for the post-drop mark_dirty
-                // pass. ON FAILURE (`InsufficientAvailableDrones` /
-                // `InFlightDronesExceedCount`): no wake, no dirty — matches
-                // today's pre-7a-iii `apply_station_drone_count_op` early-Err
-                // behavior at `mutation.rs:6568-6573` / `:6579`. Transitional,
-                // retired by #108.
-                let pending_ops = std::mem::take(&mut cr_mut.pending_drone_count_ops);
-                for (op_index, sid, mode, change) in pending_ops {
-                    let available = s.station_index().available_drones_for_mode(sid, mode);
-                    let in_flight = s.station_index().in_flight_drones_for_mode(sid, mode);
-                    let new_total = match change {
-                        DroneCountChange::Set(c) => c,
-                        DroneCountChange::Add(c) => available + in_flight + c,
-                        DroneCountChange::Remove(c) if c > available => {
-                            spatial_failures.push((
-                                op_index,
-                                OperationFailure {
-                                    kind: FailureKind::Direct,
-                                    error: MutationError::StationDroneOperationFailed {
-                                        station: sid,
-                                        source: DroneError::InsufficientAvailableDrones {
-                                            available,
-                                            requested: c,
-                                        },
-                                    },
-                                },
-                            ));
-                            continue;
-                        }
-                        DroneCountChange::Remove(c) => available + in_flight - c,
-                    };
-                    match s.station_index_mut().set_drone_count(sid, mode, new_total) {
-                        Ok(_) => {
-                            // Wake spatial-side immediately so the
-                            // `wake_trace` record lands in the same
-                            // ambient bucket as today's apply did.
-                            s.station_index_mut().wake(sid);
-                            successful_dirty_marks.push(sid);
-                        }
-                        Err(e) => {
-                            spatial_failures.push((
-                                op_index,
-                                OperationFailure {
-                                    kind: FailureKind::Direct,
-                                    error: MutationError::StationDroneOperationFailed {
-                                        station: sid,
-                                        source: e,
-                                    },
-                                },
-                            ));
-                        }
                     }
                 }
                 // Phase 7c (#106): apply commit-time station wakes
@@ -2240,46 +2175,7 @@ impl SpatialSim {
                 );
             }
         }
-        // 5. Post-spatial-drop pass: mark dirty for the successfully-
-        //    mutated drone-count stations. Re-acquires the core segment
-        //    lock (segment-then-spatial order, since spatial dropped
-        //    above). One batched call amortizes `arena_len` reads.
-        //    Transitional, retired by #108.
-        if !successful_dirty_marks.is_empty()
-            && let Some(segment_arc) = core.segment_arc(segment)
-        {
-            let mut seg = segment_arc.lock().expect("segment lock poisoned");
-            seg.mark_stations_dirty_batch(&successful_dirty_marks);
-        }
-        // 6. Merge spatial_failures into the returned Result and sort
-        //    by `op_index` ascending — i.e. **sequence order**, the
-        //    order operations were pushed to the batch. This supersedes
-        //    today's incidental bin-major failure ordering with the
-        //    explicit "failures returned in send order" contract
-        //    (codex round-1 MF2 / round-2 SF fold). `first_direct()`
-        //    returns the smallest-`op_index` Direct failure; `Display`
-        //    iteration walks sends in order. Sort applies on every
-        //    Channel-A merge path so pure-spatial-failure batches and
-        //    mixed core+spatial batches both observe sequence order.
-        if !spatial_failures.is_empty() {
-            result = match result {
-                Some(Ok(cr)) => {
-                    let mut failures = spatial_failures;
-                    failures.sort_by_key(|(idx, _)| *idx);
-                    Some(Err(CommitFailures {
-                        partial_result: cr,
-                        failures,
-                    }))
-                }
-                Some(Err(mut cf)) => {
-                    cf.failures.extend(spatial_failures);
-                    cf.failures.sort_by_key(|(idx, _)| *idx);
-                    Some(Err(cf))
-                }
-                None => None,
-            };
-        }
-        // 7. Phase 7d (#107) — drain the structural-event log
+        // Phase 7d (#107) — drain the structural-event log
         //    per-commit, after the add-mirror loop has freshly
         //    seeded `station_index`. `consume_structural` joins
         //    `port → network_id` from the spatial-owned

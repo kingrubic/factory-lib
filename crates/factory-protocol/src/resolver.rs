@@ -209,7 +209,6 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::SetStationSlotItemType { station, .. }
             | SegmentOp::SetStationSlotMode { station, .. }
             | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-            | SegmentOp::SetStationDroneCount { station, .. }
             | SegmentOp::StationSlotAddItems { station, .. }
             | SegmentOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
             SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
@@ -319,7 +318,6 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::SetStationSlotItemType { station, .. }
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::SetStationDroneCount { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
         | SegmentOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
         SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
@@ -564,7 +562,6 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         SegmentOp::SetStationSlotItemType { station, .. }
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
-        | SegmentOp::SetStationDroneCount { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
         | SegmentOp::StationSlotRemoveItems { station, .. } => {
             rewrite_ref!(

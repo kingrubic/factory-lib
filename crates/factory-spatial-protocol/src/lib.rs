@@ -184,11 +184,15 @@ pub struct SpatialTick {
 ///   `SpatialMutationRejectionReason`, `SpatialWireApplyError`. Plus
 ///   `apply_wire_spatial_segment_batch` — the apply pipeline. **No
 ///   `SpatialTick` shape change in this version** (Commit A is
-///   byte-additive for existing callers; Commit B (#108) wires up
-///   server/client integration and adds
-///   `SpatialTick.spatial_segment_mutations_applied`, bumping to
-///   version 8). `factory_core::world::SAVE_VERSION` unchanged;
-///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+///   byte-additive for existing callers). `factory_core::world::SAVE_VERSION`
+///   unchanged; `factory_protocol::PROTOCOL_VERSION` unchanged. Phase 7e
+///   Commit B (#108) lands the retirement half (delete the legacy
+///   `SegmentOp::SetStationDroneCount` variant + Channel-A drain;
+///   `PROTOCOL_VERSION` 28→29) but does **NOT** bump
+///   `SPATIAL_PROTOCOL_VERSION` — server/client wire-envelope
+///   integration for the new spatial op family (including a future
+///   `SpatialTick.spatial_segment_mutations_applied` field) is
+///   deferred to a follow-up commit which will bump to 8.
 pub const SPATIAL_PROTOCOL_VERSION: u32 = 7;
 
 #[cfg(test)]

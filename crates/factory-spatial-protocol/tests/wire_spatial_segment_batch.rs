@@ -3,10 +3,13 @@
 //!
 //! These tests exercise the new spatial wire apply pipeline in
 //! isolation — no server / client integration, no scheduled-queue
-//! plumbing (that lands in Commit B). The existing in-process tests
-//! at `crates/factory-spatial/tests/drone/station_mutation.rs` still
-//! exercise the old `batch.add_station_drones(...)` path, which stays
-//! functional through Commit A.
+//! plumbing (deferred to a follow-up commit after Phase 7e Commit B).
+//! The pre-#108 in-process tests at
+//! `crates/factory-spatial/tests/drone/station_mutation.rs` were
+//! migrated by Phase 7e Commit B to use the pub
+//! `SpatialSim::apply_station_drone_count_change` seam directly (the
+//! legacy `batch.add_station_drones(...)` builders were retired with
+//! the wire-op relocation).
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::utils::TombstonedArrays;

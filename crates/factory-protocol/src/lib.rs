@@ -460,7 +460,24 @@ pub struct UnsubscribeWorld {
 ///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 5→6
 ///   (`SegmentSpatialState.scheduler_apply_queue` rides
 ///   `SpatialSnapshot.segment_spatial`).
-pub const PROTOCOL_VERSION: u32 = 28;
+/// - `29`: factory-spatial Phase 7e Commit B (closed-core boundary, #108)
+///   — `SegmentOp::SetStationDroneCount` variant removed from
+///   `factory_core::world::wire_ops::SegmentOp`. The variant relocated
+///   to `factory_spatial_protocol::mutation::SpatialSegmentOp` (Phase
+///   7e Commit A `af64cd4` added the destination; Commit B deletes
+///   the source). Wire-shape change: archived enum loses a variant
+///   ⇒ rkyv layout shifts. `SegmentMutationRequest.operations`,
+///   `SegmentMutationScheduled.operations`,
+///   `AppliedSegmentMutation.operations` all carry the narrowed
+///   `Vec<SegmentOp>`. `factory_core::world::SAVE_VERSION` unchanged;
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   at 7 (Commit B does NOT yet bundle `AppliedSpatialSegmentMutation`
+///   into `SpatialTick` — server/client wire integration deferred to
+///   a follow-up commit; the wire op exists in factory-spatial-protocol
+///   and is directly testable via
+///   `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+///   but is not yet plumbed through `factory-server` / `factory-client`).
+pub const PROTOCOL_VERSION: u32 = 29;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
