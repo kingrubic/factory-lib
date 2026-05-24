@@ -50,7 +50,8 @@ use crate::{
     ClientInput, ClientOutput, ClientServices, ClientState, NetworkedClient, RenderView, SimState,
     apply_deferred_world_bundles_inner, apply_drone_outputs, handle_cancelled_inner,
     handle_disconnected_inner, handle_segment_mutation_rejected_inner,
-    handle_segment_mutation_scheduled_inner, handle_spatial_universe_context_inner,
+    handle_segment_mutation_scheduled_inner, handle_spatial_mutation_rejected_inner,
+    handle_spatial_segment_mutation_scheduled_inner, handle_spatial_universe_context_inner,
     handle_subscribe_rejected_inner, handle_tick_post_sync_phase_inner,
     handle_tick_sim_phase_inner, handle_universe_context_inner,
     handle_universe_mutation_applied_inner, handle_universe_mutation_scheduled_inner,
@@ -283,7 +284,19 @@ impl ConcurrentNetworkedClient {
                     spatial.tick,
                     spatial.drone_outputs,
                 );
-                vec![]
+                // Phase 7e-followup (#115): mirror the bare-client
+                // path's `spatial_segment_mutations_applied` drain.
+                let mut outputs: Vec<ClientOutput> = Vec::new();
+                for applied in spatial.spatial_segment_mutations_applied.iter() {
+                    sim_state
+                        .requests
+                        .request_to_handle
+                        .remove(&applied.request_id);
+                    outputs.push(ClientOutput::SpatialMutationApplied(Box::new(
+                        applied.clone(),
+                    )));
+                }
+                outputs
             }
             ClientInput::ReceiveWelcome {
                 assigned_worlds,
@@ -368,6 +381,14 @@ impl ConcurrentNetworkedClient {
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 let mut sim = self.sim.lock();
                 handle_world_mutation_rejected_inner(&mut sim.sim_state, rejected)
+            }
+            ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled) => {
+                let mut sim = self.sim.lock();
+                handle_spatial_segment_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
+            }
+            ClientInput::ReceiveSpatialMutationRejected(rejected) => {
+                let mut sim = self.sim.lock();
+                handle_spatial_mutation_rejected_inner(&mut sim.sim_state, rejected)
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
                 let mut sim = self.sim.lock();

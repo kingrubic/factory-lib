@@ -9,16 +9,26 @@
 //! cache layer via the bitmap-driven sync wired through `ListenHost::tick`.
 
 use factory_client::SlotLimitConfig;
+use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
-use factory_client::factory_core::world::{FactorySpec, segment::Segment};
-use factory_client::factory_spatial_types::WorldCoords;
-use factory_client::factory_types::{FactoryId, PowerRole, WorldId};
+use factory_client::factory_core::utils::TombstonedArrays;
+use factory_client::factory_core::world::{
+    FactorySpec,
+    mutation::{DroneCountChange, StationSpec},
+    segment::Segment,
+};
+use factory_client::factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+use factory_client::factory_types::{
+    DroneNetworkId, FactoryId, ItemType, PowerRole, SlotLimitConfigId, StationId, TransportMode,
+    WorldId,
+};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_protocol::power_topology::{
     PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, WorldMutationRequest,
 };
+use factory_spatial::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
 
 fn empty_segment() -> Segment {
     Segment::new(
@@ -888,5 +898,118 @@ fn power_topology_attach_syncs_observed_factory_cache() {
         entry.power_satisfaction() > 0,
         "post-attach power satisfaction should be non-zero, got {}",
         entry.power_satisfaction(),
+    );
+}
+
+/// Phase 7e-followup (#115): listen-host round-trip for the new
+/// spatial-segment wire family. Submits a
+/// `LocalClientRequest::SpatialMutation` (SetStationDroneCount Add(3))
+/// after wire-flow-adding a station, advances ticks so the server
+/// schedules+applies, and verifies:
+/// - `SpatialMutationAccepted` fires (broadcast → local client).
+/// - `SpatialMutationApplied` fires (per-tick SpatialTick drain → local client).
+/// - Spatial state reflects the change (2 initial + 3 = 5 local drones).
+/// - **Single-apply invariant**: under shared-memory ListenHost, the
+///   wire op applies exactly ONCE (counts == 5, not 8 = double apply).
+#[test]
+fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
+    let mut listen = ListenHost::new();
+    let world_id = WorldId(0);
+    // Power scaffolding for the station.
+    let power_node = listen.add_power_node(world_id);
+    let pg = listen.add_passive_generator(world_id, 10_000);
+    listen.attach_passive_generator(pg, power_node).unwrap();
+    let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let _ = cfg;
+    // Register a drone network on the spatial side.
+    listen.spatial_mut().add_drone_network();
+    let segment_id = listen.add_segment(world_id, empty_segment()).unwrap();
+
+    // Add a station via the segment-family wire flow
+    // (SegmentOp::AddStation). Public-API-only setup.
+    let station_spec = StationSpec {
+        config: StationConfig::new(
+            vec![StationSlotConfig::supply(ItemType::from(1u16), 100, true)],
+            SlotLimitConfigId(0),
+        )
+        .with_energy_buffer_capacity(1000),
+        coordinates: GlobalPosition::at_origin(0, 0),
+        network_id: DroneNetworkId(0),
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
+    };
+    let add_req = SegmentMutationRequest {
+        request_id: 100,
+        segment_id,
+        operations: vec![SegmentOp::AddStation { spec: station_spec }],
+    };
+    let add_events = listen.tick(vec![LocalClientRequest::Mutation(add_req)]);
+    assert!(
+        add_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
+        )),
+        "AddStation applied, got {add_events:?}",
+    );
+    let station_local_id = StationId::new(0);
+
+    // Read the station's current generation sidecar.
+    let generation = listen
+        .universe()
+        .segment_arc(segment_id)
+        .expect("segment present")
+        .lock()
+        .expect("segment lock")
+        .port_state()
+        .station_arrays()
+        .generation(station_local_id.idx())
+        .expect("station id in range");
+
+    // Submit the spatial mutation: add 3 local drones (current = 2).
+    let req = SpatialSegmentMutationRequest {
+        request_id: 1,
+        segment_id,
+        operations: vec![SpatialSegmentOp::SetStationDroneCount {
+            station: StationWireRef {
+                id: station_local_id,
+                generation,
+            },
+            mode: TransportMode::Local,
+            change: DroneCountChange::Add(3),
+        }],
+    };
+    let events = listen.tick(vec![LocalClientRequest::SpatialMutation(req)]);
+
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SpatialMutationAccepted { request_id: 1, .. }
+        )),
+        "expected SpatialMutationAccepted{{request_id=1}} event, got {events:?}",
+    );
+    assert!(
+        events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SpatialMutationApplied(a) if a.request_id == 1
+        )),
+        "expected SpatialMutationApplied event with request_id=1, got {events:?}",
+    );
+
+    // Drone count reflects exactly ONE apply: 2 + 3 = 5. If both
+    // server and a phantom client-side apply ran against the shared
+    // SpatialSim, we'd see 2 + 3 + 3 = 8 instead — the single-apply
+    // invariant under shared memory.
+    let total = listen
+        .spatial()
+        .segment_spatial(segment_id)
+        .expect("segment spatial state present")
+        .lock()
+        .expect("spatial lock")
+        .station_index()
+        .available_drones_for_mode(station_local_id, TransportMode::Local);
+    assert_eq!(
+        total, 5,
+        "single shared-memory apply: 2 initial + 3 = 5; got {total}"
     );
 }

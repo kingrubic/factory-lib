@@ -224,6 +224,12 @@ pub struct SpatialWorldBundle {
     /// `WorldSnapshotBundle::segments` (see
     /// `Universe::segment_spatial_touching_world`).
     pub segment_spatial_touching_world: Vec<(SegmentId, SegmentSpatialState)>,
+    /// Phase 7e-followup (#115): spatial-segment mutations scheduled
+    /// for this world but not yet applied. Sibling of
+    /// `factory_protocol::WorldSnapshotBundle::pending_segment_mutations`.
+    /// Client rehydrates its `scheduled_spatial` queue from this list
+    /// on resync (full or subscribe-driven).
+    pub pending_spatial_segment_mutations: Vec<crate::mutation::SpatialSegmentMutationScheduled>,
 }
 
 impl fmt::Debug for SpatialWorldBundle {
@@ -242,6 +248,10 @@ impl fmt::Debug for SpatialWorldBundle {
             .field(
                 "segment_spatial_touching_world",
                 &self.segment_spatial_touching_world.len(),
+            )
+            .field(
+                "pending_spatial_segment_mutations",
+                &self.pending_spatial_segment_mutations.len(),
             )
             .finish()
     }

@@ -1,10 +1,24 @@
-//! Spatial-tier mutation wire envelope (Phase 7e — #108).
+//! Spatial-tier mutation wire envelope (Phase 7e — #108; relocated
+//! from `factory-spatial-protocol` by Phase 7e-followup — #115).
 //!
 //! Mirrors `factory_protocol::mutation`'s shape for the spatial wire
 //! family: player-issued mutations that touch spatial-owned state.
 //! The first (and currently only) spatial wire op is
 //! [`SpatialSegmentOp::SetStationDroneCount`], relocated from
 //! `factory_protocol::SegmentOp` per closed-core-boundary §3.
+//!
+//! ## Home (Phase 7e-followup — #115)
+//!
+//! Lives in `factory-spatial` (the implementation crate) and is
+//! re-exported from `factory_spatial_protocol::mutation` for the wire-
+//! surface consumers. The relocation was driven by the deferred
+//! server/client integration: [`crate::SpatialWorldBundle`]'s new
+//! `pending_spatial_segment_mutations` field references
+//! [`SpatialSegmentMutationScheduled`]; keeping the wire-envelope types
+//! here avoids a `factory-spatial → factory-spatial-protocol` cycle
+//! (the existing direction is the reverse). Public API surface
+//! unchanged for consumers — they still see
+//! `factory_spatial_protocol::mutation::*` via re-export.
 //!
 //! ## Scope vs `factory_protocol::mutation`
 //!
@@ -35,12 +49,13 @@
 //!   to the originating client only).
 
 use factory_core::world::{DroneCountChange, Universe};
-use factory_spatial::SpatialSim;
 use factory_types::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SegmentId, StationId, StationRef, Ticks,
     TransportMode,
 };
 use rkyv::{Archive, Deserialize, Serialize};
+
+use crate::SpatialSim;
 
 // =============================================================================
 // SpatialSegmentOp — the wire IR
@@ -145,11 +160,14 @@ pub struct SpatialSegmentMutationScheduled {
 /// A spatial mutation that has been applied by the server at the
 /// current tick.
 ///
-/// In Commit B (#108 wire integration), this rides a new field on
-/// [`crate::SpatialTick`] alongside `drone_outputs` — the spatial-wire
-/// sibling of `factory_protocol::ServerTick.segment_mutations_applied`.
-/// Carries the per-op failures so the originating client + every
-/// other client can verify lockstep apply outcomes.
+/// Phase 7e-followup (#115): rides a new field on
+/// `factory_spatial_protocol::SpatialTick` alongside `drone_outputs` —
+/// the spatial-wire sibling of
+/// `factory_protocol::ServerTick.segment_mutations_applied`. Carries
+/// the per-op failures so the originating client + every other client
+/// can verify lockstep apply outcomes. (Doc-link spelled qualified
+/// rather than `[crate::SpatialTick]` because `SpatialTick` lives in
+/// the sibling `factory-spatial-protocol` crate, not this one.)
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct AppliedSpatialSegmentMutation {
     /// Echoed from the originating client's request.
@@ -198,19 +216,32 @@ pub struct SpatialOperationFailureInfo {
 /// — apply-time `SegmentMissing` is [`SpatialWireApplyError::SegmentMissing`],
 /// surfaced via `BroadcastCancelled(ApplyFailed)` (matching
 /// factory-protocol's pattern).
-#[derive(Archive, Deserialize, Serialize, Debug, Clone)]
+#[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 pub enum SpatialMutationRejectionReason {
     /// World id not present in the universe at schedule time.
     UnknownWorld,
     /// Segment id not present in the universe at schedule time.
     UnknownSegment,
     /// Segment exists but belongs to a different world than the
-    /// caller intended.
+    /// caller intended. Currently unreachable from
+    /// [`SpatialSegmentMutationRequest`] (which carries only
+    /// `segment_id`, no explicit `world_id` to mismatch); kept for
+    /// structural symmetry with `factory_protocol`'s segment-mutation
+    /// rejection enum and to future-proof against request shapes that
+    /// add an explicit `world_id`.
     CrossWorldSegment,
-    /// Originating client lacked authorization for the target world.
+    /// Originating client lacked authorization for the target world
+    /// (segment's owning world not in `assigned_worlds`).
     Unauthorized,
     /// `apply_at_tick = current_tick + delay` overflowed `Ticks`.
     DelayOverflow,
+    /// Phase 7e-followup (#115): client is in `AwaitingResync` and the
+    /// schedule must be rejected (mirrors
+    /// `factory_protocol::mutation::SegmentMutationErrorKind::AwaitingResync`).
+    /// Server-side belt-and-suspenders gate; the client-side
+    /// `awaiting_resync` flag should normally catch the request before
+    /// it reaches the wire.
+    AwaitingResync,
 }
 
 /// Server → originating client only — schedule-time rejection.

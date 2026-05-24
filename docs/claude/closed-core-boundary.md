@@ -474,14 +474,38 @@ The cut is feasible by the litmus; the work below is the known cost:
    `factory-spatial-protocol`, including its ABA-validated station
    reference (the existing validation surface reuses).~~ **Closed by
    #108** (Phase 7e Commit A `af64cd4` + Commit B). The new wire op
-   `factory_spatial_protocol::mutation::SpatialSegmentOp::SetStationDroneCount`
+   `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`
+   (re-exported via `factory_spatial_protocol::mutation`; the module
+   relocated from `factory-spatial-protocol` → `factory-spatial` by
+   Phase 7e-followup #115 to avoid a `factory-spatial →
+   factory-spatial-protocol` cycle introduced by the new
+   `SpatialWorldBundle.pending_spatial_segment_mutations` field)
    carries `StationWireRef` (External-only); validation uses pub
    `Universe::validate_station_ref`; apply uses pub
    `SpatialSim::apply_station_drone_count_change`. Cross-batch ref
    support dropped (Phase 7e — `StationSpec` already carries initial
    drone counts so the AddStation + same-batch SetStationDroneCount
-   pattern has a workaround). Server/client wire-envelope integration
-   deferred to a follow-up commit.
+   pattern has a workaround). ~~Server/client wire-envelope integration
+   deferred to a follow-up commit.~~ **Server/client wire-envelope
+   integration closed by Phase 7e-followup #115**:
+   `factory-server` schedules + broadcasts +
+   applies via `pending_spatial_segment_mutations` + the new
+   `apply_pending_spatial_mutations_impl` (slotted Universe → Segment
+   → SpatialSegment → PowerTopology per R2-M1); `factory-client` queues
+   via `scheduled_spatial` + applies via the matching
+   `apply_scheduled_spatial_mutations_impl` (calls the same
+   `apply_wire_spatial_segment_batch` for lockstep determinism);
+   `HandleFamily::SpatialSegment` + `AppliedMappings::SpatialSegment {
+   segment_id }` carry the per-handle lifecycle; `SpatialTick.spatial_segment_mutations_applied`
+   bundles the per-tick apply stream; `SpatialWorldBundle.pending_spatial_segment_mutations`
+   carries the per-world resync rehydration set. Factory-host
+   `LocalClientRequest::SpatialMutation` + `LocalClientEvent::SpatialMutation*`
+   route the listen-host loopback. `PROTOCOL_VERSION` 29→30
+   (`AppliedMappings::SpatialSegment` variant added);
+   `SPATIAL_PROTOCOL_VERSION` 7→8 (`SpatialTick` + `SpatialWorldBundle`
+   fields added). Parity 5/5 (wake_traj + state_traj BYTE-IDENTICAL,
+   asserted NOT re-recorded — no wake-site moves, no parity-golden
+   exercises `SetStationDroneCount`).
 2. **Client replication path** — counts source from a new per-segment
    drone-count projection on `SpatialTick`/`DroneSegmentOutputs`
    instead of `StationInfo` segment-sync. Same *kind* of work as

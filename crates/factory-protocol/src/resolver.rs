@@ -388,13 +388,15 @@ fn resolve_by_handle<ID: Copy + std::fmt::Debug, H: HandleMappingLookup>(
                 kind,
             })
         }
-        Some(AppliedMappings::World { .. } | AppliedMappings::Universe) => {
-            Err(SegmentMutationErrorKind::CrossScopeRef {
-                handle,
-                op_index,
-                kind,
-            })
-        }
+        Some(
+            AppliedMappings::World { .. }
+            | AppliedMappings::Universe
+            | AppliedMappings::SpatialSegment { .. },
+        ) => Err(SegmentMutationErrorKind::CrossScopeRef {
+            handle,
+            op_index,
+            kind,
+        }),
         None => Err(SegmentMutationErrorKind::UnresolvedHandle {
             handle,
             op_index,

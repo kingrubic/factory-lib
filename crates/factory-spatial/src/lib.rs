@@ -23,6 +23,7 @@ pub mod cache;
 pub mod composition;
 pub mod drone_coord;
 pub mod flight;
+pub mod mutation;
 pub mod network;
 pub mod observable_join;
 pub mod queues;

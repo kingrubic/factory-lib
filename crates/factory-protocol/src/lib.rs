@@ -204,6 +204,16 @@ impl std::fmt::Debug for WorldSnapshotBundle {
 ///
 /// `Universe.mappings` is empty today (no universe-scoped wire ops
 /// exist). Reserved for §6.4.
+///
+/// `SpatialSegment` (Phase 7e-followup — #115) is the terminal marker for
+/// the spatial-wire family (`factory_spatial::mutation::SpatialSegmentOp`).
+/// Empty-payload by construction: `SpatialSegmentOp` has no `Add*`
+/// variants ⇒ no pending→real id remapping ⇒ no resolver lookup. The
+/// `segment_id` is retained for diagnostics and to keep the variant
+/// structurally symmetric with `Segment` (which also carries it), so a
+/// future spatial wire op gaining cross-batch refs lands cleanly. The
+/// `HandleMappingLookup` resolver never queries this variant; it falls
+/// into the same cross-scope rejection arm as `World` / `Universe`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub enum AppliedMappings {
     Segment {
@@ -215,6 +225,11 @@ pub enum AppliedMappings {
         mappings: WorldIdMappings,
     },
     Universe,
+    /// Phase 7e-followup (#115): spatial-segment family terminal marker.
+    /// See enum-level docstring for the empty-payload rationale.
+    SpatialSegment {
+        segment_id: SegmentId,
+    },
 }
 
 // =============================================================================
@@ -477,7 +492,20 @@ pub struct UnsubscribeWorld {
 ///   and is directly testable via
 ///   `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
 ///   but is not yet plumbed through `factory-server` / `factory-client`).
-pub const PROTOCOL_VERSION: u32 = 29;
+/// - `30`: factory-spatial Phase 7e-followup (closed-core boundary, #115)
+///   — server/client wire-envelope integration for the relocated
+///   `SpatialSegmentOp::SetStationDroneCount`. `AppliedMappings` gains
+///   a `SpatialSegment { segment_id }` variant for the spatial-family
+///   terminal-entry handle-index transition (empty-payload — no
+///   pending→real id remapping since `SpatialSegmentOp` carries no
+///   Add* variants). The variant rides
+///   `WorldSnapshotBundle.handle_id_mappings` ⇒ rkyv enum shape change.
+///   `factory_core::world::SAVE_VERSION` unchanged;
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 7→8 (the
+///   paired `SpatialTick.spatial_segment_mutations_applied` field +
+///   `SpatialWorldBundle.pending_spatial_segment_mutations` resync
+///   field).
+pub const PROTOCOL_VERSION: u32 = 30;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

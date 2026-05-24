@@ -2641,10 +2641,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // `ReceiveTick`); the replay-rejection cursor moved to
     // `SpatialTick.tick` (same value as `ReceiveTick.tick`).
     let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick {
-            tick: 2,
-            drone_outputs: bundle(),
-        },
+        spatial: SpatialTick::new_drone_only(2, bundle()),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
@@ -2657,10 +2654,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // queue time to drain whatever events were scheduled.
     for tick in 3..6 {
         let _ = client.process(ClientInput::ReceiveSpatialTick {
-            spatial: SpatialTick {
-                tick,
-                drone_outputs: DroneSegmentOutputs::default(),
-            },
+            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
         });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
@@ -2685,10 +2679,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // `SpatialTick.tick`; the paired core `ReceiveTick` carries no
     // drone payload.
     let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick {
-            tick: 2,
-            drone_outputs: bundle(),
-        },
+        spatial: SpatialTick::new_drone_only(2, bundle()),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
@@ -2698,10 +2689,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     });
     // Replay-older-tick: tick=1 is < cursor → dropped.
     let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick {
-            tick: 1,
-            drone_outputs: bundle(),
-        },
+        spatial: SpatialTick::new_drone_only(1, bundle()),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 1,
@@ -2713,10 +2701,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // accidentally-applied bundle time to drain.
     for tick in 6..9 {
         let _ = client.process(ClientInput::ReceiveSpatialTick {
-            spatial: SpatialTick {
-                tick,
-                drone_outputs: DroneSegmentOutputs::default(),
-            },
+            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
         });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,

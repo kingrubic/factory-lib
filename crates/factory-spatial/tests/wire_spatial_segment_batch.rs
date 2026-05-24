@@ -1,9 +1,12 @@
-//! Direct tests of `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
-//! (Phase 7e Commit A — the additive infrastructure pre-switch).
+//! Direct tests of `factory_spatial::mutation::apply_wire_spatial_segment_batch`
+//! (Phase 7e Commit A — the additive infrastructure pre-switch;
+//! relocated from `factory-spatial-protocol/tests/` to
+//! `factory-spatial/tests/` by Phase 7e-followup — #115).
 //!
 //! These tests exercise the new spatial wire apply pipeline in
 //! isolation — no server / client integration, no scheduled-queue
-//! plumbing (deferred to a follow-up commit after Phase 7e Commit B).
+//! plumbing (that landed in Phase 7e-followup #115 alongside the
+//! relocation of the wire-envelope `mutation` module).
 //! The pre-#108 in-process tests at
 //! `crates/factory-spatial/tests/drone/station_mutation.rs` were
 //! migrated by Phase 7e Commit B to use the pub
@@ -17,7 +20,7 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{DroneCountChange, SegmentMutationBatch, StationSpec};
 use factory_spatial::SpatialSim;
-use factory_spatial_protocol::mutation::{
+use factory_spatial::mutation::{
     SpatialSegmentOp, SpatialWireApplyError, StationWireRef, apply_wire_spatial_segment_batch,
 };
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};

@@ -492,17 +492,59 @@ foundation" set is complete.**
     did); **state_traj BYTE-IDENTICAL** (no parity-golden test
     exercises SetStationDroneCount).
 
-The remaining IOU: client replication path (#109) +
-**server/client wire-envelope integration for the new spatial wire op
-family** (the deferred Phase 7e Commit B scope — `pending_spatial_segment_mutations`
-on ServerSubsystem, `HandleFamily::SpatialSegment`,
-`apply_pending_spatial_mutations_impl`, `ServerInput::ClientSpatialMutation`,
-matching ServerOutput broadcast/reject variants, client
-`scheduled_spatial` queue + apply pipeline, ClientInput
-ingress variants, `SpatialTick.spatial_segment_mutations_applied`,
-`SpatialWorldBundle.pending_spatial_segment_mutations` for resync,
-`AppliedMappings::SpatialSegment`). When the whole phase lands the
-diagram above moves to its substrate↔consumer form and this doc's
+- **Phase 7e-followup** (GH #115): server/client wire-envelope
+    integration for the relocated
+    `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`
+    (the deferred Commit B scope from #108). Adds:
+    `pending_spatial_segment_mutations: BTreeMap<Ticks, Vec<ScheduledSpatialMutation>>`
+    on `ServerSubsystem` + the new `apply_pending_spatial_mutations_impl`
+    slotted into `execute_tick_impl` between segment-family and
+    power-topology-family applies (`Universe → Segment → SpatialSegment
+    → PowerTopology` per R2-M1). `HandleFamily::SpatialSegment` +
+    `AppliedMappings::SpatialSegment { segment_id }` (empty-payload
+    variant — no `Add*` ops ⇒ no pending→real id mappings) carry the
+    per-handle lifecycle. `ServerInput::ClientSpatialMutation` +
+    `ServerOutput::{BroadcastSpatialSegmentMutationScheduled,
+    RejectSpatialMutation}` are the server-side wire surface;
+    `ClientInput::{Send,Receive}SpatialSegmentMutation*` +
+    `ClientOutput::{SendSpatialSegmentMutationRequest,
+    SpatialMutationAccepted, SpatialMutationRejected,
+    SpatialMutationApplied}` mirror on the client side.
+    `SpatialTick.spatial_segment_mutations_applied: Arc<[AppliedSpatialSegmentMutation]>`
+    is the per-tick apply stream (per-world bucketed +
+    per-client-filtered, same shape as
+    `ServerTick.segment_mutations_applied`).
+    `SpatialWorldBundle.pending_spatial_segment_mutations:
+    Vec<SpatialSegmentMutationScheduled>` is the per-world resync
+    rehydration set (mirrors `WorldSnapshotBundle.pending_segment_mutations`).
+    Client-side: `scheduled_spatial: BTreeMap<Ticks, Vec<…>>` on
+    `ClientRequestBookkeeping` + the matching
+    `apply_scheduled_spatial_mutations_impl` calls the same
+    `apply_wire_spatial_segment_batch` the server calls (lockstep
+    determinism). `WorldMutator::request_spatial_segment` exposes
+    the submission API. Factory-host integration:
+    `LocalClientRequest::SpatialMutation` +
+    `LocalClientEvent::SpatialMutation{Accepted,Rejected,Applied}`
+    route the listen-host loopback (the spatial-tick drain emits
+    `SpatialMutationApplied` for the local client; single-apply
+    invariant verified by `listen_mode_spatial_mutation_roundtrip_fires_applied`).
+    The wire-envelope `mutation` module relocated from
+    `factory-spatial-protocol` → `factory-spatial` to avoid a
+    `factory-spatial → factory-spatial-protocol` cycle introduced by
+    the new `SpatialWorldBundle` field; re-exported via
+    `factory_spatial_protocol::mutation` so consumer imports are
+    unchanged. `PROTOCOL_VERSION` 29 → 30
+    (`AppliedMappings::SpatialSegment` variant added);
+    `SPATIAL_PROTOCOL_VERSION` 7 → 8 (`SpatialTick` +
+    `SpatialWorldBundle` fields added); `SAVE_VERSION` unchanged.
+    **Wake_traj BYTE-IDENTICAL** (no wake-site moves; the apply
+    pipeline delegates to the pre-#108 `apply_station_drone_count_change`
+    seam at the same ambient `wake_trace::current_tick`).
+    **state_traj BYTE-IDENTICAL** (no parity-golden exercises
+    `SetStationDroneCount`).
+
+The remaining IOU: client replication path (#109). When that lands,
+the diagram above moves to its substrate↔consumer form and this doc's
 `pub` station_arrays note is retired.
 
 Wake_traj byte-identity rests on `wake_trace::current_tick` being

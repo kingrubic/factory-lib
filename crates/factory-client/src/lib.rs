@@ -266,6 +266,24 @@ pub enum ClientInput {
     ReceiveWorldMutationScheduled(WorldMutationScheduled),
     /// Received a power-topology rejection from server (for our request).
     ReceiveWorldMutationRejected(WorldMutationRejected),
+    /// Phase 7e-followup (#115): received a spatial-segment mutation
+    /// scheduled broadcast from server. Parallel to
+    /// [`Self::ReceiveSegmentMutationScheduled`] for the spatial wire
+    /// family. Client queues the entry into `scheduled_spatial` keyed
+    /// by `apply_at_tick`; at apply tick, `apply_scheduled_spatial_mutations_impl`
+    /// drains it and calls `apply_wire_spatial_segment_batch` (the
+    /// same function the server's apply pipeline calls — lockstep).
+    ReceiveSpatialSegmentMutationScheduled(
+        factory_spatial::mutation::SpatialSegmentMutationScheduled,
+    ),
+    /// Phase 7e-followup (#115): received a spatial-segment mutation
+    /// rejection from server (for our request). Parallel to
+    /// [`Self::ReceiveSegmentMutationRejected`] for the spatial wire
+    /// family. Carries the schedule-time rejection reason
+    /// (`SpatialMutationRejectionReason`); apply-time per-op failures
+    /// surface in `SpatialTick.spatial_segment_mutations_applied`
+    /// instead.
+    ReceiveSpatialMutationRejected(factory_spatial::mutation::SpatialSegmentMutationRejected),
     /// Phase 2C: server-origin universe-tier mutation scheduled for a
     /// future tick. Universally broadcast — every connected client
     /// queues the entry by its `apply_at_tick` and applies
@@ -398,6 +416,30 @@ pub enum ClientOutput {
     },
     /// A power-topology request was applied at this tick (includes id mappings).
     WorldMutationApplied(Box<AppliedWorldMutation>),
+    /// Phase 7e-followup (#115): send a spatial-segment mutation
+    /// request to the server. Mirrors
+    /// [`Self::SendSegmentMutationRequest`] for the spatial wire
+    /// family.
+    SendSpatialSegmentMutationRequest(factory_spatial::mutation::SpatialSegmentMutationRequest),
+    /// Phase 7e-followup (#115): a spatial-segment mutation we
+    /// requested was accepted and scheduled by the server. Mirrors
+    /// [`Self::SegmentMutationAccepted`].
+    SpatialMutationAccepted {
+        request_id: u64,
+        apply_at_tick: Ticks,
+    },
+    /// Phase 7e-followup (#115): a spatial-segment mutation we
+    /// requested was rejected by the server (schedule-time only —
+    /// per-op apply-time failures surface on
+    /// `SpatialTick.spatial_segment_mutations_applied`).
+    SpatialMutationRejected {
+        request_id: u64,
+        error: factory_spatial::mutation::SpatialMutationRejectionReason,
+    },
+    /// Phase 7e-followup (#115): a spatial-segment mutation was
+    /// applied at this tick. Carries the per-op failures (which may
+    /// be empty if all ops applied cleanly).
+    SpatialMutationApplied(Box<factory_spatial::mutation::AppliedSpatialSegmentMutation>),
     /// A scheduled mutation (segment or power-topology) was cancelled
     /// before its `apply_at_tick`. Emitted to every client — originators
     /// tear down any locally-shown ghost; non-originators roll back any
@@ -1012,6 +1054,16 @@ impl NetworkedClient {
         (self.host.universe(), &mut self.spatial)
     }
 
+    /// Phase 7e-followup (#115) test-only accessor: returns the
+    /// per-subsystem request bookkeeping (pending requests, scheduled
+    /// queues for every wire family, request_to_handle map). Exposed
+    /// for integration tests that need to inspect post-apply state
+    /// without going through the full WorldMutator surface.
+    #[doc(hidden)]
+    pub fn requests_for_test(&self) -> &crate::world_mutations::ClientRequestBookkeeping {
+        &self.sim_state.requests
+    }
+
     /// Iterates all world IDs in insertion order. Lists every world in this
     /// client's local universe replica — distinct from
     /// [`Self::assigned_worlds`], which is the subset the server actually
@@ -1159,6 +1211,12 @@ impl NetworkedClient {
             }
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 self.handle_world_mutation_rejected(rejected)
+            }
+            ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled) => {
+                self.handle_spatial_segment_mutation_scheduled(scheduled)
+            }
+            ClientInput::ReceiveSpatialMutationRejected(rejected) => {
+                self.handle_spatial_mutation_rejected(rejected)
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
                 handle_universe_mutation_scheduled_inner(&mut self.sim_state, scheduled)
@@ -1435,6 +1493,20 @@ impl NetworkedClient {
         handle_world_mutation_scheduled_inner(&mut self.sim_state, scheduled)
     }
 
+    fn handle_spatial_segment_mutation_scheduled(
+        &mut self,
+        scheduled: factory_spatial::mutation::SpatialSegmentMutationScheduled,
+    ) -> Vec<ClientOutput> {
+        handle_spatial_segment_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+    }
+
+    fn handle_spatial_mutation_rejected(
+        &mut self,
+        rejected: factory_spatial::mutation::SpatialSegmentMutationRejected,
+    ) -> Vec<ClientOutput> {
+        handle_spatial_mutation_rejected_inner(&mut self.sim_state, rejected)
+    }
+
     fn handle_cancelled(&mut self, msg: Cancelled) -> Vec<ClientOutput> {
         let (overlay, pending_constructions) = self.services.split_overlay_and_pending_mut();
         handle_cancelled_inner(&mut self.sim_state, overlay, pending_constructions, msg)
@@ -1503,7 +1575,26 @@ impl NetworkedClient {
             spatial.tick,
             spatial.drone_outputs,
         );
-        vec![]
+        // Phase 7e-followup (#115): surface the server's authoritative
+        // spatial-segment apply results. The client's local
+        // `apply_scheduled_spatial_mutations_impl` (in `tick_sim`)
+        // already applied the same operations to the same state via
+        // the same `apply_wire_spatial_segment_batch`; this stream
+        // exists so the embedder can ack originating requests and
+        // observe per-op failure info. Mirror the `SegmentMutationApplied`
+        // shape — drop into `request_to_handle` if it was ours,
+        // surface a `SpatialMutationApplied` output for the embedder.
+        let mut outputs: Vec<ClientOutput> = Vec::new();
+        for applied in spatial.spatial_segment_mutations_applied.iter() {
+            self.sim_state
+                .requests
+                .request_to_handle
+                .remove(&applied.request_id);
+            outputs.push(ClientOutput::SpatialMutationApplied(Box::new(
+                applied.clone(),
+            )));
+        }
+        outputs
     }
 
     /// Submits a world-subscribe request to the server. Allocates a
@@ -1724,6 +1815,17 @@ pub fn tick_sim_inner(
         &mut sim_state.requests.scheduled_mutations,
         &mut sim_state.requests.handle_mappings,
         &mut sim_state.requests.handle_mapping_apply_ticks,
+        &mut sim_state.requests.request_to_handle,
+    );
+    // Phase 7e-followup (#115): spatial-segment ops apply in the same
+    // pre-tick slot. Order mirrors the server's `execute_tick_impl`
+    // exactly: Universe → Segment → SpatialSegment → PowerTopology
+    // (load-bearing for lockstep determinism — both sides must drain
+    // identical entries in the identical order at the identical tick).
+    mutation_pump::apply_scheduled_spatial_mutations_impl(
+        host.universe_mut(),
+        spatial,
+        &mut sim_state.requests.scheduled_spatial,
         &mut sim_state.requests.request_to_handle,
     );
     // Power-topology ops apply in the same pre-tick slot as segment
@@ -2339,6 +2441,7 @@ pub(crate) fn is_stale_buffered_input(
             ClientInput::ReceiveSpatialTick { spatial } => spatial.tick <= at_tick,
             ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            ClientInput::ReceiveSpatialSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
             ClientInput::ReceiveCancelled(c) => c.cancel_at_tick <= at_tick,
@@ -2371,6 +2474,7 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
         // with the resync apply.
         | ClientInput::ReceiveSegmentMutationRejected(_)
         | ClientInput::ReceiveWorldMutationRejected(_)
+        | ClientInput::ReceiveSpatialMutationRejected(_)
         | ClientInput::ReceiveSubscribeRejected(_)
         // Connection-shutdown signals are processed regardless of
         // sync state.
@@ -2388,6 +2492,7 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
         | ClientInput::ReceiveSpatialTick { .. }
         | ClientInput::ReceiveSegmentMutationScheduled(_)
         | ClientInput::ReceiveWorldMutationScheduled(_)
+        | ClientInput::ReceiveSpatialSegmentMutationScheduled(_)
         | ClientInput::ReceiveUniverseMutationScheduled(_)
         | ClientInput::ReceiveUniverseMutationApplied(_)
         | ClientInput::ReceiveCancelled(_)
@@ -2536,6 +2641,21 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for tick in empty_world_ticks {
         sim_state.requests.scheduled_power_topology.remove(&tick);
     }
+    // Phase 7e-followup (#115): spatial-segment sibling. Mirror the
+    // segment-family scan above (filter by `world_for_segment`). The
+    // bundle's `pending_spatial_segment_mutations` is the
+    // authoritative post-resync set; clear local entries for this
+    // world before installing the bundle's set below.
+    let mut empty_spatial_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_spatial.iter_mut() {
+        entries.retain(|m| universe.world_for_segment(m.segment_id) != Some(world_id));
+        if entries.is_empty() {
+            empty_spatial_ticks.push(*tick);
+        }
+    }
+    for tick in empty_spatial_ticks {
+        sim_state.requests.scheduled_spatial.remove(&tick);
+    }
 
     // Clear ClientServices observations for (old) segments in this
     // world AND for the (new) bundle's segments. Both sets — the
@@ -2635,6 +2755,19 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
             .entry(apply_at_tick)
             .or_default()
             .push(r);
+    }
+    // Phase 7e-followup (#115): install the spatial-segment sibling.
+    // Source is `spatial.pending_spatial_segment_mutations`, the new
+    // `SpatialWorldBundle` field populated server-side by
+    // `build_spatial_world_bundle`.
+    for s in spatial.pending_spatial_segment_mutations {
+        let apply_at_tick = s.apply_at_tick;
+        sim_state
+            .requests
+            .scheduled_spatial
+            .entry(apply_at_tick)
+            .or_default()
+            .push(s);
     }
 
     // Install handle mappings (terminal Applied entries for
@@ -2930,6 +3063,19 @@ pub fn on_world_removed_inner(
         sim_state.requests.scheduled_power_topology.remove(&tick);
     }
 
+    // 3b. scheduled_spatial — segment-keyed, filter via the removed
+    // segments set (Phase 7e-followup #115).
+    let mut empty_spatial_ticks: Vec<Ticks> = Vec::new();
+    for (tick, entries) in sim_state.requests.scheduled_spatial.iter_mut() {
+        entries.retain(|m| !removed_segments.contains(&m.segment_id));
+        if entries.is_empty() {
+            empty_spatial_ticks.push(*tick);
+        }
+    }
+    for tick in empty_spatial_ticks {
+        sim_state.requests.scheduled_spatial.remove(&tick);
+    }
+
     // 4. handle_mappings + parallel apply-tick index.
     let stale_handles: Vec<factory_protocol::ScheduledMutationHandle> = sim_state
         .requests
@@ -3210,6 +3356,94 @@ pub fn handle_world_mutation_rejected_inner(
 
     if was_ours {
         vec![ClientOutput::WorldMutationRejected {
+            request_id,
+            error: rejected.error,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Phase 7e-followup (#115): free-fn body of
+/// [`NetworkedClient::handle_spatial_segment_mutation_scheduled`].
+/// Sim-only — touches `sim_state.requests` only.
+///
+/// Mirrors [`handle_segment_mutation_scheduled_inner`] for the spatial
+/// wire family but with two simplifications:
+/// 1. No overlay rebind — spatial wire ops (SetStationDroneCount) are
+///    not overlay-predicted; the cache-refresh on local apply uses the
+///    `mark_stations_dirty_batch` cross-crate seam (see #115 §(i)).
+/// 2. No pending-construction rebind — spatial wire ops are not
+///    construction-related.
+#[doc(hidden)]
+pub fn handle_spatial_segment_mutation_scheduled_inner(
+    sim_state: &mut SimState,
+    scheduled: factory_spatial::mutation::SpatialSegmentMutationScheduled,
+) -> Vec<ClientOutput> {
+    let request_id = scheduled.request_id;
+    let apply_at_tick = scheduled.apply_at_tick;
+    let handle = scheduled.handle;
+
+    let is_ours = match (scheduled.origin, sim_state.my_client_id) {
+        (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => sender == my_id,
+        (factory_protocol::ScheduledMutationOrigin::Client(_), None) => true,
+        (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+    } && sim_state.requests.pending.remove(&request_id).is_some();
+
+    if is_ours {
+        sim_state
+            .requests
+            .request_to_handle
+            .insert(request_id, handle);
+    }
+
+    let already_queued = sim_state
+        .requests
+        .scheduled_spatial
+        .values()
+        .any(|v| v.iter().any(|m| m.handle == handle));
+    if !already_queued {
+        sim_state
+            .requests
+            .scheduled_spatial
+            .entry(apply_at_tick)
+            .or_default()
+            .push(scheduled);
+    }
+
+    if is_ours {
+        vec![ClientOutput::SpatialMutationAccepted {
+            request_id,
+            apply_at_tick,
+        }]
+    } else {
+        vec![]
+    }
+}
+
+/// Phase 7e-followup (#115): free-fn body of
+/// [`NetworkedClient::handle_spatial_mutation_rejected`].
+/// Sim-only — touches `sim_state.requests` only.
+///
+/// Mirrors [`handle_segment_mutation_rejected_inner`] but without the
+/// overlay / pending-construction teardown (spatial wire ops are not
+/// overlay-predicted). Drains both `pending` and `request_to_handle`
+/// for the same two-arrival-shape reason described in the segment-
+/// family handler.
+#[doc(hidden)]
+pub fn handle_spatial_mutation_rejected_inner(
+    sim_state: &mut SimState,
+    rejected: factory_spatial::mutation::SpatialSegmentMutationRejected,
+) -> Vec<ClientOutput> {
+    let request_id = rejected.request_id;
+    let was_ours = sim_state.requests.pending.remove(&request_id).is_some()
+        | sim_state
+            .requests
+            .request_to_handle
+            .remove(&request_id)
+            .is_some();
+    if was_ours {
+        vec![ClientOutput::SpatialMutationRejected {
             request_id,
             error: rejected.error,
         }]

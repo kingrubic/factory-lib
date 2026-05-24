@@ -132,6 +132,15 @@ pub enum LocalClientRequest {
     /// Request a world-scoped power-topology mutation. Routed through
     /// `ServerView::process(ServerInput::ClientPowerTopology)`.
     PowerTopology(WorldMutationRequest),
+    /// Phase 7e-followup (#115): request a spatial-segment mutation
+    /// (e.g. `SetStationDroneCount`). Routed through
+    /// `ServerView::process(ServerInput::ClientSpatialMutation)` — the
+    /// same pipeline a networked client's
+    /// `SpatialSegmentMutationRequest` takes. Acceptance fires as
+    /// [`LocalClientEvent::SpatialMutationAccepted`]; apply fires as
+    /// [`LocalClientEvent::SpatialMutationApplied`]; rejection fires
+    /// as [`LocalClientEvent::SpatialMutationRejected`].
+    SpatialMutation(factory_spatial::mutation::SpatialSegmentMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
     /// variant is exercised only by tests, but it exists so the
@@ -195,6 +204,29 @@ pub enum LocalClientEvent {
     },
     /// The server applied a power-topology request at this tick.
     WorldMutationApplied(Box<AppliedWorldMutation>),
+    /// Phase 7e-followup (#115): the server accepted a previously-
+    /// submitted [`LocalClientRequest::SpatialMutation`] and scheduled
+    /// it for `apply_at_tick`. Mirrors
+    /// [`Self::SegmentMutationAccepted`] for the spatial wire family.
+    SpatialMutationAccepted {
+        request_id: u64,
+        apply_at_tick: Ticks,
+        handle: ScheduledMutationHandle,
+    },
+    /// Phase 7e-followup (#115): the server rejected a previously-
+    /// submitted [`LocalClientRequest::SpatialMutation`]. Mirrors
+    /// [`Self::SegmentMutationRejected`] for the spatial wire family.
+    SpatialMutationRejected {
+        request_id: u64,
+        error: factory_spatial::mutation::SpatialMutationRejectionReason,
+    },
+    /// Phase 7e-followup (#115): the server applied a spatial-segment
+    /// mutation at this tick. Carries the full
+    /// [`factory_spatial::mutation::AppliedSpatialSegmentMutation`]
+    /// (request_id + handle + segment_id + operations + per-op
+    /// failures). Mirrors [`Self::SegmentMutationApplied`] for the
+    /// spatial wire family.
+    SpatialMutationApplied(Box<factory_spatial::mutation::AppliedSpatialSegmentMutation>),
     /// A scheduled mutation or power-topology request (either submitted
     /// by the local client or injected server-origin) was cancelled
     /// before its `apply_at_tick`. Fires on every client — originators
@@ -1125,6 +1157,14 @@ pub(crate) fn tick_sim_inner(
                     },
                 )
             }
+            LocalClientRequest::SpatialMutation(request) => {
+                ServerView::new(host.universe_mut(), server, spatial).process(
+                    ServerInput::ClientSpatialMutation {
+                        client: LISTEN_HOST_LOCAL_CLIENT,
+                        request,
+                    },
+                )
+            }
             LocalClientRequest::RequestResync {
                 at_tick,
                 local_checksum,
@@ -1226,6 +1266,23 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     });
                 }
             }
+            ServerOutput::BroadcastSpatialSegmentMutationScheduled {
+                recipients,
+                scheduled,
+            } => {
+                if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
+                    && matches!(
+                        scheduled.origin,
+                        factory_protocol::ScheduledMutationOrigin::Client(_)
+                    )
+                {
+                    events.push(LocalClientEvent::SpatialMutationAccepted {
+                        request_id: scheduled.request_id,
+                        apply_at_tick: scheduled.apply_at_tick,
+                        handle: scheduled.handle,
+                    });
+                }
+            }
             ServerOutput::BroadcastCancelled {
                 recipients,
                 cancelled,
@@ -1241,6 +1298,14 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
             {
                 events.push(LocalClientEvent::SegmentMutationRejected {
+                    request_id: rejection.request_id,
+                    error: rejection.error,
+                });
+            }
+            ServerOutput::RejectSpatialMutation { client, rejection }
+                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            {
+                events.push(LocalClientEvent::SpatialMutationRejected {
                     request_id: rejection.request_id,
                     error: rejection.error,
                 });
@@ -1273,6 +1338,25 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // Non-local-client `SendTick` / `RejectMutation` are outputs
             // addressed to other registered clients (e.g. synthetic test
             // handles) and are not observable at the local client boundary.
+            // Phase 7e-followup (#115): surface SpatialTick's
+            // `spatial_segment_mutations_applied` for the local client
+            // (mirrors the `SendTick.segment_mutations_applied` drain
+            // above). The shared-memory rationale that keeps
+            // `drone_outputs` boundary-invisible doesn't apply to
+            // `spatial_segment_mutations_applied`: the per-op failure
+            // info is server-authoritative output that the embedder
+            // needs to reconcile against its own
+            // `LocalClientRequest::SpatialMutation` submissions (same
+            // contract as `SegmentMutationApplied`).
+            ServerOutput::SendSpatialTick { client, spatial }
+                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            {
+                for applied in spatial.spatial_segment_mutations_applied.iter() {
+                    events.push(LocalClientEvent::SpatialMutationApplied(Box::new(
+                        applied.clone(),
+                    )));
+                }
+            }
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseContext { .. }
@@ -1287,6 +1371,12 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // bundle). Silence is mandatory, not optional. The
             // exhaustive match forces this explicit decision (codex
             // round-1 (f) — explicit listen-host coverage).
+            //
+            // Note Phase 7e-followup (#115): the `SendSpatialTick` arm
+            // above splits off the `spatial_segment_mutations_applied`
+            // surface for the local client. The remaining `SendSpatialTick`
+            // pattern below catches NON-local-client recipients
+            // (synthetic test handles).
             | ServerOutput::SendSpatialTick { .. }
             | ServerOutput::SendSpatialUniverseContext { .. }
             | ServerOutput::SendSpatialWorldSnapshot { .. }
@@ -1300,6 +1390,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::ResyncComplete { .. }
             | ServerOutput::RejectMutation { .. }
             | ServerOutput::RejectPowerTopology { .. }
+            | ServerOutput::RejectSpatialMutation { .. }
             | ServerOutput::TickCompleted { .. }
             | ServerOutput::SendWorldSubscribed { .. }
             | ServerOutput::SendSubscribeRejected { .. }

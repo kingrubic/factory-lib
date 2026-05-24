@@ -36,7 +36,7 @@ use crate::services::OverlayCacheView;
 /// accessors instead of widening every downstream facade's lifetime-bound
 /// borrow list.
 #[derive(Default)]
-pub(crate) struct ClientRequestBookkeeping {
+pub struct ClientRequestBookkeeping {
     /// Requests awaiting server acknowledgement (`request_id → sent_at_tick`).
     /// Shared across all wire families — the `u64` id space is unified so
     /// collisions are impossible.
@@ -56,6 +56,16 @@ pub(crate) struct ClientRequestBookkeeping {
     /// [`crate::mutation_pump::apply_scheduled_universe_mutations_impl`].
     pub scheduled_universe_mutations:
         BTreeMap<Ticks, Vec<factory_protocol::mutation::UniverseMutationScheduled>>,
+    /// Phase 7e-followup (#115): spatial-segment mutations scheduled
+    /// for future application, keyed by `apply_at_tick`. Parallel to
+    /// [`Self::scheduled_mutations`] for the spatial wire family
+    /// (`factory_spatial::mutation::SpatialSegmentOp`). Populated on
+    /// receipt of `BroadcastSpatialSegmentMutationScheduled`
+    /// (`ClientInput::ReceiveSpatialSegmentMutationScheduled`); drained
+    /// at the matching apply tick by
+    /// [`crate::mutation_pump::apply_scheduled_spatial_mutations_impl`].
+    pub scheduled_spatial:
+        BTreeMap<Ticks, Vec<factory_spatial::mutation::SpatialSegmentMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
     /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
     /// receipt. Used by [`WorldMutator::cancel`] to look up the
@@ -767,6 +777,62 @@ impl<'a> WorldMutator<'a> {
         })
     }
 
+    /// Phase 7e-followup (#115): submit a spatial-segment mutation
+    /// request (the post-#108 wire surface for
+    /// [`factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`]).
+    ///
+    /// Mirrors [`Self::request_segment`] for the spatial wire family
+    /// but is simpler: no overlay predictions (spatial wire ops are not
+    /// overlay-predicted), no pending-construction registry rebind
+    /// (spatial ops are not construction-related), and External-only
+    /// refs (no cross-batch resolver pass).
+    ///
+    /// Schedule-time validation is server-side via
+    /// `handle_client_spatial_mutation_impl`; the local checks here
+    /// are only the `AwaitingResync` gate + segment-existence /
+    /// world-ownership pre-flight (so obvious mistakes don't hit the
+    /// wire).
+    pub fn request_spatial_segment(
+        &mut self,
+        segment: SegmentId,
+        operations: Vec<factory_spatial::mutation::SpatialSegmentOp>,
+    ) -> Result<SubmissionAck, WorldMutationError> {
+        if self.awaiting_resync {
+            return Err(WorldMutationError::AwaitingResync);
+        }
+        match self.universe.world_for_segment(segment) {
+            None => return Err(WorldMutationError::SegmentNotFound { segment }),
+            Some(w) if w != self.world_id => {
+                return Err(WorldMutationError::CrossWorldSegment {
+                    segment,
+                    facade_world: self.world_id,
+                    segment_world: w,
+                });
+            }
+            Some(_) => {}
+        }
+
+        let request_id = self.requests.next_request_id;
+        self.requests.next_request_id += 1;
+        self.requests
+            .pending
+            .insert(request_id, self.universe.current_tick());
+
+        let request = factory_spatial::mutation::SpatialSegmentMutationRequest {
+            request_id,
+            segment_id: segment,
+            operations,
+        };
+        Ok(SubmissionAck {
+            request_id,
+            outputs: vec![ClientOutput::SendSpatialSegmentMutationRequest(request)],
+            // No overlay predictions for spatial wire ops — the
+            // post-apply cache refresh flows through the
+            // `mark_stations_dirty_batch` cross-crate seam (#115 §(i)).
+            predictions: Vec::new(),
+        })
+    }
+
     /// Withdraw a previously-submitted mutation by `request_id`.
     ///
     /// The client doesn't know the server-allocated handle at submit
@@ -847,6 +913,17 @@ impl<'a> WorldMutator<'a> {
     pub fn scheduled_power_topology_count(&self) -> usize {
         self.requests
             .scheduled_power_topology
+            .values()
+            .map(|v| v.len())
+            .sum()
+    }
+
+    /// Phase 7e-followup (#115): spatial-segment mutations scheduled
+    /// but not yet applied. Parallel to [`Self::scheduled_segment_count`]
+    /// for the spatial wire family.
+    pub fn scheduled_spatial_count(&self) -> usize {
+        self.requests
+            .scheduled_spatial
             .values()
             .map(|v| v.len())
             .sum()

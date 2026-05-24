@@ -224,6 +224,86 @@ pub(crate) fn apply_scheduled_mutations_impl(
     }
 }
 
+/// Phase 7e-followup (#115): drain spatial-segment mutations scheduled
+/// to apply at the next tick boundary. Sibling to
+/// [`apply_scheduled_mutations_impl`] for the spatial wire family
+/// (`factory_spatial::mutation::SpatialSegmentOp`).
+///
+/// Calls
+/// [`factory_spatial::mutation::apply_wire_spatial_segment_batch`] —
+/// the **same** function the server's
+/// `apply_pending_spatial_mutations_impl` calls — so server and client
+/// apply byte-identical effective ops to byte-identical spatial state
+/// at the same `apply_tick`. Load-bearing for lockstep determinism.
+///
+/// `request_to_handle` cleanup mirrors the segment-family pump: the
+/// scheduled entry has terminally transitioned, so a later
+/// `cancel(request_id)` would silently hit the already-applied branch.
+///
+/// No `handle_mappings` plumbing: `SpatialSegmentOp` has no `Add*`
+/// variants, so there's no pending→real id table to populate
+/// (`AppliedMappings::SpatialSegment { segment_id }` is the empty-
+/// payload terminal marker used by the server only).
+pub(crate) fn apply_scheduled_spatial_mutations_impl(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    scheduled: &mut BTreeMap<
+        Ticks,
+        Vec<factory_spatial::mutation::SpatialSegmentMutationScheduled>,
+    >,
+    request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
+) {
+    let apply_tick = universe.current_tick() + 1;
+    let mutations = drain_due_scheduled(scheduled, apply_tick, "spatial mutations");
+    if mutations.is_empty() {
+        return;
+    }
+
+    for mutation in mutations {
+        let segment_id = mutation.segment_id;
+        let request_id = mutation.request_id;
+        let handle = mutation.handle;
+        // Drop the request_id → handle mapping — the scheduled entry
+        // has terminally transitioned and a later `cancel(request_id)`
+        // would silently hit the server's already-applied branch.
+        request_to_handle.remove(&request_id);
+
+        // Single source of truth: same function the server's
+        // `apply_pending_spatial_mutations_impl` calls. Load-bearing
+        // for lockstep determinism.
+        match factory_spatial::mutation::apply_wire_spatial_segment_batch(
+            universe,
+            spatial,
+            segment_id,
+            mutation.operations,
+        ) {
+            Ok(outcome) => {
+                if outcome.operation_failures.is_empty() {
+                    tracing::debug!(
+                        "Client applied spatial mutation request_id={request_id} handle={handle:?} \
+                         on segment {segment_id:?} at tick {apply_tick}",
+                    );
+                } else {
+                    tracing::warn!(
+                        "Client spatial mutation request_id={request_id} handle={handle:?} \
+                         committed with {} per-op failures",
+                        outcome.operation_failures.len(),
+                    );
+                }
+            }
+            Err(factory_spatial::mutation::SpatialWireApplyError::SegmentMissing) => {
+                tracing::warn!(
+                    "Client spatial mutation request_id={request_id} handle={handle:?}: \
+                     segment {segment_id:?} missing at apply time",
+                );
+                // The server emits `BroadcastCancelled(ApplyFailed)`
+                // for this case; the local apply just no-ops.
+                continue;
+            }
+        }
+    }
+}
+
 /// Drain power-topology requests scheduled to apply at the next tick
 /// boundary. Sibling to [`apply_scheduled_mutations_impl`] for the
 /// power-topology wire family.

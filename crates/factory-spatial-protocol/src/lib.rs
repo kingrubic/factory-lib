@@ -22,14 +22,22 @@
 //! `pub use factory_core::world::Spatial*` lines re-point to
 //! `factory_spatial::*`; the wire byte-shape is path-independent.
 
-pub mod mutation;
+// Phase 7e-followup (#115): the wire-envelope `mutation` module
+// relocated to `factory-spatial` so [`SpatialWorldBundle`]'s new
+// `pending_spatial_segment_mutations` field can reference
+// `SpatialSegmentMutationScheduled` without cycling
+// `factory-spatial → factory-spatial-protocol`. Re-exported here for
+// API parity — consumers still see `factory_spatial_protocol::mutation::*`.
+pub use factory_spatial::mutation;
 
 pub use factory_core::drone::{CancelFlightRef, CancelOp};
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use factory_spatial_types::{DemandExpired, FlightInfo};
 
+use factory_spatial::mutation::AppliedSpatialSegmentMutation;
 use factory_types::Ticks;
 use rkyv::{Archive, Deserialize, Serialize};
+use std::sync::Arc;
 
 /// Per-tick drone outputs, filtered server-side per client by
 /// `assigned_worlds`. Two broadcast-per-flight kinds, both routed via
@@ -96,6 +104,38 @@ pub struct SpatialTick {
     /// Per-tick drone outputs filtered to the client's
     /// `assigned_worlds`. See [`DroneSegmentOutputs`].
     pub drone_outputs: DroneSegmentOutputs,
+    // Phase 7e-followup (#115): test convenience — most tests only
+    // care about `tick` + `drone_outputs`. See
+    // [`SpatialTick::new_drone_only`] for the back-compat constructor
+    // that defaults the new field to an empty `Arc<[_]>`.
+    /// Phase 7e-followup (#115): spatial-segment mutations applied this
+    /// tick. The server's authoritative result; clients use it to
+    /// verify their local apply (lockstep determinism) and to ack
+    /// originating requests. Filtered server-side per client by
+    /// `assigned_worlds` (same per-world bucket filter as
+    /// `drone_outputs` and the
+    /// `factory_protocol::ServerTick.segment_mutations_applied`
+    /// companion). `Arc<[_]>` for the same broadcast fan-out reason
+    /// `ServerTick.segment_mutations_applied` uses — the per-world
+    /// bucket is shared across every subscriber of that world without
+    /// re-cloning the inner `AppliedSpatialSegmentMutation` payloads.
+    pub spatial_segment_mutations_applied: Arc<[AppliedSpatialSegmentMutation]>,
+}
+
+impl SpatialTick {
+    /// Phase 7e-followup (#115) test convenience: build a
+    /// `SpatialTick` with no spatial-segment mutations applied (empty
+    /// `Arc<[_]>`). Use for tests that only exercise the drone-outputs
+    /// path; production / wire-end-to-end paths construct the struct
+    /// directly so the `spatial_segment_mutations_applied` field is
+    /// explicit at the call site.
+    pub fn new_drone_only(tick: Ticks, drone_outputs: DroneSegmentOutputs) -> Self {
+        Self {
+            tick,
+            drone_outputs,
+            spatial_segment_mutations_applied: Arc::from(Vec::new()),
+        }
+    }
 }
 
 /// Current spatial-tier wire protocol version.
@@ -193,7 +233,29 @@ pub struct SpatialTick {
 ///   integration for the new spatial op family (including a future
 ///   `SpatialTick.spatial_segment_mutations_applied` field) is
 ///   deferred to a follow-up commit which will bump to 8.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 7;
+/// - `8`: factory-spatial Phase 7e-followup (closed-core boundary, #115)
+///   — server/client wire-envelope integration. [`SpatialTick`] gains
+///   `spatial_segment_mutations_applied:
+///   Arc<[mutation::AppliedSpatialSegmentMutation]>` (server's
+///   authoritative per-tick apply result, mirroring
+///   `factory_protocol::ServerTick.segment_mutations_applied`).
+///   [`SpatialWorldBundle`] gains `pending_spatial_segment_mutations:
+///   Vec<mutation::SpatialSegmentMutationScheduled>` (per-world
+///   resync rehydration, mirroring
+///   `factory_protocol::WorldSnapshotBundle.pending_segment_mutations`).
+///   The `mutation` module relocated from `factory-spatial-protocol`
+///   to `factory-spatial` to avoid a
+///   `factory-spatial → factory-spatial-protocol` cycle introduced by
+///   the new `SpatialWorldBundle` field; re-exported here as
+///   `factory_spatial_protocol::mutation` so consumer imports are
+///   unchanged. `factory_core::world::SAVE_VERSION` unchanged;
+///   `factory_protocol::PROTOCOL_VERSION` 29→30 (`AppliedMappings`
+///   gains a `SpatialSegment { segment_id }` variant for the spatial-
+///   family terminal-entry handle-index transition).
+///   [`mutation::SpatialMutationRejectionReason`] gains an
+///   `AwaitingResync` variant (mirrors
+///   `factory_protocol::mutation::SegmentMutationErrorKind::AwaitingResync`).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 8;
 
 #[cfg(test)]
 mod tests {
@@ -251,10 +313,12 @@ mod tests {
         let st = SpatialTick {
             tick: 100,
             drone_outputs: DroneSegmentOutputs::default(),
+            spatial_segment_mutations_applied: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(archived.tick, 100);
         assert!(archived.drone_outputs.flights.is_empty());
+        assert!(archived.spatial_segment_mutations_applied.is_empty());
     }
 }
