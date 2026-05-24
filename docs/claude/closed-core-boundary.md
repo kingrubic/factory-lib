@@ -152,21 +152,39 @@ BYTE-IDENTICAL, no version bumps).
 
 ### 2.3 Structural events
 
-The `StructuralEvent` log is **carrier-clean**:
+The `StructuralEvent` log is **carrier-clean** (Phase 7d / #107
+landed):
 
 ```rust
-// Target:
+// As-built (factory-core/src/world/orchestrator.rs):
 structural_log: Vec<StructuralEvent>          // port-lifecycle ONLY
-
-// Current (orchestrator.rs:453):
-structural_log: Vec<(StructuralEvent, DroneNetworkId)>   // dual-vocab — Step 5c-i-b residue
 ```
 
 Spatial joins `port → network_id` from its own per-station index
-before its cleanup runs. The per-commit ordering contract (clear
-demander `pending_requests` *then* drone-network cleanup) is
-preserved because the join happens in spatial, on spatial's data,
-in spatial's order.
+before its cleanup runs.
+[`factory_spatial::SpatialSim::consume_structural`](../../crates/factory-spatial/src/sim.rs)
+acquires the spatial guard for the entry's `port.segment`, runs
+the demander-side `pending_requests` clear AND reads
+`station_index.network_id(sid)` inside the same guard, drops the
+guard, then calls
+`cleanup_drone_network_for_removed_station(network_id,
+station_ref)`. The column-mirror's `on_removed` is a no-op, so the
+just-tombstoned slot's stale-but-correct value sits at
+`station_index[idx]` for the join.
+
+The **per-commit ordering contract** — `pending_requests` clear
+*then* drone-network cleanup — is preserved because the join
+happens in spatial, on spatial's data, in spatial's order. The
+**drain** lives at the tail of
+[`SpatialSim::commit_segment_batch_paired`](../../crates/factory-spatial/src/sim.rs),
+immediately after the add-mirror loop (where `station_index` is
+freshly seeded for this commit's adds), so the spatial-side join
+hits the just-added value AND no subsequent commit can reuse the
+slot via `free_list.pop_first()` before the consume runs. Pre-7d
+the consume ran tick-start (`pre_core_structural`) and the carrier
+shipped the eager-captured `network_id` via the transitional
+`NetworkIdResolver`; #107 retired both — the per-commit drain is
+the slot-reuse safety net.
 
 ### 2.4 Wake
 
@@ -389,10 +407,18 @@ The residual entanglement is now:
   wire op applied directly via a spatial mutation API; the channel
   and the field-pushing core helper both delete, and
   `mark_stations_dirty_batch` may revert to `pub(crate)` or be removed).
-- `PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
-  consumer fields.
-- `Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
-  (`orchestrator.rs:453`) is dual-vocab.
+- ~~`PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
+  consumer fields.~~ **Closed by #106** (Phase 7c — split into the
+  pure-core `PortObservable` + the consumer-side `PortSupplyJoined`
+  in `factory-spatial`).
+- ~~`Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
+  (`orchestrator.rs:453`) is dual-vocab.~~ **Closed by #107**
+  (Phase 7d — carrier-clean `Vec<StructuralEvent>`; `NetworkIdResolver`
+  retired; consume relocated per-commit to the tail of
+  `SpatialSim::commit_segment_batch_paired` so the spatial-side
+  `port → network_id` join hits the just-tombstoned slot's value
+  before any subsequent commit can reuse it — equivalent safety to
+  the pre-#107 eager capture).
 - `SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
   rather than `factory-spatial-protocol`.
 - `factory-client/src/station_cache.rs` reads drone counts via core
@@ -416,11 +442,12 @@ The cut is feasible by the litmus; the work below is the known cost:
 3. **Per-segment SoA column layout** of the spatial-side station
    index — concrete column placement, alignment, and the
    conservation-invariant move.
-4. **`StructuralEvent` carrier cleanup** — `structural_log` becomes
+4. ~~**`StructuralEvent` carrier cleanup** — `structural_log` becomes
    `Vec<StructuralEvent>` (port-only); spatial joins
    `port → network_id` from its index pre-cleanup. Per-commit
    ordering contract (`pending_requests` clear *then* drone-network
-   cleanup) preserved on the spatial side.
+   cleanup) preserved on the spatial side.~~ **Closed by #107**
+   (Phase 7d).
 
 Note: an earlier draft listed an "inter-consumer ordering key" item
 here. That was over-engineering — see §5: cross-consumer determinism

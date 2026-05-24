@@ -379,11 +379,65 @@ foundation" set is complete.**
   deleting them would either keep equivalent bookkeeping under a new
   name or change wake cardinality. Tracked as #111 (defer-eligible).
 
-The remaining IOU: carrier-clean `StructuralEvent` log (#107),
-SetStationDroneCount wire-op relocation (#108), client replication
-path (#109). When the whole phase lands the diagram above moves to
-its substrate↔consumer form and this doc's `pub` station_arrays note
-is retired.
+- **Phase 7d** (GH #107): `StructuralEvent` carrier cleanup.
+  `Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
+  → `Vec<StructuralEvent>` (carrier-clean); `CommitResult.structural_removals`
+  shrinks symmetrically. The transitional `NetworkIdResolver` type
+  alias + the three spatial-aware commit entries (`SegmentMutation::commit_with_resolver`,
+  `SegmentMutation::commit_default_with_resolver`,
+  `Universe::commit_segment_batch_with_network_id_resolver`)
+  introduced by #102 retire. The `*_with_resolver` shape replaced by
+  `commit_no_assert` / `commit_default_no_assert` + a new
+  `Universe::commit_segment_batch_paired_internal` paired-only entry
+  (the `_with_network_id_resolver` rename): same assertion-bypass
+  contract, no resolver parameter. The 7 inline `#[cfg(test)]` sites
+  in `crates/factory-core/src/world/mutation.rs` migrate
+  `commit_default_with_resolver(&|_, _| None)` →
+  `commit_default_no_assert()`. The bare-commit station-op assertion
+  **stays in place** with the remove-side reason transmuted (from
+  "resolver" to "spatial-side `station_index.network_id` lookup in
+  `consume_structural`"); the add-side / SetStationDroneCount reasons
+  unchanged.
+
+  The slot-reuse hazard (between-tick commits can reuse a freed slot
+  via `SegmentStationArrays::add::free_list.pop_first()`; the spatial
+  column-mirror does NOT track per-slot generations, so a stale
+  `station_index.network_id(sid)` read after slot reuse returns the
+  NEW station's value) is mitigated by **relocating the consume from
+  per-tick (`pre_core_structural`) to per-commit (the tail of
+  `SpatialSim::commit_segment_batch_paired`, immediately after the
+  add-mirror loop)**. The spatial-side join hits the just-tombstoned
+  slot's stale-but-correct value before any subsequent commit can
+  reuse the slot — equivalent safety to the pre-#107
+  `NetworkIdResolver` eager capture. `pre_core_structural`'s drain
+  loop becomes a `debug_assert!(core.structural_log_is_empty())` —
+  bare commits cannot push (assertion-gated), every paired commit
+  drains at its tail, so the log is always empty at tick start.
+
+  Lock order: `consume_structural` acquires the spatial guard for
+  `port.segment`, does `pending_requests.retain` + reads
+  `station_index.network_id(sid)` inside the same guard, drops, then
+  calls `cleanup_drone_network_for_removed_station(&mut self, ...)`.
+  No nested locks; segment-then-spatial order preserved.
+
+  **No version bumps** (`Universe.structural_log` and
+  `CommitResult.structural_removals` are both in-memory only — no
+  rkyv derive on either type). `apply_at_tick = current_tick +
+  drone_apply_delay` is identical between per-tick and per-commit
+  drains because `core.current_tick()` is constant across the
+  between-tick mutation-ingress window (the trailing `advance_tick`
+  addon hook ran at tick T's end; no between-tick code mutates
+  `current_tick`). **wake_traj BYTE-IDENTICAL** (consume_structural
+  fires no wakes — `pending_requests.retain` is wakeless,
+  `cleanup_for_removed_station` produces `DemandExpired` entries
+  without `wake()` calls); **state_traj BYTE-IDENTICAL** (identical
+  `DemandExpired.apply_at_tick` and FIFO order at tick T+1
+  `decide()` merge).
+
+The remaining IOU: SetStationDroneCount wire-op relocation (#108),
+client replication path (#109). When the whole phase lands the
+diagram above moves to its substrate↔consumer form and this doc's
+`pub` station_arrays note is retired.
 
 Wake_traj byte-identity rests on `wake_trace::current_tick` being
 set once per production tick (`sim.rs`'s `pre_core_structural` hook)

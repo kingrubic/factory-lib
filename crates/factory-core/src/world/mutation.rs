@@ -1609,18 +1609,29 @@ pub struct CommitResult {
     /// regression.
     pub pending_drone_count_ops: Vec<(usize, StationId, TransportMode, DroneCountChange)>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
-    /// tombstoned by this mutation, each paired with the station's
-    /// pre-tombstone drone-network id. The caller
-    /// (`Universe::apply_commit_side_effects` →
-    /// `Universe::consume_structural`) performs, per entry and in this
-    /// order, the demander-side `pending_requests` clear then the
+    /// tombstoned by this mutation. The caller — post-7d this is
+    /// `SpatialSim::commit_segment_batch_paired`'s tail drain via
+    /// `Universe::drain_structural_log` — performs, per entry and in
+    /// this order, the demander-side `pending_requests` clear then the
     /// universe-level `cleanup_drone_network_for_removed_station`
     /// (purging pending demands / dispatches / supplier-cache rows /
-    /// in-flight drones referencing the tombstoned station). See
-    /// `crates/factory-core/src/drone/network.rs` for the cleanup
-    /// contract; entries are recorded *before* the segment-side
-    /// tombstone so the port identity / network_id are still valid.
-    pub structural_removals: Vec<(StructuralEvent, DroneNetworkId)>,
+    /// in-flight drones referencing the tombstoned station). The
+    /// `network_id` is joined spatial-side at consume time from
+    /// `SegmentStationSpatialIndex::network_id` (`on_removed` is a no-op
+    /// so the column-mirror leaves the stale-but-correct value at the
+    /// just-tombstoned slot). See `crates/factory-spatial/src/network.rs`'s
+    /// `cleanup_for_removed_station` for the cleanup contract.
+    ///
+    /// Phase 7d (#107) — carrier-clean: was `Vec<(StructuralEvent,
+    /// DroneNetworkId)>` (the dual-vocab carrier paired with the
+    /// transitional `NetworkIdResolver` that eagerly captured
+    /// `network_id` at apply time). The slot-reuse hazard between
+    /// between-tick commits made the eager-capture safety-net necessary
+    /// while the consume lived at tick-start; post-#107 the consume
+    /// moved per-commit (to the tail of `commit_segment_batch_paired`)
+    /// so the spatial-side lookup happens before any subsequent commit
+    /// can reuse the slot — equivalent to the eager-capture safety.
+    pub structural_removals: Vec<StructuralEvent>,
     /// Fluid nodes removed during this mutation. Each entry pairs the removed
     /// node id with the full `FluidNodeRemovalResult` describing network
     /// splits, resulting-network ids, and affected factories.
@@ -2708,6 +2719,13 @@ impl<'a> SegmentMutation<'a> {
         // drain (`SpatialSim::commit_segment_batch_paired`'s Channel-A
         // pass) is the only place that can apply the mutation. A bare
         // commit would silently drop the reservoir write.
+        // Phase 7d (#107): the remove-side reason transmuted —
+        // `NetworkIdResolver` retired, but
+        // `SpatialSim::consume_structural` (driven from
+        // `commit_segment_batch_paired`'s tail drain) still needs the
+        // spatial-side `station_index.network_id(sid)` lookup, which
+        // requires station_index entries to have been seeded. The
+        // restriction stays in place; only the reason text updates.
         // Station-bearing commits go through
         // `factory_spatial::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
@@ -2718,12 +2736,12 @@ impl<'a> SegmentMutation<'a> {
             "bare SegmentMutation::commit / commit_default / Universe::commit_segment_batch \
              called with station adds, removals, or SetStationDroneCount ops — use \
              SpatialSim::commit_segment_batch_paired so the spatial-side station_index can \
-             mirror coordinates/network_id/reservoir. The remove-side reason (network_id \
-             resolver) is transitional until #107; the add-side reason (column-mirror seeding) \
-             is permanent; the SetStationDroneCount reason (spatial-side apply) is transitional \
-             until #108."
+             mirror coordinates/network_id/reservoir. The remove-side reason (spatial-side \
+             network_id lookup in SpatialSim::consume_structural) is permanent; the add-side \
+             reason (column-mirror seeding) is permanent; the SetStationDroneCount reason \
+             (spatial-side apply) is transitional until #108."
         );
-        let (result, failures) = batch.commit_inner(segment, registry, None);
+        let (result, failures) = batch.commit_inner(segment, registry);
         if failures.is_empty() {
             Ok(result)
         } else {
@@ -2734,24 +2752,33 @@ impl<'a> SegmentMutation<'a> {
         }
     }
 
-    /// Spatial-aware commit — applies the batch driving `apply_removal`'s
-    /// station arm with `resolver` so a removed station's relocated
-    /// `network_id` can be sourced from the spatial-owned
-    /// `SegmentStationSpatialIndex`. Used by
-    /// [`crate::world::Universe::commit_segment_batch_with_network_id_resolver`]
-    /// (hence `factory_spatial::SpatialSim::commit_segment_batch_paired`).
+    /// Bypasses the bare-commit station-op assertion that
+    /// [`Self::commit`] enforces. Used by
+    /// [`crate::world::Universe::commit_segment_batch_paired_internal`]
+    /// (hence `factory_spatial::SpatialSim::commit_segment_batch_paired` —
+    /// the canonical caller) and by `factory-core` inline tests that
+    /// cannot construct a `SpatialSim`.
     ///
-    /// Transitional — see [`NetworkIdResolver`]; removed by #107. `pub`
-    /// so spatial-less test crates (e.g. `factory-core` integration
-    /// tests with no `SpatialSim`) can commit station-bearing batches.
+    /// **The bare-commit assertion's reasons are STILL IN PLACE
+    /// post-#107**, just transmuted — not dissolved by the
+    /// `NetworkIdResolver` retirement: (1) column-mirror seeding for
+    /// station adds (permanent — `SegmentStationSpatialIndex::add`
+    /// needs the spec data); (2) `station_index.network_id(sid)`
+    /// lookup at `SpatialSim::consume_structural` time for station
+    /// removes (permanent — supersedes the pre-#107 "resolver"
+    /// reason); (3) reservoir / drone-count apply for
+    /// `SetStationDroneCount` ops (transitional until #108). This
+    /// bypass does NOT seed or update spatial-side state — it relies
+    /// on callers to either be `SpatialSim::commit_segment_batch_paired`
+    /// (the canonical seeder) or be a spatial-less test (no spatial
+    /// consumer to satisfy). **Not for production embedder use.**
     #[allow(clippy::result_large_err)]
-    pub fn commit_with_resolver(
+    pub fn commit_no_assert(
         self,
         registry: &SlotLimitConfigRegistry,
-        resolver: &NetworkIdResolver<'_>,
     ) -> Result<CommitResult, CommitFailures> {
         let SegmentMutation { segment, batch } = self;
-        let (result, failures) = batch.commit_inner(segment, registry, Some(resolver));
+        let (result, failures) = batch.commit_inner(segment, registry);
         if failures.is_empty() {
             Ok(result)
         } else {
@@ -2762,18 +2789,14 @@ impl<'a> SegmentMutation<'a> {
         }
     }
 
-    /// `commit_default` counterpart of [`Self::commit_with_resolver`] —
-    /// an unlimited slot-limit registry + the `network_id` resolver.
-    /// Spatial-less tests that queue station ops but cannot construct a
-    /// `factory_spatial::SpatialSim` use this. Transitional — removed
-    /// by #107.
+    /// `commit_default` counterpart of [`Self::commit_no_assert`] — an
+    /// unlimited slot-limit registry + the bare-commit assertion
+    /// bypass. Used by `factory-core` inline tests that queue station
+    /// ops but cannot construct a `factory_spatial::SpatialSim`.
     #[allow(clippy::result_large_err)]
-    pub fn commit_default_with_resolver(
-        self,
-        resolver: &NetworkIdResolver<'_>,
-    ) -> Result<CommitResult, CommitFailures> {
+    pub fn commit_default_no_assert(self) -> Result<CommitResult, CommitFailures> {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
-        self.commit_with_resolver(&registry, resolver)
+        self.commit_no_assert(&registry)
     }
 }
 
@@ -2868,49 +2891,22 @@ impl SegmentMutationBatch {
     }
 }
 
-/// Transitional `network_id` resolver — **removed by #107.**
-///
-/// Phase 7a-i (closed-core boundary) relocated per-station `network_ids`
-/// out of `SegmentStationArrays`, so `apply_removal` can no longer read
-/// a removed station's `DroneNetworkId` directly while building the
-/// dual-vocab `(StructuralEvent::PortRemoved, DroneNetworkId)` carrier
-/// tuple. The spatial-aware commit path
-/// ([`crate::world::Universe::commit_segment_batch_with_network_id_resolver`],
-/// hence `factory_spatial::SpatialSim::commit_segment_batch_paired`)
-/// supplies this resolver, which sources the id from the spatial-owned
-/// `SegmentStationSpatialIndex`. It receives both the removal's
-/// [`BuilderStationRef`] and the core-resolved [`StationId`] so it can
-/// route `Pending` (resolve via the same batch's seed data) vs
-/// `Existing` (a pre-commit snapshot) without re-walking the batch.
-///
-/// #107 makes `Universe.structural_log: Vec<StructuralEvent>`
-/// (carrier-clean — no `DroneNetworkId` tuple element); the resolver
-/// then becomes unused and MUST be deleted in the same commit as that
-/// field change. **Any new caller — or any new tunnel of the resolver
-/// through additional APIs — is a regression; code review must flag it.**
-///
-/// The `'a` lifetime lets the resolver closure borrow caller-local
-/// lookup tables (the paired API's pre-extracted seed maps) — a bare
-/// `dyn Fn` alias would default the trait-object bound to `'static`.
-pub type NetworkIdResolver<'a> =
-    dyn Fn(BuilderStationRef, StationId) -> Option<DroneNetworkId> + 'a;
-
 impl SegmentMutationBatch {
-    /// Internal: shared commit pipeline used by
-    /// [`SegmentMutation::commit`] and (Phase 5)
-    /// `Universe::commit_segment_batch`. Consumes `self` (taking
+    /// Internal: shared commit pipeline used by [`SegmentMutation::commit`]
+    /// (the bare path) and [`SegmentMutation::commit_no_assert`] (the
+    /// paired / spatial-less-test path). Consumes `self` (taking
     /// ownership of the queue), applies ops to `segment`, and returns the
     /// `CommitResult` plus per-op failures (empty on full success).
     ///
-    /// `resolver` (Phase 7a-i, transitional — see [`NetworkIdResolver`])
-    /// is threaded to `apply_removal`'s station arm; `None` on the bare
-    /// (spatial-less) commit path, which the bare-`commit` `debug_assert`
-    /// already restricts to station-free batches.
+    /// Phase 7d (#107) — the transitional `resolver: Option<&NetworkIdResolver>`
+    /// parameter dissolved with the carrier-clean `structural_log`.
+    /// The `apply_removal` station arm now emits a bare
+    /// `StructuralEvent::PortRemoved(CorePort)`; the spatial-side
+    /// consumer joins `port → network_id` at consume time.
     pub(crate) fn commit_inner(
         self,
         segment: &mut Segment,
         registry: &SlotLimitConfigRegistry,
-        resolver: Option<&NetworkIdResolver<'_>>,
     ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
         let mut result = CommitResult::default();
         // Size every `added_*` slot vec to its pending counter up front so
@@ -3517,7 +3513,7 @@ impl SegmentMutationBatch {
                 ));
                 continue;
             }
-            apply_removal(segment, removal_op, &mut result, resolver);
+            apply_removal(segment, removal_op, &mut result);
         }
         for (op_index, source_ref) in ops.fluid_source_detaches {
             if let Err(e) = apply_passive_fluid_source_detach(segment, source_ref, &mut result) {
@@ -4717,7 +4713,7 @@ pub struct CommitFailures {
     /// list, **returned in sequence order** (ascending `op_index` = the
     /// order operations were pushed to the batch). The sort applies
     /// uniformly across all commit paths:
-    /// - bare `commit` / `commit_segment_batch[_with_network_id_resolver]`
+    /// - bare `commit` / `Universe::commit_segment_batch{,_paired_internal}`
     ///   sort inside `commit_inner` immediately before return (Phase 7b
     ///   Commit A);
     /// - `SpatialSim::commit_segment_batch_paired` extends with
@@ -6863,15 +6859,13 @@ fn apply_belt_modification(
 
 /// Applies a removal operation. Infallible (skips invalid IDs).
 ///
-/// `resolver` (Phase 7a-i, transitional — see [`NetworkIdResolver`]) is
-/// consulted only by the `RemovalOp::Station` arm, to source a removed
-/// station's relocated `network_id` for the structural-removal carrier.
-fn apply_removal(
-    segment: &mut Segment,
-    removal_op: RemovalOp,
-    result: &mut CommitResult,
-    resolver: Option<&NetworkIdResolver<'_>>,
-) {
+/// Phase 7d (#107): the transitional `resolver` parameter retired with
+/// the `NetworkIdResolver` type — the `RemovalOp::Station` arm now emits
+/// a carrier-clean `StructuralEvent::PortRemoved(CorePort)` without the
+/// `(event, network_id)` tuple. The spatial-side consumer
+/// (`SpatialSim::consume_structural`) joins `port → network_id` from
+/// its own `SegmentStationSpatialIndex` at consume time.
+fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
     match removal_op {
         RemovalOp::Factory(factory_ref, cascade) => {
             let Some(id) = factory_ref.resolve(&result.added_factories) else {
@@ -7386,48 +7380,32 @@ fn apply_removal(
                 segment.power_buffers.remove_consumer(power_consumer_id);
             }
 
-            // Capture the station's drone-network membership before the
-            // tombstone so `Universe::consume_structural` can dispatch
-            // the demander-side `pending_requests` clear + the
-            // network-side cleanup (purge pending demands / dispatches /
-            // supplier-cache rows / in-flight drones referencing this
-            // station). After `remove_station` runs the slot is dead and
-            // `network_id` is no longer reachable. See
-            // `crates/factory-core/src/drone/network.rs`'s
-            // `cleanup_for_removed_station` for the contract.
-            // Phase 7a-i (closed-core boundary): `network_id` no longer
-            // lives on the core station SoA. The spatial-aware commit
-            // path supplies a `resolver` sourcing it from the spatial
-            // `SegmentStationSpatialIndex`; the bare path passes `None`
-            // (its `debug_assert` already forbids station removals, so
-            // `None` is unreachable there) and `DroneNetworkId::NONE` is
-            // the inert placeholder.
-            let drone_network_id = resolver
-                .and_then(|f| f(station_ref, id))
-                .unwrap_or(DroneNetworkId::NONE);
+            // Emit a carrier-clean `StructuralEvent::PortRemoved` for
+            // the removed station's port identity.
+            // `SpatialSim::consume_structural` — driven from the tail
+            // of `SpatialSim::commit_segment_batch_paired` (Phase 7d) —
+            // joins `port → network_id` from its own
+            // `SegmentStationSpatialIndex` (the column-mirror's
+            // `on_removed` is a no-op so the stale-but-correct value
+            // sits at `station_index[idx]`), then performs the
+            // demander `pending_requests` clear *then* the
+            // drone-network cleanup, preserving the expiry-suppression
+            // invariant. The per-commit drain (immediately after the
+            // add-mirror in `commit_segment_batch_paired`) means the
+            // lookup happens before any subsequent commit can reuse
+            // the slot — equivalent to today's pre-#107 eager-capture
+            // safety. `slot` is 0: the cleanup keys on station +
+            // network only.
             let segment_id = segment.id();
-
-            // Emit a generic `StructuralEvent::PortRemoved` carrying the
-            // removed station's port identity, paired with the
-            // pre-tombstone `network_id`. `Universe::consume_structural`
-            // — driven at the same synchronous point in
-            // `apply_commit_side_effects` the inline cleanup loop used
-            // to run — performs, per entry, the demander
-            // `pending_requests` clear *then* the drone-network cleanup,
-            // the exact order this site used to run inline (clear here,
-            // cleanup in `apply_commit_side_effects`), preserving the
-            // expiry-suppression invariant. `slot` is 0: the cleanup
-            // keys on station + network only.
-            result.structural_removals.push((
-                StructuralEvent::PortRemoved(CorePort {
+            result
+                .structural_removals
+                .push(StructuralEvent::PortRemoved(CorePort {
                     segment: segment_id,
                     port: PortId {
                         station: id,
                         slot: StationSlotId(0),
                     },
-                }),
-                drone_network_id,
-            ));
+                }));
 
             // Tombstone the station slot. `SegmentStationArrays::remove_station`
             // drops the per-station `StationSlots` heap and resets the cold
@@ -9237,7 +9215,7 @@ mod tests {
                 local_drones: DroneModeConfig::new(1),
                 global_drones: DroneModeConfig::default(),
             });
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap();
+            mutation.commit_default_no_assert().unwrap();
             pending
         };
         let station_id = StationId::new(0);
@@ -9257,7 +9235,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_station(station_id);
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap()
+            mutation.commit_default_no_assert().unwrap()
         };
 
         // Slot is tombstoned.
@@ -9309,7 +9287,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap();
+            mutation.commit_default_no_assert().unwrap();
             station
         };
         let _ = station_pending;
@@ -9321,7 +9299,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_station(station_id);
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap()
+            mutation.commit_default_no_assert().unwrap()
         };
 
         assert!(!segment.port_state().station_arrays().is_valid(station_id));
@@ -9359,7 +9337,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap();
+            mutation.commit_default_no_assert().unwrap();
             station
         };
         let station_id = StationId::new(0);
@@ -9370,7 +9348,7 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.remove_station_only(station_id);
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap()
+            mutation.commit_default_no_assert().unwrap()
         };
 
         assert!(!segment.port_state().station_arrays().is_valid(station_id));
@@ -10073,7 +10051,7 @@ mod tests {
                 belt_length: 1000,
                 belt_speed: 100,
             });
-            mutation.commit_default_with_resolver(&|_, _| None).unwrap();
+            mutation.commit_default_no_assert().unwrap();
         }
         // The slot is the *source* of the only edge; pull its output buffer id.
         let buf_id = segment

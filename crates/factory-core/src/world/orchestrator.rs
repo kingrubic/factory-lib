@@ -24,7 +24,7 @@ use crate::utils::soa_lifecycle::TombstonedArrays;
 use factory_spatial_types::{WorldCoords, WorldGeometry};
 use factory_types::{
     ActivePowerBufferId, BeltRef, CompactEnergy, ConnectionBufferRef, CyclicGeneratorId,
-    DroneNetworkId, EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
+    EnergyBufferId, FactoryId, FactoryRef, FluidEntityId, FluidNodeRef, ItemType,
     PassiveConsumerId, PassiveGeneratorId, PowerConsumerRef, PowerNetworkId, PowerNetworkRef,
     PowerNodeId, PowerNodeRef, PowerRole, PoweredEntityId, ResearchTypeId, RouterRef, SegmentId,
     SlotLimitConfigId, StationRef, StorageRef, Ticks, WorldId,
@@ -439,22 +439,22 @@ pub struct Universe {
     /// segment→thread affinity across ticks.
     pub(super) pool: Arc<dyn SimulationPool>,
 
-    /// Generic structural-event log (factory-spatial Step 5c-i-b, the
-    /// deferred `StructuralEventLog` seam). Each `commit_segment_batch`
+    /// Carrier-clean structural-event log (factory-spatial Step 5c-i-b
+    /// seam, Phase 7d carrier cleanup). Each `commit_segment_batch`
     /// hand-off (the single `apply_commit_side_effects` site) appends
-    /// the commit's `CommitResult.structural_removals` here instead of
-    /// consuming them inline; the driver ([`Universe::run`] in 5c-i,
-    /// the external `SpatialSim` in 5c-ii) drains + consumes the log
-    /// once per tick at tick-start, before `collect_pending_from_segments`.
-    /// Byte-identical to per-commit consume: every commit is a
-    /// between-tick mutation-ingress (no `commit_segment_batch`
-    /// reachable from the closed tick — verified), nothing in the
-    /// window observes a prior entry's consume side-effects, the
-    /// cleanup stamps are tick-invariant, and the FIFO order matches
-    /// the per-commit order (`step5c-design` §3.4 P0–P3). Generic
-    /// two-lane seam vocab only (`StructuralEvent`/`DroneNetworkId`) —
-    /// no spatial type, no moving state — so it STAYS `factory-core`.
-    structural_log: Vec<(StructuralEvent, DroneNetworkId)>,
+    /// the commit's `CommitResult.structural_removals` here; the
+    /// external `SpatialSim::commit_segment_batch_paired` drains +
+    /// consumes the log **per-commit, at its tail** (after the
+    /// add-mirror loop), so the spatial-side
+    /// `station_index.network_id(sid)` lookup at consume time happens
+    /// before any subsequent commit can reuse the slot — equivalent to
+    /// the pre-#107 `NetworkIdResolver` eager-capture safety. Pre-7d
+    /// the log was `Vec<(StructuralEvent, DroneNetworkId)>` carrying
+    /// the eager-captured `network_id` and was drained per-tick in
+    /// `pre_core_structural`; #107 moved the join consumer-side and
+    /// the drain per-commit. Generic substrate seam vocab only — no
+    /// spatial type, no moving state — STAYS `factory-core`.
+    structural_log: Vec<StructuralEvent>,
 }
 
 impl Universe {
@@ -1463,16 +1463,17 @@ impl Universe {
     // / `advance_tick` STAY core as the `pub` phase seams the
     // driver calls. No `core -> spatial` Cargo edge.
 
-    /// Drains the generic structural-event log (factory-spatial Step
-    /// 5c-i-b). `pub` STAY-core seam: the 5c-ii external `SpatialSim`
-    /// driver drains here once per tick at tick-start and consumes the
-    /// entries on its own (now spatial-owned) `segment_spatial` /
-    /// `drone_networks` (the `consume_structural` /
-    /// `consume_structural_log` consumer relocated to
-    /// `factory_spatial::SpatialSim` in 5c-ii — the producer + this
-    /// drain STAY core, generic two-lane vocab only). STAY-core vocab
-    /// only (`StructuralEvent` / `DroneNetworkId`).
-    pub fn drain_structural_log(&mut self) -> Vec<(StructuralEvent, DroneNetworkId)> {
+    /// Drains the carrier-clean structural-event log (factory-spatial
+    /// Step 5c-i-b seam, Phase 7d carrier cleanup). `pub` STAY-core
+    /// seam: the external `SpatialSim::commit_segment_batch_paired`
+    /// drains here **per-commit, at its tail** (after the add-mirror
+    /// loop) and consumes the entries on its own (spatial-owned)
+    /// `segment_spatial` / `drone_networks` (the `consume_structural`
+    /// consumer lives in `factory_spatial::SpatialSim`; the producer
+    /// and this drain STAY core, substrate vocab only — Phase 7d
+    /// retired the dual-vocab `(StructuralEvent, DroneNetworkId)`
+    /// tuple). Substrate vocab only (`StructuralEvent`).
+    pub fn drain_structural_log(&mut self) -> Vec<StructuralEvent> {
         std::mem::take(&mut self.structural_log)
     }
 
@@ -1812,7 +1813,7 @@ impl Universe {
     /// `SegmentStationSpatialIndex` via
     /// `factory_spatial::SpatialSim::commit_segment_batch_paired` (the
     /// canonical entry, which drives
-    /// [`Self::commit_segment_batch_with_network_id_resolver`]).
+    /// [`Self::commit_segment_batch_paired_internal`]).
     ///
     /// [`SegmentMutationBatch`]: super::mutation::SegmentMutationBatch
     #[allow(clippy::result_large_err)]
@@ -1826,30 +1827,29 @@ impl Universe {
         })
     }
 
-    /// **Transitional — removed by #107** (see
-    /// [`NetworkIdResolver`](super::mutation::NetworkIdResolver)).
+    /// Spatial-paired commit entry — sibling of [`Self::commit_segment_batch`]
+    /// that **bypasses the bare-commit station-op assertion**. Used by
+    /// `factory_spatial::SpatialSim::commit_segment_batch_paired` (the
+    /// canonical caller); production embedders MUST route there so the
+    /// spatial-side `SegmentStationSpatialIndex` mirrors station
+    /// lifecycle.
     ///
-    /// Spatial-aware sibling of [`Self::commit_segment_batch`]: drives
-    /// the commit with `resolver` so `apply_removal` can source a
-    /// removed station's relocated `network_id` from the spatial-owned
-    /// `SegmentStationSpatialIndex`. Used by
-    /// `factory_spatial::SpatialSim::commit_segment_batch_paired` — the
-    /// canonical commit entry for spatial-using callers.
-    ///
-    /// **Any new caller is a regression** — #107 deletes the resolver
-    /// when `structural_log` becomes carrier-clean.
+    /// Phase 7d (#107) replaced the transitional
+    /// `commit_segment_batch_with_network_id_resolver` with this entry
+    /// when `structural_log` became carrier-clean
+    /// (`Vec<StructuralEvent>`) — the `NetworkIdResolver` retired and
+    /// the join moved spatial-side, drained per-commit at the tail of
+    /// `SpatialSim::commit_segment_batch_paired`.
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
     #[allow(clippy::result_large_err)]
-    pub fn commit_segment_batch_with_network_id_resolver(
+    pub fn commit_segment_batch_paired_internal(
         &mut self,
         segment: SegmentId,
         batch: super::mutation::SegmentMutationBatch,
-        resolver: &super::mutation::NetworkIdResolver<'_>,
     ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
         self.commit_segment_locked(segment, |seg, registry| {
-            super::mutation::SegmentMutation::from_batch(seg, batch)
-                .commit_with_resolver(registry, resolver)
+            super::mutation::SegmentMutation::from_batch(seg, batch).commit_no_assert(registry)
         })
     }
 
@@ -2031,27 +2031,22 @@ impl Universe {
 
         // Drone-network cleanup for stations the segment-mutation
         // tombstoned, driven by the generic `StructuralEvent` seam.
-        // factory-spatial Step 5c-i-b: instead of consuming inline
-        // here, the single `apply_commit_side_effects` hand-off
-        // **appends** the commit's `structural_removals` to the
-        // Universe-resident `structural_log`; the driver
-        // ([`Universe::run`] in 5c-i, the external `SpatialSim` in
-        // 5c-ii) drains + consumes it once per tick at tick-start,
-        // before `collect_pending_from_segments`. Byte-identical to
-        // the former per-commit consume: every `commit_segment_batch`
-        // is a between-tick mutation-ingress (no `commit_segment_batch`
-        // reachable from the closed tick — verified), nothing in the
-        // ingress window observes a prior entry's consume side-effects,
-        // `cleanup_for_removed_station` stamps are tick-invariant
-        // (`current_tick` constant until tick-end `advance_tick`), and
-        // the FIFO `Vec` extend preserves the exact per-commit order —
-        // so the demander `pending_requests` clear *then* network-side
-        // cleanup *then* (later) `DemandExpired` apply ordering is
-        // unchanged (`step5c-design` §3.4 P0–P3). The MANY
-        // `commit_segment_batch` callers (incl. the Err `partial_result`
-        // path) funnel through this single site transparently. See
-        // [`Universe::consume_structural`] / [`Universe::consume_structural_log`]
-        // and `crates/factory-core/src/drone/network.rs`'s
+        // Phase 7d (#107): the carrier-clean `structural_log` is
+        // appended here and drained per-commit by
+        // `factory_spatial::SpatialSim::commit_segment_batch_paired`
+        // at its tail (after the add-mirror loop), where the
+        // spatial-side `station_index` is freshly mirrored so the
+        // `port → network_id` join hits the just-added value. Pre-7d
+        // the consume ran tick-start (`pre_core_structural`) and the
+        // log carried `(StructuralEvent, DroneNetworkId)` with the
+        // `network_id` eagerly captured by `NetworkIdResolver`; the
+        // slot-reuse hazard between between-tick commits made eager
+        // capture necessary while the consume lived at tick-start.
+        // Post-#107 the per-commit drain happens before any
+        // subsequent commit can reuse the slot — equivalent safety,
+        // carrier-clean substrate vocabulary. See
+        // `factory_spatial::SpatialSim::consume_structural` and
+        // `crates/factory-spatial/src/network.rs`'s
         // `cleanup_for_removed_station` for the contract.
         self.structural_log
             .extend(commit_result.structural_removals.iter().copied());
