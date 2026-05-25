@@ -11,6 +11,7 @@
 //! satisfaction this simplifies to `vpc / tpc` mB per tick (integer division).
 //! Test parameters must yield non-zero fill rates: `vpc >= tpc`.
 
+use super::super::common::tick_core;
 use factory_core::fluid::FluidNetworkError;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::{Recipe, RecipeChangeError};
@@ -18,7 +19,6 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::validation::{ValidationError, validate_compilation_eligibility};
 use factory_core::world::{MutationError, RecipeChangeInfo, Universe};
-use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, FactoryRef, FluidBatch, FluidType, ItemBatch, ItemType, SegmentId};
 
 const ITEM_A: ItemType = 1;
@@ -35,7 +35,6 @@ const STEAM: FluidType = 2;
 #[test]
 fn fluid_consumer_consumes_each_cycle_start() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -67,7 +66,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -82,7 +81,7 @@ fn fluid_consumer_consumes_each_cycle_start() {
         .unwrap();
 
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items = {
@@ -111,7 +110,6 @@ fn fluid_consumer_consumes_each_cycle_start() {
 #[test]
 fn fluid_only_factory_reports_transitions() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -124,7 +122,7 @@ fn fluid_only_factory_reports_transitions() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -140,7 +138,7 @@ fn fluid_only_factory_reports_transitions() {
 
     // Run enough ticks for buffer to fill (10) and factory to start.
     for _ in 0..20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Check that the network reports consumption (factory is online).
@@ -153,7 +151,7 @@ fn fluid_only_factory_reports_transitions() {
 
     // Run long enough to produce output.
     for _ in 0..tpc + 20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -173,7 +171,6 @@ fn fluid_only_factory_reports_transitions() {
 #[test]
 fn producer_overflow_returns_to_buffer() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -202,7 +199,7 @@ fn producer_overflow_returns_to_buffer() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Pool already at capacity.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -215,7 +212,7 @@ fn producer_overflow_returns_to_buffer() {
         .unwrap();
 
     for _ in 0..tpc + 20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let (level, capacity) = universe.fluid_pool_level(fluid_net).unwrap();
@@ -241,7 +238,6 @@ fn producer_overflow_returns_to_buffer() {
 #[test]
 fn detached_fluid_output_does_not_lose_production() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -270,7 +266,7 @@ fn detached_fluid_output_does_not_lose_production() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 10_000).unwrap();
@@ -281,7 +277,7 @@ fn detached_fluid_output_does_not_lose_production() {
         .unwrap();
 
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Detach the buffer before removing the network (proper cleanup order).
@@ -290,7 +286,7 @@ fn detached_fluid_output_does_not_lose_production() {
 
     // Run without fluid network — factory should still produce items.
     for _ in 0..tpc + 20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -310,7 +306,6 @@ fn detached_fluid_output_does_not_lose_production() {
 #[test]
 fn remove_online_fluid_factory_decrements_rates() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -347,7 +342,7 @@ fn remove_online_fluid_factory_decrements_rates() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -367,7 +362,7 @@ fn remove_online_fluid_factory_decrements_rates() {
 
     // Run enough for buffers to fill and factories to go online.
     for _ in 0..20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let stats_before = universe.fluid_network_stats(fluid_net).unwrap();
@@ -387,7 +382,7 @@ fn remove_online_fluid_factory_decrements_rates() {
     .unwrap();
 
     // Run a tick to process the offline report.
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
 
     let stats_after = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
@@ -406,7 +401,6 @@ fn remove_online_fluid_factory_decrements_rates() {
 #[test]
 fn compiled_mode_rejects_fluid_factories() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -434,7 +428,7 @@ fn compiled_mode_rejects_fluid_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -473,7 +467,6 @@ fn compiled_mode_rejects_fluid_factories() {
 #[test]
 fn mid_sim_factory_add_no_backfill() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -498,11 +491,11 @@ fn mid_sim_factory_add_no_backfill() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let _segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let _segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for 500 ticks so fluid_delivered accumulates significantly.
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Now add a new segment with a fluid consumer factory.
@@ -519,9 +512,7 @@ fn mid_sim_factory_add_no_backfill() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let fluid_segment_id = spatial
-        .add_segment(&mut universe, world, fluid_segment)
-        .unwrap();
+    let fluid_segment_id = universe.add_segment(world, fluid_segment).unwrap();
 
     // Create fluid network on the same segment as the factory.
     let fluid_net = universe.add_fluid_network(fluid_segment_id).unwrap();
@@ -538,7 +529,7 @@ fn mid_sim_factory_add_no_backfill() {
 
     // Run just 1 tick. The consumer buffer should NOT be instantly filled
     // from historical fluid_delivered.
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
 
     let seg = universe.segment(fluid_segment_id).unwrap();
     let seg = seg.lock().unwrap();
@@ -574,7 +565,6 @@ const HEAVY_OIL_RESIDUE: FluidType = 3;
 #[test]
 fn processor_with_fluid_input_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -607,7 +597,7 @@ fn processor_with_fluid_input_gates_on_both() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -622,7 +612,7 @@ fn processor_with_fluid_input_gates_on_both() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -663,7 +653,6 @@ fn processor_with_fluid_input_gates_on_both() {
 #[test]
 fn refinery_chain_fluid_and_item_pipeline() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Power
     let power_node = {
@@ -707,7 +696,7 @@ fn refinery_chain_fluid_and_item_pipeline() {
         .connect_factory_to_storage(2, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water fluid network (passive source, abundant supply)
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -734,7 +723,7 @@ fn refinery_chain_fluid_and_item_pipeline() {
         .unwrap();
 
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // --- Item production: full chain produced plastic ---
@@ -783,7 +772,6 @@ fn refinery_chain_fluid_and_item_pipeline() {
 #[test]
 fn fluid_consumer_threshold_fires_on_fill() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -814,7 +802,7 @@ fn fluid_consumer_threshold_fires_on_fill() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -830,7 +818,7 @@ fn fluid_consumer_threshold_fires_on_fill() {
 
     // Run enough for multiple production cycles (10 fill + 10 produce each)
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should have completed multiple cycles despite needing fluid fill time.
@@ -848,7 +836,6 @@ fn fluid_consumer_threshold_fires_on_fill() {
 #[test]
 fn fluid_producer_threshold_fires_after_drain() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -881,7 +868,7 @@ fn fluid_producer_threshold_fires_after_drain() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Large tank so drain has room
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -894,7 +881,7 @@ fn fluid_producer_threshold_fires_after_drain() {
 
     // Run long enough for multiple cycles
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should have completed multiple cycles despite tight output buffer.
@@ -912,7 +899,6 @@ fn fluid_producer_threshold_fires_after_drain() {
 #[test]
 fn targeted_wake_produces_in_refinery_chain() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -953,7 +939,7 @@ fn targeted_wake_produces_in_refinery_chain() {
         .connect_factory_to_storage(2, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -979,7 +965,7 @@ fn targeted_wake_produces_in_refinery_chain() {
         .unwrap();
 
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -995,7 +981,6 @@ fn targeted_wake_produces_in_refinery_chain() {
 #[test]
 fn threshold_cleared_on_cycle_start() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1026,7 +1011,7 @@ fn threshold_cleared_on_cycle_start() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1044,7 +1029,7 @@ fn threshold_cleared_on_cycle_start() {
     // vpc=100 / tpc=60 -> fill ~1.67 mB/tick at 100%. Takes ~60 ticks to fill.
     // Then 60 ticks to complete cycle.
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // After 200 ticks, factory should be mid-cycle or have produced.
@@ -1071,14 +1056,8 @@ fn threshold_cleared_on_cycle_start() {
 
 /// Helper: creates a universe with power, a fluid consumer factory, and returns
 /// (universe, segment_id, fluid_network_id). The factory is at FactoryId(0,0).
-fn setup_fluid_consumer_world() -> (
-    Universe,
-    SpatialSim,
-    SegmentId,
-    factory_types::FluidNetworkRef,
-) {
+fn setup_fluid_consumer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1106,7 +1085,7 @@ fn setup_fluid_consumer_world() -> (
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1119,19 +1098,13 @@ fn setup_fluid_consumer_world() -> (
     universe
         .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
         .unwrap();
-    (universe, spatial, segment_id, fluid_net)
+    (universe, segment_id, fluid_net)
 }
 
 /// Helper: creates a universe with power, a fluid producer factory, and returns
 /// (universe, segment_id, fluid_network_id).
-fn setup_fluid_producer_world() -> (
-    Universe,
-    SpatialSim,
-    SegmentId,
-    factory_types::FluidNetworkRef,
-) {
+fn setup_fluid_producer_world() -> (Universe, SegmentId, factory_types::FluidNetworkRef) {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1159,7 +1132,7 @@ fn setup_fluid_producer_world() -> (
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -1168,7 +1141,7 @@ fn setup_fluid_producer_world() -> (
     universe
         .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
         .unwrap();
-    (universe, spatial, segment_id, fluid_net)
+    (universe, segment_id, fluid_net)
 }
 
 #[test]
@@ -1178,7 +1151,6 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // After ~60 ticks the buffer fills to 100+, factory starts, consumes 100,
     // then refills during the 60-tick cycle.
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1206,7 +1178,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1223,7 +1195,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
     // Run enough for factory to start a cycle and accumulate some fluid for next cycle
     // ~60 ticks to fill, cycle starts, consumes 100. Then ~30 more ticks fill ~50 mB.
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Read the current buffer level
@@ -1255,7 +1227,7 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
     // Run more ticks — buffer level should NOT increase (no network to fill from)
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -1270,12 +1242,12 @@ fn fluid_detach_consumer_retains_buffer_level() {
 
 #[test]
 fn fluid_attach_consumer_to_new_network_resumes_production() {
-    let (mut universe, mut spatial, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some items
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Detach from old network
@@ -1303,7 +1275,7 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
     };
 
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_after = {
@@ -1331,7 +1303,6 @@ fn fluid_attach_consumer_to_new_network_resumes_production() {
 #[test]
 fn fluid_attach_type_mismatch_returns_error() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1366,7 +1337,7 @@ fn fluid_attach_type_mismatch_returns_error() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Create a STEAM network and attach the STEAM producer to set its type
     let steam_net = universe.add_fluid_network(segment_id).unwrap();
@@ -1394,12 +1365,12 @@ fn fluid_attach_type_mismatch_returns_error() {
 
 #[test]
 fn fluid_detach_reports_offline_to_network() {
-    let (mut universe, mut spatial, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory is mid-cycle (online)
     for _ in 0..30 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Check network has consumption
@@ -1411,7 +1382,7 @@ fn fluid_detach_reports_offline_to_network() {
     universe.detach_fluid_input(factory_ref, 0).unwrap();
 
     // Run a tick to let the network update
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
 
     let stats_after = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(
@@ -1424,7 +1395,7 @@ fn fluid_detach_reports_offline_to_network() {
 
 #[test]
 fn fluid_double_detach_returns_error() {
-    let (mut universe, _spatial, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // First detach succeeds
@@ -1440,7 +1411,7 @@ fn fluid_double_detach_returns_error() {
 
 #[test]
 fn fluid_attach_while_attached_returns_error() {
-    let (mut universe, _spatial, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Try to attach when already attached
@@ -1453,7 +1424,7 @@ fn fluid_attach_while_attached_returns_error() {
 
 #[test]
 fn fluid_port_index_out_of_range_returns_error() {
-    let (mut universe, _spatial, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Factory has 1 fluid input (index 0). Index 1 should fail.
@@ -1472,12 +1443,12 @@ fn fluid_port_index_out_of_range_returns_error() {
 
 #[test]
 fn fluid_detach_producer_retains_level() {
-    let (mut universe, mut spatial, segment_id, fluid_net) = setup_fluid_producer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_producer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run until factory has produced some fluid
     for _ in 0..30 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Check buffer has fluid
@@ -1503,12 +1474,12 @@ fn fluid_detach_producer_retains_level() {
 
 #[test]
 fn fluid_detach_clears_consumer_threshold() {
-    let (mut universe, mut spatial, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run briefly — factory may set a threshold while waiting for fluid fill
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Detach
@@ -1526,7 +1497,7 @@ fn fluid_detach_clears_consumer_threshold() {
 
 #[test]
 fn fluid_network_not_found_returns_error() {
-    let (mut universe, _spatial, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Detach first
@@ -1544,12 +1515,12 @@ fn fluid_network_not_found_returns_error() {
 
 #[test]
 fn fluid_attach_prevents_backfill_on_new_network() {
-    let (mut universe, mut spatial, segment_id, _fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, _fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run for a long time to accumulate fluid_delivered counter
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Detach
@@ -1565,7 +1536,7 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 
     // Run the new network for some ticks to build up fluid_delivered
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Now attach — the delivery counter should be synced to current
@@ -1574,7 +1545,7 @@ fn fluid_attach_prevents_backfill_on_new_network() {
         .unwrap();
 
     // Run exactly 1 tick
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
 
     // Buffer should NOT have 100 ticks of delivery-counter backfill (100 * 10 = 1000).
     // It may have some fill from surplus distribution (pool has fluid and
@@ -1606,7 +1577,6 @@ fn fluid_attach_prevents_backfill_on_new_network() {
 #[test]
 fn factory_fluid_buffer_info_returns_correct_state() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1639,7 +1609,7 @@ fn factory_fluid_buffer_info_returns_correct_state() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1661,7 +1631,7 @@ fn factory_fluid_buffer_info_returns_correct_state() {
 
     // Run a few ticks to fill consumer buffers
     for _ in 0..20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
@@ -1694,14 +1664,13 @@ fn factory_fluid_buffer_info_returns_correct_state() {
 #[test]
 fn factory_fluid_buffer_info_returns_none_for_invalid() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
         .build_for_world(&universe, world);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // No factory at index 99
     let result =
@@ -1713,7 +1682,6 @@ fn factory_fluid_buffer_info_returns_none_for_invalid() {
 #[test]
 fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1737,7 +1705,7 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     let info = universe.factory_fluid_buffer_info(factory_ref).unwrap();
@@ -1756,7 +1724,6 @@ fn factory_fluid_buffer_info_empty_for_non_fluid_factory() {
 #[test]
 fn recipe_change_swaps_fluid_type() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1788,7 +1755,7 @@ fn recipe_change_swaps_fluid_type() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let water_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -1812,7 +1779,7 @@ fn recipe_change_swaps_fluid_type() {
 
     // Run enough to fill water buffer and produce some items.
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_before = {
@@ -1863,7 +1830,7 @@ fn recipe_change_swaps_fluid_type() {
 
     // Run and verify factory produces with steam.
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_after = {
@@ -1898,7 +1865,6 @@ fn recipe_change_swaps_fluid_type() {
 #[test]
 fn resize_fluid_buffers_below_active_recipe_returns_error() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1923,7 +1889,7 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let factory_id = FactoryId::new(0);
 
     // Set a recipe that includes a fluid consumer via set_factory_recipe_with_buffers.
@@ -1985,7 +1951,6 @@ fn resize_fluid_buffers_below_active_recipe_returns_error() {
 #[test]
 fn producer_and_consumer_share_fluid_network() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2026,7 +1991,7 @@ fn producer_and_consumer_share_fluid_network() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Shared fluid network — no passive source. All fluid comes from the producer factory.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2044,7 +2009,7 @@ fn producer_and_consumer_share_fluid_network() {
 
     // Run long enough for producer to deposit fluid and consumer to use it.
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Verify the shared network has both production and consumption.
@@ -2094,7 +2059,6 @@ fn producer_and_consumer_share_fluid_network() {
 #[test]
 fn long_simulation_no_fluid_drift() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2125,7 +2089,7 @@ fn long_simulation_no_fluid_drift() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe
@@ -2141,7 +2105,7 @@ fn long_simulation_no_fluid_drift() {
 
     // Run for 2k ticks (long enough to exercise cumulative accounting).
     for _ in 0..2_000 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Verify no panic or overflow occurred.
@@ -2178,11 +2142,10 @@ fn long_simulation_no_fluid_drift() {
 #[test]
 fn tank_capacity_reduction_clamps_pool_level() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let seg = {
         let segment = SegmentBuilder::new().build_for_world(&universe, world);
-        spatial.add_segment(&mut universe, world, segment)
+        universe.add_segment(world, segment)
     }
     .unwrap();
 
@@ -2225,91 +2188,88 @@ fn tank_capacity_reduction_clamps_pool_level() {
 #[test]
 fn parallel_execution_with_fluid() {
     // Run both sequential and parallel, compare final state.
-    let run_simulation = |universe: &mut Universe,
-                          spatial: &mut SpatialSim,
-                          world: factory_types::WorldId|
-     -> (u32, u32, u32, u32) {
-        let power_node = factory_types::PowerNodeRef::new(
-            world,
-            universe.world_mut(world).unwrap().add_power_node(),
-        );
-        let _gen = universe
-            .world_mut(world)
-            .unwrap()
-            .add_passive_generator(10_000);
-        universe
-            .world_mut(power_node.world)
-            .unwrap()
-            .attach_passive_generator(_gen, power_node)
-            .unwrap();
+    let run_simulation =
+        |universe: &mut Universe, world: factory_types::WorldId| -> (u32, u32, u32, u32) {
+            let power_node = factory_types::PowerNodeRef::new(
+                world,
+                universe.world_mut(world).unwrap().add_power_node(),
+            );
+            let _gen = universe
+                .world_mut(world)
+                .unwrap()
+                .add_passive_generator(10_000);
+            universe
+                .world_mut(power_node.world)
+                .unwrap()
+                .attach_passive_generator(_gen, power_node)
+                .unwrap();
 
-        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+            let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-        let tpc: u16 = 10;
-        let vpc: u16 = 100;
+            let tpc: u16 = 10;
+            let vpc: u16 = 100;
 
-        // Single segment with two consumer factories.
-        let segment = SegmentBuilder::new()
-            .factory(
-                FactoryBuilder::source(ITEM_A, 1, tpc)
-                    .with_power_consumer(power_node, 100)
-                    .with_fluid_input(WATER, vpc, 500),
-            )
-            .factory(
-                FactoryBuilder::source(ITEM_B, 1, tpc)
-                    .with_power_consumer(power_node, 100)
-                    .with_fluid_input(WATER, vpc, 500),
-            )
-            .storage(10_000, cfg)
-            .storage(10_000, cfg)
-            .connect_factory_to_storage(0, 0)
-            .connect_factory_to_storage(1, 1)
-            .build_for_world(universe, world);
-        let seg_id = spatial.add_segment(universe, world, segment).unwrap();
+            // Single segment with two consumer factories.
+            let segment = SegmentBuilder::new()
+                .factory(
+                    FactoryBuilder::source(ITEM_A, 1, tpc)
+                        .with_power_consumer(power_node, 100)
+                        .with_fluid_input(WATER, vpc, 500),
+                )
+                .factory(
+                    FactoryBuilder::source(ITEM_B, 1, tpc)
+                        .with_power_consumer(power_node, 100)
+                        .with_fluid_input(WATER, vpc, 500),
+                )
+                .storage(10_000, cfg)
+                .storage(10_000, cfg)
+                .connect_factory_to_storage(0, 0)
+                .connect_factory_to_storage(1, 1)
+                .build_for_world(universe, world);
+            let seg_id = universe.add_segment(world, segment).unwrap();
 
-        let fluid_net = universe.add_fluid_network(seg_id).unwrap();
-        universe
-            .add_passive_production_to_network(fluid_net, 500)
-            .unwrap();
-        universe.add_tank_capacity(fluid_net, 100_000).unwrap();
-        universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
+            let fluid_net = universe.add_fluid_network(seg_id).unwrap();
+            universe
+                .add_passive_production_to_network(fluid_net, 500)
+                .unwrap();
+            universe.add_tank_capacity(fluid_net, 100_000).unwrap();
+            universe.add_fluid_to_pool(fluid_net, 50_000).unwrap();
 
-        let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
-        universe
-            .attach_fluid_input_to_network(f1, 0, fluid_net)
-            .unwrap();
+            let f1 = FactoryRef::new(seg_id, FactoryId::new(0));
+            universe
+                .attach_fluid_input_to_network(f1, 0, fluid_net)
+                .unwrap();
 
-        let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
-        universe
-            .attach_fluid_input_to_network(f2, 0, fluid_net)
-            .unwrap();
+            let f2 = FactoryRef::new(seg_id, FactoryId::new(1));
+            universe
+                .attach_fluid_input_to_network(f2, 0, fluid_net)
+                .unwrap();
 
-        for _ in 0..200 {
-            spatial.tick(universe);
-        }
+            for _ in 0..200 {
+                tick_core(universe);
+            }
 
-        let seg = universe.segment(seg_id).unwrap();
-        let seg = seg.lock().unwrap();
-        let items1 = seg.storages()[0].total_item_count();
-        let items2 = seg.storages()[1].total_item_count();
-        drop(seg);
-        let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
-        let stats = universe.fluid_network_stats(fluid_net).unwrap();
+            let seg = universe.segment(seg_id).unwrap();
+            let seg = seg.lock().unwrap();
+            let items1 = seg.storages()[0].total_item_count();
+            let items2 = seg.storages()[1].total_item_count();
+            drop(seg);
+            let (level, _) = universe.fluid_pool_level(fluid_net).unwrap();
+            let stats = universe.fluid_network_stats(fluid_net).unwrap();
 
-        (items1, items2, level, stats.consumption)
-    };
+            (items1, items2, level, stats.consumption)
+        };
 
     let mut sequential = Universe::new_sequential();
-    let mut seq_spatial = SpatialSim::new();
     let seq_world = sequential.add_world(factory_spatial_types::WorldCoords::default());
     let (seq_items1, seq_items2, seq_level, seq_consumption) =
-        run_simulation(&mut sequential, &mut seq_spatial, seq_world);
+        run_simulation(&mut sequential, seq_world);
 
     let mut parallel = Universe::new_with_threads(4);
-    let mut par_spatial = SpatialSim::new();
+
     let par_world = parallel.add_world(factory_spatial_types::WorldCoords::default());
     let (par_items1, par_items2, par_level, par_consumption) =
-        run_simulation(&mut parallel, &mut par_spatial, par_world);
+        run_simulation(&mut parallel, par_world);
 
     // Both should produce items (the exact count may differ slightly due to
     // execution order, but both should be non-zero and close).
@@ -2356,7 +2316,6 @@ fn parallel_execution_with_fluid() {
 #[test]
 fn factory_removal_with_active_fluid_threshold() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2387,7 +2346,7 @@ fn factory_removal_with_active_fluid_threshold() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Small passive source so the factory is likely waiting for fluid (threshold set).
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2404,7 +2363,7 @@ fn factory_removal_with_active_fluid_threshold() {
 
     // Run a few ticks — factory should set a consumer threshold while waiting.
     for _ in 0..20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     {
@@ -2419,7 +2378,7 @@ fn factory_removal_with_active_fluid_threshold() {
     // Run many more ticks — should not panic from stale threshold wakes.
     // The main assertion is that no panic occurs during these ticks.
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 }
 
@@ -2432,7 +2391,6 @@ fn factory_removal_with_active_fluid_threshold() {
 #[test]
 fn zero_capacity_producer_buffer_blocks_output() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2462,7 +2420,7 @@ fn zero_capacity_producer_buffer_blocks_output() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2474,7 +2432,7 @@ fn zero_capacity_producer_buffer_blocks_output() {
 
     // Run for a while.
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // The pool should have no fluid deposited (producer can't buffer anything).
@@ -2524,7 +2482,6 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Control run: production >= consumption → full satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
@@ -2552,7 +2509,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
 
-        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // Passive source at 10 mB/tick matches consumption → 100% satisfaction.
@@ -2566,7 +2523,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
         for _ in 0..1000 {
-            spatial.tick(&mut universe);
+            tick_core(&mut universe);
         }
 
         let seg = universe.segment(segment_id).unwrap();
@@ -2577,7 +2534,6 @@ fn fluid_brownout_reduces_factory_throughput() {
     // --- Brownout run: production = half of consumption → ~50% satisfaction ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
@@ -2605,7 +2561,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
 
-        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         let fluid_net = universe.add_fluid_network(segment_id).unwrap();
         // 5 mB/tick production vs 10 mB/tick consumption → 50% satisfaction.
@@ -2619,7 +2575,7 @@ fn fluid_brownout_reduces_factory_throughput() {
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
         for _ in 0..1000 {
-            spatial.tick(&mut universe);
+            tick_core(&mut universe);
         }
 
         let seg = universe.segment(segment_id).unwrap();
@@ -2659,7 +2615,6 @@ fn fluid_brownout_reduces_factory_throughput() {
 #[test]
 fn pool_full_then_consumer_drains_and_producer_resumes() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2703,7 +2658,7 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Small pool capacity — will fill quickly from the producer.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2719,7 +2674,7 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
         .unwrap();
 
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Both factories should have produced items (producer was not permanently stuck).
@@ -2756,7 +2711,6 @@ fn pool_full_then_consumer_drains_and_producer_resumes() {
 #[test]
 fn dual_item_and_fluid_output_blocking_recovery() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2791,7 +2745,7 @@ fn dual_item_and_fluid_output_blocking_recovery() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -2803,7 +2757,7 @@ fn dual_item_and_fluid_output_blocking_recovery() {
 
     // Run enough ticks for blocking and recovery to happen multiple times.
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should have produced items (recovered from blocking).
@@ -2837,7 +2791,6 @@ const LIGHT_OIL: FluidType = 6;
 #[test]
 fn factory_with_two_fluid_outputs() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2869,7 +2822,7 @@ fn factory_with_two_fluid_outputs() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let heavy_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(heavy_net, 100_000).unwrap();
@@ -2886,7 +2839,7 @@ fn factory_with_two_fluid_outputs() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should have produced items.
@@ -2923,7 +2876,6 @@ fn factory_with_two_fluid_outputs() {
 #[test]
 fn dual_fluid_output_blocks_when_one_buffer_full() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -2954,7 +2906,7 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Heavy oil network: no consumer, tiny pool → will fill up and block.
     let heavy_net = universe.add_fluid_network(segment_id).unwrap();
@@ -2973,7 +2925,7 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Pool should have filled to capacity for heavy oil.
@@ -3004,7 +2956,6 @@ fn dual_fluid_output_blocks_when_one_buffer_full() {
 #[test]
 fn adding_passive_source_recovers_from_brownout() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3034,7 +2985,7 @@ fn adding_passive_source_recovers_from_brownout() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Start with zero production → brownout when factory starts consuming.
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -3049,7 +3000,7 @@ fn adding_passive_source_recovers_from_brownout() {
 
     // Run until pool drains and factory stalls.
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_before_recovery = {
@@ -3065,7 +3016,7 @@ fn adding_passive_source_recovers_from_brownout() {
 
     // Run more ticks — factory should resume producing.
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_after_recovery = {
@@ -3106,7 +3057,6 @@ fn fluid_stress_many_factories_shared_network() {
     const TICKS: u32 = 200;
 
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3155,7 +3105,7 @@ fn fluid_stress_many_factories_shared_network() {
     }
 
     let segment = builder.build_for_world(&universe, world);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 1_000_000).unwrap();
@@ -3181,7 +3131,7 @@ fn fluid_stress_many_factories_shared_network() {
     }
 
     for _ in 0..TICKS {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // All factories should have produced items.
@@ -3219,7 +3169,6 @@ fn fluid_stress_many_factories_shared_network() {
 #[test]
 fn untyped_network_gets_type_on_first_attach() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3246,7 +3195,7 @@ fn untyped_network_gets_type_on_first_attach() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3268,7 +3217,6 @@ fn untyped_network_gets_type_on_first_attach() {
 #[test]
 fn type_mismatch_after_first_attach() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3302,7 +3250,7 @@ fn type_mismatch_after_first_attach() {
         .connect_factory_to_storage(0, 0)
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(seg_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3335,17 +3283,17 @@ fn type_mismatch_after_first_attach() {
 /// Flushing a network returns its pool contents and resets the type.
 #[test]
 fn flush_returns_pool_contents() {
-    let (mut universe, mut spatial, segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, segment_id, fluid_net) = setup_fluid_consumer_world();
     let factory_ref = FactoryRef::new(segment_id, FactoryId::new(0));
 
     // Run a few ticks to establish the network
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Detach the consumer first
     universe.detach_fluid_input(factory_ref, 0).unwrap();
-    spatial.tick(&mut universe); // let the detach take effect
+    tick_core(&mut universe); // let the detach take effect
 
     // Flush the network
     let result = universe.flush_fluid_network(fluid_net).unwrap();
@@ -3364,7 +3312,6 @@ fn flush_returns_pool_contents() {
 #[test]
 fn flush_resets_type_allows_retyping() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3399,7 +3346,7 @@ fn flush_resets_type_allows_retyping() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 100_000).unwrap();
@@ -3448,7 +3395,6 @@ fn flush_resets_type_allows_retyping() {
 #[test]
 fn item_starved_factory_does_not_create_phantom_fluid() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3481,7 +3427,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
         .connect_storage_to_factory(0, 0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Large passive source so satisfaction stays at 100%.
@@ -3502,7 +3448,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     // Phase 1: Run until factory has consumed all items and gone offline.
     // 5 items × 10 ticks/cycle = ~50 ticks minimum, plus fill time. Give 200 ticks.
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should have consumed all 5 items.
@@ -3524,7 +3470,7 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
     // The fluid delivery counter will keep incrementing for the passive source,
     // but the factory should NOT receive any phantom fluid credit.
     for _ in 0..2000 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Check consumer buffer level — it should NOT have inflated.
@@ -3562,7 +3508,6 @@ fn item_starved_factory_does_not_create_phantom_fluid() {
 #[test]
 fn passive_priority_factory_stalls_when_passive_covers_demand() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3599,7 +3544,7 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 500 mB/tick, consumer needs 100 mB/tick.
@@ -3622,7 +3567,7 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 
     // Run simulation — passive surplus should block factory deposits
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Pool should be near capacity (passive surplus fills it, minus any
@@ -3658,7 +3603,6 @@ fn passive_priority_factory_stalls_when_passive_covers_demand() {
 #[test]
 fn passive_priority_factory_produces_when_deficit_exists() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3695,7 +3639,7 @@ fn passive_priority_factory_produces_when_deficit_exists() {
         .connect_storage_to_factory(0, 0, 0)
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     // Passive produces 50 mB/tick, consumer needs 100 mB/tick.
@@ -3718,7 +3662,7 @@ fn passive_priority_factory_produces_when_deficit_exists() {
 
     // Run simulation — deficit means factory should deposit freely
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Producer buffer should NOT be full (deposits accepted)
@@ -3741,7 +3685,6 @@ fn passive_priority_factory_produces_when_deficit_exists() {
 #[test]
 fn passive_stalled_query_api() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3769,9 +3712,7 @@ fn passive_stalled_query_api() {
         .storage_with_items(cfg, ITEM_A, 60_000)
         .connect_storage_to_factory(0, 0, 0)
         .build_for_world(&universe, world);
-    let segment_id = spatial
-        .add_segment(&mut universe, world, consumer_seg)
-        .unwrap();
+    let segment_id = universe.add_segment(world, consumer_seg).unwrap();
 
     let (fluid_node, fluid_net) = universe.add_fluid_node(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 1000).unwrap();
@@ -3783,7 +3724,7 @@ fn passive_stalled_query_api() {
         .unwrap();
 
     // No consumption attached yet, pool at capacity → stalled
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
 
     assert_eq!(
         universe.fluid_network_passive_stalled(fluid_net),
@@ -3806,7 +3747,7 @@ fn passive_stalled_query_api() {
 
     // Run until pool drains below capacity
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let stalled = universe.fluid_network_passive_stalled(fluid_net).unwrap();
@@ -3826,7 +3767,6 @@ fn passive_stalled_query_api() {
 #[test]
 fn mixed_input_factory_blocked_without_fluid() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -3858,7 +3798,7 @@ fn mixed_input_factory_blocked_without_fluid() {
         .connect_factory_to_storage(0, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Fluid network with tank but NO source and NO pool fluid
     let (fluid_node, _fluid_net) = universe.add_fluid_node(segment_id).unwrap();
@@ -3871,7 +3811,7 @@ fn mixed_input_factory_blocked_without_fluid() {
 
     // Run 200 ticks — factory has items but no fluid
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -3901,7 +3841,6 @@ fn mixed_input_factory_blocked_without_fluid() {
 #[test]
 fn coal_generator_with_passive_water_steady_state() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -3934,7 +3873,7 @@ fn coal_generator_with_passive_water_steady_state() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water network — passive source only, NO explicit tank.
     // Implicit capacity = rate = 500 mB. This is the feature under test.
@@ -3959,7 +3898,7 @@ fn coal_generator_with_passive_water_steady_state() {
 
     // Run for 2000 ticks to reach and validate steady state.
     for _ in 0..2_000 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Pool level must stay within bounds (no overflow from implicit capacity).
@@ -4009,7 +3948,6 @@ fn coal_generator_with_passive_water_steady_state() {
 #[test]
 fn active_water_extractor_with_power_bootstrap_removal() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -4063,7 +4001,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
         .connect_factory_to_storage(2, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water network — NO passive source, NO tank beyond what's needed for
     // the factory producer buffer to drain into the pool.
@@ -4083,7 +4021,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
 
     // === Phase 1: Bootstrap with passive power (200 ticks) ===
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Verify the system is running: coal generator consumed some seed coal.
@@ -4125,7 +4063,7 @@ fn active_water_extractor_with_power_bootstrap_removal() {
     // Run 2000 more ticks — the coal generator must keep the network alive
     // using coal from the miner and water from the extractor.
     for _ in 0..2_000 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Pool level must stay within bounds.
@@ -4163,11 +4101,11 @@ fn active_water_extractor_with_power_bootstrap_removal() {
 /// Flushing a network with online production/consumption returns an error.
 #[test]
 fn flush_errors_when_in_use() {
-    let (mut universe, mut spatial, _segment_id, fluid_net) = setup_fluid_consumer_world();
+    let (mut universe, _segment_id, fluid_net) = setup_fluid_consumer_world();
 
     // Run until factory is online
     for _ in 0..30 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Try to flush while in use
@@ -4187,7 +4125,6 @@ fn flush_errors_when_in_use() {
 #[test]
 fn surplus_fills_buffer_above_consumption_rate() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4221,7 +4158,7 @@ fn surplus_fills_buffer_above_consumption_rate() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Passive source producing 500 mB/tick (far exceeds consumer's 20 mB/tick demand)
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4238,7 +4175,7 @@ fn surplus_fills_buffer_above_consumption_rate() {
 
     // Run enough ticks for surplus distribution to fill the buffer
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Check consumer buffer level via fluid_buffer_info
@@ -4263,7 +4200,6 @@ fn surplus_fills_buffer_above_consumption_rate() {
 #[test]
 fn conservation_with_factory_production() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4294,7 +4230,7 @@ fn conservation_with_factory_production() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let fluid_net = universe.add_fluid_network(segment_id).unwrap();
     universe.add_tank_capacity(fluid_net, 10_000).unwrap();
@@ -4310,7 +4246,7 @@ fn conservation_with_factory_production() {
 
     // Run for many ticks
     for _ in 0..500 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Pool should not have grown unboundedly — with only production and no
@@ -4338,7 +4274,6 @@ fn conservation_with_factory_production() {
 #[test]
 fn factory_with_two_fluid_inputs_gates_on_both() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4371,7 +4306,7 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Both networks have abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4397,7 +4332,7 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -4433,7 +4368,6 @@ fn factory_with_two_fluid_inputs_gates_on_both() {
 #[test]
 fn dual_fluid_input_blocks_when_one_starved() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4465,7 +4399,7 @@ fn dual_fluid_input_blocks_when_one_starved() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water: abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4489,7 +4423,7 @@ fn dual_fluid_input_blocks_when_one_starved() {
         .unwrap();
 
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let seg = universe.segment(segment_id).unwrap();
@@ -4506,7 +4440,6 @@ fn dual_fluid_input_blocks_when_one_starved() {
 #[test]
 fn dual_fluid_input_resumes_when_starved_input_supplied() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4538,7 +4471,7 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water: abundant.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4562,7 +4495,7 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
 
     // Phase 1: stalled (no steam).
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_stalled = {
@@ -4579,7 +4512,7 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
     universe.add_fluid_to_pool(steam_net, 50_000).unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_after = {
@@ -4602,7 +4535,6 @@ fn dual_fluid_input_resumes_when_starved_input_supplied() {
 #[test]
 fn factory_with_dual_inputs_and_dual_outputs() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4636,7 +4568,7 @@ fn factory_with_dual_inputs_and_dual_outputs() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Input networks: abundant supply.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4675,7 +4607,7 @@ fn factory_with_dual_inputs_and_dual_outputs() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Factory should produce items.
@@ -4705,7 +4637,6 @@ fn factory_with_dual_inputs_and_dual_outputs() {
 #[test]
 fn dual_io_blocks_when_one_output_full() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4737,7 +4668,7 @@ fn dual_io_blocks_when_one_output_full() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Input: abundant.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4767,7 +4698,7 @@ fn dual_io_blocks_when_one_output_full() {
         .unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Heavy oil pool should be at capacity (the bottleneck).
@@ -4793,7 +4724,6 @@ fn dual_io_blocks_when_one_output_full() {
 #[test]
 fn dual_io_resumes_when_input_supplied() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -4826,7 +4756,7 @@ fn dual_io_resumes_when_input_supplied() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Water input: NO source, NO pool → factory can't fill consumer buffer.
     let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4846,7 +4776,7 @@ fn dual_io_resumes_when_input_supplied() {
 
     // Phase 1: stalled — no water.
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_stalled = {
@@ -4869,7 +4799,7 @@ fn dual_io_resumes_when_input_supplied() {
     universe.add_fluid_to_pool(water_net, 50_000).unwrap();
 
     for _ in 0..300 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let items_after = {
@@ -4900,7 +4830,6 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Control: both inputs at 100% satisfaction ---
     let control_items = {
         let mut universe = Universe::new_sequential();
-        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
@@ -4929,7 +4858,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
 
-        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         // Both networks: production matches consumption → 100%.
         let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -4950,7 +4879,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .unwrap();
 
         for _ in 0..1000 {
-            spatial.tick(&mut universe);
+            tick_core(&mut universe);
         }
 
         let seg = universe.segment(segment_id).unwrap();
@@ -4961,7 +4890,6 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
     // --- Brownout: water at 50%, steam at 100% ---
     let brownout_items = {
         let mut universe = Universe::new_sequential();
-        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let power_node = {
             let __w = world;
@@ -4990,7 +4918,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .connect_factory_to_storage(0, 0)
             .build_for_world(&universe, world);
 
-        let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        let segment_id = universe.add_segment(world, segment).unwrap();
 
         // Water: half production → 50% satisfaction.
         let water_net = universe.add_fluid_network(segment_id).unwrap();
@@ -5012,7 +4940,7 @@ fn dual_fluid_input_brownout_on_one_reduces_throughput() {
             .unwrap();
 
         for _ in 0..1000 {
-            spatial.tick(&mut universe);
+            tick_core(&mut universe);
         }
 
         let seg = universe.segment(segment_id).unwrap();

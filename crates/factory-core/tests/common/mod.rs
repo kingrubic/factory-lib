@@ -21,6 +21,41 @@ use factory_types::{
 };
 
 // =============================================================================
+// Drone-free tick helper (GH #112 Commit B)
+// =============================================================================
+
+/// Drone-free tick for the audited DIRECT core tests (station-free and
+/// drone-free; the #112 audit grep ruled out any `StationSpec` /
+/// `add_drone_network` use in the 29 DIRECT files). Equivalent to
+/// `factory_spatial::SpatialSim::tick` in that regime: the four pub
+/// closed-tick seams compose to the same effect; the
+/// `wake_trace::set_current_tick` stamp mirrors
+/// `SpatialSim::pre_core_structural`; the per-segment
+/// `set_research_blocked` broadcast mirrors `SpatialSim::core_effect_phase`'s
+/// research-bitmap broadcast at `factory-spatial/src/sim.rs:2868-2870`
+/// (load-bearing for `production/research.rs`'s `research_cap_*` family).
+///
+/// **Not equivalent for station-bearing scenes** — `SpatialSim::post_core`
+/// still runs `take_port_observables` / `generate_demand_requests` /
+/// `maybe_broadcast_capacity_updates` / `sync_capacity_and_swap` when
+/// stations exist; any test that adds a station belongs in
+/// `crates/factory-spatial/tests/`, not the DIRECT bucket.
+pub fn tick_core(universe: &mut Universe) {
+    factory_core::utils::wake_trace::set_current_tick(universe.current_tick());
+    universe.prepare_sync_bitmaps_all();
+    universe.run_closed_tick_core_pre();
+    // Mirror SpatialSim::core_effect_phase's research-blocked broadcast —
+    // the only per-segment core mutation of that hook in a station-free
+    // world (effect drains and scheduler events are empty).
+    for (_seg_id, segment_arc) in universe.all_segments_with_ids() {
+        let mut segment = segment_arc.lock().expect("segment lock poisoned");
+        segment.set_research_blocked(universe.research_blocked_bitmap());
+    }
+    universe.run_closed_tick_core_wave();
+    universe.advance_tick();
+}
+
+// =============================================================================
 // Slot Limit Helpers
 // =============================================================================
 

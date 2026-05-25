@@ -14,7 +14,6 @@ use factory_core::world::mutation::{
     BeltEnd, BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, RouterSpec, StorageSpec,
 };
 use factory_core::world::{Segment, Universe};
-use factory_spatial::SpatialSim;
 use factory_types::{BeltDistance, BeltId, BeltSpeed, ITEM_SIZE, ItemType, RouterId, RouterRef};
 
 const ITEM_A: ItemType = 1;
@@ -45,8 +44,7 @@ fn world_router_info_via_builder() {
         )
         .build();
 
-    let mut spatial = SpatialSim::new();
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let router_ref = RouterRef::new(segment_id, factory_types::RouterId::new(0));
     let info = universe.router_info(router_ref).unwrap();
@@ -319,8 +317,7 @@ fn world_mutate_segment_creates_router() {
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build();
-    let mut spatial = SpatialSim::new();
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     {
         let mut batch = SegmentMutationBatch::new();

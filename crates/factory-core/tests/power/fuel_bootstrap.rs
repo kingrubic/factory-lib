@@ -4,11 +4,11 @@
 //! from zero satisfaction when fuel arrives.
 
 use super::super::common::BeltOrderChecker;
+use super::super::common::tick_core;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 use factory_types::ItemType;
 
 // Item type constants
@@ -39,7 +39,6 @@ const CONSUMER_CYCLE_TICKS: u16 = 5;
 #[test]
 fn fuel_generator_enables_powered_factories() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -75,7 +74,7 @@ fn fuel_generator_enables_powered_factories() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Track intermediate states
     let mut saw_zero_satisfaction = false;
@@ -93,7 +92,7 @@ fn fuel_generator_enables_powered_factories() {
     // Run simulation and track satisfaction progression
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for tick in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
         let satisfaction = universe
             .world(network_id.world)
@@ -148,7 +147,6 @@ fn fuel_generator_enables_powered_factories() {
 #[test]
 fn no_power_without_fuel() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -183,12 +181,12 @@ fn no_power_without_fuel() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run simulation
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no fuel = no power)
@@ -221,7 +219,6 @@ fn no_power_without_fuel() {
 #[test]
 fn consumer_on_empty_network_remains_idle() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -247,12 +244,12 @@ fn consumer_on_empty_network_remains_idle() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run simulation
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
 
         // Satisfaction should always be 0 (no generators at all)
@@ -289,7 +286,6 @@ fn consumer_on_empty_network_remains_idle() {
 #[test]
 fn fuel_depletion_stops_consumer_production() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -323,7 +319,7 @@ fn fuel_depletion_stops_consumer_production() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     let mut saw_full_satisfaction = false;
@@ -331,7 +327,7 @@ fn fuel_depletion_stops_consumer_production() {
 
     // Phase 1: Run through bootstrap, production, and depletion
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
         let satisfaction = universe
             .world(network_id.world)
@@ -381,7 +377,7 @@ fn fuel_depletion_stops_consumer_production() {
     // Phase 2: Verify consumer is truly idle — no new items produced
     let snapshot = items_after_depletion;
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
     }
 

@@ -8,9 +8,9 @@
 //! 5. Network merge/split redistributes buffer pools correctly
 //! 6. Backward compatibility: no change when no buffers are attached
 
+use super::super::common::tick_core;
 use factory_core::power::{EnergyBufferError, POWER_SCALE};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 
 // =========================================================================
 // Basic Pool Mechanics
@@ -19,7 +19,6 @@ use factory_spatial::SpatialSim;
 #[test]
 fn buffer_charges_from_surplus_and_reports_stats() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -45,7 +44,7 @@ fn buffer_charges_from_surplus_and_reports_stats() {
 
     // 200W surplus/tick, no consumers → charges 200J per tick, capped at 500J
     for _ in 0..3 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     let info = universe
@@ -63,7 +62,6 @@ fn buffer_charges_from_surplus_and_reports_stats() {
 #[test]
 fn buffer_charges_from_surplus() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -88,23 +86,23 @@ fn buffer_charges_from_surplus() {
         .unwrap();
 
     // No consumers: all 100W goes to pool each tick
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 100);
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 200);
 
     // Run 8 more ticks → pool at 1000 (capped)
     for _ in 0..8 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 1000);
 
     // Run 1 more tick → still 1000 (capped)
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 1000);
 }
@@ -112,7 +110,6 @@ fn buffer_charges_from_surplus() {
 #[test]
 fn no_pool_without_buffers() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -131,7 +128,7 @@ fn no_pool_without_buffers() {
 
     // No buffers attached — surplus should not create phantom pool
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 0);
@@ -145,7 +142,6 @@ fn no_pool_without_buffers() {
 #[test]
 fn detach_retains_proportional_charge_single_buffer() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -171,7 +167,7 @@ fn detach_retains_proportional_charge_single_buffer() {
 
     // Charge for 5 ticks → pool = 500
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 500);
 
@@ -200,7 +196,6 @@ fn detach_retains_proportional_charge_single_buffer() {
 #[test]
 fn detach_retains_proportional_charge_multiple_buffers() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -233,7 +228,7 @@ fn detach_retains_proportional_charge_multiple_buffers() {
 
     // Pool capacity = 4000. Charge for 10 ticks → pool = 1000
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 1000);
     assert_eq!(universe.network_stats(network).unwrap().pool_capacity, 4000);
@@ -255,7 +250,6 @@ fn detach_retains_proportional_charge_multiple_buffers() {
 #[test]
 fn reattach_to_different_network() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Network A: charge a buffer
     let node_a = {
@@ -281,7 +275,7 @@ fn reattach_to_different_network() {
         .unwrap();
 
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     // Pool = 500
 
@@ -319,7 +313,6 @@ fn reattach_to_different_network() {
 #[test]
 fn remove_buffer_while_attached() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -344,7 +337,7 @@ fn remove_buffer_while_attached() {
         .unwrap();
 
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 500);
 
@@ -402,7 +395,6 @@ fn remove_unattached_buffer() {
 #[test]
 fn network_merge_combines_pools() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Network A: buffer with charge
     let node_a = {
@@ -427,7 +419,7 @@ fn network_merge_combines_pools() {
         .unwrap();
 
     for _ in 0..3 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     // Network A pool: level=300, capacity=1000
 
@@ -454,7 +446,7 @@ fn network_merge_combines_pools() {
         .unwrap();
 
     for _ in 0..4 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     // Network B pool: level=800, capacity=2000
     // Network A pool: level=300+400=700, capacity=1000 (also advanced 4 more ticks)
@@ -483,7 +475,6 @@ fn network_merge_combines_pools() {
 #[test]
 fn network_split_redistributes_pool() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create two nodes and connect them
     let node_a = {
@@ -527,7 +518,7 @@ fn network_split_redistributes_pool() {
 
     // Charge pool: capacity=4000, charge for 10 ticks → pool=1000
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     let stats = universe.network_stats(network).unwrap();
     assert_eq!(stats.pool_level, 1000);
@@ -574,7 +565,6 @@ fn network_split_redistributes_pool() {
 #[test]
 fn node_removal_detaches_buffers() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -599,7 +589,7 @@ fn node_removal_detaches_buffers() {
         .unwrap();
 
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 500);
 
@@ -718,7 +708,6 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     // Bug: attaching a charged buffer between ticks didn't set dirty,
     // so satisfaction stayed at the brownout value until the next unrelated event.
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -753,7 +742,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
         .attach_energy_buffer(buf, node2)
         .unwrap();
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     // buf has 2000J charge (200W * 10 ticks)
     let retained = universe
@@ -778,7 +767,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
     };
     let network3 = universe.network_for_node(node3).unwrap();
     // Empty network: satisfaction = 0 (no production, no consumption)
-    spatial.tick(&mut universe); // update the network
+    tick_core(&mut universe); // update the network
     assert_eq!(universe.network_stats(network3).unwrap().satisfaction, 0);
 
     // Attach charged buffer → pool goes from 0 to >0 → should set dirty
@@ -787,7 +776,7 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
         .unwrap()
         .attach_energy_buffer(buf, node3)
         .unwrap();
-    spatial.tick(&mut universe); // next tick should recalculate
+    tick_core(&mut universe); // next tick should recalculate
     assert_eq!(
         universe.network_stats(network3).unwrap().satisfaction,
         POWER_SCALE
@@ -798,7 +787,6 @@ fn attach_charged_buffer_to_brownout_network_restores_satisfaction() {
 fn detach_draining_pool_triggers_brownout_on_next_tick() {
     // Bug: removing all pool energy between ticks didn't set dirty.
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -821,7 +809,7 @@ fn detach_draining_pool_triggers_brownout_on_next_tick() {
 
     // Charge the pool
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 500);
     assert_eq!(
@@ -840,7 +828,7 @@ fn detach_draining_pool_triggers_brownout_on_next_tick() {
     // Empty network with only production (no consumers) stays at 100%
     // because the satisfaction formula gives 100% when consumption=0.
     // That's correct — there's nothing to brownout.
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe.network_stats(network).unwrap().satisfaction,
         POWER_SCALE
@@ -857,7 +845,6 @@ fn node_removal_split_preserves_buffer_pools() {
     // after node removal caused a network split. Surviving nodes
     // ended up on new network IDs with no corresponding PowerNetwork.
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create a chain: A — B — C (B is a bridge node)
     let node_a = {
@@ -910,7 +897,7 @@ fn node_removal_split_preserves_buffer_pools() {
 
     // Charge pool: capacity=4000, 10 ticks at 100W → pool=1000
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 1000);
     assert_eq!(universe.network_stats(network).unwrap().pool_capacity, 4000);
@@ -967,7 +954,6 @@ fn node_removal_split_preserves_buffer_pools() {
 fn node_removal_no_split_preserves_network() {
     // Removing a leaf node shouldn't cause problems
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node_a = {
         let __w = world;
@@ -1002,7 +988,7 @@ fn node_removal_no_split_preserves_network() {
         .unwrap();
 
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     assert_eq!(universe.network_stats(network).unwrap().pool_level, 500);
 
@@ -1025,7 +1011,6 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
     // Buffers on the removed node are detached; buffers on surviving nodes
     // have their pools redistributed across the split networks.
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node_a = {
         let __w = world;
@@ -1076,7 +1061,7 @@ fn node_removal_with_buffers_on_bridge_and_surviving_nodes() {
         .unwrap();
 
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
     // Pool: capacity=1000, level=1000 (capped)
 

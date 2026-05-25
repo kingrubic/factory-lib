@@ -1,10 +1,10 @@
 //! Integration tests for fluid node graph API.
 
+use super::super::common::tick_core;
 use factory_core::fluid::{FLUID_SCALE, FluidNodeError};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 use factory_types::{
     FactoryFluidPort, FactoryId, FactoryRef, FluidEntityId, FluidNetworkRef, FluidNodeRef,
 };
@@ -16,10 +16,9 @@ use factory_types::{
 #[test]
 fn fluid_node_add_creates_singleton_network() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
@@ -35,10 +34,9 @@ fn fluid_node_add_creates_singleton_network() {
 #[test]
 fn fluid_node_remove_clears_network() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, _network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -52,10 +50,9 @@ fn fluid_node_remove_clears_network() {
 #[test]
 fn fluid_node_remove_not_found() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
     universe.remove_fluid_node(node).unwrap();
@@ -72,10 +69,9 @@ fn fluid_node_remove_not_found() {
 #[test]
 fn fluid_nodes_connect_merges_networks() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, net_a_before) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, net_b_before) = universe.add_fluid_node(seg_id).unwrap();
@@ -106,10 +102,9 @@ fn fluid_nodes_connect_merges_networks() {
 #[test]
 fn fluid_nodes_connect_already_connected_returns_error() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -130,10 +125,9 @@ fn fluid_nodes_connect_already_connected_returns_error() {
 #[test]
 fn fluid_merge_both_typeless_succeeds() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _net_a) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _net_b) = universe.add_fluid_node(seg_id).unwrap();
@@ -150,10 +144,9 @@ fn fluid_merge_both_typeless_succeeds() {
 #[test]
 fn fluid_nodes_disconnect_splits_network() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -177,10 +170,9 @@ fn fluid_nodes_disconnect_splits_network() {
 #[test]
 fn fluid_nodes_disconnect_without_split() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -211,10 +203,9 @@ fn fluid_nodes_disconnect_without_split() {
 #[test]
 fn fluid_merge_conserves_pool_level() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
@@ -246,10 +237,9 @@ fn fluid_merge_conserves_pool_level() {
 #[test]
 fn fluid_merge_conserves_capacity() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, net_a) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, net_b) = universe.add_fluid_node(seg_id).unwrap();
@@ -284,10 +274,9 @@ fn fluid_merge_conserves_capacity() {
 #[test]
 fn fluid_split_conserves_pool_level() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -319,10 +308,9 @@ fn fluid_split_conserves_pool_level() {
 #[test]
 fn fluid_split_distributes_proportionally() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -359,10 +347,9 @@ fn fluid_split_distributes_proportionally() {
 #[test]
 fn fluid_split_zero_capacity_side_gets_zero_pool() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -400,10 +387,9 @@ fn fluid_split_zero_capacity_side_gets_zero_pool() {
 #[test]
 fn add_tank_increases_network_capacity() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -423,10 +409,9 @@ fn add_tank_increases_network_capacity() {
 #[test]
 fn remove_tank_decreases_network_capacity() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -451,10 +436,9 @@ fn remove_tank_decreases_network_capacity() {
 #[test]
 fn remove_tank_not_found() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, _) = universe.add_fluid_node(seg_id).unwrap();
     let tank_id = universe.add_tank(node, 1000).unwrap();
@@ -473,10 +457,9 @@ fn remove_tank_not_found() {
 #[test]
 fn add_passive_source_increases_production() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -505,10 +488,9 @@ fn add_passive_source_increases_production() {
 #[test]
 fn remove_passive_source_decreases_production() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, network) = universe.add_fluid_node(seg_id).unwrap();
     universe.add_tank(node, 10000).unwrap();
@@ -546,10 +528,9 @@ fn remove_passive_source_decreases_production() {
 #[test]
 fn fluid_nodes_in_network_query() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
     let (node_b, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -578,10 +559,9 @@ fn fluid_nodes_in_network_query() {
 #[test]
 fn fluid_node_remove_with_connections_splits() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     // Create chain: A - B - C
     let (node_a, _) = universe.add_fluid_node(seg_id).unwrap();
@@ -609,10 +589,9 @@ fn fluid_node_remove_with_connections_splits() {
 #[test]
 fn fluid_node_remove_with_entities_fails() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, _network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -627,10 +606,9 @@ fn fluid_node_remove_with_entities_fails() {
 #[test]
 fn fluid_node_remove_after_detaching_entities_succeeds() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let (node, _network) = universe.add_fluid_node(seg_id).unwrap();
 
@@ -654,14 +632,12 @@ const ITEM_A: u16 = 10;
 /// returning (universe, node, network, factory_ref, segment_id).
 fn world_with_fluid_input_factory() -> (
     Universe,
-    SpatialSim,
     FluidNodeRef,
     factory_types::FluidNetworkRef,
     factory_types::FactoryRef,
     factory_types::SegmentId,
 ) {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -692,7 +668,7 @@ fn world_with_fluid_input_factory() -> (
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Fluid node + network on same segment as factory
     let (fluid_node, fluid_net) = universe.add_fluid_node(segment_id).unwrap();
@@ -705,20 +681,12 @@ fn world_with_fluid_input_factory() -> (
         .connect_fluid_input(factory_ref, 0, fluid_node)
         .unwrap();
 
-    (
-        universe,
-        spatial,
-        fluid_node,
-        fluid_net,
-        factory_ref,
-        segment_id,
-    )
+    (universe, fluid_node, fluid_net, factory_ref, segment_id)
 }
 
 #[test]
 fn merge_updates_buffer_network_ids() {
-    let (mut universe, _spatial, node_a, net_a, factory_ref, segment_id) =
-        world_with_fluid_input_factory();
+    let (mut universe, node_a, net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Create a second node with its own network
     let (node_b, _net_b) = universe.add_fluid_node(segment_id).unwrap();
@@ -749,8 +717,7 @@ fn merge_updates_buffer_network_ids() {
 
 #[test]
 fn split_updates_buffer_network_ids() {
-    let (mut universe, _spatial, node_a, _net_a, factory_ref, segment_id) =
-        world_with_fluid_input_factory();
+    let (mut universe, node_a, _net_a, factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Create a second node and connect
     let (node_b, _net_b) = universe.add_fluid_node(segment_id).unwrap();
@@ -787,8 +754,7 @@ fn split_updates_buffer_network_ids() {
 
 #[test]
 fn merge_transfers_online_rates() {
-    let (mut universe, mut spatial, node_a, _net_a, _factory_ref, segment_id) =
-        world_with_fluid_input_factory();
+    let (mut universe, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Add fluid so factory can consume and go online
     let net = universe.network_for_fluid_node(node_a).unwrap();
@@ -797,7 +763,7 @@ fn merge_transfers_online_rates() {
     // Run enough ticks for the buffer to fill (200 mB over 10-tick cycle = 20 mB/tick)
     // Need at least 10 ticks for the factory to accumulate enough fluid to start
     for _ in 0..15 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Create second node
@@ -825,8 +791,7 @@ fn merge_transfers_online_rates() {
 
 #[test]
 fn split_transfers_online_rates() {
-    let (mut universe, mut spatial, node_a, _net_a, _factory_ref, segment_id) =
-        world_with_fluid_input_factory();
+    let (mut universe, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
     // Add fluid so factory can consume and stay online
     let net = universe.network_for_fluid_node(node_a).unwrap();
@@ -834,7 +799,7 @@ fn split_transfers_online_rates() {
 
     // Run enough ticks for the buffer to fill and factory to go online
     for _ in 0..15 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Create second node and connect
@@ -877,7 +842,6 @@ fn split_transfers_online_rates() {
 #[test]
 fn nway_split_updates_buffer_network_ids() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -907,7 +871,7 @@ fn nway_split_updates_buffer_network_ids() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Three fluid nodes: A - B - C (B is bridge) — all on factory segment
     let (node_a, net_a) = universe.add_fluid_node(segment_id).unwrap();
@@ -965,8 +929,7 @@ fn nway_split_updates_buffer_network_ids() {
 
 #[test]
 fn merge_affected_factories_correct() {
-    let (mut universe, _spatial, node_a, _net_a, _factory_ref, segment_id) =
-        world_with_fluid_input_factory();
+    let (mut universe, node_a, _net_a, _factory_ref, segment_id) = world_with_fluid_input_factory();
 
     let (node_b, _) = universe.add_fluid_node(segment_id).unwrap();
 
@@ -990,8 +953,7 @@ fn merge_affected_factories_correct() {
 
 #[test]
 fn entities_visibility_apis() {
-    let (universe, _spatial, node_a, net_a, factory_ref, _segment_id) =
-        world_with_fluid_input_factory();
+    let (universe, node_a, net_a, factory_ref, _segment_id) = world_with_fluid_input_factory();
 
     let expected = FluidEntityId::FactoryInput(factory_ref.local, 0);
 
@@ -1028,7 +990,6 @@ fn entities_visibility_apis() {
 #[test]
 fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1059,7 +1020,7 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Node A: consumer side — factory consuming fluid, no source
     let (node_a, _net_a) = universe.add_fluid_node(segment_id).unwrap();
@@ -1083,7 +1044,7 @@ fn fluid_connect_nodes_flushes_satisfaction_on_merge() {
 
     // Run a few ticks to establish steady state
     for _ in 0..20 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // Before merge: consumer network has no production → 0% satisfaction
@@ -1117,14 +1078,12 @@ const STEAM: factory_types::FluidType = 2;
 /// Returns (universe, world, producer_ref, consumer_ref, segment_id).
 fn world_with_producer_and_consumer() -> (
     Universe,
-    SpatialSim,
     factory_types::WorldId,
     FactoryRef,
     FactoryRef,
     factory_types::SegmentId,
 ) {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -1161,17 +1120,16 @@ fn world_with_producer_and_consumer() -> (
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
     let producer = FactoryRef::new(segment_id, FactoryId::new(0));
     let consumer = FactoryRef::new(segment_id, FactoryId::new(1));
 
-    (universe, spatial, world, producer, consumer, segment_id)
+    (universe, world, producer, consumer, segment_id)
 }
 
 #[test]
 fn factory_to_factory_output_to_input() {
-    let (mut universe, _spatial, _world, producer, consumer, seg) =
-        world_with_producer_and_consumer();
+    let (mut universe, _world, producer, consumer, seg) = world_with_producer_and_consumer();
 
     let port_a = FactoryFluidPort::Output(producer, 0);
     let port_b = FactoryFluidPort::Input(consumer, 0);
@@ -1194,7 +1152,7 @@ fn factory_to_factory_output_to_input() {
 
 #[test]
 fn factory_to_factory_input_to_input() {
-    let (mut universe, mut spatial, world, _, _, _seg) = world_with_producer_and_consumer();
+    let (mut universe, world, _, _, _seg) = world_with_producer_and_consumer();
 
     // Both factories have input ports (consumer has input at index 0,
     // but producer also — let's use two consumers).
@@ -1231,7 +1189,7 @@ fn factory_to_factory_input_to_input() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let seg2_id = spatial.add_segment(&mut universe, world, segment2).unwrap();
+    let seg2_id = universe.add_segment(world, segment2).unwrap();
     let factory_a = FactoryRef::new(seg2_id, FactoryId::new(0));
     let factory_b = FactoryRef::new(seg2_id, FactoryId::new(1));
 
@@ -1253,7 +1211,6 @@ fn factory_to_factory_input_to_input() {
 fn factory_to_factory_output_to_output() {
     let cfg_world = || {
         let mut universe = Universe::new_sequential();
-        let mut spatial = SpatialSim::new();
         let world = universe.add_world(factory_spatial_types::WorldCoords::default());
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
         let power_node = {
@@ -1286,13 +1243,13 @@ fn factory_to_factory_output_to_output() {
             .connect_factory_to_storage(1, 0)
             .build_for_world(&universe, world);
 
-        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        let seg_id = universe.add_segment(world, segment).unwrap();
         let fa = FactoryRef::new(seg_id, FactoryId::new(0));
         let fb = FactoryRef::new(seg_id, FactoryId::new(1));
-        (universe, spatial, fa, fb, seg_id)
+        (universe, fa, fb, seg_id)
     };
 
-    let (mut universe, _spatial, fa, fb, seg_id) = cfg_world();
+    let (mut universe, fa, fb, seg_id) = cfg_world();
     let port_a = FactoryFluidPort::Output(fa, 0);
     let port_b = FactoryFluidPort::Output(fb, 0);
     let result = universe
@@ -1310,7 +1267,6 @@ fn factory_to_factory_output_to_output() {
 #[test]
 fn factory_to_factory_type_mismatch_rolls_back() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1343,7 +1299,7 @@ fn factory_to_factory_type_mismatch_rolls_back() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
     let producer = FactoryRef::new(seg_id, FactoryId::new(0));
     let consumer = FactoryRef::new(seg_id, FactoryId::new(1));
 
@@ -1373,8 +1329,7 @@ fn factory_to_factory_type_mismatch_rolls_back() {
 
 #[test]
 fn factory_to_factory_already_attached_rolls_back() {
-    let (mut universe, _spatial, _world, producer, consumer, _seg) =
-        world_with_producer_and_consumer();
+    let (mut universe, _world, producer, consumer, _seg) = world_with_producer_and_consumer();
 
     // First connect succeeds
     let port_a = FactoryFluidPort::Output(producer, 0);
@@ -1398,8 +1353,7 @@ fn factory_to_factory_already_attached_rolls_back() {
 
 #[test]
 fn factory_to_factory_disconnect_one_side() {
-    let (mut universe, _spatial, _world, producer, consumer, _seg) =
-        world_with_producer_and_consumer();
+    let (mut universe, _world, producer, consumer, _seg) = world_with_producer_and_consumer();
 
     let port_a = FactoryFluidPort::Output(producer, 0);
     let port_b = FactoryFluidPort::Input(consumer, 0);
@@ -1437,8 +1391,7 @@ fn factory_to_factory_disconnect_one_side() {
 
 #[test]
 fn factory_to_factory_fluid_flows() {
-    let (mut universe, mut spatial, _world, producer, consumer, seg) =
-        world_with_producer_and_consumer();
+    let (mut universe, _world, producer, consumer, seg) = world_with_producer_and_consumer();
 
     let port_a = FactoryFluidPort::Output(producer, 0);
     let port_b = FactoryFluidPort::Input(consumer, 0);
@@ -1462,7 +1415,7 @@ fn factory_to_factory_fluid_flows() {
 
     // Run enough ticks for production cycles
     for _ in 0..100 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     // The consumer should have drawn fluid (pool level should have decreased
@@ -1477,7 +1430,6 @@ fn factory_to_factory_fluid_flows() {
 #[test]
 fn factory_to_factory_cross_segment_rejected() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let power_node = {
@@ -1504,7 +1456,7 @@ fn factory_to_factory_cross_segment_rejected() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg1_id = spatial.add_segment(&mut universe, world, seg1).unwrap();
+    let seg1_id = universe.add_segment(world, seg1).unwrap();
 
     // Segment 2: factory with fluid input
     let seg2 = SegmentBuilder::new()
@@ -1516,7 +1468,7 @@ fn factory_to_factory_cross_segment_rejected() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
-    let seg2_id = spatial.add_segment(&mut universe, world, seg2).unwrap();
+    let seg2_id = universe.add_segment(world, seg2).unwrap();
 
     let producer = FactoryRef::new(seg1_id, FactoryId::new(0));
     let consumer = FactoryRef::new(seg2_id, FactoryId::new(0));
@@ -1554,10 +1506,9 @@ fn factory_to_factory_cross_segment_rejected() {
 #[test]
 fn fluid_network_ids_reuse_freed_slots_across_add_remove_churn() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let mut max_id: u16 = 0;
     for _ in 0..1000 {
@@ -1578,10 +1529,9 @@ fn fluid_network_ids_reuse_freed_slots_across_add_remove_churn() {
 #[test]
 fn fluid_network_ids_reuse_freed_slots_across_disconnect_split_churn() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let segment = SegmentBuilder::new().build_for_world(&universe, world);
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     let mut max_id: u16 = 0;
     for _ in 0..500 {

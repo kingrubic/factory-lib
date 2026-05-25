@@ -1,8 +1,8 @@
 //! Tests for passive power consumers (always-on power drains).
 
+use super::super::common::tick_core;
 use factory_core::power::POWER_SCALE;
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 
 // =========================================================================
 // Basic Satisfaction Tests
@@ -11,7 +11,6 @@ use factory_spatial::SpatialSim;
 #[test]
 fn passive_consumer_drains_satisfaction() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -35,7 +34,7 @@ fn passive_consumer_drains_satisfaction() {
         .attach_passive_consumer(consumer, node)
         .unwrap();
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // 100 prod / 100 cons = 100%
     assert_eq!(
         universe
@@ -52,7 +51,7 @@ fn passive_consumer_drains_satisfaction() {
         .unwrap()
         .attach_passive_consumer(consumer2, node)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // 100 prod / 200 cons = 50%
     assert_eq!(
         universe
@@ -70,7 +69,6 @@ fn passive_consumer_drains_satisfaction() {
 #[test]
 fn passive_consumer_attach_detach() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -93,7 +91,7 @@ fn passive_consumer_attach_detach() {
         .unwrap()
         .attach_passive_consumer(consumer, node)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // 100 / 200 = 50%
     assert_eq!(
         universe
@@ -109,7 +107,7 @@ fn passive_consumer_attach_detach() {
         .unwrap()
         .detach_passive_consumer(consumer)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // No consumers → 100%
     assert_eq!(
         universe
@@ -123,7 +121,6 @@ fn passive_consumer_attach_detach() {
 #[test]
 fn passive_consumer_remove_while_attached() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -146,7 +143,7 @@ fn passive_consumer_remove_while_attached() {
         .unwrap()
         .attach_passive_consumer(consumer, node)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -161,7 +158,7 @@ fn passive_consumer_remove_while_attached() {
         .unwrap()
         .remove_passive_consumer(consumer);
     assert_eq!(power, Ok(200));
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -178,7 +175,6 @@ fn passive_consumer_remove_while_attached() {
 #[test]
 fn update_power_while_attached() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -201,7 +197,7 @@ fn update_power_while_attached() {
         .unwrap()
         .attach_passive_consumer(consumer, node)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -216,7 +212,7 @@ fn update_power_while_attached() {
         .unwrap()
         .set_passive_consumer_power(consumer, 200)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -231,7 +227,7 @@ fn update_power_while_attached() {
         .unwrap()
         .set_passive_consumer_power(consumer, 50)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -244,7 +240,6 @@ fn update_power_while_attached() {
 #[test]
 fn update_power_while_detached() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -274,7 +269,7 @@ fn update_power_while_detached() {
         .unwrap()
         .attach_passive_consumer(consumer, node)
         .unwrap();
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // Should use the updated power
     assert_eq!(
         universe
@@ -328,7 +323,6 @@ fn passive_consumer_info() {
 #[test]
 fn passive_consumption_drains_battery_pool() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node = {
         let __w = world;
@@ -359,7 +353,7 @@ fn passive_consumption_drains_battery_pool() {
         .unwrap();
 
     // Pool starts at 0, deficit = 50/tick, pool empty → brownout
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -411,7 +405,6 @@ fn network_stats_includes_passive_consumption() {
 #[test]
 fn passive_consumer_on_network_split() {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let node_a = {
         let __w = world;
@@ -447,7 +440,7 @@ fn passive_consumer_on_network_split() {
         .attach_passive_consumer(consumer, node_b)
         .unwrap();
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     assert_eq!(
         universe
             .world(network.world)
@@ -467,7 +460,7 @@ fn passive_consumer_on_network_split() {
     let network_b = universe.network_for_node(node_b).unwrap();
     let network_a = universe.network_for_node(node_a).unwrap();
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     // node_a has 100W generation, no consumers → 100%
     assert_eq!(
         universe

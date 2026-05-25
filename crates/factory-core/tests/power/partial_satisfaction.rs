@@ -5,12 +5,12 @@
 //! 2. Fuel generators can add capacity to improve satisfaction
 //! 3. Power accumulation works correctly over time
 
+use super::super::common::tick_core;
 use super::super::common::{BeltOrderChecker, run_segment_checked};
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 use factory_types::{FactoryId, ItemType};
 
 // Item type constants
@@ -31,7 +31,6 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn factory_produces_at_partial_satisfaction() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -60,12 +59,12 @@ fn factory_produces_at_partial_satisfaction() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Initially, factory is idle (hasn't started a cycle yet)
     // So online_consumption = 0, and satisfaction = 100%
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
     let initial_satisfaction = universe
         .world(network_id.world)
@@ -84,7 +83,7 @@ fn factory_produces_at_partial_satisfaction() {
     let mut first_brownout_tick: Option<u32> = None;
     let mut last_satisfaction = initial_satisfaction;
     for tick in 0..30 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
         let satisfaction = universe
             .world(network_id.world)
@@ -143,7 +142,6 @@ fn factory_produces_at_partial_satisfaction() {
 #[test]
 fn partial_power_bootstraps_to_full_power() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Create power node and network with weak passive generator
     let power_node_id = {
@@ -171,7 +169,7 @@ fn partial_power_bootstraps_to_full_power() {
         .connect_factories(0, 0, 1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Track satisfaction progression
     let mut saw_partial_satisfaction = false;
@@ -179,7 +177,7 @@ fn partial_power_bootstraps_to_full_power() {
 
     // Initial satisfaction should be 50%
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
     let initial_satisfaction = universe
         .world(network_id.world)
@@ -192,7 +190,7 @@ fn partial_power_bootstraps_to_full_power() {
     // Run simulation - coal producer needs ~10 ticks at 50% to complete first cycle
     // Then coal travels to fuel gen, fuel gen starts cycle
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
 
         let satisfaction = universe
@@ -243,7 +241,6 @@ fn partial_power_bootstraps_to_full_power() {
 #[test]
 fn fuel_generator_adds_capacity() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -282,7 +279,7 @@ fn fuel_generator_adds_capacity() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Track states
     let mut saw_fuel_generator_online = false;
@@ -291,7 +288,7 @@ fn fuel_generator_adds_capacity() {
     // Run simulation
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
 
         let segment_arc = universe.segment(segment_id).unwrap();
@@ -343,7 +340,6 @@ fn fuel_generator_adds_capacity() {
 #[test]
 fn fuel_generator_increases_capacity_headroom() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -383,11 +379,11 @@ fn fuel_generator_increases_capacity_headroom() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Initial satisfaction should be 100% (200/200)
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
     let initial_satisfaction = universe
         .world(network_id.world)
@@ -401,7 +397,7 @@ fn fuel_generator_increases_capacity_headroom() {
     // Run until fuel generator comes online
     let mut saw_generator_online = false;
     for _ in 0..50 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
 
         let segment_arc = universe.segment(segment_id).unwrap();

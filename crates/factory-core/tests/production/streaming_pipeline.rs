@@ -6,7 +6,6 @@
 use super::super::common::{ITEM_A, ITEM_B, run_checked, setup_powered_world};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
-use factory_spatial::SpatialSim;
 use factory_types::{StorageId, StorageRef};
 
 /// Verifies that factories with blocked outputs do not consume inputs.
@@ -22,7 +21,6 @@ use factory_types::{StorageId, StorageRef};
 #[test]
 fn factory_does_not_consume_when_output_blocked() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
-    let mut spatial = SpatialSim::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Source (fast, cycle=3) → Processor (slow, cycle=10) → Storage
@@ -49,10 +47,10 @@ fn factory_does_not_consume_when_output_blocked() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for enough ticks for the source to produce many items
-    run_checked(&mut universe, &mut spatial, segment_id, 300);
+    run_checked(&mut universe, segment_id, 300);
 
     // Count all items in the system
     let storage_count = universe
@@ -92,7 +90,6 @@ fn factory_does_not_consume_when_output_blocked() {
 #[test]
 fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
-    let mut spatial = SpatialSim::new();
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Slow source (cycle=20) → Fast processor (cycle=5) → Storage
@@ -115,9 +112,9 @@ fn factory_emits_outputs_even_without_inputs_for_next_cycle() {
         .connect_factory_to_storage(1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
-    run_checked(&mut universe, &mut spatial, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
     // Source: 20-tick cycle, 200 ticks → ~9-10 completions.
     // Each ITEM_A is processed in 5 ticks and emitted as ITEM_B.

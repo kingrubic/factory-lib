@@ -6,7 +6,7 @@
 //!
 //! ## Usage
 //!
-//! Replace `for _ in 0..N { universe.run(); }` with:
+//! Replace `for _ in 0..N { tick_core(&mut universe); }` with:
 //! ```ignore
 //! run_checked(&mut universe, segment_id, N);
 //! ```
@@ -15,21 +15,21 @@
 //! ```ignore
 //! let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
 //! for _ in 0..30 {
-//!     universe.run();
+//!     tick_core(&mut universe);
 //!     checker.verify_world(&universe);
 //! }
 //! // ... assertions ...
 //! for _ in 0..100 {
-//!     universe.run();
+//!     tick_core(&mut universe);
 //!     checker.verify_world(&universe);
 //! }
 //! ```
 
+use super::tick_core;
 use factory_core::logistics::Belt;
 use factory_core::logistics::{SlotLimitConfigRegistry, StackSizeConfig};
 use factory_core::power::PowerNetwork;
 use factory_core::world::{Segment, Universe};
-use factory_spatial::SpatialSim;
 use factory_types::{ItemType, SegmentId};
 
 // =========================================================================
@@ -214,31 +214,24 @@ fn verify_belts(snapshots: &mut Vec<BeltSnapshot>, segment: &Segment) {
 // =========================================================================
 
 /// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
-/// each tick for the given segment.
-pub fn run_checked(
-    universe: &mut Universe,
-    spatial: &mut SpatialSim,
-    segment_id: SegmentId,
-    ticks: u32,
-) {
+/// each tick for the given segment. Drives the closed-tick seams via
+/// [`tick_core`] — drone-free; the spatial-side counterpart in
+/// `crates/factory-spatial/tests/common/belt_checker.rs` keeps the
+/// `&mut SpatialSim` argument for the relocated drone-aware tests.
+pub fn run_checked(universe: &mut Universe, segment_id: SegmentId, ticks: u32) {
     let mut checker = BeltOrderChecker::from_world(universe, &[segment_id]);
     for _ in 0..ticks {
-        spatial.tick(universe);
+        tick_core(universe);
         checker.verify_world(universe);
     }
 }
 
 /// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
 /// each tick for multiple segments.
-pub fn run_checked_multi(
-    universe: &mut Universe,
-    spatial: &mut SpatialSim,
-    segment_ids: &[SegmentId],
-    ticks: u32,
-) {
+pub fn run_checked_multi(universe: &mut Universe, segment_ids: &[SegmentId], ticks: u32) {
     let mut checker = BeltOrderChecker::from_world(universe, segment_ids);
     for _ in 0..ticks {
-        spatial.tick(universe);
+        tick_core(universe);
         checker.verify_world(universe);
     }
 }

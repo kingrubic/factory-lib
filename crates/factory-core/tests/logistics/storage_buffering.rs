@@ -8,14 +8,12 @@ use super::super::common::{ITEM_A, add_power_network_in, run_checked, with_segme
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 
 /// Tests that a belt can pull items from storage to feed a factory.
 /// Layout: Source Factory -> Belt -> Storage -> Belt -> Sink Factory
 #[test]
 fn storage_to_factory_flow() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -31,14 +29,14 @@ fn storage_to_factory_flow() {
         .connect_storage_to_factory(0, 1, 0) // storage -> sink
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for enough ticks for items to flow through the system
     // Source produces every 5 ticks, items need to:
     // 1. Travel to storage via belt
     // 2. Be pulled from storage by the next belt
     // 3. Travel to sink factory
-    run_checked(&mut universe, &mut spatial, segment_id, 100);
+    run_checked(&mut universe, segment_id, 100);
 
     // Verify items have flowed through the system
     // The sink factory should have consumed items (observable via storage count)
@@ -68,7 +66,6 @@ fn storage_to_factory_flow() {
 #[test]
 fn storage_buffers_between_factories() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     // Limited buffer config for factories — small buffers force items to flow through storage.
@@ -94,10 +91,10 @@ fn storage_buffers_between_factories() {
         .connect_storage_to_factory(0, 1, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run simulation
-    run_checked(&mut universe, &mut spatial, segment_id, 200);
+    run_checked(&mut universe, segment_id, 200);
 
     let storage_count = with_segment(&universe, segment_id, |seg| {
         seg.storages()[0].total_item_count()

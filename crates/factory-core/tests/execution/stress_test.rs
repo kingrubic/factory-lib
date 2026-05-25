@@ -17,7 +17,6 @@ use factory_core::world::graph::{
     GraphConnectionHandle, GraphConnectionKind, GraphEdge, GraphEndpoint, GraphNode,
 };
 use factory_core::world::segment::Segment;
-use factory_spatial::SpatialSim;
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, FactoryId, ITEM_SIZE, ItemBatch, PowerRole, SlotLimitConfigId,
     StorageId,
@@ -42,23 +41,20 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 #[test]
 fn dense_connection_50_inputs() {
     let mut universe = Universe::new();
-    // factory-spatial Step 5c-ii (Pass 3, §3.3): a paired
-    // `SpatialSim::new()` — `run_checked` ticks via `SpatialSim::tick`,
-    // which `expect`s a `segment_spatial` entry per segment, so the
-    // segment must be added through `spatial.add_segment` (delegates
-    // to `Universe::add_segment` then seeds the spatial state). For
-    // this NON-drone stress segment the empty server `SpatialSim` is
-    // byte-identical to the pre-move `universe.run()`.
-    let mut spatial = SpatialSim::new();
+    // factory-spatial GH #112: `run_checked` ticks via the drone-free
+    // `tick_core` helper (the four pub closed-tick seams +
+    // `set_research_blocked` broadcast). This stress segment has no
+    // drones / no stations, so `tick_core` is byte-equivalent to the
+    // pre-#112 `SpatialSim::tick` driver call.
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
     let segment = build_dense_segment(cfg);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
-    run_checked(&mut universe, &mut spatial, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
     let storage_items = universe
@@ -83,18 +79,17 @@ fn dense_connection_50_inputs() {
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut universe = Universe::new();
-    // factory-spatial Step 5c-ii (Pass 3, §3.3): paired `SpatialSim`
-    // (see `dense_connection_50_inputs` for the seed rationale).
-    let mut spatial = SpatialSim::new();
+    // factory-spatial GH #112: drone-free `tick_core` (see
+    // `dense_connection_50_inputs` above).
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)
     let segment = build_dense_segment_with_speeds(cfg);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks
-    run_checked(&mut universe, &mut spatial, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
 
     // Check that we didn't crash and produced something
     let storage_items = universe

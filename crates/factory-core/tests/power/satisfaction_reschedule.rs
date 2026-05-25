@@ -5,11 +5,11 @@
 //! originally scheduled wake time.
 
 use super::super::common::BeltOrderChecker;
+use super::super::common::tick_core;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::power::POWER_SCALE;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 use factory_types::{ItemType, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -26,7 +26,6 @@ const ITEM_A: ItemType = 1;
 #[test]
 fn satisfaction_increase_reschedules_mid_cycle_factories() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -54,12 +53,12 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run a few ticks to let factory start its cycle at 50% satisfaction
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -84,7 +83,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
         .expect("network should exist");
 
     // Run one tick to trigger the satisfaction increase detection
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
 
     let new_satisfaction = universe
@@ -103,7 +102,7 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 
     let mut ticks_run = 11; // Already ran 11 ticks (10 + 1)
     for _ in 0..150 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
         ticks_run += 1;
 
@@ -138,7 +137,6 @@ fn satisfaction_increase_reschedules_mid_cycle_factories() {
 #[test]
 fn multiple_satisfaction_increases_reschedule_correctly() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -165,12 +163,12 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run until factory starts
     let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
     for _ in 0..5 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -190,7 +188,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
     assert_eq!(
         universe
@@ -202,7 +200,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
 
     // Run a bit more
     for _ in 0..10 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
     }
 
@@ -213,7 +211,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
         .unwrap()
         .attach_passive_generator(_gen, power_node_id)
         .expect("network should exist");
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     checker.verify_world(&universe);
     assert_eq!(
         universe
@@ -226,7 +224,7 @@ fn multiple_satisfaction_increases_reschedule_correctly() {
     // Count ticks until first production
     let mut total_ticks = 17; // Already ran 17 ticks
     for _ in 0..200 {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
         checker.verify_world(&universe);
         total_ticks += 1;
 

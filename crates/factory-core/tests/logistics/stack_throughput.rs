@@ -10,10 +10,10 @@
 //! - Global default: `universe.set_stack_size_config(StackSizeConfig::new(n))`
 //! - Global per-item override: `StackSizeConfig::set_for_item(item, n)`
 
+use super::super::common::tick_core;
 use factory_core::logistics::{SlotLimitConfig, StackSizeConfig};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
 use factory_types::{ItemType, StorageId, StorageRef};
 
 const ITEM_A: ItemType = 1;
@@ -36,7 +36,6 @@ const EXPECTED_CYCLES: u32 = 9;
 /// factory output as a single stack, so throughput scales with `stack_size`.
 fn measure_throughput(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -51,10 +50,10 @@ fn measure_throughput(stack_size: u16) -> u32 {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     universe
@@ -66,7 +65,6 @@ fn measure_throughput(stack_size: u16) -> u32 {
 /// (global default) instead of a per-factory override.
 fn measure_throughput_global_default(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     universe.set_stack_size_config(StackSizeConfig::new(stack_size));
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -77,10 +75,10 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     universe
@@ -94,7 +92,6 @@ fn measure_throughput_global_default(stack_size: u16) -> u32 {
 /// and that the default (1) still applies to other item types.
 fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
     let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     // Default=1, but ITEM_B gets a per-item override. ITEM_A (unused here) stays at 1.
     let mut ssc = StackSizeConfig::new(1);
@@ -108,10 +105,10 @@ fn measure_throughput_per_item_override(stack_size: u16) -> u32 {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let seg_id = universe.add_segment(world, segment).unwrap();
 
     for _ in 0..NUM_TICKS {
-        spatial.tick(&mut universe);
+        tick_core(&mut universe);
     }
 
     universe

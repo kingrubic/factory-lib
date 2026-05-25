@@ -12,11 +12,11 @@
 //! detached factory silently retained stale `power_satisfaction` in the
 //! cache. Same shape pre-existing for fluid detach.
 
+use super::super::common::tick_core;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::power_wire_ops::PowerTopologyOp;
 use factory_core::world::{PowerNodeIdRef, Universe, apply_power_topology_ops};
-use factory_spatial::SpatialSim;
 use factory_types::PoweredEntityId;
 use factory_types::{FactoryId, FactoryRef, FluidType, ItemType, PowerNodeRef};
 
@@ -29,7 +29,6 @@ const WATER: FluidType = 1;
 #[test]
 fn power_topology_detach_marks_factory_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -54,14 +53,12 @@ fn power_topology_detach_marks_factory_dirty() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(power_node, 100))
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     // Run a tick so the factory is in steady state, then clear bitmaps.
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
@@ -110,7 +107,6 @@ fn power_topology_detach_marks_factory_dirty() {
 #[test]
 fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = world;
@@ -147,13 +143,11 @@ fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
     let segment = SegmentBuilder::new()
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_a, 100))
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
@@ -200,7 +194,6 @@ fn power_topology_attach_to_equal_satisfaction_network_marks_dirty() {
 #[test]
 fn fluid_detach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = world;
@@ -230,9 +223,7 @@ fn fluid_detach_input_marks_factory_dirty() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
@@ -243,7 +234,7 @@ fn fluid_detach_input_marks_factory_dirty() {
         .unwrap();
 
     // Run a tick so the factory has been observed once, then clear.
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
@@ -279,7 +270,6 @@ fn fluid_detach_input_marks_factory_dirty() {
 #[test]
 fn power_topology_remove_node_split_marks_factories_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let _cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = world;
@@ -328,13 +318,11 @@ fn power_topology_remove_node_split_marks_factories_dirty() {
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_a, 100))
         .factory(FactoryBuilder::source(ITEM_A, 1, 100).with_power_consumer(node_b, 100))
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_a_id = FactoryId::new(0);
     let factory_b_id = FactoryId::new(1);
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
@@ -387,7 +375,6 @@ fn power_topology_remove_node_split_marks_factories_dirty() {
 #[test]
 fn fluid_attach_input_marks_factory_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = world;
@@ -416,15 +403,13 @@ fn fluid_attach_input_marks_factory_dirty() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     let (_fluid_node, fluid_net_ref) = universe.add_fluid_node(segment_id).unwrap();
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();
@@ -450,7 +435,6 @@ fn fluid_attach_input_marks_factory_dirty() {
 #[test]
 fn fluid_attach_output_marks_factory_dirty() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
     let world_id = world;
@@ -478,15 +462,13 @@ fn fluid_attach_output_marks_factory_dirty() {
         .storage(10_000, cfg)
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world_id);
-    let segment_id = spatial
-        .add_segment(&mut universe, world_id, segment)
-        .unwrap();
+    let segment_id = universe.add_segment(world_id, segment).unwrap();
     let factory_id = FactoryId::new(0);
     let factory_ref = FactoryRef::new(segment_id, factory_id);
 
     let (_fluid_node, fluid_net_ref) = universe.add_fluid_node(segment_id).unwrap();
 
-    spatial.tick(&mut universe);
+    tick_core(&mut universe);
     {
         let seg_arc = universe.segment(segment_id).unwrap();
         let mut seg = seg_arc.lock().unwrap();

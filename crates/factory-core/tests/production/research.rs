@@ -3,12 +3,12 @@
 //! Research points are accumulated when factories complete production cycles.
 //! Points accumulate in segment-local counters, merged by Universe after each tick.
 
+use super::super::common::tick_core;
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::production::Recipe;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
-use factory_spatial::SpatialSim;
 use factory_types::{ItemBatch, ItemType, ResearchContribution, ResearchTypeId};
 
 const ITEM_A: ItemType = 1;
@@ -26,7 +26,6 @@ const RESEARCH_BLUE: ResearchTypeId = ResearchTypeId(1);
 #[test]
 fn source_factory_accumulates_research() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -54,12 +53,12 @@ fn source_factory_accumulates_research() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Run enough ticks for multiple cycle completions
     // Cycle takes 5 ticks + pipeline startup
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -77,7 +76,6 @@ fn source_factory_accumulates_research() {
 #[test]
 fn multiple_research_types_accumulate_independently() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -112,10 +110,10 @@ fn multiple_research_types_accumulate_independently() {
         .connect_factory_to_storage(1, 1)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);
@@ -132,7 +130,6 @@ fn multiple_research_types_accumulate_independently() {
 #[test]
 fn drain_returns_points_and_resets() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -160,10 +157,10 @@ fn drain_returns_points_and_resets() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let drained = universe.drain_research();
@@ -180,7 +177,7 @@ fn drain_returns_points_and_resets() {
 
     // Run more ticks — accumulates fresh
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
     assert!(universe.research_points(RESEARCH_RED) > 0);
 }
@@ -192,7 +189,6 @@ fn drain_returns_points_and_resets() {
 #[test]
 fn factory_without_research_does_not_contribute() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -218,10 +214,10 @@ fn factory_without_research_does_not_contribute() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     assert!(
@@ -233,7 +229,6 @@ fn factory_without_research_does_not_contribute() {
 #[test]
 fn no_power_means_no_research() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -252,10 +247,10 @@ fn no_power_means_no_research() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     assert_eq!(
@@ -268,7 +263,6 @@ fn no_power_means_no_research() {
 #[test]
 fn sink_factory_with_research_accumulates() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -298,10 +292,10 @@ fn sink_factory_with_research_accumulates() {
         .connect_factories(0, 0, 1, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..60 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -318,7 +312,6 @@ fn sink_factory_with_research_accumulates() {
 #[test]
 fn multi_segment_research_merges() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -358,11 +351,11 @@ fn multi_segment_research_merges() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, seg1).unwrap();
-    spatial.add_segment(&mut universe, world, seg2).unwrap();
+    universe.add_segment(world, seg1).unwrap();
+    universe.add_segment(world, seg2).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -384,15 +377,14 @@ fn multi_segment_research_merges() {
 /// update themselves (mirroring the per-tick auto-recompute the inline
 /// block used to perform). This helper syncs the bitmap then ticks
 /// once.
-fn tick_once_standalone(universe: &mut Universe, spatial: &mut SpatialSim) {
+fn tick_once_standalone(universe: &mut Universe) {
     universe.sync_research_blocked_bitmap();
-    spatial.tick(universe);
+    tick_core(universe);
 }
 
 #[test]
 fn research_cap_blocks_production() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -420,14 +412,14 @@ fn research_cap_blocks_production() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Set cap at 20 points (2 completions)
     universe.set_research_cap(RESEARCH_RED, 20);
 
     // Run enough ticks for many cycles
     for _ in 0..100 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -454,7 +446,6 @@ fn research_cap_blocks_production() {
 #[test]
 fn research_cap_raise_resumes_production() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -482,14 +473,14 @@ fn research_cap_raise_resumes_production() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Set tight cap
     universe.set_research_cap(RESEARCH_RED, 10);
 
     // Run until capped
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points_before = universe.research_points(RESEARCH_RED);
@@ -507,7 +498,7 @@ fn research_cap_raise_resumes_production() {
 
     // Run more ticks — should resume
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points_after = universe.research_points(RESEARCH_RED);
@@ -520,7 +511,6 @@ fn research_cap_raise_resumes_production() {
 #[test]
 fn drain_unblocks_capped_research() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -548,14 +538,14 @@ fn drain_unblocks_capped_research() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Cap at 10
     universe.set_research_cap(RESEARCH_RED, 10);
 
     // Run until capped
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     assert!(universe.research_points(RESEARCH_RED) >= 10);
@@ -572,7 +562,7 @@ fn drain_unblocks_capped_research() {
 
     // Run more — should resume production
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -585,7 +575,6 @@ fn drain_unblocks_capped_research() {
 #[test]
 fn research_cap_zero_blocks_immediately() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -613,13 +602,13 @@ fn research_cap_zero_blocks_immediately() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Cap at 0 — should block from the start
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -636,7 +625,6 @@ fn research_cap_zero_blocks_immediately() {
 #[test]
 fn uncapped_types_unaffected() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -679,13 +667,13 @@ fn uncapped_types_unaffected() {
         .connect_factory_to_storage(2, 2)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Cap only RED at 0
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..50 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     // RED should be blocked
@@ -710,7 +698,6 @@ fn uncapped_types_unaffected() {
 #[test]
 fn remove_cap_unblocks() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -738,13 +725,13 @@ fn remove_cap_unblocks() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Set cap at 0
     universe.set_research_cap(RESEARCH_RED, 0);
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     assert_eq!(universe.research_points(RESEARCH_RED), 0);
@@ -757,7 +744,7 @@ fn remove_cap_unblocks() {
     universe.wake_research_factories(RESEARCH_RED);
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -770,7 +757,6 @@ fn remove_cap_unblocks() {
 #[test]
 fn multi_segment_research_cap() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -809,14 +795,14 @@ fn multi_segment_research_cap() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, seg1).unwrap();
-    spatial.add_segment(&mut universe, world, seg2).unwrap();
+    universe.add_segment(world, seg1).unwrap();
+    universe.add_segment(world, seg2).unwrap();
 
     // Cap across segments
     universe.set_research_cap(RESEARCH_RED, 20);
 
     for _ in 0..100 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -833,7 +819,6 @@ fn research_slightly_overshoots_cap() {
     // Within a single tick, research can slightly exceed the cap.
     // The blocked set is computed BEFORE segment execution.
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -861,13 +846,13 @@ fn research_slightly_overshoots_cap() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Set cap at 15 (not a multiple of contribution=10)
     universe.set_research_cap(RESEARCH_RED, 15);
 
     for _ in 0..100 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -886,14 +871,8 @@ fn research_slightly_overshoots_cap() {
 
 /// Helper: create a Universe with power, add a no-recipe factory via mutation API,
 /// return (universe, segment_id, factory_id).
-fn setup_no_recipe_factory() -> (
-    Universe,
-    SpatialSim,
-    factory_types::SegmentId,
-    factory_types::FactoryId,
-) {
+fn setup_no_recipe_factory() -> (Universe, factory_types::SegmentId, factory_types::FactoryId) {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -920,7 +899,7 @@ fn setup_no_recipe_factory() -> (
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+    let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Get the factory ID (first factory in the segment)
     let factory_id = {
@@ -932,12 +911,12 @@ fn setup_no_recipe_factory() -> (
             .expect("should have a factory")
     };
 
-    (universe, spatial, segment_id, factory_id)
+    (universe, segment_id, factory_id)
 }
 
 #[test]
 fn set_recipe_with_research_generates_points() {
-    let (mut universe, mut spatial, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set a recipe WITH research via mutation API
     let recipe = Recipe::new(
@@ -962,7 +941,7 @@ fn set_recipe_with_research_generates_points() {
 
     // Run enough ticks for cycles to complete
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points = universe.research_points(RESEARCH_RED);
@@ -974,7 +953,7 @@ fn set_recipe_with_research_generates_points() {
 
 #[test]
 fn change_recipe_changes_research_type() {
-    let (mut universe, mut spatial, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set recipe with RESEARCH_RED
     let recipe_red = Recipe::new(
@@ -998,7 +977,7 @@ fn change_recipe_changes_research_type() {
     .unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let red_before = universe.research_points(RESEARCH_RED);
@@ -1029,7 +1008,7 @@ fn change_recipe_changes_research_type() {
     .unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let red_after = universe.research_points(RESEARCH_RED);
@@ -1046,7 +1025,7 @@ fn change_recipe_changes_research_type() {
 
 #[test]
 fn clear_recipe_stops_research() {
-    let (mut universe, mut spatial, segment_id, factory_id) = setup_no_recipe_factory();
+    let (mut universe, segment_id, factory_id) = setup_no_recipe_factory();
 
     // Set recipe with research
     let recipe = Recipe::new(
@@ -1070,7 +1049,7 @@ fn clear_recipe_stops_research() {
     .unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points_before = universe.research_points(RESEARCH_RED);
@@ -1087,7 +1066,7 @@ fn clear_recipe_stops_research() {
     .unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let points_after = universe.research_points(RESEARCH_RED);
@@ -1100,7 +1079,6 @@ fn clear_recipe_stops_research() {
 #[test]
 fn multiple_research_contributions_per_recipe() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1130,10 +1108,10 @@ fn multiple_research_contributions_per_recipe() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     for _ in 0..30 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);
@@ -1149,7 +1127,6 @@ fn multiple_research_contributions_per_recipe() {
 #[test]
 fn research_blocked_any_type_blocks_factory() {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
         let __w = world;
@@ -1179,14 +1156,14 @@ fn research_blocked_any_type_blocks_factory() {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    spatial.add_segment(&mut universe, world, segment).unwrap();
+    universe.add_segment(world, segment).unwrap();
 
     // Cap only RED at a very low value
     universe.set_research_cap(RESEARCH_RED, 10);
     // Blue is uncapped
 
     for _ in 0..100 {
-        tick_once_standalone(&mut universe, &mut spatial);
+        tick_once_standalone(&mut universe);
     }
 
     let red = universe.research_points(RESEARCH_RED);
