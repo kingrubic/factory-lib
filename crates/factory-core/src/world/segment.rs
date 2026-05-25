@@ -772,15 +772,12 @@ impl Segment {
         &self.research_counters
     }
 
-    /// Sets the bitmap of research types that are currently at their cap.
-    /// Called by the `factory_spatial::SpatialSim::tick` pre-drain loop
-    /// before the closed core tick (factory-spatial Step 5c-ii).
-    ///
-    /// `pub` STAY-core seam (5c-ii): the relocated `SpatialSim::tick`
-    /// drone pre-phase calls this cross-crate (verbatim from the former
-    /// `Universe::run` pre-drain loop). Pure visibility promotion, zero
-    /// behavior (diff-gate audited).
-    pub fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
+    /// Refreshes the per-segment mirror of the universe-level
+    /// research-blocked bitmap. Called once per tick from
+    /// `Universe::run_closed_tick_core_wave`'s broadcast prelude,
+    /// immediately before the parallel segment dispatch reads the
+    /// mirror via [`Self::is_research_blocked`].
+    pub(crate) fn set_research_blocked(&mut self, blocked: &PackedBitmap) {
         self.research_blocked.clone_from(blocked);
     }
 

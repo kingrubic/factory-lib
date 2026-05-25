@@ -2275,6 +2275,41 @@ impl Universe {
         let _span = info_span!("closed_tick_core_wave").entered();
         let current_tick = self.current_tick;
 
+        // Per-segment broadcast of the universe-level research-blocked
+        // bitmap to each `Segment::research_blocked` mirror. The wave
+        // below reads the mirror inside the parallel segment hot loop
+        // (`Segment::is_research_blocked[_disjoint]` — segment.rs,
+        // scalar_exec.rs, batch_exec.rs) without taking the universe
+        // lock, so the mirror must be current before the worker
+        // dispatch.
+        //
+        // Substrate-only, wakeless `clone_from`. The authoritative
+        // bitmap is mutated exclusively via
+        // [`Self::replace_research_blocked_bitmap`] from
+        // `factory_protocol::mutation::apply_universe_op`, which the
+        // server/client drain BEFORE entering the composition driver's
+        // tick — so the value is invariant across every addon hook
+        // above. The refresh happens at the head of the wave (rather
+        // than the tail of `run_closed_tick_core_pre`) so the mirror
+        // update is an immediate precondition of the read: a
+        // hypothetical second composition addon mutating the bitmap
+        // during its `core_effect_phase` would still produce a fresh
+        // mirror here.
+        //
+        // Pre-Phase 5 this walk shared a segment-loop with the
+        // drone-effect drain inside the legacy `run_closed_tick`
+        // pre-phase; it lived in the spatial addon's
+        // `core_effect_phase` between the spatial extraction and now
+        // for byte-identity, then relocated here so the closed core
+        // owns its own per-segment state synchronization.
+        {
+            let _span = info_span!("broadcast_research_blocked").entered();
+            for segment_arc in self.all_segment_arcs() {
+                let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                segment.set_research_blocked(&self.research_blocked_bitmap);
+            }
+        }
+
         // Per-segment power lookups read directly off the `&PowerNetwork`
         // ref tables built below — no precomputed `Vec<u64>` snapshots.
         // `PowerNetworkId` is world-local, so each world gets its own

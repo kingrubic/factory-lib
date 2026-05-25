@@ -2868,24 +2868,25 @@ impl crate::composition::Addon for SpatialSim {
         const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
         self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
 
-        // -- core+drone pre-phase: broadcast research-blocked bitmap
-        // (core, wakeless `clone_from`) and drain the per-segment effect
-        // apply queue (drone). Verbatim from the former `run_closed_tick`
-        // pre-phase loop — same `all_segments_with_ids()` order, same
-        // per-segment single segment-lock + spatial-lock, same statement
-        // order; the deleted `Segment::drain_and_process_drone_events_at`
-        // wrapper is inlined statement-for-statement via the byte-neutral
-        // 5c-i-a `port_power_parts_mut()` disjoint accessor (the
-        // identical refs the wrapper took internally). Drone
-        // side-effects flow exclusively through this queue (server-local
-        // + client wire-ingest); cancellations applied by
+        // -- drone pre-phase: drain the per-segment effect apply
+        // queue. Same `all_segments_with_ids()` order and per-segment
+        // single segment-lock + spatial-lock as the former
+        // `run_closed_tick` pre-phase loop; the deleted
+        // `Segment::drain_and_process_drone_events_at` wrapper is
+        // inlined statement-for-statement via the byte-neutral 5c-i-a
+        // `port_power_parts_mut()` disjoint accessor (the identical
+        // refs the wrapper took internally). Drone side-effects flow
+        // exclusively through this queue (server-local + client
+        // wire-ingest); cancellations applied by
         // `apply_due_demand_expirations` above. Runs after the
-        // orchestrator's `run_closed_tick_core_pre()`.
+        // orchestrator's `run_closed_tick_core_pre()`; the substrate
+        // research-blocked broadcast this loop once shared with the
+        // drone drain now lives at the head of
+        // `Universe::run_closed_tick_core_wave`.
         {
             let _span = info_span!("segment_pre_phase").entered();
             for (seg_id, segment_arc) in core.all_segments_with_ids() {
                 let mut segment = segment_arc.lock().expect("segment lock poisoned");
-                segment.set_research_blocked(core.research_blocked_bitmap());
                 let mut spatial = self
                     .segment_spatial
                     .get(&seg_id)
