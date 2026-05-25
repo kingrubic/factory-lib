@@ -35,7 +35,7 @@ pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldB
 pub use factory_spatial_types::{DemandExpired, FlightInfo};
 
 use factory_spatial::mutation::AppliedSpatialSegmentMutation;
-use factory_types::Ticks;
+use factory_types::{Ticks, WorldId};
 use rkyv::{Archive, Deserialize, Serialize};
 use std::sync::Arc;
 
@@ -120,20 +120,47 @@ pub struct SpatialTick {
     /// bucket is shared across every subscriber of that world without
     /// re-cloning the inner `AppliedSpatialSegmentMutation` payloads.
     pub spatial_segment_mutations_applied: Arc<[AppliedSpatialSegmentMutation]>,
+    /// Phase 7f / #109 — SF1: per-world spatial-side checksums, the
+    /// spatial sibling of `factory_protocol::ServerTick.world_checksums`.
+    /// Hashed via [`factory_spatial::SpatialSim::world_state_hash`]
+    /// (one rkyv serialize of the canonical per-world repr → xxh3).
+    /// Non-empty only on `CHECKSUM_INTERVAL_TICKS`-cadenced ticks,
+    /// **paired with `ServerTick.world_checksums` on the same
+    /// simulation tick** (the server emits `SpatialTick` immediately
+    /// before the matching `ServerTick` per the existing pre-#109
+    /// emit-order contract). Filtered server-side per client by
+    /// `assigned_worlds` (same per-world filter shape as
+    /// `world_checksums`). Empty `Arc<[_]>` on off-cadence ticks.
+    ///
+    /// Closes the per-world desync-detection coverage gap that the
+    /// closed-core boundary left open: `Universe::world_state_hash`
+    /// (→ `World::state_hash`) hashes core-only state, so spatial-
+    /// owned per-station drone counts would silently escape the
+    /// checksum loop. The client compares this field against its
+    /// local `SpatialSim::world_state_hash(host.universe(), world_id)`
+    /// in `handle_tick_post_sync_phase_inner`'s desync-detection loop
+    /// (alongside the core-side `world_checksums` comparison) and
+    /// emits a single `RequestResync` if either mismatches.
+    pub spatial_world_checksums: Arc<[(WorldId, u64)]>,
 }
 
 impl SpatialTick {
     /// Phase 7e-followup (#115) test convenience: build a
-    /// `SpatialTick` with no spatial-segment mutations applied (empty
-    /// `Arc<[_]>`). Use for tests that only exercise the drone-outputs
-    /// path; production / wire-end-to-end paths construct the struct
-    /// directly so the `spatial_segment_mutations_applied` field is
-    /// explicit at the call site.
+    /// `SpatialTick` with no spatial-segment mutations applied
+    /// **and no per-world spatial checksums** (both empty `Arc<[_]>`).
+    /// Use for tests that only exercise the drone-outputs path;
+    /// production / wire-end-to-end paths construct the struct
+    /// directly so the `spatial_segment_mutations_applied` /
+    /// `spatial_world_checksums` fields are explicit at the call
+    /// site. Phase 7f / #109 — SF1 extended this constructor to also
+    /// default the new `spatial_world_checksums` field; existing
+    /// test callers stay unchanged.
     pub fn new_drone_only(tick: Ticks, drone_outputs: DroneSegmentOutputs) -> Self {
         Self {
             tick,
             drone_outputs,
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
+            spatial_world_checksums: Arc::from(Vec::new()),
         }
     }
 }
@@ -265,7 +292,27 @@ impl SpatialTick {
 ///   mismatch the segment's actual owner). Never constructed, never
 ///   matched on — dead code at apply time. `factory_core::world::SAVE_VERSION`
 ///   unchanged; `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 9;
+/// - `10`: factory-spatial Phase 7f (closed-core boundary, #109) — SF1
+///   per-world spatial checksum. [`SpatialTick`] gains
+///   `spatial_world_checksums: Arc<[(WorldId, u64)]>`, the spatial
+///   sibling of `factory_protocol::ServerTick.world_checksums`. Emitted
+///   on the same `CHECKSUM_INTERVAL_TICKS` cadence by the server's
+///   `execute_tick_impl`, computed via
+///   [`factory_spatial::SpatialSim::world_state_hash`]
+///   (one rkyv serialize of the canonical per-world repr → xxh3,
+///   mirrors `World::state_hash`'s `WorldHashRepr` pattern). Closes
+///   the per-world desync-detection coverage gap that the closed-core
+///   boundary left open: pre-10 production used
+///   `Universe::world_state_hash` (→ core-only `World::state_hash`),
+///   so spatial-owned per-station drone counts would silently escape
+///   the checksum loop. The client compares this field against its
+///   local `SpatialSim::world_state_hash` in the existing
+///   `handle_tick_post_sync_phase_inner` desync-detection loop and
+///   emits a single `RequestResync` on either mismatch.
+///   `factory_core::world::SAVE_VERSION` unchanged;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged (only `SpatialTick`
+///   grows a field; no factory-protocol type changes shape).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 10;
 
 #[cfg(test)]
 mod tests {
@@ -324,11 +371,44 @@ mod tests {
             tick: 100,
             drone_outputs: DroneSegmentOutputs::default(),
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
+            spatial_world_checksums: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
         assert_eq!(archived.tick, 100);
         assert!(archived.drone_outputs.flights.is_empty());
         assert!(archived.spatial_segment_mutations_applied.is_empty());
+        assert!(archived.spatial_world_checksums.is_empty());
+    }
+
+    /// Phase 7f / #109 — SF1: round-trip with a non-empty
+    /// `spatial_world_checksums` payload. Catches schema regressions
+    /// on the new wire field shape (`(WorldId, u64)` tuples on the
+    /// `Arc<[_]>` carrier). Native-side deserialize verifies the full
+    /// tuple values survive byte-for-byte.
+    #[test]
+    fn spatial_tick_rkyv_roundtrip_with_world_checksums() {
+        use factory_types::WorldId;
+        let st = SpatialTick {
+            tick: 64,
+            drone_outputs: DroneSegmentOutputs::default(),
+            spatial_segment_mutations_applied: Arc::from(Vec::new()),
+            spatial_world_checksums: Arc::from(vec![
+                (WorldId(0), 0xDEAD_BEEF_FEED_FACEu64),
+                (WorldId(2), 0x0123_4567_89AB_CDEFu64),
+            ]),
+        };
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
+        let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
+        assert_eq!(rt.tick, 64);
+        assert_eq!(rt.spatial_world_checksums.len(), 2);
+        assert_eq!(
+            rt.spatial_world_checksums[0],
+            (WorldId(0), 0xDEAD_BEEF_FEED_FACEu64)
+        );
+        assert_eq!(
+            rt.spatial_world_checksums[1],
+            (WorldId(2), 0x0123_4567_89AB_CDEFu64)
+        );
     }
 }

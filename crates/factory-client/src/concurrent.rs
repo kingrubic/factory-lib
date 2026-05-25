@@ -284,6 +284,13 @@ impl ConcurrentNetworkedClient {
                     spatial.tick,
                     spatial.drone_outputs,
                 );
+                // Phase 7f / #109 — SF1: mirror the bare-client path's
+                // stash of the per-world spatial checksums for the
+                // post-sync desync-detection loop. Always-stash (even
+                // empty Arc on off-cadence ticks) so a previous tick's
+                // value doesn't leak forward.
+                sim_state.pending_spatial_world_checksums =
+                    std::sync::Arc::clone(&spatial.spatial_world_checksums);
                 // Phase 7e-followup (#115): mirror the bare-client
                 // path's `spatial_segment_mutations_applied` drain.
                 let mut outputs: Vec<ClientOutput> = Vec::new();

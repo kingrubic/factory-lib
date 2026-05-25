@@ -354,15 +354,18 @@ introduced during 7a:
   bridging required.
 - `Segment::mark_stations_dirty_batch` (7a-iii) — **re-classified by
   Phase 7e Commit B (#108) as permanent cross-cutting cache infra**,
-  NOT retired. The new pub
-  `SpatialSim::apply_station_drone_count_change` seam is the
-  canonical post-#108 cross-crate caller (same shape as the pre-#108
-  Channel-A drain caller); `cache_tracking` is auxiliary client-cache
-  infrastructure (not part of the substrate↔consumer state cut), so
-  the cross-crate marker is legitimate permanent surface (§(a) Phase
-  7e analysis). #109's spatial-wire `station_counts` projection may
-  obviate the marker for drone-count cache entries specifically (by
-  changing the cache source).
+  NOT retired. **Phase 7f (#109) PROMOTED this seam to a load-bearing
+  per-flight caller**: the per-flight Dispatch / Return cache-freshness
+  fix (the MF1 codex-DESIGN-pressure-test caught) calls
+  `mark_stations_dirty_batch` from `SpatialSim::core_effect_phase`
+  (collecting affected station IDs from drained scheduler events),
+  so this marker is now the lockstep link between every spatial-side
+  drone-count mutation path (post-#108 player mutations via
+  `apply_station_drone_count_change`; #109 per-flight scheduler events
+  via `core_effect_phase`) and the dirty-driven client cache.
+  `cache_tracking` is auxiliary client-cache infrastructure (not part
+  of the substrate↔consumer state cut), so the cross-crate marker is
+  legitimate permanent surface (§(a) Phase 7e analysis).
 
 ### Failure ordering: **sequence order** (the new paradigm)
 
@@ -506,10 +509,55 @@ The cut is feasible by the litmus; the work below is the known cost:
    fields added). Parity 5/5 (wake_traj + state_traj BYTE-IDENTICAL,
    asserted NOT re-recorded — no wake-site moves, no parity-golden
    exercises `SetStationDroneCount`).
-2. **Client replication path** — counts source from a new per-segment
+2. ~~**Client replication path** — counts source from a new per-segment
    drone-count projection on `SpatialTick`/`DroneSegmentOutputs`
    instead of `StationInfo` segment-sync. Same *kind* of work as
-   Step 5a-ii. Largest single work item.
+   Step 5a-ii. Largest single work item.~~ **Closed by #109 (Phase 7f).**
+   The original "add a `station_counts` wire projection" framing was
+   obsoleted by #104 (Phase 7a-iii) — the cache-source split it
+   landed (`SyncFromSegmentAndSpatial`) already joins per-station
+   drone counts from spatial side, and the existing per-flight
+   `DroneSegmentOutputs.flights` carrier + #115's
+   `SpatialTick.spatial_segment_mutations_applied` together keep the
+   client's mirror `SegmentStationSpatialIndex` lockstep with the
+   server. The actual residual gaps (caught by codex DESIGN pressure-
+   testing the "obsolete" claim):
+   * **MF1 — cache freshness on flight Dispatch / Return.**
+     `apply_scheduler_event` mutated the spatial-side counts but had
+     no `&mut Segment` handle, so the dirty-driven
+     `StationCacheEntry::sync_from_segment_and_spatial` never re-synced
+     until some unrelated mutation dirtied the segment. Fixed in
+     `SpatialSim::core_effect_phase` (collects affected station IDs
+     from drained scheduler events, calls `segment.mark_stations_dirty_batch`
+     once per segment after the drain — same shape as
+     `apply_station_drone_count_change`'s post-#108 site).
+   * **SF1 — per-world checksum gap.** Production desync detection
+     uses `Universe::world_state_hash` → `World::state_hash` which is
+     core-only; spatial-side drone-count divergence between server
+     and client would silently escape the per-world checksum loop.
+     New `SpatialSim::world_state_hash(core, world_id)` (the spatial
+     sibling, mirrors `World::state_hash`'s `WorldHashRepr` pattern:
+     one rkyv serialize of the canonical per-world repr → xxh3),
+     emitted via new `SpatialTick.spatial_world_checksums` field on
+     the same `CHECKSUM_INTERVAL_TICKS` cadence as
+     `ServerTick.world_checksums`, compared client-side in
+     `handle_tick_post_sync_phase_inner`'s existing desync loop.
+   `SPATIAL_PROTOCOL_VERSION` 9 → 10 (additive `SpatialTick` field);
+   `PROTOCOL_VERSION` / `SAVE_VERSION` unchanged. wake_traj +
+   state_traj BYTE-IDENTICAL (no wake-site or state changes —
+   `mark_stations_dirty_batch` mutates a `#[rkyv(with = Skip)]`
+   scratch field absent from snapshots/hashes; `world_state_hash`
+   is read-only). 2 new tests in
+   `crates/factory-client/tests/modes.rs`:
+   `drone_count_cache_refresh_after_dispatch_and_return` (verified
+   load-bearing during development — fails without MF1 with `left: 4
+   stale-cache, right: 3 post-Dispatch`),
+   `spatial_world_state_hash_detects_drone_count_divergence`
+   (deterministic equality + divergence detection). Phase 7's main
+   thread closes with #109. **`Segment::mark_stations_dirty_batch`
+   was PROMOTED by #109, not retired** — its doc comment was updated
+   to reflect that #109 depends on this surface for per-flight cache
+   freshness.
 3. **Per-segment SoA column layout** of the spatial-side station
    index — concrete column placement, alignment, and the
    conservation-invariant move.

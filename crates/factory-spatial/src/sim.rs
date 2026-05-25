@@ -1917,6 +1917,59 @@ impl SpatialSim {
         xxhash_rust::xxh3::xxh3_64(&bytes)
     }
 
+    /// Returns a 64-bit hash of the per-world spatial-side state for
+    /// `world_id`, or `None` if no world with `id` exists.
+    ///
+    /// Phase 7f / #109 — SF1: production per-world desync detection
+    /// uses `ServerTick.world_checksums` (core-only, via
+    /// `Universe::world_state_hash` → `World::state_hash`). That hash
+    /// does NOT cover spatial-owned state — so drone-count divergence
+    /// between server and client would silently escape the checksum
+    /// loop. This method is the spatial sibling, emitted on
+    /// `SpatialTick.spatial_world_checksums` at the same
+    /// `CHECKSUM_INTERVAL_TICKS` cadence and compared client-side in
+    /// `handle_tick_post_sync_phase_inner`.
+    ///
+    /// Recipe mirrors [`Self::state_hash`] / [`factory_core::world::
+    /// World::state_hash`]: builds one canonical per-world repr
+    /// (`Vec<(SegmentId, SegmentSpatialState)>`, ascending
+    /// `SegmentId`), serializes once via rkyv, hashes with xxh3.
+    /// For a world that exists but has zero owned segments, the empty
+    /// `Vec` serializes to a stable byte pattern → stable hash (both
+    /// sides agree, no false desync).
+    ///
+    /// *Canonical-but-slow*: allocates the per-world repr + the full
+    /// serialized buffer on every call. At `CHECKSUM_INTERVAL_TICKS`
+    /// (= 32) cadence at 32 TPS this fires ~1× per world per second
+    /// of wall-clock — same shape as the existing
+    /// `World::state_hash`.
+    pub fn world_state_hash(&self, core: &Universe, world_id: WorldId) -> Option<u64> {
+        // Existence check first — mirrors `Universe::world_state_hash`'s
+        // `worlds.get(id)` Option contract. `worlds().any(...)` is the
+        // ID-only iterator documented for callers that don't need
+        // `&World` (codex DESIGN r1 SF2: no `has_world` accessor exists).
+        if !core.worlds().any(|id| id == world_id) {
+            return None;
+        }
+        // BTreeMap iteration is sorted by SegmentId, so the post-filter
+        // sequence is the canonical ascending-SegmentId per-world order.
+        // Clone each per-segment state out under its own lock; the
+        // resulting Vec is the rkyv repr (one serialize, one hash —
+        // mirrors `World::state_hash`'s `WorldHashRepr` pattern).
+        let repr: Vec<(SegmentId, SegmentSpatialState)> = self
+            .segment_spatial
+            .iter()
+            .filter(|(seg_id, _)| core.world_for_segment(**seg_id) == Some(world_id))
+            .map(|(seg_id, spatial_arc)| {
+                let spatial = spatial_arc.lock().expect("spatial lock poisoned");
+                (*seg_id, spatial.clone())
+            })
+            .collect();
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&repr)
+            .expect("per-world SegmentSpatialState repr rkyv serialization is infallible");
+        Some(xxhash_rust::xxh3::xxh3_64(&bytes))
+    }
+
     /// Serializes the paired `(core, self)` into a self-contained,
     /// versioned save blob.
     ///
@@ -2867,8 +2920,35 @@ impl crate::composition::Addon for SpatialSim {
                 // (the joined values in CapacityUpdate now match the
                 // pre-7c snapshot-at-apply-time values exactly).
                 spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
+                // Phase 7f / #109 — MF1: collect owner stations whose
+                // drone counts the scheduler events will change, so
+                // the dirty-driven client station cache re-syncs.
+                // `apply_scheduler_event` mutates
+                // `SegmentStationSpatialIndex::{available,in_flight}_{local,global}_drones`
+                // (joined into `StationCacheEntry` via
+                // `SyncFromSegmentAndSpatial`) but doesn't dirty the
+                // cache itself (the spatial state holds no `Segment`
+                // handle). Same shape as the post-
+                // `apply_station_drone_count_change` site at
+                // `sim.rs:2374` (the #108 player-mutation path);
+                // here covers the per-flight Dispatch/Return path.
+                // The marker is a no-op in server-only builds (the
+                // `client-cache-tracking` feature gate).
+                let mut affected_stations: Vec<StationId> =
+                    Vec::with_capacity(scheduler_events.len());
                 for se in &scheduler_events {
                     crate::segment_spatial_state::apply_scheduler_event(&mut spatial, id, se);
+                    match se.kind {
+                        SchedulerEventKind::Dispatch { owner, .. }
+                        | SchedulerEventKind::Return { owner, .. } => {
+                            affected_stations.push(owner.station);
+                        }
+                    }
+                }
+                if !affected_stations.is_empty() {
+                    affected_stations.sort_unstable();
+                    affected_stations.dedup();
+                    segment.mark_stations_dirty_batch(&affected_stations);
                 }
             }
         }

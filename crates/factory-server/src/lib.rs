@@ -3569,6 +3569,25 @@ fn execute_tick_impl(
         BTreeMap::new()
     };
 
+    // Phase 7f / #109 — SF1: per-world SPATIAL checksum companion, on
+    // the same `CHECKSUM_INTERVAL_TICKS` cadence and same per-client
+    // filter shape as `world_hashes` above. Closes the per-world
+    // desync-detection coverage gap that the closed-core boundary left
+    // open: `World::state_hash` is core-only, so spatial-owned drone
+    // counts would silently escape the checksum loop. Computed via
+    // `SpatialSim::world_state_hash` (one rkyv serialize of the
+    // canonical per-world repr → xxh3). The keys are exactly
+    // `world_hashes`'s keys — `Universe::worlds_iter()`'s IDs — so the
+    // per-client filter pairs naturally.
+    let spatial_world_hashes: BTreeMap<WorldId, u64> = if !world_hashes.is_empty() {
+        world_hashes
+            .keys()
+            .filter_map(|&id| spatial.world_state_hash(universe, id).map(|h| (id, h)))
+            .collect()
+    } else {
+        BTreeMap::new()
+    };
+
     // Pre-bucket applied mutations once per world so per-client SendTick
     // fan-out picks up shared `Arc<[_]>` slices instead of deep-cloning
     // `AppliedSegmentMutation` payloads N times. Single-world clients
@@ -3645,6 +3664,22 @@ fn execute_tick_impl(
                 .into()
         };
 
+        // Phase 7f / #109 — SF1: per-client filter of the spatial-
+        // checksum map. Same shape as `world_checksums` above; both
+        // ride the same cadence so a client receives both halves on
+        // the same tick (paired comparison in
+        // `handle_tick_post_sync_phase_inner`'s desync-detection loop).
+        let spatial_world_checksums: Arc<[(WorldId, u64)]> = if spatial_world_hashes.is_empty() {
+            Arc::from([])
+        } else {
+            state
+                .assigned_worlds
+                .iter()
+                .filter_map(|wid| spatial_world_hashes.get(wid).map(|&h| (*wid, h)))
+                .collect::<Vec<_>>()
+                .into()
+        };
+
         let segment_mutations_for_client: Arc<[AppliedSegmentMutation]> =
             arc_for_assigned_worlds(&segment_buckets, &state.assigned_worlds);
         let world_mutations_for_client: Arc<[AppliedWorldMutation]> =
@@ -3672,6 +3707,7 @@ fn execute_tick_impl(
                 tick: current,
                 drone_outputs,
                 spatial_segment_mutations_applied: spatial_mutations_for_client,
+                spatial_world_checksums,
             },
         });
         outputs.push(ServerOutput::SendTick {

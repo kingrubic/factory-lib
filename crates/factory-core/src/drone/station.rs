@@ -70,8 +70,15 @@ pub struct StationSlotInfo {
 /// Built by [`crate::world::Segment::station_info_core_fields`];
 /// `factory_spatial::SpatialSim::station_info` joins it with the
 /// spatial-side `coordinates` / `network_id` / 4 drone counts to
-/// rebuild the full [`StationInfo`]. Transitional shape — #109
-/// reworks the client's `StationInfo` sourcing.
+/// rebuild the full [`StationInfo`]. **Steady-state shape** post-#109
+/// — the original `#109` plan to add a separate `station_counts` wire
+/// projection was obsoleted by #104 (the cache-source split already
+/// joins counts from spatial side); the residual cache-freshness gap
+/// closed via the per-flight `mark_stations_dirty_batch` call in
+/// `SpatialSim::core_effect_phase`. Renamed pieces from
+/// `StationInfo` proper are tracked in
+/// [`closed-core-boundary.md`](https://github.com/richkcho/factory-lib/blob/main/docs/claude/closed-core-boundary.md)
+/// §7.
 #[derive(Debug, Clone, Default)]
 pub struct StationInfoCoreFields {
     /// Station configuration.

@@ -597,6 +597,20 @@ pub struct SimState {
     /// teardown and emits one [`ClientOutput::Cancelled`] per entry,
     /// then clears the slot. Always empty between ticks.
     pub(crate) drained_cancellations_this_tick: Vec<(ScheduledMutationHandle, CancellationReason)>,
+    /// Phase 7f / #109 — SF1 transient handoff slot for the per-world
+    /// SPATIAL checksums received on `SpatialTick.spatial_world_checksums`
+    /// (the spatial sibling of `ServerTick.world_checksums`). The paired
+    /// `ReceiveSpatialTick` handler ([`NetworkedClient::handle_spatial_tick`]
+    /// and the `concurrent.rs` mirror) stashes the value here so the
+    /// post-sync phase ([`handle_tick_post_sync_phase_inner`]) can
+    /// fold it into the desync-detection loop alongside the core
+    /// `world_checksums` plumbed through [`NetworkedClient::handle_tick`]
+    /// from `ReceiveTick`. Cleared (`take`d into a local) at compare
+    /// time so an off-cadence tick (empty payload) overwrites it
+    /// cleanly. Empty between ticks except during the
+    /// SpatialTick→ReceiveTick window (which is always within a single
+    /// process step since the server emits the pair back-to-back).
+    pub(crate) pending_spatial_world_checksums: Arc<[(WorldId, u64)]>,
     /// Phase 2J — wire-input buffer for state-mutating ClientInputs
     /// arriving while `awaiting_resync == true`. Resync-bundle inputs
     /// (`ReceiveUniverseContext`, `ReceiveWorldSnapshot`,
@@ -715,6 +729,7 @@ impl NetworkedClient {
                 last_drone_apply_tick: 0,
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
+                pending_spatial_world_checksums: Arc::from(Vec::new()),
                 buffered_inputs: std::collections::VecDeque::new(),
                 deferred_world_bundles: std::collections::BTreeMap::new(),
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
@@ -754,6 +769,7 @@ impl NetworkedClient {
                 last_drone_apply_tick: 0,
                 pending_cancellations: std::collections::BTreeMap::new(),
                 drained_cancellations_this_tick: Vec::new(),
+                pending_spatial_world_checksums: Arc::from(Vec::new()),
                 buffered_inputs: std::collections::VecDeque::new(),
                 deferred_world_bundles: std::collections::BTreeMap::new(),
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
@@ -1575,6 +1591,13 @@ impl NetworkedClient {
             spatial.tick,
             spatial.drone_outputs,
         );
+        // Phase 7f / #109 — SF1: stash the per-world SPATIAL checksums
+        // for the post-sync desync-detection loop to fold in alongside
+        // the core `world_checksums` plumbed through `handle_tick` from
+        // `ReceiveTick`. Always-stash (even empty Arc on off-cadence
+        // ticks) so a previous tick's value doesn't leak forward.
+        self.sim_state.pending_spatial_world_checksums =
+            Arc::clone(&spatial.spatial_world_checksums);
         // Phase 7e-followup (#115): surface the server's authoritative
         // spatial-segment apply results. The client's local
         // `apply_scheduled_spatial_mutations_impl` (in `tick_sim`)
@@ -2086,29 +2109,74 @@ pub fn handle_tick_post_sync_phase_inner(
     // requests (via `awaiting_resync`) until a `UniverseSnapshot`
     // arrives and clears the flag, so a persistent mismatch can't spam
     // the server.
+    //
+    // Phase 7f / #109 — SF1: also fold in the per-world SPATIAL
+    // checksums stashed by the paired `ReceiveSpatialTick` handler
+    // (always-`take` to clear the stash even when empty so a previous
+    // tick's value doesn't leak forward). Mismatch on either core or
+    // spatial half triggers the same single-`RequestResync` flow.
+    // Spatial mismatch is the load-bearing addition: pre-SF1, the
+    // closed-core boundary's `World::state_hash` was core-only, so
+    // drone-count divergence on the spatial side would silently
+    // escape the checksum loop.
+    let spatial_checksums = std::mem::replace(
+        &mut sim_state.pending_spatial_world_checksums,
+        Arc::from(Vec::new()),
+    );
+    let spatial_checksum_map: std::collections::BTreeMap<WorldId, u64> =
+        spatial_checksums.iter().copied().collect();
     if !world_checksums.is_empty() && !sim_state.awaiting_resync {
-        for &(world_id, server_hash) in world_checksums.iter() {
-            let local_hash = host.universe().world_state_hash(world_id);
-            let mismatch = local_hash != Some(server_hash);
-            if mismatch {
+        for &(world_id, server_core_hash) in world_checksums.iter() {
+            let local_core_hash = host.universe().world_state_hash(world_id);
+            let core_mismatch = local_core_hash != Some(server_core_hash);
+            // Phase 7f / #109 — SF1: spatial half of the per-world
+            // checksum. The server's `spatial_world_hashes` keys ==
+            // `world_hashes` keys (factory-server::lib.rs SF1 emit),
+            // so every server-checksummed world should have a paired
+            // spatial entry on cadenced ticks. If absent (e.g., a
+            // pre-SF1 server sending only the core half), treat as a
+            // server-side omission rather than a mismatch — the core
+            // comparison still catches structural divergence.
+            let spatial_mismatch = match spatial_checksum_map.get(&world_id).copied() {
+                Some(server_spatial_hash) => {
+                    let local_spatial_hash = spatial.world_state_hash(host.universe(), world_id);
+                    local_spatial_hash != Some(server_spatial_hash)
+                }
+                None => false,
+            };
+            if core_mismatch || spatial_mismatch {
                 let at_tick = host.universe().current_tick();
-                match local_hash {
-                    Some(h) => warn!(
-                        "Client-side desync detected at tick {} (world {:?}): \
-                         local={:016x}, server={:016x}; requesting resync",
-                        at_tick, world_id, h, server_hash
-                    ),
-                    None => warn!(
-                        "Client-side structural divergence at tick {} (world {:?} \
-                         not present locally, server={:016x}); requesting resync",
-                        at_tick, world_id, server_hash
-                    ),
+                if core_mismatch {
+                    match local_core_hash {
+                        Some(h) => warn!(
+                            "Client-side desync detected at tick {} (world {:?}, core): \
+                             local={:016x}, server={:016x}; requesting resync",
+                            at_tick, world_id, h, server_core_hash
+                        ),
+                        None => warn!(
+                            "Client-side structural divergence at tick {} (world {:?} \
+                             not present locally, server core={:016x}); requesting resync",
+                            at_tick, world_id, server_core_hash
+                        ),
+                    }
+                }
+                if spatial_mismatch {
+                    let server_spatial = spatial_checksum_map.get(&world_id).copied().unwrap_or(0);
+                    let local_spatial = spatial.world_state_hash(host.universe(), world_id);
+                    warn!(
+                        "Client-side desync detected at tick {} (world {:?}, spatial): \
+                         local={:?}, server={:016x}; requesting resync",
+                        at_tick, world_id, local_spatial, server_spatial
+                    );
                 }
                 sim_state.awaiting_resync = true;
                 // Phase 2J: checksum mismatch is a full-resync signal.
+                // `local_checksum` reports the core-side local hash
+                // (the existing wire contract); the spatial half is
+                // included in the warn log above.
                 outputs.push(ClientOutput::RequestResync {
                     at_tick,
-                    local_checksum: local_hash,
+                    local_checksum: local_core_hash,
                     world_subset: None,
                 });
                 break; // one resync request per tick

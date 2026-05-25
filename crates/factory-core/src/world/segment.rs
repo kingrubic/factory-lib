@@ -2356,10 +2356,15 @@ impl Segment {
     /// in `commit_segment_batch_paired` retires when #108 deletes the
     /// channel.
     ///
-    /// `#109` (the spatial-wire `station_counts` projection for the
-    /// client cache) may eventually obviate the marker for drone-count
-    /// cache entries specifically by changing the cache source; this
-    /// surface stays usable until then.
+    /// Phase 7f (#109) **promoted this seam to a load-bearing per-flight
+    /// caller**, not retired it. The original `station_counts` wire-
+    /// projection design was obsoleted by the #104 cache-source split
+    /// (counts already join from spatial side); the remaining gap was
+    /// cache freshness on per-flight Dispatch / Return scheduler events,
+    /// which `SpatialSim::core_effect_phase` now closes by collecting
+    /// the owner station IDs from drained events and calling
+    /// `mark_stations_dirty_batch` once per segment (same shape as
+    /// `apply_station_drone_count_change`'s post-#108 call site).
     pub fn mark_stations_dirty_batch(&mut self, ids: &[StationId]) {
         let arena_len = self.port_state.station_arrays().len();
         for &id in ids {
