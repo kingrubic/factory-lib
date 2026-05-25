@@ -15,7 +15,6 @@ mod power {
     mod passive_consumer;
     mod satisfaction_reschedule;
     mod satisfaction_sync;
-    mod station_demand;
     // Tests assert against client-cache-tracking bitmap state, which
     // doesn't exist in server-only builds.
     #[cfg(feature = "client-cache-tracking")]

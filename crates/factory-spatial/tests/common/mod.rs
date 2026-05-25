@@ -1,24 +1,29 @@
-//! Drone-builder subset COPIED VERBATIM from
-//! `factory-core/tests/common/{mod.rs,segments.rs}` for the relocated
-//! parity oracle (factory-spatial Step 5c-ii §4.5 / Pass-2 test ripple).
+//! Shared test fixtures for `factory-spatial` integration tests.
 //!
-//! Only the builders the parity `drone_seam.rs` scenarios consume are
-//! copied (`TEST_CFG`, `add_power_network_in`,
+//! The drone-builder subset (`TEST_CFG`, `add_power_network_in`,
 //! `build_test_slot_limit_registry`, `DRONE_HELPER_*`, the four
-//! `build_drone_*` segment builders). The factory-core originals STAY
-//! (shared by non-parity factory-core tests; relocated in 5e). Bodies
-//! are byte-verbatim; only the test-crate-internal `use` paths are
-//! rewritten to the cross-crate `factory_core::` form (these builders
-//! construct only core `Segment`/`Universe` state — none touch the
-//! moved `SpatialSim` API, so no `SpatialSim` parameter is threaded).
+//! `build_drone_*` segment builders, `station_slot_*_via_queue`) was
+//! originally copied verbatim from `factory-core/tests/common/` for the
+//! relocated parity oracle (Step 5c-ii §4.5 / Pass-2 test ripple);
+//! the pure-core sharers (`count_items`, `with_segment`,
+//! `setup_powered_world*`, `slot_cfg`, `ITEM_A`/`ITEM_B`) + the
+//! `belt_checker` module joined as part of GH #112 Commit A, when the
+//! remaining factory-core tests that drove ticks via `SpatialSim`
+//! relocated into this crate. The factory-core copies of the drone
+//! builders + DRONE_HELPER_* constants are retired by GH #112 Commit
+//! B; this `factory-spatial/tests/common/` is the sole instance.
 
 #![allow(dead_code)]
 #![allow(unused_imports)]
 
+#[path = "belt_checker.rs"]
+mod belt_checker;
+pub use belt_checker::*;
+
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{
     Belt, BufferRef, ConnectionBufferArrays, RouterArrays, SlotLimitConfig,
-    SlotLimitConfigRegistry, Storage,
+    SlotLimitConfigRegistry, Storage, StorageMode,
 };
 use factory_core::production::FactoryArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -463,4 +468,62 @@ pub fn station_slot_remove_items_via_queue(
         None => None,
         other => panic!("expected OpResult::StationSlotRemoveItems, got {other:?}"),
     }
+}
+
+// =============================================================================
+// Pure-core helpers added by GH #112 Commit A (used by the relocated tests).
+// Body-equivalent copies of the corresponding symbols in
+// `factory-core/tests/common/mod.rs` (signatures/bodies match; doc comments
+// are condensed); the factory-core originals stay (still used by the 29
+// DIRECT tests that remain in factory-core).
+// =============================================================================
+
+/// Standard test item type A (copy of `factory-core/tests/common/mod.rs::ITEM_A`).
+pub const ITEM_A: ItemType = 1;
+/// Standard test item type B (copy of `factory-core/tests/common/mod.rs::ITEM_B`).
+pub const ITEM_B: ItemType = 2;
+
+/// Counts items of a specific type in a storage.
+pub fn count_items(storage: &Storage, item_type: ItemType) -> u32 {
+    storage.item_count(item_type)
+}
+
+/// Executes a closure with read access to a segment.
+pub fn with_segment<R>(universe: &Universe, id: SegmentId, f: impl FnOnce(&Segment) -> R) -> R {
+    let seg = universe.segment(id).expect("segment should exist");
+    let guard = seg.lock().expect("segment should not be poisoned");
+    f(&guard)
+}
+
+/// Registers a `SlotLimitConfig` with the given limit in the Universe's registry
+/// and returns the ID.
+pub fn slot_cfg(universe: &mut Universe, limit: u16) -> SlotLimitConfigId {
+    universe.add_slot_limit_config(SlotLimitConfig::new(limit))
+}
+
+/// Creates a Universe with a single power node and passive generator.
+pub fn setup_powered_world(power: Power) -> (Universe, WorldId, PowerNodeRef, PowerNetworkRef) {
+    setup_powered_world_with(power, false)
+}
+
+/// Creates a Universe with a single power node and passive generator
+/// (sequential mode).
+pub fn setup_powered_world_sequential(
+    power: Power,
+) -> (Universe, WorldId, PowerNodeRef, PowerNetworkRef) {
+    setup_powered_world_with(power, true)
+}
+
+fn setup_powered_world_with(
+    power: Power,
+    sequential: bool,
+) -> (Universe, WorldId, PowerNodeRef, PowerNetworkRef) {
+    let mut universe = if sequential {
+        Universe::new_sequential()
+    } else {
+        Universe::new()
+    };
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let (power_node, network) = add_power_network_in(&mut universe, world, power);
+    (universe, world, power_node, network)
 }
