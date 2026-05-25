@@ -734,18 +734,16 @@ impl ListenHost {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        // factory-spatial Step 5c-ii §7.4: capture the construction-time
-        // id BEFORE `segment` is moved into the core insert (which
-        // `set_id`s it), then seed the paired `SpatialSim.segment_spatial`
-        // in lockstep — `ClientWorldMut` does core-insert + client-cache
-        // reg but can't reach `SpatialSim`, so the owner restores the
-        // lockstep here (byte-identical to the pre-move
-        // `insert_segment_internal` seed).
-        let construction_seg_id = segment.id();
+        // factory-spatial Step 5c-ii §7.4: `ClientWorldMut` does
+        // core-insert + client-cache reg but can't reach `SpatialSim`,
+        // so the owner restores the lockstep here by seeding the
+        // paired `SpatialSim.segment_spatial` with the registered id
+        // (GH #116 — pre-fix this captured the pre-`set_id`
+        // construction id, which was the `(0, 0)` placeholder for any
+        // `Segment::new()` / `SegmentBuilder` caller and let multiple
+        // segments emit colliding `RequestId`s).
         let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
-        self.client
-            .spatial_mut()
-            .seed_segment_spatial(id, construction_seg_id);
+        self.client.spatial_mut().seed_segment_spatial(id);
         self.server
             .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(id)
@@ -762,13 +760,10 @@ impl ListenHost {
     ) -> Result<(), AddSegmentError> {
         // factory-spatial Step 5c-ii §7.4: see `add_segment` — pair the
         // SpatialSim seed in lockstep with the core insert, using the
-        // construction-time id captured pre-move.
-        let construction_seg_id = segment.id();
+        // registered `id` (GH #116).
         self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
-        self.client
-            .spatial_mut()
-            .seed_segment_spatial(id, construction_seg_id);
+        self.client.spatial_mut().seed_segment_spatial(id);
         self.server
             .append_client_world(LISTEN_HOST_LOCAL_CLIENT, world_id);
         Ok(())

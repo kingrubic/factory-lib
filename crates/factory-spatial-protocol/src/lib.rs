@@ -312,7 +312,19 @@ impl SpatialTick {
 ///   `factory_core::world::SAVE_VERSION` unchanged;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged (only `SpatialTick`
 ///   grows a field; no factory-protocol type changes shape).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 10;
+/// - `11`: factory-spatial GH #116 — `DroneQueues` seed fix paired
+///   with the `factory_core::world::SAVE_VERSION 10 → 11` bump.
+///   `DroneQueues.segment_index/segment_generation` are now seeded
+///   with the registered `SegmentId` (not the pre-`set_id` placeholder
+///   that was `(0, 0)` for any `SegmentBuilder` caller); old wire
+///   payloads / snapshots containing the broken-seed `RequestId`
+///   namespaces are wire-incompat with new clients. Shape unchanged
+///   (`SpatialTick` / `SpatialWorldBundle` / `SpatialSnapshot` carry
+///   `DroneQueues` via `SegmentSpatialState` whose archive layout is
+///   stable); only the seed values differ for multi-segment
+///   `SegmentBuilder` scenarios. `factory_protocol::PROTOCOL_VERSION`
+///   unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 11;
 
 #[cfg(test)]
 mod tests {

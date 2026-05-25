@@ -449,7 +449,35 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   apply used (`SpatialSim::pre_core_structural` sets the tick;
 ///   `core_effect_phase` runs both drains before any `advance_tick`).
 ///   `state_traj` re-records once at the bump.
-pub const SAVE_VERSION: u32 = 10;
+/// - `11`: factory-spatial GH #116 — `DroneQueues` seed fix. Pre-fix,
+///   `SpatialSim::add_segment` / `insert_segment` / `seed_segment_spatial`
+///   seeded `DroneQueues.segment_index/segment_generation` with the
+///   pre-`set_id` `Segment::id()` placeholder, which for any
+///   `Segment::new()` / `SegmentBuilder::build_for_world(...)` caller
+///   was always `(0, 0)`. Multiple segments shared the seed, so their
+///   first emitted `RequestId`s collided as `(0, 0, 0)`, `(0, 0, 1)`,
+///   …; the network's `pending_demands: BTreeMap<RequestId, _>` (and
+///   `pending_dispatches`) overwrote the duplicates with no collision
+///   check, silently dropping demand requests at the losing segments
+///   and stranding their `PendingRequest`s until the safety-net at
+///   `DEMAND_REQUEST_TIMEOUT = 200` ticks tripped. Post-fix the seed
+///   is the registered `SegmentId` returned by `core.add_segment` (or
+///   the user-provided `id` for `insert_segment` /
+///   `seed_segment_spatial`), so per-segment `RequestId` namespaces
+///   are distinct by construction. `DroneQueues`'s archived fields
+///   carry the seed (rkyv-`Archive` derive, no `Skip`), so old saves
+///   contain the broken-seed values; bump rejects old saves at load
+///   to avoid silently propagating the bug. `SpatialSnapshot.segment_spatial`
+///   shape unchanged; only the seed values differ for multi-segment
+///   `SegmentBuilder` scenarios. Parity goldens BYTE-IDENTICAL by
+///   construction (all 5 scenes pass `Segment::with_id(SegmentId::new(N, 0))`
+///   arguments matching `next_segment` allocation, so the pre-fix
+///   construction-id seed coincided with the registered id).
+///   `SPATIAL_PROTOCOL_VERSION 10 → 11` bumps in parallel
+///   (`DroneQueues` rides via `SpatialSnapshot` → `SpatialWorldBundle`
+///   → `SaveBlob`). `PROTOCOL_VERSION` unchanged (no core-wire shape
+///   change).
+pub const SAVE_VERSION: u32 = 11;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

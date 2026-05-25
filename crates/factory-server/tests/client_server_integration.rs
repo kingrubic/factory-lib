@@ -4580,21 +4580,17 @@ mod overlay_pr6 {
                 .build_for_world(client.universe(), WORLD);
             // Phase 7a-i (closed-core boundary): the client's
             // `ClientWorldMut::insert_segment` installs into core only;
-            // seed the paired `SegmentSpatialState` (with the
-            // construction-time id, captured before the move) so the
-            // client's `commit_segment_batch` — which routes through
-            // `SpatialSim::commit_segment_batch_paired` — mirrors the
-            // station into the client's spatial `station_index`,
-            // keeping it lockstep-equal to the server.
-            let client_seg_construction_id = client_seg.id();
+            // seed the paired `SegmentSpatialState` with the registered
+            // id (GH #116) so the client's `commit_segment_batch` —
+            // which routes through `SpatialSim::commit_segment_batch_paired`
+            // — mirrors the station into the client's spatial
+            // `station_index`, keeping it lockstep-equal to the server.
             client
                 .world_mut(WORLD)
                 .unwrap()
                 .insert_segment(segment_id, client_seg)
                 .unwrap();
-            client
-                .spatial_mut()
-                .seed_segment_spatial(segment_id, client_seg_construction_id);
+            client.spatial_mut().seed_segment_spatial(segment_id);
             let mut station_batch = SegmentMutationBatch::new();
             station_batch.add_station(StationSpec {
                 config: StationConfig::new(

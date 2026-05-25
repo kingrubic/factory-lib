@@ -2449,18 +2449,24 @@ impl SpatialSim {
 }
 
 // =============================================================================
-// Segment-lifecycle paired API (§7.3/§7.4 — the seed needs the
-// construction-time id, only visible at the `Segment` hand-off)
+// Segment-lifecycle paired API (§7.3/§7.4 — the SegmentSpatialState
+// hand-off; seed uses the registered `SegmentId`)
 // =============================================================================
 
 impl SpatialSim {
     /// Adds a segment to `world_id` with an auto-generated ID, pairing
     /// the core install with the per-segment `SegmentSpatialState`
-    /// seed. **Relocates the prior `Universe::insert_segment_internal`
-    /// seed VERBATIM**: the drone-queues request-ID counter is seeded
-    /// with the **construction-time** `SegmentId` (captured before
-    /// `core.add_segment` calls `set_id`), so the seeded value is
-    /// byte-identical to the legacy `Segment::with_id` ctor seed.
+    /// seed.
+    ///
+    /// The drone-queues request-ID counter is seeded with the
+    /// **registered** `SegmentId` returned by `core.add_segment`, so
+    /// per-segment `RequestId` namespaces are distinct (one per
+    /// registered segment). Pre-GH-#116 this seeded with
+    /// `segment.id()` captured before `core.add_segment` called
+    /// `set_id`, which for `Segment::new()` / `SegmentBuilder` callers
+    /// was always the placeholder `(0, 0)` — letting multiple segments
+    /// emit colliding `RequestId`s that silently dropped at the
+    /// network's `pending_demands: BTreeMap<RequestId, _>`.
     ///
     /// Phase 7a-i (closed-core boundary): pass a **station-empty**
     /// `Segment` — `core.add_segment`'s insertion-boundary
@@ -2472,18 +2478,15 @@ impl SpatialSim {
         world_id: WorldId,
         segment: factory_core::world::Segment,
     ) -> Result<SegmentId, factory_core::world::AddSegmentError> {
-        let construction_seg_id = segment.id();
         let id = core.add_segment(world_id, segment)?;
-        let mut sp = SegmentSpatialState::new();
-        sp.drone_queues_mut()
-            .seed_request_id_counter(construction_seg_id);
+        let sp = Self::seed_segment_spatial_inner(id);
         self.segment_spatial.insert(id, Mutex::new(sp));
         Ok(id)
     }
 
     /// Inserts a segment with a specific ID into `world_id`, pairing
     /// the core install with the per-segment `SegmentSpatialState`
-    /// seed (the construction-time id, as in [`Self::add_segment`]).
+    /// seed (using the registered `id`, as in [`Self::add_segment`]).
     ///
     /// Phase 7a-i: pass a **station-empty** `Segment` — see
     /// [`Self::add_segment`].
@@ -2494,11 +2497,8 @@ impl SpatialSim {
         id: SegmentId,
         segment: factory_core::world::Segment,
     ) -> Result<(), factory_core::world::AddSegmentError> {
-        let construction_seg_id = segment.id();
         core.insert_segment(world_id, id, segment)?;
-        let mut sp = SegmentSpatialState::new();
-        sp.drone_queues_mut()
-            .seed_request_id_counter(construction_seg_id);
+        let sp = Self::seed_segment_spatial_inner(id);
         self.segment_spatial.insert(id, Mutex::new(sp));
         Ok(())
     }
@@ -2510,16 +2510,38 @@ impl SpatialSim {
     /// `ClientWorldMut`, which also does client-side cache
     /// registration; it cannot reach `SpatialSim`). The §7.4 lockstep
     /// is restored at the owner boundary by calling this immediately
-    /// after the core install, with the **construction-time**
-    /// `SegmentId` captured *before* the `Segment` value was moved into
-    /// the core insert (`Segment::id()` pre-`set_id`) — byte-identical
-    /// to the pre-move `insert_segment_internal` seed (§7.3) and to the
-    /// paired [`Self::add_segment`]/[`Self::insert_segment`] wrappers.
-    pub fn seed_segment_spatial(&mut self, id: SegmentId, construction_seg_id: SegmentId) {
-        let mut sp = SegmentSpatialState::new();
-        sp.drone_queues_mut()
-            .seed_request_id_counter(construction_seg_id);
+    /// after the core install, seeded with the registered `id`
+    /// (matching the paired [`Self::add_segment`]/[`Self::insert_segment`]
+    /// wrappers — GH #116).
+    pub fn seed_segment_spatial(&mut self, id: SegmentId) {
+        let sp = Self::seed_segment_spatial_inner(id);
         self.segment_spatial.insert(id, Mutex::new(sp));
+    }
+
+    /// Shared seed helper. Constructs a fresh `SegmentSpatialState`
+    /// with its `DroneQueues` request-ID counter seeded to `id`.
+    ///
+    /// Sanity-check (#[cfg(feature = "sanity-check")]): asserts the
+    /// `DroneQueues` seed equals `id` immediately after seeding. The
+    /// invariant — every `segment_spatial` entry's seed equals its
+    /// registered `SegmentId` — is the single fact that keeps per-segment
+    /// `RequestId` namespaces distinct (GH #116). The per-segment check
+    /// is sufficient because the `SegmentId` allocation in
+    /// `Universe::add_segment` / `insert_segment` is itself
+    /// uniqueness-checked.
+    fn seed_segment_spatial_inner(id: SegmentId) -> SegmentSpatialState {
+        let mut sp = SegmentSpatialState::new();
+        sp.drone_queues_mut().seed_request_id_counter(id);
+        #[cfg(feature = "sanity-check")]
+        debug_assert_eq!(
+            sp.drone_queues().seed_segment_id(),
+            id,
+            "DroneQueues seed must equal registered SegmentId — \
+             colliding seeds let multiple segments emit identical \
+             RequestIds that silently drop at the network BTreeMap \
+             (GH #116)"
+        );
+        sp
     }
 
     /// Drops a segment's `SegmentSpatialState` (the remove-side §7.4
@@ -2534,13 +2556,14 @@ impl SpatialSim {
     /// (factory-spatial Step 5c-ii §7.4; AskUserQuestion-approved
     /// design amendment, 2026-05-18). The explicit paired hooks
     /// (`add_segment`/`insert_segment`/`remove_segment` and the embedder
-    /// owner-level seed/drop) keep the two in lockstep for the
-    /// explicit/oracle path with the byte-faithful §7.3
-    /// construction-time-id seed; this is the safety net for the bare
-    /// embedder paths that cannot reach `SpatialSim` (pervasive in the
-    /// integration harnesses: `Universe::add_segment` before
-    /// `DedicatedServer::new` builds a fresh empty `SpatialSim`, and
-    /// `ClientWorldMut`-direct inserts on client mirrors).
+    /// owner-level seed/drop) keep the two in lockstep with the seed
+    /// derived from the registered `SegmentId` (GH #116 — pre-fix this
+    /// was the construction-time id captured pre-`set_id`); this is
+    /// the safety net for the bare embedder paths that cannot reach
+    /// `SpatialSim` (pervasive in the integration harnesses:
+    /// `Universe::add_segment` before `DedicatedServer::new` builds a
+    /// fresh empty `SpatialSim`, and `ClientWorldMut`-direct inserts
+    /// on client mirrors).
     ///
     /// Common-path cost is O(1) (the explicit perf constraint): the
     /// hooks keep `segment_spatial.len() == core.segment_count()`, so
@@ -2550,12 +2573,12 @@ impl SpatialSim {
     /// the registered `seg_id`; lockstep-safe (server and client
     /// reconcile identically from their own `core`), and the
     /// determinism parity oracle is unaffected (it uses the explicit
-    /// construction-id path so its entries pre-exist and this
-    /// fast-returns). A pure add+remove with no intervening tick via
-    /// two bare paths (counts coincidentally equal, keys differ) is not
-    /// exercised by any flow (embedders tick between segment-set
-    /// changes) and is the accepted simple-handling edge per the
-    /// AskUserQuestion #3 decision.
+    /// paired path so its entries pre-exist and this fast-returns). A
+    /// pure add+remove with no intervening tick via two bare paths
+    /// (counts coincidentally equal, keys differ) is not exercised by
+    /// any flow (embedders tick between segment-set changes) and is
+    /// the accepted simple-handling edge per the AskUserQuestion #3
+    /// decision.
     /// `&self` clone of a segment's `SegmentSpatialState` for the
     /// capture surfaces (`spatial_snapshot` / `segment_spatial_touching_world`),
     /// materializing the **deterministic seeded-empty** state for a
@@ -2568,19 +2591,15 @@ impl SpatialSim {
     /// whether materialized here on-the-fly or by the next tick's
     /// reconcile (server & client compute the identical value from
     /// their own `core` ⇒ lockstep-safe; the determinism oracle uses
-    /// the explicit construction-id path so its entry always exists ⇒
-    /// the `Some` branch, identical to the prior `.expect().clone()`).
+    /// the explicit paired path so its entry always exists ⇒ the
+    /// `Some` branch, identical to the prior `.expect().clone()`).
     /// Preserves the pre-5c-ii "snapshot/bundle valid immediately after
     /// add (no intervening tick)" contract while the capture surfaces
     /// stay `&self` (zero caller ripple).
     fn segment_spatial_clone_or_seeded(&self, seg_id: SegmentId) -> SegmentSpatialState {
         match self.segment_spatial.get(&seg_id) {
             Some(m) => m.lock().expect("spatial lock poisoned").clone(),
-            None => {
-                let mut sp = SegmentSpatialState::new();
-                sp.drone_queues_mut().seed_request_id_counter(seg_id);
-                sp
-            }
+            None => Self::seed_segment_spatial_inner(seg_id),
         }
     }
 
@@ -2595,11 +2614,9 @@ impl SpatialSim {
         self.segment_spatial
             .retain(|sid, _| core.world_for_segment(*sid).is_some());
         for (seg_id, _) in core.all_segments_with_ids() {
-            self.segment_spatial.entry(seg_id).or_insert_with(|| {
-                let mut sp = SegmentSpatialState::new();
-                sp.drone_queues_mut().seed_request_id_counter(seg_id);
-                Mutex::new(sp)
-            });
+            self.segment_spatial
+                .entry(seg_id)
+                .or_insert_with(|| Mutex::new(Self::seed_segment_spatial_inner(seg_id)));
         }
     }
 

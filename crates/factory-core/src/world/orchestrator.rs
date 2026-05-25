@@ -818,12 +818,14 @@ impl Universe {
         self.segment_to_world.insert(id, world_id);
 
         // factory-spatial Step 5c-ii: the per-segment
-        // `SegmentSpatialState` create + the construction-time-id
-        // drone-queues request-ID counter seed relocated VERBATIM to
-        // the paired `factory_spatial::SpatialSim::{add_segment,
-        // insert_segment}` (which captures `segment.id()` — the
-        // construction-time id, identical to the value captured here
-        // pre-`set_id` — before delegating to this core insert). The
+        // `SegmentSpatialState` create + the drone-queues request-ID
+        // counter seed relocated to the paired
+        // `factory_spatial::SpatialSim::{add_segment, insert_segment}`,
+        // which now seed with the registered `SegmentId` returned by
+        // (or passed to) this core insert (GH #116 — pre-fix this
+        // captured `segment.id()` pre-`set_id`, which was the
+        // `(0, 0)` placeholder for any `SegmentBuilder` caller and
+        // let multiple segments emit colliding `RequestId`s). The
         // serialized `Segment` is drone-free (5a-i Blocker B) and the
         // runtime spatial state lives on `SpatialSim` (5c-ii). No
         // `core → spatial` Cargo edge.

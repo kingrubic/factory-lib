@@ -127,6 +127,15 @@ impl DroneQueues {
         self.segment_generation = segment.generation;
     }
 
+    /// Returns the seeded `(segment_index, segment_generation)` pair as
+    /// a `SegmentId`. Used by `SpatialSim`'s sanity-check assertions to
+    /// verify the seed matches the segment's registered id (GH #116 —
+    /// a mismatched seed lets multiple segments emit colliding
+    /// `RequestId`s that silently drop at the network BTreeMap).
+    pub fn seed_segment_id(&self) -> SegmentId {
+        SegmentId::new(self.segment_index, self.segment_generation)
+    }
+
     // === Outgoing queue methods (segments write) ===
 
     /// Pushes a capacity update to the outgoing queue.
