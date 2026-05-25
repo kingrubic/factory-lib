@@ -2904,25 +2904,44 @@ impl crate::composition::Addon for SpatialSim {
                         &mut applied_log,
                     );
                 }
-                // Phase 7c (#106): rebuild pickup broadcasts BEFORE
-                // apply_scheduler_event runs. The pre-7c mixed
-                // `PortSupplyObservable` had `available_local_drones` /
-                // `available_global_drones` baked in at apply time
-                // (before Dispatch could decrement them); post-7c the
-                // observable is pure-core and the join happens here at
-                // rebuild — so we must rebuild BEFORE the scheduler
-                // events decrement available_drones (via
-                // `apply_scheduler_event(Dispatch)`'s
-                // `dispatch_drone_for_mode`). Within-tick ordering
-                // shift only — apply_scheduler_event itself is unmoved
-                // relative to apply_core_effect's wake() calls;
-                // wake_traj BYTE-IDENTICAL. state_traj BYTE-IDENTICAL
-                // (the joined values in CapacityUpdate now match the
-                // pre-7c snapshot-at-apply-time values exactly).
-                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
+                // GH #113 (post-Q0–Q5 investigation): apply spatial
+                // scheduler events FIRST, then rebuild_pickup_broadcasts
+                // — so the joined CapacityUpdate sees POST-Dispatch
+                // reservoir values. Closes the cross-pass over-counting
+                // window between the per-PortWithdraw PRE-Dispatch
+                // broadcast (pre-fix Phase 7c #106 order) and the next
+                // periodic broadcast (10-tick cadence,
+                // `CAPACITY_BROADCAST_INTERVAL = 10` at `queues.rs:22`).
+                // PUSH-only race surface — PULL reads station_index live
+                // at `segment_spatial_state.rs:645-648`; cf. issue's Q3
+                // audit. The pre-fix order (rebuild BEFORE scheduler
+                // events) was inherited from Phase 7b's substrate-first
+                // drain semantics, preserved through Phase 7c's #106
+                // PortObservable split for byte-identity rather than
+                // first-principles correctness — POST is the corrected
+                // ordering.
+                //
+                // Parity invariants (verified by re-recording the 5 goldens
+                // under `wake-trace` + the bidirectional regression test
+                // `dispatch_contract_gate_no_phantom_flight_push` at
+                // `tests/drone/inter_segment.rs`):
+                // * wake_traj BYTE-IDENTICAL across all 5 goldens —
+                //   `apply_core_effect` is wake-bearing but unmoved;
+                //   `apply_scheduler_event::Dispatch` fires no wakes;
+                //   Return wake bucket unchanged (current_tick set once
+                //   in `pre_core_structural`, not advanced by
+                //   `advance_tick`).
+                // * state_traj diverges only at `cross_world_cascade_converted`
+                //   tick 13 (CapacityUpdate.available_*_drones values
+                //   shift PRE→POST; re-recorded). Ticks 14+ reconverge
+                //   to pre-fix hashes — single-tick divergence in
+                //   `outgoing_capacity` buffer ingested + replaced by
+                //   tick 14. `disposition_apply_matrix` UNCHANGED ⇒ no
+                //   behavioral cascade.
+                //
                 // Phase 7f / #109 — MF1: collect owner stations whose
-                // drone counts the scheduler events will change, so
-                // the dirty-driven client station cache re-syncs.
+                // drone counts the scheduler events change, so the
+                // dirty-driven client station cache re-syncs.
                 // `apply_scheduler_event` mutates
                 // `SegmentStationSpatialIndex::{available,in_flight}_{local,global}_drones`
                 // (joined into `StationCacheEntry` via
@@ -2930,7 +2949,7 @@ impl crate::composition::Addon for SpatialSim {
                 // cache itself (the spatial state holds no `Segment`
                 // handle). Same shape as the post-
                 // `apply_station_drone_count_change` site at
-                // `sim.rs:2374` (the #108 player-mutation path);
+                // `sim.rs:2427` (the #108 player-mutation path);
                 // here covers the per-flight Dispatch/Return path.
                 // The marker is a no-op in server-only builds (the
                 // `client-cache-tracking` feature gate).
@@ -2950,6 +2969,7 @@ impl crate::composition::Addon for SpatialSim {
                         }
                     }
                 }
+                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
                 if !affected_stations.is_empty() {
                     affected_stations.sort_unstable();
                     affected_stations.dedup();

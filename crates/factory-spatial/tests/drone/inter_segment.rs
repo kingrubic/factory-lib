@@ -3155,3 +3155,174 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
         "Seg 1 supplier (network 1) should have dispatched ITEM_B, remaining: {remaining_b}"
     );
 }
+
+// ============================================================================
+// GH #113 regression: PRE-Dispatch CapacityUpdate cross-pass leak
+// ============================================================================
+
+/// GH #113 regression: a PUSH supplier broadcasting `available_*_drones`
+/// at `rebuild_pickup_broadcasts` time used to bake in the PRE-Dispatch
+/// reservoir value (the same-tick `apply_scheduler_event::Dispatch`
+/// decrement ran AFTER the broadcast). `SupplierCache::apply_updates`
+/// REPLACE-per-key semantics then propagated the over-count into the
+/// next scheduling pass, where `schedule_push_trips` could match `N+1`
+/// demands against an `N`-drone supplier. The (N+1)-th `Dispatch`
+/// event silently no-op'd via `dispatch_drone_for_mode → false` (return
+/// value unchecked at the call site) while the corresponding
+/// `PortWithdraw` + `PortEnergyWithdraw` substrate effects already
+/// drained items + energy ⇒ phantom flight whose later `Return`
+/// increments the reservoir for a drone that never left.
+///
+/// The fix is the inverse statement-order in `core_effect_phase`:
+/// `apply_scheduler_event` runs FIRST, then `rebuild_pickup_broadcasts`
+/// — so the broadcast's joined drone-counter values are POST-Dispatch
+/// (accurate), the cache cannot over-count, and the scheduler cannot
+/// over-commit.
+///
+/// Scenario: 1 PUSH supplier with 1000 items + 2 local drones vs 3
+/// zero-drone demanders (PUSH-only path because demander `local_drones
+/// == 0` ⇒ PULL filter excludes; PUSH filter at `network.rs:573`
+/// requires `available_local/global_drones == 0`). Default cost config
+/// (`local_static_ticks=30` + 50 distance @ 10/tick) gives a 35-tick
+/// one-way + 70-tick round trip, so dispatched drones stay in flight
+/// well past the test window — subsequent scheduling passes see the
+/// stale PRE-Dispatch cache value with the supplier's reservoir
+/// **already empty**.
+///
+/// Items per dispatch (= 100, the demander's slot capacity) are below
+/// the supplier's initial 1000, so after the two tick-13 dispatches the
+/// supplier retains 800 items ⇒ the final per-PortWithdraw
+/// `rebuild_pickup_broadcasts` `CapacityUpdate` carries `available=800`
+/// (> 0), keeping the cache entry alive with the PRE-Dispatch
+/// `available_local_drones=2` over-count (vs the real reservoir of 0
+/// after the 2 dispatches). The 3rd demander's still-pending
+/// `DemandRequest` is then matched against the poisoned cache, the
+/// (N+1)-th `Dispatch` fires with reservoir=0, and the Q0 contract
+/// assert (`apply_scheduler_event(Dispatch)`,
+/// `segment_spatial_state.rs:468`) trips.
+///
+/// Test runs for 30 ticks — well past the first
+/// `CAPACITY_BROADCAST_INTERVAL = 10` (`queues.rs:22`) so the
+/// `rebuild_pickup_broadcasts` per-PortWithdraw broadcasts have at
+/// least one cycle to poison the cache, but short of any cancellation
+/// or expiry that would mask the race.
+///
+/// Failure mode pre-fix: panic at
+/// `segment_spatial_state.rs:apply_scheduler_event(Dispatch)` —
+/// "Scheduled Dispatch fired with no available drone for station ...
+/// at tick N — contract violation ... GH #113".
+/// Pass mode post-fix: the Q0 assert never fires; the setup-sanity
+/// gate (supplier dispatched at least once) confirms the PUSH path
+/// engaged. Conservation against demanders is NOT a viable check
+/// here because the 70-tick round trip means deliveries don't complete
+/// within the 30-tick window.
+#[test]
+fn dispatch_contract_gate_no_phantom_flight_push() {
+    let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let (_, power_net_supplier) = create_segment_power_network(&mut universe, world);
+    let (_, power_net_demanders) = create_segment_power_network(&mut universe, world);
+    let _drone_network = spatial.add_drone_network();
+
+    // Supplier: 2 local drones, 1000 items (well above the per-tick PUSH
+    // throughput of 2 × 100 = 200, so the supplier retains items + cache
+    // entry through the leak window). Long-trip default cost config
+    // (`local_static_ticks=30` + 50 distance @ 10/tick = 35-tick one-way,
+    // 70-tick round trip) keeps drones unavailable ≥ 70 ticks per dispatch.
+    //
+    // Why "items > per-tick throughput" matters: `SupplierCache::apply_updates`
+    // (cache.rs:318-323) REMOVES entries with `available == 0`. If the supplier
+    // drains fully on its dispatch tick, the second-and-final per-PortWithdraw
+    // `rebuild_pickup_broadcasts` CapacityUpdate has `available=0` ⇒ cache
+    // entry gone ⇒ no cross-pass match possible. With 1000 initial items,
+    // two 100-item PortWithdraws at tick 13 leave the supplier at 800 ⇒
+    // last CapacityUpdate carries `available=800` (> 0) so the entry stays
+    // and the PRE-Dispatch `available_local_drones=2` over-count poisons
+    // the cache for the next scheduling pass at tick 14.
+    let supplier_seg = build_push_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(0, 0),
+        ITEM_A,
+        power_net_supplier,
+        GlobalPosition::at_origin(0, 0),
+        1000,
+        2,
+        DroneNetworkId(0),
+    );
+
+    // 3 demanders with 0 drones each (forces PUSH — PULL is disabled
+    // because the demander has no drones to dispatch). Three is the
+    // minimum that produces a cross-pass leak: PUSH within-pass
+    // mitigation (`SupplierCache::decrement_drone_availability`) caps
+    // matches to the supplier's drone count (2) in a single pass, so
+    // the 3rd demand remains pending and is what the poisoned cache
+    // serves at the next scheduler tick.
+    let _demanders_seg = build_demander_segment_with_drones(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(1, 0),
+        power_net_demanders,
+        &[
+            (ITEM_A, GlobalPosition::at_origin(50, 0)),
+            (ITEM_A, GlobalPosition::at_origin(50, 10)),
+            (ITEM_A, GlobalPosition::at_origin(50, 20)),
+        ],
+        0,
+        DroneNetworkId(0),
+    );
+
+    // Run for 30 ticks. Pre-fix, the Q0 contract assert fires at tick 15
+    // (= the dispatch_tick of the 3rd flight matched against the
+    // poisoned cache): the first scheduling pass at tick 11 matches 2
+    // demands and dispatches at tick 13; the per-PortWithdraw
+    // `rebuild_pickup_broadcasts` at tick 13 poisons the cache with
+    // PRE-Dispatch `available_local_drones=2`; tick 14's scheduler
+    // matches the 3rd pending demand against the poisoned cache; tick
+    // 15's `Dispatch` event fires with the supplier's reservoir already
+    // at 0 ⇒ `dispatch_drone_for_mode → false` ⇒ assert.
+    let initial_supplier_items: u16 = 1000;
+    for _ in 0..30 {
+        spatial.tick(&mut universe);
+    }
+
+    // Two assertions:
+    // 1. Setup sanity: PUSH must actually have engaged (`supplier_sent > 0`),
+    //    else the scenario didn't reach the cross-pass leak surface
+    //    (capacity broadcast never fired, demanders never emitted demand,
+    //    or the scheduler never matched).
+    // 2. **Release-build regression gate** (`supplier_sent == 200`): under
+    //    POST exactly 2 dispatches of 100 items each succeed — supplier
+    //    drops 1000 → 800. Under PRE in a release build, the Q0
+    //    `debug_assert!` is a no-op, so the (N+1)-th `Dispatch`'s
+    //    `dispatch_drone_for_mode → false` is silently ignored, but its
+    //    paired `PortWithdraw` still fires (separate effect, no scheduler
+    //    gating) — supplier drops another 100 items ⇒ `supplier_sent = 300`
+    //    (a phantom withdraw of 100 items without a real drone departing).
+    //    The equality assert catches this race in release builds; the Q0
+    //    debug_assert! catches it in debug builds. Bidirectional
+    //    regression gate.
+    let supplier_remaining = get_station_slot_items(&universe, supplier_seg, 0, 0);
+    let supplier_sent: u32 =
+        (initial_supplier_items as u32).saturating_sub(supplier_remaining as u32);
+    assert!(
+        supplier_sent > 0,
+        "Setup verification: supplier should have dispatched at least one drone \
+         (supplier_remaining = {supplier_remaining}, initial = {initial_supplier_items}). \
+         If none, the scenario doesn't exercise the cross-pass leak surface (broadcast / \
+         demand / scheduler match never completed inside the test window)."
+    );
+    assert_eq!(
+        supplier_sent, 200,
+        "Phantom-withdraw guard: under POST exactly 2 dispatches × 100 items \
+         succeed (2 drones × demander slot capacity 100). `supplier_sent != 200` \
+         indicates either (a) the cross-pass leak fired in a release build where \
+         the Q0 debug_assert! is a no-op (`supplier_sent = 300` from the phantom \
+         withdraw), or (b) some unrelated change altered the dispatch cadence \
+         inside this 30-tick window. \
+         (supplier_remaining = {supplier_remaining}, initial = {initial_supplier_items})."
+    );
+}
