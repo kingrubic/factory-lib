@@ -2937,7 +2937,12 @@ impl crate::composition::Addon for SpatialSim {
                 let mut affected_stations: Vec<StationId> =
                     Vec::with_capacity(scheduler_events.len());
                 for se in &scheduler_events {
-                    crate::segment_spatial_state::apply_scheduler_event(&mut spatial, id, se);
+                    crate::segment_spatial_state::apply_scheduler_event(
+                        &mut spatial,
+                        id,
+                        current_tick,
+                        se,
+                    );
                     match se.kind {
                         SchedulerEventKind::Dispatch { owner, .. }
                         | SchedulerEventKind::Return { owner, .. } => {

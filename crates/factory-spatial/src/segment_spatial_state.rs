@@ -446,13 +446,37 @@ pub fn apply_core_effect(
 pub fn apply_scheduler_event(
     spatial: &mut SegmentSpatialState,
     _segment: SegmentId,
+    current_tick: Ticks,
     event: &SchedulerApplyEvent,
 ) {
     match event.kind {
         SchedulerEventKind::Dispatch { owner, mode } => {
-            spatial
+            // Contract gate (GH #113): the scheduler must not commit a
+            // match against a supplier with no available drone. A
+            // `false` here means a phantom flight — the corresponding
+            // `PortWithdraw` + `PortEnergyWithdraw` substrate effects
+            // already drained items + energy without a drone actually
+            // departing, and the matching `Return` will later
+            // increment the reservoir for a drone that never left.
+            // `debug_assert!` (not `assert!`) — fires under
+            // `sanity-check` / `--all-features` (where the test matrix
+            // runs) but costs nothing in release. Permanent regression
+            // gate regardless of #113's WONTFIX/FIX outcome.
+            let ok = spatial
                 .station_index
                 .dispatch_drone_for_mode(owner.station, mode);
+            debug_assert!(
+                ok,
+                "Scheduled Dispatch fired with no available drone for \
+                 station {:?} mode {:?} at tick {} — contract violation \
+                 (the scheduler shouldn't have committed this match). \
+                 Possible causes: (a) PRE-Dispatch CapacityUpdate broadcast \
+                 over-counted available_drones (GH #113); (b) a mutation \
+                 invalidated the dispatch but failed to enqueue cancellation. \
+                 Investigate by tracing back the originating FlightInfo's \
+                 schedule-time supplier state.",
+                owner.station, mode, current_tick,
+            );
         }
         SchedulerEventKind::Return { owner, mode } => {
             spatial
