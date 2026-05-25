@@ -49,12 +49,11 @@ this file in the same commit. It must stay true to the as-built tree.
    │  SaveBlob/state_hash/  │        spatial_mut()/universe_and_
    │  to_save_bytes         │        spatial_mut() accessors)
    └───────────────────────┘
-            ▲  (factory-core  →  factory-spatial  is DEV-ONLY:
-            └─  [dev-dependencies] only — Option A, see below)
 
-   cargo tree -e normal -p factory-core  ⊅  factory-spatial
-       (the closed-core compile-time proof; the #[test]/CI
-        assertion of this is 5e)
+   cargo tree -p factory-core  ⊅  factory-spatial
+       (the closed-core compile-time proof — no qualifier
+        needed post-#112; the #[test]/CI assertion of this
+        is 5e + #112)
 ```
 
 ## The dependency posture (as-built, after the 5c-ii AskUserQuestions)
@@ -62,24 +61,35 @@ this file in the same commit. It must stay true to the as-built tree.
 - **The only NORMAL edges are `factory-spatial → factory-core` and
   `factory-spatial-protocol → factory-spatial`/`→ factory-core`.** No
   `factory-core` *library/build* code ever names `factory_spatial::*`.
-  The closed-core proof is **`cargo tree -e normal -p factory-core ⊅
-  factory-spatial`** (not the plain `cargo tree`, which includes
-  dev-deps).
-- **`factory-core` has a `[dev-dependencies] factory-spatial`**
-  (Option A, AskUserQuestion 2026-05-17). Cargo permits the dev-dep
-  cycle; dev-deps do not ship in the lib ⇒ "closed core" is intact.
-  It exists because the 17 `factory-core/tests/**` integration files +
-  the relocated parity oracle drive ticks/drone API via
-  `factory_spatial::SpatialSim`. A crate's own **in-`src`
-  `#[cfg(test)]`** modules CANNOT use this dev-dep (the cfg(test)
-  self-build links a different `factory_core` instance — "multiple
-  different versions of crate factory_core"); so (Option-1,
-  AskUserQuestion 2026-05-18) the ~15 pure-core in-`src` sidecar
-  modules round-trip via the drone-free CORE
-  `Universe::snapshot()`/`from_snapshot()` (byte-faithful for the
-  core-sidecar invariant they assert) and stay in-`src`, and only the
-  ~4 genuinely-spatial in-`src` modules relocated to
-  `factory-spatial/tests/`.
+  The closed-core proof is **`cargo tree -p factory-core ⊅
+  factory-spatial`** — no `-e normal` qualifier needed (post-#112 the
+  dev-dep is gone too).
+- **`factory-core` has NO `factory-spatial` edge** (NORMAL or DEV).
+  The 2026-05-17 Option-A dev-dep was retired by GH
+  [#112](https://github.com/richkcho/factory-lib/issues/112). Of the
+  36 `tests/**` integration files that used to drive ticks via
+  `factory_spatial::SpatialSim`, the 7 truly-drone ones relocated to
+  `crates/factory-spatial/tests/` (joining the parity oracle + the
+  Step-5e closed-core CI gate); the 29 drone-free ones refactored to
+  drive ticks via core's pub closed-tick seams
+  (`prepare_sync_bitmaps_all` / `run_closed_tick_core_pre` /
+  `run_closed_tick_core_wave` / `advance_tick`) plus the per-segment
+  `set_research_blocked` broadcast that mirrors
+  `SpatialSim::core_effect_phase`, all wrapped in a tiny `tick_core`
+  helper in `crates/factory-core/tests/common/mod.rs`. The 3
+  `factory-core/examples/` benchmarks (`factory_manifold_benchmark`,
+  `priority_splitter_benchmark`, `modular_frame_benchmark`) — all
+  drivers of `SpatialSim`, two drone-free + one drone-heavy —
+  relocated to `crates/factory-spatial/examples/` together. A crate's own
+  **in-`src` `#[cfg(test)]`** modules likewise CANNOT (and post-#112,
+  need not) reach `factory_spatial::*` — the cfg(test) self-build
+  links a different `factory_core` instance ("multiple different
+  versions of crate factory_core"); so (Option-1, AskUserQuestion
+  2026-05-18) the ~15 pure-core in-`src` sidecar modules round-trip
+  via the drone-free CORE `Universe::snapshot()`/`from_snapshot()`
+  (byte-faithful for the core-sidecar invariant they assert) and
+  stay in-`src`, and only the ~4 genuinely-spatial in-`src` modules
+  relocated to `factory-spatial/tests/`.
 - `factory-spatial` deps: `factory-core` + `factory-types` +
   `factory-spatial-types` + rkyv/tracing/xxhash/flate2, plus a
   `[features]` table forwarding `sanity-check`/`wake-trace` to

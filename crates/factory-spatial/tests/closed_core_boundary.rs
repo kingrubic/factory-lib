@@ -1,24 +1,23 @@
-//! Standing regression gate for the closed-core boundary (factory-spatial
-//! Step 5e §3 / `step5-design §0` 5e row).
+//! Standing regression gate for the closed-core boundary.
 //!
-//! The factory-spatial extraction's locked goal is that `factory-core`
-//! depends on `factory-spatial` only as a **dev-dependency** (the 5c-ii
-//! Option-A edge, used by the surviving non-drone `tests/**` to drive
-//! ticks via `factory_spatial::SpatialSim`). On any NORMAL/build path,
-//! `factory-core` must NOT reach the `factory-spatial` driver crate
-//! (`factory-spatial-types` — the 4b leaf — and
-//! `factory-spatial-protocol` are allowed; only the driver crate
-//! `factory-spatial` is forbidden). This `#[test]` turns the one-off
-//! `cargo tree` proof into an automated gate (the pre-commit hook runs
-//! the suite, so it doubles as CI).
+//! Post-GH #112: `factory-core` has NO `factory-spatial` edge — NORMAL
+//! or DEV. The 5c-ii Option-A dev-dep that previously qualified this
+//! gate with `-e normal` was retired by #112 (the 7 drone-aware
+//! `factory-core/tests/**` files relocated to `factory-spatial/tests/`,
+//! the 29 drone-free files refactored to drive ticks via core's pub
+//! closed-tick seams, and the 3 `factory-core/examples/` benchmarks
+//! relocated to `factory-spatial/examples/`). `factory-spatial-types`
+//! (the 4b leaf) and `factory-spatial-protocol` remain allowed; only
+//! the driver crate `factory-spatial` is forbidden — on every edge
+//! type, NORMAL or DEV. This `#[test]` turns the one-off `cargo tree`
+//! proof into an automated gate (the pre-commit hook runs the suite,
+//! so it doubles as CI).
 
 #[test]
-fn factory_core_has_no_normal_factory_spatial_edge() {
+fn factory_core_has_no_factory_spatial_edge() {
     let out = std::process::Command::new(env!("CARGO"))
         .args([
             "tree",
-            "-e",
-            "normal",
             "-p",
             "factory-core",
             "--prefix",
@@ -35,9 +34,9 @@ fn factory_core_has_no_normal_factory_spatial_edge() {
     let tree = String::from_utf8_lossy(&out.stdout);
     // `factory-spatial-types` (the 4b leaf) and `factory-spatial-protocol`
     // are allowed; the driver crate `factory-spatial` must NOT appear on
-    // any NORMAL/build path. `--prefix none` makes each line start with
-    // the crate name, so the exact-match `n == "factory-spatial"` cleanly
-    // distinguishes the driver crate from
+    // any edge (NORMAL or DEV). `--prefix none` makes each line start
+    // with the crate name, so the exact-match `n == "factory-spatial"`
+    // cleanly distinguishes the driver crate from
     // `factory-spatial-types`/`factory-spatial-protocol`.
     let offending: Vec<_> = tree
         .lines()
@@ -48,8 +47,8 @@ fn factory_core_has_no_normal_factory_spatial_edge() {
         .collect();
     assert!(
         offending.is_empty(),
-        "factory-core has a NORMAL-edge dependency on factory-spatial \
-         (closed-core boundary broken):\n{}",
+        "factory-core has a dependency on factory-spatial (closed-core \
+         boundary broken):\n{}",
         tree
     );
 }

@@ -44,17 +44,14 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-chrome = "0.7"
-# factory-spatial Step 5c-ii (Option A, explicit AskUserQuestion
-# 2026-05-17): DEV-ONLY edge. The drone subsystem moved to
-# `factory-spatial`; the ~10 in-`orchestrator.rs` `#[cfg(test)]`
-# sidecar/save/universe_context modules + the 17 `tests/**` files that
-# drive ticks / the drone API cannot leave the lib crate, so they drive
-# the relocated `factory_spatial::*` via this dev-only edge. Cargo
-# permits the dev-dep cycle (`factory-spatial → factory-core` is the
-# only NORMAL edge; dev-deps don't ship in the lib ⇒ "closed core"
-# intact). The locked-goal proof is
-# `cargo tree -e normal -p factory-core ⊅ factory-spatial`.
-factory-spatial = { workspace = true }
+# factory-spatial GH #112: the 5c-ii Option-A dev-dep on
+# `factory-spatial` was retired (the 7 drone-aware `tests/**` files
+# relocated to `factory-spatial/tests/` in Commit A; the 29 drone-free
+# `tests/**` refactored to drive ticks via core's pub closed-tick
+# seams + the `tick_core` test helper in Commit B). The closed-core
+# proof is now the stronger `cargo tree -p factory-core ⊅
+# factory-spatial` (no `-e normal` qualifier), CI-asserted at
+# `crates/factory-spatial/tests/closed_core_boundary.rs`.
 
 [lints]
 workspace = true
