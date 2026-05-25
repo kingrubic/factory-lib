@@ -281,19 +281,53 @@ only the §2.1 effects.
 
 ### Ordering is the orchestrator's responsibility
 
-Cross-consumer determinism is a property of the orchestrator, not the
-queue. `CompositionDriver` runs Addons in a fixed order; each Addon's
-`decide` phase pushes its effects via standard `Vec::push` into the
-per-segment apply queue (`BTreeMap<Ticks, Vec<EnqueuedEffect>>`,
-`segment_state.rs:94-103`). The resulting inner-`Vec` naturally
-interleaves consumers in deterministic order without any queue-level
-discriminator — the within-Vec push order is sufficient because the
-orchestrator guarantees a deterministic across-Addon push order
-(Step 6a-ii's `tests/composition.rs` "cross-addon A-before-B
-ordering" test is the executable proof). No factory-lib-side change
-is required to support N consumers: the embedder/orchestrator owns
-enqueue timing, and apply remains FIFO within each `(tick, segment)`
-bucket.
+Cross-consumer **queue ordering** is a property of the orchestrator,
+not the queue. `CompositionDriver` runs Addons in a fixed slice order;
+each Addon's `decide` phase pushes its effects via standard
+`Vec::push` into the per-segment apply queue
+(`BTreeMap<Ticks, Vec<EnqueuedEffect>>`, `segment_state.rs:94-103`).
+The resulting inner-`Vec` interleaves consumers in deterministic
+order without any queue-level discriminator — the within-`Vec` push
+order is sufficient because the orchestrator guarantees a
+deterministic across-Addon push order. Two `tests/composition.rs`
+proofs cover the chain end-to-end:
+
+- `composition_cross_addon_ordering` — orchestrator hooks fire in
+  addon-slice order (the upstream property).
+- `composition_push_order_matches_addon_slice_order` — when two
+  pushing addons share `(segment, tick)`, `drain_effects_at` returns
+  them in addon-slice order, and the order **flips** when the slice
+  flips (the queue half of the chain, ruling out same-order
+  coincidence).
+
+No factory-lib-side change is required to support N consumers **for
+queue ordering**: the embedder/orchestrator owns enqueue timing, and
+apply remains FIFO within each `(tick, segment)` bucket.
+
+This claim is bounded to ordering. A future second effect-seam
+consumer (none exists today) has two other shared-channel concerns
+that ordering does not address, and that must be revisited before it
+lands:
+
+1. **Drain ownership.** The channel-ownership contract
+   ([`composition.rs:41-51`](../../crates/factory-spatial/src/composition.rs))
+   gives each core→addon channel (e.g. `effect_apply_queue` drained
+   via `drain_effects_at`) **exactly one** consuming addon. A second
+   consumer may *push* freely, but must not *drain* — a second drain
+   yields empty. The new consumer either picks a different channel,
+   shares the existing drainer, or co-designs a fan-out.
+2. **Correlation-namespace collision.** `CoreCorrelationId =
+   RequestId` ([`effect.rs:68`](../../crates/factory-core/src/drone/effect.rs))
+   is a drone-`RequestId` namespace, and `apply_core_effect`'s
+   `PortDeposit` arm calls `spatial.pending_requests.remove(&ee.correlation)`
+   ([`segment_spatial_state.rs:395`](../../crates/factory-spatial/src/segment_spatial_state.rs))
+   to clear an incoming reservation. A second pushing consumer must
+   either use collision-free correlations (e.g. a disjoint
+   `RequestId.segment_index` partition) or carry its own per-consumer
+   pending-requests map so the substrate→spatial lookup it triggers
+   is unambiguous. This is not a #110-style queue-ordering issue and
+   wasn't in #110's scope; it's tracked here as a forward-looking
+   note so the next consumer doesn't trip on it silently.
 
 ## 6. Data-layout constraints
 
@@ -569,9 +603,13 @@ The cut is feasible by the litmus; the work below is the known cost:
    (Phase 7d).
 
 Note: an earlier draft listed an "inter-consumer ordering key" item
-here. That was over-engineering — see §5: cross-consumer determinism
-falls out of the orchestrator's fixed Addon order + `Vec::push`, no
-queue-level discriminator needed.
+here (tracked as #110, closed wontfix). That was over-engineering —
+see §5: cross-consumer **queue ordering** falls out of the
+orchestrator's fixed Addon order + `Vec::push`, no queue-level
+discriminator needed. The non-ordering shared-channel concerns a
+future second effect-seam consumer would face (drain ownership +
+correlation-namespace collision) are forward-noted in §5 so the next
+consumer doesn't trip on them silently.
 
 Save/protocol/spatial-protocol version bumps are expected and
 acceptable — byte-identity is not the target for this cut (the

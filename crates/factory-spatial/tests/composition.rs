@@ -44,12 +44,16 @@ use std::rc::Rc;
 use common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
+use factory_core::drone::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_spatial::composition::{Addon, CompositionDriver};
 use factory_spatial::{NetworkOutputs, SpatialSim};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, Power, SegmentId, Ticks};
+use factory_types::{
+    ItemType, PortId, Power, RequestId, SegmentId, StationId, StationSlotId, Ticks,
+};
 
 const ITEM: ItemType = 1;
 const SUPPLIER_GEN_POWER: Power = 500;
@@ -364,4 +368,131 @@ fn composition_negative_control_probe_only_advances_core() {
         assert_eq!(ev.phase, expected[i % 4]);
         assert_eq!(ev.tick, start + (i as u32 / 4));
     }
+}
+
+/// Test-only [`Addon`] that pushes one `EnqueuedEffect` to a known
+/// `(segment, tick)` during `decide`, tagged by `marker`. Closes the
+/// `closed-core-boundary.md` §5 chain from "hooks fire in addon slice
+/// order" to "the per-segment apply queue ends up in addon-slice push
+/// order" — the property that obviated the `AddonIndex` discriminator
+/// proposed by the (wontfix) sibling issue #110.
+struct EnqueuingAddon {
+    segment: SegmentId,
+    marker: u32,
+    push_at_tick: Ticks,
+}
+
+impl Addon for EnqueuingAddon {
+    fn pre_core_structural(&mut self, _core: &mut Universe) {}
+    fn decide(&mut self, core: &mut Universe) {
+        let seg_arc = core.segment_arc(self.segment).expect("segment exists");
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
+        let port = seg.port_state_mut();
+        port.enqueue_effect(
+            self.push_at_tick,
+            EnqueuedEffect {
+                // `RequestId.sequence == marker` is the per-addon
+                // fingerprint we read back from the drained queue.
+                correlation: RequestId::new(0, 0, self.marker),
+                kind: EffectKind::Deposit,
+                effect: CoreEffect::PortDeposit {
+                    port: CorePort {
+                        segment: self.segment,
+                        port: PortId {
+                            station: StationId::NONE,
+                            slot: StationSlotId(0),
+                        },
+                    },
+                    item: 0,
+                    qty: 0,
+                },
+            },
+        );
+    }
+    fn core_effect_phase(&mut self, _core: &mut Universe) {}
+    fn post_core(&mut self, _core: &mut Universe) {}
+}
+
+fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec<u32> {
+    let seg_arc = universe.segment_arc(segment).expect("segment exists");
+    let mut seg = seg_arc.lock().expect("segment lock poisoned");
+    seg.port_state_mut()
+        .drain_effects_at(tick)
+        .into_iter()
+        .map(|ee| ee.correlation.sequence)
+        .collect()
+}
+
+/// Assertion 5 — within-`Vec` push order on the per-segment apply queue
+/// tracks addon slice order.
+///
+/// `composition_cross_addon_ordering` proves orchestrator hook order
+/// (`addon[0].decide` before `addon[1].decide`). This test closes the
+/// chain to the queue: when N addons each push one [`EnqueuedEffect`] to
+/// the same `(segment, tick)` during `decide`, `drain_effects_at`
+/// returns them in addon-slice order — **and the order flips when the
+/// slice flips**, ruling out any incidental same-order coincidence. This
+/// is the executable teeth behind
+/// [`closed-core-boundary.md`](../../../docs/claude/closed-core-boundary.md)
+/// §5's "cross-consumer determinism falls out of the orchestrator's
+/// fixed Addon order + `Vec::push`, no queue-level discriminator
+/// needed" — the property that obviated the (wontfix) issue #110
+/// `AddonIndex` proposal.
+///
+/// The test runs **without** [`SpatialSim`] in the slice so nothing
+/// drains the queue at `current_tick`; the pushes land at a far-future
+/// tick that the test drains manually after each driver run.
+#[test]
+fn composition_push_order_matches_addon_slice_order() {
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let segment_id = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .expect("add empty segment");
+
+    // [A, B] — expect drain order [A, B].
+    let target_tick_ab = universe.current_tick() + 1000;
+    let mut a = EnqueuingAddon {
+        segment: segment_id,
+        marker: 1,
+        push_at_tick: target_tick_ab,
+    };
+    let mut b = EnqueuingAddon {
+        segment: segment_id,
+        marker: 2,
+        push_at_tick: target_tick_ab,
+    };
+    CompositionDriver::run(
+        &mut universe,
+        &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
+    );
+    assert_eq!(
+        drain_markers_at(&universe, segment_id, target_tick_ab),
+        vec![1, 2],
+        "[A, B] slice ⇒ A pushes first ⇒ drain order [A, B]",
+    );
+
+    // [B, A] — expect drain order [B, A]. The flip is what makes this
+    // test load-bearing: without orchestrator-driven ordering, drain
+    // order would be invariant under slice permutation.
+    let target_tick_ba = universe.current_tick() + 1000;
+    let mut a = EnqueuingAddon {
+        segment: segment_id,
+        marker: 1,
+        push_at_tick: target_tick_ba,
+    };
+    let mut b = EnqueuingAddon {
+        segment: segment_id,
+        marker: 2,
+        push_at_tick: target_tick_ba,
+    };
+    CompositionDriver::run(
+        &mut universe,
+        &mut [&mut b as &mut dyn Addon, &mut a as &mut dyn Addon],
+    );
+    assert_eq!(
+        drain_markers_at(&universe, segment_id, target_tick_ba),
+        vec![2, 1],
+        "[B, A] slice ⇒ B pushes first ⇒ drain order [B, A]",
+    );
 }
