@@ -1,17 +1,16 @@
 //! Shared test fixtures for `factory-spatial` integration tests.
 //!
-//! The drone-builder subset (`TEST_CFG`, `add_power_network_in`,
-//! `build_test_slot_limit_registry`, `DRONE_HELPER_*`, the four
-//! `build_drone_*` segment builders, `station_slot_*_via_queue`) was
-//! originally copied verbatim from `factory-core/tests/common/` for the
-//! relocated parity oracle (Step 5c-ii §4.5 / Pass-2 test ripple);
-//! the pure-core sharers (`count_items`, `with_segment`,
-//! `setup_powered_world*`, `slot_cfg`, `ITEM_A`/`ITEM_B`) + the
-//! `belt_checker` module joined as part of GH #112 Commit A, when the
-//! remaining factory-core tests that drove ticks via `SpatialSim`
-//! relocated into this crate. The factory-core copies of the drone
-//! builders + DRONE_HELPER_* constants are retired by GH #112 Commit
-//! B; this `factory-spatial/tests/common/` is the sole instance.
+//! Several helpers here (`TEST_CFG`, `add_power_network_in`,
+//! `build_test_slot_limit_registry`, `count_items`, `with_segment`,
+//! `setup_powered_world*`, `slot_cfg`, `ITEM_A`/`ITEM_B`,
+//! `station_slot_*_via_queue`) are body-equivalent siblings of
+//! helpers in `factory-core/tests/common/mod.rs`. Sibling copies are
+//! by design — Rust does not let one test crate import another test
+//! crate's `tests/common/`, so the cross-crate split forces two
+//! sources. The drone-specific builders (`DRONE_HELPER_*`, the four
+//! `build_drone_*` segment builders) live here only, since they take
+//! `&mut SpatialSim` to drive the paired
+//! `commit_segment_batch_paired`.
 
 #![allow(dead_code)]
 #![allow(unused_imports)]
@@ -471,11 +470,8 @@ pub fn station_slot_remove_items_via_queue(
 }
 
 // =============================================================================
-// Pure-core helpers added by GH #112 Commit A (used by the relocated tests).
-// Body-equivalent copies of the corresponding symbols in
-// `factory-core/tests/common/mod.rs` (signatures/bodies match; doc comments
-// are condensed); the factory-core originals stay (still used by the 29
-// DIRECT tests that remain in factory-core).
+// Pure-core helpers (body-equivalent siblings of
+// `factory-core/tests/common/mod.rs` symbols — see the module-level doc).
 // =============================================================================
 
 /// Standard test item type A (copy of `factory-core/tests/common/mod.rs::ITEM_A`).

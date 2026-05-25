@@ -1,6 +1,5 @@
 //! Integration tests for execution scheduling that depend on the
-//! spatial driver (relocated from `factory-core/tests/execution/` by
-//! GH #112).
+//! spatial driver.
 
 #[path = "common/mod.rs"]
 mod common;

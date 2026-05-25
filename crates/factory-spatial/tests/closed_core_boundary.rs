@@ -1,17 +1,17 @@
 //! Standing regression gate for the closed-core boundary.
 //!
-//! Post-GH #112: `factory-core` has NO `factory-spatial` edge — NORMAL
-//! or DEV. The 5c-ii Option-A dev-dep that previously qualified this
-//! gate with `-e normal` was retired by #112 (the 7 drone-aware
-//! `factory-core/tests/**` files relocated to `factory-spatial/tests/`,
-//! the 29 drone-free files refactored to drive ticks via core's pub
-//! closed-tick seams, and the 3 `factory-core/examples/` benchmarks
-//! relocated to `factory-spatial/examples/`). `factory-spatial-types`
-//! (the 4b leaf) and `factory-spatial-protocol` remain allowed; only
-//! the driver crate `factory-spatial` is forbidden — on every edge
-//! type, NORMAL or DEV. This `#[test]` turns the one-off `cargo tree`
-//! proof into an automated gate (the pre-commit hook runs the suite,
-//! so it doubles as CI).
+//! Asserts that `factory-core` has no dependency on the driver crate
+//! `factory-spatial` on any edge type (NORMAL or DEV). The leaf
+//! `factory-spatial-types` (shared geometry + message enums) and the
+//! wire-envelope `factory-spatial-protocol` remain allowed; only the
+//! driver crate is forbidden, because `factory-spatial → factory-core`
+//! is the only NORMAL edge in the spatial extraction and any reverse
+//! edge would cycle the lib graph and break the closed-core property
+//! (factory-core is a closed deterministic simulation that the
+//! embedder composes with the spatial driver — if core could name
+//! spatial directly, the embedder could not swap drivers without
+//! recompiling core). The pre-commit hook runs the test suite, so
+//! this gate doubles as CI.
 
 #[test]
 fn factory_core_has_no_factory_spatial_edge() {

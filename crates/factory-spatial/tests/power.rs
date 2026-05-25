@@ -1,5 +1,5 @@
 //! Integration tests for power scenarios that exercise drone-station
-//! demand (relocated from `factory-core/tests/power/` by GH #112).
+//! demand.
 
 #[path = "common/mod.rs"]
 mod common;

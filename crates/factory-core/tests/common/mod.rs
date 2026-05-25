@@ -21,32 +21,64 @@ use factory_types::{
 };
 
 // =============================================================================
-// Drone-free tick helper (GH #112 Commit B)
+// Drone-free tick helper
 // =============================================================================
 
-/// Drone-free tick for the audited DIRECT core tests (station-free and
-/// drone-free; the #112 audit grep ruled out any `StationSpec` /
-/// `add_drone_network` use in the 29 DIRECT files). Equivalent to
-/// `factory_spatial::SpatialSim::tick` in that regime: the four pub
-/// closed-tick seams compose to the same effect; the
-/// `wake_trace::set_current_tick` stamp mirrors
-/// `SpatialSim::pre_core_structural`; the per-segment
-/// `set_research_blocked` broadcast mirrors `SpatialSim::core_effect_phase`'s
-/// research-bitmap broadcast at `factory-spatial/src/sim.rs:2868-2870`
-/// (load-bearing for `production/research.rs`'s `research_cap_*` family).
+/// Run a single tick of the closed deterministic core, for tests that
+/// don't need the drone subsystem.
 ///
-/// **Not equivalent for station-bearing scenes** — `SpatialSim::post_core`
-/// still runs `take_port_observables` / `generate_demand_requests` /
-/// `maybe_broadcast_capacity_updates` / `sync_capacity_and_swap` when
-/// stations exist; any test that adds a station belongs in
-/// `crates/factory-spatial/tests/`, not the DIRECT bucket.
+/// The production tick path is `factory_spatial::SpatialSim::tick`,
+/// which composes core's four `pub` closed-tick seams
+/// (`prepare_sync_bitmaps_all`, `run_closed_tick_core_pre`,
+/// `run_closed_tick_core_wave`, `advance_tick`) with the spatial
+/// addon's per-tick work (drone scheduling, flight bookkeeping,
+/// capacity broadcasts, station observable drains, etc.). For tests
+/// that build no stations and no drone networks the spatial addon
+/// would do no drone-side work, but two non-drone per-tick operations
+/// still need to happen — both performed inside `SpatialSim` on the
+/// production path, both performed inline by this helper so a
+/// `Universe` can be ticked without constructing a `SpatialSim`:
+///
+/// 1. **`wake_trace::set_current_tick(core.current_tick())`** stamps
+///    the ambient tick that `wake_trace::record_immediate(...)` reads
+///    when the `wake-trace` feature is on. The production sim sets
+///    this once per tick in `SpatialSim::pre_core_structural`;
+///    without the stamp, mid-tick wakes would be attributed to
+///    whatever tick was set last. No-op when the feature is off.
+///
+/// 2. **Per-segment `set_research_blocked` broadcast.** The universe
+///    holds a `research_blocked_bitmap` — a summary of which research
+///    types have hit their cap, recomputed by
+///    `Universe::sync_research_blocked_bitmap()` whenever stockpiles
+///    change. Segments run in parallel during
+///    `run_closed_tick_core_wave` and gate research-producing
+///    factories on a segment-local mirror of that bitmap (read via
+///    `Segment::is_research_blocked` in the parallel hot loop), so
+///    the per-segment field has to be refreshed via
+///    `set_research_blocked` before each wave. The production
+///    broadcast lives in `SpatialSim::core_effect_phase` for
+///    historical reasons (it shared the segment-walk loop with the
+///    drone effect drain when the drone subsystem was extracted in
+///    Phase 5); it is otherwise a substrate operation with no drone
+///    awareness. This helper performs the same `clone_from` walk so
+///    tests that exercise the research cap behave identically with
+///    or without a `SpatialSim`.
+///
+/// Both operations are byte-equivalent to the `SpatialSim::tick` path
+/// for drone-free / station-free worlds. Tests that add stations or
+/// drone networks have additional spatial-side per-tick work
+/// (`generate_demand_requests`, `maybe_broadcast_capacity_updates`,
+/// `take_port_observables`, `sync_capacity_and_swap`, the per-flight
+/// scheduler-event drain, etc.) that this helper does NOT perform —
+/// those tests live in `crates/factory-spatial/tests/` and drive
+/// ticks through a real `SpatialSim`.
 pub fn tick_core(universe: &mut Universe) {
     factory_core::utils::wake_trace::set_current_tick(universe.current_tick());
     universe.prepare_sync_bitmaps_all();
     universe.run_closed_tick_core_pre();
-    // Mirror SpatialSim::core_effect_phase's research-blocked broadcast —
-    // the only per-segment core mutation of that hook in a station-free
-    // world (effect drains and scheduler events are empty).
+    // Refresh each segment's research-blocked mirror before the
+    // parallel wave (see doc-comment for the per-segment-mirror
+    // rationale).
     for (_seg_id, segment_arc) in universe.all_segments_with_ids() {
         let mut segment = segment_arc.lock().expect("segment lock poisoned");
         segment.set_research_blocked(universe.research_blocked_bitmap());

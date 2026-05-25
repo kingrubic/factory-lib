@@ -1,12 +1,10 @@
 //! Shared segment builders for integration tests.
 //!
-//! Common segment configurations used across test files. The 4
-//! `build_drone_*` segment builders + the `DRONE_HELPER_*` constants
-//! that used to live here relocated to
-//! `crates/factory-spatial/tests/common/mod.rs` as part of GH #112
-//! Commit B — after that commit, the only callers were the drone-aware
-//! tests that themselves relocated to `factory-spatial/tests/` in
-//! Commit A.
+//! Drone-station builders live in
+//! `crates/factory-spatial/tests/common/mod.rs` instead — they take
+//! `&mut SpatialSim` to drive the paired
+//! `commit_segment_batch_paired`, which `factory-core` does not
+//! depend on (closed-core boundary).
 
 use factory_core::logistics::{SlotLimitConfig, SlotLimitConfigRegistry};
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};

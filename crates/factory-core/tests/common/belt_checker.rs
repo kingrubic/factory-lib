@@ -213,11 +213,10 @@ fn verify_belts(snapshots: &mut Vec<BeltSnapshot>, segment: &Segment) {
 // Convenience Free Functions
 // =========================================================================
 
-/// Run `ticks` simulation steps on a universe, verifying belt FIFO invariant
-/// each tick for the given segment. Drives the closed-tick seams via
-/// [`tick_core`] — drone-free; the spatial-side counterpart in
-/// `crates/factory-spatial/tests/common/belt_checker.rs` keeps the
-/// `&mut SpatialSim` argument for the relocated drone-aware tests.
+/// Run `ticks` simulation steps on a universe via [`tick_core`],
+/// verifying the belt FIFO invariant each tick for the given segment.
+/// Drone-free / station-free worlds only — see [`tick_core`] for the
+/// precondition.
 pub fn run_checked(universe: &mut Universe, segment_id: SegmentId, ticks: u32) {
     let mut checker = BeltOrderChecker::from_world(universe, &[segment_id]);
     for _ in 0..ticks {

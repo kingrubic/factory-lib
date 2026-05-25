@@ -6,21 +6,21 @@
 //!
 //! ## Usage
 //!
-//! Replace `for _ in 0..N { universe.run(); }` with:
+//! Replace `for _ in 0..N { spatial.tick(&mut universe); }` with:
 //! ```ignore
-//! run_checked(&mut universe, segment_id, N);
+//! run_checked(&mut universe, &mut spatial, segment_id, N);
 //! ```
 //!
 //! For multi-phase tests that need interleaved assertions:
 //! ```ignore
 //! let mut checker = BeltOrderChecker::from_world(&universe, &[segment_id]);
 //! for _ in 0..30 {
-//!     universe.run();
+//!     spatial.tick(&mut universe);
 //!     checker.verify_world(&universe);
 //! }
 //! // ... assertions ...
 //! for _ in 0..100 {
-//!     universe.run();
+//!     spatial.tick(&mut universe);
 //!     checker.verify_world(&universe);
 //! }
 //! ```

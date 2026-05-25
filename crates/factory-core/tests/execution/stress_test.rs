@@ -41,11 +41,6 @@ const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 #[test]
 fn dense_connection_50_inputs() {
     let mut universe = Universe::new();
-    // factory-spatial GH #112: `run_checked` ticks via the drone-free
-    // `tick_core` helper (the four pub closed-tick seams +
-    // `set_research_blocked` broadcast). This stress segment has no
-    // drones / no stations, so `tick_core` is byte-equivalent to the
-    // pre-#112 `SpatialSim::tick` driver call.
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
@@ -79,8 +74,6 @@ fn dense_connection_50_inputs() {
 #[test]
 fn dense_connection_various_belt_speeds() {
     let mut universe = Universe::new();
-    // factory-spatial GH #112: drone-free `tick_core` (see
-    // `dense_connection_50_inputs` above).
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
