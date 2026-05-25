@@ -102,8 +102,9 @@ events on
 new `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>`
 field (kinds: `Dispatch { owner, mode }` / `Return { owner, mode }`).
 A bare drone return moves nothing in the substrate (no items, no
-energy — `energy: 0` on the deleted `core_effect_for_return`), so its
-spatial-only event composition is value-preserving by construction.
+energy — the deleted pre-#105 substrate-side `CoreEffect` Return
+helper passed `energy: 0`), so its spatial-only event composition is
+value-preserving by construction.
 
 The substrate kind tag `EffectKind` similarly shrinks to substrate
 vocabulary: `{EnergyWithdraw, Withdraw, Deposit}` (one per cancellable

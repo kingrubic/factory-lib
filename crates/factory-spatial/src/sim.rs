@@ -1060,10 +1060,11 @@ impl SpatialSim {
         //    a spatial-only event (no substrate side). Composed via
         //    `return_scheduler_event` from the same self-contained
         //    triple (`src_segment` / `src_station` / `transport_mode`)
-        //    that the legacy `core_effect_for_return` read, so the
-        //    re-queue is value-identical to the legacy spatial-side
-        //    effect by construction. (Substrate `Return` was dropped
-        //    in #105 — no substrate enqueue at the new return_tick.)
+        //    that the pre-#105 substrate-side `CoreEffect` Return
+        //    helper read, so the re-queue is value-identical to the
+        //    legacy spatial-side effect by construction. (Substrate
+        //    `Return` was dropped in #105 — no substrate enqueue at
+        //    the new return_tick.)
         if let FlightDisposition::Converted { new_return_tick } = op.disposition
             && let Some(f) = op.flight
             && let Some(spatial_mut) = self.segment_spatial.get(&f.src_segment)

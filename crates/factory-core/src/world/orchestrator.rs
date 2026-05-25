@@ -40,10 +40,10 @@ use super::segment::Segment;
 // flight registry (`ActiveFlight`, `FlightStatus`) relocated VERBATIM
 // into `factory_spatial::sim` with the `SpatialSim` driver (they
 // belong with the moved cancel-lane / `active_flights` state).
-// Phase 7b (#105): `core_effect_for_return` deleted entirely (return
-// is now a spatial-only event in `factory_spatial::sim`, composed
-// via `return_scheduler_event`); the substrate seam carries no
-// agent-vocab variants.
+// Phase 7b (#105): the pre-#105 substrate-side `CoreEffect` Return
+// helper was deleted entirely (return is now a spatial-only event in
+// `factory_spatial::sim`, composed via `return_scheduler_event`); the
+// substrate seam carries no agent-vocab variants.
 
 /// Error for operations that address entities within segments.
 #[derive(Debug, Clone, PartialEq, Eq)]
