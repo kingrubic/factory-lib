@@ -561,6 +561,84 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     );
 }
 
+/// Post-Phase-7 review C2 follow-up: cover the `Remove` direction
+/// (the original test only exercised `Set`). The `Remove(c)` arm at
+/// `crates/factory-spatial/src/sim.rs:2607-2614` computes
+/// `new_total = available + in_flight - c`, then falls through to the
+/// C2 floor check `new_total < in_flight + pending_dispatches`. With
+/// `available=2, in_flight=0, pending=1`, `Remove(2)` would compute
+/// `new_total = 0`, below the floor (`in_flight + pending = 1`), so
+/// it MUST return `PendingDispatchesExceedCount` — not silently apply
+/// and leave the contract gate primed to trip at dispatch_tick.
+///
+/// `Remove(1)` is exactly the boundary: `new_total = 1`, equals the
+/// floor, succeeds.
+#[test]
+fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor() {
+    use factory_core::drone::DroneError;
+    use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
+    use factory_types::{PortId, RequestId, StationSlotId};
+
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    // Initial: available=2, in_flight=0, pending_dispatches=0.
+    // Inject one pending Dispatch (the [T_decide, dispatch_tick)
+    // window scenario).
+    {
+        let arc = spatial
+            .segment_spatial(segment_id)
+            .expect("segment spatial state");
+        let mut s = arc.lock().expect("spatial lock");
+        s.enqueue_scheduler_event(
+            10,
+            SchedulerApplyEvent {
+                correlation: RequestId::new(0, 0, 0),
+                kind: SchedulerEventKind::Dispatch {
+                    owner: PortId {
+                        station: StationId::new(0),
+                        slot: StationSlotId(0),
+                    },
+                    mode: TransportMode::Local,
+                },
+            },
+        );
+    }
+    // Remove(2): new_total = 2+0-2 = 0, below the floor of
+    // (in_flight=0 + pending=1) = 1. Must return
+    // PendingDispatchesExceedCount.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Remove(2),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(DroneError::PendingDispatchesExceedCount {
+                in_flight: 0,
+                pending_dispatches: 1,
+                requested: 0,
+            })
+        ),
+        "post-C2 Remove: Remove(2) with 1 pending dispatch must return \
+         PendingDispatchesExceedCount{{requested: 0}}, got: {result:?}"
+    );
+    // Remove(1): new_total = 2+0-1 = 1, equals the floor — succeeds.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Remove(1),
+    );
+    assert!(
+        result.is_ok(),
+        "post-C2 Remove: Remove(1) (new_total == in_flight + pending) must succeed, got: {result:?}"
+    );
+}
+
 // =============================================================================
 // DroneError: InFlightDronesExceedCount (shrinking below in-flight).
 // =============================================================================

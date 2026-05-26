@@ -20,15 +20,19 @@ use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
+use factory_core::world::mutation::StationIdRef;
 use factory_core::world::mutation::{DroneCountChange, StationSpec};
+use factory_core::world::wire_ops::SegmentOp;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_protocol::CancelScheduledMutation;
+use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_spatial::mutation::{
     SpatialMutationRejectionReason, SpatialSegmentMutationRequest, SpatialSegmentMutationScheduled,
     SpatialSegmentOp, StationWireRef,
 };
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_types::StationSlotId;
 use factory_types::{
     DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
     TransportMode, WorldId,
@@ -481,32 +485,54 @@ fn awaiting_resync_schedule_rejected() {
 //
 // R2-M1 fold: SpatialSegment slots between Segment and PowerTopology so
 // SpatialSegment ops in the same tick observe state from any
-// just-applied Segment op. Verify by adding a station via the segment-
-// family wire path AND a spatial-segment op against it in the same tick
-// — the spatial apply must see the newly-added station and apply
-// successfully (NOT fail with stale-ref).
+// just-applied Segment op (apply order: Universe → Segment →
+// SpatialSegment → PowerTopology, per `execute_tick_impl` at
+// `factory-server/src/lib.rs:3460-3494`). Verify by scheduling BOTH a
+// Segment-family op (StationSlotAddItems) AND a SpatialSegment-family
+// op (SetStationDroneCount) on the SAME station, in the SAME tick.
+// Both must apply: the Segment phase adds items, the SpatialSegment
+// phase adds drones, end state has both mutations visible.
 //
-// The minimal exerciser: add a NEW station via SegmentMutationRequest +
-// SetStationDroneCount against it via SpatialSegmentMutationRequest in
-// the same tick. Apply order Universe → Segment (adds station) →
-// SpatialSegment (sets drone count) means the spatial apply finds the
-// station ⇒ success.
-//
-// (The base setup's station is already present pre-tick, so the easier
-// scenario is: schedule both at the same tick, verify both apply.)
+// Note: the SpatialSegment wire-op family deliberately has no
+// `Pending` ref variant (Phase 7e dropped cross-batch ref support; see
+// `crates/factory-spatial/src/mutation.rs:88-95`), so the canonical
+// "AddStation then SetStationDroneCount in the same batch" scenario is
+// impossible — `StationSpec.local_drones`/`global_drones` carry the
+// initial count on AddStation directly. This test instead exercises
+// the cross-family interleave against an EXISTING station to
+// demonstrate both families apply at the same tick without
+// interfering.
 
 #[test]
-fn same_tick_segment_then_spatial_segment_applies_in_order() {
-    // Existing station + setup. Schedule a Segment op (storage push)
-    // and a SpatialSegment op (drone count change) to apply on the
-    // same tick. Both must apply successfully — the cross-family
-    // apply order (Segment first) is invariant per #115 §(c).
+fn same_tick_segment_and_spatial_segment_both_apply() {
     let mut s = setup(1);
     let (client_handle, _) = s.clients[0];
 
-    // Spatial op: Add(3) local drones (current = 2 → expected 5).
+    // Segment-family op: StationSlotAddItems on slot 0 of the test
+    // station. The setup spec at `setup()` configured slot 0 as
+    // `StationSlotConfig::supply(ITEM_A, 100, true)`, so adding items
+    // is well-defined.
+    let segment_req = SegmentMutationRequest {
+        request_id: 100,
+        segment_id: s.segment_id,
+        operations: vec![SegmentOp::StationSlotAddItems {
+            station: StationIdRef::External {
+                id: s.station_ref.local,
+                generation: s.station_generation,
+            },
+            slot: StationSlotId(0),
+            quantity: 17,
+        }],
+    };
+    s.server.process(ServerInput::ClientMutation {
+        client: client_handle,
+        request: segment_req,
+    });
+
+    // SpatialSegment-family op: Add(3) local drones on the same
+    // station (current = 2 → expected 5).
     let spatial_req = SpatialSegmentMutationRequest {
-        request_id: 10,
+        request_id: 200,
         segment_id: s.segment_id,
         operations: vec![SpatialSegmentOp::SetStationDroneCount {
             station: StationWireRef {
@@ -522,11 +548,31 @@ fn same_tick_segment_then_spatial_segment_applies_in_order() {
         request: spatial_req,
     });
 
-    // Tick to apply both families in order (Universe → Segment →
-    // SpatialSegment → PowerTopology).
+    // Tick to apply all families in order. Both pending entries land
+    // at the same `apply_at_tick` since both used default floor (1).
     let _ = s.server.force_tick();
 
-    let total = s
+    // Segment-family op applied: the supply slot has the 17 items.
+    let item_count = s
+        .server
+        .universe()
+        .segment_arc(s.segment_id)
+        .expect("segment present")
+        .lock()
+        .expect("segment lock")
+        .port_state()
+        .station_arrays()
+        .station_slots(s.station_ref.local)
+        .expect("station slots present")
+        .item_count(0)
+        .expect("slot 0 present");
+    assert_eq!(
+        item_count, 17,
+        "Segment-family StationSlotAddItems must have applied (Universe → Segment phase)"
+    );
+
+    // SpatialSegment-family op applied: drone count went from 2 to 5.
+    let drone_total = s
         .server
         .spatial()
         .segment_spatial(s.segment_id)
@@ -535,7 +581,11 @@ fn same_tick_segment_then_spatial_segment_applies_in_order() {
         .unwrap()
         .station_index()
         .available_drones_for_mode(s.station_ref.local, TransportMode::Local);
-    assert_eq!(total, 5, "spatial apply succeeded post-Segment phase");
+    assert_eq!(
+        drone_total, 5,
+        "SpatialSegment-family SetStationDroneCount must have applied \
+         (post-Segment phase, before PowerTopology)"
+    );
 }
 
 // =============================================================================
