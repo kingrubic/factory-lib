@@ -1571,12 +1571,67 @@ impl SpatialSim {
     pub fn enqueue_outputs(&mut self, core: &Universe, outputs: &NetworkOutputs) {
         let _span = info_span!("sync_phase").entered();
 
-        // Per-flight broadcast routing on the server's own
-        // segments: enqueue Dispatch/Pickup/Delivery/Return events
-        // at their flight-info-stamped ticks and upsert the render
-        // registry. Single source of truth for server-local apply.
+        // **P2 post-Phase-7 review** — bucket flight events by target
+        // segment before per-segment apply. Pre-fix
+        // `enqueue_flight_events` (legacy) allocated a fresh
+        // per-flight `BTreeMap<SegmentId, Vec<...>>` and acquired
+        // each touched segment's lock once per flight — for K
+        // flights this was K × 3-4 lock acquisitions and K × ~6
+        // small allocations. `closed-core-boundary.md §6` explicitly
+        // names the per-flight `BTreeMap` pattern as the anti-pattern
+        // ("Batch effects by target segment before apply — touch each
+        // segment's lock + cache lines once per tick, not once per
+        // flight"). Post-fix: one BTreeMap per `enqueue_outputs`
+        // call (= per tick), one lock acquisition per touched
+        // segment per call. For high-flight scenarios the unique
+        // segment count is typically << K.
+        //
+        // Byte-identity: each per-segment Vec's push order is the
+        // flight order (we iterate `outputs.flights` in order and
+        // append to each touched segment's bucket as we go), so the
+        // post-tick state of every `effect_apply_queue` /
+        // `scheduler_apply_queue` is the same as the pre-fix
+        // per-flight loop. The lock-acquisition ORDER changes
+        // (post-fix: each segment lock once instead of per-flight),
+        // but the final state is identical, and `enqueue_outputs`
+        // runs sequentially in `SpatialSim::plan` (a single addon
+        // hook); no concurrent contention with other tick-time
+        // work on the same segments.
+        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>> =
+            BTreeMap::new();
+        let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
+            BTreeMap::new();
         for flight in &outputs.flights {
-            self.enqueue_flight_events(core, flight);
+            self.collect_flight_events(
+                flight,
+                &mut substrate_per_segment,
+                &mut spatial_per_segment,
+            );
+        }
+
+        // Substrate effects — one segment lock per unique segment.
+        for (seg_id, events) in substrate_per_segment {
+            if let Some(seg_arc) = core.segment_arc(seg_id) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                let port_state = seg.port_state_mut();
+                for (tick, effect) in events {
+                    port_state.enqueue_effect(tick, effect);
+                }
+            }
+        }
+
+        // Spatial scheduler events — one spatial lock per unique
+        // segment (the owner side). Render-registry upsert moved into
+        // `collect_flight_events` so the order vs the pre-fix per-
+        // flight `upsert_active_flight` is preserved (interleaved
+        // with collection in flight order).
+        for (seg_id, events) in spatial_per_segment {
+            if let Some(spatial_mut) = self.segment_spatial.get(&seg_id) {
+                let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
+                for (tick, event) in events {
+                    spatial.enqueue_scheduler_event(tick, event);
+                }
+            }
         }
 
         // Cancellation routing on the server's own segments: queue
@@ -1587,6 +1642,92 @@ impl SpatialSim {
         for &cancel in &outputs.demand_expirations {
             self.queue_cancel(cancel);
         }
+    }
+
+    /// Helper for [`Self::enqueue_outputs`] — accumulates one flight's
+    /// substrate + spatial scheduler events into the per-segment
+    /// buckets and upserts the active-flight render registry.
+    ///
+    /// Byte-identical to the pre-P2 per-flight body (substrate events
+    /// in the same flight-order, spatial events in the same
+    /// dispatch-then-return order on the owner segment, render-
+    /// registry upsert at the same point in the loop).
+    fn collect_flight_events(
+        &mut self,
+        flight: &FlightInfo,
+        substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>>,
+        spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
+    ) {
+        // Direction selects which endpoint is supplier vs demander.
+        let (supplier_seg, demander_seg, delivery_tick) = match flight.direction {
+            FlightDirection::Push => (
+                flight.src.segment,
+                flight.dst.segment,
+                flight.dst_arrival_tick,
+            ),
+            FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
+        };
+
+        // Substrate effects — same per-flight order as the pre-P2
+        // `enqueue_flight_events`: EnergyWithdraw on src,
+        // Withdraw on supplier, Deposit on demander.
+        substrate_per_segment
+            .entry(flight.src.segment)
+            .or_default()
+            .push((
+                flight.dispatch_tick,
+                EnqueuedEffect {
+                    correlation: flight.request_id,
+                    kind: EffectKind::EnergyWithdraw,
+                    effect: core_effect_for(EffectKind::EnergyWithdraw, flight),
+                },
+            ));
+        substrate_per_segment
+            .entry(supplier_seg)
+            .or_default()
+            .push((
+                flight.dispatch_tick,
+                EnqueuedEffect {
+                    correlation: flight.request_id,
+                    kind: EffectKind::Withdraw,
+                    effect: core_effect_for(EffectKind::Withdraw, flight),
+                },
+            ));
+        substrate_per_segment
+            .entry(demander_seg)
+            .or_default()
+            .push((
+                delivery_tick,
+                EnqueuedEffect {
+                    correlation: flight.request_id,
+                    kind: EffectKind::Deposit,
+                    effect: core_effect_for(EffectKind::Deposit, flight),
+                },
+            ));
+
+        // Spatial scheduler events — both on owner (= flight.src).
+        let owner = PortId {
+            station: flight.src.local,
+            slot: StationSlotId(0),
+        };
+        let bucket = spatial_per_segment.entry(flight.src.segment).or_default();
+        bucket.push((
+            flight.dispatch_tick,
+            SchedulerApplyEvent {
+                correlation: flight.request_id,
+                kind: SchedulerEventKind::Dispatch {
+                    owner,
+                    mode: flight.transport_mode,
+                },
+            },
+        ));
+        bucket.push((
+            flight.return_tick,
+            return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
+        ));
+
+        // Render registry — same per-flight point as pre-P2.
+        self.upsert_active_flight(*flight);
     }
 
     /// factory-spatial Step 5d (Reposition 1, **Phase 8** — UNMOVED):
