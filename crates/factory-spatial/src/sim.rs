@@ -3105,6 +3105,20 @@ impl crate::composition::Addon for SpatialSim {
                 ctick,
                 &*power,
             );
+            // D2 post-Phase-7 review: re-wire the orphaned
+            // `available + in_flight == drone_count` conservation
+            // invariant. Pre-Phase-7a-iii the assertion was on
+            // `SegmentStationArrays::sanity_check`, called from
+            // `Segment::run`'s tail every tick. Phase 7a-iii relocated
+            // the columns to `SegmentStationSpatialIndex` but left no
+            // per-tick caller — the assertion silently stopped firing
+            // until the post-Phase-7 review. Spatial owns both halves
+            // of the data; `is_alive` stays core-authoritative and
+            // gets passed in. `#[cfg(feature = "sanity-check")]`
+            // gated inside the method ⇒ zero release cost.
+            spatial
+                .station_index()
+                .sanity_check_against_is_alive(port.station_arrays().is_alive_bitmap());
         }
 
         // ---- Phase 8: capacity-bookkeeping + buffer swap (post-core,

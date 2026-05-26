@@ -832,6 +832,16 @@ impl SegmentStationArrays {
         self.generations.is_empty()
     }
 
+    /// Returns the per-slot liveness bitmap (live slots = set bits).
+    /// Cross-crate readers (the spatial-side `SegmentStationSpatialIndex::sanity_check_against_is_alive`)
+    /// need this to walk only live slots when asserting the
+    /// conservation invariant `available + in_flight == drone_count`.
+    /// Core owns liveness (the tombstone manager is here); spatial
+    /// reads, never writes.
+    pub fn is_alive_bitmap(&self) -> &PackedBitmap {
+        &self.is_alive
+    }
+
     /// Adds a station and returns its segment-local ID.
     ///
     /// Reuses a freed slot from `free_list` if one exists (bumping the
