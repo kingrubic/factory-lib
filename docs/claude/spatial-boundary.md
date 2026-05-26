@@ -75,7 +75,8 @@ this file in the same commit. It must stay true to the as-built tree.
   (`prepare_sync_bitmaps_all` / `run_closed_tick_core_pre` /
   `run_closed_tick_core_wave` / `advance_tick`) plus the per-segment
   `set_research_blocked` broadcast that mirrors
-  `SpatialSim::core_effect_phase`, all wrapped in a tiny `tick_core`
+  `SpatialSim::apply_due_effects` (the post-Phase-7-D5 rename of
+  `core_effect_phase`), all wrapped in a tiny `tick_core`
   helper in `crates/factory-core/tests/common/mod.rs`. The 3
   `factory-core/examples/` benchmarks (`factory_manifold_benchmark`,
   `priority_splitter_benchmark`, `modular_frame_benchmark`) — all
@@ -194,17 +195,23 @@ anti-composable. The genuine end-state — hoisting a single trailing
 `core.advance_tick()` out of any addon into a generic orchestrator — is
 **Step-6 / construction-seam future-work**.
 
-**Multi-addon composition (as-built, Step 6a-i).** The generic
-orchestrator is realized: `factory_spatial::composition::{Addon,
-CompositionDriver}`. `CompositionDriver::run(core, &mut [&mut dyn
-Addon])` owns the closed-core seam skeleton — `prepare_sync_bitmaps_all`
-→ (addons `decide`) → `run_closed_tick_core_pre` → (addons
-`core_effect_phase`) → `run_closed_tick_core_wave` → (addons
-`post_core`) → **a single trailing `core.advance_tick()` after ALL
-addons** — plus the `pre_core_structural` hook before
-`prepare_sync_bitmaps_all` and the per-tick `world_tick` span. `Addon`
-is a 4-hook trait; addons run in slice order at every phase
-(deterministic registration order). `SpatialSim` is the sole
+**Multi-addon composition (as-built, Step 6a-i + post-Phase-7 D5
+rename).** The generic orchestrator is realized:
+`factory_spatial::composition::{Addon, CompositionDriver}`.
+`CompositionDriver::run(core, &mut [&mut dyn Addon])` owns the
+closed-core seam skeleton — (addons `reconcile`) →
+`prepare_sync_bitmaps_all` → (addons `plan`) →
+`run_closed_tick_core_pre` → (addons `apply_due_effects`) →
+`run_closed_tick_core_wave` → (addons `observe`) → **a single
+trailing `core.advance_tick()` after ALL addons** — plus the per-tick
+`world_tick` span. The four hooks were renamed from
+`pre_core_structural / decide / core_effect_phase / post_core`
+(positional) to `reconcile / plan / apply_due_effects / observe`
+(verb-noun) by the post-Phase-7 D5 redesign; the mutability split was
+narrowed at the same time — only `reconcile` takes `&mut Universe`
+(it drains the prior-tick `structural_log`), the other three take
+`&Universe`. `Addon` is a 4-hook trait; addons run in slice order at
+every phase (deterministic registration order). `SpatialSim` is the sole
 *production* `Addon`; `SpatialSim::tick` is now exactly
 `CompositionDriver::run(core, &mut [self]); self.take_outputs()` — a
 **verbatim statement partition** of the old `tick` body across the four
@@ -284,7 +291,8 @@ foundation" set is complete.**
   two transitional write-channels: `CommitResult.stations_woken`
   (commit) and a per-`Segment` `pending_station_wakes: Vec<StationId>`
   `#[rkyv(with = Skip)]` scratch (tick, drained in
-  `SpatialSim::post_core`). Both retired by #106.
+  `SpatialSim::post_core` — renamed `observe` by the post-Phase-7 D5
+  redesign). Both retired by #106.
   `mark_station_dirty` stays 100% core-side (called explicitly at
   the unbundled sites). `generate_demand_requests` gains an explicit
   `is_valid` skip so removal stays a no-op. `SAVE_VERSION` 7→8,
@@ -344,10 +352,12 @@ foundation" set is complete.**
   drains both queues at the same tick (substrate first). wake_traj
   BYTE-IDENTICAL — return-wake fires from the spatial drain at the
   same ambient `wake_trace::current_tick` bucket the deleted
-  `StationDrone In` arm used (the
-  `pre_core_structural`-set / `advance_tick`-bumped tick is
-  unchanged across `core_effect_phase`); state_traj re-records once
-  at the bump. `SAVE_VERSION` 9→10, `SPATIAL_PROTOCOL_VERSION` 5→6,
+  `StationDrone In` arm used (the tick is set in
+  `pre_core_structural` pre-7b — post-D5 the orchestrator sets it in
+  `CompositionDriver::run` before any addon hook — and bumped by
+  `advance_tick` at tick-end, unchanged across `core_effect_phase` /
+  `apply_due_effects` per the rename); state_traj re-records once at
+  the bump. `SAVE_VERSION` 9→10, `SPATIAL_PROTOCOL_VERSION` 5→6,
   `PROTOCOL_VERSION` 27→28 (the changed `EnqueuedEffect` shape rides
   `WorldSnapshotBundle.segments`).
 
@@ -374,9 +384,11 @@ foundation" set is complete.**
   `CommitResult.port_observables`; `wake_station_slot_neighbors`
   upstream + `wake_station` push to `Segment.port_observables`.
   `SpatialSim::commit_segment_batch_paired` drains the commit-time
-  Vec; `SpatialSim::post_core` drains the tick-time Vec; both call
+  Vec; `SpatialSim::observe` (the post-D5 rename of `post_core`)
+  drains the tick-time Vec; both call
   `station_index.wake(obs.port.port.station)` per event. `rebuild_pickup_broadcasts`
-  reordered BEFORE `apply_scheduler_event` in `core_effect_phase`
+  reordered BEFORE `apply_scheduler_event` in `apply_due_effects`
+  (post-D5 rename of `core_effect_phase`)
   so the join in `PortSupplyJoined::from_observable_and_index`
   reads `available_drones` BEFORE `Dispatch` decrements it (matches
   the pre-7c "snapshot-at-PortWithdraw-apply-time" timing exactly).
@@ -417,12 +429,13 @@ foundation" set is complete.**
   column-mirror does NOT track per-slot generations, so a stale
   `station_index.network_id(sid)` read after slot reuse returns the
   NEW station's value) is mitigated by **relocating the consume from
-  per-tick (`pre_core_structural`) to per-commit (the tail of
+  per-tick (`pre_core_structural`, now `reconcile` after the
+  post-Phase-7 D5 rename) to per-commit (the tail of
   `SpatialSim::commit_segment_batch_paired`, immediately after the
   add-mirror loop)**. The spatial-side join hits the just-tombstoned
   slot's stale-but-correct value before any subsequent commit can
   reuse the slot — equivalent safety to the pre-#107
-  `NetworkIdResolver` eager capture. `pre_core_structural`'s drain
+  `NetworkIdResolver` eager capture. The (now-`reconcile`) drain
   loop becomes a `debug_assert!(core.structural_log_is_empty())` —
   bare commits cannot push (assertion-gated), every paired commit
   drains at its tail, so the log is always empty at tick start.
@@ -558,9 +571,12 @@ the diagram above moves to its substrate↔consumer form and this doc's
 `pub` station_arrays note is retired.
 
 Wake_traj byte-identity rests on `wake_trace::current_tick` being
-set once per production tick (`sim.rs`'s `pre_core_structural` hook)
-plus the per-tick bucket being sorted before hashing — relocating a
-`record_immediate` to a later point within the same tick / same
+set once per production tick (post-Phase-7 D5: by
+`CompositionDriver::run` right after the per-tick span enter, BEFORE
+any addon hook — pre-D5 the call lived inside `sim.rs`'s
+`pre_core_structural`, now `reconcile`) plus the per-tick bucket
+being sorted before hashing — relocating a `record_immediate` to a
+later point within the same tick / same
 `commit_segment_batch_paired` keeps the bucket value identical. Phase
 7a-ii (wake state), 7a-iii (drone-count), and 7b (substrate seam
 agent-vocab) all asserted wake_traj NOT re-recorded; verified by

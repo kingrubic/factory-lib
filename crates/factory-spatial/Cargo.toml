@@ -18,7 +18,8 @@ default = []
 #
 # `client-cache-tracking` (post-Phase-7 review P4): gates the per-flight
 # Dispatch/Return cache-freshness `affected_stations` collect + sort +
-# dedup + `mark_stations_dirty_batch` block in `SpatialSim::core_effect_phase`.
+# dedup + `mark_stations_dirty_batch` block in `SpatialSim::apply_due_effects`
+# (renamed from `core_effect_phase` by the post-Phase-7 D5 redesign).
 # Without the feature `factory-core`'s `mark_stations_dirty_batch` is a
 # no-op (per `factory-core/src/utils/cache_tracking.rs`); pre-fix the
 # pre-call Vec/sort/dedup work still ran every busy tick on server-only

@@ -666,7 +666,7 @@ impl SpatialSim {
         // within a segment is preserved by insertion order — substrate
         // emissions land before the same-tick agent-side dispatch
         // reservoir mutation (the substrate drain runs first; see
-        // `core_effect_phase`).
+        // `apply_due_effects`, the post-D5 rename of `core_effect_phase`).
         let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> =
             BTreeMap::new();
         // Dispatch-tick on src segment: substrate energy debit.
@@ -994,7 +994,8 @@ impl SpatialSim {
                 // this mark the cache stays stale until *some* unrelated
                 // mutation dirties the segment. Symmetric to the
                 // Phase 7f / #109 MF1 fix for the Dispatch/Return path
-                // in `core_effect_phase`.
+                // in `apply_due_effects` (renamed from `core_effect_phase`
+                // by the post-Phase-7 D5 redesign).
                 seg.mark_stations_dirty_batch(&[pending.station_id]);
                 // Phase 7a-ii (closed-core boundary): `is_awake`
                 // relocated to the spatial-owned `station_index`. The
@@ -1153,9 +1154,10 @@ impl SpatialSim {
     /// `(StructuralEvent, DroneNetworkId)` carrier tuple. Called per
     /// drained entry from the tail of
     /// [`Self::commit_segment_batch_paired`] (Phase 7d moved the
-    /// drain from `pre_core_structural` to per-commit so the join
-    /// happens before any subsequent commit can reuse the slot —
-    /// equivalent safety to the pre-#107 eager capture).
+    /// drain from `pre_core_structural` — now `reconcile` after the
+    /// post-Phase-7 D5 rename — to per-commit so the join happens
+    /// before any subsequent commit can reuse the slot — equivalent
+    /// safety to the pre-#107 eager capture).
     ///
     /// The cascade path
     /// ([`Self::cascade_drone_state_for_removed_world`]) does **not**
@@ -2248,7 +2250,8 @@ impl SpatialSim {
     /// 4. Drain `core.structural_log` per-commit and consume each
     ///    entry via `Self::consume_structural` (private — Phase 7d
     ///    (#107) relocated the consume from per-tick
-    ///    (`pre_core_structural`) to per-commit so the spatial-side
+    ///    (`pre_core_structural`, now `reconcile` after the post-Phase-7
+    ///    D5 rename) to per-commit so the spatial-side
     ///    `port → network_id` join happens before any subsequent
     ///    commit can reuse the slot — equivalent safety to the
     ///    pre-#107 eager-capture `NetworkIdResolver`).
@@ -2915,12 +2918,15 @@ impl SpatialSim {
 /// at the boundaries the four `pub` core seams create — no statement
 /// changes position relative to any other statement or any seam. The
 /// orchestrator ([`crate::composition::CompositionDriver::run`]) runs
-/// `prepare_sync_bitmaps_all` after `pre_core_structural`,
-/// `run_closed_tick_core_pre` after `decide`,
-/// `run_closed_tick_core_wave` after `core_effect_phase`, and the
-/// single trailing `advance_tick` after `post_core` — exactly the prior
-/// `cb6a3ba`/5d interleave. Byte-identical (the `1a2b5f4` parity
-/// goldens HOLD, asserted not re-recorded).
+/// `prepare_sync_bitmaps_all` after `reconcile`,
+/// `run_closed_tick_core_pre` after `plan`,
+/// `run_closed_tick_core_wave` after `apply_due_effects`, and the
+/// single trailing `advance_tick` after `observe` — exactly the prior
+/// `cb6a3ba`/5d interleave (hook names from the post-Phase-7 D5
+/// rename; pre-rename they were
+/// `pre_core_structural / decide / core_effect_phase / post_core`).
+/// Byte-identical (the `1a2b5f4` parity goldens HOLD, asserted not
+/// re-recorded).
 impl crate::composition::Addon for SpatialSim {
     fn reconcile(&mut self, core: &mut Universe) {
         // factory-spatial Step 5c-ii §7.4 (AskUserQuestion #3): keep
@@ -2933,14 +2939,14 @@ impl crate::composition::Addon for SpatialSim {
         // Phase 7c (#106): `Segment.port_observables` is the post-7c
         // **tick-time** wake channel — filled during
         // `run_closed_tick_core_wave` by `wake_station_slot_neighbors`
-        // upstream + `wake_station`; drained in `post_core` via
-        // `take_port_observables()`. The commit-time half rides
-        // `CommitResult.port_observables` (return-value Vec on
-        // `commit_segment_batch_paired`'s commit pass) and never
-        // touches this field — so the "empty at tick start"
-        // invariant holds even across mutation-ingress between
+        // upstream + `wake_station`; drained in `observe` (the post-D5
+        // rename of `post_core`) via `take_port_observables()`. The
+        // commit-time half rides `CommitResult.port_observables`
+        // (return-value Vec on `commit_segment_batch_paired`'s commit
+        // pass) and never touches this field — so the "empty at tick
+        // start" invariant holds even across mutation-ingress between
         // ticks. A non-empty entry here means either the previous
-        // tick's `post_core` did not run (broken driver) or a new
+        // tick's `observe` did not run (broken driver) or a new
         // push site bypassed the contract — both regressions. Field
         // is `pub(super)` + `port_observables_len_for_sanity_check`
         // is the narrow public accessor for this check (drain uses
@@ -2952,7 +2958,7 @@ impl crate::composition::Addon for SpatialSim {
             debug_assert!(
                 port_observables_len == 0,
                 "Segment.port_observables non-empty at tick start for segment {seg_id:?} \
-                 (len={port_observables_len}) — last tick's post_core didn't drain it, OR a \
+                 (len={port_observables_len}) — last tick's observe didn't drain it, OR a \
                  new pusher leaked",
             );
         }
@@ -3050,7 +3056,8 @@ impl crate::composition::Addon for SpatialSim {
         // factory-spatial Step 6a-i: stash this driver tick's outputs
         // into the non-projected `last_outputs` scratch (was the
         // ex-`tick` local, returned at the end). NOT read by
-        // `core_effect_phase` / `post_core` (verified: `outputs` is
+        // `apply_due_effects` / `observe` (the post-D5 renames of
+        // `core_effect_phase` / `post_core`; verified: `outputs` is
         // untouched after this point in the ex-`tick`); recovered by
         // [`SpatialSim::take_outputs`] after the orchestrator's `run`.
         // Byte-identity: `spatial_snapshot()` does not read it, so it
@@ -3121,8 +3128,11 @@ impl crate::composition::Addon for SpatialSim {
                 // byte-identical: return-tick wake fires in
                 // `apply_scheduler_event(Return)` at the same ambient
                 // `wake_trace::current_tick` bucket the legacy
-                // `StationDrone In` apply used (no `set_current_tick`
-                // between `pre_core_structural` and here).
+                // `StationDrone In` apply used (post-D5 the tick is
+                // set once by `CompositionDriver::run` before any
+                // addon hook; pre-D5 it was set inside
+                // `pre_core_structural` — either way the value is
+                // unchanged between that setter and this drain).
                 let effects = port.drain_effects_at(current_tick);
                 let scheduler_events = spatial.drain_scheduler_events_at(current_tick);
                 let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
@@ -3247,10 +3257,11 @@ impl crate::composition::Addon for SpatialSim {
             // `wake_trace::record_immediate(WakeKind::Station, idx)`
             // emits in the same ambient `wake_trace::current_tick` the
             // pre-7c `pending_station_wakes` drain (and the ex-core-side
-            // `wake()` before it) would have used (set once in
-            // `pre_core_structural`; not advanced by `advance_tick`) ⇒
-            // same bucket, same sorted multiset ⇒ wake_traj
-            // BYTE-IDENTICAL.
+            // `wake()` before it) would have used (post-D5 set once by
+            // `CompositionDriver::run` before any addon hook; pre-D5
+            // set inside `pre_core_structural`; advance_tick bumps it
+            // at tick-end) ⇒ same bucket, same sorted multiset ⇒
+            // wake_traj BYTE-IDENTICAL.
             let observables = segment.take_port_observables();
             for obs in observables {
                 spatial.station_index_mut().wake(obs.port.port.station);

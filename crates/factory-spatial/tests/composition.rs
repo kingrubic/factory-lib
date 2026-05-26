@@ -8,8 +8,8 @@
 //! (`SpatialSim`) and the contract is asserted:
 //!
 //! 1. **Phase order + single trailing advance** — every addon's four
-//!    hooks fire in `pre_core_structural → decide → core_effect_phase →
-//!    post_core` order, `core.current_tick()` is constant within a
+//!    hooks fire in `reconcile → plan → apply_due_effects → observe`
+//!    order, `core.current_tick()` is constant within a
 //!    driver tick and increments by exactly 1 across ticks (⇒ exactly
 //!    one trailing `advance_tick`, after all addons).
 //! 2. **Addon isolation + `take_outputs` recovery** — the proven 1s:2d

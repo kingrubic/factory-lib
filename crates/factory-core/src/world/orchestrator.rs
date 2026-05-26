@@ -451,7 +451,7 @@ pub struct Universe {
     /// the pre-#107 `NetworkIdResolver` eager-capture safety. Pre-7d
     /// the log was `Vec<(StructuralEvent, DroneNetworkId)>` carrying
     /// the eager-captured `network_id` and was drained per-tick in
-    /// `pre_core_structural`; #107 moved the join consumer-side and
+    /// `reconcile`; #107 moved the join consumer-side and
     /// the drain per-commit. Generic substrate seam vocab only — no
     /// spatial type, no moving state — STAYS `factory-core`.
     structural_log: Vec<StructuralEvent>,
@@ -2121,7 +2121,7 @@ impl Universe {
         // at its tail (after the add-mirror loop), where the
         // spatial-side `station_index` is freshly mirrored so the
         // `port → network_id` join hits the just-added value. Pre-7d
-        // the consume ran tick-start (`pre_core_structural`) and the
+        // the consume ran tick-start (`reconcile`) and the
         // log carried `(StructuralEvent, DroneNetworkId)` with the
         // `network_id` eagerly captured by `NetworkIdResolver`; the
         // slot-reuse hazard between between-tick commits made eager
@@ -2366,13 +2366,13 @@ impl Universe {
         // than the tail of `run_closed_tick_core_pre`) so the mirror
         // update is an immediate precondition of the read: a
         // hypothetical second composition addon mutating the bitmap
-        // during its `core_effect_phase` would still produce a fresh
+        // during its `apply_due_effects` would still produce a fresh
         // mirror here.
         //
         // Pre-Phase 5 this walk shared a segment-loop with the
         // drone-effect drain inside the legacy `run_closed_tick`
         // pre-phase; it lived in the spatial addon's
-        // `core_effect_phase` between the spatial extraction and now
+        // `apply_due_effects` between the spatial extraction and now
         // for byte-identity, then relocated here so the closed core
         // owns its own per-segment state synchronization.
         {

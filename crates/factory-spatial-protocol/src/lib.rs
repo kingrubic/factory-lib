@@ -235,7 +235,7 @@ impl SpatialTick {
 ///   Vec<SchedulerApplyEvent>>` (the SPATIAL_PROTOCOL bump tracked
 ///   here). Events carry `SchedulerEventKind::{Dispatch{owner,mode} |
 ///   Return{owner,mode}}` and are drained at the same tick as the
-///   substrate effects in `SpatialSim::core_effect_phase`'s pre-phase
+///   substrate effects in `SpatialSim::apply_due_effects`'s pre-phase
 ///   loop. Cancel-lane uses a parallel `SchedulerEventKindTag`-keyed
 ///   sweep alongside the substrate `EffectKind`-keyed
 ///   `sweep_effects`. `factory_core::world::SAVE_VERSION` 9→10;

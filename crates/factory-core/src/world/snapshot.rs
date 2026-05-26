@@ -385,7 +385,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   helpers; `Segment.pending_station_wakes` `#[rkyv(with = Skip)]`
 ///   scratch for the per-tick `wake_station_slot_neighbors` +
 ///   `wake_station` paths) thread the writes; `SpatialSim::commit_segment_
-///   batch_paired` + `SpatialSim::post_core` drain them. Both retired
+///   batch_paired` + `SpatialSim::observe` drain them. Both retired
 ///   by #106. `UniverseSnapshot` segments lose two more SoA columns;
 ///   the spatial save (`SpatialSnapshot`, `SPATIAL_PROTOCOL_VERSION`
 ///   3→4) gains them. `factory-protocol`'s `PROTOCOL_VERSION` is
@@ -446,8 +446,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   wake_traj BYTE-IDENTICAL — return-tick wake fires in
 ///   `apply_scheduler_event(Return)` at the same ambient
 ///   `wake_trace::current_tick` bucket the legacy `StationDrone In`
-///   apply used (`SpatialSim::pre_core_structural` sets the tick;
-///   `core_effect_phase` runs both drains before any `advance_tick`).
+///   apply used (`SpatialSim::reconcile` sets the tick;
+///   `apply_due_effects` runs both drains before any `advance_tick`).
 ///   `state_traj` re-records once at the bump.
 /// - `11`: factory-spatial GH #116 — `DroneQueues` seed fix. Pre-fix,
 ///   `SpatialSim::add_segment` / `insert_segment` / `seed_segment_spatial`

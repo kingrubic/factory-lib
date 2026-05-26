@@ -1561,12 +1561,12 @@ pub struct CommitResult {
     /// commit-time channel rides `CommitResult` rather than
     /// `Segment.port_observables` — the latter would leak across
     /// bare-commit boundaries and trip the
-    /// `SpatialSim::pre_core_structural` sanity-check).
+    /// `SpatialSim::reconcile` sanity-check).
     ///
     /// **Separate from `Segment.port_observables`**: this is the
     /// commit-time half; the tick-time half lives on
     /// `Segment.port_observables` (filled during
-    /// `run_closed_tick_core_wave`, drained in `SpatialSim::post_core`).
+    /// `run_closed_tick_core_wave`, drained in `SpatialSim::observe`).
     /// Same observable type, two different ownership/drain regimes.
     pub port_observables: Vec<PortObservable>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
@@ -6460,7 +6460,7 @@ fn apply_station_slot_add_items(
     // harmlessly. The tick-time channel
     // (`Segment.port_observables`) is separate; commingling them
     // would leak commit-time observables across bare-commit
-    // boundaries and trip `SpatialSim::pre_core_structural`'s
+    // boundaries and trip `SpatialSim::reconcile`'s
     // sanity-check.
     //
     // The observable captures the slot's post-add state (including

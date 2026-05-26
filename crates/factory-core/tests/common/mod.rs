@@ -41,7 +41,7 @@ use factory_types::{
 /// **`wake_trace::set_current_tick(core.current_tick())`** stamps the
 /// ambient tick that `wake_trace::record_immediate(...)` reads when
 /// the `wake-trace` feature is on. The production sim sets this once
-/// per tick in `SpatialSim::pre_core_structural`; without the stamp,
+/// per tick in `SpatialSim::reconcile`; without the stamp,
 /// mid-tick wakes would be attributed to whatever tick was set last.
 /// No-op when the feature is off.
 ///

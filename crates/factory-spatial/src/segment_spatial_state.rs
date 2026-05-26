@@ -50,7 +50,8 @@ use factory_spatial_types::{CapacityUpdate, DemandRequest};
 /// per-tick drain runs after the substrate effect drain inside the
 /// same per-segment lock acquisition (see
 /// [`apply_scheduler_event`] + the pre-phase drain in
-/// `SpatialSim::core_effect_phase`).
+/// `SpatialSim::apply_due_effects`, the post-D5 rename of
+/// `core_effect_phase`).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SchedulerApplyEvent {
     /// Same `CoreCorrelationId` as the substrate effects for this
@@ -141,8 +142,9 @@ pub struct SegmentSpatialState {
     /// substrate queue (`SegmentPortState::effect_apply_queue`) now
     /// names only `{PortReserve, PortDeposit, PortWithdraw,
     /// PortEnergyWithdraw}`. Drained at each tick after the substrate
-    /// effects in `SpatialSim::core_effect_phase`'s pre-phase drain;
-    /// cancel-lane sweeps it in parallel to the substrate sweep via
+    /// effects in `SpatialSim::apply_due_effects`'s pre-phase drain
+    /// (post-D5 rename of `core_effect_phase`); cancel-lane sweeps it
+    /// in parallel to the substrate sweep via
     /// [`Self::sweep_scheduler_events`].
     ///
     /// **BTreeMap** for deterministic per-tick iteration (same
@@ -187,8 +189,9 @@ impl SegmentSpatialState {
     }
 
     /// Drains all spatial-side scheduler events for `tick`. Empty
-    /// vec if none pending. Called by `SpatialSim::core_effect_phase`'s
-    /// pre-phase drain in parallel to the substrate drain.
+    /// vec if none pending. Called by `SpatialSim::apply_due_effects`'s
+    /// pre-phase drain (post-D5 rename of `core_effect_phase`) in
+    /// parallel to the substrate drain.
     pub fn drain_scheduler_events_at(&mut self, tick: Ticks) -> Vec<SchedulerApplyEvent> {
         self.scheduler_apply_queue.remove(&tick).unwrap_or_default()
     }
@@ -474,8 +477,9 @@ pub fn apply_core_effect(
 /// Applies a single spatial-side [`SchedulerApplyEvent`] against this
 /// segment's spatial state. Counterpart to [`apply_core_effect`] for
 /// the agent-domain side of the post-Phase-7b split. Called by
-/// `SpatialSim::core_effect_phase`'s pre-phase drain immediately
-/// after the substrate effects for the same tick.
+/// `SpatialSim::apply_due_effects`'s pre-phase drain (post-D5 rename
+/// of `core_effect_phase`) immediately after the substrate effects
+/// for the same tick.
 ///
 /// Per-kind effect:
 /// * `Dispatch { owner, mode }` — `dispatch_drone_for_mode` (reservoir

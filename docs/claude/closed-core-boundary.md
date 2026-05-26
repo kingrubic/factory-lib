@@ -182,7 +182,8 @@ immediately after the add-mirror loop (where `station_index` is
 freshly seeded for this commit's adds), so the spatial-side join
 hits the just-added value AND no subsequent commit can reuse the
 slot via `free_list.pop_first()` before the consume runs. Pre-7d
-the consume ran tick-start (`pre_core_structural`) and the carrier
+the consume ran tick-start (`pre_core_structural`, now `reconcile`
+after the post-Phase-7 D5 rename) and the carrier
 shipped the eager-captured `network_id` via the transitional
 `NetworkIdResolver`; #107 retired both — the per-commit drain is
 the slot-reuse safety net.
@@ -354,9 +355,10 @@ lands:
    **Post-Phase-7 review D5:** `CompositionDriver::run` owns the
    `wake_trace::set_current_tick` call (right after the per-tick
    span enter, before any addon hook). Pre-D5 the call lived inside
-   `SpatialSim::pre_core_structural`. The function stays `pub`
-   (cross-crate) but carries a strong doc-comment warning that addon
-   hooks must NOT call it — the orchestrator alone owns it.
+   `SpatialSim::pre_core_structural` (renamed to `reconcile` in the
+   same D5 redesign). The function stays `pub` (cross-crate) but
+   carries a strong doc-comment warning that addon hooks must NOT
+   call it — the orchestrator alone owns it.
 
 ## 6. Data-layout constraints
 
@@ -420,15 +422,19 @@ introduced during 7a:
   NOT retired. **Phase 7f (#109) PROMOTED this seam to a load-bearing
   per-flight caller**: the per-flight Dispatch / Return cache-freshness
   fix (the MF1 codex-DESIGN-pressure-test caught) calls
-  `mark_stations_dirty_batch` from `SpatialSim::core_effect_phase`
-  (collecting affected station IDs from drained scheduler events),
-  so this marker is now the lockstep link between every spatial-side
-  drone-count mutation path (post-#108 player mutations via
-  `apply_station_drone_count_change`; #109 per-flight scheduler events
-  via `core_effect_phase`) and the dirty-driven client cache.
-  `cache_tracking` is auxiliary client-cache infrastructure (not part
-  of the substrate↔consumer state cut), so the cross-crate marker is
-  legitimate permanent surface (§(a) Phase 7e analysis).
+  `mark_stations_dirty_batch` from `SpatialSim::apply_due_effects`
+  (renamed from `core_effect_phase` in the post-Phase-7 D5 redesign;
+  collects affected station IDs from drained scheduler events AND from
+  drained substrate `PortWithdraw` / `PortDeposit` effects per the
+  post-Phase-7 C4-symmetric fix), so this marker is now the lockstep
+  link between every spatial-side drone-count mutation path (post-#108
+  player mutations via `apply_station_drone_count_change`; #109
+  per-flight scheduler events via `apply_due_effects`; cross-segment
+  substrate effects via the C4-symmetric collection in the same hook)
+  and the dirty-driven client cache. `cache_tracking` is auxiliary
+  client-cache infrastructure (not part of the substrate↔consumer
+  state cut), so the cross-crate marker is legitimate permanent
+  surface (§(a) Phase 7e analysis).
 
 ### Failure ordering: **sequence order** (the new paradigm)
 
@@ -481,9 +487,10 @@ The residual entanglement is now:
   revert `Segment.pending_station_wakes`'s widened `pub` visibility** —
   it was made `pub` (vs the `pub(super)` convention of every other
   `#[rkyv(with = Skip)]` field on `Segment`) solely to expose the
-  field to `factory_spatial::SpatialSim::post_core`'s cross-crate
-  `mem::take` drain; when the field is deleted, the visibility
-  exception goes with it. The field doc-comment captures this contract.
+  field to `factory_spatial::SpatialSim::observe`'s cross-crate
+  `mem::take` drain (was `post_core` pre-D5 rename); when the field
+  is deleted, the visibility exception goes with it. The field
+  doc-comment captures this contract.
 - ~~The transitional `CommitResult.pending_drone_count_ops` field +
   `Segment::mark_stations_dirty_batch` `pub` API (7a-iii) — retired
   by #108~~ — **partially closed by #108 (Phase 7e Commit A `af64cd4`
@@ -595,10 +602,16 @@ The cut is feasible by the litmus; the work below is the known cost:
      no `&mut Segment` handle, so the dirty-driven
      `StationCacheEntry::sync_from_segment_and_spatial` never re-synced
      until some unrelated mutation dirtied the segment. Fixed in
-     `SpatialSim::core_effect_phase` (collects affected station IDs
+     `SpatialSim::apply_due_effects` (renamed from `core_effect_phase`
+     by the post-Phase-7 D5 rename; collects affected station IDs
      from drained scheduler events, calls `segment.mark_stations_dirty_batch`
      once per segment after the drain — same shape as
-     `apply_station_drone_count_change`'s post-#108 site).
+     `apply_station_drone_count_change`'s post-#108 site). The
+     post-Phase-7 C4-symmetric follow-up extended the collection to
+     also include the local station from every drained substrate
+     `PortWithdraw` / `PortDeposit` effect, closing the cross-segment
+     demander/supplier cache-staleness gap that the MF1 owner-only
+     collection missed.
    * **SF1 — per-world checksum gap.** Production desync detection
      uses `Universe::world_state_hash` → `World::state_hash` which is
      core-only; spatial-side drone-count divergence between server

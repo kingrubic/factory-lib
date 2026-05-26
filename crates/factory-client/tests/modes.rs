@@ -5305,7 +5305,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 
 /// Phase 7f / #109 — MF1 regression: the observed station's
 /// drone-count cache entry reflects per-flight Dispatch and Return
-/// applied during `SpatialSim::core_effect_phase`.
+/// applied during `SpatialSim::apply_due_effects`.
 ///
 /// Pre-MF1, `apply_scheduler_event(Dispatch|Return)` mutated the
 /// spatial-side `SegmentStationSpatialIndex::{available,in_flight}_*_drones`
@@ -5318,7 +5318,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 ///
 /// MF1 collects the owner station IDs from drained scheduler events
 /// and calls `segment.mark_stations_dirty_batch(&affected_stations)`
-/// after the drain (`crates/factory-spatial/src/sim.rs` `core_effect_phase`).
+/// after the drain (`crates/factory-spatial/src/sim.rs` `apply_due_effects`).
 /// This test exercises a synthetic flight injected via
 /// `SpatialSim::enqueue_flight_events`, ticks past both `dispatch_tick`
 /// and `return_tick`, and asserts the observed cache entry reports the
@@ -5421,7 +5421,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     // Inject a synthetic flight. `enqueue_flight_events` enqueues
     // Dispatch on `dispatch_tick` + Return on `return_tick` onto the
     // SOURCE segment's spatial scheduler queue (the segment that owns
-    // the supplier station). `core_effect_phase` drains them at the
+    // the supplier station). `apply_due_effects` drains them at the
     // matching tick — this is the exact path MF1 covers.
     let current = host.universe().current_tick();
     let dispatch_tick = current + 1;
@@ -5450,7 +5450,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
         spatial.enqueue_flight_events(universe, &flight);
     }
 
-    // Tick to `dispatch_tick` so `core_effect_phase` drains the
+    // Tick to `dispatch_tick` so `apply_due_effects` drains the
     // Dispatch event. Post-Dispatch, the cache MUST reflect
     // `available -= 1` AND `in_flight += 1`. Pre-MF1 this fails —
     // the spatial state changed but the cache stayed stale.

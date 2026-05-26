@@ -3173,7 +3173,7 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 /// drained items + energy ⇒ phantom flight whose later `Return`
 /// increments the reservoir for a drone that never left.
 ///
-/// The fix is the inverse statement-order in `core_effect_phase`:
+/// The fix is the inverse statement-order in `apply_due_effects`:
 /// `apply_scheduler_event` runs FIRST, then `rebuild_pickup_broadcasts`
 /// — so the broadcast's joined drone-counter values are POST-Dispatch
 /// (accurate), the cache cannot over-count, and the scheduler cannot
