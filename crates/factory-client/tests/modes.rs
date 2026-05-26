@@ -5505,6 +5505,186 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 }
 
 // =========================================================================
+// Post-Phase-7 review **C4-symmetric** regression: demander station
+// cache freshness on a cross-segment Push delivery's PortDeposit.
+// =========================================================================
+
+/// Post-Phase-7 review **C4-symmetric** regression: the observed
+/// DEMANDER station's cache reflects per-flight `PortDeposit` items
+/// applied during `SpatialSim::apply_due_effects`.
+///
+/// C4 (commit `40ad1063`) fixed the cancel path: adding
+/// `mark_stations_dirty_batch` after `slot_clear_incoming_reservation`
+/// in `cancel()`. The codex round-2 adversarial review found C4 did
+/// NOT cover the steady-state delivery path: `apply_core_effect`'s
+/// `PortDeposit` arm at `crates/factory-spatial/src/segment_spatial_state.rs:443-453`
+/// mutates `item_count` (and `reserved_incoming` when a pending
+/// request exists), but the per-flight Phase 7f / #109 MF1
+/// `mark_stations_dirty_batch` block at `crates/factory-spatial/src/sim.rs`
+/// only collected OWNER stations from `SchedulerEventKind::{Dispatch,
+/// Return}`. For a `Push` flight, the demander is on `dst.segment`
+/// (different from the owner = `src.segment` = supplier); for a `Pull`
+/// flight, the supplier is on `dst.segment` (different from the owner
+/// = `src.segment` = demander). So cross-segment substrate
+/// `PortWithdraw` / `PortDeposit` left the affected station's cache
+/// stale until some unrelated mutation dirtied the segment.
+///
+/// Fix: `apply_due_effects` now also collects the local station from
+/// every drained `PortWithdraw` / `PortDeposit` substrate effect and
+/// merges them into the `affected_stations` set before
+/// `mark_stations_dirty_batch`. This test injects a Push flight into
+/// the per-segment substrate queue (via `enqueue_flight_events`),
+/// observes the DEMANDER station, ticks past `dst_arrival_tick`, and
+/// asserts the cached `slots[0].item_count` reflects the deposit.
+/// Pre-fix, the cache stays at zero because no dirty bit fires for
+/// the demander station.
+#[test]
+fn demander_cache_refresh_after_cross_segment_push_deposit() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::mutation::StationSpec;
+    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition};
+    use factory_types::{
+        FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
+    };
+
+    let mut host = ListenHost::new();
+    let cfg = host.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let world = WorldId(0);
+
+    // Supplier in segment 0 (owner for PUSH), demander in segment 1
+    // (target of `PortDeposit`). The flight crosses segments, so the
+    // per-flight scheduler Dispatch/Return marks (which only mark the
+    // owner=supplier=src station on src.segment) do NOT mark the
+    // demander on dst.segment — that's exactly the gap C4-symmetric
+    // closes.
+    let supplier_seg = SegmentBuilder::new().build_for_world(host.universe(), world);
+    let supplier_seg_id = SegmentId::new(0, 0);
+    host.insert_segment(world, supplier_seg_id, supplier_seg)
+        .unwrap();
+    let demander_seg = SegmentBuilder::new().build_for_world(host.universe(), world);
+    let demander_seg_id = SegmentId::new(1, 0);
+    host.insert_segment(world, demander_seg_id, demander_seg)
+        .unwrap();
+
+    let drone_net = host.client_mut().add_drone_network();
+    const DEPOSIT_QTY: u16 = 7;
+
+    // Supplier station (drones + supply slot — count is irrelevant
+    // since we inject the flight directly).
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
+                .with_energy_buffer_capacity(10_000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: drone_net,
+            power_network_id: None,
+            local_drones: DroneModeConfig::new(4),
+            global_drones: DroneModeConfig::default(),
+        });
+        let _ = host
+            .client_view()
+            .commit_segment_batch(supplier_seg_id, batch);
+    }
+    // Demander station (demand slot for item 1, capacity 100). The
+    // demander is where the PortDeposit lands.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::demand(1, 100)], cfg),
+            coordinates: GlobalPosition::at_origin(100, 0),
+            network_id: drone_net,
+            power_network_id: None,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        });
+        let _ = host
+            .client_view()
+            .commit_segment_batch(demander_seg_id, batch);
+    }
+
+    let supplier_station = StationId::new(0);
+    let demander_station = StationId::new(0);
+
+    // Observe the DEMANDER (the cross-segment side whose cache the
+    // pre-fix Dispatch/Return marks miss).
+    host.client_mut()
+        .observation_mut(world)
+        .unwrap()
+        .observe_station(demander_seg_id, demander_station);
+    host.tick(vec![]);
+
+    let baseline = host
+        .render_view()
+        .station_cache(demander_seg_id)
+        .and_then(|c| c.get(demander_station).cloned())
+        .expect("demander cache populated after observe + tick");
+    assert_eq!(
+        baseline.slots()[0].item_count,
+        0,
+        "baseline demander cache must show zero items before any deposit fires"
+    );
+
+    // Inject a synthetic Push flight: supplier → demander, quantity
+    // DEPOSIT_QTY. `enqueue_flight_events` enqueues `PortWithdraw` at
+    // dispatch_tick on supplier_seg, `PortDeposit` at dst_arrival_tick
+    // on demander_seg, and the spatial Dispatch/Return scheduler
+    // events on the owner=supplier=src segment.
+    let current = host.universe().current_tick();
+    let dispatch_tick = current + 1;
+    let dst_arrival_tick = dispatch_tick + 2;
+    let return_tick = current + 5;
+    let flight = FlightInfo {
+        flight_id: FlightId(0),
+        request_id: RequestId::from_segment(supplier_seg_id, 1),
+        network_id: drone_net,
+        src: StationRef::new(supplier_seg_id, supplier_station),
+        dst: StationRef::new(demander_seg_id, demander_station),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: 1,
+        quantity: DEPOSIT_QTY,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: GlobalPosition::at_origin(0, 0),
+        dst_pos: GlobalPosition::at_origin(100, 0),
+        energy_cost: 0,
+        dispatch_tick,
+        dst_arrival_tick,
+        return_tick,
+    };
+    {
+        let (universe, spatial) = host.universe_and_spatial_mut();
+        spatial.enqueue_flight_events(universe, &flight);
+    }
+
+    // Tick past dst_arrival_tick so apply_due_effects drains the
+    // PortDeposit. Pre-fix the demander cache stays stale (item_count
+    // == 0) because no dirty bit fires on demander_seg_id; post-fix
+    // the substrate-effect collection marks it.
+    while host.universe().current_tick() <= dst_arrival_tick {
+        host.tick(vec![]);
+    }
+    // One more tick so the post-deposit sync_render_caches phase
+    // observes the freshly-marked dirty bit. (Same shape as the
+    // Phase 7f / #109 MF1 regression test above.)
+    host.tick(vec![]);
+
+    let post_deposit = host
+        .render_view()
+        .station_cache(demander_seg_id)
+        .and_then(|c| c.get(demander_station).cloned())
+        .expect("demander cache still populated post-Deposit");
+    assert_eq!(
+        post_deposit.slots()[0].item_count,
+        DEPOSIT_QTY,
+        "C4-symmetric: post-PortDeposit demander cache must show item_count={DEPOSIT_QTY} \
+         (pre-fix the substrate Deposit decrements/mutates the slot but no dirty bit \
+         fires for the demander on cross-segment Push, so the cache stays stale at 0)",
+    );
+}
+
+// =========================================================================
 // Phase 7f / #109 — SF1 regression: per-world SPATIAL checksum
 // covers drone counts (lockstep coverage gap closed).
 // =========================================================================

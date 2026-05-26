@@ -3123,6 +3123,29 @@ impl crate::composition::Addon for SpatialSim {
                 let effects = port.drain_effects_at(current_tick);
                 let scheduler_events = spatial.drain_scheduler_events_at(current_tick);
                 let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
+                // Post-Phase-7 review **C4-symmetric** + Phase 7f #109
+                // MF1: collect every station this loop will dirty for
+                // the client cache. Substrate `PortWithdraw`/`PortDeposit`
+                // mutate slot state (`item_count`, `reserved_incoming`)
+                // that `StationCacheEntry` mirrors via the
+                // dirty-bitmap-gated sync; the per-flight scheduler
+                // `Dispatch`/`Return` marks only cover the OWNER
+                // station, so PUSH demanders (on `dst.segment`) and
+                // PULL suppliers (also on `dst.segment`) would stay
+                // stale on every cross-segment delivery. C4's cancel
+                // path at line ~998 covers the cancel side; this
+                // covers the steady-state delivery side. `PortReserve`
+                // is never enqueued onto `effect_apply_queue` and
+                // `PortEnergyWithdraw` mutates the power buffer
+                // (`StationInfo.energy_level` is intentionally
+                // eventually-consistent — matches per-tick power-phase
+                // churn). Gated on `client-cache-tracking` per the P4
+                // pattern: `mark_stations_dirty_batch` compiles to a
+                // no-op without the feature, so the alloc + sort +
+                // dedup + mark is pure waste on server-only builds.
+                #[cfg(feature = "client-cache-tracking")]
+                let mut affected_stations: Vec<StationId> =
+                    Vec::with_capacity(effects.len() + scheduler_events.len());
                 for ee in &effects {
                     crate::segment_spatial_state::apply_core_effect(
                         port,
@@ -3132,65 +3155,34 @@ impl crate::composition::Addon for SpatialSim {
                         ee,
                         &mut applied_log,
                     );
+                    #[cfg(feature = "client-cache-tracking")]
+                    {
+                        let local_station = match ee.effect {
+                            CoreEffect::PortWithdraw { port, .. }
+                            | CoreEffect::PortDeposit { port, .. }
+                                if port.segment == id =>
+                            {
+                                Some(port.port.station)
+                            }
+                            _ => None,
+                        };
+                        if let Some(sid) = local_station {
+                            affected_stations.push(sid);
+                        }
+                    }
                 }
-                // GH #113 (post-Q0–Q5 investigation): apply spatial
-                // scheduler events FIRST, then rebuild_pickup_broadcasts
-                // — so the joined CapacityUpdate sees POST-Dispatch
-                // reservoir values. Closes the cross-pass over-counting
-                // window between the per-PortWithdraw PRE-Dispatch
-                // broadcast (pre-fix Phase 7c #106 order) and the next
-                // periodic broadcast (10-tick cadence,
-                // `CAPACITY_BROADCAST_INTERVAL = 10` at `queues.rs:22`).
-                // PUSH-only race surface — PULL reads station_index live
-                // at `segment_spatial_state.rs:645-648`; cf. issue's Q3
-                // audit. The pre-fix order (rebuild BEFORE scheduler
-                // events) was inherited from Phase 7b's substrate-first
-                // drain semantics, preserved through Phase 7c's #106
-                // PortObservable split for byte-identity rather than
-                // first-principles correctness — POST is the corrected
-                // ordering.
-                //
-                // Parity invariants (verified by re-recording the 5 goldens
-                // under `wake-trace` + the bidirectional regression test
-                // `dispatch_contract_gate_no_phantom_flight_push` at
-                // `tests/drone/inter_segment.rs`):
-                // * wake_traj BYTE-IDENTICAL across all 5 goldens —
-                //   `apply_core_effect` is wake-bearing but unmoved;
-                //   `apply_scheduler_event::Dispatch` fires no wakes;
-                //   Return wake bucket unchanged (current_tick set once
-                //   in `pre_core_structural`, not advanced by
-                //   `advance_tick`).
-                // * state_traj diverges only at `cross_world_cascade_converted`
-                //   tick 13 (CapacityUpdate.available_*_drones values
-                //   shift PRE→POST; re-recorded). Ticks 14+ reconverge
-                //   to pre-fix hashes — single-tick divergence in
-                //   `outgoing_capacity` buffer ingested + replaced by
-                //   tick 14. `disposition_apply_matrix` UNCHANGED ⇒ no
-                //   behavioral cascade.
-                //
-                // Phase 7f / #109 — MF1: collect owner stations whose
-                // drone counts the scheduler events change, so the
-                // dirty-driven client station cache re-syncs.
-                // `apply_scheduler_event` mutates
-                // `SegmentStationSpatialIndex::{available,in_flight}_{local,global}_drones`
-                // (joined into `StationCacheEntry` via
-                // `SyncFromSegmentAndSpatial`) but doesn't dirty the
-                // cache itself (the spatial state holds no `Segment`
-                // handle). Same shape as the post-
-                // `apply_station_drone_count_change` site at
-                // `sim.rs:2427` (the #108 player-mutation path);
-                // here covers the per-flight Dispatch/Return path.
-                //
-                // **P4 post-Phase-7 review**: gate the collect + sort
-                // + dedup + mark on `client-cache-tracking`. Without
-                // the feature, `mark_stations_dirty_batch` compiles to
-                // a no-op (`cache_tracking.rs`), so the Vec
-                // allocation + sort + dedup + per-segment-per-tick
-                // mark call were pure waste on server-only builds.
-                // Pre-fix this fired every busy tick.
-                #[cfg(feature = "client-cache-tracking")]
-                let mut affected_stations: Vec<StationId> =
-                    Vec::with_capacity(scheduler_events.len());
+                // GH #113 (post-Q0–Q5): apply spatial scheduler events
+                // BEFORE `rebuild_pickup_broadcasts` so the joined
+                // `CapacityUpdate` sees POST-Dispatch reservoir values.
+                // PUSH-only race surface (PULL reads station_index
+                // live at `segment_spatial_state.rs:645-648`); the
+                // pre-fix order was a Phase-7b/7c byte-identity
+                // carryover, not first-principles correctness.
+                // Parity invariants verified by re-recording the 5
+                // goldens (`wake_traj` BYTE-IDENTICAL;
+                // `state_traj` diverges only at
+                // `cross_world_cascade_converted` tick 13, reconverges
+                // tick 14+, `disposition_apply_matrix` unchanged).
                 for se in &scheduler_events {
                     crate::segment_spatial_state::apply_scheduler_event(
                         &mut spatial,
