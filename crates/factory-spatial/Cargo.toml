@@ -15,8 +15,20 @@ default = []
 # wake-trace recorder (`factory_core::utils::wake_trace`, driven by the
 # relocated parity harness) activate under the workspace
 # `--features sanity-check` per-commit gate exactly as before the move.
-sanity-check = ["factory-core/sanity-check"]
+#
+# `client-cache-tracking` (post-Phase-7 review P4): gates the per-flight
+# Dispatch/Return cache-freshness `affected_stations` collect + sort +
+# dedup + `mark_stations_dirty_batch` block in `SpatialSim::core_effect_phase`.
+# Without the feature `factory-core`'s `mark_stations_dirty_batch` is a
+# no-op (per `factory-core/src/utils/cache_tracking.rs`); pre-fix the
+# pre-call Vec/sort/dedup work still ran every busy tick on server-only
+# builds. Forwards to `factory-core/client-cache-tracking` so the cache
+# bitmap mutators are also live. `sanity-check` and `testing` imply it
+# (mirrors the factory-core convention), so the per-commit dev gate
+# always has it enabled.
+sanity-check = ["factory-core/sanity-check", "client-cache-tracking"]
 wake-trace = ["factory-core/wake-trace"]
+client-cache-tracking = ["factory-core/client-cache-tracking"]
 
 [dependencies]
 factory-types = { workspace = true }

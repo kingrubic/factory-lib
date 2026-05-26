@@ -22,7 +22,15 @@ factory-core = { workspace = true, features = ["client-cache-tracking"] }
 # (`SpatialSim::new_client_mirror()`) paired with its mirror
 # `Universe`; the scheduler never runs client-side (the dissolved
 # `is_client_mirror` run-gate, site #6).
-factory-spatial = { workspace = true }
+#
+# Post-Phase-7 review P4: declare `client-cache-tracking` here so the
+# per-flight Dispatch/Return cache-freshness path in
+# `SpatialSim::core_effect_phase` (Phase 7f #109 MF1) actually runs.
+# Without the feature the `mark_stations_dirty_batch` call compiles to
+# a no-op AND the surrounding `affected_stations` collect+sort+dedup
+# is stripped, so client builds need it on. Same logic as the
+# `factory-core` declaration above.
+factory-spatial = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
 factory-spatial-protocol = { workspace = true }
 tracing = { workspace = true }
