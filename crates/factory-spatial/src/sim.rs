@@ -1189,8 +1189,20 @@ impl SpatialSim {
         // forbids it); for the cascade-less paired-callers' contract
         // a missing entry can only mean an out-of-bounds station_id
         // or a malformed test setup — fall through to
-        // `DroneNetworkId::NONE` (the inert placeholder
-        // `cleanup_for_removed_station` ignores by lookup failure).
+        // `DroneNetworkId::NONE` (the inert placeholder is filtered
+        // out by `cleanup_drone_network_for_removed_station`'s
+        // `drone_networks.get(network_id)` lookup miss; the only-Some
+        // path inside that fn is the cleanup, so a NONE id silently
+        // no-ops). **Doc precision (post-Phase-7 review style):** the
+        // present-spatial path reads `station_index.network_id(sid)`,
+        // which for an out-of-range / tombstoned `sid` returns
+        // `DroneNetworkId::default()` (= `DroneNetworkId(0)`), NOT
+        // `NONE`. That's still safe in practice because
+        // `cleanup_drone_network_for_removed_station`'s subsequent
+        // retain-by-station-ref filter is a no-op for non-member
+        // stations — but the safety hinges on the *consumer*
+        // tolerating spurious calls, not on a NONE sentinel. Only
+        // the `else` arm here returns NONE.
         let network_id = if let Some(spatial) = self.segment_spatial.get(&port.segment) {
             let mut s = spatial.lock().expect("spatial lock poisoned");
             s.pending_requests_mut()

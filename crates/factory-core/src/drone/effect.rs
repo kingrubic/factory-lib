@@ -129,8 +129,13 @@ pub enum CoreEffect {
         item: ItemType,
         qty: u16,
     },
-    /// Debit `qty` from the node's power buffer (clamp / brownout on
-    /// the substrate side). No wake. Carried with
+    /// Debit `qty` from the node's power buffer (all-or-nothing:
+    /// `consume_amount` debits when `buffer >= qty`, else returns
+    /// `false` with no debit; the scheduler pre-checks
+    /// `available_energy >= cost.energy_cost` in
+    /// `transport_cost::TripCost::energy_cost` before stamping the
+    /// flight, so the apply-time call should always succeed in
+    /// practice). No wake. Carried with
     /// [`EffectKind::EnergyWithdraw`]. The agent-side dispatch
     /// bookkeeping (e.g. the drone reservoir decrement) is a separate
     /// spatial-side event on the consumer's

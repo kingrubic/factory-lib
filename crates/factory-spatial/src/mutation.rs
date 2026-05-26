@@ -300,10 +300,15 @@ pub struct AppliedSpatialSegmentOutcome {
 /// 3. Return [`AppliedSpatialSegmentOutcome`] (echoed ops + failures).
 ///
 /// **Sequence-order contract**: failures are emitted in op_index order
-/// naturally (single-bin processing — no cross-bin merge to sort,
-/// unlike factory-protocol's `apply_wire_segment_batch` which has the
-/// Phase-7b sequence-order sort because it merges across kind-bucketed
-/// loops).
+/// naturally — single-bin processing (one `match` arm on
+/// `SpatialSegmentOp`) walks operations in wire input order and pushes
+/// failures in that order, no cross-bin merge to sort. (`factory-protocol`'s
+/// `apply_wire_segment_batch` also returns its own per-op failure
+/// list in op_index order via the Phase-7b sort inside `commit_inner`;
+/// the larger envelope it builds — `AppliedSegmentMutation.operation_failures`
+/// — concatenates additional failure sources beyond the
+/// `commit_inner` failures without a final cross-source sort, which
+/// is a separate concern unrelated to this spatial-side pipeline.)
 ///
 /// **Lock-order contract**: see
 /// [`SpatialSim::apply_station_drone_count_change`] — segment-then-

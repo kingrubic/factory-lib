@@ -44,13 +44,17 @@ pub enum FlightDirection {
 /// age-based-expiry case which has no flight to clean up.
 ///
 /// Disposition matrix (from `docs/claude/drone-subsystem.md` §"Phase
-/// 1.6 (Path B)"):
+/// 1.6 (Path B)"; post-Phase-7b the sweep mask vocab is substrate-
+/// only `{EnergyWithdraw, Withdraw, Deposit}` + parallel spatial
+/// `{Dispatch, Return}` — see
+/// `factory_spatial::sim::cancel_sweep_kinds` for the full
+/// disposition→mask table):
 ///
 /// | Variant | When emitted | Apply effects |
 /// |---|---|---|
-/// | `OwnerKilledOutbound` | Owner=src removed during Outbound | Drop all queued events for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
-/// | `OwnerKilledReturning` | Owner=src removed during Returning | Drop queued Return event for `flight_id`; mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
-/// | `Converted { new_return_tick }` | Other endpoint removed during Outbound | Drop queued Pickup/Delivery for `flight_id`; clear demander `pending_request`; re-queue Return at `new_return_tick`; mark `active_flights` ConvertedReturning |
+/// | `OwnerKilledOutbound` | Owner=src removed during Outbound | Drop all queued substrate effects (`EnergyWithdraw` + `Withdraw` + `Deposit`) + spatial scheduler events (`Dispatch` + `Return`) for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
+/// | `OwnerKilledReturning` | Owner=src removed during Returning | Drop queued spatial `Return` event for `flight_id` (substrate side has no `Return` post-7b); mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
+/// | `Converted { new_return_tick }` | Other endpoint removed during Outbound | Drop queued substrate cargo effects (`Withdraw` + `Deposit`) + spatial `Return` for `flight_id`; clear demander `pending_request`; re-queue spatial `Return` at `new_return_tick`; mark `active_flights` ConvertedReturning |
 /// | `AgedOut` | `pending_demands` aged past expiry without being scheduled | Clear demander `pending_request`; no flight ever existed |
 ///
 /// `Converted` carries `new_return_tick` as a payload field so the
@@ -83,8 +87,11 @@ pub enum FlightDisposition {
 /// (Path B) consolidation of `DispatchNotification` + `CargoPickup` +
 /// `CargoDelivery` + `DroneReturn` into one broadcast-per-flight
 /// payload. Recipients with subscriptions to either `src.world` or
-/// `dst.world` derive per-segment effects locally via
-/// `enqueue_flight_events` + per-tick `drain_effects_at`.
+/// `dst.world` derive per-segment effects locally via the
+/// `SpatialSim::enqueue_outputs` bucketing path (formerly
+/// `enqueue_flight_events` per-flight; per-tick `drain_effects_at`
+/// on the substrate side, `drain_scheduler_events_at` on the spatial
+/// side).
 ///
 /// Carries every tick the flight touches a segment so a destination-
 /// only client (subscribed to `dst.world` but not `src.world`) can

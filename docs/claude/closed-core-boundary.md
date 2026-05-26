@@ -455,10 +455,15 @@ sorting inside `commit_inner` itself** so every commit path (paired
 AND bare) returns failures in sequence order uniformly.
 `CommitFailures::first_direct()` therefore returns the
 smallest-`op_index` `Direct` failure on every path, and `Display`
-iteration walks failures in send order. The Channel-A merge sort in
-`SpatialSim::commit_segment_batch_paired` is retained: it extends
-core's already-sorted failures with the spatial drain's failures,
-then re-sorts to preserve the merged ordering.
+iteration walks failures in send order. **The Channel-A merge sort
+in `SpatialSim::commit_segment_batch_paired` is gone post-#108** —
+Commit B deleted the spatial-side drain that contributed
+`spatial_failures` to the merge, so `commit_segment_batch_paired`
+now returns `result` directly from
+`core.commit_segment_batch_paired_internal(...)` without touching
+`failures`. The sequence-order contract still holds because
+`commit_inner`'s single sort is now the only sort point (every
+paired AND bare commit path).
 
 The residual entanglement is now:
 

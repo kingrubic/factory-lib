@@ -132,16 +132,23 @@ impl SegmentPortState {
     //
     // The effect-apply queue is the segment-side counterpart to the
     // server's `FlightInfo` broadcasts: each broadcast resolves
-    // locally (via `Universe::enqueue_flight_events`) into 2-4 generic
-    // `CoreEffect`s (Dispatch/Pickup/Delivery/Return), enqueued at the
-    // wire-supplied tick. The segment pre-phase drains and applies
-    // them in order, then reconstructs the Pickup capacity rebroadcast
-    // from the per-tick applied log.
+    // locally (via `SpatialSim::enqueue_outputs` →
+    // `collect_flight_events`) into 3 generic substrate `CoreEffect`s
+    // (`EnergyWithdraw` + `Withdraw` at `dispatch_tick`, `Deposit`
+    // at `delivery_tick`), enqueued at the wire-supplied tick. The
+    // segment pre-phase drains and applies them in order, then
+    // reconstructs the capacity rebroadcast from the per-tick applied
+    // log. (Pre-Phase-7b the queue carried `Dispatch / Pickup /
+    // Delivery / Return` agent-vocab kinds; #105 narrowed the
+    // substrate kinds to `{EnergyWithdraw, Withdraw, Deposit}` and
+    // moved the agent-side reservoir / wake to spatial's parallel
+    // `scheduler_apply_queue`.)
 
     /// Enqueues an effect to apply at `tick`. The caller
-    /// (`Universe::enqueue_flight_events` / the `Converted` cancel
-    /// re-queue) is responsible for routing the effect onto the
-    /// segment that owns its port (the apply re-checks defensively).
+    /// (`SpatialSim::enqueue_outputs` / `enqueue_flight_events` /
+    /// the `Converted` cancel re-queue) is responsible for routing
+    /// the effect onto the segment that owns its port (the apply
+    /// re-checks defensively).
     pub fn enqueue_effect(&mut self, tick: Ticks, effect: EnqueuedEffect) {
         self.effect_apply_queue
             .entry(tick)
@@ -158,13 +165,18 @@ impl SegmentPortState {
     /// Drops queued effects whose [`CoreCorrelationId`] matches
     /// `correlation` and whose [`EffectKind`] is in `kinds`. Used by
     /// every cancellation disposition in
-    /// `SpatialSim::apply_demand_expired` (factory-spatial Step 5c-ii)
-    /// — the kind
-    /// mask narrows to the effects the disposition sweeps
-    /// (`OwnerKilledOutbound` → all four; `OwnerKilledReturning` →
-    /// `Return`; `Converted` → Pickup/Delivery/Return then re-queues a
-    /// new `Return` at `new_return_tick`; `AgedOut` → empty mask =
-    /// no-op).
+    /// `SpatialSim::cancel` (factory-spatial Step 5c-ii) — the
+    /// substrate-side kind mask narrows to the effects the
+    /// disposition sweeps. Per Phase 7b (#105) the disposition-to-mask
+    /// table lives in `factory_spatial::sim::cancel_sweep_kinds`:
+    /// `OwnerKilledOutbound` → `[EnergyWithdraw, Withdraw, Deposit]`
+    /// (all three substrate kinds); `OwnerKilledReturning` → `[]`
+    /// (substrate side has no Return — Return is spatial-only post-7b);
+    /// `Converted` → `[Withdraw, Deposit]` (cargo half only);
+    /// `AgedOut` → empty mask = no-op. The parallel spatial-side
+    /// `scheduler_apply_queue` (in `factory_spatial::SegmentSpatialState`)
+    /// is swept by its `sweep_scheduler_events` with the matching
+    /// `SchedulerEventKindTag` mask.
     ///
     /// Byte-identical to the legacy `(network_id, flight_id)` + kind
     /// filter: a flight is created from exactly one `DemandRequest`,
