@@ -394,17 +394,35 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
     }
 
     let tick_outputs = s.server.force_tick();
-    let cancelled_for_handle = tick_outputs.iter().any(|o| {
-        matches!(
-            o,
-            ServerOutput::BroadcastCancelled { cancelled, .. }
-            if cancelled.handle == handle
-                && matches!(cancelled.reason, factory_protocol::CancellationReason::ApplyFailed)
-        )
-    });
+    // D6 post-Phase-7 review: the BroadcastCancelled MUST reach the
+    // world's subscribers, NOT an empty list. Pre-fix
+    // `recipients_for_segment(...)` resolved via
+    // `Universe::world_for_segment(segment_id)` — but the segment was
+    // just tombstoned, so the lookup yielded `None` and the recipient
+    // list was empty. Post-D6 the owning_world is captured at schedule
+    // time and `recipients_for_world(owning_world)` routes correctly.
+    let cancelled = tick_outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } if cancelled.handle == handle
+                && matches!(
+                    cancelled.reason,
+                    factory_protocol::CancellationReason::ApplyFailed
+                ) =>
+            {
+                Some((recipients.clone(), cancelled.clone()))
+            }
+            _ => None,
+        })
+        .expect("missing segment at apply time → BroadcastCancelled(ApplyFailed)");
     assert!(
-        cancelled_for_handle,
-        "missing segment at apply time → BroadcastCancelled(ApplyFailed)"
+        cancelled.0.contains(&client_handle),
+        "post-D6: BroadcastCancelled(ApplyFailed) for a tombstoned segment MUST route to the \
+         world's subscribers — pre-fix the recipient list was empty, leaving the originator \
+         (and every other client) with a phantom scheduled entry."
     );
 }
 

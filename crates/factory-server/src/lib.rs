@@ -620,6 +620,17 @@ struct ScheduledSpatialMutation {
     /// cancel originator ownership (server-origin handles are not
     /// cancellable from the wire).
     originator: Option<ClientHandle>,
+    /// Owning world of `wire.segment_id` at schedule time. Captured
+    /// here so apply-time `BroadcastCancelled(ApplyFailed)` for a
+    /// tombstoned segment can still route to the world's subscribers.
+    /// **D6 post-Phase-7 review:** pre-fix the apply-failure path
+    /// called `recipients_for_segment(...)` which resolved via
+    /// `Universe::world_for_segment(segment_id)` — but the segment is
+    /// tombstoned (that's why apply failed), so the lookup returned
+    /// `None` and the recipient list was empty. Capturing world_id at
+    /// schedule time gives us a stable handle to the world for the
+    /// cancel broadcast.
+    owning_world: WorldId,
 }
 
 /// Failures when the upper layer injects a server-origin scheduled
@@ -3084,6 +3095,10 @@ fn handle_client_spatial_mutation_impl(
     };
     let broadcast = wire.clone();
 
+    // D6: owning_world resolved earlier (line ~3035) against the
+    // ownership check; we know it's `Some` because `owns_segment`
+    // was true. Capture it for apply-time cancel routing.
+    let owning_world = owning_world.expect("owns_segment was true above");
     server
         .pending_spatial_segment_mutations
         .entry(apply_at_tick)
@@ -3091,6 +3106,7 @@ fn handle_client_spatial_mutation_impl(
         .push(ScheduledSpatialMutation {
             wire,
             originator: Some(client),
+            owning_world,
         });
     server.index_scheduled(
         handle,
@@ -3965,6 +3981,7 @@ fn apply_pending_spatial_mutations_impl(
         let segment_id = mutation.wire.segment_id;
         let operations = mutation.wire.operations;
         let originator = mutation.originator;
+        let owning_world = mutation.owning_world;
         match factory_spatial::mutation::apply_wire_spatial_segment_batch(
             universe, spatial, segment_id, operations,
         ) {
@@ -4003,6 +4020,14 @@ fn apply_pending_spatial_mutations_impl(
                 // errors by R3-M1 fold), so the cancel broadcast is
                 // the only signal; clients drain their `scheduled_spatial`
                 // entry idempotently on receipt.
+                //
+                // **D6 post-Phase-7 review:** use the captured
+                // `owning_world` (resolved at schedule time, before
+                // tombstoning) instead of re-resolving via the now-
+                // tombstoned segment. Pre-fix `recipients_for_segment`
+                // returned an empty list (the segment-tombstoned
+                // lookup yields `None`), so no client ever heard the
+                // cancel broadcast.
                 debug!(
                     "Scheduled spatial mutation request_id={} handle={:?} on segment {:?} \
                      rejected at apply time: SegmentMissing",
@@ -4010,7 +4035,7 @@ fn apply_pending_spatial_mutations_impl(
                 );
                 server.index_transition_failed(handle, apply_tick);
                 let _ = originator; // server-routed reject path not used; see comment above
-                let recipients = recipients_for_segment(universe, server, segment_id);
+                let recipients = recipients_for_world(server, owning_world);
                 rejections.push(ServerOutput::BroadcastCancelled {
                     recipients,
                     cancelled: Cancelled {
