@@ -986,6 +986,16 @@ impl SpatialSim {
                         pending.slot_id,
                         pending.reserved_quantity,
                     );
+                // C4 post-Phase-7 review: `slot_clear_incoming_reservation`
+                // mutates `StationSlots.reserved_incoming`, which is
+                // exposed in `StationInfo.slots[].reserved_incoming` that
+                // `StationCacheEntry` mirrors on the client. The client's
+                // station cache sync is dirty-bitmap driven; without
+                // this mark the cache stays stale until *some* unrelated
+                // mutation dirties the segment. Symmetric to the
+                // Phase 7f / #109 MF1 fix for the Dispatch/Return path
+                // in `core_effect_phase`.
+                seg.mark_stations_dirty_batch(&[pending.station_id]);
                 // Phase 7a-ii (closed-core boundary): `is_awake`
                 // relocated to the spatial-owned `station_index`. The
                 // earlier spatial guard above (line ~893-900) was
@@ -2349,7 +2359,7 @@ impl SpatialSim {
     }
 
     /// Apply a drone-count change to a station's spatial-side reservoir.
-    /// Called by `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+    /// Called by [`crate::mutation::apply_wire_spatial_segment_batch`]
     /// (the post-#108 spatial wire pipeline) and any other caller that
     /// needs to mutate the reservoir cross-crate. Encapsulates the
     /// private `station_index_mut` / `set_drone_count` / `wake`
@@ -2357,23 +2367,29 @@ impl SpatialSim {
     /// cache-update call (the kept cross-cutting cache infra surface
     /// from closed-core-boundary §7 / Phase 7e §(a)).
     ///
-    /// Returns the per-station-id error (`DroneError`) on validation
-    /// failure (`InsufficientAvailableDrones` / `InFlightDronesExceedCount`).
-    /// Returns `Ok(())` if the segment is absent or the station is
-    /// tombstoned at apply time — mirrors today's `is_valid`-gated
-    /// silent-skip behavior at `mutation.rs:3296-3301`. The internal
-    /// `is_valid` guard is **defensive** (R2-S1 fold): without it, an
-    /// invalid `StationId` from a buggy caller would panic on
-    /// `available[idx]` indexing in `set_drone_count`. Caller-side
-    /// `Universe::validate_station_ref` still runs first to catch
-    /// generation-stale refs as per-op failures; this guard catches
-    /// the tombstoned-station case for **all** callers.
+    /// Returns a [`DroneError`] on validation failure:
+    /// - `StationNotFound` if the segment is absent or the station is
+    ///   tombstoned at apply time. **D1 post-Phase-7 review**: this
+    ///   used to silently return `Ok(())`; the wire pipeline would
+    ///   record no failure and the client overlay would diverge.
+    ///   Returning a typed error lets the wire pipeline surface a
+    ///   per-op `SpatialOperationFailureInfo` and lockstep stays sound.
+    /// - `DroneCountOverflow` if `Add(c)` would push the total above
+    ///   `u16::MAX` (cause C3 post-Phase-7 review — was silent wrap).
+    /// - `InsufficientAvailableDrones` if `Remove(c)` exceeds the
+    ///   current available count.
+    /// - `PendingDispatchesExceedCount` if the new total would drop
+    ///   below `in_flight + pending_dispatches` (cause C2 post-Phase-7
+    ///   review — was a Q0 debug_assert trip in the worst case, a
+    ///   release-build phantom flight in the better case).
+    /// - `InFlightDronesExceedCount` (re-raised from `set_drone_count`)
+    ///   if `Set(c)` drops below `in_flight`.
     ///
     /// Lock order (segment-then-spatial, mirroring
     /// [`Self::commit_segment_batch_paired`]):
     /// 1. Acquire segment lock briefly to read `is_valid`; drop.
-    /// 2. Acquire spatial lock to compute `new_total`, call
-    ///    `set_drone_count`, `wake`; drop.
+    /// 2. Acquire spatial lock to count pending dispatches, compute
+    ///    `new_total`, call `set_drone_count`, `wake`; drop.
     /// 3. Re-acquire segment lock to call `mark_stations_dirty_batch`;
     ///    drop.
     ///
@@ -2386,29 +2402,45 @@ impl SpatialSim {
         mode: TransportMode,
         change: DroneCountChange,
     ) -> Result<(), DroneError> {
-        // R2-S1 fold: defensive is_valid guard. Without this, an invalid
-        // StationId (e.g. tombstoned slot) would panic in `set_drone_count`
-        // at `available[idx]`. Mirrors the silent-skip at mutation.rs:3296-3301.
         let Some(core_segment_arc) = core.segment_arc(segment) else {
-            return Ok(());
+            return Err(DroneError::StationNotFound);
         };
         {
             let core_seg = core_segment_arc.lock().expect("segment lock poisoned");
             if !core_seg.port_state().station_arrays().is_valid(sid) {
-                return Ok(());
+                return Err(DroneError::StationNotFound);
             }
         }
         // Phase 1: spatial-side reservoir mutation + wake.
         let Some(m) = self.segment_spatial.get(&segment) else {
-            return Ok(());
+            return Err(DroneError::StationNotFound);
         };
         {
             let mut s = m.lock().expect("spatial lock poisoned");
             let available = s.station_index().available_drones_for_mode(sid, mode);
             let in_flight = s.station_index().in_flight_drones_for_mode(sid, mode);
+            let pending_dispatches = s.count_pending_dispatches(sid, mode);
+            // C3: chained `checked_add` so a wire-supplied
+            // `DroneCountChange::Add(u16::MAX)` returns a typed error
+            // rather than silently wrapping (debug builds may panic
+            // on `+` overflow; release wraps).
             let new_total = match change {
                 DroneCountChange::Set(c) => c,
-                DroneCountChange::Add(c) => available + in_flight + c,
+                DroneCountChange::Add(c) => {
+                    let current_total =
+                        available
+                            .checked_add(in_flight)
+                            .ok_or(DroneError::DroneCountOverflow {
+                                current_total: u16::MAX,
+                                requested: c,
+                            })?;
+                    current_total
+                        .checked_add(c)
+                        .ok_or(DroneError::DroneCountOverflow {
+                            current_total,
+                            requested: c,
+                        })?
+                }
                 DroneCountChange::Remove(c) if c > available => {
                     return Err(DroneError::InsufficientAvailableDrones {
                         available,
@@ -2417,6 +2449,21 @@ impl SpatialSim {
                 }
                 DroneCountChange::Remove(c) => available + in_flight - c,
             };
+            // C2: floor at in_flight + pending_dispatches so a player
+            // Remove/Set in the [T_decide, dispatch_tick) window can't
+            // invalidate a scheduler-committed-but-not-yet-fired
+            // Dispatch. set_drone_count's internal check is
+            // `new_count >= in_flight`; this catches the additional
+            // `pending_dispatches` slice on top. Widen to u32 for the
+            // sum so the comparison can't itself overflow.
+            let committed = u32::from(in_flight) + u32::from(pending_dispatches);
+            if u32::from(new_total) < committed {
+                return Err(DroneError::PendingDispatchesExceedCount {
+                    in_flight,
+                    pending_dispatches,
+                    requested: new_total,
+                });
+            }
             s.station_index_mut()
                 .set_drone_count(sid, mode, new_total)?;
             // On success: wake spatial-side immediately (same ambient

@@ -214,6 +214,54 @@ impl SegmentSpatialState {
         self.scheduler_apply_queue.retain(|_, v| !v.is_empty());
     }
 
+    /// Counts pending `Dispatch` events for `(station, mode)` across all
+    /// tick buckets. A pending dispatch is a scheduler-committed flight
+    /// whose `Dispatch` event has been enqueued onto the per-segment
+    /// `scheduler_apply_queue` via [`Self::enqueue_scheduler_event`] but
+    /// has not yet fired (would be drained by
+    /// [`Self::drain_scheduler_events_at`]). The
+    /// `available_drones` reservoir on the spatial index is **only
+    /// decremented at apply-tick** (`dispatch_tick = T_decide +
+    /// drone_apply_delay`), so between `T_decide` and `dispatch_tick`
+    /// the reservoir over-counts by the pending-dispatches total.
+    ///
+    /// Used by [`crate::SpatialSim::apply_station_drone_count_change`]
+    /// to floor a player drone-count reduction at `in_flight +
+    /// pending_dispatches` — without this floor, a `Remove`/`Set` in
+    /// the window can validly drop `available` to 0 (since the player
+    /// only sees `available + in_flight` as the floor), and the later
+    /// `Dispatch` event will trip the Q0 contract gate
+    /// (`segment_spatial_state.rs:468`) or, in release, ship a phantom
+    /// flight with no drone departed (cause C2 of the post-Phase-7
+    /// review).
+    ///
+    /// O(N) in queue size — called only from the player-paced
+    /// `apply_station_drone_count_change` ingress, so worst-case cost
+    /// is one scan per player mutation. Production servers see ~10s of
+    /// pending dispatches per segment in steady state; bound is
+    /// `scheduler_apply_queue.total_events()`.
+    pub fn count_pending_dispatches(&self, station: StationId, mode: TransportMode) -> u16 {
+        let mut count: u32 = 0;
+        for events in self.scheduler_apply_queue.values() {
+            for event in events {
+                if let SchedulerEventKind::Dispatch {
+                    owner,
+                    mode: event_mode,
+                } = event.kind
+                    && owner.station == station
+                    && event_mode == mode
+                {
+                    count = count.saturating_add(1);
+                }
+            }
+        }
+        // Cap at u16::MAX. In practice the conservation invariant
+        // `available + in_flight == drone_count <= u16::MAX` plus the
+        // scheduler's per-tick SupplierCache decrement keeps
+        // pending_dispatches well below u16::MAX, but be defensive.
+        u16::try_from(count).unwrap_or(u16::MAX)
+    }
+
     // =========================================================================
     // Accessors
     // =========================================================================

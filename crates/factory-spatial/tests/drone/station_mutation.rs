@@ -631,8 +631,13 @@ fn drone_count_change_on_failed_pending_station_cascades() {
     .unwrap()
     .unwrap();
 
-    // Drone-count change on a tombstoned station: silent-skip via
-    // the apply seam's internal `is_valid` guard.
+    // Drone-count change on a tombstoned station: returns
+    // `DroneError::StationNotFound` via the apply seam's internal
+    // `is_valid` guard. **D1 post-Phase-7 review**: pre-fix this
+    // silently returned `Ok(())`, which let the wire pipeline record
+    // no failure and the client overlay diverge. Returning a typed
+    // error lets the caller surface a per-op failure.
+    use factory_core::drone::DroneError;
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
@@ -640,10 +645,10 @@ fn drone_count_change_on_failed_pending_station_cascades() {
         TransportMode::Local,
         DroneCountChange::Add(5),
     );
-    assert!(
-        result.is_ok(),
-        "tombstoned station must silent-skip, got {:?}",
-        result.err()
+    assert_eq!(
+        result,
+        Err(DroneError::StationNotFound),
+        "post-D1: tombstoned station returns typed StationNotFound, got {result:?}"
     );
 }
 

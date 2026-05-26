@@ -123,14 +123,16 @@ The fluid system uses segment-local networks and node topology with pool-based d
 The simulation is organized in a three-level hierarchy:
 
 ```
-Universe            ← global state: research, registries, power cycles, drone networks, tick
+Universe            ← global SUBSTRATE state: research, registries, power cycles, tick
   └── World         ← power-closed segment group: segments, power networks, power SoA arrays
        └── Segment  ← execution unit: factories, belts, routers, storages, fluid networks
 ```
 
-- **`Universe`**: Top-level container holding worlds + global state.
-  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, `drone_networks`, research state, config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`), `drone_apply_delay: Ticks` (Phase 1.6 wire-propagation budget), `pending_demand_expired_applies: BTreeMap<Ticks, Vec<DemandExpired>>` (Phase 1.6 universe-level apply queue for drone cancellations), and `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` (Phase 1.6 render-only registry; omitted from `UniverseSnapshot` and from every per-world `state_hash`).
-  - **Key methods**: `run()`, `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `commit_segment_batch()`, `state_hash()`, `snapshot()`.
+Drone/logistics state was relocated to the `factory-spatial` consumer crate by Phases 5–7 (see [`spatial-boundary.md`](spatial-boundary.md) for the as-built diagram and [`closed-core-boundary.md`](closed-core-boundary.md) for the substrate↔consumer litmus). The `Universe` struct described below is the **post-Phase-7 closed core**.
+
+- **`Universe`**: Top-level container holding worlds + global substrate state.
+  - **Owns:** `worlds: DenseMap<WorldId, World>`, `segment_to_world: HashMap<SegmentId, WorldId>` reverse index, research state (`research_blocked_bitmap`, research caps, drained counters), config registries (slot_limit, transport_cost, stack_size), `current_tick`, `pool: Arc<dyn SimulationPool>` (default `ThreadPool`, caller-injectable via `new_with_pool`), and `structural_log: Vec<StructuralEvent>` (carrier-clean port-lifecycle log drained by consumer addons via `drain_structural_log`). **Universe owns no drone state** — `drone_networks`, `drone_apply_delay`, `pending_demand_expired_applies`, `active_flights`, per-station reservoir/wake/network_id/coordinates all live on `factory_spatial::SpatialSim` (see [`spatial-boundary.md`](spatial-boundary.md)).
+  - **Key methods**: `add_world(coords)`, `world(id)`, `world_mut(id)`, `add_segment(world_id, segment)`, `segment(id)` (transparent lookup via reverse index), `commit_segment_batch()`, `state_hash()`, `snapshot()`, plus the closed-tick seam: `run_closed_tick_core_pre()` / `run_closed_tick_core_wave()` / `advance_tick()` / `prepare_sync_bitmaps_all()` / `drain_structural_log()`. **`Universe::run` is deleted** — embedders drive the tick via `factory_spatial::SpatialSim::tick(&mut core)` or via the multi-addon `factory_spatial::composition::CompositionDriver`.
   - **Power API forwarding**: `add_power_node()`, `connect_power_nodes()`, `add_passive_generator()`, `power_satisfaction()`, etc. are forwarded to the default world for backward-compatible single-world code. Forwarding lives inline in `world/orchestrator.rs` (the standalone `power_forwarding.rs` file was folded in; see commit `01f6c08`).
   - **Fluid routing**: All fluid APIs take `segment_id` and route directly to the owning segment. No Universe-level fluid state exists.
 
@@ -168,7 +170,7 @@ The simulation runs segments in parallel with **sticky segment→thread affinity
 - **Default backend**: `ThreadPool`, a persistent-worker pool with per-worker dispatch slots (no shared MPMC queue, no work-stealing). Worker index → OS thread is stable for the pool's lifetime.
 - **Caller injection**: `Universe::new_with_pool(Arc<dyn SimulationPool>)`. Any pool that can broadcast one closure per worker works — notably `rayon::ThreadPool::broadcast`. Pools that only expose work-stealing `spawn` cannot preserve affinity and should use the default.
 - **Partitioning**: The orchestrator bins segments by `segment_id % worker_count` (deterministic, stable across ticks unless segments are added/removed). Bins are rebuilt per tick; the stable modulo guarantees the same segment→worker mapping.
-- **Drone phase**: Runs inside the same `run_per_worker` pass as segments. Drone work is assigned to the worker with the smallest segment bin (tiebreak: lowest index) — deterministic, load-balancing, and gives drone networks thread affinity too. `collect_pending_from_segments` drains segment outgoing queues into a snapshot *before* the pool dispatch, so drones reading the snapshot and segments refilling the queues do not observe each other; the 1-tick pipeline latency (segment writes tick N → drones pick up tick N+1) is inherent to the snapshot and independent of parallelism.
+- **Drone phase**: Runs inside `SpatialSim::tick`'s `decide` hook (the per-network scheduler ticks via the same `run_per_worker` pass as segments). Drone work is assigned to the worker with the smallest segment bin (tiebreak: lowest index) — deterministic, load-balancing, and gives drone networks thread affinity too. `collect_pending_from_segments` drains segment outgoing queues into a snapshot *before* the pool dispatch, so drones reading the snapshot and segments refilling the queues do not observe each other; the 1-tick pipeline latency (segment writes tick N → drones pick up tick N+1) is inherent to the snapshot and independent of parallelism. Drone scheduling, like every part of the spatial sim, is a `factory-spatial` consumer of the closed `factory-core` substrate (see [`spatial-boundary.md`](spatial-boundary.md)).
 - **Power network update**: Same pattern — networks are binned by `network_id % worker_count` and updated through `run_per_worker`.
 - **Determinism**: Data structure ordering (BTreeMap/BTreeSet) and index-based network lookup preserve determinism. Thread scheduling does not affect simulation state. Bin partitioning and drone-worker selection are both deterministic functions of the current topology.
 
@@ -226,13 +228,16 @@ SoA (Structure-of-Arrays) types belong in their domain module, not in `world/seg
 | Fluid Networks | `HashMap<FluidNetworkId, FluidNetwork>` | `world/segment.rs` (segment-owned) |
 | Fluid Tanks | `FluidTankArrays` | `fluid/tanks.rs` (segment-owned) |
 | Passive Fluid Sources | `PassiveFluidSourceArrays` | `fluid/sources.rs` (segment-owned) |
-| Station (segment) | `SegmentStationArrays` | `drone/station.rs` |
-| Slot State | `SlotStateArrays` | `drone/station.rs` |
-| Flight (server-side, per network) | `FlightArrays` | `drone/flight.rs` |
-| Drone Queues (segment-side outgoing IPC) | `DroneQueues` | `drone/queues.rs` |
-| Drone Apply Queue (per-segment, Phase 1.6) | `drone_apply_queue: BTreeMap<Ticks, Vec<(DroneEventKind, FlightInfo)>>` | `drone/mod.rs` (`SegmentDroneState`) |
-| Active Flight Registry (universe, render-only, Phase 1.6) | `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` | `world/orchestrator.rs` (`Universe`) |
-| Storage | `StorageId` | `logistics/storage.rs` |
+| Station port state (segment) | `SegmentStationArrays` (slot config / `reserved_incoming` / `became_non_*` / power-consumer slot — *substrate*) | `factory-core/src/drone/station.rs` |
+| Slot State | `SlotStateArrays` | `factory-core/src/drone/station.rs` |
+| Station spatial state (segment, Phase 7) | `SegmentStationSpatialIndex` (10 columns: coords / network_id / 2 wake / 4 reservoir / 2 drone-count config — *consumer*) | `factory-spatial/src/segment_station_spatial_index.rs` |
+| Segment spatial state (per segment) | `SegmentSpatialState` (port state for spatial sim + `scheduler_apply_queue` + station spatial index) | `factory-spatial/src/segment_spatial_state.rs` |
+| Flight (server-side, per network) | `FlightArrays` | `factory-spatial/src/flight.rs` |
+| Drone Queues (segment-side outgoing IPC) | `DroneQueues` | `factory-spatial/src/queues.rs` |
+| Per-segment apply queue (substrate effects) | `effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>` | `factory-core/src/drone/segment_state.rs` (`SegmentPortState`) |
+| Per-segment apply queue (spatial scheduler events, Phase 7b) | `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>` (Dispatch / Return) | `factory-spatial/src/segment_spatial_state.rs` |
+| Active Flight Registry (universe-scoped, render-only) | `active_flights: BTreeMap<(DroneNetworkId, FlightId), ActiveFlight>` | `factory-spatial/src/sim.rs` (`SpatialSim`) |
+| Storage | `StorageArrays` | `factory-core/src/logistics/storage.rs` |
 
 **`segment.rs` should only contain:** `Segment` struct and execution methods. (`NodeId` is in `factory-types`, graph types in `world/graph.rs`.)
 

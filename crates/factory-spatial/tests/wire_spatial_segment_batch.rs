@@ -408,18 +408,24 @@ fn apply_wire_spatial_tombstoned_station_via_wire_is_stale_ref() {
 }
 
 // =============================================================================
-// Direct-seam: R2-S1 internal is_valid guard against a buggy caller
-// that bypasses validate_station_ref. Without the guard, an invalid
-// StationId would panic in `set_drone_count`'s `available[idx]` write.
+// Direct-seam: D1 post-Phase-7 review — tombstoned / missing target
+// returns `DroneError::StationNotFound`. The pre-fix behavior silently
+// returned `Ok(())`; the wire pipeline would record no failure and the
+// client overlay would diverge from server state. Returning a typed
+// error lets `apply_wire_spatial_segment_batch` surface a per-op
+// `SpatialOperationFailureInfo` (verified in
+// `apply_wire_spatial_seam_segment_missing_returns_segment_missing`
+// further up).
 // =============================================================================
 
 #[test]
-fn apply_station_drone_count_change_seam_is_valid_guard_silent_skips() {
+fn apply_station_drone_count_change_seam_returns_station_not_found_for_missing_target() {
+    use factory_core::drone::DroneError;
+
     let (universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     // Don't add any station — invoke the seam directly with an
     // out-of-range StationId. The R2-S1 internal is_valid guard must
-    // silently return Ok(()) (mirroring the silent-skip at
-    // factory-core's `mutation.rs:3296-3301`).
+    // surface a typed StationNotFound (D1 post-Phase-7 review).
     let result = spatial.apply_station_drone_count_change(
         &universe,
         segment_id,
@@ -427,9 +433,10 @@ fn apply_station_drone_count_change_seam_is_valid_guard_silent_skips() {
         TransportMode::Local,
         DroneCountChange::Add(3),
     );
-    assert!(
-        result.is_ok(),
-        "R2-S1 guard should silent-skip invalid StationId, got: {result:?}"
+    assert_eq!(
+        result,
+        Err(DroneError::StationNotFound),
+        "post-D1: out-of-range StationId returns StationNotFound, got: {result:?}"
     );
     // Bonus: also test against a non-existent segment.
     let bogus_segment = SegmentId::new(9999, 0);
@@ -440,9 +447,117 @@ fn apply_station_drone_count_change_seam_is_valid_guard_silent_skips() {
         TransportMode::Local,
         DroneCountChange::Add(3),
     );
+    assert_eq!(
+        result,
+        Err(DroneError::StationNotFound),
+        "post-D1: missing segment returns StationNotFound, got: {result:?}"
+    );
+}
+
+// =============================================================================
+// Direct-seam: C3 post-Phase-7 review — `Add(c)` returns
+// `DroneCountOverflow` rather than wrapping `u16`. Pre-fix the wire
+// pipeline could supply `Add(u16::MAX)` and silently wrap to a small
+// total; the conservation invariant `available + in_flight ==
+// drone_count` would then start tripping `sanity_check_against_is_alive`
+// mid-run.
+// =============================================================================
+
+#[test]
+fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
+    use factory_core::drone::DroneError;
+
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    // Initial total = 2 (from supply_station_spec). Add(u16::MAX) would
+    // wrap pre-fix; post-C3 returns a typed error.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Add(u16::MAX),
+    );
+    assert!(
+        matches!(result, Err(DroneError::DroneCountOverflow { .. })),
+        "post-C3: Add(u16::MAX) on top of 2 must return DroneCountOverflow, got: {result:?}"
+    );
+}
+
+// =============================================================================
+// Direct-seam: C2 post-Phase-7 review — a player `Set` / `Remove` that
+// would drop the total below `in_flight + pending_dispatches` returns
+// a typed error. Pre-fix the seam used `in_flight` alone as the floor,
+// so a player Remove in the [T_decide, dispatch_tick) window could
+// validly drop `available` to 0 while a scheduler-committed `Dispatch`
+// event was still pending — the Dispatch would then trip the Q0
+// `debug_assert!` (debug builds) or ship a phantom flight (release).
+// =============================================================================
+
+#[test]
+fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
+    use factory_core::drone::DroneError;
+    use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
+    use factory_types::{PortId, RequestId, StationSlotId};
+
+    let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
+    let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
+    // Initial state: 2 available local drones, 0 in flight, 0 pending dispatches.
+    // Inject a pending Dispatch directly into the scheduler-apply queue
+    // (simulating the [T_decide, dispatch_tick) window without
+    // running an end-to-end tick).
+    {
+        let arc = spatial
+            .segment_spatial(segment_id)
+            .expect("segment spatial state");
+        let mut s = arc.lock().expect("spatial lock");
+        let owner = PortId {
+            station: StationId::new(0),
+            slot: StationSlotId(0),
+        };
+        s.enqueue_scheduler_event(
+            10,
+            SchedulerApplyEvent {
+                correlation: RequestId::new(0, 0, 0),
+                kind: SchedulerEventKind::Dispatch {
+                    owner,
+                    mode: TransportMode::Local,
+                },
+            },
+        );
+    }
+    // Set(1) would drop available to 0; with 1 pending dispatch the
+    // committed floor is `in_flight(0) + pending(1) = 1`. The pre-fix
+    // seam allowed Set(0) since `0 >= in_flight(0)` — that's the bug.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Set(0),
+    );
+    assert!(
+        matches!(
+            result,
+            Err(DroneError::PendingDispatchesExceedCount {
+                in_flight: 0,
+                pending_dispatches: 1,
+                requested: 0,
+            })
+        ),
+        "post-C2: Set(0) with 1 pending dispatch must return PendingDispatchesExceedCount, got: {result:?}"
+    );
+    // Set(1) is exactly the committed floor — must succeed.
+    let result = spatial.apply_station_drone_count_change(
+        &universe,
+        segment_id,
+        StationId::new(0),
+        TransportMode::Local,
+        DroneCountChange::Set(1),
+    );
     assert!(
         result.is_ok(),
-        "missing segment should silent-skip, got: {result:?}"
+        "post-C2: Set(1) (== in_flight + pending) must succeed, got: {result:?}"
     );
 }
 

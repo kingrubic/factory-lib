@@ -998,6 +998,145 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
 }
 
 // =============================================================================
+// 14. Post-Phase-7 review C1 regression — client-side cancel drain MUST
+// remove the spatial entry from `scheduled_spatial`.
+// =============================================================================
+//
+// The Phase 7e-followup (#115) integration added `scheduled_spatial` as
+// a fourth client-side mutation queue but missed updating
+// `drain_pending_cancellations_sim_inner`. A `BroadcastCancelled` for a
+// `SpatialSegmentOp::SetStationDroneCount` therefore fell through to the
+// unknown-handle arm, leaving the entry in `scheduled_spatial` to apply
+// at `apply_at_tick` on the client while the server had already dropped
+// it — silent server/client lockstep desync. This regression test
+// fails without the four-line scheduled_spatial scan block added in
+// `drain_pending_cancellations_sim_inner`.
+
+#[test]
+fn client_cancelled_drains_scheduled_spatial_before_apply() {
+    use factory_client::NetworkedClient;
+    use factory_protocol::{Cancelled, ScheduledMutationHandle};
+    use factory_spatial::mutation::SpatialSegmentMutationScheduled;
+    use factory_types::ScheduledMutationOrigin;
+
+    let s = setup(1);
+
+    // Resync the client to a known state (same shape as
+    // client_apply_scheduled_spatial_drains_and_applies).
+    let spatial_bundle = factory_server::build_spatial_world_bundle(
+        s.server.universe(),
+        s.server.sidecar(),
+        s.server.spatial(),
+        s.world_id,
+    )
+    .expect("bundle");
+    let core_bundle = factory_server::build_world_snapshot_bundle(
+        s.server.universe(),
+        s.server.sidecar(),
+        s.world_id,
+    )
+    .expect("core");
+    let ctx = s.server.universe().universe_context_snapshot();
+    let spatial_ctx = factory_server::build_spatial_universe_context_snapshot(
+        s.server.universe(),
+        s.server.sidecar(),
+        s.server.spatial(),
+        s.clients[0].0,
+    )
+    .expect("spatial ctx");
+
+    let mut client = NetworkedClient::default();
+    client.process(factory_client::ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![s.world_id],
+        initial_tick: s.server.universe().current_tick(),
+    });
+    client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
+        spatial: Box::new(spatial_ctx),
+    });
+    client.process(factory_client::ClientInput::ReceiveUniverseContext {
+        context: Box::new(ctx),
+    });
+    client.process(factory_client::ClientInput::ReceiveSpatialWorldSnapshot {
+        spatial: Box::new(spatial_bundle),
+    });
+    client.process(factory_client::ClientInput::ReceiveWorldSnapshot {
+        bundle: Box::new(core_bundle),
+    });
+
+    // Schedule a spatial Add(7). apply_at_tick = client_tick + 2 so
+    // the cancel_at_tick has room to be strictly less than apply_at_tick.
+    let client_tick = client.universe().current_tick();
+    let apply_at_tick = client_tick + 2;
+    let handle = ScheduledMutationHandle::new(0, 1);
+    let scheduled = SpatialSegmentMutationScheduled {
+        request_id: 7,
+        handle,
+        origin: ScheduledMutationOrigin::Server,
+        segment_id: s.segment_id,
+        operations: vec![SpatialSegmentOp::SetStationDroneCount {
+            station: StationWireRef {
+                id: s.station_ref.local,
+                generation: s.station_generation,
+            },
+            mode: TransportMode::Local,
+            change: DroneCountChange::Add(7),
+        }],
+        accepted_at_tick: client_tick,
+        apply_at_tick,
+    };
+    client.process(factory_client::ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled));
+
+    // Server cancels and broadcasts to the client. cancel_at_tick is
+    // strictly less than apply_at_tick per the protocol invariant.
+    client.process(factory_client::ClientInput::ReceiveCancelled(Cancelled {
+        handle,
+        reason: factory_protocol::CancellationReason::ServerRequested,
+        cancel_at_tick: apply_at_tick - 1,
+    }));
+
+    // Sanity: pre-tick the scheduled entry is queued AND the
+    // cancellation is queued.
+    {
+        let bookkeeping = client.requests_for_test();
+        let queued: usize = bookkeeping
+            .scheduled_spatial
+            .values()
+            .map(|v| v.len())
+            .sum();
+        assert_eq!(queued, 1, "scheduled entry queued pre-tick");
+    }
+
+    // Advance to apply_at_tick. The drain runs FIRST inside tick_sim,
+    // so the scheduled_spatial entry must be removed before the apply
+    // pass runs. The initial 2 local drones must remain unchanged —
+    // if drain_pending_cancellations_sim_inner failed to scan
+    // scheduled_spatial, the apply would fire and produce 2 + 7 = 9.
+    client.tick_sim();
+    client.tick_sim();
+
+    let total_after = client
+        .spatial()
+        .segment_spatial(s.segment_id)
+        .expect("segment spatial")
+        .lock()
+        .expect("spatial lock")
+        .station_index()
+        .available_drones_for_mode(s.station_ref.local, TransportMode::Local);
+    assert_eq!(
+        total_after, 2,
+        "drone count unchanged — cancel drained the scheduled spatial entry before apply"
+    );
+
+    let bookkeeping = client.requests_for_test();
+    let queued: usize = bookkeeping
+        .scheduled_spatial
+        .values()
+        .map(|v| v.len())
+        .sum();
+    assert_eq!(queued, 0, "scheduled spatial entry drained on cancel");
+}
+
+// =============================================================================
 // Convenience: silence unused-arg warnings on the Setup struct
 // =============================================================================
 

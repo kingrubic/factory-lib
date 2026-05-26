@@ -130,6 +130,25 @@ pub enum DroneError {
     InFlightDronesExceedCount { in_flight: u16, requested: u16 },
     /// Cannot remove more drones than are available (not in-flight).
     InsufficientAvailableDrones { available: u16, requested: u16 },
+    /// Cannot set drone count below in-flight + pending-dispatched drones.
+    /// Pending-dispatched drones have been committed by the scheduler but
+    /// have not yet fired their `Dispatch` event on the per-segment
+    /// scheduler-apply queue (the window between `T_decide` and
+    /// `dispatch_tick = T_decide + drone_apply_delay`). A player drone-count
+    /// reduction inside that window must not invalidate the pending dispatch,
+    /// otherwise the Q0 contract gate trips in debug and a release-build
+    /// phantom flight ships items without a drone (cause C2 of the
+    /// post-Phase-7 review).
+    PendingDispatchesExceedCount {
+        in_flight: u16,
+        pending_dispatches: u16,
+        requested: u16,
+    },
+    /// `Add` would overflow `u16`. The wire op is `DroneCountChange::Add(u16)`,
+    /// so a malicious or buggy client can request a count above `u16::MAX -
+    /// current_total`. Caught before any mutation runs (cause C3 of the
+    /// post-Phase-7 review).
+    DroneCountOverflow { current_total: u16, requested: u16 },
     /// Station's segment belongs to a different world than the facade.
     CrossWorld {
         segment: SegmentId,
@@ -154,6 +173,23 @@ impl std::fmt::Display for DroneError {
             } => write!(
                 f,
                 "cannot remove {requested} drones: only {available} available"
+            ),
+            Self::PendingDispatchesExceedCount {
+                in_flight,
+                pending_dispatches,
+                requested,
+            } => write!(
+                f,
+                "cannot set drone count to {requested}: {in_flight} in flight + \
+                 {pending_dispatches} pending dispatch (scheduler-committed, not yet departed)"
+            ),
+            Self::DroneCountOverflow {
+                current_total,
+                requested,
+            } => write!(
+                f,
+                "drone count add overflows u16: current total {current_total} + requested {requested} > {}",
+                u16::MAX
             ),
             Self::CrossWorld {
                 segment,

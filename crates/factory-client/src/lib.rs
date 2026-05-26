@@ -3547,9 +3547,19 @@ pub fn handle_cancelled_inner(
 
 /// Phase 2F — drain cancellations whose `cancel_at_tick` matches the
 /// upcoming apply tick (= `current_tick + 1`). Removes the matching
-/// handle from every scheduled queue; returns the drained (handle,
+/// handle from every scheduled queue (segment, power-topology,
+/// universe-tier, spatial-segment); returns the drained (handle,
 /// reason) pairs so the post-sync phase can run overlay + pending-
 /// construction teardown and emit [`ClientOutput::Cancelled`] events.
+///
+/// **Adding a new handle family**: every queue that `tick_sim` drives
+/// through an apply pass must have a matching scan block here, or
+/// `BroadcastCancelled` for that family silently falls through to the
+/// unknown-handle arm and the local apply runs against state the
+/// server already dropped (a permanent lockstep desync). Phase
+/// 7e-followup #115 added `scheduled_spatial` and missed updating
+/// this function — the resulting bug was caught by the post-Phase-7
+/// review.
 ///
 /// Runs as the *first* step of the sim phase so cancelled entries are
 /// gone before the mutation drains. Mirrors the server-side semantic
@@ -3662,6 +3672,31 @@ pub fn drain_pending_cancellations_sim_inner(
                     .requests
                     .scheduled_universe_mutations
                     .remove(&tick);
+            }
+            drained.push((handle, reason));
+            continue;
+        }
+
+        // Phase 7e-followup #115: scan spatial-segment queue. The
+        // pre-fix gap let a `BroadcastCancelled` for a
+        // `SpatialSegmentOp::SetStationDroneCount` fall through to
+        // the unknown-handle arm below, leaving the entry in
+        // `scheduled_spatial` to apply at `apply_at_tick` on the
+        // client while the server had already dropped it — silent
+        // server/client desync.
+        let spatial_tick =
+            sim_state
+                .requests
+                .scheduled_spatial
+                .iter()
+                .find_map(|(tick, entries)| {
+                    entries.iter().any(|m| m.handle == handle).then_some(*tick)
+                });
+        if let Some(tick) = spatial_tick {
+            let entries = sim_state.requests.scheduled_spatial.get_mut(&tick).unwrap();
+            entries.retain(|m| m.handle != handle);
+            if entries.is_empty() {
+                sim_state.requests.scheduled_spatial.remove(&tick);
             }
             drained.push((handle, reason));
             continue;
