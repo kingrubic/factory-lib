@@ -2109,15 +2109,18 @@ impl SpatialSim {
     /// `World::state_hash`.
     pub fn world_state_hash(&self, core: &Universe, world_id: WorldId) -> Option<u64> {
         // Existence check + per-world segment-id iterator in one
-        // O(1)/O(log W) lookup via the WorldRef view. **P3 post-Phase-7
+        // O(1) `DenseMap` lookup via the WorldRef view. **P3 post-Phase-7
         // review**: the pre-fix path used `core.worlds().any(...)` (O(W))
         // for existence AND `self.segment_spatial.iter().filter(...)`
         // (O(total_segments)) per call, giving O(W·total_segments) per
         // checksum tick. Multi-world deployments paid this cost W times
         // (once per world checksum), blowing up to O(W²·S). The
         // `WorldRef::segments()` iterator returns only this world's
-        // segment IDs in canonical ascending order — O(S_w) per call,
-        // no cross-world scan.
+        // segment IDs in canonical ascending order — O(S_w · log N) per
+        // call (N = total universe segments; `segment_spatial` is a
+        // `BTreeMap`, so the per-segment `get` is O(log N)), no
+        // cross-world scan. For N ≤ 10k segments log N ≤ 14 — dominated
+        // by the per-segment clone + rkyv serialize.
         let world = core.world(world_id)?;
         // Iterate only this world's segment IDs in canonical ascending
         // SegmentId order (BTreeSet iteration). Lock each per-segment

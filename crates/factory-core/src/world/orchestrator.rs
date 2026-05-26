@@ -1548,7 +1548,9 @@ impl Universe {
     /// Reset per-tick drain counters that back the channel-ownership
     /// debug-asserts (post-Phase-7 review D3). Called by
     /// `CompositionDriver::run` at tick start. No-op outside debug
-    /// builds. The counter is interior-mutable (`Cell`) so this is
+    /// builds. The counter is interior-mutable (`AtomicU8` with
+    /// `Relaxed` ordering — single-threaded by construction inside
+    /// the orchestrator's per-tick driver loop) so this is
     /// `&self`, callable inside the orchestrator without an extra
     /// `&mut Universe` requirement.
     pub fn reset_per_tick_drain_counters(&self) {
@@ -2501,6 +2503,16 @@ impl Universe {
     /// AFTER `sync_drone_queues` (which reads `current_tick`
     /// pre-increment — `step5c-design` §3.3 MF1). Value-identical to
     /// the prior end-of-`run` statement.
+    ///
+    /// **Caller contract (post-Phase-7 review D5):** the SOLE
+    /// production caller is `factory_spatial::composition::CompositionDriver::run`,
+    /// which runs this as the **single trailing seam** after every
+    /// addon's `observe` hook. `factory_spatial::composition::Addon`
+    /// implementations must NOT call this themselves — doing so would
+    /// double-advance the clock and break the multi-addon contract
+    /// (one driver tick == one clock advance, regardless of addon
+    /// count). See `docs/claude/closed-core-boundary.md` §5 for the
+    /// orchestrator-ownership rationale.
     pub fn advance_tick(&mut self) {
         self.current_tick = self.current_tick.wrapping_add(1);
     }
