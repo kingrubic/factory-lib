@@ -470,6 +470,19 @@ struct ScheduledMutation {
     /// to enforce wire-cancel originator ownership (server-origin handles
     /// are not cancellable from the wire).
     originator: Option<ClientHandle>,
+    /// Owning world of `wire.segment_id` at schedule time. Captured
+    /// here so apply-time `BroadcastCancelled(ApplyFailed)` for a
+    /// tombstoned segment can still route to the world's subscribers
+    /// — mirrors [`ScheduledSpatialMutation::owning_world`] (the D6
+    /// fix). The Codex round-2 review of the D6 deferral found the
+    /// `Some(originator)` `RejectMutation` fallback only covers the
+    /// client-origin path; server-origin segment mutations
+    /// (scheduled via [`ServerSubsystem::schedule_server_mutation`])
+    /// hit the `None` arm and called `recipients_for_segment(..)`
+    /// — the same broken lookup D6 fixed for spatial. The capture
+    /// at schedule time + `recipients_for_world` route closes the
+    /// segment-family server-origin gap (post-Phase-7 review D6-symmetric).
+    owning_world: WorldId,
 }
 
 /// Result of a non-mutating originator lookup over the handle index.
@@ -1296,6 +1309,11 @@ impl ServerSubsystem {
             .push(ScheduledMutation {
                 wire,
                 originator: None,
+                // D6-symmetric: capture `world_id` (just validated by
+                // the segment-to-world match above) so apply-failure
+                // cancel broadcast can route via `recipients_for_world`
+                // even if the segment tombstones before apply.
+                owning_world: world_id,
             });
         self.index_scheduled(handle, HandleFamily::Segment, apply_at_tick, None);
 
@@ -2865,6 +2883,11 @@ fn handle_client_mutation_impl(
     };
     let broadcast = wire.clone();
 
+    // D6-symmetric: `owning_world` was resolved at line ~2820 against
+    // the ownership check; we know it's `Some` because `owns_segment`
+    // was true. Capture it for apply-time cancel routing (mirrors the
+    // spatial-path D6 fix).
+    let owning_world = owning_world.expect("owns_segment was true above");
     server
         .pending_segment_mutations
         .entry(apply_at_tick)
@@ -2872,6 +2895,7 @@ fn handle_client_mutation_impl(
         .push(ScheduledMutation {
             wire,
             originator: Some(client),
+            owning_world,
         });
     server.index_scheduled(handle, HandleFamily::Segment, apply_at_tick, Some(client));
 
@@ -3833,6 +3857,7 @@ fn apply_pending_mutations_impl(
         let request_id = mutation.wire.request_id;
         let segment_id = mutation.wire.segment_id;
         let originator = mutation.originator;
+        let owning_world = mutation.owning_world;
         let result = apply_single_mutation(universe, spatial, &server.handle_index, mutation);
 
         match result {
@@ -3887,7 +3912,17 @@ fn apply_pending_mutations_impl(
                         });
                     }
                     None => {
-                        let recipients = recipients_for_segment(universe, server, segment_id);
+                        // D6-symmetric post-Phase-7 review: use the
+                        // captured `owning_world` (resolved at schedule
+                        // time, before any tombstoning) instead of
+                        // re-resolving via the now-tombstoned segment.
+                        // Pre-fix `recipients_for_segment` returned an
+                        // empty list (the segment-tombstoned lookup
+                        // yields `None`), so no client ever heard the
+                        // cancel broadcast for a server-origin mutation
+                        // whose target tombstoned mid-flight. Mirrors
+                        // the D6 fix on the spatial path (#a24ab806).
+                        let recipients = recipients_for_world(server, owning_world);
                         rejections.push(ServerOutput::BroadcastCancelled {
                             recipients,
                             cancelled: Cancelled {
@@ -4099,6 +4134,7 @@ fn apply_single_mutation(
     let ScheduledMutation {
         wire,
         originator: _,
+        owning_world: _,
     } = mutation;
     let SegmentMutationScheduled {
         request_id,
@@ -6182,6 +6218,17 @@ mod tests {
         // apply path emits `BroadcastCancelled(ApplyFailed)` for
         // every client instead of the (absent) originator
         // `RejectMutation` route.
+        //
+        // **D6-symmetric post-Phase-7 review:** pre-fix the apply-failure
+        // path called `recipients_for_segment(universe, server, segment_id)`
+        // — but the segment is tombstoned (that's why apply failed), so
+        // `Universe::world_for_segment(segment_id)` returns `None` and
+        // the recipient list is empty. No client ever heard the cancel
+        // for a server-origin segment mutation whose target tombstoned
+        // mid-flight. Post-fix `ScheduledMutation::owning_world`
+        // captures the world at schedule time and the apply-failure path
+        // routes via `recipients_for_world(server, owning_world)` —
+        // matching the spatial-family D6 fix.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         // Default floor = 1, so delay=1 schedules for apply_at_tick = 1
         // and a single force_tick drains it.
@@ -6205,21 +6252,41 @@ mod tests {
         }
 
         let outputs = subsystem.force_tick();
-        assert!(
-            outputs.iter().any(|o| matches!(
-                o,
+        let cancelled = outputs
+            .iter()
+            .find_map(|o| match o {
                 ServerOutput::BroadcastCancelled {
-                    cancelled: Cancelled {
-                        handle: h,
-                        reason: CancellationReason::ApplyFailed,
-                        ..
-                    },
-                    ..
-                } if *h == handle
-            )),
-            "expected BroadcastCancelled(ApplyFailed) for handle {:?}, got {:?}",
-            handle,
-            outputs
+                    recipients,
+                    cancelled:
+                        Cancelled {
+                            handle: h,
+                            reason: CancellationReason::ApplyFailed,
+                            ..
+                        },
+                } if *h == handle => Some((recipients.clone(), *h)),
+                _ => None,
+            })
+            .unwrap_or_else(|| {
+                panic!(
+                    "expected BroadcastCancelled(ApplyFailed) for handle {:?}, got {:?}",
+                    handle, outputs
+                )
+            });
+        // D6-symmetric: the BroadcastCancelled MUST reach the world's
+        // subscribers, NOT an empty list. `setup_with_segment` registered
+        // `ClientHandle(1)` assigned to WorldId(0); the segment was in
+        // WorldId(0) at schedule time, so `owning_world == WorldId(0)`
+        // was captured. Post-fix `recipients_for_world(WorldId(0))`
+        // returns `[ClientHandle(1)]`. Pre-fix the recipient list was
+        // empty (the now-tombstoned segment-to-world lookup yielded
+        // `None`), so the originator and every other client missed the
+        // terminal cancel — silent lockstep desync.
+        assert!(
+            cancelled.0.contains(&ClientHandle(1)),
+            "post-D6-symmetric: BroadcastCancelled(ApplyFailed) for a tombstoned segment MUST \
+             route to the world's subscribers — pre-fix the recipient list was empty, leaving \
+             every client with a phantom scheduled entry. Got recipients: {:?}",
+            cancelled.0
         );
     }
 
