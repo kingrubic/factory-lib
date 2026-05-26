@@ -143,13 +143,20 @@ mod imp {
 
 use crate::Ticks;
 
-/// Sets the ambient tick for subsequent immediate station wakes. The
-/// sole production caller is `factory_spatial::SpatialSim::pre_core_structural`
-/// (`crates/factory-spatial/src/sim.rs`, the composition
-/// orchestrator's first hook — `Universe::run` was deleted in
-/// factory-spatial Step 5d). The parity-test harness also sets it
-/// explicitly at scenario boundaries (`crates/factory-spatial/tests/parity/`)
-/// for scenario isolation; those are not within-tick advances.
+/// Sets the ambient tick for subsequent immediate station wakes.
+///
+/// **Caller contract (post-Phase-7 review D5):** the sole production
+/// caller is `factory_spatial::composition::CompositionDriver::run`
+/// (the multi-addon orchestrator), which calls this once per
+/// orchestrator tick immediately after entering the `world_tick`
+/// span — BEFORE any addon hook. Pre-D5 the call lived inside
+/// `SpatialSim::pre_core_structural` (now `Addon::reconcile`); the
+/// hoist eliminates the ambient-state ownership ambiguity that a
+/// second addon would have introduced (a second addon calling this
+/// mid-tick would corrupt the byte-identity bucket the parity oracle
+/// asserts). The parity-test harness also sets it explicitly at
+/// scenario boundaries (`crates/factory-spatial/tests/parity/`) for
+/// scenario isolation; those are not within-tick advances.
 ///
 /// **Setting this once per production tick** + the per-tick bucket
 /// being **sorted before hashing** is what makes
@@ -160,8 +167,10 @@ use crate::Ticks;
 /// and [`crate::world::mutation::CommitResult::port_observables`]
 /// commit-time wake channel — the post-7c replacements for the pre-7c
 /// `pending_station_wakes` / `stations_woken` channels).
-/// **Do not call this mid-tick from an addon** — doing so would change
-/// the bucket and break the byte-identity argument.
+///
+/// **Do not call this from a `factory_spatial::composition::Addon`
+/// hook.** The orchestrator owns the call. Calling it mid-tick from an
+/// addon corrupts the bucket and breaks the byte-identity argument.
 #[inline]
 pub fn set_current_tick(tick: Ticks) {
     #[cfg(feature = "wake-trace")]

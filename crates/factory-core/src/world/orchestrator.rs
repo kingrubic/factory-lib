@@ -455,6 +455,21 @@ pub struct Universe {
     /// the drain per-commit. Generic substrate seam vocab only — no
     /// spatial type, no moving state — STAYS `factory-core`.
     structural_log: Vec<StructuralEvent>,
+    /// Channel-ownership debug counter for `structural_log` drains
+    /// (post-Phase-7 review D3). Counts per-tick orchestrator-side
+    /// drains via [`Self::drain_structural_log`]; per-commit drains
+    /// via [`Self::drain_structural_log_per_commit`] bypass it.
+    /// Reset by [`Self::reset_per_tick_drain_counters`] at tick start.
+    /// `AtomicU8` for interior mutability + `Sync` (the rest of
+    /// `Universe` is `Send + Sync`); `reset_per_tick_drain_counters`
+    /// stays `&self` so the orchestrator doesn't need exclusive access
+    /// just for the reset. `#[cfg(debug_assertions)]` — zero release
+    /// cost. `Relaxed` ordering: the counter is single-threaded in
+    /// practice (the orchestrator's per-tick driver loop), the
+    /// debug-assert is approximate, and no other code reads-and-acts
+    /// on the value.
+    #[cfg(debug_assertions)]
+    structural_log_drain_count: std::sync::atomic::AtomicU8,
 }
 
 impl Universe {
@@ -498,6 +513,8 @@ impl Universe {
             research_blocked_bitmap: PackedBitmap::new(256),
             pool,
             structural_log: Vec::new(),
+            #[cfg(debug_assertions)]
+            structural_log_drain_count: std::sync::atomic::AtomicU8::new(0),
         }
     }
 
@@ -1484,8 +1501,62 @@ impl Universe {
     /// and this drain STAY core, substrate vocab only — Phase 7d
     /// retired the dual-vocab `(StructuralEvent, DroneNetworkId)`
     /// tuple). Substrate vocab only (`StructuralEvent`).
+    ///
+    /// **Channel-ownership contract (post-Phase-7 review D3):** at
+    /// most one orchestrator-side caller (composition addon) may drain
+    /// this log per orchestrator tick. Per-commit drains inside
+    /// `SpatialSim::commit_segment_batch_paired` do not count toward
+    /// this limit (they target the tail of an individual commit, not
+    /// the orchestrator's tick boundary). The drain counter is
+    /// debug-asserted: a second tick-time caller fires `debug_assert!`
+    /// pointing at the channel-ownership contract. Reset per tick by
+    /// [`Self::reset_per_tick_drain_counters`], which the orchestrator
+    /// calls immediately after `wake_trace::set_current_tick`.
     pub fn drain_structural_log(&mut self) -> Vec<StructuralEvent> {
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::Ordering;
+            let prev = self
+                .structural_log_drain_count
+                .fetch_add(1, Ordering::Relaxed);
+            // `prev == 0` for the per-tick orchestrator-side caller.
+            // Per-commit drains inside `commit_segment_batch_paired`
+            // bypass the counter via `drain_structural_log_per_commit`.
+            debug_assert!(
+                prev == 0,
+                "Universe::structural_log drained {} times this orchestrator tick — \
+                 channel-ownership contract violated. At most one composition addon may \
+                 drain `structural_log` per tick (see CompositionDriver / Addon docs in \
+                 factory-spatial).",
+                prev + 1
+            );
+        }
         std::mem::take(&mut self.structural_log)
+    }
+
+    /// Per-commit drain variant that bypasses the channel-ownership
+    /// debug counter. Used by per-commit consumers (e.g.
+    /// `SpatialSim::commit_segment_batch_paired`'s tail drain) that
+    /// run inside the commit pipeline, not at the orchestrator's tick
+    /// boundary. Multiple per-commit drains per tick are expected and
+    /// correct — the contract is about tick-time orchestrator-driven
+    /// drains, not commit-driven drains.
+    pub fn drain_structural_log_per_commit(&mut self) -> Vec<StructuralEvent> {
+        std::mem::take(&mut self.structural_log)
+    }
+
+    /// Reset per-tick drain counters that back the channel-ownership
+    /// debug-asserts (post-Phase-7 review D3). Called by
+    /// `CompositionDriver::run` at tick start. No-op outside debug
+    /// builds. The counter is interior-mutable (`Cell`) so this is
+    /// `&self`, callable inside the orchestrator without an extra
+    /// `&mut Universe` requirement.
+    pub fn reset_per_tick_drain_counters(&self) {
+        #[cfg(debug_assertions)]
+        {
+            use std::sync::atomic::Ordering;
+            self.structural_log_drain_count.store(0, Ordering::Relaxed);
+        }
     }
 
     /// `true` when the generic structural-event log is empty.
@@ -2874,6 +2945,8 @@ impl Universe {
             // every tick at tick-start); the snapshot-capture invariant
             // guarantees it was empty at capture time — restore empty.
             structural_log: Vec::new(),
+            #[cfg(debug_assertions)]
+            structural_log_drain_count: std::sync::atomic::AtomicU8::new(0),
         }
     }
 }

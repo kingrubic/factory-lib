@@ -65,6 +65,24 @@ use factory_spatial_types::FlightDisposition;
 /// `(network_id, flight_id)` + `DroneEventKind` filter (one flight ⇒
 /// one request id; `RequestId` is monotonic per segment and never
 /// reused in a session).
+///
+/// **Correlation namespace contract (post-Phase-7 review D4):**
+/// `CoreCorrelationId` is a drone-`RequestId` namespace in production.
+/// `factory_spatial::SpatialSim`'s `apply_core_effect`'s
+/// `PortDeposit` arm calls
+/// `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
+/// treating every `PortDeposit` as a drone-flight delivery. A future
+/// second composition addon (`factory_spatial::composition::Addon`)
+/// that enqueues [`CoreEffect::PortDeposit`] with a colliding
+/// `correlation` value will silently clear a drone `pending_request`
+/// and wake the wrong station. A second consumer MUST either (a) use
+/// a disjoint `RequestId.segment_index` partition, (b) carry its own
+/// per-consumer pending-requests map, or (c) co-design with the drone
+/// subsystem to move `pending_requests.remove` out of
+/// `apply_core_effect` into a drone-specific post-drain pass.
+///
+/// See `docs/claude/closed-core-boundary.md` §5.2 for the full
+/// extensibility analysis.
 pub type CoreCorrelationId = RequestId;
 
 /// The belt-coupled port endpoint identity: a cross-segment reference

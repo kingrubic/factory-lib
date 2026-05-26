@@ -2268,7 +2268,13 @@ impl SpatialSim {
         //    mutation application (the trailing `advance_tick` addon
         //    hook ran at the end of the previous tick; no
         //    between-tick code mutates `current_tick`).
-        for event in core.drain_structural_log() {
+        // D3 post-Phase-7 review: use the per-commit drain variant so
+        // this drain doesn't trip the channel-ownership counter that
+        // gates orchestrator-tick-time drains. Per-commit drains
+        // happen inside the commit pipeline, not at the orchestrator
+        // tick boundary; the contract is about cross-addon ownership
+        // of the *tick-time* drain.
+        for event in core.drain_structural_log_per_commit() {
             self.consume_structural(core, event);
         }
         result
@@ -2760,7 +2766,7 @@ impl SpatialSim {
 /// `cb6a3ba`/5d interleave. Byte-identical (the `1a2b5f4` parity
 /// goldens HOLD, asserted not re-recorded).
 impl crate::composition::Addon for SpatialSim {
-    fn pre_core_structural(&mut self, core: &mut Universe) {
+    fn reconcile(&mut self, core: &mut Universe) {
         // factory-spatial Step 5c-ii §7.4 (AskUserQuestion #3): keep
         // `segment_spatial` in lockstep with `core`'s live segment set
         // before any per-segment access below. O(1) in the common
@@ -2795,16 +2801,16 @@ impl crate::composition::Addon for SpatialSim {
             );
         }
 
-        // Stamp the ambient tick for the write-only wake-trace recorder
-        // (no-op without `wake-trace`). Every wake fired during this tick —
-        // immediate station wakes included (they take no tick argument) — is
-        // attributed to the tick being processed. factory-spatial Step
-        // 6a-i: kept in-hook, AFTER `reconcile_segment_spatial` (zero
-        // statement reorder vs. the ex-`tick`); orchestrator-ambient
-        // ownership is documented Step-6 future work for a true
-        // multi-addon production case.
-        factory_core::utils::wake_trace::set_current_tick(core.current_tick());
-
+        // D5 post-Phase-7 review: `wake_trace::set_current_tick` is
+        // now owned by `CompositionDriver::run` (called right after
+        // the span enter, before any addon hook). Pre-fix the call
+        // lived inside this hook AFTER `reconcile_segment_spatial`; a
+        // second hypothetical addon calling `set_current_tick` mid-
+        // tick would corrupt the parity-oracle byte-identity bucket.
+        // Hoisting eliminates the ambient-state ownership ambiguity.
+        // Byte-identity: single-addon order is unchanged — the call
+        // still runs before any segment touch.
+        //
         // Phase 7d (#107): `structural_log` is drained per-commit by
         // `SpatialSim::commit_segment_batch_paired` (immediately after
         // the add-mirror, so the spatial-side `station_index` is
@@ -2823,7 +2829,7 @@ impl crate::composition::Addon for SpatialSim {
         );
     }
 
-    fn decide(&mut self, core: &mut Universe) {
+    fn plan(&mut self, core: &Universe) {
         // ---- Phase 1: collect → snapshot --------------------------------
         // Drain segment outgoing drone queues into a snapshot, ahead of
         // the closed tick's power phase. `collect` touches only segment
@@ -2896,7 +2902,7 @@ impl crate::composition::Addon for SpatialSim {
         self.last_outputs = outputs;
     }
 
-    fn core_effect_phase(&mut self, core: &mut Universe) {
+    fn apply_due_effects(&mut self, core: &Universe) {
         // factory-spatial Step 6a-i: re-read `core.current_tick()`.
         // Provably == the value `decide` computed: the only seam the
         // orchestrator runs between `decide` and here is
@@ -3058,7 +3064,7 @@ impl crate::composition::Addon for SpatialSim {
         }
     }
 
-    fn post_core(&mut self, core: &mut Universe) {
+    fn observe(&mut self, core: &Universe) {
         // -- drone post-gen: generate outgoing drone messages for the
         // next tick's drone phase. Verbatim from the former
         // `run_closed_tick` post-gen loop — same `all_segments_with_ids()`

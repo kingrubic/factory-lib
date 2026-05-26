@@ -317,6 +317,18 @@ lands:
    consumer may *push* freely, but must not *drain* — a second drain
    yields empty. The new consumer either picks a different channel,
    shares the existing drainer, or co-designs a fan-out.
+   **Post-Phase-7 review D3 partial enforcement:**
+   `Universe::drain_structural_log` is now **runtime debug-asserted**
+   (a per-tick `AtomicU8` drain counter reset by `CompositionDriver::run`
+   via `Universe::reset_per_tick_drain_counters`; a second tick-time
+   call fires `debug_assert!`). Per-commit drains inside
+   `SpatialSim::commit_segment_batch_paired` bypass via the new
+   `Universe::drain_structural_log_per_commit` variant. The
+   per-segment channels (`drain_effects_at` / `drain_scheduler_events_at`
+   / `take_port_observables`) are NOT yet runtime-guarded — they sit
+   on `Segment` (per-Mutex) and a second-drainer regression would
+   silently get an empty `Vec` (`mem::take` semantics). Doc-only
+   until a concrete second consumer lands.
 2. **Correlation-namespace collision.** `CoreCorrelationId =
    RequestId` ([`effect.rs:68`](../../crates/factory-core/src/drone/effect.rs))
    is a drone-`RequestId` namespace, and `apply_core_effect`'s
@@ -329,6 +341,22 @@ lands:
    is unambiguous. This is not a #110-style queue-ordering issue and
    wasn't in #110's scope; it's tracked here as a forward-looking
    note so the next consumer doesn't trip on it silently.
+   **Post-Phase-7 review D4 documentation:** the type alias
+   `CoreCorrelationId` carries an explicit doc-comment warning that
+   names this contract and points back to this section. Doc-only —
+   the architectural fix (move `pending_requests.remove` out of
+   `apply_core_effect` into a drone-specific post-drain pass) is
+   deferred until a concrete second consumer needs the namespace
+   separation.
+3. **Ambient wake-trace ownership.** `wake_trace::current_tick` is
+   per-thread ambient state that the parity oracle hashes per-tick.
+   It MUST be set exactly once per orchestrator tick.
+   **Post-Phase-7 review D5:** `CompositionDriver::run` owns the
+   `wake_trace::set_current_tick` call (right after the per-tick
+   span enter, before any addon hook). Pre-D5 the call lived inside
+   `SpatialSim::pre_core_structural`. The function stays `pub`
+   (cross-crate) but carries a strong doc-comment warning that addon
+   hooks must NOT call it — the orchestrator alone owns it.
 
 ## 6. Data-layout constraints
 

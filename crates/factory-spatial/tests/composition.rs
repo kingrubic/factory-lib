@@ -107,16 +107,16 @@ impl ProbeAddon {
 }
 
 impl Addon for ProbeAddon {
-    fn pre_core_structural(&mut self, core: &mut Universe) {
+    fn reconcile(&mut self, core: &mut Universe) {
         self.record(Phase::PreCoreStructural, core);
     }
-    fn decide(&mut self, core: &mut Universe) {
+    fn plan(&mut self, core: &Universe) {
         self.record(Phase::Decide, core);
     }
-    fn core_effect_phase(&mut self, core: &mut Universe) {
+    fn apply_due_effects(&mut self, core: &Universe) {
         self.record(Phase::CoreEffect, core);
     }
-    fn post_core(&mut self, core: &mut Universe) {
+    fn observe(&mut self, core: &Universe) {
         self.record(Phase::PostCore, core);
     }
 }
@@ -383,8 +383,8 @@ struct EnqueuingAddon {
 }
 
 impl Addon for EnqueuingAddon {
-    fn pre_core_structural(&mut self, _core: &mut Universe) {}
-    fn decide(&mut self, core: &mut Universe) {
+    fn reconcile(&mut self, _core: &mut Universe) {}
+    fn plan(&mut self, core: &Universe) {
         let seg_arc = core.segment_arc(self.segment).expect("segment exists");
         let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let port = seg.port_state_mut();
@@ -409,8 +409,8 @@ impl Addon for EnqueuingAddon {
             },
         );
     }
-    fn core_effect_phase(&mut self, _core: &mut Universe) {}
-    fn post_core(&mut self, _core: &mut Universe) {}
+    fn apply_due_effects(&mut self, _core: &Universe) {}
+    fn observe(&mut self, _core: &Universe) {}
 }
 
 fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec<u32> {
@@ -494,5 +494,65 @@ fn composition_push_order_matches_addon_slice_order() {
         drain_markers_at(&universe, segment_id, target_tick_ba),
         vec![2, 1],
         "[B, A] slice ⇒ B pushes first ⇒ drain order [B, A]",
+    );
+}
+
+// =============================================================================
+// D3 post-Phase-7 review — channel-ownership runtime enforcement.
+// =============================================================================
+//
+// The per-tick `Universe::drain_structural_log` channel is owned by
+// exactly one composition addon per orchestrator tick. Pre-fix the
+// contract was documented but doc-only; a hypothetical second addon
+// draining the same channel silently got an empty `Vec` and behaved
+// incorrectly. Post-fix the second drain trips `debug_assert!` (off
+// in release; on under the per-commit sanity-check gate).
+
+/// A test-only addon that drains `structural_log` from its `reconcile`
+/// hook — meant to collide with the production `SpatialSim`, which
+/// drains structural events per-commit (via the bypass variant) but
+/// would conflict with any other tick-time addon also draining.
+struct StructuralDrainingAddon {
+    drained_count: usize,
+}
+
+impl Addon for StructuralDrainingAddon {
+    fn reconcile(&mut self, core: &mut Universe) {
+        self.drained_count += core.drain_structural_log().len();
+    }
+    fn plan(&mut self, _core: &Universe) {}
+    fn apply_due_effects(&mut self, _core: &Universe) {}
+    fn observe(&mut self, _core: &Universe) {}
+}
+
+#[test]
+fn solitary_structural_drain_is_allowed() {
+    // Single tick-time draining addon: never trips the contract.
+    let mut universe = Universe::new_sequential();
+    universe.add_world(WorldCoords::default());
+    let mut addon = StructuralDrainingAddon { drained_count: 0 };
+    CompositionDriver::run(&mut universe, &mut [&mut addon as &mut dyn Addon]);
+    CompositionDriver::run(&mut universe, &mut [&mut addon as &mut dyn Addon]);
+    assert_eq!(
+        addon.drained_count, 0,
+        "no structural events were produced (no structural mutations)"
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "channel-ownership contract violated")]
+fn two_addons_both_draining_structural_log_trips_assert() {
+    // Two tick-time draining addons: the second drain in the same
+    // orchestrator tick MUST trip the channel-ownership debug-assert.
+    // This is the runtime enforcement of the D3 contract documented
+    // on `Addon` / `CompositionDriver`.
+    let mut universe = Universe::new_sequential();
+    universe.add_world(WorldCoords::default());
+    let mut a = StructuralDrainingAddon { drained_count: 0 };
+    let mut b = StructuralDrainingAddon { drained_count: 0 };
+    CompositionDriver::run(
+        &mut universe,
+        &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
     );
 }
