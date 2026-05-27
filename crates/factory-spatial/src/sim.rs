@@ -14,7 +14,7 @@
 //! `SpatialSim`'s, `self.<core>` becomes `core.<…>()`) and module
 //! paths. No logic, ordering, or arithmetic change.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::{Arc, Mutex};
 
 use factory_core::drone::effect::StructuralEvent;
@@ -33,8 +33,8 @@ use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
-    TransportCostConfigId, TransportMode, WorldId,
+    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+    Ticks, TransportCostConfigId, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -149,7 +149,14 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
 /// * `OwnerKilledReturning` (was `[Return]`) ⇒ substrate `[]` +
 ///   spatial `[Return]` (return-tick has no substrate side post-#105).
 /// * `Converted { .. }` (was `[Pickup, Delivery, Return]`) ⇒ substrate
-///   `[Withdraw, Deposit]` + spatial `[Return]`.
+///   `[Withdraw, Deposit]` + spatial `[Return]`. **`EnergyWithdraw` is
+///   intentionally OMITTED** (#118 contract): a Converted flight still
+///   physically flies a round-trip on the re-routed return, so the
+///   energy is genuinely consumed at `dispatch_tick`. The
+///   `PortEnergyWithdraw` stays queued and the reservation taken at
+///   commit fires normally. Adding `EnergyWithdraw` to this mask would
+///   silently double-refund (release the reservation AND skip the
+///   consume), corrupting energy conservation.
 /// * `AgedOut` (was `[]`) ⇒ both empty.
 struct CancelMasks {
     substrate: &'static [EffectKind],
@@ -326,8 +333,9 @@ pub struct SpatialSim {
     is_client_mirror: bool,
     /// **Non-projected transient scratch** (factory-spatial Step 6a-i).
     /// This driver tick's drone [`NetworkOutputs`], assigned (overwrite)
-    /// in [`Addon::decide`](crate::composition::Addon::decide) exactly
-    /// where the ex-`tick` local `outputs` was built, and drained by
+    /// in [`Addon::plan`](crate::composition::Addon::plan) (the post-D5
+    /// rename of the ex-`decide` hook) exactly where the ex-`tick`
+    /// local `outputs` was built, and drained by
     /// [`Self::take_outputs`] — the public output-recovery path when
     /// `SpatialSim` is composed under
     /// [`CompositionDriver`](crate::composition::CompositionDriver)
@@ -600,9 +608,12 @@ impl SpatialSim {
 
 impl SpatialSim {
     /// Apply the substrate-level energy reservation for a flight on its
-    /// supplier segment (#118). The caller holds the supplier segment's
-    /// `Mutex<Segment>` guard. Returns `false` iff `available_energy <
-    /// flight.energy_cost` (consumer dead OR scheduler/substrate desync).
+    /// owner segment (#118). The energy debit lands on `flight.src.segment`
+    /// in both directions: under `Push` the owner IS the supplier, under
+    /// `Pull` the owner is the demander (which dispatches and pays for the
+    /// round-trip). The caller holds the owner segment's `Mutex<Segment>`
+    /// guard. Returns `false` iff `available_energy < flight.energy_cost`
+    /// (consumer dead OR scheduler/substrate desync).
     ///
     /// Production scheduler pre-checks `available_energy >= energy_cost`
     /// in the transport-mode arm at `network.rs::*::schedule_*_trips`,
@@ -612,22 +623,24 @@ impl SpatialSim {
     /// scheduler-side filter.
     ///
     /// Shared by both flight-commit ingress paths:
-    /// - server batched [`Self::enqueue_outputs`] (per-supplier-segment
-    ///   loop, called for every committed flight before the existing
-    ///   substrate effect enqueue);
+    /// - server batched [`Self::enqueue_outputs`] (per-owner-segment
+    ///   loop, called for every committed flight before the substrate
+    ///   effect enqueue);
     /// - legacy per-flight [`Self::enqueue_flight_events`] (client
-    ///   wire-ingest and tests; called inside the supplier-segment branch
-    ///   of the per-segment loop).
+    ///   wire-ingest and tests; called at the top of the function before
+    ///   the per-segment substrate enqueue loop).
+    #[must_use = "silently dropping the bool re-introduces the pre-#118 overcommit \
+                  window: a failed reservation must abort the flight commit"]
     fn reserve_flight_energy(seg: &mut Segment, flight: &FlightInfo) -> bool {
         let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
-        let supplier_node = CorePort {
+        let owner_node = CorePort {
             segment: flight.src.segment,
             port: PortId {
                 station: flight.src.local,
                 slot: StationSlotId(0),
             },
         };
-        port_state.apply_port_energy_reserve(supplier_node, flight.energy_cost, power_buffers)
+        port_state.apply_port_energy_reserve(owner_node, flight.energy_cost, power_buffers)
     }
 
     /// Populates per-segment apply queues with the per-flight events
@@ -700,6 +713,32 @@ impl SpatialSim {
             return;
         }
 
+        // #118: take the substrate-level energy reservation BEFORE
+        // building any other state. A failed reservation aborts the
+        // flight commit wholesale — no substrate effects, no spatial
+        // scheduler events, no `active_flights` upsert. Production
+        // scheduler pre-check (`network.rs::*::schedule_*_trips` arm)
+        // guarantees `slot_reserve_energy` returns true; the `false`
+        // branch is the loud-fail tripwire for cache/substrate desync,
+        // the deferred-ABA hazard (#119), or a vanished owner segment.
+        // Without this skip, release builds would silently re-introduce
+        // the pre-#118 leak (cargo enqueued without energy bookkeeping).
+        if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            if !Self::reserve_flight_energy(&mut seg, flight) {
+                debug_assert!(
+                    false,
+                    "scheduler pre-check should have ensured available_energy >= energy_cost \
+                     (flight {:?}, src consumer {:?}, qty {})",
+                    flight.request_id, flight.src.local, flight.energy_cost
+                );
+                return;
+            }
+        } else {
+            // Owner segment vanished mid-tick — drop the flight.
+            return;
+        }
+
         // Direction selects which endpoint is supplier vs demander.
         // Pickup tick is always `dispatch_tick` (supply commitment).
         // Delivery tick is direction-dependent — see method docs.
@@ -747,22 +786,6 @@ impl SpatialSim {
         for (seg_id, events) in substrate_per_segment {
             if let Some(seg_arc) = core.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                // #118: take the substrate-level energy reservation on
-                // the supplier segment BEFORE the effect enqueue. The
-                // reserve mirrors the item-side `apply_port_reserve`
-                // pattern — applied in-place, guards the future
-                // `PortEnergyWithdraw` apply from over-debiting a buffer
-                // that has been concurrently committed against by other
-                // flights.
-                if seg_id == flight.src.segment {
-                    let reserved = Self::reserve_flight_energy(&mut seg, flight);
-                    debug_assert!(
-                        reserved,
-                        "scheduler pre-check should have ensured available_energy >= energy_cost \
-                         (flight {:?}, src consumer {:?}, qty {})",
-                        flight.request_id, flight.src.local, flight.energy_cost
-                    );
-                }
                 let port_state = seg.port_state_mut();
                 for (tick, kind) in events {
                     port_state.enqueue_effect(
@@ -1142,13 +1165,21 @@ impl SpatialSim {
                 //
                 // Known limitation (#119): the lookup
                 // `power_consumer_id(node.port.station)` resolves to
-                // the slot's CURRENT occupant. If the supplier was
-                // removed and the slot reused, this release decrements
-                // the NEW consumer's `reserved_energy` (corrupting it).
-                // The OLD consumer's reservation was zeroed at
-                // `remove_consumer` tombstone, so the OLD-side leak is
-                // benign; the NEW-side corruption is the deferred ABA
-                // hazard tracked in #119.
+                // the slot's CURRENT occupant. If the OLD owner was
+                // removed and the slot reused, this release
+                // saturating-subtracts from the NEW consumer's
+                // `reserved_energy`. The OLD consumer's row was zeroed
+                // at `remove_consumer` tombstone, so the OLD-side leak
+                // is benign. The NEW-side effect is **conditional**:
+                // saturating-no-op if the NEW consumer has no
+                // outstanding reservation; otherwise a `qty`-sized
+                // wrong-row subtraction that corrupts the NEW
+                // consumer's reservation accounting. Apply-side ABA
+                // (`consume_amount` against a stale-then-reused slot)
+                // is **unconditional** — it always saturating-debits
+                // `qty` from the NEW consumer's `energy_buffers`. Both
+                // closed by the symmetric generation-stamping fix
+                // tracked in #119.
                 let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
                 let swept = port_state.sweep_effects(op.correlation, masks.substrate);
                 for ee in swept {
@@ -1712,19 +1743,11 @@ impl SpatialSim {
         // runs sequentially in `SpatialSim::plan` (a single addon
         // hook); no concurrent contention with other tick-time
         // work on the same segments.
-        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>> =
-            BTreeMap::new();
-        let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
-            BTreeMap::new();
-        // #118: bucket per-flight energy reservations by supplier segment
+        // #118 (Pass 1) — bucket energy reservations by supplier segment
         // (= `flight.src.segment`, since the energy debit is always on
-        // the dispatcher / src). The bucket preserves flight insertion
-        // order so per-segment reserve order matches the corresponding
-        // `EffectKind::EnergyWithdraw` enqueue order — same flight order
-        // for both columns means `reserved_energy[supplier]` and the
-        // queued `PortEnergyWithdraw`s agree on which flight reserved
-        // which qty (relevant only for sanity-check invariants; the
-        // cancel-time release iterates swept effects independently).
+        // the dispatcher / src), then lock each supplier segment ONCE
+        // and take all of its reservations in flight order. Tracks
+        // rejected `request_id`s so Pass 2 can skip them.
         let mut energy_reservations_per_segment: BTreeMap<SegmentId, Vec<&FlightInfo>> =
             BTreeMap::new();
         for flight in &outputs.flights {
@@ -1732,6 +1755,45 @@ impl SpatialSim {
                 .entry(flight.src.segment)
                 .or_default()
                 .push(flight);
+        }
+        let mut rejected_flights: HashSet<RequestId> = HashSet::new();
+        for (seg_id, flights) in &energy_reservations_per_segment {
+            if let Some(seg_arc) = core.segment_arc(*seg_id) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                for flight in flights {
+                    if !Self::reserve_flight_energy(&mut seg, flight) {
+                        debug_assert!(
+                            false,
+                            "scheduler pre-check should have ensured available_energy >= \
+                             energy_cost (flight {:?}, src consumer {:?}, qty {})",
+                            flight.request_id, flight.src.local, flight.energy_cost
+                        );
+                        rejected_flights.insert(flight.request_id);
+                    }
+                }
+            } else {
+                // Owner segment vanished mid-tick — reject every flight
+                // bucketed under it. The substrate / spatial / registry
+                // passes below skip these by `request_id`.
+                for flight in flights {
+                    rejected_flights.insert(flight.request_id);
+                }
+            }
+        }
+
+        // #118 (Pass 2) — collect substrate + spatial events + render
+        // registry upserts only for flights whose reservation succeeded.
+        // A rejected flight is dropped wholesale (no substrate effects,
+        // no spatial scheduler events, no `active_flights` upsert) so
+        // release builds match the documented #118 contract.
+        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>> =
+            BTreeMap::new();
+        let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
+            BTreeMap::new();
+        for flight in &outputs.flights {
+            if rejected_flights.contains(&flight.request_id) {
+                continue;
+            }
             self.collect_flight_events(
                 flight,
                 &mut substrate_per_segment,
@@ -1740,28 +1802,9 @@ impl SpatialSim {
         }
 
         // Substrate effects — one segment lock per unique segment.
-        // #118: take energy reservations FIRST inside the segment lock,
-        // BEFORE the existing effect-enqueue loop. This preserves P2's
-        // "one lock per touched segment per tick" property: each supplier
-        // segment is locked once, its reservations and effect enqueues
-        // both happen under that single lock. The two columns are
-        // disjoint (`port_power_parts_mut` provides the disjoint borrow);
-        // the tuple guard is dropped before the `port_state_mut()`
-        // re-borrow drives the existing enqueue loop.
         for (seg_id, events) in substrate_per_segment {
             if let Some(seg_arc) = core.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
-                if let Some(flights) = energy_reservations_per_segment.remove(&seg_id) {
-                    for flight in flights {
-                        let reserved = Self::reserve_flight_energy(&mut seg, flight);
-                        debug_assert!(
-                            reserved,
-                            "scheduler pre-check should have ensured available_energy >= \
-                             energy_cost (flight {:?}, src consumer {:?}, qty {})",
-                            flight.request_id, flight.src.local, flight.energy_cost
-                        );
-                    }
-                }
                 let port_state = seg.port_state_mut();
                 for (tick, effect) in events {
                     port_state.enqueue_effect(tick, effect);
@@ -3202,8 +3245,9 @@ impl crate::composition::Addon for SpatialSim {
 
     fn apply_due_effects(&mut self, core: &Universe) {
         // factory-spatial Step 6a-i: re-read `core.current_tick()`.
-        // Provably == the value `decide` computed: the only seam the
-        // orchestrator runs between `decide` and here is
+        // Provably == the value `plan` (the post-D5 rename of `decide`)
+        // computed: the only seam the orchestrator runs between `plan`
+        // and here is
         // `run_closed_tick_core_pre()`, which does NOT advance the
         // clock — only the single trailing `advance_tick()` does (the
         // codex-validated "current_tick constant until trailing

@@ -143,9 +143,9 @@ Watch for: a new pub seam in `factory-core` exists ONLY to support a `factory-sp
 
 Phase 6/7 raised the bar for inter-crate wire envelope changes. When you bump:
 
-- `PROTOCOL_VERSION` (now 30): bump for any `ServerTick` / `ServerInput` / `ServerOutput` / `ClientInput` / `ClientOutput` shape change, including new `HandleFamily` variants or `AppliedMappings` variants.
-- `SPATIAL_PROTOCOL_VERSION` (now 11): bump for any `SpatialTick`, `SpatialWorldBundle`, `DroneSegmentOutputs`, `SpatialSegmentOp`, `SpatialSegmentMutationRequest`/`Scheduled`/`Rejected`/`Applied` shape change, plus any rkyv-archived `factory-spatial` type that ships over the wire.
-- `SAVE_VERSION` (now 11): bump for any `WorldSnapshotBundle`, `UniverseSnapshot`, `UniverseContext`, `SpatialSnapshot`, `SpatialUniverseContext`, `SpatialWorldBundle`, or `SaveBlob` shape change.
+- `PROTOCOL_VERSION` (now 31): bump for any `ServerTick` / `ServerInput` / `ServerOutput` / `ClientInput` / `ClientOutput` shape change, including new `HandleFamily` variants or `AppliedMappings` variants. **Also bumps for any `CoreEffect` / `EnqueuedEffect` shape change** — `Segment.port_state.effect_apply_queue` rides the factory-protocol resync wire via `UniverseSnapshot.segments` / `WorldSnapshotBundle.segments` (this is what #118 bumped).
+- `SPATIAL_PROTOCOL_VERSION` (now 11): bump for any `SpatialTick`, `SpatialWorldBundle`, `DroneSegmentOutputs`, `SpatialSegmentOp`, `SpatialSegmentMutationRequest`/`Scheduled`/`Rejected`/`Applied` shape change, plus any rkyv-archived `factory-spatial` type that ships over the wire. The spatial wire does NOT carry `CoreEffect`, so substrate-effect changes do not bump this knob.
+- `SAVE_VERSION` (now 12): bump for any `WorldSnapshotBundle`, `UniverseSnapshot`, `UniverseContext`, `SpatialSnapshot`, `SpatialUniverseContext`, `SpatialWorldBundle`, or `SaveBlob` shape change. Also bumps for any rkyv-archived SoA column on a `Segment` field (e.g. `StationPowerBuffers.reserved_energy` added in #118).
 - Cycle break: `factory-spatial` does NOT depend on `factory-spatial-protocol` (the `mutation` module lives in `factory-spatial`, re-exported via `factory-spatial-protocol`). Verify with `cargo tree -p factory-spatial`.
 - New protocol fields should be additive (rkyv tolerates field appends with default values) where possible — if a removal is necessary, bump.
 

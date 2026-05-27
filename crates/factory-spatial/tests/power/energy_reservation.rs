@@ -14,8 +14,7 @@ use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_core::world::segment::Segment;
 use factory_spatial::SpatialSim;
 use factory_spatial_types::{
-    DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
-    WorldCoords,
+    DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition, WorldCoords,
 };
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
@@ -345,6 +344,204 @@ fn cancel_after_apply_no_op_on_reservation() {
     );
 }
 
-// Suppress unused warnings for type re-exports above.
-#[allow(dead_code)]
-fn _force_link(_d: DemandExpired) {}
+/// PULL-direction reservation must land on `flight.src.segment` (the
+/// owner/dispatcher under PULL, which IS the demander), not on the
+/// supplier. This test uses the fixture where the demander has no
+/// power consumer (`power_network_id: None`) — the reservation must
+/// then fail because `apply_port_energy_reserve` resolves
+/// `consumer_id` from `flight.src.local` (the demander) and finds it
+/// invalid. With the post-review fix, the failed reserve aborts the
+/// flight commit wholesale, so the SUPPLIER'S buffer/reservation
+/// columns stay untouched. Pre-fix (debug-asserts only), the
+/// supplier's `Withdraw` + the demander's `Deposit` would still have
+/// enqueued, demonstrating the leak.
+#[test]
+fn pull_flight_against_unpowered_owner_is_dropped() {
+    let (universe, mut spatial, supplier_seg, demander_seg, supplier_cid) =
+        setup_supplier_demander(1000);
+
+    // Demander has `power_network_id: None`, so its consumer slot
+    // gets allocated but stays at buffer_level=0 (no charging
+    // network attached). Verify the demander's reserve target is
+    // distinct from the supplier — the PULL reservation must target
+    // the DEMANDER, not the supplier.
+    let demander_cid = {
+        let seg_arc = universe.segment(demander_seg).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        seg.port_state()
+            .station_arrays()
+            .power_consumer_id(StationId::new(0))
+    };
+    // Verify the demander has buffer_level == 0 so reserve(250) fails.
+    let demander_buffer_pair_before = {
+        let seg_arc = universe.segment(demander_seg).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        let buffers = seg.power_buffers();
+        (
+            buffers.buffer_level(demander_cid),
+            buffers.available_energy(demander_cid),
+        )
+    };
+    assert_eq!(
+        demander_buffer_pair_before,
+        (0, 0),
+        "fixture must leave demander unpowered (buffer=0) for the reserve to fail"
+    );
+
+    let current = universe.current_tick();
+    let dispatch_tick = current + 2;
+    // Under PULL: src = owner = demander; dst = supplier. Energy
+    // debit attempted on demander (flight.src.segment + .local).
+    let flight = FlightInfo {
+        flight_id: FlightId(42),
+        request_id: RequestId::from_segment(demander_seg, 42),
+        network_id: DroneNetworkId(0),
+        src: StationRef::new(demander_seg, StationId::new(0)),
+        dst: StationRef::new(supplier_seg, StationId::new(0)),
+        direction: FlightDirection::Pull,
+        transport_mode: TransportMode::Local,
+        item_type: ITEM_A,
+        quantity: 1,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: GlobalPosition::at_origin(100, 0),
+        dst_pos: GlobalPosition::at_origin(0, 0),
+        energy_cost: 250,
+        dispatch_tick,
+        dst_arrival_tick: dispatch_tick + 2,
+        return_tick: dispatch_tick + 4,
+    };
+    // `enqueue_flight_events` should bail at the reserve step
+    // (debug_assert! trips under sanity-check; here we run without
+    // sanity-check to verify the release-build behavior — but
+    // sanity-check is the default in the gate, so we accept the
+    // debug_assert trip). Either way, the supplier's buffer must NOT
+    // see any effects from this rejected flight.
+    //
+    // Note: we catch the assertion by wrapping in `catch_unwind` so
+    // sanity-check builds don't fail the test on the expected assert.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        spatial.enqueue_flight_events(&universe, &flight);
+    }));
+    // Under sanity-check the debug_assert fires → catch_unwind = Err.
+    // Under release the function returns silently → catch_unwind = Ok.
+    // Either path is acceptable; the assert below proves the supplier
+    // wasn't touched.
+    let _ = result;
+
+    // The SUPPLIER's buffer must be untouched — no Withdraw was
+    // enqueued, no reservation taken on the supplier.
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, supplier_cid),
+        (1000, 1000),
+        "rejected PULL flight must not touch supplier's energy state"
+    );
+}
+
+/// Server-batched ingress: `enqueue_outputs` should reserve energy
+/// for every committed flight inside the supplier-segment lock, then
+/// enqueue substrate effects. Verifies the two-pass design in the
+/// batched path (#118 review fix 1a corroborated path).
+#[test]
+fn enqueue_outputs_reserves_in_batched_path() {
+    use factory_spatial::drone_coord::NetworkOutputs;
+
+    let (mut universe, mut spatial, supplier_seg, demander_seg, cid) =
+        setup_supplier_demander(2000);
+
+    let current = universe.current_tick();
+    let dispatch_tick = current + 3;
+    let flights: Vec<FlightInfo> = (0..3)
+        .map(|i| synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 300, i as u16 + 1))
+        .collect();
+
+    let outputs = NetworkOutputs {
+        pending_capacity: Vec::new(),
+        pending_demand_requests: Vec::new(),
+        pending_dispatch_failures: Vec::new(),
+        demand_expirations: Vec::new(),
+        flights: flights.clone(),
+    };
+
+    spatial.enqueue_outputs(&universe, &outputs);
+
+    // 3 flights × 300 = 900 reserved total.
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 1100),
+        "enqueue_outputs reserves energy for every flight in the batch"
+    );
+
+    // Tick past dispatch — all 3 PortEnergyWithdraws fire.
+    while universe.current_tick() < dispatch_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000 - 900, 1100),
+        "all batched flights consumed their reserved energy at apply"
+    );
+}
+
+/// Converted disposition: the cancel sweep mask intentionally OMITS
+/// `EnergyWithdraw` so the queued `PortEnergyWithdraw` remains live.
+/// At `dispatch_tick` the energy IS consumed despite the cancel —
+/// modeling that a Converted flight still physically flies the
+/// re-routed return trip. This test pins the `cancel_sweep_kinds`
+/// contract so a future "fix" to add `EnergyWithdraw` to the
+/// Converted mask is caught by the suite (would silently double-
+/// refund and corrupt energy conservation).
+#[test]
+fn converted_disposition_retains_energy_reservation() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, cid) =
+        setup_supplier_demander(1000);
+
+    let current = universe.current_tick();
+    let dispatch_tick = current + 5;
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 400, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (1000, 600)
+    );
+
+    // Queue a Converted cancel BEFORE dispatch_tick.
+    let cancel_apply_tick = current + 1;
+    let new_return_tick = dispatch_tick + 10;
+    spatial.queue_cancel(factory_core::drone::effect::CancelOp {
+        correlation: flight.request_id,
+        network_id: flight.network_id,
+        flight_id: flight.flight_id,
+        demander_segment: demander_seg,
+        disposition: FlightDisposition::Converted { new_return_tick },
+        apply_at_tick: cancel_apply_tick,
+        flight: Some(factory_core::drone::effect::CancelFlightRef {
+            src_segment: supplier_seg,
+            dst_segment: demander_seg,
+            src_station: StationId::new(0),
+            transport_mode: TransportMode::Local,
+        }),
+    });
+
+    // Tick to cancel-apply. Withdraw+Deposit get swept; EnergyWithdraw
+    // stays queued.
+    while universe.current_tick() < cancel_apply_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (1000, 600),
+        "Converted cancel must NOT release the energy reservation"
+    );
+
+    // Tick past dispatch — PortEnergyWithdraw fires and debits both
+    // columns.
+    while universe.current_tick() < dispatch_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (600, 600),
+        "Converted flight still consumes energy at dispatch_tick"
+    );
+}

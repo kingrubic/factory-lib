@@ -184,6 +184,9 @@ impl SegmentPortState {
     /// filter: a flight is created from exactly one `DemandRequest`,
     /// so its `correlation` (== `FlightInfo.request_id`) uniquely keys
     /// all of its queued effects (see [`CoreCorrelationId`]).
+    #[must_use = "silently dropping the swept entries re-introduces the pre-#118 \
+                  reservation leak: the cancel-lane caller must iterate and release \
+                  reserved_energy for each unfired PortEnergyWithdraw"]
     pub fn sweep_effects(
         &mut self,
         correlation: CoreCorrelationId,
@@ -238,6 +241,8 @@ impl SegmentPortState {
     /// the energy substrate lives in `power_buffers`, not
     /// `station_arrays`; the caller obtains the pair via
     /// `Segment::port_power_parts_mut()`.
+    #[must_use = "silently dropping the bool re-introduces the pre-#118 overcommit \
+                  window: a failed reservation must abort the flight commit"]
     pub fn apply_port_energy_reserve(
         &mut self,
         node: CorePort,

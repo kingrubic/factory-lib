@@ -228,6 +228,9 @@ impl StationPowerBuffers {
     /// In production the scheduler pre-check (`network.rs::determine_transport_mode`'s
     /// `avail_energy` arm) guarantees `true`; callers `debug_assert!` the return
     /// as a loud-fail tripwire for cache/substrate desync.
+    #[must_use = "silently dropping the bool re-introduces the pre-#118 overcommit \
+                  window: a failed reservation must abort the flight commit, not enqueue cargo \
+                  effects backed by a missing energy debit"]
     pub fn slot_reserve_energy(&mut self, id: PowerConsumerId, qty: CompactEnergy) -> bool {
         if !self.is_valid(id) {
             return false;

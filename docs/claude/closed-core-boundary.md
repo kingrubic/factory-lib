@@ -308,7 +308,8 @@ only the §2.1 effects.
 
 Cross-consumer **queue ordering** is a property of the orchestrator,
 not the queue. `CompositionDriver` runs Addons in a fixed slice order;
-each Addon's `decide` phase pushes its effects via standard
+each Addon's `plan` phase (the post-Phase-7 review D5 rename of
+`decide`) pushes its effects via standard
 `Vec::push` into the per-segment apply queue
 (`BTreeMap<Ticks, Vec<EnqueuedEffect>>`, `segment_state.rs:94-103`).
 The resulting inner-`Vec` interleaves consumers in deterministic
