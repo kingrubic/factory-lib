@@ -6522,6 +6522,89 @@ mod broadcast_filter_tests {
             cancelled
         );
     }
+
+    /// Post-#118 review regression (#120): D6-symmetric explicit-cancel
+    /// routing. If a Segment-family entry's target segment was
+    /// tombstoned between schedule and the explicit `cancel_scheduled`
+    /// call, the pre-fix path called
+    /// `recipients_for_segment(universe, self, entry.wire.segment_id)`
+    /// which resolved via `Universe::world_for_segment(...)` —
+    /// returning `None` for tombstoned segments and yielding an empty
+    /// recipient list. Clients holding the scheduled handle would
+    /// never see the terminal `Cancelled` broadcast.
+    ///
+    /// Post-fix: `entry.owning_world` (captured at schedule time per
+    /// the D6 apply-failure fix) routes the cancel via
+    /// `recipients_for_world(...)`, which is segment-tombstoning-
+    /// invariant. Mirrors the apply-failure path inside
+    /// `apply_pending_mutations_impl`.
+    #[test]
+    fn cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_a);
+        let seg_a_id = universe.add_segment(world_a, seg_a).unwrap();
+        let seg_b = SegmentBuilder::new()
+            .storage(100, cfg)
+            .build_for_world(&universe, world_b);
+        let _ = universe.add_segment(world_b, seg_b).unwrap();
+
+        // Schedule far enough out that we have ticks of slack to remove
+        // the segment before the cancel deadline.
+        let mut server = DedicatedServer::new(universe);
+        let client_a = ClientHandle(1);
+        let client_b = ClientHandle(2);
+        let _ = server.register_client_for_test(client_a, &[world_a]);
+        let _ = server.register_client_for_test(client_b, &[world_b]);
+
+        let (handle, _outs) = server
+            .schedule_server_mutation(
+                world_a,
+                seg_a_id,
+                vec![SegmentOp::AddStorage {
+                    spec: factory_core::world::StorageSpec::new(50, cfg),
+                }],
+                10,
+            )
+            .expect("schedule must succeed");
+
+        // Tombstone the segment between schedule and cancel — the
+        // paired removal path mirrors any real removal pipeline.
+        {
+            let (universe, spatial) = server.universe_and_spatial_both_mut();
+            spatial.remove_segment(universe, seg_a_id);
+        }
+
+        let outputs = server
+            .cancel_scheduled(handle)
+            .expect("cancel must succeed");
+        let recipients = outputs
+            .iter()
+            .find_map(|o| match o {
+                ServerOutput::BroadcastCancelled {
+                    recipients,
+                    cancelled,
+                } if cancelled.handle == handle => Some(recipients.clone()),
+                _ => None,
+            })
+            .expect("expected BroadcastCancelled for the handle");
+        assert!(
+            recipients.contains(&client_a),
+            "post-#120: world_a subscriber MUST receive the cancel even when the segment is \
+             tombstoned — pre-fix the recipient list was empty, leaving the originator with \
+             a phantom scheduled entry. Got {:?}",
+            recipients
+        );
+        assert!(
+            !recipients.contains(&client_b),
+            "world_b subscriber must NOT receive the world_a cancel, got {:?}",
+            recipients
+        );
+    }
 }
 
 // =============================================================================

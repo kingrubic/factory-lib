@@ -1754,7 +1754,18 @@ impl ServerSubsystem {
                 if queue.is_empty() {
                     self.pending_segment_mutations.remove(&tick);
                 }
-                recipients_for_segment(universe, self, entry.wire.segment_id)
+                // D6-symmetric (post-#118 review #120): route via
+                // captured `owning_world` instead of re-resolving via
+                // `recipients_for_segment(...)` which queries
+                // `Universe::world_for_segment(segment_id)` and returns
+                // an empty list when the segment has been tombstoned
+                // between scheduling and the explicit cancel — clients
+                // holding the scheduled handle would never see the
+                // terminal `Cancelled` broadcast. `owning_world` is
+                // captured at schedule time per the D6 apply-failure
+                // fix; the apply-failure path inside
+                // `apply_pending_mutations_impl` already mirrors this.
+                recipients_for_world(self, entry.owning_world)
             }
             HandleFamily::PowerTopology => {
                 let queue = self
@@ -1818,7 +1829,12 @@ impl ServerSubsystem {
                 if queue.is_empty() {
                     self.pending_spatial_segment_mutations.remove(&tick);
                 }
-                recipients_for_segment(universe, self, entry.wire.segment_id)
+                // D6-symmetric (post-#118 review #120) — see the
+                // Segment arm above for rationale. Same hazard, same
+                // fix: spatial-segment cancels for a tombstoned
+                // segment would otherwise route to an empty recipient
+                // list.
+                recipients_for_world(self, entry.owning_world)
             }
         };
         self.handle_index.remove(&handle);

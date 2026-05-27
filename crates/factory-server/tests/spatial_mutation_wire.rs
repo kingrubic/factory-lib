@@ -275,6 +275,88 @@ fn cancel_pre_apply_removes_pending_entry() {
     );
 }
 
+/// Post-#118 review regression (#120): D6-symmetric explicit-cancel
+/// routing for the spatial-segment family. If the target segment was
+/// tombstoned between schedule and the explicit cancel, the pre-fix
+/// path called `recipients_for_segment(universe, self, segment_id)`
+/// which resolved via `Universe::world_for_segment(...)` — returning
+/// `None` for tombstoned segments and yielding an empty recipient
+/// list. Clients holding the scheduled handle would never see the
+/// terminal `Cancelled` broadcast.
+///
+/// Post-fix: `entry.owning_world` (captured at schedule time per the
+/// original D6 spatial-side fix on `ScheduledSpatialMutation`) routes
+/// the cancel via `recipients_for_world(...)`, which is segment-
+/// tombstoning-invariant. Mirrors the apply-failure path tested by
+/// `apply_time_segment_missing_broadcasts_cancelled`.
+#[test]
+fn explicit_cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
+    let mut s = setup(1);
+    let (client_handle, _) = s.clients[0];
+
+    let request = SpatialSegmentMutationRequest {
+        request_id: 4242,
+        segment_id: s.segment_id,
+        operations: vec![SpatialSegmentOp::SetStationDroneCount {
+            station: StationWireRef {
+                id: s.station_ref.local,
+                generation: s.station_generation,
+            },
+            mode: TransportMode::Local,
+            change: DroneCountChange::Add(1),
+        }],
+    };
+    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+        client: client_handle,
+        request,
+    });
+    let handle = outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
+                Some(scheduled.handle)
+            }
+            _ => None,
+        })
+        .expect("broadcast emitted");
+    assert_eq!(pending_spatial_count(&s.server), 1);
+
+    // Tombstone the target segment between schedule and cancel.
+    {
+        let (universe, spatial) = s.server.universe_and_spatial_both_mut();
+        spatial.remove_segment(universe, s.segment_id);
+    }
+
+    let cancel_outputs = s
+        .server
+        .process(ServerInput::ClientCancelScheduledMutation {
+            client: client_handle,
+            cancel: CancelScheduledMutation { handle },
+        });
+    let recipients = cancel_outputs
+        .iter()
+        .find_map(|o| match o {
+            ServerOutput::BroadcastCancelled {
+                recipients,
+                cancelled,
+            } if cancelled.handle == handle => Some(recipients.clone()),
+            _ => None,
+        })
+        .expect("expected BroadcastCancelled for the handle");
+    assert!(
+        recipients.contains(&client_handle),
+        "post-#120: subscriber MUST receive the cancel even when the segment is tombstoned — \
+         pre-fix the recipient list was empty, leaving the originator with a phantom \
+         scheduled entry. Got {:?}",
+        recipients
+    );
+    assert_eq!(
+        pending_spatial_count(&s.server),
+        0,
+        "cancel drained the pending entry"
+    );
+}
+
 // =============================================================================
 // 3. Disconnect auto-cancel
 // =============================================================================
