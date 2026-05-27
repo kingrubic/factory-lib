@@ -204,6 +204,18 @@ All ID types provide `NONE`/`is_none()`/`to_option()` sentinel methods for Optio
 
 Uses Rust edition 2024.
 
+## Scratch Directory
+
+`.tmp/` at the repo root is the canonical scratch directory (gitignored, see `.gitignore:31`). Use it for:
+
+- Diff payloads passed to Gemini/Codex CLI reviewers (e.g. `.tmp/factory-review-118.patch`).
+- Prompt files piped to external reviewers (e.g. `.tmp/codex-prompt.txt`).
+- One-off Rust syntax/API check snippets.
+
+**Never drop scratch files at the repo root unprefixed** (`./test.rs`, `./scratch.rs`, etc.) — they show up as untracked and pollute the working tree. `mkdir -p .tmp` is idempotent.
+
+Gemini's CLI sandbox restricts reads to the project root and project-local temp dir, so `/tmp/...` paths are rejected with "Path not in workspace" — workspace artifacts shared with Gemini MUST live under `.tmp/`. Codex is more permissive but use `.tmp/` for consistency.
+
 ## MCP Tools Available
 
 ### Memory (Knowledge Graph)
