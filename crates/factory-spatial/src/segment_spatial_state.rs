@@ -455,18 +455,46 @@ pub fn apply_core_effect(
             spatial.station_index.wake(cp.port.station);
             true
         }
+        CoreEffect::PortEnergyReserve { .. } => {
+            // #118: `PortEnergyReserve` is applied in-place at
+            // flight commit via `SegmentPortState::apply_port_energy_reserve`
+            // (called from `SpatialSim::reserve_flight_energy` inside
+            // both `enqueue_outputs` and `enqueue_flight_events`). It is
+            // never enqueued onto `effect_apply_queue` — `EffectKind`
+            // intentionally has no `EnergyReserve` discriminant, mirroring
+            // `PortReserve`. If this arm fires, an unknown caller has
+            // pushed an `EnergyReserve` into the queue.
+            unreachable!(
+                "PortEnergyReserve is applied in-place at flight commit; \
+                 never enqueued onto effect_apply_queue (correlation={:?})",
+                ee.correlation
+            );
+        }
         CoreEffect::PortEnergyWithdraw { node, qty } => {
             if node.segment != segment {
                 return false;
             }
-            // Phase 7b (#105): substrate-only energy debit. Byte-identical
-            // to the deleted `StationDrone Out` arm's
-            // `power_buffers.consume_amount(consumer_id, energy)` call —
-            // same consumer lookup, same buffer, same clamp / brownout
-            // semantics. The agent-side reservoir decrement that the old
-            // arm did inline now lives in [`apply_scheduler_event`]'s
-            // `SchedulerEventKind::Dispatch` arm, applied at the same
-            // tick by the post-substrate spatial drain.
+            // Phase 7b (#105) + #118: substrate-only energy debit.
+            // Post-#118 `consume_amount` is infallible bookkeeping:
+            // its precondition is a prior `PortEnergyReserve` (applied
+            // in-place at flight commit via `enqueue_outputs` /
+            // `enqueue_flight_events`), so `reserved_energy[consumer]
+            // >= qty` is guaranteed except in the deferred-ABA path
+            // (#119) where the supplier was removed mid-flight and the
+            // slot was reused before the apply. The OLD reservation
+            // was zeroed at tombstone in `remove_consumer`, but the
+            // stale `power_consumer_id` lookup now resolves to the NEW
+            // occupant — release builds saturating-debit `qty` from
+            // the NEW consumer's `energy_buffers` (NOT a no-op);
+            // `--features sanity-check` trips the precondition
+            // `debug_assert!` first. #119 closes this with generation
+            // stamping on `PortEnergyWithdraw`.
+            //
+            // The agent-side reservoir decrement that the old
+            // `StationDrone Out` arm did inline now lives in
+            // [`apply_scheduler_event`]'s `SchedulerEventKind::Dispatch`
+            // arm, applied at the same tick by the post-substrate
+            // spatial drain.
             let consumer_id = port.station_arrays.power_consumer_id(node.port.station);
             power_buffers.consume_amount(consumer_id, qty);
             true
@@ -698,7 +726,11 @@ fn process_station_demand_requests(
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
-    let available_energy = power_buffers.buffer_level(consumer_id);
+    // Post-#118: scheduler-facing reads use post-reservation
+    // `available_energy`, not raw `buffer_level`. This ensures the
+    // demander's per-pass budget reflects what's actually schedulable
+    // (raw buffer minus outstanding `reserved_energy`).
+    let available_energy = power_buffers.available_energy(consumer_id);
 
     // Get demand slots needing items (with min_batch from slot config)
     let demand_info = port.collect_demand_slots_with_min_batch(station_id);
@@ -869,7 +901,10 @@ fn broadcast_station_capacity(
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
-    let available_energy = power_buffers.buffer_level(consumer_id);
+    // Post-#118: capacity broadcast advertises post-reservation
+    // available energy so demanders don't overcommit against
+    // already-reserved supplier energy.
+    let available_energy = power_buffers.available_energy(consumer_id);
 
     for (slot_idx, slot_config) in config.slots.iter().enumerate() {
         // Skip unconfigured or non-supply slots

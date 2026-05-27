@@ -505,7 +505,20 @@ pub struct UnsubscribeWorld {
 ///   paired `SpatialTick.spatial_segment_mutations_applied` field +
 ///   `SpatialWorldBundle.pending_spatial_segment_mutations` resync
 ///   field).
-pub const PROTOCOL_VERSION: u32 = 30;
+/// - `31`: #118 — substrate-level energy reservation.
+///   `CoreEffect::PortEnergyReserve { node, qty }` variant added to the
+///   substrate seam; the enum tag-space grows from 4 to 5. `CoreEffect`
+///   rides the wire via `WorldSnapshotBundle.segments` /
+///   `UniverseSnapshot.segments` →
+///   `Segment.port_state.effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>`,
+///   so the rkyv archive shape of every `EnqueuedEffect` changes.
+///   `factory_core::world::SAVE_VERSION 11 → 12` (the same shape change
+///   plus the new `StationPowerBuffers.reserved_energy` SoA column);
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   (the spatial wire carries `DroneSegmentOutputs{flights,
+///   demand_expirations}` and `SegmentSpatialState`, neither of which
+///   embeds `CoreEffect`).
+pub const PROTOCOL_VERSION: u32 = 31;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

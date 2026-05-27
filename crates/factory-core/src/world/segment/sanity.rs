@@ -47,6 +47,9 @@ impl Segment {
         // 6. Station arrays (drone logistics)
         self.port_state.station_arrays().sanity_check();
 
+        // 6a. Station power buffers — #118 `reserved_energy` invariant.
+        self.power_buffers.sanity_check();
+
         // 6b. Fluid network membership lists consistent with buffer network IDs
         {
             // Forward check: every alive consumer/producer with a network ID

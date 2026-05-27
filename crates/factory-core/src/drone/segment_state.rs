@@ -29,7 +29,9 @@
 use std::collections::BTreeMap;
 
 use crate::power::StationPowerBuffers;
-use factory_types::{PortId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks};
+use factory_types::{
+    CompactEnergy, PortId, PowerConsumerId, SegmentId, StationId, StationSlotId, Ticks,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use super::config::StationConfig;
@@ -182,11 +184,28 @@ impl SegmentPortState {
     /// filter: a flight is created from exactly one `DemandRequest`,
     /// so its `correlation` (== `FlightInfo.request_id`) uniquely keys
     /// all of its queued effects (see [`CoreCorrelationId`]).
-    pub fn sweep_effects(&mut self, correlation: CoreCorrelationId, kinds: &[EffectKind]) {
+    pub fn sweep_effects(
+        &mut self,
+        correlation: CoreCorrelationId,
+        kinds: &[EffectKind],
+    ) -> Vec<EnqueuedEffect> {
+        // #118: returns the swept entries so the cancel-lane caller
+        // (`SpatialSim::cancel`'s sweep loop) can iterate them and
+        // release any reservations they hold (specifically the
+        // `reserved_energy` for unfired `PortEnergyWithdraw` entries).
+        // For all other variants this list is informational and ignored.
+        let mut swept = Vec::new();
         for effects in self.effect_apply_queue.values_mut() {
-            effects.retain(|ee| !(ee.correlation == correlation && kinds.contains(&ee.kind)));
+            effects.retain(|ee| {
+                let drop_it = ee.correlation == correlation && kinds.contains(&ee.kind);
+                if drop_it {
+                    swept.push(*ee);
+                }
+                !drop_it
+            });
         }
         self.effect_apply_queue.retain(|_, v| !v.is_empty());
+        swept
     }
 
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
@@ -204,6 +223,29 @@ impl SegmentPortState {
     pub fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
         self.station_arrays
             .slot_reserve_incoming(port.port.station, port.port.slot, qty)
+    }
+
+    /// `PortEnergyReserve` primitive: `+= reserved_energy` on the
+    /// node's power buffer (#118). **No wake.** Returns `false` iff the
+    /// supplier slot is dead OR `available_energy < qty` — the
+    /// flight-commit caller `debug_assert!`s the bool, since the
+    /// scheduler pre-check at `factory_spatial::network::*::schedule_*_trips`'
+    /// transport-mode arm guarantees `true` in practice.
+    ///
+    /// Applied **in place at flight commit** (never enqueued onto
+    /// `effect_apply_queue`; symmetric to [`Self::apply_port_reserve`]).
+    /// The disjoint `&mut StationPowerBuffers` argument reflects that
+    /// the energy substrate lives in `power_buffers`, not
+    /// `station_arrays`; the caller obtains the pair via
+    /// `Segment::port_power_parts_mut()`.
+    pub fn apply_port_energy_reserve(
+        &mut self,
+        node: CorePort,
+        qty: CompactEnergy,
+        power_buffers: &mut StationPowerBuffers,
+    ) -> bool {
+        let consumer_id = self.station_arrays.power_consumer_id(node.port.station);
+        power_buffers.slot_reserve_energy(consumer_id, qty)
     }
 
     /// Phase 7c (#106): snapshots the **pure-core**
@@ -272,7 +314,14 @@ impl SegmentPortState {
             .is_some_and(|s| s.is_push_enabled());
 
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
-        let available_energy = power_buffers.buffer_level(consumer_id);
+        // Post-#118: `PortObservable.available_energy` feeds the
+        // capacity rebroadcast (`CapacityUpdate.available_energy` in
+        // `factory_spatial::segment_spatial_state::broadcast_station_capacity`).
+        // Reading raw `buffer_level` here would let a post-withdraw
+        // capacity update broadcast pre-reservation truth and re-open
+        // the overcommit window the substrate-reservation fix is
+        // designed to close.
+        let available_energy = power_buffers.available_energy(consumer_id);
 
         let (became_non_empty, became_non_full) = self
             .station_arrays

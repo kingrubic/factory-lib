@@ -5,5 +5,6 @@
 mod common;
 
 mod power {
+    mod energy_reservation;
     mod station_demand;
 }

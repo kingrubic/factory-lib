@@ -477,7 +477,20 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   (`DroneQueues` rides via `SpatialSnapshot` → `SpatialWorldBundle`
 ///   → `SaveBlob`). `PROTOCOL_VERSION` unchanged (no core-wire shape
 ///   change).
-pub const SAVE_VERSION: u32 = 11;
+/// - `12`: #118 — substrate-level energy reservation. `StationPowerBuffers`
+///   gains the `reserved_energy: Vec<CompactEnergy>` SoA column, and
+///   `CoreEffect` gains the `PortEnergyReserve { node, qty }` variant
+///   (applied in-place at flight commit, never enqueued — `EffectKind`
+///   unchanged). Both shapes ride the core save (`Segment.power_buffers`
+///   directly; `Segment.port_state.effect_apply_queue` carries
+///   `EnqueuedEffect → CoreEffect`'s expanded tag-space). `consume_amount`
+///   becomes infallible bookkeeping; cancel-time release through
+///   `release_energy_reservation` (no public API delta here, just call
+///   sites). `factory_protocol::PROTOCOL_VERSION 30 → 31` bumps in
+///   parallel (`Segment` rides the wire via `UniverseSnapshot.segments`
+///   / `WorldSnapshotBundle.segments`). `SPATIAL_PROTOCOL_VERSION`
+///   unchanged (spatial wire never carries `CoreEffect`).
+pub const SAVE_VERSION: u32 = 12;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

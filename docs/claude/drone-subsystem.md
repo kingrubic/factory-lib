@@ -353,6 +353,22 @@ and `DroneReturn` wire kinds are removed entirely. Their effects are
 derived per-segment per-tick from the unified `FlightInfo` via
 `Universe::enqueue_flight_events`.
 
+**Substrate-level energy reservation (#118):** at flight commit (both
+the server batched `SpatialSim::enqueue_outputs` and the legacy
+per-flight `enqueue_flight_events`), the supplier's
+`StationPowerBuffers.reserved_energy[supplier]` is incremented in-place
+by `flight.energy_cost` via the new
+[`SegmentPortState::apply_port_energy_reserve`](../../crates/factory-core/src/drone/segment_state.rs)
+seam. The corresponding `PortEnergyWithdraw` enqueue contract becomes
+"infallible bookkeeping" — apply-time `consume_amount` decrements both
+`energy_buffers` and `reserved_energy` without an all-or-nothing fall-
+back. Cancel-time release iterates the swept entries (sweep_effects
+now returns `Vec<EnqueuedEffect>`) and decrements `reserved_energy`
+for each unfired `PortEnergyWithdraw`. **Known limitation #119**
+(deferred): station-slot-reuse ABA on cancel-release. Same hazard
+shape as the pre-existing item-side `PortDeposit` /
+`slot_clear_incoming_reservation`.
+
 ### Owner-relative naming
 
 Owner is **always `src`** — the drone lives at `src` and returns

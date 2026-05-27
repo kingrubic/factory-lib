@@ -566,6 +566,37 @@ foundation" set is complete.**
     **state_traj BYTE-IDENTICAL** (no parity-golden exercises
     `SetStationDroneCount`).
 
+- **#118** (substrate-level energy reservation): mirrors the
+    item-side `reserved_incoming` pattern for energy.
+    `StationPowerBuffers` gains a `reserved_energy: Vec<CompactEnergy>`
+    SoA column;
+    [`CoreEffect::PortEnergyReserve { node, qty }`](../../crates/factory-core/src/drone/effect.rs)
+    joins the substrate vocab (applied in-place at flight commit,
+    never enqueued — `EffectKind` unchanged). `consume_amount` becomes
+    infallible bookkeeping; cancel-time release iterates the now-
+    returned swept entries from
+    [`SegmentPortState::sweep_effects`](../../crates/factory-core/src/drone/segment_state.rs).
+    Both flight-commit ingress paths (`SpatialSim::enqueue_outputs`
+    server batched + `SpatialSim::enqueue_flight_events` legacy
+    per-flight) call the shared `reserve_flight_energy` helper inside
+    the supplier-segment lock. Legacy `enqueue_flight_events` gains a
+    past-tick guard for client wire-ingest defense-in-depth.
+    `SAVE_VERSION` 11→12, `PROTOCOL_VERSION` 30→31 (the new
+    `CoreEffect` variant changes the rkyv enum tag-space; `CoreEffect`
+    rides the wire via `Segment.port_state.effect_apply_queue` →
+    `UniverseSnapshot.segments` → `WorldSnapshotBundle.segments`).
+    `SPATIAL_PROTOCOL_VERSION` unchanged (spatial wire never carries
+    `CoreEffect`). **Wake_traj BYTE-IDENTICAL** (reserve/release are
+    silent on the wake channel; existing post-`consume_amount` wakes
+    via `fill_station_buffers`' `was_waiting && was_empty && buffer > 0`
+    transition are preserved). **state_traj re-records** (the new
+    column reshapes the `StationPowerBuffers` rkyv archive — empty Vec
+    column still adds a length prefix, so every tick that has any
+    station re-hashes). **Deferred (#119)**: station-slot-reuse ABA on
+    cancel-release — `power_consumer_id` resolves the slot's current
+    occupant. The same hazard exists today on the item side. Symmetric
+    generation-stamp fix tracked in #119.
+
 The remaining IOU: client replication path (#109). When that lands,
 the diagram above moves to its substrate↔consumer form and this doc's
 `pub` station_arrays note is retired.

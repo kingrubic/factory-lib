@@ -54,6 +54,17 @@ pub struct StationPowerBuffers {
     // === HOT PATH (fill_station_buffers — every tick) ===
     /// Current energy in each station's buffer (Joules).
     energy_buffers: Vec<CompactEnergy>,
+    /// Outstanding substrate-level energy reservations per consumer. Mirrors
+    /// the item-side `StationSlots.reserved_incoming` model: incremented at
+    /// flight-commit time via [`Self::slot_reserve_energy`]; decremented at
+    /// apply-time via [`Self::consume_amount`] (alongside `energy_buffers`)
+    /// and at cancel-time via [`Self::release_energy_reservation`]. Invariant:
+    /// `reserved_energy[i] <= energy_buffers[i]` for every live consumer
+    /// (checked by [`Self::sanity_check`] under `--features sanity-check`).
+    /// Scheduler-facing reads use [`Self::available_energy`] (`buffer_level`
+    /// minus this column); UI/snapshot reads keep [`Self::buffer_level`] for
+    /// the physical-state semantics.
+    reserved_energy: Vec<CompactEnergy>,
     /// Maximum capacity per station.
     energy_capacities: Vec<CompactEnergy>,
     /// Which power network each station belongs to.
@@ -94,6 +105,7 @@ impl_tombstoned_arrays!(
     u16,
     columns = [
         energy_buffers,
+        reserved_energy,
         energy_capacities,
         network_ids,
         bitmap(waiting_for_power),
@@ -108,6 +120,7 @@ impl StationPowerBuffers {
     pub fn new() -> Self {
         Self {
             energy_buffers: Vec::new(),
+            reserved_energy: Vec::new(),
             energy_capacities: Vec::new(),
             network_ids: Vec::new(),
             consumer_types: Vec::new(),
@@ -139,6 +152,7 @@ impl StationPowerBuffers {
             self.generations[idx] = self.generations[idx].wrapping_add(1);
             self.is_alive.set(idx);
             self.energy_buffers[idx] = 0;
+            self.reserved_energy[idx] = 0;
             self.energy_capacities[idx] = buffer_capacity;
             self.network_ids[idx] = net_id;
             self.consumer_types[idx] = consumer_type;
@@ -151,6 +165,7 @@ impl StationPowerBuffers {
         } else {
             let idx = self.energy_buffers.len();
             self.energy_buffers.push(0);
+            self.reserved_energy.push(0);
             self.energy_capacities.push(buffer_capacity);
             self.network_ids.push(net_id);
             self.consumer_types.push(consumer_type);
@@ -205,20 +220,92 @@ impl StationPowerBuffers {
         self.is_charging_online.get(id.idx())
     }
 
-    /// Consume a variable amount of energy from a consumer's buffer.
-    /// Used for station trip costs. Returns true if successful.
-    pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) -> bool {
+    /// Reserve `qty` energy on a consumer's buffer. Increments
+    /// `reserved_energy[idx]` iff the consumer is live AND the post-reservation
+    /// available amount would stay non-negative (i.e. `available_energy >= qty`).
+    /// Mirrors `StationSlots::slot_reserve_incoming` — caller breaks on `false`.
+    ///
+    /// In production the scheduler pre-check (`network.rs::determine_transport_mode`'s
+    /// `avail_energy` arm) guarantees `true`; callers `debug_assert!` the return
+    /// as a loud-fail tripwire for cache/substrate desync.
+    pub fn slot_reserve_energy(&mut self, id: PowerConsumerId, qty: CompactEnergy) -> bool {
         if !self.is_valid(id) {
             return false;
         }
         let idx = id.idx();
-        if self.energy_buffers[idx] >= amount {
-            self.energy_buffers[idx] -= amount;
-            self.waiting_for_power.clear_bit(idx);
-            true
-        } else {
-            false
+        let buffer = self.energy_buffers[idx];
+        let reserved = self.reserved_energy[idx];
+        let available = buffer.saturating_sub(reserved);
+        if available < qty {
+            return false;
         }
+        self.reserved_energy[idx] = reserved + qty;
+        true
+    }
+
+    /// Release a previously-taken energy reservation. Synchronous; used by
+    /// `SpatialSim::cancel`'s sweep loop for each swept-out `PortEnergyWithdraw`.
+    /// `saturating_sub` matches the item-side posture (`slot_clear_incoming_reservation`).
+    pub fn release_energy_reservation(&mut self, id: PowerConsumerId, qty: CompactEnergy) {
+        if !self.is_valid(id) {
+            return;
+        }
+        let idx = id.idx();
+        debug_assert!(
+            self.reserved_energy[idx] >= qty,
+            "release_energy_reservation: reserved_energy[{}]={} < qty={}",
+            idx,
+            self.reserved_energy[idx],
+            qty
+        );
+        self.reserved_energy[idx] = self.reserved_energy[idx].saturating_sub(qty);
+    }
+
+    /// Returns the post-reservation available energy for a consumer
+    /// (`buffer_level` minus outstanding `reserved_energy`). Scheduler-facing
+    /// reads (demand-gen, capacity-broadcast, `PortObservable`) use this;
+    /// UI/snapshot reads (`StationInfoCoreFields.energy_level`) keep
+    /// [`Self::buffer_level`] for physical-state semantics.
+    pub fn available_energy(&self, id: PowerConsumerId) -> CompactEnergy {
+        if !self.is_valid(id) {
+            return 0;
+        }
+        let idx = id.idx();
+        self.energy_buffers[idx].saturating_sub(self.reserved_energy[idx])
+    }
+
+    /// Consume a variable amount of energy from a consumer's buffer.
+    /// Infallible bookkeeping: precondition is a prior
+    /// [`Self::slot_reserve_energy`] for ≥ `qty` on this consumer. Decrements
+    /// both `energy_buffers[idx]` and `reserved_energy[idx]`.
+    ///
+    /// Stale-id calls (consumer tombstoned) silently no-op via `is_valid`.
+    /// Stale-but-reused calls (#119 ABA hazard) see `reserved_energy[idx] = 0`
+    /// (zeroed at tombstone in [`Self::remove_consumer`]); under
+    /// `--features sanity-check` the `debug_assert!` trips. In release builds
+    /// the `saturating_sub` keeps both columns non-negative without panic.
+    pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) {
+        if !self.is_valid(id) {
+            return;
+        }
+        let idx = id.idx();
+        debug_assert!(
+            self.reserved_energy[idx] >= amount,
+            "consume_amount: reserved_energy[{}]={} < amount={} (missing prior reserve, or #119 ABA)",
+            idx,
+            self.reserved_energy[idx],
+            amount
+        );
+        debug_assert!(
+            self.energy_buffers[idx] >= amount,
+            "consume_amount: energy_buffers[{}]={} < amount={} (reserved/buffer invariant violated)",
+            idx,
+            self.energy_buffers[idx],
+            amount
+        );
+        self.energy_buffers[idx] = self.energy_buffers[idx].saturating_sub(amount);
+        self.reserved_energy[idx] = self.reserved_energy[idx].saturating_sub(amount);
+        self.waiting_for_power.clear_bit(idx);
     }
 
     /// Add energy to a consumer's buffer (for direct charging).
@@ -262,6 +349,11 @@ impl StationPowerBuffers {
 
         // Clear all data fields to defaults before tombstoning.
         self.energy_buffers[idx] = 0;
+        // Zero the OLD reservation at tombstone so the slot-reuse path
+        // doesn't inherit stale `reserved_energy`. Load-bearing for the
+        // deferred-ABA posture (#119): stale-ref consumes on the reused
+        // slot see `reserved_energy[idx] = 0 < qty` and no-op gracefully.
+        self.reserved_energy[idx] = 0;
         self.energy_capacities[idx] = 0;
         self.network_ids[idx] = PowerNetworkId::NONE;
         self.waiting_for_power.clear_bit(idx);
@@ -353,6 +445,34 @@ impl StationPowerBuffers {
         self.is_charging_online
             .iter_set_bits()
             .map(|i| (self.network_ids[i], self.charge_rates[i] as Power))
+    }
+
+    /// Verifies internal invariants. Gated behind `--features sanity-check`.
+    ///
+    /// Invariants:
+    /// - Column length drift (handled by [`Self::sanity_check_tombstone_invariants`]).
+    /// - Live-row invariant: `reserved_energy[i] <= energy_buffers[i]` for every
+    ///   live row (issue #118). A violation indicates either a missing
+    ///   `slot_reserve_energy` precondition, a double-`consume_amount`, or an
+    ///   ABA leak (#119) — saturating arithmetic prevents the columns from going
+    ///   negative in release, but `sanity-check` builds trip this assert so the
+    ///   bug surfaces in the test gate.
+    #[cfg(feature = "sanity-check")]
+    pub fn sanity_check(&self) {
+        let len = self.energy_buffers.len();
+        self.sanity_check_tombstone_invariants(len);
+        for i in 0..len {
+            if !self.is_alive.get(i) {
+                continue;
+            }
+            debug_assert!(
+                self.reserved_energy[i] <= self.energy_buffers[i],
+                "StationPowerBuffers[{}]: reserved_energy={} > energy_buffers={} (invariant violated)",
+                i,
+                self.reserved_energy[i],
+                self.energy_buffers[i]
+            );
+        }
     }
 }
 
@@ -533,7 +653,11 @@ mod tests {
         assert_eq!(buffers.buffer_level(id), 1000);
         assert_eq!(network.online_consumption(), 0);
 
-        // Consume some energy (simulates drone dispatch)
+        // Consume some energy (simulates drone dispatch). Post-#118
+        // `consume_amount` is infallible bookkeeping — caller must
+        // reserve first (mirroring the `enqueue_flight_events` /
+        // `enqueue_outputs` flight-commit path).
+        assert!(buffers.slot_reserve_energy(id, 500));
         buffers.consume_amount(id, 500);
         assert_eq!(buffers.buffer_level(id), 500);
 
@@ -608,7 +732,12 @@ mod tests {
         // Stale ID should not access data.
         assert_eq!(buffers.buffer_level(id), 0);
         assert_eq!(buffers.network_id(id), None);
-        assert!(!buffers.consume_amount(id, 1));
+        // Post-#118: `consume_amount` is infallible and `is_valid`-guarded;
+        // a stale-id call is a no-op (no panic, no mutation).
+        buffers.consume_amount(id, 1);
+        assert_eq!(buffers.buffer_level(id), 0);
+        // Reserve on stale id returns false (parallel to `slot_reserve_incoming`).
+        assert!(!buffers.slot_reserve_energy(id, 1));
     }
 
     #[test]
@@ -683,5 +812,149 @@ mod tests {
 
         assert_eq!(buffers.buffer_level(id1), 0);
         assert_eq!(buffers.buffer_level(id2), 100);
+    }
+
+    // =========================================================================
+    // #118 — Substrate-level energy reservation tests
+    // =========================================================================
+
+    #[test]
+    fn reserve_consume_round_trip() {
+        // Happy path: reserve, then consume; both columns decrement.
+        let (mut buffers, id, _network) = make_buffers(1000, 0);
+        buffers.add_energy(id, 1000);
+        assert_eq!(buffers.buffer_level(id), 1000);
+        assert_eq!(buffers.available_energy(id), 1000);
+
+        assert!(buffers.slot_reserve_energy(id, 250));
+        assert_eq!(buffers.buffer_level(id), 1000);
+        assert_eq!(buffers.available_energy(id), 750);
+
+        buffers.consume_amount(id, 250);
+        assert_eq!(buffers.buffer_level(id), 750);
+        assert_eq!(buffers.available_energy(id), 750);
+    }
+
+    #[test]
+    fn multiple_reservations_accumulate() {
+        // The scheduler may commit multiple flights against one supplier
+        // in a single tick — each reservation accumulates onto the same
+        // row.
+        let (mut buffers, id, _network) = make_buffers(1000, 0);
+        buffers.add_energy(id, 1000);
+
+        assert!(buffers.slot_reserve_energy(id, 100));
+        assert!(buffers.slot_reserve_energy(id, 250));
+        assert!(buffers.slot_reserve_energy(id, 400));
+        assert_eq!(buffers.available_energy(id), 250);
+
+        buffers.consume_amount(id, 100);
+        buffers.consume_amount(id, 250);
+        buffers.consume_amount(id, 400);
+        assert_eq!(buffers.buffer_level(id), 250);
+        assert_eq!(buffers.available_energy(id), 250);
+    }
+
+    #[test]
+    fn reserve_rejects_insufficient_available() {
+        // Reserve returns false when `available_energy < qty`; no state
+        // mutation. Mirrors `slot_reserve_incoming`'s break-on-false
+        // discipline.
+        let (mut buffers, id, _network) = make_buffers(500, 0);
+        buffers.add_energy(id, 500);
+
+        assert!(buffers.slot_reserve_energy(id, 400));
+        assert!(!buffers.slot_reserve_energy(id, 200));
+        assert_eq!(buffers.available_energy(id), 100);
+
+        // The successful reserve before the failure is intact.
+        buffers.consume_amount(id, 400);
+        assert_eq!(buffers.buffer_level(id), 100);
+        assert_eq!(buffers.available_energy(id), 100);
+    }
+
+    #[test]
+    fn release_returns_capacity_to_available() {
+        // Cancel-time release path: reserve + release leaves the buffer
+        // and reservation columns net-unchanged.
+        let (mut buffers, id, _network) = make_buffers(1000, 0);
+        buffers.add_energy(id, 1000);
+
+        assert!(buffers.slot_reserve_energy(id, 600));
+        assert_eq!(buffers.available_energy(id), 400);
+
+        buffers.release_energy_reservation(id, 600);
+        assert_eq!(buffers.available_energy(id), 1000);
+        assert_eq!(buffers.buffer_level(id), 1000);
+    }
+
+    #[test]
+    fn reserve_then_release_then_reserve_again() {
+        // After releasing, the same capacity is reservable again.
+        let (mut buffers, id, _network) = make_buffers(1000, 0);
+        buffers.add_energy(id, 1000);
+
+        assert!(buffers.slot_reserve_energy(id, 800));
+        assert!(!buffers.slot_reserve_energy(id, 300));
+
+        buffers.release_energy_reservation(id, 800);
+        assert!(buffers.slot_reserve_energy(id, 800));
+        assert_eq!(buffers.available_energy(id), 200);
+    }
+
+    #[test]
+    fn reserve_rejects_dead_consumer() {
+        let mut buffers = StationPowerBuffers::new();
+        let id =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
+        buffers.add_energy(id, 500);
+        buffers.remove_consumer(id);
+
+        // Tombstoned consumer: reserve rejects, release no-ops.
+        assert!(!buffers.slot_reserve_energy(id, 1));
+        buffers.release_energy_reservation(id, 100);
+    }
+
+    #[test]
+    fn remove_consumer_zeros_reserved_energy() {
+        // Load-bearing for the deferred-ABA posture (#119): the tombstone
+        // path must zero `reserved_energy[idx]` so the row reuse via
+        // `add_station_consumer` doesn't inherit stale outstanding
+        // reservations.
+        let mut buffers = StationPowerBuffers::new();
+        let id1 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
+        buffers.add_energy(id1, 500);
+        assert!(buffers.slot_reserve_energy(id1, 300));
+        assert_eq!(buffers.available_energy(id1), 200);
+
+        buffers.remove_consumer(id1);
+
+        // Slot reuse — same numeric id; fresh consumer should start
+        // with `reserved_energy = 0`.
+        let id2 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 2000, 200, StationId::new(1));
+        assert_eq!(id2.idx(), id1.idx());
+        assert_eq!(buffers.buffer_level(id2), 0);
+        // Reserved is zero on the reused slot — the new consumer starts
+        // fresh.
+        assert_eq!(buffers.available_energy(id2), 0);
+    }
+
+    #[cfg(feature = "sanity-check")]
+    #[test]
+    fn sanity_check_passes_on_consistent_state() {
+        let mut buffers = StationPowerBuffers::new();
+        let id1 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));
+        let id2 =
+            buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(1));
+        buffers.add_energy(id1, 500);
+        buffers.add_energy(id2, 800);
+        assert!(buffers.slot_reserve_energy(id1, 200));
+        assert!(buffers.slot_reserve_energy(id2, 500));
+
+        // Each row obeys `reserved_energy <= energy_buffers`.
+        buffers.sanity_check();
     }
 }

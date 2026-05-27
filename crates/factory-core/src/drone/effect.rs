@@ -17,12 +17,15 @@
 //!   identity for [`CoreEffect::PortEnergyWithdraw`].
 //! * [`CoreEffect`] — what the spatial layer pushes into core
 //!   (substrate-effect lane). Exhaustive: `{PortReserve, PortDeposit,
-//!   PortWithdraw, PortEnergyWithdraw}`. One enqueued entry =
-//!   [`EnqueuedEffect`] (correlation + kind tag + effect).
+//!   PortWithdraw, PortEnergyReserve, PortEnergyWithdraw}`. One
+//!   enqueued entry = [`EnqueuedEffect`] (correlation + kind tag +
+//!   effect). The two `*Reserve` variants are applied in-place at
+//!   schedule-time and never appear in `effect_apply_queue`.
 //! * [`EffectKind`] — substrate-only kind tag for cancel-lane sweeps.
 //!   Exhaustive: `{EnergyWithdraw, Withdraw, Deposit}`. One discriminant
-//!   per cancellable substrate-effect variant. Agent-side scheduler
-//!   events use a separate kind enum
+//!   per cancellable substrate-effect variant (the in-place `*Reserve`
+//!   variants have no kind tag). Agent-side scheduler events use a
+//!   separate kind enum
 //!   (`factory_spatial::segment_spatial_state::SchedulerEventKindTag`).
 //! * [`PortObservable`] — Phase 7c (#106): the pure-core port-supply
 //!   observable projection, replacing the pre-7c mixed
@@ -46,7 +49,11 @@
 //! `EffectKind` rename); the SPATIAL_PROTOCOL bump tracks the new
 //! spatial-side scheduler queue field. Phase 7c (#106) is byte-neutral
 //! — the observable split is in-memory only (no rkyv derive on
-//! `PortObservable` / `AppliedPortWithdraw`).
+//! `PortObservable` / `AppliedPortWithdraw`). Issue #118
+//! (`SAVE_VERSION 11 → 12`, `PROTOCOL_VERSION 30 → 31`) adds
+//! `PortEnergyReserve` to the substrate vocabulary and makes
+//! `PortEnergyWithdraw` infallible bookkeeping; the wire shape grows
+//! by one variant tag but no field on any existing variant changes.
 
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId, StationId,
@@ -102,7 +109,10 @@ pub struct CorePort {
 /// concepts — `{port, node, item, energy, qty}`.
 ///
 /// Cancel-lane sweep masks are per-`EffectKind` discriminant
-/// (`EnergyWithdraw`/`Withdraw`/`Deposit`), one per variant.
+/// (`EnergyWithdraw`/`Withdraw`/`Deposit`), one per variant. The two
+/// reservation variants (`PortReserve`, `PortEnergyReserve`) are
+/// applied in-place at schedule-time and never enqueued, so they have
+/// no `EffectKind` tag.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum CoreEffect {
     /// `+= reserved_incoming`. No wake. Applied in-place by demand-gen
@@ -129,27 +139,49 @@ pub enum CoreEffect {
         item: ItemType,
         qty: u16,
     },
-    /// Debit `qty` from the node's power buffer (all-or-nothing:
-    /// `consume_amount` debits when `buffer >= qty`, else returns
-    /// `false` with no debit; the scheduler pre-checks
-    /// `available_energy >= cost.energy_cost` in
-    /// `transport_cost::TripCost::energy_cost` before stamping the
-    /// flight, so the apply-time call should always succeed in
-    /// practice). No wake. Carried with
-    /// [`EffectKind::EnergyWithdraw`]. The agent-side dispatch
-    /// bookkeeping (e.g. the drone reservoir decrement) is a separate
-    /// spatial-side event on the consumer's
+    /// `+= reserved_energy` on the node's power buffer (substrate-level
+    /// reservation; #118). No wake. Applied in-place at flight commit
+    /// (never enqueued — the `EffectKind` tag set therefore has no
+    /// `EnergyReserve` discriminant; see [`EffectKind`]). Returns `false`
+    /// iff `available_energy(node) < qty`; the scheduler pre-check at
+    /// `factory_spatial::network::*::schedule_*_trips`' transport-mode
+    /// arm guarantees `true` in practice, so callers `debug_assert!` the
+    /// return as a loud-fail tripwire for cache/substrate desync.
+    /// Symmetric to [`Self::PortReserve`].
+    PortEnergyReserve { node: CorePort, qty: CompactEnergy },
+    /// Debit `qty` from the node's power buffer. **Post-#118: infallible
+    /// bookkeeping** — precondition is a prior in-place
+    /// [`Self::PortEnergyReserve`] for ≥ `qty` on this node (applied at
+    /// flight commit in `factory_spatial::SpatialSim::enqueue_outputs`
+    /// or the legacy `enqueue_flight_events`). Decrements both
+    /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
+    /// No wake. Carried with [`EffectKind::EnergyWithdraw`].
+    ///
+    /// **Known limitation (#119)**: if the supplier station is removed
+    /// mid-flight and the slot is reused before this effect applies,
+    /// the `power_consumer_id` lookup resolves to the NEW occupant.
+    /// The OLD `reserved_energy` was zeroed at tombstone, but
+    /// `consume_amount` will still saturating-subtract `qty` from the
+    /// NEW occupant's `energy_buffers` — i.e. release builds **silently
+    /// debit the wrong consumer's buffer**, not no-op. Under
+    /// `--features sanity-check` the `reserved_energy >= qty` precondition
+    /// `debug_assert!` trips first. Symmetric generation-stamping fix
+    /// tracked in #119.
+    ///
+    /// The agent-side dispatch bookkeeping (e.g. the drone reservoir
+    /// decrement) is a separate spatial-side event on the consumer's
     /// `scheduler_apply_queue`, NOT this substrate effect.
     PortEnergyWithdraw { node: CorePort, qty: CompactEnergy },
 }
 
 /// Substrate-effect kind tag for cancel-lane sweeps. One discriminant
-/// per cancellable [`CoreEffect`] variant; `PortReserve` is omitted
-/// because it is applied in-place by demand-gen (never enqueued onto
-/// `effect_apply_queue` — verified at HEAD: the only `enqueue_effect`
-/// callers push only the three substrate variants below). Agent-side
-/// kind tags (e.g. drone Dispatch/Return) live on the consumer's
-/// scheduler queue, not here.
+/// per cancellable [`CoreEffect`] variant; the two in-place reservation
+/// variants ([`CoreEffect::PortReserve`] and [`CoreEffect::PortEnergyReserve`])
+/// are omitted because they are applied in-place at schedule-time
+/// (never enqueued onto `effect_apply_queue` — verified at HEAD: the
+/// only `enqueue_effect` callers push only the three substrate variants
+/// below). Agent-side kind tags (e.g. drone Dispatch/Return) live on
+/// the consumer's scheduler queue, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
     /// Tag for [`CoreEffect::PortEnergyWithdraw`] (was `Dispatch`

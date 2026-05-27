@@ -85,12 +85,29 @@ the part-2 litmus enforces.
 ### 2.1 Outside → core (effects, exhaustive)
 
 ```
-PortReserve      { port, qty }                — reserve incoming capacity.        No wake.
-PortDeposit      { port, item, qty }          — add items.                        Wakes intrinsically.
-PortWithdraw     { port, item, qty }          — remove items; record observable.  No wake.
-PortEnergyWithdraw { node, qty }              — debit a node's power buffer.      No wake.
+PortReserve        { port, qty }              — reserve incoming capacity.        No wake.   In-place at schedule-time.
+PortDeposit        { port, item, qty }        — add items.                        Wakes intrinsically.
+PortWithdraw       { port, item, qty }        — remove items; record observable.  No wake.
+PortEnergyReserve  { node, qty }              — reserve outgoing energy budget.   No wake.   In-place at flight commit.  #118
+PortEnergyWithdraw { node, qty }              — debit a node's power buffer.      No wake.   Infallible post-#118 (precondition = prior PortEnergyReserve).
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 ```
+
+**In-place vs queued.** `PortReserve` and `PortEnergyReserve` are the two
+in-place reservation variants: applied synchronously at schedule-time
+(demand-gen for items via
+[`SegmentPortState::apply_port_reserve`](../../crates/factory-core/src/drone/segment_state.rs);
+flight commit for energy via
+[`SegmentPortState::apply_port_energy_reserve`](../../crates/factory-core/src/drone/segment_state.rs)),
+never enqueued onto `effect_apply_queue`. The `EffectKind` tag set
+omits both — only the cancellable variants (`{EnergyWithdraw, Withdraw,
+Deposit}`) need cancel-lane sweep discriminants. **The post-#118
+contract**: every `PortEnergyWithdraw` enqueued onto a segment's
+`effect_apply_queue` has a matching, already-applied `PortEnergyReserve`
+on the supplier's `StationPowerBuffers.reserved_energy[supplier]` column;
+apply-time `consume_amount` is infallible bookkeeping that decrements
+both columns. The cancel sweep returns swept entries so the cancel path
+can release the reservation per unfired `PortEnergyWithdraw`.
 
 `crates/factory-core/src/drone/effect.rs` (as of Phase 7b / #105):
 `CoreEffect::StationDrone` (with `StationDroneDir` and `mode:
@@ -195,16 +212,22 @@ intrinsic to a real graph mutation: `PortDeposit` wakes (items
 arrived); item-buffer charging wakes via the power tick;
 `PortWithdraw` does not wake (belt re-flow is core's internal
 `became_non_full` flag, not a seam concern); `PortReserve` does
-not wake (a reservation is a promise); `PortEnergyWithdraw` does
-not wake (an energy debit is not a graph mutation per se — the
-substrate clamp / brownout updates a buffer level but doesn't
-schedule any logistics work). Phase 7b (#105) confirmed this end
-state: the drone-return wake left with the reservoir to the
-spatial scheduler (it fires from
+not wake (a reservation is a promise); `PortEnergyReserve` does
+not wake (a substrate-level energy reservation is also a promise —
+no `waiting_for_power` bit transitions on reserve, only on the
+fire-time `consume_amount`); `PortEnergyWithdraw` does not wake
+(an energy debit is not a graph mutation per se — the substrate
+clamp / brownout updates a buffer level but doesn't schedule any
+logistics work). Phase 7b (#105) confirmed this end state: the
+drone-return wake left with the reservoir to the spatial scheduler
+(it fires from
 `factory_spatial::segment_spatial_state::apply_scheduler_event`'s
 `SchedulerEventKind::Return` arm — agent-domain, not substrate).
-After the cut, every remaining core wake follows a substrate
-mutation.
+#118 preserved this contract: the new in-place
+`apply_port_energy_reserve` and the cancel-time
+`release_energy_reservation` both mutate substrate without
+touching the wake channel. After the cut, every remaining core
+wake follows a substrate mutation.
 
 ## 3. State partition
 

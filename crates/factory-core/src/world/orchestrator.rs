@@ -4036,7 +4036,11 @@ mod power_consumer_sidecar_tests {
             let mut seg = seg_arc.lock().unwrap();
             let buffers = seg.power_buffers_mut();
             buffers.add_energy(r.local, 500);
-            assert!(buffers.consume_amount(r.local, 200));
+            // Post-#118: `consume_amount` is infallible bookkeeping —
+            // reserve first.
+            assert!(buffers.slot_reserve_energy(r.local, 200));
+            buffers.consume_amount(r.local, 200);
+            assert_eq!(buffers.buffer_level(r.local), 300);
         }
 
         assert_eq!(
