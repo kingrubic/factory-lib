@@ -324,7 +324,26 @@ impl SpatialTick {
 ///   stable); only the seed values differ for multi-segment
 ///   `SegmentBuilder` scenarios. `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 11;
+/// - `12`: post-#118 review #121 footgun-1 — drone-private
+///   `SchedulerEventKind::DeliveryCleanup { demander: PortId }`
+///   variant on `SegmentSpatialState.scheduler_apply_queue` (the
+///   queue rides `SpatialSnapshot.segment_spatial` /
+///   `SpatialWorldBundle.segment_spatial` → `SaveBlob`).
+///   `SchedulerEventKindTag` gains the matching `DeliveryCleanup`
+///   discriminant for cancel-lane masking. The pre-#121 `pending_requests`
+///   cleanup inline in `apply_core_effect`'s `PortDeposit` arm is
+///   relocated to `apply_scheduler_event`'s new `DeliveryCleanup`
+///   arm; `SpatialSim::enqueue_flight_events` /
+///   `collect_flight_events` enqueue the cleanup at delivery_tick
+///   alongside the substrate `PortDeposit`. The substrate seam is
+///   now genuinely namespace-agnostic (a hypothetical second composition
+///   addon that emits `PortDeposit` with a colliding correlation
+///   cannot reach `pending_requests`). `cancel_sweep_kinds` adds the
+///   tag to `OwnerKilledOutbound` + `Converted` spatial masks in
+///   lockstep with the substrate `Deposit` sweep. `factory_core::world::SAVE_VERSION
+///   12 → 13` bumps in parallel (same enum); `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (spatial wire only).
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 12;
 
 #[cfg(test)]
 mod tests {

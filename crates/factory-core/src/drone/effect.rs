@@ -73,23 +73,31 @@ use factory_spatial_types::FlightDisposition;
 /// one request id; `RequestId` is monotonic per segment and never
 /// reused in a session).
 ///
-/// **Correlation namespace contract (post-Phase-7 review D4):**
-/// `CoreCorrelationId` is a drone-`RequestId` namespace in production.
-/// `factory_spatial::SpatialSim`'s `apply_core_effect`'s
-/// `PortDeposit` arm calls
+/// **Correlation namespace contract (post-Phase-7 review D4 / post-#118
+/// review #121 footgun-1):** `CoreCorrelationId` is a drone-`RequestId`
+/// namespace in production today. Pre-#121 footgun-1,
+/// `apply_core_effect`'s `PortDeposit` arm called
 /// `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
-/// treating every `PortDeposit` as a drone-flight delivery. A future
-/// second composition addon (`factory_spatial::composition::Addon`)
-/// that enqueues [`CoreEffect::PortDeposit`] with a colliding
-/// `correlation` value will silently clear a drone `pending_request`
-/// and wake the wrong station. A second consumer MUST either (a) use
-/// a disjoint `RequestId.segment_index` partition, (b) carry its own
-/// per-consumer pending-requests map, or (c) co-design with the drone
-/// subsystem to move `pending_requests.remove` out of
-/// `apply_core_effect` into a drone-specific post-drain pass.
+/// treating every `PortDeposit` as a drone-flight delivery — a
+/// silent footgun for any second composition addon emitting
+/// `PortDeposit` with a colliding correlation. **Post-#121 footgun-1**
+/// (option (c) chosen): `apply_core_effect`'s `PortDeposit` arm no
+/// longer touches `pending_requests`. The demander-side cleanup
+/// relocated to a drone-private
+/// `factory_spatial::SchedulerEventKind::DeliveryCleanup { demander }`
+/// event on `SegmentSpatialState.scheduler_apply_queue` (the enum
+/// lives in `factory-spatial`; only the drone subsystem can enqueue
+/// this variant). The substrate seam is namespace-agnostic by
+/// construction: a future second consumer may emit `PortDeposit` with
+/// any `correlation` value (including ones colliding with live drone
+/// requests) without disturbing the drone's pending ledger. Each
+/// consumer owns its own correlation lookup; the substrate `correlation`
+/// field carries the consumer-private id through the substrate seam
+/// for the consumer's own post-drain pass.
 ///
 /// See `docs/claude/closed-core-boundary.md` §5.2 for the full
-/// extensibility analysis.
+/// extensibility analysis and the regression test
+/// `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
 pub type CoreCorrelationId = RequestId;
 
 /// The belt-coupled port endpoint identity: a cross-segment reference

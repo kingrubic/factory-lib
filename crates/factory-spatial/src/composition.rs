@@ -76,15 +76,28 @@
 //! fan-out to multiple consumers is deliberately out of scope until a
 //! second channel-consuming addon is designed.
 //!
-//! ## Correlation namespace contract
+//! ## Correlation namespace contract (RESOLVED post-#118 review #121 footgun-1)
 //!
 //! [`factory_core::drone::effect::CoreCorrelationId`] is a drone
-//! `RequestId` namespace (post-Phase-7 review D4). A second addon
-//! that enqueues a `PortDeposit` with a colliding `correlation` value
-//! will silently clear a drone `pending_request`. A future second
-//! consumer MUST use a disjoint correlation namespace (e.g. a separate
-//! `RequestId.segment_index` partition) or carry its own per-consumer
-//! pending-requests map. See
+//! `RequestId` namespace in production. Pre-#121 footgun-1 a colliding
+//! second-addon `PortDeposit` would silently destroy the drone's
+//! `pending_requests` entry via the inline cleanup in
+//! `apply_core_effect`'s `PortDeposit` arm.
+//!
+//! **Post-#121 footgun-1**: that cleanup relocated to a drone-private
+//! [`SchedulerEventKind::DeliveryCleanup`](crate::segment_spatial_state::SchedulerEventKind::DeliveryCleanup)
+//! variant on `SegmentSpatialState.scheduler_apply_queue`, enqueued by
+//! the drone at flight commit (paired with the substrate `PortDeposit`
+//! via the `compose_delivery_cleanup` helper). The substrate seam is
+//! now namespace-agnostic by composition discipline — the enum and
+//! its enqueue site both live in this crate, so by ownership
+//! convention only the drone subsystem enqueues this variant. (The
+//! type itself is `pub` — Rust visibility doesn't enforce the
+//! contract; composition discipline does. A future second addon may
+//! ship its own scheduler-event-equivalent without colliding here.)
+//! A future second consumer plugs into the substrate seam with any
+//! `correlation` value without disturbing drone state; each consumer
+//! owns its own correlation lookup. See
 //! [`closed-core-boundary.md`](../../../../docs/claude/closed-core-boundary.md)
 //! §5.2.
 //!

@@ -680,6 +680,164 @@ fn two_addons_both_draining_port_observables_trips_assert() {
     );
 }
 
+// =============================================================================
+// Post-#118 review #121 footgun-1 — substrate `PortDeposit` namespace
+// isolation: a second composition addon's colliding-correlation
+// `PortDeposit` MUST NOT touch the drone's `pending_requests`.
+// =============================================================================
+//
+// Pre-fix `apply_core_effect`'s `PortDeposit` arm did
+// `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
+// which silently corrupted the drone's reservation ledger if a second
+// addon emitted a `PortDeposit` with a colliding correlation. The fix
+// relocates the cleanup to a drone-private `SchedulerEventKind::DeliveryCleanup`
+// event on `scheduler_apply_queue` (drone enum, drone-owned queue).
+//
+// This regression test composes the production `SpatialSim` with a
+// test-only addon that DELIBERATELY enqueues a substrate `PortDeposit`
+// with a correlation matching a live drone `pending_requests` entry,
+// then asserts the drone's pending is INTACT post-fix.
+
+/// Test-only addon that enqueues a single substrate `PortDeposit` on
+/// `target_port` at `target_tick`, with the supplied `correlation`.
+/// `target_port` is set to the demander's real `(station, slot)`
+/// captured from the live `pending_requests` entry; deposit `item` /
+/// `qty` are 0 so `add_items` is a no-op (we only care about the
+/// `pending_requests` side effect, not the substrate items).
+struct CollidingDepositAddon {
+    target_port: CorePort,
+    target_tick: Ticks,
+    correlation: RequestId,
+    fired: bool,
+}
+
+impl Addon for CollidingDepositAddon {
+    fn reconcile(&mut self, _core: &mut Universe) {}
+    fn plan(&mut self, core: &Universe) {
+        if self.fired {
+            return;
+        }
+        let seg_arc = core
+            .segment_arc(self.target_port.segment)
+            .expect("segment exists");
+        let mut seg = seg_arc.lock().expect("segment lock poisoned");
+        let port = seg.port_state_mut();
+        port.enqueue_effect(
+            self.target_tick,
+            EnqueuedEffect {
+                correlation: self.correlation,
+                kind: EffectKind::Deposit,
+                effect: CoreEffect::PortDeposit {
+                    port: self.target_port,
+                    item: 0,
+                    qty: 0,
+                },
+            },
+        );
+        self.fired = true;
+    }
+    fn apply_due_effects(&mut self, _core: &Universe) {}
+    fn observe(&mut self, _core: &Universe) {}
+}
+
+/// Captures the first live pending-requests correlation across the
+/// scenario's demander segments (1 and 2 in `build_drone_universe`).
+/// Returns `(segment, correlation)`; panics if no pending is live yet.
+fn first_pending_correlation(
+    spatial: &SpatialSim,
+    demander_segs: &[SegmentId],
+) -> (SegmentId, RequestId) {
+    for &seg_id in demander_segs {
+        if let Some(mtx) = spatial.segment_spatial(seg_id) {
+            let state = mtx.lock().expect("spatial lock poisoned");
+            if let Some((corr, _)) = state.pending_requests().iter().next() {
+                return (seg_id, *corr);
+            }
+        }
+    }
+    panic!("no live pending_requests on any demander segment");
+}
+
+#[test]
+fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
+    let (mut universe, mut spatial) = build_drone_universe();
+
+    // Warm up: run the drone scenario until a flight has committed
+    // and the demander's `pending_requests` is non-empty. The baseline
+    // 1s2d sequence first inserts a pending around tick ~5-10 (demand
+    // gen → network match → flight emission); 16 ticks is well past
+    // that threshold and well before the first delivery (~tick 12+).
+    for _ in 0..16 {
+        spatial.tick(&mut universe);
+    }
+
+    let demander_segs = [SegmentId::new(1, 0), SegmentId::new(2, 0)];
+    let (demander_seg, victim_correlation) = first_pending_correlation(&spatial, &demander_segs);
+
+    // Snapshot the victim's full pending entry so we can assert it
+    // survives the colliding deposit.
+    let pending_before = spatial
+        .segment_spatial(demander_seg)
+        .expect("segment_spatial entry present")
+        .lock()
+        .expect("spatial lock poisoned")
+        .pending_requests()
+        .get(&victim_correlation)
+        .copied()
+        .expect("victim correlation present at snapshot time");
+
+    // Compose [SpatialSim, CollidingDepositAddon]. The addon enqueues
+    // its colliding `PortDeposit` at the next tick (== universe's
+    // current_tick), targeting the demander's real `(station, slot)`
+    // captured from the live pending. Pre-fix the cleanup keyed on
+    // `cp.port.station/slot` (the deposit's port), so SAME-port
+    // collisions still corrupted `pending_requests` via the destructive
+    // `.remove`. Post-fix the substrate seam is namespace-agnostic ⇒
+    // the cleanup doesn't run at all.
+    let next_tick = universe.current_tick();
+    let mut collider = CollidingDepositAddon {
+        target_port: CorePort {
+            segment: demander_seg,
+            port: PortId {
+                station: pending_before.station_id,
+                slot: pending_before.slot_id,
+            },
+        },
+        target_tick: next_tick,
+        correlation: victim_correlation,
+        fired: false,
+    };
+
+    CompositionDriver::run(
+        &mut universe,
+        &mut [
+            &mut spatial as &mut dyn Addon,
+            &mut collider as &mut dyn Addon,
+        ],
+    );
+
+    // Post-fix: the substrate `PortDeposit` arm no longer touches
+    // `pending_requests`. The drone-private `DeliveryCleanup` events
+    // ride `scheduler_apply_queue` (which `CollidingDepositAddon`
+    // never writes to). So the victim's pending MUST be intact.
+    let pending_after = spatial
+        .segment_spatial(demander_seg)
+        .expect("segment_spatial entry present")
+        .lock()
+        .expect("spatial lock poisoned")
+        .pending_requests()
+        .get(&victim_correlation)
+        .copied();
+    assert_eq!(
+        pending_after,
+        Some(pending_before),
+        "post-#121 footgun-1: a colliding substrate `PortDeposit` from a \
+         non-drone composition addon MUST NOT remove the drone's pending_requests \
+         entry. Pre-fix the inline `pending_requests.remove(&ee.correlation)` \
+         inside `apply_core_effect`'s `PortDeposit` arm destroyed it silently.",
+    );
+}
+
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "channel-ownership contract violated")]

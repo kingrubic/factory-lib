@@ -145,12 +145,21 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
 /// returning `&[EffectKind]`:
 /// * `OwnerKilledOutbound` (was `[Dispatch, Pickup, Delivery, Return]`)
 ///   ⇒ substrate `[EnergyWithdraw, Withdraw, Deposit]` + spatial
-///   `[Dispatch, Return]`.
+///   `[Dispatch, Return, DeliveryCleanup]`. **Post-#121 footgun-1**:
+///   `DeliveryCleanup` was added to the spatial mask in lockstep
+///   with the substrate `Deposit` — cargo never reaches the
+///   demander, so the cleanup must not fire either. The cancel path
+///   (`SpatialSim::cancel` step 1) continues to own the demander-
+///   side `pending_requests.remove` directly for this disposition.
 /// * `OwnerKilledReturning` (was `[Return]`) ⇒ substrate `[]` +
-///   spatial `[Return]` (return-tick has no substrate side post-#105).
+///   spatial `[Return]` (return-tick has no substrate side post-#105;
+///   `DeliveryCleanup` already fired at delivery tick → not in mask).
 /// * `Converted { .. }` (was `[Pickup, Delivery, Return]`) ⇒ substrate
-///   `[Withdraw, Deposit]` + spatial `[Return]`. **`EnergyWithdraw` is
-///   intentionally OMITTED** (#118 contract): a Converted flight still
+///   `[Withdraw, Deposit]` + spatial `[Return, DeliveryCleanup]`.
+///   **Post-#121 footgun-1**: same rationale as `OwnerKilledOutbound`
+///   — cargo returns to source instead of delivering, so the paired
+///   `DeliveryCleanup` event must also sweep. `EnergyWithdraw` is
+///   intentionally OMITTED (#118 contract): a Converted flight still
 ///   physically flies a round-trip on the re-routed return, so the
 ///   energy is genuinely consumed at `dispatch_tick`. The
 ///   `PortEnergyWithdraw` stays queued and the reservation taken at
@@ -181,6 +190,7 @@ fn cancel_sweep_kinds(disposition: FlightDisposition) -> CancelMasks {
             spatial: &[
                 SchedulerEventKindTag::Dispatch,
                 SchedulerEventKindTag::Return,
+                SchedulerEventKindTag::DeliveryCleanup,
             ],
         },
         FlightDisposition::OwnerKilledReturning => CancelMasks {
@@ -189,10 +199,49 @@ fn cancel_sweep_kinds(disposition: FlightDisposition) -> CancelMasks {
         },
         FlightDisposition::Converted { .. } => CancelMasks {
             substrate: &[EffectKind::Withdraw, EffectKind::Deposit],
-            spatial: &[SchedulerEventKindTag::Return],
+            spatial: &[
+                SchedulerEventKindTag::Return,
+                SchedulerEventKindTag::DeliveryCleanup,
+            ],
         },
         FlightDisposition::AgedOut => CancelMasks::EMPTY,
     }
+}
+
+/// Composes the drone-private `DeliveryCleanup` event paired with a
+/// flight's substrate `PortDeposit` (post-#121 footgun-1). Returned
+/// triple is `(demander_segment, delivery_tick, event)` — the caller
+/// routes onto the appropriate `SegmentSpatialState`.
+///
+/// The `demander` `PortId` derived here equals the substrate
+/// `PortDeposit`'s `port` (verified by `core_effect_for`'s
+/// `EffectKind::Deposit` arm — both use the same direction-keyed
+/// `(dst, dst_slot)` / `(src, src_slot)` table). `apply_scheduler_event`
+/// `debug_assert!`s the match against the `pending` entry's
+/// `(station_id, slot_id)` at fire time as the loud-fail tripwire for
+/// any mis-enqueueing regression.
+fn compose_delivery_cleanup(flight: &FlightInfo) -> (SegmentId, Ticks, SchedulerApplyEvent) {
+    let (segment, station, slot, delivery_tick) = match flight.direction {
+        FlightDirection::Push => (
+            flight.dst.segment,
+            flight.dst.local,
+            flight.dst_slot,
+            flight.dst_arrival_tick,
+        ),
+        FlightDirection::Pull => (
+            flight.src.segment,
+            flight.src.local,
+            flight.src_slot,
+            flight.return_tick,
+        ),
+    };
+    let event = SchedulerApplyEvent {
+        correlation: flight.request_id,
+        kind: SchedulerEventKind::DeliveryCleanup {
+            demander: PortId { station, slot },
+        },
+    };
+    (segment, delivery_tick, event)
 }
 
 /// Ensures `gens[idx]` is a valid slot by zero-extending the Vec if needed.
@@ -823,6 +872,30 @@ impl SpatialSim {
                 flight.return_tick,
                 return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
             );
+        }
+
+        // Post-#121 footgun-1: pair the substrate `PortDeposit` with a
+        // drone-private `DeliveryCleanup` on the demander segment's
+        // `scheduler_apply_queue` at the same delivery tick. The
+        // cleanup carries the demander port (== the `PortDeposit`'s
+        // `port` by construction; `compose_delivery_cleanup` uses the
+        // same per-direction `(dst, dst_slot)` / `(src, src_slot)`
+        // table as `core_effect_for(Deposit, flight)`). A committed
+        // flight implies a live demander spatial entry (demand-gen
+        // ran on the demander segment, which means it had a spatial
+        // entry then); the `debug_assert!` is the invariant
+        // tripwire (codex DIFF-GO suggestion #2).
+        let (demander_seg, delivery_tick_for_cleanup, cleanup_event) =
+            compose_delivery_cleanup(flight);
+        debug_assert!(
+            self.segment_spatial.contains_key(&demander_seg),
+            "DeliveryCleanup enqueue: demander_seg {:?} has no spatial entry — \
+             a committed flight implies a live demander spatial entry",
+            demander_seg,
+        );
+        if let Some(spatial_mut) = self.segment_spatial.get(&demander_seg) {
+            let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
+            spatial.enqueue_scheduler_event(delivery_tick_for_cleanup, cleanup_event);
         }
 
         // Render registry.
@@ -1897,13 +1970,14 @@ impl SpatialSim {
                 },
             ));
 
-        // Spatial scheduler events — both on owner (= flight.src).
+        // Spatial scheduler events — Dispatch + Return on owner
+        // (= flight.src).
         let owner = PortId {
             station: flight.src.local,
             slot: StationSlotId(0),
         };
-        let bucket = spatial_per_segment.entry(flight.src.segment).or_default();
-        bucket.push((
+        let owner_bucket = spatial_per_segment.entry(flight.src.segment).or_default();
+        owner_bucket.push((
             flight.dispatch_tick,
             SchedulerApplyEvent {
                 correlation: flight.request_id,
@@ -1913,10 +1987,22 @@ impl SpatialSim {
                 },
             },
         ));
-        bucket.push((
+        owner_bucket.push((
             flight.return_tick,
             return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
         ));
+
+        // Post-#121 footgun-1: `DeliveryCleanup` on the demander
+        // segment at delivery tick (mirrors `enqueue_flight_events`).
+        // The shared `compose_delivery_cleanup` helper keeps the two
+        // ingress paths in lockstep — same per-direction routing as
+        // `core_effect_for(Deposit, flight)`.
+        let (demander_seg, delivery_tick_for_cleanup, cleanup_event) =
+            compose_delivery_cleanup(flight);
+        spatial_per_segment
+            .entry(demander_seg)
+            .or_default()
+            .push((delivery_tick_for_cleanup, cleanup_event));
 
         // Render registry — same per-flight point as pre-P2.
         self.upsert_active_flight(*flight);
@@ -3413,6 +3499,7 @@ impl crate::composition::Addon for SpatialSim {
                 // tick 14+, `disposition_apply_matrix` unchanged).
                 for se in &scheduler_events {
                     crate::segment_spatial_state::apply_scheduler_event(
+                        port,
                         &mut spatial,
                         id,
                         current_tick,
@@ -3423,6 +3510,16 @@ impl crate::composition::Addon for SpatialSim {
                         SchedulerEventKind::Dispatch { owner, .. }
                         | SchedulerEventKind::Return { owner, .. } => {
                             affected_stations.push(owner.station);
+                        }
+                        SchedulerEventKind::DeliveryCleanup { demander } => {
+                            // Post-#121 footgun-1: the cleanup clears
+                            // the demander slot's reservation, which
+                            // `StationCacheEntry` mirrors via
+                            // `reserved_incoming`. Symmetric to the
+                            // Dispatch/Return dirty-tracking +
+                            // matches the legacy in-`apply_core_effect`
+                            // PortDeposit arm's effect on this slot.
+                            affected_stations.push(demander.station);
                         }
                     }
                 }

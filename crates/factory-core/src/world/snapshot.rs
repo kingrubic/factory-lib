@@ -490,7 +490,20 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   parallel (`Segment` rides the wire via `UniverseSnapshot.segments`
 ///   / `WorldSnapshotBundle.segments`). `SPATIAL_PROTOCOL_VERSION`
 ///   unchanged (spatial wire never carries `CoreEffect`).
-pub const SAVE_VERSION: u32 = 12;
+/// - `13`: post-#118 review #121 footgun-1 — drone-private
+///   `SchedulerEventKind::DeliveryCleanup { demander: PortId }`
+///   variant. The substrate `PortDeposit` arm in `apply_core_effect`
+///   no longer touches `pending_requests`; the demander-side cleanup
+///   now rides the drone-private `SegmentSpatialState.scheduler_apply_queue`
+///   at delivery_tick (enqueued by `SpatialSim::enqueue_flight_events`
+///   / `collect_flight_events` alongside the substrate `PortDeposit`,
+///   swept in lockstep by `cancel_sweep_kinds` for `OwnerKilledOutbound`
+///   / `Converted`). `SPATIAL_PROTOCOL_VERSION 11 → 12` bumps in
+///   parallel (the new variant rides via `SegmentSpatialState`'s
+///   `scheduler_apply_queue` archived in `SpatialSnapshot` /
+///   `SpatialWorldBundle`). `factory_protocol::PROTOCOL_VERSION`
+///   unchanged (spatial wire only; `CoreEffect` shape unchanged).
+pub const SAVE_VERSION: u32 = 13;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

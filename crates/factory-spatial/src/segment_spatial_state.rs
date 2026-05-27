@@ -77,6 +77,22 @@ pub enum SchedulerEventKind {
     /// `StationDrone In`). No substrate effect at return-tick (a bare
     /// drone return moves nothing in the graph — codex C3-validated).
     Return { owner: PortId, mode: TransportMode },
+    /// Delivery-tick demander-side cleanup (post-#118 review #121
+    /// footgun-1). Carries the demander's [`PortId`] (== the substrate
+    /// `PortDeposit`'s port at the same `(segment, tick, correlation)`).
+    /// `apply_scheduler_event`'s arm removes the matching
+    /// `pending_requests` entry and clears the demander slot's
+    /// `reserved_incoming`. Replaces the pre-#121 inline
+    /// `spatial.pending_requests.remove(&ee.correlation)` block inside
+    /// `apply_core_effect`'s `PortDeposit` arm — that block was a
+    /// drone-namespace lookup at a substrate-named seam (a footgun for
+    /// a hypothetical second composition addon that emits
+    /// `PortDeposit` with a colliding correlation). Routing the
+    /// cleanup through the drone-private `scheduler_apply_queue`
+    /// gives the substrate seam genuine namespace isolation by
+    /// construction (the enum lives in `factory-spatial` — only the
+    /// drone subsystem can enqueue this variant).
+    DeliveryCleanup { demander: PortId },
 }
 
 /// Discriminant-only tag for [`SegmentSpatialState::sweep_scheduler_events`]
@@ -86,6 +102,7 @@ pub enum SchedulerEventKind {
 pub enum SchedulerEventKindTag {
     Dispatch,
     Return,
+    DeliveryCleanup,
 }
 
 impl SchedulerEventKind {
@@ -95,6 +112,7 @@ impl SchedulerEventKind {
         match self {
             SchedulerEventKind::Dispatch { .. } => SchedulerEventKindTag::Dispatch,
             SchedulerEventKind::Return { .. } => SchedulerEventKindTag::Return,
+            SchedulerEventKind::DeliveryCleanup { .. } => SchedulerEventKindTag::DeliveryCleanup,
         }
     }
 }
@@ -458,11 +476,16 @@ impl SegmentSpatialState {
 /// * `PortWithdraw` — `-= item_count`; append an
 ///   [`AppliedPortWithdraw`] to `log` for the capacity
 ///   reconstruction; **no wake**.
-/// * `PortDeposit` — `+= item_count`; clear the correlated
-///   incoming reservation iff a pending request exists; wake the
-///   port **unconditionally** (intrinsic to items arriving — see
+/// * `PortDeposit` — `+= item_count`; wake the port
+///   **unconditionally** (intrinsic to items arriving — see
 ///   `closed-core-boundary.md` §2.4 "no raw 'wake this entity' core
-///   primitive").
+///   primitive"). **Post-#121 footgun-1**: the demander-side
+///   reservation clear + `pending_requests` removal that was
+///   previously inline here now rides the drone-private
+///   [`SchedulerEventKind::DeliveryCleanup`] event on
+///   `scheduler_apply_queue`, enqueued by the drone at flight commit
+///   alongside the `PortDeposit`. The substrate seam is therefore
+///   namespace-agnostic by construction.
 /// * `PortEnergyWithdraw` — debit `qty` from the node's power
 ///   buffer (clamp / brownout); **no wake**. No agent-domain
 ///   side-effects — the dispatch-tick reservoir decrement is a
@@ -518,13 +541,17 @@ pub fn apply_core_effect(
             }
             port.station_arrays
                 .add_items(cp.port.station, cp.port.slot, qty);
-            if let Some(pending) = spatial.pending_requests.remove(&ee.correlation) {
-                port.station_arrays.slot_clear_incoming_reservation(
-                    cp.port.station,
-                    cp.port.slot,
-                    pending.reserved_quantity,
-                );
-            }
+            // Post-#121 footgun-1: the `pending_requests.remove` +
+            // `slot_clear_incoming_reservation` that lived inline here
+            // moved to `apply_scheduler_event`'s `DeliveryCleanup` arm.
+            // The drone subsystem enqueues a matching `DeliveryCleanup`
+            // event on the demander segment's drone-private
+            // `scheduler_apply_queue` at the same delivery tick (see
+            // `SpatialSim::enqueue_flight_events` /
+            // `collect_flight_events`). The substrate seam is now
+            // namespace-agnostic — a hypothetical second addon
+            // emitting `PortDeposit` with a colliding correlation
+            // cannot reach `pending_requests` from here.
             // Phase 7a-ii: `is_awake` relocated to the spatial-owned
             // `station_index`.
             spatial.station_index.wake(cp.port.station);
@@ -591,14 +618,24 @@ pub fn apply_core_effect(
 /// * `Return { owner, mode }` — `return_drone_for_mode` (reservoir
 ///   increment) + `wake(owner.station)` (matches the deleted
 ///   `StationDrone In` arm).
+/// * `DeliveryCleanup { demander }` — **post-#121 footgun-1**:
+///   `pending_requests.remove(&event.correlation)` + (if Some)
+///   `slot_clear_incoming_reservation` on the demander slot. Replaces
+///   the pre-#121 inline cleanup inside `apply_core_effect`'s
+///   `PortDeposit` arm; drone-private (the enum variant lives in
+///   `factory-spatial`). No wake — the paired substrate `PortDeposit`
+///   wakes the deposit-target station already (same `(segment, tick)`,
+///   substrate drain runs first). The `port` parameter is required
+///   here to call `slot_clear_incoming_reservation`.
 ///
 /// No `owner.segment != segment` guard — scheduler events are always
-/// enqueued onto the owner segment by
-/// `SpatialSim::enqueue_flight_events` (targets `flight.src.segment`
-/// for Dispatch/Return) and by the Converted re-queue in
-/// `SpatialSim::cancel` (uses `f.src_segment`). There is no
-/// misrouting path that needs a defensive guard.
+/// enqueued onto the appropriate segment (Dispatch/Return on
+/// `flight.src.segment` per the owner contract; `DeliveryCleanup` on
+/// the demander segment per `SpatialSim::enqueue_flight_events`'s
+/// per-direction routing). There is no misrouting path that needs a
+/// defensive guard.
 pub fn apply_scheduler_event(
+    port: &mut SegmentPortState,
     spatial: &mut SegmentSpatialState,
     _segment: SegmentId,
     current_tick: Ticks,
@@ -638,6 +675,51 @@ pub fn apply_scheduler_event(
                 .station_index
                 .return_drone_for_mode(owner.station, mode);
             spatial.station_index.wake(owner.station);
+        }
+        SchedulerEventKind::DeliveryCleanup { demander } => {
+            // Post-#121 footgun-1: drone-private cleanup for a
+            // successfully-delivered flight. The paired substrate
+            // `PortDeposit` ran first (substrate drain precedes
+            // spatial drain in `SpatialSim::apply_due_effects`); this
+            // arm now does the demander-side reservation cleanup that
+            // used to ride inline in `apply_core_effect`'s
+            // `PortDeposit` arm.
+            //
+            // The `demander` payload duplicates the authoritative
+            // `(station_id, slot_id)` stored on the `PendingRequest`
+            // entry — the debug_assert below loud-fails if the two
+            // disagree, catching a mis-enqueued `DeliveryCleanup`
+            // before it can debit the wrong slot in release builds
+            // (per codex round-2 must-fix). Production clears use the
+            // pending entry's fields (authoritative), not `demander`.
+            //
+            // Cancel-lane interaction: the same `pending_requests`
+            // entry is also cleared by `SpatialSim::cancel` for
+            // `OwnerKilledOutbound` / `Converted` dispositions — those
+            // dispositions also sweep this `DeliveryCleanup` event
+            // (see `cancel_sweep_kinds`), so the cancel + cleanup are
+            // mutually exclusive by construction. `OwnerKilledReturning`
+            // arrives AFTER delivery; pending is already removed; the
+            // `if let Some` guard short-circuits.
+            if let Some(pending) = spatial.pending_requests.remove(&event.correlation) {
+                debug_assert_eq!(
+                    pending.station_id, demander.station,
+                    "DeliveryCleanup demander/pending station mismatch (correlation {:?}): \
+                     pending {:?}, event {:?}",
+                    event.correlation, pending.station_id, demander.station,
+                );
+                debug_assert_eq!(
+                    pending.slot_id, demander.slot,
+                    "DeliveryCleanup demander/pending slot mismatch (correlation {:?}): \
+                     pending {:?}, event {:?}",
+                    event.correlation, pending.slot_id, demander.slot,
+                );
+                port.station_arrays.slot_clear_incoming_reservation(
+                    pending.station_id,
+                    pending.slot_id,
+                    pending.reserved_quantity,
+                );
+            }
         }
     }
 }

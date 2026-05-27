@@ -369,25 +369,35 @@ lands:
    drainer that picks any of these channels MUST share the existing
    owner or co-design a fan-out wrapper — the regression is now
    caught at debug-time, not silently in production.
-2. **Correlation-namespace collision.** `CoreCorrelationId =
-   RequestId` ([`effect.rs:68`](../../crates/factory-core/src/drone/effect.rs))
-   is a drone-`RequestId` namespace, and `apply_core_effect`'s
-   `PortDeposit` arm calls `spatial.pending_requests.remove(&ee.correlation)`
-   ([`segment_spatial_state.rs:395`](../../crates/factory-spatial/src/segment_spatial_state.rs))
-   to clear an incoming reservation. A second pushing consumer must
-   either use collision-free correlations (e.g. a disjoint
-   `RequestId.segment_index` partition) or carry its own per-consumer
-   pending-requests map so the substrate→spatial lookup it triggers
-   is unambiguous. This is not a #110-style queue-ordering issue and
-   wasn't in #110's scope; it's tracked here as a forward-looking
-   note so the next consumer doesn't trip on it silently.
-   **Post-Phase-7 review D4 documentation:** the type alias
-   `CoreCorrelationId` carries an explicit doc-comment warning that
-   names this contract and points back to this section. Doc-only —
-   the architectural fix (move `pending_requests.remove` out of
-   `apply_core_effect` into a drone-specific post-drain pass) is
-   deferred until a concrete second consumer needs the namespace
-   separation.
+2. **Correlation-namespace collision (RESOLVED post-#118 review #121
+   footgun-1).** Pre-fix `apply_core_effect`'s `PortDeposit` arm called
+   `spatial.pending_requests.remove(&ee.correlation)`
+   unconditionally — a drone-`RequestId` namespace lookup at a
+   substrate-named seam. A second composition addon emitting
+   `CoreEffect::PortDeposit` with a colliding correlation would
+   silently destroy the drone's pending and mis-decrement an
+   unrelated slot's `reserved_incoming`. **Fix (option (c))**: the
+   demander-side cleanup relocated to a new drone-private
+   [`SchedulerEventKind::DeliveryCleanup { demander: PortId }`](../../crates/factory-spatial/src/segment_spatial_state.rs)
+   variant on `SegmentSpatialState.scheduler_apply_queue`. The drone
+   subsystem enqueues both halves at flight commit
+   (`SpatialSim::enqueue_flight_events` / `collect_flight_events`)
+   via the shared `compose_delivery_cleanup` helper; cancel-lane
+   `cancel_sweep_kinds` sweeps `DeliveryCleanup` in lockstep with the
+   substrate `Deposit` for `OwnerKilledOutbound` / `Converted`. The
+   `apply_core_effect` `PortDeposit` arm is now purely substrate
+   (`add_items` + `wake`); the substrate seam is genuinely
+   namespace-agnostic by construction (the enum lives in
+   `factory-spatial`; only the drone subsystem can enqueue this
+   variant). Regression test:
+   `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
+   Bumps: `SAVE_VERSION 12 → 13` + `SPATIAL_PROTOCOL_VERSION 11 → 12`
+   (new variant on the archived scheduler queue); `factory_protocol::PROTOCOL_VERSION`
+   unchanged. State_traj re-recorded for 4/5 parity goldens
+   (wake_traj BYTE-IDENTICAL; the re-record is the motivated
+   cleanup-order shift from substrate-loop to spatial-loop within
+   the same per-segment lock, lockstep-safe via the SPATIAL_PROTOCOL
+   bump).
 3. **Ambient wake-trace ownership.** `wake_trace::current_tick` is
    per-thread ambient state that the parity oracle hashes per-tick.
    It MUST be set exactly once per orchestrator tick.
