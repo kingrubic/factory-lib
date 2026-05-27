@@ -234,14 +234,28 @@ until a real second *spatial* sim is designed. `factory-core` gains
 **no** `Addon`/`CompositionDriver` knowledge, **no** new public API,
 **no** Cargo edge — the closed-core proof (`cargo tree -e normal -p
 factory-core ⊅ factory-spatial`, `tests/closed_core_boundary.rs`) is
-untouched. **Channel-ownership contract:** each core→addon channel
-(`drain_structural_log`, the per-segment effect queue) has exactly one
-consuming addon; a generic fan-out to multiple consumers is out of
-scope until a second channel-consuming addon exists. The composition
-test (`crates/factory-spatial/tests/composition.rs`, Step 6a-ii) is the
-executable proof: phase order + single trailing advance, addon
-isolation + `take_outputs` recovery equality, cross-addon ordering,
-negative control.
+untouched. **Channel-ownership contract:** each core→addon channel —
+`drain_structural_log` (Universe-resident), `drain_effects_at` +
+`take_port_observables` (per-segment, core-resident), and
+`drain_scheduler_events_at` (per-segment, addon-resident on
+`SpatialSim.segment_spatial`) — has exactly one consuming addon per
+orchestrator tick. **All four are runtime debug-asserted** (D3 +
+post-#118 review #121 footgun-2): a second tick-time drain fires
+`debug_assert!` instead of silently returning an empty `Vec`. Per-tick
+reset is split: core-resident counters reset via
+`Universe::reset_per_tick_segment_drain_counters` from
+`CompositionDriver::run`; the spatial-resident counter resets via
+`SpatialSim::reset_segment_spatial_drain_counters` inside
+`SpatialSim::reconcile` (addon owns the channel, addon owns the
+reset). A generic fan-out to multiple consumers is out of scope until
+a second channel-consuming addon exists; the runtime asserts are the
+backstop for any future second drainer that lands without co-design.
+The composition test (`crates/factory-spatial/tests/composition.rs`,
+Step 6a-ii + post-#118 footgun-2 follow-up) is the executable proof:
+phase order + single trailing advance, addon isolation +
+`take_outputs` recovery equality, cross-addon ordering, negative
+control, plus solitary-drain-reset and double-drain-panic regressions
+per channel.
 
 ## Byte-identity contract
 

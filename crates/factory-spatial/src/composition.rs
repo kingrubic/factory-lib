@@ -49,13 +49,27 @@
 //!   `debug_assert!` (post-Phase-7 review D3). Reset by
 //!   [`CompositionDriver::run`] at tick start via the new
 //!   [`Universe::reset_per_tick_drain_counters`].
-//! - Per-segment `drain_effects_at`, `drain_scheduler_events_at`,
-//!   `Segment::take_port_observables` — second call returns an empty
-//!   `Vec` (`mem::take` semantics). Not panic-guarded today; a future second
-//!   addon that drains any of these MUST either share the drainer with
-//!   the existing owner or co-design a fan-out wrapper. Doc-only for
-//!   now — there is no concrete second consumer to validate against
-//!   (`feedback_validate_problem_statement_before_design`).
+//! - Per-segment [`factory_core::drone::SegmentPortState::drain_effects_at`] +
+//!   [`factory_core::world::Segment::take_port_observables`] —
+//!   **runtime debug-asserted** (post-#118 review #121 footgun-2):
+//!   second tick-time call fires `debug_assert!` instead of silently
+//!   returning an empty `Vec` (`BTreeMap::remove` / `mem::take`
+//!   semantics, respectively). Reset per-segment by
+//!   [`CompositionDriver::run`] via the new
+//!   [`Universe::reset_per_tick_segment_drain_counters`] (iterates
+//!   every segment, debug-only).
+//! - Per-segment [`crate::SegmentSpatialState::drain_scheduler_events_at`] —
+//!   **runtime debug-asserted** (post-#118 review #121 footgun-2):
+//!   same shape as the two core-resident drains. Reset inside the
+//!   addon's first hook ([`crate::SpatialSim::reconcile`]) via
+//!   [`crate::SpatialSim::reset_segment_spatial_drain_counters`] —
+//!   addon-resident state, addon-owned reset, since `factory-core`
+//!   doesn't see [`crate::SegmentSpatialState`].
+//!
+//! All three new debug-asserts compile to empty bodies outside
+//! `debug_assertions` builds (zero release cost), excluded from
+//! save / `state_hash` via `#[rkyv(with = Skip)]` (transient runtime
+//! invariant, not part of canonical state).
 //!
 //! Today the sole production consumer is the drone addon
 //! ([`SpatialSim`](crate::SpatialSim)); a generic orchestrator-level
@@ -206,6 +220,18 @@ impl CompositionDriver {
         // Per-tick: at most one addon may drain each shared
         // core→addon channel (e.g. `structural_log`).
         core.reset_per_tick_drain_counters();
+
+        // **Post-#118 review #121 footgun-2** — reset the per-segment
+        // counters that back `Segment::take_port_observables` +
+        // `SegmentPortState::drain_effects_at`'s channel-ownership
+        // debug-asserts. Symmetric to the Universe-level reset above,
+        // but iterates every segment (debug-only). Addon-resident
+        // channels reset themselves inside the addon's first hook —
+        // the drone addon resets `SegmentSpatialState::drain_scheduler_events_at`
+        // via `SpatialSim::reset_segment_spatial_drain_counters` inside
+        // `reconcile`, since `factory-core` doesn't see the spatial
+        // state type.
+        core.reset_per_tick_segment_drain_counters();
 
         for addon in &mut *addons {
             addon.reconcile(core);

@@ -1561,6 +1561,37 @@ impl Universe {
         }
     }
 
+    /// Reset the per-segment channel-ownership debug counters
+    /// (post-#118 review #121 footgun-2). Iterates every segment and
+    /// resets the two `Segment`-resident counters
+    /// (`Segment::take_port_observables` +
+    /// `SegmentPortState::drain_effects_at`). Called by
+    /// `CompositionDriver::run` at tick start, alongside
+    /// [`Self::reset_per_tick_drain_counters`].
+    ///
+    /// `&self` despite mutating per-segment fields: each segment lives
+    /// behind `Arc<Mutex<Segment>>`, so the lock acquisition is the
+    /// mutation gate — no `&mut Universe` is needed. Iteration only
+    /// happens under `#[cfg(debug_assertions)]`; release builds compile
+    /// to an empty body (zero per-tick cost). Locks are uncontended at
+    /// orchestrator-tick boundaries (no addon hooks are mid-run when
+    /// this fires).
+    ///
+    /// **Sibling**: addon-resident channels reset themselves. The
+    /// drone addon's per-segment scheduler-event counter
+    /// (`SegmentSpatialState::drain_scheduler_events_at`) is reset
+    /// inside `SpatialSim::reconcile` since `factory-core` doesn't see
+    /// the spatial state type.
+    pub fn reset_per_tick_segment_drain_counters(&self) {
+        #[cfg(debug_assertions)]
+        {
+            for (_, seg_arc) in self.all_segments_with_ids() {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                seg.reset_per_tick_drain_counters();
+            }
+        }
+    }
+
     /// `true` when the generic structural-event log is empty.
     ///
     /// `pub` STAY-core seam (factory-spatial Step 5c-i-b/5c-ii): the

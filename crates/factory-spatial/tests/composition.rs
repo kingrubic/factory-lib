@@ -556,3 +556,154 @@ fn two_addons_both_draining_structural_log_trips_assert() {
         &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
     );
 }
+
+// =============================================================================
+// Post-#118 review #121 footgun-2 — per-segment channel-ownership
+// runtime enforcement.
+// =============================================================================
+//
+// Same shape as the D3 tests above, but for the three per-segment
+// drain channels:
+//   * `SegmentPortState::drain_effects_at`
+//   * `Segment::take_port_observables`
+//   * `SegmentSpatialState::drain_scheduler_events_at`
+//
+// Pre-fix all three were doc-only "exactly one consuming addon per
+// orchestrator tick" contracts; a second tick-time drain silently
+// returned an empty `Vec`. Post-fix they `debug_assert!` (debug-only,
+// release builds compile to no-ops). Reset per tick by
+// `Universe::reset_per_tick_segment_drain_counters` +
+// `SpatialSim::reset_segment_spatial_drain_counters` (driven from
+// `CompositionDriver::run` + `SpatialSim::reconcile` respectively).
+
+/// Test-only addon that drains `port.drain_effects_at(current_tick)`
+/// on every segment from its `apply_due_effects` hook. Composed with
+/// another instance of itself, the second drain trips the per-segment
+/// debug-assert.
+struct EffectsDrainingAddon;
+impl Addon for EffectsDrainingAddon {
+    fn reconcile(&mut self, _core: &mut Universe) {}
+    fn plan(&mut self, _core: &Universe) {}
+    fn apply_due_effects(&mut self, core: &Universe) {
+        let ctick = core.current_tick();
+        for (_, seg_arc) in core.all_segments_with_ids() {
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            let _ = seg.port_state_mut().drain_effects_at(ctick);
+        }
+    }
+    fn observe(&mut self, _core: &Universe) {}
+}
+
+/// Test-only addon that drains `take_port_observables` on every
+/// segment from its `observe` hook.
+struct PortObservablesDrainingAddon;
+impl Addon for PortObservablesDrainingAddon {
+    fn reconcile(&mut self, _core: &mut Universe) {}
+    fn plan(&mut self, _core: &Universe) {}
+    fn apply_due_effects(&mut self, _core: &Universe) {}
+    fn observe(&mut self, core: &Universe) {
+        for (_, seg_arc) in core.all_segments_with_ids() {
+            let mut seg = seg_arc.lock().expect("segment lock poisoned");
+            let _ = seg.take_port_observables();
+        }
+    }
+}
+
+#[test]
+fn solitary_per_segment_drains_reset_between_ticks() {
+    // Both single-drainer addons run two ticks in a row; the per-tick
+    // reset (driven from `CompositionDriver::run` /
+    // `SpatialSim::reconcile`) must clear the per-segment counters so
+    // the second tick's drain stays under the contract.
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .expect("add segment");
+    let mut effects = EffectsDrainingAddon;
+    let mut observables = PortObservablesDrainingAddon;
+    CompositionDriver::run(
+        &mut universe,
+        &mut [
+            &mut effects as &mut dyn Addon,
+            &mut observables as &mut dyn Addon,
+        ],
+    );
+    CompositionDriver::run(
+        &mut universe,
+        &mut [
+            &mut effects as &mut dyn Addon,
+            &mut observables as &mut dyn Addon,
+        ],
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "channel-ownership contract violated")]
+fn two_addons_both_draining_effects_trips_assert() {
+    // Two tick-time draining addons on the same channel: the second
+    // drain in the same orchestrator tick MUST trip the per-segment
+    // channel-ownership debug-assert (post-#118 review #121
+    // footgun-2).
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .expect("add segment");
+    let mut a = EffectsDrainingAddon;
+    let mut b = EffectsDrainingAddon;
+    CompositionDriver::run(
+        &mut universe,
+        &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "channel-ownership contract violated")]
+fn two_addons_both_draining_port_observables_trips_assert() {
+    // Two tick-time draining addons on the same channel: the second
+    // drain in the same orchestrator tick MUST trip the per-segment
+    // channel-ownership debug-assert (post-#118 review #121
+    // footgun-2).
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe
+        .add_segment(world, SegmentBuilder::new().build())
+        .expect("add segment");
+    let mut a = PortObservablesDrainingAddon;
+    let mut b = PortObservablesDrainingAddon;
+    CompositionDriver::run(
+        &mut universe,
+        &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
+    );
+}
+
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "channel-ownership contract violated")]
+fn double_drain_scheduler_events_trips_assert() {
+    // Direct double-drain of the addon-resident scheduler-event
+    // channel (post-#118 review #121 footgun-2). The reset happens
+    // inside `SpatialSim::reconcile` (the drone addon owns this
+    // channel) — since `SpatialSim` is excluded here, no reset
+    // happens, and a second drain trips the per-segment debug-assert.
+    // Same shape as the two-addon tests above but driven directly,
+    // because the spatial state lives on `SpatialSim` (no parallel
+    // `EffectsDrainingAddon`-style helper without recreating
+    // SpatialSim's per-segment iteration).
+    let mut spatial = SpatialSim::new();
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let seg_id = {
+        let (universe, spatial) = (&mut universe, &mut spatial);
+        spatial
+            .add_segment(universe, world, SegmentBuilder::new().build())
+            .expect("add segment")
+    };
+    let state_mtx = spatial.segment_spatial(seg_id).expect("seeded");
+    let mut state = state_mtx.lock().expect("spatial lock");
+    let _ = state.drain_scheduler_events_at(0);
+    let _ = state.drain_scheduler_events_at(0);
+}

@@ -342,18 +342,33 @@ lands:
    consumer may *push* freely, but must not *drain* — a second drain
    yields empty. The new consumer either picks a different channel,
    shares the existing drainer, or co-designs a fan-out.
-   **Post-Phase-7 review D3 partial enforcement:**
-   `Universe::drain_structural_log` is now **runtime debug-asserted**
-   (a per-tick `AtomicU8` drain counter reset by `CompositionDriver::run`
-   via `Universe::reset_per_tick_drain_counters`; a second tick-time
-   call fires `debug_assert!`). Per-commit drains inside
-   `SpatialSim::commit_segment_batch_paired` bypass via the new
-   `Universe::drain_structural_log_per_commit` variant. The
-   per-segment channels (`drain_effects_at` / `drain_scheduler_events_at`
-   / `take_port_observables`) are NOT yet runtime-guarded — they sit
-   on `Segment` (per-Mutex) and a second-drainer regression would
-   silently get an empty `Vec` (`mem::take` semantics). Doc-only
-   until a concrete second consumer lands.
+   **Post-Phase-7 review D3 + post-#118 review #121 footgun-2 full
+   enforcement:** all four channels are now **runtime debug-asserted**
+   (a per-tick drain counter; a second tick-time call fires
+   `debug_assert!`).
+   * `Universe::drain_structural_log` — Universe-resident `AtomicU8`,
+     reset by `CompositionDriver::run` via
+     `Universe::reset_per_tick_drain_counters` (D3). Per-commit drains
+     inside `SpatialSim::commit_segment_batch_paired` bypass via the
+     `Universe::drain_structural_log_per_commit` variant.
+   * `SegmentPortState::drain_effects_at` + `Segment::take_port_observables`
+     — per-segment `u8`, reset by `CompositionDriver::run` via
+     `Universe::reset_per_tick_segment_drain_counters` (iterates every
+     segment, debug-only).
+   * `SegmentSpatialState::drain_scheduler_events_at` — per-segment
+     `u8`, reset inside the drone addon's first hook
+     (`SpatialSim::reconcile` →
+     `SpatialSim::reset_segment_spatial_drain_counters`) since
+     `factory-core` doesn't see `SegmentSpatialState`.
+
+   All three new counters are `#[cfg(debug_assertions)]`-gated
+   (zero release cost) and `#[rkyv(with = Skip)]`-excluded from
+   save / `state_hash` (transient runtime invariant). `PartialEq`
+   on the parent structs is manual to keep snapshot round-trip
+   equality from depending on counter state. A future second
+   drainer that picks any of these channels MUST share the existing
+   owner or co-design a fan-out wrapper — the regression is now
+   caught at debug-time, not silently in production.
 2. **Correlation-namespace collision.** `CoreCorrelationId =
    RequestId` ([`effect.rs:68`](../../crates/factory-core/src/drone/effect.rs))
    is a drone-`RequestId` namespace, and `apply_core_effect`'s

@@ -110,7 +110,13 @@ use factory_types::PortId;
 /// Segment-local **scheduler-facing** state: drone IPC queues + the
 /// pending-request reservation ledger. Relocates to `factory-spatial`
 /// in Step 4c-ii.
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+///
+/// `PartialEq` is manual (below) instead of derived so the debug-only
+/// `scheduler_events_drain_count` field doesn't poison snapshot
+/// round-trip equality checks (it's a transient runtime invariant,
+/// not part of canonical state — same logical exclusion as the
+/// existing `#[rkyv(with = Skip)]` on it).
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentSpatialState {
     /// IPC queues for communication with drone networks.
     drone_queues: DroneQueues,
@@ -152,11 +158,43 @@ pub struct SegmentSpatialState {
     /// pending dispatches/returns across snapshots, contributing to
     /// the `SPATIAL_PROTOCOL_VERSION 5 → 6` bump.
     scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
+    /// Channel-ownership debug counter for
+    /// [`Self::drain_scheduler_events_at`] (post-#118 review #121
+    /// footgun-2). Counts per-tick drains; reset by
+    /// [`Self::reset_per_tick_drain_counters`] (driver-invoked from
+    /// `SpatialSim::reconcile` at tick start). A second tick-time call
+    /// fires `debug_assert!` pointing at the channel-ownership contract:
+    /// each core→addon channel has **exactly one** consuming addon per
+    /// orchestrator tick (see [`crate::composition::Addon`]); a second
+    /// drainer silently gets an empty Vec without this guard. Mirrors
+    /// the [`factory_core::world::Universe::drain_structural_log`] D3
+    /// pattern for the addon's per-segment side.
+    /// `#[cfg(debug_assertions)]` — zero release cost.
+    /// `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
+    /// (transient runtime invariant).
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    scheduler_events_drain_count: u8,
 }
 
 impl Default for SegmentSpatialState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PartialEq for SegmentSpatialState {
+    fn eq(&self, other: &Self) -> bool {
+        // `scheduler_events_drain_count` is intentionally skipped —
+        // it's a debug-only transient channel-ownership counter
+        // (post-#118 review #121 footgun-2) that's reset per tick by
+        // `SpatialSim::reconcile`. Snapshot round-trip equality must
+        // not depend on its value (rkyv `Skip` deserializes it to 0
+        // regardless of the source's runtime value).
+        self.drone_queues == other.drone_queues
+            && self.pending_requests == other.pending_requests
+            && self.station_index == other.station_index
+            && self.scheduler_apply_queue == other.scheduler_apply_queue
     }
 }
 
@@ -168,6 +206,8 @@ impl SegmentSpatialState {
             pending_requests: BTreeMap::new(),
             station_index: SegmentStationSpatialIndex::new(),
             scheduler_apply_queue: BTreeMap::new(),
+            #[cfg(debug_assertions)]
+            scheduler_events_drain_count: 0,
         }
     }
 
@@ -192,8 +232,43 @@ impl SegmentSpatialState {
     /// vec if none pending. Called by `SpatialSim::apply_due_effects`'s
     /// pre-phase drain (post-D5 rename of `core_effect_phase`) in
     /// parallel to the substrate drain.
+    ///
+    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
+    /// at most one orchestrator-side caller (composition addon) may
+    /// drain this channel per orchestrator tick. The drain counter is
+    /// debug-asserted: a second tick-time call fires `debug_assert!`.
+    /// Reset per tick by [`Self::reset_per_tick_drain_counters`] (driver-
+    /// invoked from [`crate::SpatialSim::reset_segment_spatial_drain_counters`]
+    /// inside `SpatialSim::reconcile`). Mirrors the
+    /// [`factory_core::world::Universe::drain_structural_log`] D3
+    /// pattern for the addon's per-segment side.
     pub fn drain_scheduler_events_at(&mut self, tick: Ticks) -> Vec<SchedulerApplyEvent> {
+        #[cfg(debug_assertions)]
+        {
+            self.scheduler_events_drain_count = self.scheduler_events_drain_count.saturating_add(1);
+            debug_assert!(
+                self.scheduler_events_drain_count == 1,
+                "SegmentSpatialState::drain_scheduler_events_at called {} times this \
+                 orchestrator tick — channel-ownership contract violated. At most one \
+                 composition addon may drain `scheduler_apply_queue` per tick (see Addon \
+                 docs in factory-spatial::composition). Tick argument: {tick}.",
+                self.scheduler_events_drain_count
+            );
+        }
         self.scheduler_apply_queue.remove(&tick).unwrap_or_default()
+    }
+
+    /// Reset the per-tick drain counter that backs
+    /// [`Self::drain_scheduler_events_at`]'s channel-ownership debug-
+    /// assert (post-#118 review #121 footgun-2). Invoked per-segment
+    /// by `SpatialSim::reconcile` at tick start (via
+    /// [`crate::SpatialSim::reset_segment_spatial_drain_counters`]).
+    /// No-op outside debug builds.
+    pub fn reset_per_tick_drain_counters(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.scheduler_events_drain_count = 0;
+        }
     }
 
     /// Cancel-lane sweep: removes every entry matching `correlation`

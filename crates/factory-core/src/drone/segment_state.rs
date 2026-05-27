@@ -60,7 +60,13 @@ pub struct DemandSlotInfo {
 
 /// Segment-local **core port endpoint**: station storage + the generic
 /// effect-apply queue. Stays in `factory-core` (the belt drain target).
-#[derive(Debug, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+///
+/// `PartialEq` is manual (below) instead of derived so the debug-only
+/// `effect_drain_count` field doesn't poison snapshot round-trip
+/// equality checks (it's a transient runtime invariant, not part of
+/// canonical state — same logical exclusion as the existing
+/// `#[rkyv(with = Skip)]` on it).
+#[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentPortState {
     /// Segment-local station storage (SoA for performance).
     ///
@@ -99,11 +105,44 @@ pub struct SegmentPortState {
     /// Serialized so snapshots preserve scheduled effects past a
     /// resync barrier.
     effect_apply_queue: BTreeMap<Ticks, Vec<EnqueuedEffect>>,
+    /// Channel-ownership debug counter for [`Self::drain_effects_at`]
+    /// (post-#118 review #121 footgun-2). Counts per-tick drains; reset
+    /// by [`Self::reset_per_tick_drain_counters`] at tick start (the
+    /// `CompositionDriver::run` driver iterates every segment and calls
+    /// that). A second tick-time call fires `debug_assert!` pointing at
+    /// the channel-ownership contract: each core→addon channel has
+    /// **exactly one** consuming addon per orchestrator tick (see the
+    /// `factory_spatial::composition::Addon` doc); a second drainer
+    /// silently gets an empty Vec (`BTreeMap::remove` semantics) without
+    /// this guard. `#[cfg(debug_assertions)]` — zero release cost.
+    /// `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
+    /// (transient runtime invariant, not part of canonical state).
+    /// `u8` (not `AtomicU8` like the D3 sibling on
+    /// [`crate::world::Universe`]): every drain takes `&mut self`, so
+    /// the increment doesn't need interior mutability; the reset goes
+    /// through `&mut self` after locking `Mutex<Segment>`'s parent
+    /// (the only way to reach `port_state` cross-crate is the lock).
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    effect_drain_count: u8,
 }
 
 impl Default for SegmentPortState {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+impl PartialEq for SegmentPortState {
+    fn eq(&self, other: &Self) -> bool {
+        // `effect_drain_count` is intentionally skipped — it's a
+        // debug-only transient channel-ownership counter (post-#118
+        // review #121 footgun-2) that's reset per tick by the
+        // orchestrator. Snapshot round-trip equality must not depend
+        // on its value (rkyv `Skip` deserializes it to 0 regardless
+        // of the source's runtime value).
+        self.station_arrays == other.station_arrays
+            && self.effect_apply_queue == other.effect_apply_queue
     }
 }
 
@@ -113,6 +152,8 @@ impl SegmentPortState {
         Self {
             station_arrays: SegmentStationArrays::new(),
             effect_apply_queue: BTreeMap::new(),
+            #[cfg(debug_assertions)]
+            effect_drain_count: 0,
         }
     }
 
@@ -160,8 +201,44 @@ impl SegmentPortState {
 
     /// Removes and returns all effects scheduled at exactly `tick`.
     /// Returns an empty `Vec` if there are no effects for the tick.
+    ///
+    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
+    /// at most one orchestrator-side caller (composition addon) may
+    /// drain this channel per orchestrator tick. The drain counter is
+    /// debug-asserted: a second tick-time call fires `debug_assert!`.
+    /// Reset per tick by [`Self::reset_per_tick_drain_counters`], which
+    /// `CompositionDriver::run` invokes for every segment via
+    /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`]
+    /// before any addon hook. Mirrors the
+    /// [`crate::world::Universe::drain_structural_log`] D3 pattern for
+    /// per-segment channels.
     pub fn drain_effects_at(&mut self, tick: Ticks) -> Vec<EnqueuedEffect> {
+        #[cfg(debug_assertions)]
+        {
+            self.effect_drain_count = self.effect_drain_count.saturating_add(1);
+            debug_assert!(
+                self.effect_drain_count == 1,
+                "SegmentPortState::drain_effects_at called {} times this orchestrator tick — \
+                 channel-ownership contract violated. At most one composition addon may drain \
+                 `effect_apply_queue` per tick (see CompositionDriver / Addon docs in \
+                 factory-spatial). Tick argument: {tick}.",
+                self.effect_drain_count
+            );
+        }
         self.effect_apply_queue.remove(&tick).unwrap_or_default()
+    }
+
+    /// Reset the per-tick drain counter that backs
+    /// [`Self::drain_effects_at`]'s channel-ownership debug-assert
+    /// (post-#118 review #121 footgun-2). Invoked per-segment by
+    /// `CompositionDriver::run` at tick start (via
+    /// [`crate::world::Segment::reset_per_tick_drain_counters`]). No-op
+    /// outside debug builds.
+    pub fn reset_per_tick_drain_counters(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.effect_drain_count = 0;
+        }
     }
 
     /// Drops queued effects whose [`CoreCorrelationId`] matches

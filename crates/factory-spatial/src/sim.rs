@@ -3023,6 +3023,31 @@ impl SpatialSim {
         core.remove_segment(segment)
     }
 
+    /// Reset the per-segment scheduler-event drain counter that backs
+    /// [`crate::SegmentSpatialState::drain_scheduler_events_at`]'s
+    /// channel-ownership debug-assert (post-#118 review #121 footgun-2).
+    /// Iterates `segment_spatial` and resets each entry. Invoked by
+    /// `SpatialSim::reconcile` at tick start, paralleling
+    /// [`factory_core::world::Universe::reset_per_tick_segment_drain_counters`]
+    /// for the core-resident counters
+    /// (`Segment::take_port_observables` +
+    /// `SegmentPortState::drain_effects_at`).
+    ///
+    /// `&self` despite mutating per-segment state: each entry lives
+    /// behind `Mutex<SegmentSpatialState>`, so the lock acquisition is
+    /// the mutation gate. Iteration only happens under
+    /// `#[cfg(debug_assertions)]`; release builds compile to an empty
+    /// body. Locks are uncontended at the orchestrator-tick boundary.
+    pub fn reset_segment_spatial_drain_counters(&self) {
+        #[cfg(debug_assertions)]
+        {
+            for state_mutex in self.segment_spatial.values() {
+                let mut state = state_mutex.lock().expect("spatial lock poisoned");
+                state.reset_per_tick_drain_counters();
+            }
+        }
+    }
+
     /// Drops a world from the local universe cache, dropping every
     /// owned segment's `SegmentSpatialState` in lockstep. Preserves
     /// `Universe::remove_world_cache`'s return-value semantics
@@ -3113,6 +3138,17 @@ impl crate::composition::Addon for SpatialSim {
         // no-direct-add path (explicit hooks held the counts equal);
         // only the bare-embedder-add/remove path pays the slow scan.
         self.reconcile_segment_spatial(core);
+
+        // **Post-#118 review #121 footgun-2** — reset the per-segment
+        // channel-ownership debug counter for
+        // `SegmentSpatialState::drain_scheduler_events_at`. Parallels
+        // `core.reset_per_tick_segment_drain_counters()` (called by
+        // `CompositionDriver::run` for the core-resident counters);
+        // the addon owns the spatial side because `factory-core` doesn't
+        // see `SegmentSpatialState`. Debug-only (release compiles to a
+        // no-op body); reconcile-time placement keeps the reset in this
+        // addon's first hook, before any subsequent drain could race.
+        self.reset_segment_spatial_drain_counters();
 
         // Phase 7c (#106): `Segment.port_observables` is the post-7c
         // **tick-time** wake channel — filled during

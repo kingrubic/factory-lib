@@ -254,6 +254,23 @@ pub struct Segment {
     /// IOU on `pending_station_wakes` `pub`-visibility.
     #[rkyv(with = rkyv::with::Skip)]
     pub(super) port_observables: Vec<PortObservable>,
+    /// Channel-ownership debug counter for [`Self::take_port_observables`]
+    /// (post-#118 review #121 footgun-2). Counts per-tick drains; reset
+    /// by [`Self::reset_per_tick_drain_counters`] (driver-invoked via
+    /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`]
+    /// at tick start). A second tick-time call fires `debug_assert!`
+    /// pointing at the channel-ownership contract: each core→addon
+    /// channel has **exactly one** consuming addon per orchestrator
+    /// tick (see `factory_spatial::composition::Addon`); a second
+    /// drainer silently gets an empty Vec (`mem::take` semantics)
+    /// without this guard. `#[cfg(debug_assertions)]` — zero release
+    /// cost. `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
+    /// (transient runtime invariant, not part of canonical state).
+    /// Plain `u8` (not `AtomicU8`): increment+drain takes `&mut self`,
+    /// reset takes `&mut self` after locking the parent `Mutex<Segment>`.
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    port_observables_drain_count: u8,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -632,6 +649,8 @@ impl Segment {
             // Empty at every tick boundary; drained in
             // `SpatialSim::observe` via `take_port_observables()`.
             port_observables: Vec::new(),
+            #[cfg(debug_assertions)]
+            port_observables_drain_count: 0,
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -1961,8 +1980,47 @@ impl Segment {
     /// narrower replacement for the pre-7c
     /// `pub pending_station_wakes` field exception: external callers
     /// observe only the drain operation, not the field's existence.
+    ///
+    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
+    /// at most one orchestrator-side caller (composition addon) may
+    /// drain this channel per orchestrator tick. The drain counter is
+    /// debug-asserted: a second tick-time call fires `debug_assert!`.
+    /// Reset per tick by [`Self::reset_per_tick_drain_counters`] (driver-
+    /// invoked via
+    /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`]).
+    /// Mirrors the [`crate::world::Universe::drain_structural_log`] D3
+    /// pattern for per-segment channels.
     pub fn take_port_observables(&mut self) -> Vec<PortObservable> {
+        #[cfg(debug_assertions)]
+        {
+            self.port_observables_drain_count = self.port_observables_drain_count.saturating_add(1);
+            debug_assert!(
+                self.port_observables_drain_count == 1,
+                "Segment::take_port_observables called {} times this orchestrator tick on \
+                 segment {:?} — channel-ownership contract violated. At most one composition \
+                 addon may drain `port_observables` per tick (see CompositionDriver / Addon \
+                 docs in factory-spatial).",
+                self.port_observables_drain_count,
+                self.id
+            );
+        }
         std::mem::take(&mut self.port_observables)
+    }
+
+    /// Reset the per-tick drain counters for the two
+    /// `Segment`-resident channel-ownership debug-asserts
+    /// ([`Self::take_port_observables`] +
+    /// [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)).
+    /// Invoked per-segment by `CompositionDriver::run` at tick start
+    /// via
+    /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`].
+    /// No-op outside debug builds.
+    pub fn reset_per_tick_drain_counters(&mut self) {
+        #[cfg(debug_assertions)]
+        {
+            self.port_observables_drain_count = 0;
+        }
+        self.port_state.reset_per_tick_drain_counters();
     }
 
     /// Phase 7c (#106): non-destructive length read of the
