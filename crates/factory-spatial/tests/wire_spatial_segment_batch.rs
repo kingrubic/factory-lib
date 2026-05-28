@@ -521,6 +521,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
                 correlation: RequestId::new(0, 0, 0),
                 kind: SchedulerEventKind::Dispatch {
                     owner,
+                    station_generation: 0,
                     mode: TransportMode::Local,
                 },
             },
@@ -598,6 +599,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
                         station: StationId::new(0),
                         slot: StationSlotId(0),
                     },
+                    station_generation: 0,
                     mode: TransportMode::Local,
                 },
             },

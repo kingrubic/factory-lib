@@ -66,17 +66,51 @@ pub struct SchedulerApplyEvent {
 /// `CoreEffect::StationDrone { dir: StationDroneDir, .. }` substrate
 /// variant (Phase 7b / #105): the per-agent mutations move out of the
 /// substrate seam entirely into this consumer-owned queue.
+///
+/// **Station-slot ABA defense (C1 follow-up to #119).** `Dispatch` and
+/// `Return` carry a `station_generation: u16` captured at flight
+/// commit from the owner station's `SegmentStationArrays.generations[idx]`.
+/// `apply_scheduler_event` validates `is_valid(owner) && generation ==
+/// stamp` before any reservoir mutation / wake; mismatch silently
+/// skips. Mirrors the substrate defense on `CoreEffect::{PortWithdraw,
+/// PortDeposit, PortEnergyWithdraw}` from #119. `DeliveryCleanup` is
+/// NOT stamped — the `SpatialSim::consume_structural` retain on
+/// station removal clears the demander's `pending_requests` before any
+/// queued `DeliveryCleanup` can fire (per #119 §2.2), so the
+/// `pending_requests.remove(correlation)` lookup returns `None` and
+/// the cleanup short-circuits on ABA.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum SchedulerEventKind {
     /// Dispatch-tick reservoir decrement (ex `StationDrone Out`'s
     /// `dispatch_drone_for_mode` half). The energy debit moved to the
     /// substrate `CoreEffect::PortEnergyWithdraw`; this event handles
     /// only the agent-side reservoir bookkeeping. No wake.
-    Dispatch { owner: PortId, mode: TransportMode },
+    ///
+    /// `station_generation` is the owner station's generation at
+    /// flight commit (C1 follow-up to #119 station-slot ABA defense).
+    /// Apply silently skips if the owner was tombstoned/reused since
+    /// the event was enqueued.
+    Dispatch {
+        owner: PortId,
+        station_generation: u16,
+        mode: TransportMode,
+    },
     /// Return-tick reservoir increment + owner wake (ex
     /// `StationDrone In`). No substrate effect at return-tick (a bare
     /// drone return moves nothing in the graph — codex C3-validated).
-    Return { owner: PortId, mode: TransportMode },
+    ///
+    /// `station_generation` is the owner station's generation at
+    /// flight commit (C1 follow-up to #119). Apply silently skips on
+    /// ABA — no reservoir increment, no wake. For Converted
+    /// re-queue, the original generation is preserved by reusing the
+    /// swept Return event verbatim (`SpatialSim::cancel` step 5) —
+    /// reading the generation at cancel-apply time would stamp NEW's
+    /// gen if owner was already reused, defeating the gate.
+    Return {
+        owner: PortId,
+        station_generation: u16,
+        mode: TransportMode,
+    },
     /// Delivery-tick demander-side cleanup (post-#118 review #121
     /// footgun-1). Carries the demander's [`PortId`] (== the substrate
     /// `PortDeposit`'s port at the same `(segment, tick, correlation)`).
@@ -92,6 +126,11 @@ pub enum SchedulerEventKind {
     /// gives the substrate seam genuine namespace isolation by
     /// construction (the enum lives in `factory-spatial` — only the
     /// drone subsystem can enqueue this variant).
+    ///
+    /// Unstamped: the `consume_structural` retain on station removal
+    /// (#119 §2.2) clears the demander's `pending_requests` entry
+    /// before any queued `DeliveryCleanup` can fire, so the lookup
+    /// returns `None` and the cleanup short-circuits on ABA.
     DeliveryCleanup { demander: PortId },
 }
 
@@ -290,24 +329,44 @@ impl SegmentSpatialState {
     }
 
     /// Cancel-lane sweep: removes every entry matching `correlation`
-    /// whose kind tag is in `kinds`. Parallels
-    /// [`factory_core::drone::SegmentPortState::sweep_effects`] for the
-    /// substrate queue; called by `SpatialSim::cancel`'s sweep loop in
-    /// the same per-segment iteration that sweeps the substrate side.
+    /// whose kind tag is in `kinds`, **and returns the swept entries**.
+    /// Parallels [`factory_core::drone::SegmentPortState::sweep_effects`]
+    /// for the substrate queue; called by `SpatialSim::cancel`'s sweep
+    /// loop in the same per-segment iteration that sweeps the substrate
+    /// side.
+    ///
+    /// C1 follow-up to #119: returns swept entries (was `()` pre-C1) so
+    /// `SpatialSim::cancel`'s `Converted` re-queue can reuse the
+    /// original swept Return event's `station_generation` stamp
+    /// verbatim — re-reading the generation at cancel-apply time would
+    /// stamp NEW's gen if the owner had already been
+    /// removed-and-readded by then, defeating the gate.
+    #[must_use = "the swept entries carry original station_generation stamps that the \
+                  Converted re-queue must preserve; ignore the return only if no \
+                  re-queue is needed for this disposition"]
     pub fn sweep_scheduler_events(
         &mut self,
         correlation: CoreCorrelationId,
         kinds: &[SchedulerEventKindTag],
-    ) {
+    ) -> Vec<SchedulerApplyEvent> {
         if kinds.is_empty() {
-            return;
+            return Vec::new();
         }
+        let mut swept = Vec::new();
         for events in self.scheduler_apply_queue.values_mut() {
             events.retain(|e| {
-                !(e.correlation == correlation && kinds.iter().any(|k| e.kind.tag() == *k))
+                let matches =
+                    e.correlation == correlation && kinds.iter().any(|k| e.kind.tag() == *k);
+                if matches {
+                    swept.push(*e);
+                    false
+                } else {
+                    true
+                }
             });
         }
         self.scheduler_apply_queue.retain(|_, v| !v.is_empty());
+        swept
     }
 
     /// Counts pending `Dispatch` events for `(station, mode)` across all
@@ -343,6 +402,7 @@ impl SegmentSpatialState {
                 if let SchedulerEventKind::Dispatch {
                     owner,
                     mode: event_mode,
+                    ..
                 } = event.kind
                     && owner.station == station
                     && event_mode == mode
@@ -676,12 +736,16 @@ pub fn apply_core_effect(
 /// for the same tick.
 ///
 /// Per-kind effect:
-/// * `Dispatch { owner, mode }` — `dispatch_drone_for_mode` (reservoir
-///   decrement). **No wake** (matches the deleted `StationDrone Out`
-///   arm's behavior).
-/// * `Return { owner, mode }` — `return_drone_for_mode` (reservoir
-///   increment) + `wake(owner.station)` (matches the deleted
-///   `StationDrone In` arm).
+/// * `Dispatch { owner, station_generation, mode }` —
+///   `dispatch_drone_for_mode` (reservoir decrement). **No wake**
+///   (matches the deleted `StationDrone Out` arm's behavior). C1
+///   gate: silently skip if `!is_valid(owner) || generation != stamp`
+///   (the owner was tombstoned/reused between enqueue and apply; NEW
+///   must not have its reservoir decremented).
+/// * `Return { owner, station_generation, mode }` —
+///   `return_drone_for_mode` (reservoir increment) + `wake(owner.station)`
+///   (matches the deleted `StationDrone In` arm). C1 gate: silently
+///   skip on ABA — no reservoir increment, no wake.
 /// * `DeliveryCleanup { demander }` — **post-#121 footgun-1**:
 ///   `pending_requests.remove(&event.correlation)` + (if Some)
 ///   `slot_clear_incoming_reservation` on the demander slot. Replaces
@@ -690,7 +754,11 @@ pub fn apply_core_effect(
 ///   `factory-spatial`). No wake — the paired substrate `PortDeposit`
 ///   wakes the deposit-target station already (same `(segment, tick)`,
 ///   substrate drain runs first). The `port` parameter is required
-///   here to call `slot_clear_incoming_reservation`.
+///   here to call `slot_clear_incoming_reservation`. Unstamped: the
+///   `consume_structural` retain on station removal clears the
+///   demander's `pending_requests` before any queued `DeliveryCleanup`
+///   can fire, so the `remove(correlation)` lookup returns `None` on
+///   ABA and the cleanup short-circuits.
 ///
 /// No `owner.segment != segment` guard — scheduler events are always
 /// enqueued onto the appropriate segment (Dispatch/Return on
@@ -706,7 +774,25 @@ pub fn apply_scheduler_event(
     event: &SchedulerApplyEvent,
 ) {
     match event.kind {
-        SchedulerEventKind::Dispatch { owner, mode } => {
+        SchedulerEventKind::Dispatch {
+            owner,
+            station_generation,
+            mode,
+        } => {
+            // C1 follow-up to #119: station-slot ABA defense on the
+            // spatial seam. Skip silently if the owner was tombstoned
+            // or reused between enqueue and apply. Mirrors the
+            // substrate `apply_core_effect` gate from #119. Without
+            // this, `dispatch_drone_for_mode(NEW_owner, mode)` would
+            // decrement NEW's reservoir for a flight that targeted OLD.
+            // Both `is_valid` AND generation are required — generation
+            // alone matches a tombstoned-but-not-yet-reused slot
+            // (`generations[idx]` only bumps on REUSE, not on tombstone).
+            if !port.station_arrays.is_valid(owner.station)
+                || port.station_arrays.generation(owner.station.idx()) != Some(station_generation)
+            {
+                return;
+            }
             // Contract gate (GH #113): the scheduler must not commit a
             // match against a supplier with no available drone. A
             // `false` here means a phantom flight — the corresponding
@@ -734,7 +820,23 @@ pub fn apply_scheduler_event(
                 owner.station, mode, current_tick,
             );
         }
-        SchedulerEventKind::Return { owner, mode } => {
+        SchedulerEventKind::Return {
+            owner,
+            station_generation,
+            mode,
+        } => {
+            // C1 follow-up to #119: same ABA defense as Dispatch.
+            // Skip silently if owner was tombstoned/reused — no
+            // reservoir increment, no wake on NEW. For Converted
+            // re-queue (`SpatialSim::cancel` step 5), the original
+            // stamp is preserved by reusing the swept Return event
+            // verbatim, so the gate fires correctly even on the
+            // re-queued event.
+            if !port.station_arrays.is_valid(owner.station)
+                || port.station_arrays.generation(owner.station.idx()) != Some(station_generation)
+            {
+                return;
+            }
             spatial
                 .station_index
                 .return_drone_for_mode(owner.station, mode);

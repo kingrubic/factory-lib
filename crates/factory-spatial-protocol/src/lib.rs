@@ -343,7 +343,19 @@ impl SpatialTick {
 ///   lockstep with the substrate `Deposit` sweep. `factory_core::world::SAVE_VERSION
 ///   12 → 13` bumps in parallel (same enum); `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (spatial wire only).
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 12;
+/// - `13`: C1 follow-up to #119 — spatial-side `SchedulerApplyEvent`
+///   ABA defense. `SchedulerEventKind::{Dispatch, Return}` each gain
+///   a `station_generation: u16` field captured at flight commit
+///   from the owner station's generation. `apply_scheduler_event`
+///   validates the stamp before any reservoir mutation / wake;
+///   mismatch silently skips. `DeliveryCleanup` stays unstamped
+///   (`consume_structural` retain closes that path). The
+///   `SchedulerApplyEvent` archive grows by `+2 bytes × 2 variants`.
+///   `SchedulerEventKind` rides over the wire via `SpatialSnapshot.segment_spatial`
+///   (resync) / `SpatialWorldBundle` / `SpatialTick`. `factory_core::world::SAVE_VERSION
+///   14 → 15` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
+///   unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 13;
 
 #[cfg(test)]
 mod tests {

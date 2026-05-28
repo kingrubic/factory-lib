@@ -47,12 +47,19 @@ use crate::segment_spatial_state::{
 use crate::transport_cost::{TransportCostConfig, TransportCostConfigRegistry};
 
 /// The Return-side spatial scheduler event from just the owner triple
-/// (`src` segment + station + transport mode). Single source of truth
-/// for the Return-tick shape: the Converted re-queue in
-/// [`SpatialSim::cancel`] composes it from a self-contained
-/// [`CancelFlightRef`] so the two construction sites are
-/// value-identical *by construction* (no hand-copied-literal drift
-/// risk).
+/// (`src` segment + station + transport mode) plus the owner
+/// `station_generation` stamp (C1 follow-up to #119).
+///
+/// Single source of truth for the Return-tick shape at flight commit.
+/// Callers: [`SpatialSim::enqueue_flight_events`] and
+/// [`SpatialSim::collect_flight_events`] (the two flight-commit
+/// ingress paths). The `SpatialSim::cancel` Converted re-queue does
+/// NOT call this helper — per the C1 amendment, it reuses the
+/// **original swept Return event verbatim** to preserve the
+/// flight-commit-time `station_generation` stamp (re-composing here
+/// at cancel-apply time would read the owner's CURRENT generation,
+/// which is NEW's if the owner has already been removed-and-readded
+/// by then, defeating the ABA gate).
 ///
 /// Phase 7b (#105) — replaces the deleted `core_effect_for_return`
 /// substrate helper (which built a `CoreEffect::StationDrone In` at
@@ -65,6 +72,7 @@ fn return_scheduler_event(
     correlation: factory_core::drone::effect::CoreCorrelationId,
     src_station: StationId,
     transport_mode: TransportMode,
+    station_generation: u16,
 ) -> SchedulerApplyEvent {
     SchedulerApplyEvent {
         correlation,
@@ -73,6 +81,7 @@ fn return_scheduler_event(
                 station: src_station,
                 slot: StationSlotId(0),
             },
+            station_generation,
             mode: transport_mode,
         },
     }
@@ -92,11 +101,11 @@ fn return_scheduler_event(
 /// defensive `!= segment` guard in
 /// `crate::segment_spatial_state::apply_core_effect` never trips
 /// for a correctly-routed enqueue (exactly as before).
-/// Builds a [`CoreEffect`] from a flight + kind. The `station_generation`
-/// is the target station's generation at enqueue time (#119 station-slot
-/// ABA defense — see [`CoreEffect`] doc) and must be captured by the
-/// caller INSIDE the per-segment lock that owns the target station's
-/// `SegmentStationArrays`. Per-kind target:
+///
+/// `station_generation` is the target station's generation at enqueue
+/// time (#119 station-slot ABA defense — see [`CoreEffect`] doc) and
+/// must be captured by the caller INSIDE the per-segment lock that
+/// owns the target station's `SegmentStationArrays`. Per-kind target:
 /// * `EnergyWithdraw` — owner station (`flight.src.local` on `flight.src.segment`).
 /// * `Withdraw` — supplier station (PUSH=src, PULL=dst).
 /// * `Deposit` — demander station (PUSH=dst, PULL=src).
@@ -804,7 +813,16 @@ impl SpatialSim {
         // closed at the apply / cancel-release seams via the
         // `station_generation` stamp on the three enqueued substrate
         // variants, not here at flight commit.)
-        if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
+        // C1 follow-up to #119: capture owner station's generation
+        // INSIDE the reserve lock so the stamp matches the slot
+        // `reserve_flight_energy` just took the reservation against.
+        // Used by the spatial-side `Dispatch` + `Return` events further
+        // down (and by Pass-2 substrate stamping on `flight.src.segment`'s
+        // lock). Captured here (not down at the spatial enqueue) because
+        // taking the segment lock TWICE would introduce a race window
+        // where a structural mutation could bump the owner's generation
+        // between the reserve and the stamp.
+        let owner_station_generation = if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             if !Self::reserve_flight_energy(&mut seg, flight) {
                 debug_assert!(
@@ -815,10 +833,14 @@ impl SpatialSim {
                 );
                 return;
             }
+            seg.port_state()
+                .station_arrays()
+                .generation(flight.src.local.idx())
+                .expect("owner station must be live at flight commit")
         } else {
             // Owner segment vanished mid-tick — drop the flight.
             return;
-        }
+        };
 
         // Direction selects which endpoint is supplier vs demander.
         // Pickup tick is always `dispatch_tick` (supply commitment).
@@ -901,6 +923,9 @@ impl SpatialSim {
         // owner). Dispatch reservoir decrement at dispatch_tick; Return
         // reservoir increment + wake at return_tick. Phase 7b — the
         // agent-domain half of the deleted `CoreEffect::StationDrone`.
+        // C1 follow-up to #119: stamp `owner_station_generation`
+        // (captured above inside the reserve lock) so apply silently
+        // skips on owner-station ABA.
         if let Some(spatial_mut) = self.segment_spatial.get(&flight.src.segment) {
             let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
             spatial.enqueue_scheduler_event(
@@ -912,13 +937,19 @@ impl SpatialSim {
                             station: flight.src.local,
                             slot: StationSlotId(0),
                         },
+                        station_generation: owner_station_generation,
                         mode: flight.transport_mode,
                     },
                 },
             );
             spatial.enqueue_scheduler_event(
                 flight.return_tick,
-                return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
+                return_scheduler_event(
+                    flight.request_id,
+                    flight.src.local,
+                    flight.transport_mode,
+                    owner_station_generation,
+                ),
             );
         }
 
@@ -1272,6 +1303,14 @@ impl SpatialSim {
         //    `(network_id, flight_id)` + kind filter (one flight ⇒ one
         //    correlation; see `CoreCorrelationId`).
         let masks = cancel_sweep_kinds(op.disposition);
+        // C1 follow-up to #119: capture the swept Return event (if any)
+        // from `op.flight.src_segment`'s spatial sweep so step 5's
+        // Converted re-queue can preserve the original
+        // `station_generation` stamp. Reading the owner generation at
+        // cancel-apply time would stamp NEW's gen if the owner had
+        // already been removed-and-readded by then, defeating the
+        // ABA gate. Codex DESIGN-GO amendment 1.
+        let mut original_return: Option<SchedulerApplyEvent> = None;
         for seg_id in &sweep_segments {
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
@@ -1323,30 +1362,59 @@ impl SpatialSim {
             }
             if let Some(spatial_mut) = self.segment_spatial.get(seg_id) {
                 let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
-                sp.sweep_scheduler_events(op.correlation, masks.spatial);
+                let swept_spatial = sp.sweep_scheduler_events(op.correlation, masks.spatial);
+                // C1 follow-up: capture the original Return event from
+                // `op.flight.src_segment` for the Converted re-queue
+                // below. Only the owner segment can contain a Return
+                // event for this correlation (Return is on the owner
+                // segment per the FlightInfo contract).
+                if let Some(f) = op.flight
+                    && *seg_id == f.src_segment
+                {
+                    original_return = swept_spatial
+                        .into_iter()
+                        .find(|e| matches!(e.kind, SchedulerEventKind::Return { .. }));
+                }
             }
         }
 
         // 5. Re-queue Return event for Converted at the new tick, from
         //    the self-contained `op.flight` (factory-spatial Step 5b —
         //    no `active_flights` read). Phase 7b (#105): Return is now
-        //    a spatial-only event (no substrate side). Composed via
-        //    `return_scheduler_event` from the same self-contained
-        //    triple (`src_segment` / `src_station` / `transport_mode`)
-        //    that the pre-#105 substrate-side `CoreEffect` Return
-        //    helper read, so the re-queue is value-identical to the
-        //    legacy spatial-side effect by construction. (Substrate
-        //    `Return` was dropped in #105 — no substrate enqueue at
-        //    the new return_tick.)
+        //    a spatial-only event (no substrate side).
+        //    C1 follow-up to #119: re-queue the original swept Return
+        //    event VERBATIM at `new_return_tick`, preserving its
+        //    original `station_generation` stamp. Re-composing via
+        //    `return_scheduler_event` at this point would require
+        //    reading the owner's current generation — which could be
+        //    NEW's if the owner was already removed-and-readded since
+        //    flight commit. The original swept stamp ensures the
+        //    re-queued Return correctly skips at apply time if the
+        //    owner has rotated.
         if let FlightDisposition::Converted { new_return_tick } = op.disposition
             && let Some(f) = op.flight
             && let Some(spatial_mut) = self.segment_spatial.get(&f.src_segment)
         {
-            let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
-            sp.enqueue_scheduler_event(
-                new_return_tick,
-                return_scheduler_event(op.correlation, f.src_station, f.transport_mode),
-            );
+            if let Some(swept_return) = original_return {
+                let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
+                sp.enqueue_scheduler_event(new_return_tick, swept_return);
+            } else {
+                // Converted with no swept Return — sweep mask must
+                // include Return for Converted (per cancel_sweep_kinds);
+                // the only way to land here is a missing original
+                // Return in the queue (already drained at the cancel
+                // tick? cleanup bug?). Loud-fail under sanity-check;
+                // release builds silently skip the re-queue (matches
+                // the prior behaviour where a missing flight produced
+                // no Return re-queue either).
+                debug_assert!(
+                    false,
+                    "Converted cancel for correlation={:?} on src_station={:?} found no \
+                     swept Return event in the spatial sweep — the Return was either \
+                     drained ahead of the cancel apply, or never enqueued.",
+                    op.correlation, f.src_station,
+                );
+            }
         }
 
         // 6. Update render-registry status.
@@ -1887,6 +1955,14 @@ impl SpatialSim {
                 .push(flight);
         }
         let mut rejected_flights: HashSet<RequestId> = HashSet::new();
+        // C1 follow-up to #119: capture owner-station generation INSIDE
+        // the Pass-1 reserve lock (one lock per unique src segment) so
+        // the stamp matches the slot that just took the reservation.
+        // Stashed by `request_id` so Pass 2's spatial-event enqueue
+        // (`Dispatch` + `Return`) can pull the stamp without re-locking
+        // (which would introduce a race window for owner ABA between
+        // the reserve and the stamp).
+        let mut owner_generations: BTreeMap<RequestId, u16> = BTreeMap::new();
         for (seg_id, flights) in &energy_reservations_per_segment {
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
@@ -1899,7 +1975,17 @@ impl SpatialSim {
                             flight.request_id, flight.src.local, flight.energy_cost
                         );
                         rejected_flights.insert(flight.request_id);
+                        continue;
                     }
+                    // Owner gen captured against the same slot the
+                    // reserve just hit. Used for the spatial Dispatch
+                    // + Return stamps in Pass 2 below.
+                    let owner_gen = seg
+                        .port_state()
+                        .station_arrays()
+                        .generation(flight.src.local.idx())
+                        .expect("owner station must be live at flight commit");
+                    owner_generations.insert(flight.request_id, owner_gen);
                 }
             } else {
                 // Owner segment vanished mid-tick — reject every flight
@@ -1934,8 +2020,14 @@ impl SpatialSim {
             if rejected_flights.contains(&flight.request_id) {
                 continue;
             }
+            // C1: lookup the owner gen captured in Pass 1. Must be
+            // Some — we just inserted it for every non-rejected flight.
+            let owner_gen = *owner_generations
+                .get(&flight.request_id)
+                .expect("owner generation must be captured for every non-rejected flight");
             self.collect_flight_events(
                 flight,
+                owner_gen,
                 &mut substrate_per_segment,
                 &mut spatial_per_segment,
             );
@@ -2015,9 +2107,17 @@ impl SpatialSim {
     /// the per-segment lock loop in [`Self::enqueue_outputs`] so the
     /// generation read happens inside the lock that owns the target
     /// station's `SegmentStationArrays`.
+    ///
+    /// C1 follow-up: spatial Dispatch + Return events stamp
+    /// `owner_station_generation` captured by the Pass-1 reserve lock
+    /// in [`Self::enqueue_outputs`] (and threaded here). Reading the
+    /// generation inside this helper would require an extra lock
+    /// acquisition on `flight.src.segment` and would race with any
+    /// intervening structural mutation.
     fn collect_flight_events(
         &mut self,
         flight: &FlightInfo,
+        owner_station_generation: u16,
         substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {
@@ -2062,13 +2162,19 @@ impl SpatialSim {
                 correlation: flight.request_id,
                 kind: SchedulerEventKind::Dispatch {
                     owner,
+                    station_generation: owner_station_generation,
                     mode: flight.transport_mode,
                 },
             },
         ));
         owner_bucket.push((
             flight.return_tick,
-            return_scheduler_event(flight.request_id, flight.src.local, flight.transport_mode),
+            return_scheduler_event(
+                flight.request_id,
+                flight.src.local,
+                flight.transport_mode,
+                owner_station_generation,
+            ),
         ));
 
         // Post-#121 footgun-1: `DeliveryCleanup` on the demander

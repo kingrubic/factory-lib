@@ -517,7 +517,25 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `CoreEffect`; `PendingRequest` stays unstamped — the
 ///   `consume_structural` retain on station removal closes the
 ///   `pending_requests`-path ABA by construction).
-pub const SAVE_VERSION: u32 = 14;
+/// - `15`: C1 follow-up to #119 — spatial-side `SchedulerApplyEvent` ABA
+///   defense. `SchedulerEventKind::{Dispatch, Return}` each gain a
+///   `station_generation: u16` field captured at flight commit from the
+///   owner station's generation. `apply_scheduler_event` validates the
+///   stamp before any reservoir mutation / wake; mismatch silently
+///   skips (per the same gate pattern as #119's substrate apply).
+///   The Converted re-queue (`SpatialSim::cancel` step 5) reuses the
+///   original swept Return event VERBATIM to preserve its stamp —
+///   reading the generation at cancel-apply time would defeat the gate
+///   on a post-cancel owner ABA. `SchedulerEventKind` is embedded in
+///   `SegmentSpatialState.scheduler_apply_queue`, which rides
+///   `SpatialSnapshot.segment_spatial` over the wire (`SpatialTick`,
+///   `SpatialWorldBundle`) and over the save (`SaveBlob`), so
+///   `SPATIAL_PROTOCOL_VERSION 12 → 13` bumps in parallel.
+///   `PROTOCOL_VERSION` unchanged (no `CoreEffect` shape change).
+///   `DeliveryCleanup` stays unstamped — `consume_structural`'s retain
+///   on station removal clears the demander's `pending_requests` before
+///   the cleanup can fire.
+pub const SAVE_VERSION: u32 = 15;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

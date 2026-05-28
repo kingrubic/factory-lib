@@ -1,24 +1,37 @@
-//! Integration tests for #119 — station-slot reuse ABA defense.
+//! Integration tests for #119 + C1 follow-up — station-slot reuse ABA defense.
 //!
-//! Exercises the four reachable apply / cancel-release ABA scenarios
-//! against the production substrate apply path
-//! ([`factory_spatial::segment_spatial_state::apply_core_effect`]) and the
-//! cancel-release path ([`factory_spatial::SpatialSim::cancel`]'s swept-Vec
-//! loop). Each test removes-and-readds a station at the same `(segment,
-//! station_idx)` slot between flight commit and the substrate fire / cancel
-//! sweep, then asserts that the NEW occupant's row was not corrupted.
+//! Exercises the reachable apply / cancel-release ABA scenarios:
+//! * **Substrate side (#119)**: `T1` (energy cancel-release), `T2`/`T3`/`T4`
+//!   (energy/item-deposit/item-withdraw apply) against
+//!   [`factory_spatial::segment_spatial_state::apply_core_effect`] and
+//!   [`factory_spatial::SpatialSim::cancel`].
+//! * **Spatial side (C1 follow-up)**: `TS1` (Dispatch apply) + `TS2` (Return
+//!   apply) against [`factory_spatial::segment_spatial_state::apply_scheduler_event`].
+//! * **Baseline `T6`**: non-ABA happy path — gen-stamp gate is transparent.
+//!
+//! Each ABA test removes-and-readds a station at the same `(segment,
+//! station_idx)` slot between flight commit and the deferred apply, then
+//! asserts that the NEW occupant's row was not corrupted. Pre-load NEW
+//! with observable state (seeded reservation, items, or drone count) so
+//! the wrong-row mutation is visible in non-sanity release builds (per
+//! codex DIFF-GO amendments for #119 T1 and #C1 TS1/TS2).
 //!
 //! Reachability per the design's §7.3 timing-aware matrix: every queued
-//! substrate effect can fire BEFORE the matching cancel sweep when
-//! `dispatch_tick` / `dst_arrival_tick` lies between `T_removal` and
+//! substrate / spatial effect can fire BEFORE the matching cancel sweep
+//! when `dispatch_tick` / `dst_arrival_tick` lies between `T_removal` and
 //! `T_removal + drone_apply_delay`. The cancel-mask coverage matrix
 //! does NOT prove apply-side unreachability.
 //!
-//! Negative-control protocol: each `is_valid + generation` check in the
-//! production code can be reverted (a one-line change per site) to
-//! confirm the test FAILS with the check removed. The revert sites:
-//!  - `apply_core_effect`'s three arms in `segment_spatial_state.rs`.
-//!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs`.
+//! Negative-control protocol (manual): each `is_valid + generation` check
+//! in the production code can be reverted (a one-line change per site)
+//! to confirm the matching test FAILS with the check removed. There is
+//! NO automated T5 — the negative control is a procedural check by the
+//! reviewer / committer. The revert sites:
+//!  - `apply_core_effect`'s three arms in `segment_spatial_state.rs`
+//!    (covers T1-T4).
+//!  - `apply_scheduler_event`'s `Dispatch` + `Return` arms in
+//!    `segment_spatial_state.rs` (covers TS1-TS2).
+//!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
@@ -246,6 +259,23 @@ fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: Statio
         .station_slots(station_id)
         .map(|s| s.item_count_unchecked(0))
         .unwrap_or(0)
+}
+
+/// Returns the NEW owner's drone reservoir state on the given segment.
+/// Used by TS1/TS2 (C1 follow-up to #119) to verify that ABA-skipped
+/// Dispatch/Return events leave NEW's reservoir untouched.
+fn station_drone_state(
+    spatial: &SpatialSim,
+    seg_id: SegmentId,
+    station_id: StationId,
+) -> (u16, u16) {
+    let arc = spatial.segment_spatial(seg_id).expect("segment spatial");
+    let s = arc.lock().expect("spatial lock");
+    let idx = s.station_index();
+    (
+        idx.available_drones(station_id),
+        idx.in_flight_drones_for_mode(station_id, TransportMode::Local),
+    )
 }
 
 // =============================================================================
@@ -549,7 +579,7 @@ fn t4_item_withdraw_skipped_on_aba() {
 }
 
 // =============================================================================
-// T6 — Non-ABA baseline (positive control)
+// T6 — Non-ABA baseline (gen-stamp gate is transparent on happy path)
 // =============================================================================
 
 /// T6: Without ABA, the gen-stamp gate MUST be transparent — every queued
@@ -597,4 +627,144 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
     // Demander: +7 items.
     let demander_count = station_item_count(&universe, demander_seg, StationId::new(0));
     assert_eq!(demander_count, 7, "demander received 7 items");
+}
+
+// =============================================================================
+// TS1 — Spatial Dispatch ABA (C1 follow-up to #119)
+// =============================================================================
+
+/// TS1: Spatial `SchedulerEventKind::Dispatch` apply on a re-keyed owner
+/// station MUST NOT decrement NEW owner's drone reservoir.
+///
+/// Sequence:
+///   t=T0  enqueue_flight_events(flight, dispatch_tick=T0+2)
+///         → enqueues Dispatch event at dispatch_tick on OLD owner segment,
+///           stamped with OLD's station_generation.
+///   t=T0  remove + add owner station (same slot).
+///         → NEW owner has fresh drone reservoir.
+///   t=T0+2  tick → Dispatch event fires BEFORE any cancel (none queued).
+///   ASSERT: NEW owner's available_drones unchanged from initial (8).
+///
+/// Pre-fix the gen-check, the unprotected `dispatch_drone_for_mode(NEW_id, mode)`
+/// would decrement NEW's available_drones from 8 → 7 — clearly observable
+/// in non-sanity builds (codex DESIGN-GO amendment 4).
+#[test]
+fn ts1_spatial_dispatch_skipped_on_aba() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
+        setup_two_segment_pair(2000, 8);
+    let cfg = factory_types::SlotLimitConfigId(0);
+    let drone_net = DroneNetworkId(0);
+
+    let current = universe.current_tick();
+    let dispatch_tick = current + 2;
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // ABA: replace owner station before dispatch fires.
+    replace_station_at_slot(
+        &mut universe,
+        &mut spatial,
+        supplier_seg,
+        /*is_supplier=*/ true,
+        drone_net,
+        cfg,
+        2000,
+    );
+
+    // Pre-condition: NEW owner has 8 drones (set by replace_station_at_slot
+    // via DroneModeConfig::new(8) for is_supplier=true).
+    let (pre_available, pre_in_flight) =
+        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+    assert_eq!(
+        (pre_available, pre_in_flight),
+        (8, 0),
+        "NEW owner reservoir starts at 8 available, 0 in-flight",
+    );
+
+    // Tick through dispatch — Dispatch event fires; gen-check should
+    // skip the reservoir decrement on the re-keyed station.
+    while universe.current_tick() < dispatch_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+
+    let (post_available, post_in_flight) =
+        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+    assert_eq!(
+        (post_available, post_in_flight),
+        (8, 0),
+        "NEW owner reservoir untouched after Dispatch skipped on ABA \
+         (pre-fix would decrement available from 8 → 7)",
+    );
+}
+
+// =============================================================================
+// TS2 — Spatial Return ABA (C1 follow-up to #119)
+// =============================================================================
+
+/// TS2: Spatial `SchedulerEventKind::Return` apply on a re-keyed owner
+/// station MUST NOT increment NEW owner's drone reservoir (or wake it).
+///
+/// Sequence:
+///   t=T0  enqueue_flight_events(flight, return_tick=T0+8)
+///         → enqueues Return event at return_tick on OLD owner segment,
+///           stamped with OLD's station_generation.
+///   t=T0+1  ALSO dispatches at T0+2; we need owner's reservoir state
+///           preserved through dispatch (verified independently — for
+///           TS2 we focus on Return only). Use a separate clean flight
+///           with future return.
+///   t=T0  remove + add owner station (same slot).
+///         → NEW owner has fresh drone reservoir (8 drones).
+///   t=T0+9  tick → Return event fires BEFORE any cancel.
+///   ASSERT: NEW owner's available_drones unchanged (would have incremented
+///           from 8 → 9 pre-fix).
+///
+/// Distinguishing the gen-check skip from the apply: NEW owner starts at
+/// available=8. Pre-fix Return would return_drone_for_mode(NEW, mode) →
+/// available=9. Post-fix gen-check skips → available stays at 8.
+/// Observable in release builds (non-sanity).
+#[test]
+fn ts2_spatial_return_skipped_on_aba() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
+        setup_two_segment_pair(2000, 8);
+    let cfg = factory_types::SlotLimitConfigId(0);
+    let drone_net = DroneNetworkId(0);
+
+    let current = universe.current_tick();
+    // dispatch_tick=T0+2, return_tick=T0+8 (synthetic_flight sets
+    // return_tick = dispatch_tick + delivery_offset + 2, so with
+    // delivery_offset=4, return_tick = T0+2+4+2 = T0+8).
+    let dispatch_tick = current + 2;
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 4, 400, 1, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // ABA: replace owner station BEFORE dispatch fires. After this both
+    // Dispatch (T0+2) and Return (T0+8) are stamped against the OLD
+    // generation; the NEW station has fresh `available_drones = 8`.
+    replace_station_at_slot(
+        &mut universe,
+        &mut spatial,
+        supplier_seg,
+        /*is_supplier=*/ true,
+        drone_net,
+        cfg,
+        2000,
+    );
+
+    let (pre_available, _) = station_drone_state(&spatial, supplier_seg, StationId::new(0));
+    assert_eq!(pre_available, 8, "NEW owner starts with 8 available drones");
+
+    // Tick past return_tick — both Dispatch (T0+2) and Return (T0+8)
+    // fire. Both have OLD's stamp; NEW's gen doesn't match → both skip.
+    while universe.current_tick() < flight.return_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+
+    let (post_available, post_in_flight) =
+        station_drone_state(&spatial, supplier_seg, StationId::new(0));
+    assert_eq!(
+        (post_available, post_in_flight),
+        (8, 0),
+        "NEW owner reservoir untouched after Dispatch + Return both skipped on ABA \
+         (pre-fix Return would increment available from 8 → 9)",
+    );
 }
