@@ -283,10 +283,15 @@ impl StationPowerBuffers {
     /// both `energy_buffers[idx]` and `reserved_energy[idx]`.
     ///
     /// Stale-id calls (consumer tombstoned) silently no-op via `is_valid`.
-    /// Stale-but-reused calls (#119 ABA hazard) see `reserved_energy[idx] = 0`
-    /// (zeroed at tombstone in [`Self::remove_consumer`]); under
-    /// `--features sanity-check` the `debug_assert!` trips. In release builds
-    /// the `saturating_sub` keeps both columns non-negative without panic.
+    /// Stale-but-reused calls (the deferred-#118 ABA hazard) are now blocked
+    /// at the apply seam by the #119 `station_generation` stamp on
+    /// `CoreEffect::PortEnergyWithdraw` — `apply_core_effect`'s arm validates
+    /// the owner station's liveness + generation BEFORE resolving
+    /// `power_consumer_id`, so a reused-slot lookup never reaches
+    /// `consume_amount`. The `reserved_energy[idx] = 0` zeroing in
+    /// [`Self::remove_consumer`] remains as defense-in-depth (a stale
+    /// `PowerConsumerId`-direct caller, if any, would see the precondition
+    /// debug-assert trip cleanly).
     pub fn consume_amount(&mut self, id: PowerConsumerId, amount: CompactEnergy) {
         if !self.is_valid(id) {
             return;
@@ -294,7 +299,7 @@ impl StationPowerBuffers {
         let idx = id.idx();
         debug_assert!(
             self.reserved_energy[idx] >= amount,
-            "consume_amount: reserved_energy[{}]={} < amount={} (missing prior reserve, or #119 ABA)",
+            "consume_amount: reserved_energy[{}]={} < amount={} (missing prior reserve)",
             idx,
             self.reserved_energy[idx],
             amount
@@ -353,9 +358,15 @@ impl StationPowerBuffers {
         // Clear all data fields to defaults before tombstoning.
         self.energy_buffers[idx] = 0;
         // Zero the OLD reservation at tombstone so the slot-reuse path
-        // doesn't inherit stale `reserved_energy`. Load-bearing for the
-        // deferred-ABA posture (#119): stale-ref consumes on the reused
-        // slot see `reserved_energy[idx] = 0 < qty` and no-op gracefully.
+        // doesn't inherit stale `reserved_energy`. Defense-in-depth
+        // since #119: the substrate apply / cancel-release sites now
+        // gate on the OWNER station's generation stamp, so a reused-
+        // slot stale-ref never reaches `consume_amount` /
+        // `release_energy_reservation` in production. This zeroing
+        // keeps the SoA column clean for any future direct-`PowerConsumerId`
+        // caller (none exist today on the hot path) and is invariant-
+        // checked by `sanity_check`'s `reserved_energy <= energy_buffers`
+        // assertion on every tick under `--features sanity-check`.
         self.reserved_energy[idx] = 0;
         self.energy_capacities[idx] = 0;
         self.network_ids[idx] = PowerNetworkId::NONE;
@@ -456,10 +467,12 @@ impl StationPowerBuffers {
     /// - Column length drift (handled by [`Self::sanity_check_tombstone_invariants`]).
     /// - Live-row invariant: `reserved_energy[i] <= energy_buffers[i]` for every
     ///   live row (issue #118). A violation indicates either a missing
-    ///   `slot_reserve_energy` precondition, a double-`consume_amount`, or an
-    ///   ABA leak (#119) — saturating arithmetic prevents the columns from going
-    ///   negative in release, but `sanity-check` builds trip this assert so the
-    ///   bug surfaces in the test gate.
+    ///   `slot_reserve_energy` precondition or a double-`consume_amount`. The
+    ///   pre-#119 station-slot ABA leak path (release builds debiting a
+    ///   reused consumer) is now closed at the substrate apply / cancel-
+    ///   release seams via the `station_generation` stamp on
+    ///   `CoreEffect::PortEnergyWithdraw`; saturating arithmetic + this
+    ///   invariant remain as defense-in-depth for any future direct-id caller.
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
         let len = self.energy_buffers.len();
@@ -920,10 +933,12 @@ mod tests {
 
     #[test]
     fn remove_consumer_zeros_reserved_energy() {
-        // Load-bearing for the deferred-ABA posture (#119): the tombstone
-        // path must zero `reserved_energy[idx]` so the row reuse via
-        // `add_station_consumer` doesn't inherit stale outstanding
-        // reservations.
+        // Defense-in-depth since #119 closed the substrate ABA path via
+        // the `station_generation` stamp on `CoreEffect::PortEnergyWithdraw`:
+        // the tombstone path still zeros `reserved_energy[idx]` so the
+        // row reuse via `add_station_consumer` doesn't inherit stale
+        // outstanding reservations (the `reserved_energy <= energy_buffers`
+        // invariant in `sanity_check` would trip otherwise).
         let mut buffers = StationPowerBuffers::new();
         let id1 =
             buffers.add_station_consumer(Some(PowerNetworkId(0)), 1000, 100, StationId::new(0));

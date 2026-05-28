@@ -518,7 +518,16 @@ pub struct UnsubscribeWorld {
 ///   (the spatial wire carries `DroneSegmentOutputs{flights,
 ///   demand_expirations}` and `SegmentSpatialState`, neither of which
 ///   embeds `CoreEffect`).
-pub const PROTOCOL_VERSION: u32 = 31;
+/// - `32`: #119 — station-slot reuse ABA defense.
+///   `CoreEffect::{PortWithdraw, PortDeposit, PortEnergyWithdraw}`
+///   each gain `station_generation: u16` (+2 bytes per variant on the
+///   rkyv archive). Same wire path as #118 (`CoreEffect` rides via
+///   `UniverseSnapshot.segments` → `effect_apply_queue`).
+///   `factory_core::world::SAVE_VERSION 13 → 14` bumps in parallel.
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   (stamps are LOCAL captures by each peer in `enqueue_flight_events`
+///   / `collect_flight_events`; `FlightInfo` is not widened).
+pub const PROTOCOL_VERSION: u32 = 32;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

@@ -54,6 +54,14 @@
 //! `PortEnergyReserve` to the substrate vocabulary and makes
 //! `PortEnergyWithdraw` infallible bookkeeping; the wire shape grows
 //! by one variant tag but no field on any existing variant changes.
+//! Issue #119 (`SAVE_VERSION 13 → 14`, `PROTOCOL_VERSION 31 → 32`)
+//! adds the `station_generation: u16` field to the three enqueued
+//! variants (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) to
+//! close the station-slot reuse ABA hazard deferred from #118: apply
+//! / cancel-release sites validate the stamp + the slot's `is_valid`
+//! bit before mutation, silently skipping on mismatch (the OLD
+//! occupant's reservation/buffer was zeroed at tombstone; the NEW
+//! occupant's must not be touched).
 
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId, StationId,
@@ -121,6 +129,24 @@ pub struct CorePort {
 /// reservation variants (`PortReserve`, `PortEnergyReserve`) are
 /// applied in-place at schedule-time and never enqueued, so they have
 /// no `EffectKind` tag.
+///
+/// **Station-slot ABA defense (#119).** The three enqueued variants
+/// (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) each carry a
+/// `station_generation: u16` captured at enqueue time from the target
+/// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
+/// `SegmentStationArrays`. Apply / cancel-release sites validate the
+/// stamp against the current slot's generation and silently skip on
+/// mismatch — the slot was reused between enqueue and apply, and the
+/// OLD reservation/buffer state was zeroed at tombstone
+/// ([`crate::power::StationPowerBuffers::remove_consumer`] zeros
+/// `reserved_energy[idx]`; [`crate::drone::station::SegmentStationArrays::remove_station`]
+/// resets `slot_states[idx] = StationSlots::default()`), so the NEW
+/// occupant's accounting must not be touched. Stamping is symmetric across
+/// the three variants — `station_generation` is the owner station for
+/// `PortEnergyWithdraw`, the supplier station for `PortWithdraw`, the
+/// demander station for `PortDeposit`. The two in-place reservation
+/// variants are applied under the live segment lock, so they have no
+/// ABA window and need no stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum CoreEffect {
     /// `+= reserved_incoming`. No wake. Applied in-place by demand-gen
@@ -131,19 +157,30 @@ pub enum CoreEffect {
     /// `became_non_full` iff was full). Appends an
     /// [`AppliedPortWithdraw`] for the capacity rebroadcast. No wake.
     /// Carried with [`EffectKind::Withdraw`].
+    ///
+    /// `station_generation` is the supplier station's generation at
+    /// enqueue time (PUSH=src, PULL=dst). Apply silently skips if the
+    /// supplier was tombstoned since enqueue (#119 station-slot ABA
+    /// defense).
     PortWithdraw {
         port: CorePort,
+        station_generation: u16,
         item: ItemType,
         qty: u16,
     },
-    /// `+= item_count` (sets `became_non_empty` iff was empty); clears
-    /// the correlated incoming reservation if a pending request exists;
-    /// wakes the port **unconditionally** (intrinsic to items arriving —
+    /// `+= item_count` (sets `became_non_empty` iff was empty); wakes
+    /// the port **unconditionally** (intrinsic to items arriving —
     /// no raw "wake this entity" primitive needed, per
     /// `closed-core-boundary.md` §2.4). Carried with
     /// [`EffectKind::Deposit`].
+    ///
+    /// `station_generation` is the demander station's generation at
+    /// enqueue time (PUSH=dst, PULL=src). Apply silently skips if the
+    /// demander was tombstoned since enqueue — no `add_items`, no wake
+    /// (#119 station-slot ABA defense).
     PortDeposit {
         port: CorePort,
+        station_generation: u16,
         item: ItemType,
         qty: u16,
     },
@@ -165,21 +202,27 @@ pub enum CoreEffect {
     /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
     /// No wake. Carried with [`EffectKind::EnergyWithdraw`].
     ///
-    /// **Known limitation (#119)**: if the supplier station is removed
-    /// mid-flight and the slot is reused before this effect applies,
-    /// the `power_consumer_id` lookup resolves to the NEW occupant.
-    /// The OLD `reserved_energy` was zeroed at tombstone, but
-    /// `consume_amount` will still saturating-subtract `qty` from the
-    /// NEW occupant's `energy_buffers` — i.e. release builds **silently
-    /// debit the wrong consumer's buffer**, not no-op. Under
-    /// `--features sanity-check` the `reserved_energy >= qty` precondition
-    /// `debug_assert!` trips first. Symmetric generation-stamping fix
-    /// tracked in #119.
+    /// `station_generation` is the owner station's generation at enqueue
+    /// time (== `flight.src.local` on `flight.src.segment`). #119
+    /// resolution: apply / cancel-release sites validate the stamp
+    /// against the current station-slot generation before resolving
+    /// `power_consumer_id` — a mismatch means the owner was tombstoned
+    /// (and possibly the slot reused) between enqueue and apply, so the
+    /// release / consume silently skips. Stamping the OWNER station's
+    /// generation (not the `PowerConsumerId` generation) is the
+    /// load-bearing guard: a reused station gets a fresh
+    /// `PowerConsumerId` via the power-buffers freelist, so the NEW
+    /// `PowerConsumerId` generation has no relationship to the OLD's
+    /// and cannot be compared meaningfully.
     ///
     /// The agent-side dispatch bookkeeping (e.g. the drone reservoir
     /// decrement) is a separate spatial-side event on the consumer's
     /// `scheduler_apply_queue`, NOT this substrate effect.
-    PortEnergyWithdraw { node: CorePort, qty: CompactEnergy },
+    PortEnergyWithdraw {
+        node: CorePort,
+        station_generation: u16,
+        qty: CompactEnergy,
+    },
 }
 
 /// Substrate-effect kind tag for cancel-lane sweeps. One discriminant

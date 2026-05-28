@@ -503,7 +503,21 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `scheduler_apply_queue` archived in `SpatialSnapshot` /
 ///   `SpatialWorldBundle`). `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged (spatial wire only; `CoreEffect` shape unchanged).
-pub const SAVE_VERSION: u32 = 13;
+/// - `14`: #119 — station-slot reuse ABA defense. `CoreEffect::{PortWithdraw,
+///   PortDeposit, PortEnergyWithdraw}` each gain a `station_generation: u16`
+///   field captured at enqueue time. Apply / cancel-release sites validate
+///   the stamp + the target slot's `is_valid` bit before mutation; a
+///   mismatch (slot reused or tombstoned since enqueue) silently skips
+///   so the NEW occupant's accounting / energy is not corrupted. The
+///   `EnqueuedEffect` archive grows by `+2 bytes × 3 variants` (one per
+///   queued substrate effect on a typical flight). `PROTOCOL_VERSION 31
+///   → 32` bumps in parallel (`Segment` rides the wire via
+///   `UniverseSnapshot.segments` / `WorldSnapshotBundle.segments`).
+///   `SPATIAL_PROTOCOL_VERSION` unchanged (spatial wire never carries
+///   `CoreEffect`; `PendingRequest` stays unstamped — the
+///   `consume_structural` retain on station removal closes the
+///   `pending_requests`-path ABA by construction).
+pub const SAVE_VERSION: u32 = 14;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

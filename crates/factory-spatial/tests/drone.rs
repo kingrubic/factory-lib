@@ -12,5 +12,6 @@ mod drone {
     mod sleep_scheduling;
     mod snapshot;
     mod station_mutation;
+    mod station_slot_aba;
     mod world_removal_cascade;
 }

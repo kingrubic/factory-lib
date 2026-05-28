@@ -92,7 +92,15 @@ fn return_scheduler_event(
 /// defensive `!= segment` guard in
 /// `crate::segment_spatial_state::apply_core_effect` never trips
 /// for a correctly-routed enqueue (exactly as before).
-fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
+/// Builds a [`CoreEffect`] from a flight + kind. The `station_generation`
+/// is the target station's generation at enqueue time (#119 station-slot
+/// ABA defense — see [`CoreEffect`] doc) and must be captured by the
+/// caller INSIDE the per-segment lock that owns the target station's
+/// `SegmentStationArrays`. Per-kind target:
+/// * `EnergyWithdraw` — owner station (`flight.src.local` on `flight.src.segment`).
+/// * `Withdraw` — supplier station (PUSH=src, PULL=dst).
+/// * `Deposit` — demander station (PUSH=dst, PULL=src).
+fn core_effect_for(kind: EffectKind, flight: &FlightInfo, station_generation: u16) -> CoreEffect {
     match kind {
         EffectKind::EnergyWithdraw => CoreEffect::PortEnergyWithdraw {
             node: CorePort {
@@ -102,6 +110,7 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
                     slot: StationSlotId(0),
                 },
             },
+            station_generation,
             qty: flight.energy_cost,
         },
         EffectKind::Withdraw => {
@@ -114,6 +123,7 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
                     segment,
                     port: PortId { station, slot },
                 },
+                station_generation,
                 item: flight.item_type,
                 qty: flight.quantity,
             }
@@ -128,10 +138,29 @@ fn core_effect_for(kind: EffectKind, flight: &FlightInfo) -> CoreEffect {
                     segment,
                     port: PortId { station, slot },
                 },
+                station_generation,
                 item: flight.item_type,
                 qty: flight.quantity,
             }
         }
+    }
+}
+
+/// Helper for [`core_effect_for`] callers: returns the target station's
+/// `(segment, station_id)` for a given `(kind, flight)`. Pure routing —
+/// no segment access — so callers can decide which segment lock to
+/// take before reading the generation.
+fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, StationId) {
+    match kind {
+        EffectKind::EnergyWithdraw => (flight.src.segment, flight.src.local),
+        EffectKind::Withdraw => match flight.direction {
+            FlightDirection::Push => (flight.src.segment, flight.src.local),
+            FlightDirection::Pull => (flight.dst.segment, flight.dst.local),
+        },
+        EffectKind::Deposit => match flight.direction {
+            FlightDirection::Push => (flight.dst.segment, flight.dst.local),
+            FlightDirection::Pull => (flight.src.segment, flight.src.local),
+        },
     }
 }
 
@@ -768,10 +797,13 @@ impl SpatialSim {
         // scheduler events, no `active_flights` upsert. Production
         // scheduler pre-check (`network.rs::*::schedule_*_trips` arm)
         // guarantees `slot_reserve_energy` returns true; the `false`
-        // branch is the loud-fail tripwire for cache/substrate desync,
-        // the deferred-ABA hazard (#119), or a vanished owner segment.
-        // Without this skip, release builds would silently re-introduce
-        // the pre-#118 leak (cargo enqueued without energy bookkeeping).
+        // branch is the loud-fail tripwire for cache/substrate desync
+        // or a vanished owner segment. Without this skip, release builds
+        // would silently re-introduce the pre-#118 leak (cargo enqueued
+        // without energy bookkeeping). (#119's station-slot ABA path is
+        // closed at the apply / cancel-release seams via the
+        // `station_generation` stamp on the three enqueued substrate
+        // variants, not here at flight commit.)
         if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             if !Self::reserve_flight_energy(&mut seg, flight) {
@@ -837,12 +869,28 @@ impl SpatialSim {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 let port_state = seg.port_state_mut();
                 for (tick, kind) in events {
+                    // #119: capture the target station's generation
+                    // INSIDE this segment lock so the stamp matches the
+                    // slot we're about to enqueue against. The target
+                    // station for this `kind` is on `seg_id` by
+                    // construction (substrate_per_segment was keyed by
+                    // it).
+                    let (target_seg, target_station) = target_station_for(kind, flight);
+                    debug_assert_eq!(
+                        target_seg, seg_id,
+                        "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
+                        kind, target_seg, seg_id
+                    );
+                    let station_generation = port_state
+                        .station_arrays()
+                        .generation(target_station.idx())
+                        .expect("target station must be live at enqueue time");
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
                             correlation: flight.request_id,
                             kind,
-                            effect: core_effect_for(kind, flight),
+                            effect: core_effect_for(kind, flight, station_generation),
                         },
                     );
                 }
@@ -1236,30 +1284,39 @@ impl SpatialSim {
                 // queue (they were drained by `apply_due_effects`) and
                 // already decremented both columns.
                 //
-                // Known limitation (#119): the lookup
-                // `power_consumer_id(node.port.station)` resolves to
-                // the slot's CURRENT occupant. If the OLD owner was
-                // removed and the slot reused, this release
-                // saturating-subtracts from the NEW consumer's
-                // `reserved_energy`. The OLD consumer's row was zeroed
-                // at `remove_consumer` tombstone, so the OLD-side leak
-                // is benign. The NEW-side effect is **conditional**:
-                // saturating-no-op if the NEW consumer has no
-                // outstanding reservation; otherwise a `qty`-sized
-                // wrong-row subtraction that corrupts the NEW
-                // consumer's reservation accounting. Apply-side ABA
-                // (`consume_amount` against a stale-then-reused slot)
-                // is **unconditional** — it always saturating-debits
-                // `qty` from the NEW consumer's `energy_buffers`. Both
-                // closed by the symmetric generation-stamping fix
-                // tracked in #119.
+                // #119 station-slot ABA defense: gate the release on
+                // the owner station's liveness + generation match
+                // against the stamp captured at enqueue. A mismatch
+                // means the owner was tombstoned (and possibly slot-
+                // reused) between enqueue and cancel apply — OLD's
+                // `reserved_energy` was zeroed at tombstone in
+                // `StationPowerBuffers::remove_consumer`, and NEW
+                // (if any) must not be touched. `is_valid` + generation
+                // are both required (a tombstoned-not-yet-reused slot
+                // keeps its pre-tombstone generation, so the gen check
+                // alone would falsely match). Stamping the OWNER
+                // station's generation (not the `PowerConsumerId`'s)
+                // is the load-bearing guard — a reused station gets a
+                // fresh `PowerConsumerId` via the power-buffers freelist
+                // whose generation has no meaningful relationship to
+                // OLD's.
                 let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
                 let swept = port_state.sweep_effects(op.correlation, masks.substrate);
                 for ee in swept {
-                    if let CoreEffect::PortEnergyWithdraw { node, qty } = ee.effect {
-                        let consumer_id = port_state
-                            .station_arrays()
-                            .power_consumer_id(node.port.station);
+                    if let CoreEffect::PortEnergyWithdraw {
+                        node,
+                        station_generation,
+                        qty,
+                    } = ee.effect
+                    {
+                        let st = node.port.station;
+                        if !port_state.station_arrays().is_valid(st)
+                            || port_state.station_arrays().generation(st.idx())
+                                != Some(station_generation)
+                        {
+                            continue;
+                        }
+                        let consumer_id = port_state.station_arrays().power_consumer_id(st);
                         power_buffers.release_energy_reservation(consumer_id, qty);
                     }
                 }
@@ -1859,7 +1916,17 @@ impl SpatialSim {
         // A rejected flight is dropped wholesale (no substrate effects,
         // no spatial scheduler events, no `active_flights` upsert) so
         // release builds match the documented #118 contract.
-        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>> =
+        //
+        // #119 refactor (codex Amendment 3): the substrate bucket
+        // carries `(tick, kind, FlightInfo)` triples rather than
+        // pre-built `EnqueuedEffect`s, so the per-segment enqueue lock
+        // loop below can read `station_arrays.generation(target)` and
+        // stamp it onto the `CoreEffect` at construction time. Stamping
+        // upstream of the lock would be racy (the slot's generation
+        // could change between collect and enqueue under a parallel
+        // mutator) and would require an extra `station_arrays.generation`
+        // read per-bucket outside the lock anyway.
+        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>> =
             BTreeMap::new();
         let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
             BTreeMap::new();
@@ -1875,12 +1942,36 @@ impl SpatialSim {
         }
 
         // Substrate effects — one segment lock per unique segment.
+        // #119: capture `station_generation` for each effect's target
+        // station inside this lock and construct the `CoreEffect`
+        // here so the stamp matches the slot we're about to enqueue
+        // against. `target_station_for(kind, flight)` returns the
+        // segment+station the effect targets; the bucket key is that
+        // segment by construction (substrate_per_segment was keyed
+        // by the per-kind target segment in `collect_flight_events`).
         for (seg_id, events) in substrate_per_segment {
             if let Some(seg_arc) = core.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 let port_state = seg.port_state_mut();
-                for (tick, effect) in events {
-                    port_state.enqueue_effect(tick, effect);
+                for (tick, kind, flight) in events {
+                    let (target_seg, target_station) = target_station_for(kind, &flight);
+                    debug_assert_eq!(
+                        target_seg, seg_id,
+                        "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
+                        kind, target_seg, seg_id
+                    );
+                    let station_generation = port_state
+                        .station_arrays()
+                        .generation(target_station.idx())
+                        .expect("target station must be live at enqueue time");
+                    port_state.enqueue_effect(
+                        tick,
+                        EnqueuedEffect {
+                            correlation: flight.request_id,
+                            kind,
+                            effect: core_effect_for(kind, &flight, station_generation),
+                        },
+                    );
                 }
             }
         }
@@ -1917,10 +2008,17 @@ impl SpatialSim {
     /// in the same flight-order, spatial events in the same
     /// dispatch-then-return order on the owner segment, render-
     /// registry upsert at the same point in the loop).
+    ///
+    /// #119 refactor (codex Amendment 3): substrate buckets carry
+    /// `(tick, kind, FlightInfo)` triples — `CoreEffect` construction
+    /// (and therefore `station_generation` capture) is deferred to
+    /// the per-segment lock loop in [`Self::enqueue_outputs`] so the
+    /// generation read happens inside the lock that owns the target
+    /// station's `SegmentStationArrays`.
     fn collect_flight_events(
         &mut self,
         flight: &FlightInfo,
-        substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EnqueuedEffect)>>,
+        substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {
         // Direction selects which endpoint is supplier vs demander.
@@ -1935,40 +2033,21 @@ impl SpatialSim {
 
         // Substrate effects — same per-flight order as the pre-P2
         // `enqueue_flight_events`: EnergyWithdraw on src,
-        // Withdraw on supplier, Deposit on demander.
+        // Withdraw on supplier, Deposit on demander. The bucket key
+        // == the per-kind target segment (which `target_station_for`
+        // re-derives at lock time as a self-check).
         substrate_per_segment
             .entry(flight.src.segment)
             .or_default()
-            .push((
-                flight.dispatch_tick,
-                EnqueuedEffect {
-                    correlation: flight.request_id,
-                    kind: EffectKind::EnergyWithdraw,
-                    effect: core_effect_for(EffectKind::EnergyWithdraw, flight),
-                },
-            ));
+            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw, *flight));
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((
-                flight.dispatch_tick,
-                EnqueuedEffect {
-                    correlation: flight.request_id,
-                    kind: EffectKind::Withdraw,
-                    effect: core_effect_for(EffectKind::Withdraw, flight),
-                },
-            ));
+            .push((flight.dispatch_tick, EffectKind::Withdraw, *flight));
         substrate_per_segment
             .entry(demander_seg)
             .or_default()
-            .push((
-                delivery_tick,
-                EnqueuedEffect {
-                    correlation: flight.request_id,
-                    kind: EffectKind::Deposit,
-                    effect: core_effect_for(EffectKind::Deposit, flight),
-                },
-            ));
+            .push((delivery_tick, EffectKind::Deposit, *flight));
 
         // Spatial scheduler events — Dispatch + Return on owner
         // (= flight.src).

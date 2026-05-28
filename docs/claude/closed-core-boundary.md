@@ -85,11 +85,11 @@ the part-2 litmus enforces.
 ### 2.1 Outside → core (effects, exhaustive)
 
 ```
-PortReserve        { port, qty }              — reserve incoming capacity.        No wake.   In-place at schedule-time.
-PortDeposit        { port, item, qty }        — add items.                        Wakes intrinsically.
-PortWithdraw       { port, item, qty }        — remove items; record observable.  No wake.
-PortEnergyReserve  { node, qty }              — reserve outgoing energy budget.   No wake.   In-place at flight commit.  #118
-PortEnergyWithdraw { node, qty }              — debit a node's power buffer.      No wake.   Infallible post-#118 (precondition = prior PortEnergyReserve).
+PortReserve        { port, qty }                                       — reserve incoming capacity.        No wake.   In-place at schedule-time.
+PortDeposit        { port, station_generation, item, qty }             — add items.                        Wakes intrinsically.  Apply gen-gated (#119).
+PortWithdraw       { port, station_generation, item, qty }             — remove items; record observable.  No wake.   Apply gen-gated (#119).
+PortEnergyReserve  { node, qty }                                       — reserve outgoing energy budget.   No wake.   In-place at flight commit.  #118
+PortEnergyWithdraw { node, station_generation, qty }                   — debit a node's power buffer.      No wake.   Apply + cancel-release gen-gated (#119). Infallible post-#118 (precondition = prior PortEnergyReserve).
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 ```
 
@@ -108,6 +108,29 @@ on the supplier's `StationPowerBuffers.reserved_energy[supplier]` column;
 apply-time `consume_amount` is infallible bookkeeping that decrements
 both columns. The cancel sweep returns swept entries so the cancel path
 can release the reservation per unfired `PortEnergyWithdraw`.
+
+**Station-slot ABA defense (#119).** Each of the three queued variants
+carries a `station_generation: u16` captured at enqueue time from the
+target station's `SegmentStationArrays.generations[idx]` sidecar.
+Apply (`apply_core_effect`) and energy cancel-release
+(`SpatialSim::cancel`'s swept-Vec loop) validate `is_valid(target_station)
+&& generation(target_station.idx()) == Some(stamp)` before any slot
+mutation; a mismatch (slot reused or tombstoned since enqueue) silently
+skips. The OLD occupant's reservation/buffer was zeroed at tombstone
+(`StationPowerBuffers::remove_consumer` zeros `reserved_energy[idx]`;
+`SegmentStationArrays::remove_station` resets `slot_states[idx] =
+StationSlots::default()`), so the OLD-side leak is benign; the
+generation gate is what keeps NEW's accounting untouched. Both
+`is_valid` AND generation are required — a tombstoned-but-not-yet-
+reused slot keeps its pre-tombstone generation (the bump happens on
+REUSE, not on tombstone), so generation alone would falsely match.
+Stamps are LOCAL captures by each peer in
+`SpatialSim::enqueue_flight_events` / `collect_flight_events` (inside
+the per-segment lock that owns the target station's `SegmentStationArrays`);
+lockstep peers agree because they apply mutations in the same order
+from the same authoritative wire. `PendingRequest` is unstamped — the
+`SpatialSim::consume_structural` retain on station removal closes
+the demander-side `pending_requests`-path ABA by construction.
 
 `crates/factory-core/src/drone/effect.rs` (as of Phase 7b / #105):
 `CoreEffect::StationDrone` (with `StationDroneDir` and `mode:

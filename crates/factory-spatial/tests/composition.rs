@@ -46,6 +46,7 @@ use common::{
 };
 use factory_core::drone::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_spatial::composition::{Addon, CompositionDriver};
@@ -403,6 +404,12 @@ impl Addon for EnqueuingAddon {
                             slot: StationSlotId(0),
                         },
                     },
+                    // #119: stamp value doesn't matter for this test
+                    // (qty=0; the apply skip on station=NONE / gen mismatch
+                    // produces the same observable as the gated apply).
+                    // The test fingerprints the queue via `correlation`,
+                    // not slot mutation.
+                    station_generation: 0,
                     item: 0,
                     qty: 0,
                 },
@@ -722,6 +729,17 @@ impl Addon for CollidingDepositAddon {
             .expect("segment exists");
         let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let port = seg.port_state_mut();
+        // #119: read the current generation under the held lock so the
+        // stamp matches the slot we're enqueuing against. The test
+        // exercises a colliding-correlation `PortDeposit` against a
+        // live station — gen-stamping with the live value means apply
+        // takes the deposit path (not the ABA skip path), and the
+        // assertion that the drone's `pending_requests` is not touched
+        // still holds (substrate `add_items` is namespace-agnostic).
+        let station_generation = port
+            .station_arrays()
+            .generation(self.target_port.port.station.idx())
+            .expect("target station is live");
         port.enqueue_effect(
             self.target_tick,
             EnqueuedEffect {
@@ -729,6 +747,7 @@ impl Addon for CollidingDepositAddon {
                 kind: EffectKind::Deposit,
                 effect: CoreEffect::PortDeposit {
                     port: self.target_port,
+                    station_generation,
                     item: 0,
                     qty: 0,
                 },

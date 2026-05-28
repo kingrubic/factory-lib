@@ -364,10 +364,14 @@ seam. The corresponding `PortEnergyWithdraw` enqueue contract becomes
 `energy_buffers` and `reserved_energy` without an all-or-nothing fall-
 back. Cancel-time release iterates the swept entries (sweep_effects
 now returns `Vec<EnqueuedEffect>`) and decrements `reserved_energy`
-for each unfired `PortEnergyWithdraw`. **Known limitation #119**
-(deferred): station-slot-reuse ABA on cancel-release. Same hazard
-shape as the pre-existing item-side `PortDeposit` /
-`slot_clear_incoming_reservation`.
+for each unfired `PortEnergyWithdraw`. **#119 (RESOLVED)**: the
+station-slot-reuse ABA hazard on cancel-release AND substrate apply
+is closed by stamping `station_generation: u16` on `PortDeposit` /
+`PortWithdraw` / `PortEnergyWithdraw` at enqueue time; apply and
+energy cancel-release validate `is_valid(station) && generation == stamp`
+before mutating, silently skipping the OLD-station's effect on a
+reused slot. See `docs/claude/closed-core-boundary.md` §2.1 for the
+full contract.
 
 ### Owner-relative naming
 
