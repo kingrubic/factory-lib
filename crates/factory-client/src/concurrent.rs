@@ -259,31 +259,21 @@ impl ConcurrentNetworkedClient {
             }
             ClientInput::ReceiveSpatialTick { spatial } => {
                 // factory-spatial Step 5a-ii — mirrors the bare
-                // `NetworkedClient::handle_spatial_tick`: sim-mutex
-                // only (the ingest mutates universe queues, not
-                // services), `ClientState::Running` guard mirroring the
-                // paired `ReceiveTick`, then the universe-queue ingest
-                // (no sim advance — the paired `ReceiveTick` does that).
+                // `NetworkedClient::handle_spatial_tick`: sim-mutex only,
+                // `ClientState::Running` guard mirroring the paired
+                // `ReceiveTick`.
                 let mut sim = self.sim.lock();
                 if !matches!(sim.sim_state.state, ClientState::Running) {
                     return vec![];
                 }
-                // The `SimSlot.spatial` field (the `SpatialSim`) is
-                // bound as `spatial_sim`; the wire `spatial` here is the
-                // `SpatialTick` envelope (factory-spatial Step 5c-ii —
-                // disambiguates the two `spatial`s, zero logic change).
-                let SimSlot {
-                    host,
-                    sim_state,
-                    spatial: spatial_sim,
-                } = &mut *sim;
-                apply_drone_outputs(
-                    host,
-                    sim_state,
-                    spatial_sim,
-                    spatial.tick,
-                    spatial.drone_outputs,
-                );
+                // #122 (C1): guard + cursor + stash only (mirrors the
+                // bare `handle_spatial_tick`). The ingest is deferred to
+                // the paired `ReceiveTick`'s `tick_sim_inner`
+                // (post-mutation), so only `sim_state` is needed here —
+                // the ingest's `host`/`spatial` borrows move to the
+                // consume site.
+                let sim_state = &mut sim.sim_state;
+                apply_drone_outputs(sim_state, spatial.tick, spatial.drone_outputs);
                 // Phase 7f / #109 — SF1: mirror the bare-client path's
                 // stash of the per-world spatial checksums for the
                 // post-sync desync-detection loop. Always-stash (even
@@ -491,6 +481,10 @@ impl ConcurrentNetworkedClient {
                         factory_protocol::ResyncKind::Full => {
                             host.universe_mut().set_current_tick(at_tick);
                             sim_state.last_drone_apply_tick = at_tick;
+                            // #122 (C1) MF3: drop any stashed drone
+                            // bundle — it references pre-resync state
+                            // (mirrors `NetworkedClient::handle_resync_complete`).
+                            sim_state.pending_drone_ingest = None;
                         }
                         factory_protocol::ResyncKind::SubscribeDriven => {
                             // No cursor jump — buffered ticks

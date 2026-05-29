@@ -39,7 +39,7 @@ use factory_core::production::FactoryArrays;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_core::world::segment::Segment;
-use factory_spatial::SpatialSim;
+use factory_spatial::{NetworkOutputs, SpatialSim};
 use factory_spatial_types::{
     DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition, WorldCoords,
 };
@@ -766,5 +766,473 @@ fn ts2_spatial_return_skipped_on_aba() {
         (8, 0),
         "NEW owner reservoir untouched after Dispatch + Return both skipped on ABA \
          (pre-fix Return would increment available from 8 → 9)",
+    );
+}
+
+// =============================================================================
+// M1–M4 — #127 + codex MF2 validate-then-act pre-pass: malformed-FlightInfo
+// rejection. A flight referencing a dead (tombstoned-in-bounds) or OOB
+// station at commit MUST be rejected WHOLESALE — no energy reservation,
+// no substrate/spatial enqueue, no `active_flights` upsert, no stamp — by
+// BOTH ingress paths (`enqueue_flight_events` legacy/client + `enqueue_outputs`
+// batched/server), before `reserve_flight_energy` runs (so no orphaned
+// reservation, codex MF2). One case per `target_station_for` target
+// (owner/energy, supplier `Withdraw`, demander `Deposit`), covering both
+// the tombstoned and OOB flavors. The tombstoned cases are the #127
+// crux: the removed `.expect(generation())` was bounds-only and returned
+// `Some` for a tombstoned-in-bounds slot, so it would NOT have rejected;
+// `is_valid` (bounds AND alive) does.
+// =============================================================================
+
+/// Runs a malformed-flight ingress call `f` and asserts the pre-pass
+/// behavior in BOTH build modes (keyed on `cfg!(debug_assertions)`, the
+/// same flag that controls whether `debug_assert!` fires):
+///
+/// - debug — the `debug_assert!(false)` tripwire fires (panics loudly so a
+///   real scheduler/wire bug surfaces in dev).
+/// - release — graceful rejection (no panic); the fail-soft production
+///   contract (#127). This is the "no panic in release" assertion.
+///
+/// The panic hook is suppressed across the call so the intentional debug
+/// panic doesn't spam test output; it is restored immediately after. The
+/// pre-pass releases every segment lock before the `debug_assert!` fires
+/// (the validity helper returns first), so the caught panic leaves no
+/// poisoned `Mutex`. Callers separately assert NO partial reservation.
+fn assert_ingress_rejects(label: &str, f: impl FnOnce()) {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(|_| {}));
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(f));
+    std::panic::set_hook(prev);
+    if cfg!(debug_assertions) {
+        assert!(
+            res.is_err(),
+            "{label}: #127 pre-pass debug_assert should fire on a malformed flight in debug builds",
+        );
+    } else {
+        assert!(
+            res.is_ok(),
+            "{label}: #127 pre-pass must reject a malformed flight gracefully \
+             (no panic) in release builds",
+        );
+    }
+}
+
+/// Re-locks both segments to assert neither `Mutex` was poisoned by the
+/// pre-pass `debug_assert!`. Codex DIFF-GO must-fix: `flight_substrate_targets_valid`
+/// must DROP its segment guard before the assert fires; if a regression
+/// reintroduced an assert-while-locked, the segment lock would poison and
+/// these `.lock().unwrap()`s would panic — so each M-test below proves the
+/// second ingress path was rejected by its OWN pre-pass, not by a swallowed
+/// poisoned-lock panic from the first path.
+fn assert_segments_unpoisoned(universe: &Universe, supplier: SegmentId, demander: SegmentId) {
+    // `.lock().unwrap()` panics on a poisoned mutex; acquire + immediately
+    // release each to prove neither was poisoned.
+    drop(universe.segment(supplier).unwrap().lock().unwrap());
+    drop(universe.segment(demander).unwrap().lock().unwrap());
+}
+
+/// Removes the station at slot 0 on `seg_id` (tombstone, in-bounds) via a
+/// single paired commit — the dead-station fixture for M3.
+fn remove_station_at_slot0(universe: &mut Universe, spatial: &mut SpatialSim, seg_id: SegmentId) {
+    let mut batch = SegmentMutationBatch::new();
+    batch.remove_station(StationId::new(0));
+    spatial
+        .commit_segment_batch_paired(universe, seg_id, batch)
+        .unwrap()
+        .unwrap();
+}
+
+/// M1 — invalid OWNER / energy station (OOB src). The flight's owner
+/// (`flight.src`, the `EnergyWithdraw` target) is out of bounds, so the
+/// reservation it would take has nowhere to land. The pre-pass must
+/// reject before `reserve_flight_energy` even attempts the OOB access.
+#[test]
+fn m1_reject_oob_owner_both_paths() {
+    let (universe, mut spatial, supplier_seg, demander_seg, _cid) = setup_two_segment_pair(2000, 8);
+    let dispatch_tick = universe.current_tick() + 5;
+    let mut flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
+    // OOB owner: slot 999 was never allocated on the supplier segment.
+    flight.src.local = StationId::new(999);
+
+    assert_ingress_rejects("m1/flight_events (OOB owner)", || {
+        spatial.enqueue_flight_events(&universe, &flight);
+    });
+    assert_ingress_rejects("m1/enqueue_outputs (OOB owner)", || {
+        spatial.enqueue_outputs(
+            &universe,
+            &NetworkOutputs {
+                flights: vec![flight],
+                ..Default::default()
+            },
+        );
+    });
+
+    // The live demander (dst, slot 0) was never touched — no Deposit
+    // leaked from the rejected flight.
+    assert_eq!(
+        station_item_count(&universe, demander_seg, StationId::new(0)),
+        0,
+        "live demander untouched after OOB-owner flight rejected by both paths",
+    );
+    assert_segments_unpoisoned(&universe, supplier_seg, demander_seg);
+}
+
+/// M2 — invalid SUPPLIER (`Withdraw` target), owner ALIVE. A PULL flight
+/// routes its `Withdraw` to `dst`; with `dst` OOB and `src` (owner) live,
+/// the pre-pass must still reject the WHOLE flight WITHOUT reserving
+/// energy against the live owner (codex MF2: no orphaned reservation).
+#[test]
+fn m2_reject_oob_supplier_pull_no_orphan() {
+    let (universe, mut spatial, supplier_seg, demander_seg, cid) = setup_two_segment_pair(2000, 8);
+    let dispatch_tick = universe.current_tick() + 5;
+    let mut flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
+    // PULL: owner = src (alive), supplier = dst (Withdraw), demander = src.
+    flight.direction = FlightDirection::Pull;
+    // OOB supplier (the PULL `Withdraw` target).
+    flight.dst.local = StationId::new(999);
+
+    assert_ingress_rejects("m2/flight_events (OOB supplier, owner live)", || {
+        spatial.enqueue_flight_events(&universe, &flight);
+    });
+    // Owner (src) is live and reservable, but the reserve MUST NOT have
+    // run — a different target (supplier) was invalid.
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched (no orphaned reservation) after flight_events rejected",
+    );
+
+    assert_ingress_rejects("m2/enqueue_outputs (OOB supplier, owner live)", || {
+        spatial.enqueue_outputs(
+            &universe,
+            &NetworkOutputs {
+                flights: vec![flight],
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched (no orphaned reservation) after enqueue_outputs rejected",
+    );
+    assert_segments_unpoisoned(&universe, supplier_seg, demander_seg);
+}
+
+/// M3 — invalid DEMANDER (`Deposit` target) via TOMBSTONE, owner ALIVE.
+/// The #127 crux: the demander slot is removed (tombstoned, still
+/// in-bounds), so the old bounds-only `generation()` lookup would return
+/// `Some` and NOT reject — `is_valid` (bounds AND alive) does. The live
+/// owner's energy must be untouched (no orphaned reservation).
+#[test]
+fn m3_reject_tombstoned_demander_push_no_orphan() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, cid) =
+        setup_two_segment_pair(2000, 8);
+    // Tombstone the demander's slot 0 (in-bounds, dead).
+    remove_station_at_slot0(&mut universe, &mut spatial, demander_seg);
+
+    let dispatch_tick = universe.current_tick() + 5;
+    // PUSH: owner = src (alive), supplier = src (alive), demander = dst (dead).
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
+
+    assert_ingress_rejects("m3/flight_events (tombstoned demander)", || {
+        spatial.enqueue_flight_events(&universe, &flight);
+    });
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched after flight_events rejected on tombstoned demander \
+         (is_valid catches the tombstone the bounds-only generation() lookup would miss)",
+    );
+
+    assert_ingress_rejects("m3/enqueue_outputs (tombstoned demander)", || {
+        spatial.enqueue_outputs(
+            &universe,
+            &NetworkOutputs {
+                flights: vec![flight],
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched after enqueue_outputs rejected on tombstoned demander",
+    );
+    assert_segments_unpoisoned(&universe, supplier_seg, demander_seg);
+}
+
+/// M4 — invalid DEMANDER (`Deposit` target) via OOB, owner ALIVE. The OOB
+/// flavor of M3: a PUSH flight whose `dst` slot index is out of bounds.
+/// Same no-orphan guarantee.
+#[test]
+fn m4_reject_oob_demander_push_no_orphan() {
+    let (universe, mut spatial, supplier_seg, demander_seg, cid) = setup_two_segment_pair(2000, 8);
+    let dispatch_tick = universe.current_tick() + 5;
+    let mut flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
+    // OOB demander (the PUSH `Deposit` target).
+    flight.dst.local = StationId::new(999);
+
+    assert_ingress_rejects("m4/flight_events (OOB demander)", || {
+        spatial.enqueue_flight_events(&universe, &flight);
+    });
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched (no orphaned reservation) after flight_events rejected",
+    );
+
+    assert_ingress_rejects("m4/enqueue_outputs (OOB demander)", || {
+        spatial.enqueue_outputs(
+            &universe,
+            &NetworkOutputs {
+                flights: vec![flight],
+                ..Default::default()
+            },
+        );
+    });
+    assert_eq!(
+        supplier_buffer_pair(&universe, supplier_seg, cid),
+        (2000, 2000),
+        "owner energy untouched (no orphaned reservation) after enqueue_outputs rejected",
+    );
+    assert_segments_unpoisoned(&universe, supplier_seg, demander_seg);
+}
+
+// =============================================================================
+// C1 (#122) — the keystone lockstep proof: post-mutation ingest reserves +
+// stamps the NEW occupant identically on the server (`enqueue_outputs`) and
+// the post-C1 client (`enqueue_flight_events`).
+// =============================================================================
+
+const ABA_ENERGY: u32 = 2000;
+const ABA_RESERVE: u32 = 400;
+const ABA_QTY: u16 = 7;
+const ABA_ITEMS: u16 = 100;
+
+/// Builds a peer (`Universe` + `SpatialSim`) with supplier X (slot 0) +
+/// demander, performs the same-tick `[remove X, add@slotX]` slot reuse
+/// (two paired commits, #119 lesson), and re-seeds the NEW occupant with
+/// energy + items so a flight whose `src.local == X` can reserve and
+/// withdraw against it. Returns the pair, segment ids, and NEW's
+/// `PowerConsumerId`. The post-mutation state mirrors what `tick_sim_inner`
+/// observes when it ingests AFTER the four mutation-apply families (the C1
+/// reorder) — and what the server observes in `enqueue_outputs` after
+/// `execute_tick_impl`.
+fn build_reused_supplier_peer() -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
+        setup_two_segment_pair(ABA_ENERGY, 8);
+    let cfg = factory_types::SlotLimitConfigId(0);
+    let drone_net = DroneNetworkId(0);
+    replace_station_at_slot(
+        &mut universe,
+        &mut spatial,
+        supplier_seg,
+        /*is_supplier=*/ true,
+        drone_net,
+        cfg,
+        ABA_ENERGY,
+    );
+    let new_cid = station_consumer_id(&universe, supplier_seg, StationId::new(0));
+    {
+        let seg_arc = universe.segment(supplier_seg).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.power_buffers_mut().add_energy(new_cid, ABA_ENERGY);
+        seg.port_state_mut().station_arrays_mut().add_items(
+            StationId::new(0),
+            StationSlotId(0),
+            ABA_ITEMS,
+        );
+    }
+    (universe, spatial, supplier_seg, demander_seg, new_cid)
+}
+
+/// Observable per-peer state used for parity comparison:
+/// `((energy_buffer, energy_available), supplier_items, demander_items,
+/// supplier_available_drones)`.
+fn peer_snapshot(
+    universe: &Universe,
+    spatial: &SpatialSim,
+    sup: SegmentId,
+    dem: SegmentId,
+    cid: PowerConsumerId,
+) -> ((u32, u32), u16, u16, u16) {
+    (
+        supplier_buffer_pair(universe, sup, cid),
+        station_item_count(universe, sup, StationId::new(0)),
+        station_item_count(universe, dem, StationId::new(0)),
+        station_drone_state(spatial, sup, StationId::new(0)).0,
+    )
+}
+
+/// C1 (#122) keystone: on a same-tick `[remove X, add@slotX]` slot reuse +
+/// a flight whose owner is `src.local == X`, the server reserves energy +
+/// stamps station generations POST-mutation (in `enqueue_outputs`, after
+/// `execute_tick_impl` applies the batch) and — AFTER C1 — the client does
+/// too (its ingest moved from pre-mutation `handle_spatial_tick` to
+/// post-mutation `tick_sim_inner`). Both must reserve against the NEW
+/// occupant and stamp NEW's generation, so `reserved_energy[NEW]` (which is
+/// in the state hash) and every later effect apply are byte-identical
+/// across peers.
+///
+/// Models the two peers as identically-built pairs and drives each through
+/// the exact post-C1 order (apply the `[remove, add]` pair → ingest the
+/// flight → tick). The server peer ingests via the batched `enqueue_outputs`;
+/// the client peer via the legacy/wire `enqueue_flight_events`. The two
+/// ingress paths must produce identical reservations + stamps (that
+/// equivalence is the #122 invariant); parity is asserted at the
+/// reservation, at dispatch (Withdraw + EnergyWithdraw + spatial Dispatch),
+/// at delivery (Deposit), and at return (spatial Return) — covering all five
+/// generation-stamped effects via their apply behavior.
+#[test]
+fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
+    let (mut su, mut ss, s_sup, s_dem, s_new) = build_reused_supplier_peer();
+    let (mut cu, mut cs, c_sup, c_dem, c_new) = build_reused_supplier_peer();
+
+    // Identical clocks (commits do not advance the tick).
+    assert_eq!(su.current_tick(), cu.current_tick());
+    let dispatch_tick = su.current_tick() + 2;
+    let s_flight = synthetic_flight(s_sup, s_dem, dispatch_tick, 2, ABA_RESERVE, ABA_QTY, 1);
+    let c_flight = synthetic_flight(c_sup, c_dem, dispatch_tick, 2, ABA_RESERVE, ABA_QTY, 1);
+
+    // POST-mutation ingest on both peers.
+    ss.enqueue_outputs(
+        &su,
+        &NetworkOutputs {
+            flights: vec![s_flight],
+            ..Default::default()
+        },
+    );
+    cs.enqueue_flight_events(&cu, &c_flight);
+
+    // (1) reserved_energy[NEW] parity — the state-hashed field that desynced
+    //     pre-C1. Both reserved ABA_RESERVE against NEW.
+    let s0 = supplier_buffer_pair(&su, s_sup, s_new);
+    let c0 = supplier_buffer_pair(&cu, c_sup, c_new);
+    assert_eq!(
+        s0,
+        (ABA_ENERGY, ABA_ENERGY - ABA_RESERVE),
+        "server reserves ABA_RESERVE against the NEW occupant",
+    );
+    assert_eq!(
+        c0, s0,
+        "post-C1 client reserves identically against NEW — #122 reserved_energy parity",
+    );
+
+    // (2) At dispatch_tick: PortEnergyWithdraw (energy debit), PortWithdraw
+    //     (supplier items), and spatial Dispatch (reservoir 8→7) all fire —
+    //     iff their stamp == NEW's generation. Parity across peers.
+    while su.current_tick() < dispatch_tick + 1 {
+        ss.tick(&mut su);
+    }
+    while cu.current_tick() < dispatch_tick + 1 {
+        cs.tick(&mut cu);
+    }
+    let s1 = peer_snapshot(&su, &ss, s_sup, s_dem, s_new);
+    let c1 = peer_snapshot(&cu, &cs, c_sup, c_dem, c_new);
+    assert_eq!(
+        s1,
+        (
+            (ABA_ENERGY - ABA_RESERVE, ABA_ENERGY - ABA_RESERVE),
+            ABA_ITEMS - ABA_QTY,
+            0,
+            7,
+        ),
+        "server: at dispatch NEW is energy-debited (400), item-withdrawn (7), \
+         and dispatched (reservoir 8→7) — all stamps matched NEW",
+    );
+    assert_eq!(
+        c1, s1,
+        "post-C1 client: dispatch-tick apply byte-identical to server (#122)",
+    );
+
+    // (3) At return_tick: PortDeposit (demander +qty) fired at delivery and
+    //     spatial Return (reservoir 7→8) fired at return — parity across peers.
+    let deadline = dispatch_tick + 2 + 2 + 1; // return_tick + 1
+    while su.current_tick() < deadline {
+        ss.tick(&mut su);
+    }
+    while cu.current_tick() < deadline {
+        cs.tick(&mut cu);
+    }
+    let s2 = peer_snapshot(&su, &ss, s_sup, s_dem, s_new);
+    let c2 = peer_snapshot(&cu, &cs, c_sup, c_dem, c_new);
+    assert_eq!(
+        s2,
+        (
+            (ABA_ENERGY - ABA_RESERVE, ABA_ENERGY - ABA_RESERVE),
+            ABA_ITEMS - ABA_QTY,
+            ABA_QTY,
+            8,
+        ),
+        "server: demander received 7 (Deposit) and the drone returned (reservoir 7→8)",
+    );
+    assert_eq!(
+        c2, s2,
+        "post-C1 client: full round-trip apply byte-identical to server (#122)",
+    );
+}
+
+/// C1 (#122) divergence demonstration — the bug the fix removes. Ingesting
+/// the flight BEFORE the same-tick `[remove X, add@slotX]` mutation (the
+/// pre-C1 client order: `apply_drone_outputs` ran in `handle_spatial_tick`,
+/// before `tick_sim_inner` applied the paired tick's mutations) reserves
+/// energy against OLD. The remove then zeroes OLD's `reserved_energy`
+/// (`StationPowerBuffers::remove_consumer`) and the add installs a fresh
+/// NEW with `reserved_energy == 0`. The flight's effects are stamped with
+/// OLD's generation, so they ABA-skip the NEW occupant at apply. NEW is
+/// therefore never reserved and never debited — diverging from the server's
+/// post-mutation NEW reservation (see the parity test above). This is
+/// exactly the `reserved_energy` desync #122 fixes.
+#[test]
+fn c1_pre_mutation_ingest_diverges_reserving_old() {
+    let (mut universe, mut spatial, sup, dem, _old_cid) = setup_two_segment_pair(ABA_ENERGY, 8);
+    let cfg = factory_types::SlotLimitConfigId(0);
+    let drone_net = DroneNetworkId(0);
+
+    let dispatch_tick = universe.current_tick() + 5;
+    let flight = synthetic_flight(sup, dem, dispatch_tick, 2, ABA_RESERVE, ABA_QTY, 1);
+
+    // PRE-mutation ingest (the pre-C1 bug): reserve against the OLD owner.
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // Same-tick slot reuse rotates the owner. OLD's reservation is zeroed
+    // at tombstone; NEW is installed fresh at slot X.
+    replace_station_at_slot(
+        &mut universe,
+        &mut spatial,
+        sup,
+        /*is_supplier=*/ true,
+        drone_net,
+        cfg,
+        ABA_ENERGY,
+    );
+    let new_cid = station_consumer_id(&universe, sup, StationId::new(0));
+    {
+        // Fill NEW's buffer so a debit WOULD be observable if it happened.
+        let seg_arc = universe.segment(sup).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.power_buffers_mut().add_energy(new_cid, ABA_ENERGY);
+    }
+
+    // NEW has NO reservation — the pre-C1 reservation landed on OLD (now
+    // zeroed). This is the divergence from the server's NEW reservation
+    // (ABA_ENERGY - ABA_RESERVE available) proven in the parity test.
+    assert_eq!(
+        supplier_buffer_pair(&universe, sup, new_cid),
+        (ABA_ENERGY, ABA_ENERGY),
+        "pre-C1: NEW owner has NO reservation (the reserve hit OLD) — diverges from \
+         the server's post-mutation NEW reservation (this IS #122)",
+    );
+
+    // Ticking through the flight: OLD-stamped effects ABA-skip NEW, so NEW
+    // is never debited — confirming the divergence persists through apply.
+    while universe.current_tick() < flight.return_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        supplier_buffer_pair(&universe, sup, new_cid),
+        (ABA_ENERGY, ABA_ENERGY),
+        "pre-C1: NEW energy never debited — OLD-stamped PortEnergyWithdraw ABA-skips NEW",
     );
 }

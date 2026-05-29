@@ -730,6 +730,81 @@ impl SpatialSim {
         port_state.apply_port_energy_reserve(owner_node, flight.energy_cost, power_buffers)
     }
 
+    /// #127 + codex MF2 — validate-then-act gate shared by both flight
+    /// ingress paths ([`Self::enqueue_flight_events`] and
+    /// [`Self::enqueue_outputs`]). Returns `false` iff some station the
+    /// flight will stamp is **dead/OOB on a segment this peer holds** —
+    /// the #127 hazard — across all three [`target_station_for`] targets:
+    /// the owner / energy station (`flight.src`), the cargo supplier
+    /// (`Withdraw`), and the cargo demander (`Deposit`) (the demander is
+    /// the one easiest to miss — it is only touched at the future delivery
+    /// tick, but must be validated at commit).
+    ///
+    /// Callers MUST run this **before** [`Self::reserve_flight_energy`] so
+    /// such a flight is rejected with **no orphaned reservation** (codex
+    /// MF2: the reserve precedes the per-target generation read, so an
+    /// in-place fail-soft at the read would leave a reservation taken
+    /// against a flight that is then dropped). #127: `is_valid` provides
+    /// the true liveness guarantee that the removed `.expect("must be
+    /// live")` on the bounds-only `generation()` falsely implied
+    /// (`generation()` returns `Some` for a tombstoned-but-in-bounds slot).
+    ///
+    /// **Scope (deliberately narrow):** this gate only concerns a
+    /// dead/OOB *station* on a segment the peer *holds*. A target whose
+    /// *segment* is absent is **not** this gate's business — it skips that
+    /// target (returns `true` if no held-segment station is dead/OOB) and
+    /// lets the existing downstream handling run unchanged: the owner
+    /// reserve's `else { return }` and the substrate-enqueue loop's
+    /// `if let Some(segment_arc)` skip. A peer legitimately need not hold
+    /// every segment a flight references (e.g. a cross-world flight on a
+    /// client subscribed to only one endpoint's world, or a supplier
+    /// segment removed mid-flight, which downstream cleanup expires), so
+    /// missing segments must keep their prior behavior; widening this gate
+    /// to reject them would change that and is out of scope for #122/#127.
+    ///
+    /// On the happy path all three targets are present + valid ⇒ every
+    /// downstream `station_arrays().generation(idx)` read returns `Some` ⇒
+    /// the commit is byte-identical to the pre-#127 `.expect()` path
+    /// (parity unaffected). Each target segment lock is taken and released
+    /// independently (one at a time), so there is no lock-ordering hazard;
+    /// the few extra read-only lock acquisitions are off the memory-bound
+    /// segment wave and mutate nothing.
+    fn flight_substrate_targets_valid(core: &Universe, flight: &FlightInfo) -> bool {
+        for kind in [
+            EffectKind::EnergyWithdraw,
+            EffectKind::Withdraw,
+            EffectKind::Deposit,
+        ] {
+            let (seg_id, station) = target_station_for(kind, flight);
+            // Segment absent → not this gate's concern; leave it to the
+            // existing owner-`else` / substrate-skip handling (see doc).
+            let Some(seg_arc) = core.segment_arc(seg_id) else {
+                continue;
+            };
+            // Read liveness, then DROP the guard before any panic: the
+            // `debug_assert!` below must not fire while the segment lock
+            // is held, or it would poison the `Mutex` and cascade a
+            // spurious "segment lock poisoned" into the next access
+            // (codex DIFF-GO must-fix). The check is a pure `&self` read.
+            let station_live = {
+                let seg = seg_arc.lock().expect("segment lock poisoned");
+                seg.port_state().station_arrays().is_valid(station)
+            };
+            if !station_live {
+                // Segment present but the station idx is dead/OOB — the
+                // #127 hazard. Loud in dev, fail-soft in release.
+                debug_assert!(
+                    false,
+                    "flight {:?} targets a dead/OOB station {:?} on present segment {:?} \
+                     (effect {:?}) — the scheduler should only commit against live stations",
+                    flight.request_id, station, seg_id, kind
+                );
+                return false;
+            }
+        }
+        true
+    }
+
     /// Populates per-segment apply queues with the per-flight events
     /// derived from `flight`, and inserts the flight into
     /// [`Self::active_flights`]. Owner segment (`src`) always
@@ -800,6 +875,22 @@ impl SpatialSim {
             return;
         }
 
+        // #127 + codex MF2 validate-then-act pre-pass: reject this flight
+        // BEFORE taking the energy reservation below if any station it
+        // will stamp (owner energy / supplier `Withdraw` / demander
+        // `Deposit`) is dead/OOB on a segment we hold — no reserve, no
+        // substrate/spatial enqueue, no `active_flights` upsert, no stamp,
+        // so no orphaned reservation and no `.expect()` panic in release.
+        // The helper owns the dev-loud `debug_assert!` and is scoped to
+        // held-segment stations only; a target whose *segment* is absent
+        // falls through to the existing owner-`else { return }` /
+        // substrate-skip handling below (see its doc). Happy path: all
+        // valid ⇒ the `generation()` reads further down are byte-identical
+        // `Some(g)` (parity unaffected).
+        if !Self::flight_substrate_targets_valid(core, flight) {
+            return;
+        }
+
         // #118: take the substrate-level energy reservation BEFORE
         // building any other state. A failed reservation aborts the
         // flight commit wholesale — no substrate effects, no spatial
@@ -836,9 +927,22 @@ impl SpatialSim {
             seg.port_state()
                 .station_arrays()
                 .generation(flight.src.local.idx())
-                .expect("owner station must be live at flight commit")
+                .unwrap_or_else(|| {
+                    // #127 fail-soft: unreachable here — the pre-pass
+                    // already validated the owner live — but keep release
+                    // builds panic-free. The 0-stamp would be skipped by
+                    // the apply-side `is_valid` gate on a dead slot.
+                    debug_assert!(
+                        false,
+                        "owner station idx {} OOB at flight commit \
+                         (pre-pass should have rejected)",
+                        flight.src.local.idx()
+                    );
+                    0
+                })
         } else {
             // Owner segment vanished mid-tick — drop the flight.
+            // (Unreachable post-pre-pass; kept as defense-in-depth.)
             return;
         };
 
@@ -906,7 +1010,19 @@ impl SpatialSim {
                     let station_generation = port_state
                         .station_arrays()
                         .generation(target_station.idx())
-                        .expect("target station must be live at enqueue time");
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated this target live); release-safe.
+                            // A 0-stamp is skipped by the apply-side
+                            // `is_valid` gate on a dead slot anyway.
+                            debug_assert!(
+                                false,
+                                "target station idx {} OOB at enqueue time \
+                                 (pre-pass should have rejected)",
+                                target_station.idx()
+                            );
+                            0
+                        });
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
@@ -1955,6 +2071,22 @@ impl SpatialSim {
                 .push(flight);
         }
         let mut rejected_flights: HashSet<RequestId> = HashSet::new();
+        // #127 + codex MF2 validate-then-act pre-pass: reject (before
+        // Pass 1 reserves its energy) any flight whose owner / supplier /
+        // demander station is dead/OOB on a segment we hold, so a
+        // reservation is never taken for a flight that would later be
+        // dropped (no orphan) and no `.expect()` panics in release. The
+        // helper owns the dev-loud `debug_assert!` and is scoped to
+        // held-segment stations only; a target whose *segment* is absent
+        // falls through to the existing Pass-1 owner-`else` /
+        // substrate-skip handling (see its doc). Happy path: all valid ⇒
+        // no pre-rejections ⇒ byte-identical to the pre-#127 path. Pass 1
+        // (below) skips `rejected_flights` before reserving.
+        for flight in &outputs.flights {
+            if !Self::flight_substrate_targets_valid(core, flight) {
+                rejected_flights.insert(flight.request_id);
+            }
+        }
         // C1 follow-up to #119: capture owner-station generation INSIDE
         // the Pass-1 reserve lock (one lock per unique src segment) so
         // the stamp matches the slot that just took the reservation.
@@ -1967,6 +2099,12 @@ impl SpatialSim {
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 for flight in flights {
+                    // #127 + MF2: skip flights the pre-pass already
+                    // rejected — do NOT reserve (avoids an orphaned
+                    // reservation). Pass 2 skips them too.
+                    if rejected_flights.contains(&flight.request_id) {
+                        continue;
+                    }
                     if !Self::reserve_flight_energy(&mut seg, flight) {
                         debug_assert!(
                             false,
@@ -1984,7 +2122,17 @@ impl SpatialSim {
                         .port_state()
                         .station_arrays()
                         .generation(flight.src.local.idx())
-                        .expect("owner station must be live at flight commit");
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated the owner live); release-safe.
+                            debug_assert!(
+                                false,
+                                "owner station idx {} OOB at flight commit \
+                                 (pre-pass should have rejected)",
+                                flight.src.local.idx()
+                            );
+                            0
+                        });
                     owner_generations.insert(flight.request_id, owner_gen);
                 }
             } else {
@@ -2055,7 +2203,19 @@ impl SpatialSim {
                     let station_generation = port_state
                         .station_arrays()
                         .generation(target_station.idx())
-                        .expect("target station must be live at enqueue time");
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated this target live); release-safe.
+                            // A 0-stamp is skipped by the apply-side
+                            // `is_valid` gate on a dead slot anyway.
+                            debug_assert!(
+                                false,
+                                "target station idx {} OOB at enqueue time \
+                                 (pre-pass should have rejected)",
+                                target_station.idx()
+                            );
+                            0
+                        });
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
