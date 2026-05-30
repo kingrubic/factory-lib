@@ -1180,6 +1180,11 @@ impl FactoryArrays {
         #[cfg(feature = "client-cache-tracking")]
         let arena_len = self.configs.len();
         for (idx, config) in self.configs.iter_mut().enumerate() {
+            // `idx` is only read by the `client-cache-tracking` dirty-mark
+            // below; discard it in server-only builds (same idiom as the
+            // `let _ = tracking;` above).
+            #[cfg(not(feature = "client-cache-tracking"))]
+            let _ = idx;
             if config.network_id == Some(old_network) {
                 config.network_id = Some(new_network);
                 #[cfg(feature = "client-cache-tracking")]
