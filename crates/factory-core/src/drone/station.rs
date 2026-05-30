@@ -75,7 +75,7 @@ pub struct StationSlotInfo {
 /// projection was obsoleted by #104 (the cache-source split already
 /// joins counts from spatial side); the residual cache-freshness gap
 /// closed via the per-flight `mark_stations_dirty_batch` call in
-/// `SpatialSim::apply_due_effects`. Renamed pieces from
+/// `SpatialSim::pre_core`. Renamed pieces from
 /// `StationInfo` proper are tracked in
 /// [`closed-core-boundary.md`](https://github.com/richkcho/factory-lib/blob/main/docs/claude/closed-core-boundary.md)
 /// §7.
@@ -750,7 +750,7 @@ pub struct SegmentStationArrays {
     // in `world/mutation.rs`) and tick-time
     // (`Segment::port_observables` for the per-tick
     // `wake_station_slot_neighbors` + `wake_station` sites);
-    // `SpatialSim::commit_segment_batch_paired` / `observe` drain
+    // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
     // them respectively. These replaced the pre-7c transitional
     // `CommitResult.stations_woken` + `Segment.pending_station_wakes`
     // (deleted by #106).

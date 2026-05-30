@@ -222,8 +222,8 @@ immediately after the add-mirror loop (where `station_index` is
 freshly seeded for this commit's adds), so the spatial-side join
 hits the just-added value AND no subsequent commit can reuse the
 slot via `free_list.pop_first()` before the consume runs. Pre-7d
-the consume ran tick-start (`pre_core_structural`, now `reconcile`
-after the post-Phase-7 D5 rename) and the carrier
+the consume ran tick-start (`pre_core_structural`, now folded into
+`pre_core` — D5 had renamed it `reconcile`) and the carrier
 shipped the eager-captured `network_id` via the transitional
 `NetworkIdResolver`; #107 retired both — the per-commit drain is
 the slot-reuse safety net.
@@ -331,8 +331,9 @@ only the §2.1 effects.
 
 Cross-consumer **queue ordering** is a property of the orchestrator,
 not the queue. `CompositionDriver` runs Addons in a fixed slice order;
-each Addon's `plan` phase (the post-Phase-7 review D5 rename of
-`decide`) pushes its effects via standard
+each Addon's `pre_core` hook (the decide/enqueue step — the ex-`plan` /
+`decide` hook, folded into `pre_core` at the #128 4→2 collapse) pushes
+its effects via standard
 `Vec::push` into the per-segment apply queue
 (`BTreeMap<Ticks, Vec<EnqueuedEffect>>`, `segment_state.rs:94-103`).
 The resulting inner-`Vec` interleaves consumers in deterministic
@@ -359,7 +360,7 @@ that ordering does not address, and that must be revisited before it
 lands:
 
 1. **Drain ownership.** The channel-ownership contract
-   ([`composition.rs:41-51`](../../crates/factory-spatial/src/composition.rs))
+   ([`composition.rs` "Channel-ownership contract"](../../crates/factory-spatial/src/composition.rs))
    gives each core→addon channel (e.g. `effect_apply_queue` drained
    via `drain_effects_at`) **exactly one** consuming addon. A second
    consumer may *push* freely, but must not *drain* — a second drain
@@ -373,14 +374,20 @@ lands:
      reset by `CompositionDriver::run` via
      `Universe::reset_per_tick_drain_counters` (D3). Per-commit drains
      inside `SpatialSim::commit_segment_batch_paired` bypass via the
-     `Universe::drain_structural_log_per_commit` variant.
+     `Universe::drain_structural_log_per_commit` variant. **Post-#128**
+     the two `Addon` hooks take `&Universe`, so no addon can drain this
+     tick-level channel in-hook (it needs `&mut Universe`) — the
+     debug-assert now guards a direct `&mut Universe` caller; a future
+     second consumer that needs the structural log reads it per-commit
+     or via its own `&mut Universe` ingress.
    * `SegmentPortState::drain_effects_at` + `Segment::take_port_observables`
      — per-segment `u8`, reset by `CompositionDriver::run` via
      `Universe::reset_per_tick_segment_drain_counters` (iterates every
-     segment, debug-only).
+     segment, debug-only). Drained by the drone addon in `pre_core`
+     (`drain_effects_at`) and `post_core` (`take_port_observables`).
    * `SegmentSpatialState::drain_scheduler_events_at` — per-segment
      `u8`, reset inside the drone addon's first hook
-     (`SpatialSim::reconcile` →
+     (`SpatialSim::pre_core` →
      `SpatialSim::reset_segment_spatial_drain_counters`) since
      `factory-core` doesn't see `SegmentSpatialState`.
 
@@ -427,8 +434,8 @@ lands:
    **Post-Phase-7 review D5:** `CompositionDriver::run` owns the
    `wake_trace::set_current_tick` call (right after the per-tick
    span enter, before any addon hook). Pre-D5 the call lived inside
-   `SpatialSim::pre_core_structural` (renamed to `reconcile` in the
-   same D5 redesign). The function stays `pub` (cross-crate) but
+   `SpatialSim::pre_core_structural` (D5 renamed it `reconcile`; #128
+   folded it into `pre_core`). The function stays `pub` (cross-crate) but
    carries a strong doc-comment warning that addon hooks must NOT
    call it — the orchestrator alone owns it.
 
@@ -494,14 +501,14 @@ introduced during 7a:
   NOT retired. **Phase 7f (#109) PROMOTED this seam to a load-bearing
   per-flight caller**: the per-flight Dispatch / Return cache-freshness
   fix (the MF1 codex-DESIGN-pressure-test caught) calls
-  `mark_stations_dirty_batch` from `SpatialSim::apply_due_effects`
-  (renamed from `core_effect_phase` in the post-Phase-7 D5 redesign;
+  `mark_stations_dirty_batch` from `SpatialSim::pre_core`'s drain
+  (ex-`apply_due_effects`, folded into `pre_core` at #128;
   collects affected station IDs from drained scheduler events AND from
   drained substrate `PortWithdraw` / `PortDeposit` effects per the
   post-Phase-7 C4-symmetric fix), so this marker is now the lockstep
   link between every spatial-side drone-count mutation path (post-#108
   player mutations via `apply_station_drone_count_change`; #109
-  per-flight scheduler events via `apply_due_effects`; cross-segment
+  per-flight scheduler events via `pre_core`'s drain; cross-segment
   substrate effects via the C4-symmetric collection in the same hook)
   and the dirty-driven client cache. `cache_tracking` is auxiliary
   client-cache infrastructure (not part of the substrate↔consumer
@@ -559,8 +566,9 @@ The residual entanglement is now:
   revert `Segment.pending_station_wakes`'s widened `pub` visibility** —
   it was made `pub` (vs the `pub(super)` convention of every other
   `#[rkyv(with = Skip)]` field on `Segment`) solely to expose the
-  field to `factory_spatial::SpatialSim::observe`'s cross-crate
-  `mem::take` drain (was `post_core` pre-D5 rename); when the field
+  field to `factory_spatial::SpatialSim::post_core`'s cross-crate
+  `mem::take` drain (D5 named it `observe`; #128 restored `post_core`);
+  when the field
   is deleted, the visibility exception goes with it. The field
   doc-comment captures this contract.
 - ~~The transitional `CommitResult.pending_drone_count_ops` field +
@@ -674,8 +682,8 @@ The cut is feasible by the litmus; the work below is the known cost:
      no `&mut Segment` handle, so the dirty-driven
      `StationCacheEntry::sync_from_segment_and_spatial` never re-synced
      until some unrelated mutation dirtied the segment. Fixed in
-     `SpatialSim::apply_due_effects` (renamed from `core_effect_phase`
-     by the post-Phase-7 D5 rename; collects affected station IDs
+     `SpatialSim::pre_core`'s drain (ex-`apply_due_effects`, folded at
+     #128; collects affected station IDs
      from drained scheduler events, calls `segment.mark_stations_dirty_batch`
      once per segment after the drain — same shape as
      `apply_station_drone_count_change`'s post-#108 site). The

@@ -150,7 +150,8 @@ use crate::Ticks;
 /// (the multi-addon orchestrator), which calls this once per
 /// orchestrator tick immediately after entering the `world_tick`
 /// span — BEFORE any addon hook. Pre-D5 the call lived inside
-/// `SpatialSim::pre_core_structural` (now `Addon::reconcile`); the
+/// `SpatialSim::pre_core_structural` (now folded into `Addon::pre_core`);
+/// the
 /// hoist eliminates the ambient-state ownership ambiguity that a
 /// second addon would have introduced (a second addon calling this
 /// mid-tick would corrupt the byte-identity bucket the parity oracle

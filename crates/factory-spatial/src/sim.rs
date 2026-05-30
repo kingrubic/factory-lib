@@ -420,9 +420,10 @@ pub struct SpatialSim {
     is_client_mirror: bool,
     /// **Non-projected transient scratch** (factory-spatial Step 6a-i).
     /// This driver tick's drone [`NetworkOutputs`], assigned (overwrite)
-    /// in [`Addon::plan`](crate::composition::Addon::plan) (the post-D5
-    /// rename of the ex-`decide` hook) exactly where the ex-`tick`
-    /// local `outputs` was built, and drained by
+    /// in [`Addon::pre_core`](crate::composition::Addon::pre_core) (the
+    /// decide/enqueue step — the ex-`plan` hook, before the #128 4→2
+    /// seam collapse) exactly where the ex-`tick` local `outputs` was
+    /// built, and drained by
     /// [`Self::take_outputs`] — the public output-recovery path when
     /// `SpatialSim` is composed under
     /// [`CompositionDriver`](crate::composition::CompositionDriver)
@@ -861,16 +862,17 @@ impl SpatialSim {
         // so a flight with `dispatch_tick == current_tick` is accepted
         // and its substrate effects are enqueued at the current tick.
         // Whether they fire this tick or next depends on the caller's
-        // position in `CompositionDriver::run`'s phase order
-        // (reconcile → plan → apply_due_effects → observe →
-        // advance_tick): an enqueue from `plan` (this method's
-        // production caller path) lands BEFORE `apply_due_effects`
-        // drains, so `dispatch_tick == current_tick` fires this tick;
-        // an enqueue from a later hook would miss the drain and fire
-        // next tick. Callers outside the orchestrator (e.g. the
-        // client wire-ingest at `factory_client::lib.rs:1944`) must
-        // ensure their ingress runs before the same tick's
-        // `apply_due_effects` if they want same-tick fire semantics.
+        // position in `CompositionDriver::run`'s phase order (post-#128
+        // 4→2 collapse: pre_core → [core_pre, core_wave] → post_core →
+        // advance_tick): the production path enqueues during
+        // `pre_core`'s decide/enqueue step, which is BEFORE the same
+        // hook's due-effect drain, so `dispatch_tick == current_tick`
+        // fires this tick; an enqueue from `post_core` (after the
+        // drain) would miss it and fire next tick. Callers outside the
+        // orchestrator (e.g. the client wire-ingest at
+        // `factory_client::lib.rs:1944`) must ensure their ingress runs
+        // before the same tick's `pre_core` drain if they want same-tick
+        // fire semantics.
         if flight.dispatch_tick < core.current_tick() {
             return;
         }
@@ -970,8 +972,9 @@ impl SpatialSim {
         // segment takes its `Mutex<Segment>` exactly once. Order
         // within a segment is preserved by insertion order — substrate
         // emissions land before the same-tick agent-side dispatch
-        // reservoir mutation (the substrate drain runs first; see
-        // `apply_due_effects`, the post-D5 rename of `core_effect_phase`).
+        // reservoir mutation (the substrate drain runs first; see the
+        // due-effect drain in `pre_core`, ex-`apply_due_effects` before
+        // the #128 4→2 collapse).
         let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind)>> =
             BTreeMap::new();
         // Dispatch-tick on src segment: substrate energy debit.
@@ -1201,9 +1204,9 @@ impl SpatialSim {
     /// tripwire, not a release guard, and threading `core` through it
     /// solely for the structural-log half is unwarranted (the
     /// step5c-design guard-split pre-authorizes the SpatialSim-half-only
-    /// check here; the structural-log half is enforced by the paired
-    /// `SpatialSim::tick` tick-start drain + the serialized-capture
-    /// `assert!`s).
+    /// check here; the structural-log half is enforced by the per-commit
+    /// structural-log drain in `SpatialSim::commit_segment_batch_paired`
+    /// + the serialized-capture `assert!`s).
     pub fn segment_spatial(&self, id: SegmentId) -> Option<&Mutex<SegmentSpatialState>> {
         debug_assert!(
             self.pending_drone_demand_expirations.is_empty(),
@@ -1214,7 +1217,8 @@ impl SpatialSim {
              station (factory-spatial Step 5c-i-b — see \
              `SpatialSim::spatial_snapshot`'s guard). Production reaches \
              `segment_spatial` via direct field access inside `tick()` \
-             strictly after the tick-start `consume_structural` drain; \
+             strictly after the per-commit `consume_structural` drain \
+             (tail of `commit_segment_batch_paired`); \
              this `pub` accessor is inspection-only and must observe \
              between-tick state — call `tick()` first. `debug_assert` \
              (not `assert`): unlike the serialized capture surfaces this \
@@ -1360,8 +1364,8 @@ impl SpatialSim {
                 // this mark the cache stays stale until *some* unrelated
                 // mutation dirties the segment. Symmetric to the
                 // Phase 7f / #109 MF1 fix for the Dispatch/Return path
-                // in `apply_due_effects` (renamed from `core_effect_phase`
-                // by the post-Phase-7 D5 redesign).
+                // in `pre_core`'s due-effect drain (ex-`apply_due_effects`
+                // before the #128 4→2 collapse).
                 seg.mark_stations_dirty_batch(&[pending.station_id]);
                 // Phase 7a-ii (closed-core boundary): `is_awake`
                 // relocated to the spatial-owned `station_index`. The
@@ -1436,8 +1440,9 @@ impl SpatialSim {
                 // is the release discriminator: a still-queued Withdraw
                 // means apply hasn't fired yet, so `reserved_energy`
                 // still holds the qty; fired entries are NOT in the
-                // queue (they were drained by `apply_due_effects`) and
-                // already decremented both columns.
+                // queue (they were drained by `pre_core`'s due-effect
+                // drain, ex-`apply_due_effects`) and already decremented
+                // both columns.
                 //
                 // #119 station-slot ABA defense: gate the release on
                 // the owner station's liveness + generation match
@@ -1600,8 +1605,8 @@ impl SpatialSim {
     /// `(StructuralEvent, DroneNetworkId)` carrier tuple. Called per
     /// drained entry from the tail of
     /// [`Self::commit_segment_batch_paired`] (Phase 7d moved the
-    /// drain from `pre_core_structural` — now `reconcile` after the
-    /// post-Phase-7 D5 rename — to per-commit so the join happens
+    /// drain from the tick-start hook (`pre_core_structural`, now folded
+    /// into `pre_core`) to per-commit so the join happens
     /// before any subsequent commit can reuse the slot — equivalent
     /// safety to the pre-#107 eager capture).
     ///
@@ -2054,7 +2059,7 @@ impl SpatialSim {
         // per-flight loop. The lock-acquisition ORDER changes
         // (post-fix: each segment lock once instead of per-flight),
         // but the final state is identical, and `enqueue_outputs`
-        // runs sequentially in `SpatialSim::plan` (a single addon
+        // runs sequentially in `SpatialSim::pre_core` (a single addon
         // hook); no concurrent contention with other tick-time
         // work on the same segments.
         // #118 (Pass 1) — bucket energy reservations by supplier segment
@@ -2859,8 +2864,8 @@ impl SpatialSim {
     /// 4. Drain `core.structural_log` per-commit and consume each
     ///    entry via `Self::consume_structural` (private — Phase 7d
     ///    (#107) relocated the consume from per-tick
-    ///    (`pre_core_structural`, now `reconcile` after the post-Phase-7
-    ///    D5 rename) to per-commit so the spatial-side
+    ///    (`pre_core_structural`, now folded into `pre_core`) to
+    ///    per-commit so the spatial-side
     ///    `port → network_id` join happens before any subsequent
     ///    commit can reuse the slot — equivalent safety to the
     ///    pre-#107 eager-capture `NetworkIdResolver`).
@@ -3458,7 +3463,7 @@ impl SpatialSim {
     /// [`crate::SegmentSpatialState::drain_scheduler_events_at`]'s
     /// channel-ownership debug-assert (post-#118 review #121 footgun-2).
     /// Iterates `segment_spatial` and resets each entry. Invoked by
-    /// `SpatialSim::reconcile` at tick start, paralleling
+    /// `SpatialSim::pre_core` at tick start, paralleling
     /// [`factory_core::world::Universe::reset_per_tick_segment_drain_counters`]
     /// for the core-resident counters
     /// (`Segment::take_port_observables` +
@@ -3524,7 +3529,8 @@ impl SpatialSim {
     pub fn tick(&mut self, core: &mut Universe) -> NetworkOutputs {
         // factory-spatial Step 6a-i: the single-addon delegation. The
         // ex-`tick` body is a verbatim statement partition across the
-        // four [`crate::composition::Addon`] hooks below (zero statement
+        // two [`crate::composition::Addon`] hooks below (`pre_core` +
+        // `post_core`; seam collapsed 4→2 at #128, zero statement
         // reordering); [`crate::composition::CompositionDriver::run`]
         // owns the `world_tick` span + the four `pub` core seams +
         // the single trailing `core.advance_tick()` — byte-identical to
@@ -3547,22 +3553,37 @@ impl SpatialSim {
 }
 
 /// The drone subsystem as a composition [`Addon`](crate::composition::Addon)
-/// (factory-spatial Step 6a-i). Every statement below is the **verbatim
-/// partition** of the ex-`SpatialSim::tick` body across the four hooks
-/// at the boundaries the four `pub` core seams create — no statement
-/// changes position relative to any other statement or any seam. The
-/// orchestrator ([`crate::composition::CompositionDriver::run`]) runs
-/// `prepare_sync_bitmaps_all` after `reconcile`,
-/// `run_closed_tick_core_pre` after `plan`,
-/// `run_closed_tick_core_wave` after `apply_due_effects`, and the
-/// single trailing `advance_tick` after `observe` — exactly the prior
-/// `cb6a3ba`/5d interleave (hook names from the post-Phase-7 D5
-/// rename; pre-rename they were
-/// `pre_core_structural / decide / core_effect_phase / post_core`).
-/// Byte-identical (the `1a2b5f4` parity goldens HOLD, asserted not
-/// re-recorded).
+/// (factory-spatial Step 6a-i; addon seam collapsed 4 hooks → 2 at
+/// #128). Every statement below is the **verbatim partition** of the
+/// ex-`SpatialSim::tick` body across the two hooks at the boundaries
+/// the `pub` core seams create — no statement changes position relative
+/// to any other statement or any seam. The orchestrator
+/// ([`crate::composition::CompositionDriver::run`]) runs
+/// `prepare_sync_bitmaps_all`, then `pre_core`, then
+/// `run_closed_tick_core_pre` + `run_closed_tick_core_wave`
+/// back-to-back, then `post_core`, then the single trailing
+/// `advance_tick`.
+///
+/// **#128 plan-fold:** the due-effect drain (ex-`apply_due_effects`
+/// hook, which used to sit *between* the two core seams) folds into
+/// `pre_core`'s tail — it now runs before `core_pre`, byte-identical
+/// because `core_pre` is inert w.r.t. the drain's state (see the
+/// [`composition`](crate::composition) module doc, "The 4→2 seam
+/// collapse"). Pre-#128 the four hooks were `reconcile` / `plan` /
+/// `apply_due_effects` / `observe` (post-Phase-7 D5 names; pre-rename
+/// `pre_core_structural / decide / core_effect_phase / post_core`):
+/// the first three fold into `pre_core` (in that order), `observe`
+/// becomes `post_core`. Byte-identical (the `1a2b5f4` parity goldens
+/// HOLD, asserted not re-recorded).
 impl crate::composition::Addon for SpatialSim {
-    fn reconcile(&mut self, core: &mut Universe) {
+    fn pre_core(&mut self, core: &Universe) {
+        // ===== Section 1 — reconcile (ex-`reconcile` hook before the
+        // #128 4→2 collapse): lockstep `segment_spatial` + tick-start
+        // channel-counter reset + tick-start debug-asserts. Takes
+        // `&Universe`: the pre-#128 `&mut Universe` on `reconcile` was
+        // vestigial (its only Universe mutation, the `structural_log`
+        // drain, moved per-commit at #107). =====
+        //
         // factory-spatial Step 5c-ii §7.4 (AskUserQuestion #3): keep
         // `segment_spatial` in lockstep with `core`'s live segment set
         // before any per-segment access below. O(1) in the common
@@ -3584,14 +3605,14 @@ impl crate::composition::Addon for SpatialSim {
         // Phase 7c (#106): `Segment.port_observables` is the post-7c
         // **tick-time** wake channel — filled during
         // `run_closed_tick_core_wave` by `wake_station_slot_neighbors`
-        // upstream + `wake_station`; drained in `observe` (the post-D5
-        // rename of `post_core`) via `take_port_observables()`. The
+        // upstream + `wake_station`; drained in `post_core` via
+        // `take_port_observables()`. The
         // commit-time half rides `CommitResult.port_observables`
         // (return-value Vec on `commit_segment_batch_paired`'s commit
         // pass) and never touches this field — so the "empty at tick
         // start" invariant holds even across mutation-ingress between
         // ticks. A non-empty entry here means either the previous
-        // tick's `observe` did not run (broken driver) or a new
+        // tick's `post_core` did not run (broken driver) or a new
         // push site bypassed the contract — both regressions. Field
         // is `pub(super)` + `port_observables_len_for_sanity_check`
         // is the narrow public accessor for this check (drain uses
@@ -3603,7 +3624,7 @@ impl crate::composition::Addon for SpatialSim {
             debug_assert!(
                 port_observables_len == 0,
                 "Segment.port_observables non-empty at tick start for segment {seg_id:?} \
-                 (len={port_observables_len}) — last tick's observe didn't drain it, OR a \
+                 (len={port_observables_len}) — last tick's post_core didn't drain it, OR a \
                  new pusher leaked",
             );
         }
@@ -3634,9 +3655,10 @@ impl crate::composition::Addon for SpatialSim {
              leaked an entry or a new producer bypassed the per-commit \
              drain (Phase 7d invariant)."
         );
-    }
 
-    fn plan(&mut self, core: &Universe) {
+        // ===== Section 2 — decide + enqueue (ex-`plan` hook before the
+        // #128 4→2 collapse). Runs after `prepare_sync_bitmaps_all`,
+        // before the due-effect drain in Section 3 below. =====
         // ---- Phase 1: collect → snapshot --------------------------------
         // Drain segment outgoing drone queues into a snapshot, ahead of
         // the closed tick's power phase. `collect` touches only segment
@@ -3679,8 +3701,8 @@ impl crate::composition::Addon for SpatialSim {
 
         // ---- Phase 5: spatial→core ENQUEUE (the single ordered merge
         // point — factory-spatial Step 5d Reposition 1). The
-        // cleanup-merge (mutation-driven `CancelOp`s buffered at
-        // tick-start `consume_structural`, the ONLY writer of
+        // cleanup-merge (mutation-driven `CancelOp`s buffered by the
+        // per-commit `consume_structural`, the ONLY writer of
         // `pending_drone_demand_expirations`) folds into `outputs`
         // here, then `enqueue_outputs` routes flight events + cancels
         // onto the server's segments BEFORE the closed core tick's
@@ -3700,27 +3722,33 @@ impl crate::composition::Addon for SpatialSim {
 
         // factory-spatial Step 6a-i: stash this driver tick's outputs
         // into the non-projected `last_outputs` scratch (was the
-        // ex-`tick` local, returned at the end). NOT read by
-        // `apply_due_effects` / `observe` (the post-D5 renames of
-        // `core_effect_phase` / `post_core`; verified: `outputs` is
-        // untouched after this point in the ex-`tick`); recovered by
+        // ex-`tick` local, returned at the end). NOT read by the
+        // due-effect drain below (Section 3, ex-`apply_due_effects`) or
+        // by `post_core` (ex-`observe`); verified: `outputs` is
+        // untouched after this point in the ex-`tick`. Recovered by
         // [`SpatialSim::take_outputs`] after the orchestrator's `run`.
         // Byte-identity: `spatial_snapshot()` does not read it, so it
         // never enters `state_hash` / `to_save_bytes` / resync.
         self.last_outputs = outputs;
-    }
 
-    fn apply_due_effects(&mut self, core: &Universe) {
-        // factory-spatial Step 6a-i: re-read `core.current_tick()`.
-        // Provably == the value `plan` (the post-D5 rename of `decide`)
-        // computed: the only seam the orchestrator runs between `plan`
-        // and here is
-        // `run_closed_tick_core_pre()`, which does NOT advance the
-        // clock — only the single trailing `advance_tick()` does (the
-        // codex-validated "current_tick constant until trailing
-        // advance_tick" invariant, `step5c-design` §3.3). Byte-identical
-        // to the ex-`tick` local.
-        let current_tick = core.current_tick();
+        // ===== Section 3 — apply due effects (ex-`apply_due_effects`
+        // hook before the #128 4→2 collapse), folded into `pre_core`'s
+        // tail. **#128 plan-fold:** this drain used to sit *between*
+        // `run_closed_tick_core_pre` and `run_closed_tick_core_wave`; it
+        // now runs before *both* core seams — byte-identical because
+        // `run_closed_tick_core_pre` is inert w.r.t. every piece of
+        // state the drain touches (station item slots, the drone
+        // reservoir, station energy buffers + `reserved_energy`, spatial
+        // queues, `active_flights`, the station-dirty bitmap; see the
+        // `composition` module doc, "The 4→2 seam collapse"). =====
+        //
+        // `current_tick` is the binding from Section 2 above: no seam
+        // (hence no `advance_tick`) runs between there and here within
+        // this single hook, so it is unchanged. The pre-#128 hook
+        // re-read `core.current_tick()` here — provably == Section 2's
+        // value across the then-intervening `run_closed_tick_core_pre`,
+        // which does not advance the clock (`step5c-design` §3.3) — now
+        // redundant within one hook and dropped.
 
         // -- drone: apply due cancellations BEFORE flight events so
         // cancelled flights' queued events are swept ahead of any state
@@ -3744,8 +3772,12 @@ impl crate::composition::Addon for SpatialSim {
         // refs the wrapper took internally). Drone side-effects flow
         // exclusively through this queue (server-local + client
         // wire-ingest); cancellations applied by
-        // `apply_due_demand_expirations` above. Runs after the
-        // orchestrator's `run_closed_tick_core_pre()`; the substrate
+        // `apply_due_demand_expirations` above. **#128 plan-fold:** runs
+        // BEFORE the orchestrator's `run_closed_tick_core_pre()` (this
+        // drain folded into `pre_core`'s tail; pre-#128 it ran after
+        // `core_pre`, in the dedicated `apply_due_effects` hook —
+        // byte-identical because `core_pre` is inert w.r.t. the drain's
+        // state); the substrate
         // research-blocked broadcast this loop once shared with the
         // drone drain now lives at the head of
         // `Universe::run_closed_tick_core_wave`.
@@ -3879,7 +3911,7 @@ impl crate::composition::Addon for SpatialSim {
         }
     }
 
-    fn observe(&mut self, core: &Universe) {
+    fn post_core(&mut self, core: &Universe) {
         // -- drone post-gen: generate outgoing drone messages for the
         // next tick's drone phase. Verbatim from the former
         // `run_closed_tick` post-gen loop — same `all_segments_with_ids()`

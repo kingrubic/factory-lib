@@ -1,4 +1,5 @@
-//! The multi-addon composition orchestrator (factory-spatial Step 6a-i).
+//! The multi-addon composition orchestrator (factory-spatial Step 6a-i;
+//! the addon seam was collapsed 4 hooks → 2 at #128).
 //!
 //! `factory-core` is a **closed deterministic sim**. Subsystems that
 //! layer *on top* of it (the drone subsystem [`SpatialSim`](crate::SpatialSim), and any
@@ -9,15 +10,62 @@
 //! generics (`feedback_closed_core_layer_on_top`).
 //!
 //! [`CompositionDriver`] owns the closed-core *seam skeleton* — the
-//! four `pub` `Universe` phase seams + the **single trailing
-//! [`Universe::advance_tick`]** after **all** addons — and sequences
-//! each [`Addon`] at the four named phase boundaries those seams
-//! create. This is the generalization of the former single-addon
+//! four `pub` `Universe` phase seams ([`Universe::prepare_sync_bitmaps_all`],
+//! [`Universe::run_closed_tick_core_pre`],
+//! [`Universe::run_closed_tick_core_wave`], and the **single trailing
+//! [`Universe::advance_tick`]** after **all** addons) — and sequences
+//! each [`Addon`] at the **two** named phase boundaries those seams
+//! create: [`pre_core`](Addon::pre_core) just before the closed-core
+//! phases and [`post_core`](Addon::post_core) just after the segment
+//! wave. This is the generalization of the former single-addon
 //! [`SpatialSim::tick`](crate::SpatialSim::tick): that method is now
 //! `CompositionDriver::run(core, &mut [self]); self.take_outputs()`
 //! (byte-identical — a verbatim partition of its old body across the
-//! four hooks, zero statement reordering; see
-//! `~/.claude/plans/step6-design-woolly-zebra.md` §3.2/§3.3).
+//! two hooks, zero statement reordering; see
+//! `~/.claude/plans/step6-design-woolly-zebra.md` §3.2/§3.3 and the
+//! #128 co-design `.tmp/issue122-128-codesign.md` §2).
+//!
+//! ## The 4→2 seam collapse (#128, byte-identical plan-fold)
+//!
+//! The seam originally exposed **four** addon hooks — `reconcile`,
+//! `decide` (later `plan`), `core_effect_phase` (later
+//! `apply_due_effects`), `post_core` (later `observe`) — one per
+//! core-seam boundary. The dedicated middle hook existed only because
+//! the drone energy debit was once cache-based + silently fallible and
+//! had to run *after* the power phase; #118's infallible substrate
+//! `reserved_energy` reservation removed that timing pin. #128 then
+//! folds the drone-effect **drain** (apply due cancellations + the
+//! per-segment `Withdraw`/`Deposit`/`PortEnergyWithdraw` +
+//! `Dispatch`/`Return` drain & apply) from its dedicated hook into the
+//! **tail of [`pre_core`](Addon::pre_core)** — so the drain now runs
+//! *before* [`Universe::run_closed_tick_core_pre`] instead of after it.
+//!
+//! This is **byte-identical** because `run_closed_tick_core_pre` is
+//! **inert** w.r.t. every piece of state the drain touches (station
+//! item slots, the drone reservoir, station energy buffers +
+//! `reserved_energy`, spatial queues, `active_flights`, the
+//! station-dirty bitmap): `core_pre` only updates power networks +
+//! per-world **active** power buffers, and its *sole* read of the
+//! drone-debited per-segment `StationPowerBuffers` is
+//! `is_charging_online` (via `sanity_check_power`'s
+//! `online_charging_demand`, `--features sanity-check` only), which the
+//! debit (`consume_amount`) does **not** mutate. The drain therefore
+//! produces identical state whether sequenced just before or just after
+//! `core_pre`. The wave-side `StationPowerBuffers::sanity_check` that
+//! *does* read `energy_buffers`/`reserved_energy` runs in
+//! `run_closed_tick_core_wave` (post-drain in both layouts) and asserts
+//! only the debit-preserved invariant `reserved_energy <= energy_buffers`.
+//! No save/protocol/spatial-protocol version bump.
+//!
+//! [`Universe::prepare_sync_bitmaps_all`] is sequenced *before*
+//! `pre_core` (it sat between the old `reconcile` and `decide` hooks);
+//! that move is byte-neutral — it only resizes the per-segment core
+//! sync bitmaps (disjoint from any addon's reconcile-work), must precede
+//! `core_pre` (which sets `satisfaction_changed`), and the drain's
+//! `mark_stations_dirty_batch` still lands after `prepare_sync_bitmaps_all`
+//! (a resize that preserves set bits — NOT a clear of the station-dirty
+//! bitmap) in both layouts, and `core_pre` never touches the
+//! station-dirty bitmap, so the end-of-tick dirty set is identical.
 //!
 //! ## Extending
 //!
@@ -40,15 +88,24 @@
 //!
 //! ## Channel-ownership contract
 //!
-//! Each core→addon output channel has **exactly one** consuming addon;
-//! an addon that does not own a channel must not drain it (a second
-//! drain yields empty or panics). The contract is enforced as follows:
+//! Each core→addon channel has **at most one** consuming caller per
+//! orchestrator tick; a caller that does not own a channel must not
+//! drain it (a second drain yields empty or panics). The contract is
+//! enforced as follows:
 //!
 //! - [`Universe::drain_structural_log`] — **runtime debug-asserted**:
 //!   second drain in the same tick fires
 //!   `debug_assert!` (post-Phase-7 review D3). Reset by
 //!   [`CompositionDriver::run`] at tick start via the new
-//!   [`Universe::reset_per_tick_drain_counters`].
+//!   [`Universe::reset_per_tick_drain_counters`]. **Post-#128 this
+//!   tick-level channel is NOT addon-drainable** — both [`Addon`] hooks
+//!   take `&Universe` and `drain_structural_log` needs `&mut self`, so
+//!   production drains the structural log **per-commit** in
+//!   [`crate::SpatialSim::commit_segment_batch_paired`] (the
+//!   `drain_structural_log_per_commit` bypass variant, which doesn't
+//!   touch the counter); the counted tick-level variant + its
+//!   debug-assert guard a direct `&mut Universe` caller (e.g. an
+//!   embedder).
 //! - Per-segment [`factory_core::drone::SegmentPortState::drain_effects_at`] +
 //!   [`factory_core::world::Segment::take_port_observables`] —
 //!   **runtime debug-asserted** (post-#118 review #121 footgun-2):
@@ -61,7 +118,7 @@
 //! - Per-segment [`crate::SegmentSpatialState::drain_scheduler_events_at`] —
 //!   **runtime debug-asserted** (post-#118 review #121 footgun-2):
 //!   same shape as the two core-resident drains. Reset inside the
-//!   addon's first hook ([`crate::SpatialSim::reconcile`]) via
+//!   addon's first hook ([`crate::SpatialSim::pre_core`]) via
 //!   [`crate::SpatialSim::reset_segment_spatial_drain_counters`] —
 //!   addon-resident state, addon-owned reset, since `factory-core`
 //!   doesn't see [`crate::SegmentSpatialState`].
@@ -118,72 +175,65 @@ use tracing::info_span;
 /// One subsystem layered on top of the closed `factory-core` sim.
 ///
 /// The orchestrator advances core tick `N → N+1` by calling, in order,
-/// every addon's [`reconcile`](Addon::reconcile), then
 /// [`Universe::prepare_sync_bitmaps_all`]; every addon's
-/// [`plan`](Addon::plan), then [`Universe::run_closed_tick_core_pre`];
-/// every addon's [`apply_due_effects`](Addon::apply_due_effects), then
+/// [`pre_core`](Addon::pre_core); [`Universe::run_closed_tick_core_pre`];
 /// [`Universe::run_closed_tick_core_wave`]; every addon's
-/// [`observe`](Addon::observe), then the single trailing
+/// [`post_core`](Addon::post_core); then the single trailing
 /// [`Universe::advance_tick`]. `core.current_tick()` is therefore
-/// **constant `N`** across every hook of one [`CompositionDriver::run`]
+/// **constant `N`** across both hooks of one [`CompositionDriver::run`]
 /// (only `advance_tick` advances it, and it is last) — addons may
 /// re-read it freely within a tick.
 ///
-/// **Mutability split (post-Phase-7 review):** only [`reconcile`](Addon::reconcile)
-/// takes `&mut Universe` — that hook is the addon's chance to drain
-/// the prior-tick `structural_log`, which lives directly on
-/// `Universe`. The other three hooks take `&Universe` — addons access
-/// per-segment state via `Arc<Mutex<Segment>>` (interior mutability),
-/// so they don't need exclusive access to `Universe` itself. This
-/// narrows the API surface so contributors can SEE in the trait
-/// signature what state each hook is allowed to touch at the Universe
-/// level. Addons must **not** advance the tick or call the closed-tick
-/// seams themselves — that is the orchestrator's job, so that multiple
-/// addons compose with exactly one clock advance per tick.
+/// **Two position-named hooks (#128 4→2 collapse).** Both take
+/// `&Universe`: addons access per-segment state via
+/// `Arc<Mutex<Segment>>` interior mutability, so they don't need
+/// exclusive access to `Universe` itself. (The pre-#128 four-hook trait
+/// gave `reconcile` a `&mut Universe` for the prior-tick
+/// `structural_log` drain; that drain moved per-commit at #107, so the
+/// `&mut` was already vestigial.) Addons must **not** advance the tick
+/// or call the closed-tick seams themselves — that is the
+/// orchestrator's job, so that multiple addons compose with exactly one
+/// clock advance per tick.
 pub trait Addon {
-    /// Before [`Universe::prepare_sync_bitmaps_all`]. Reconcile
-    /// addon-side per-segment state with core's live segment set and
-    /// consume any core→addon structural-event log for this tick (via
-    /// [`Universe::drain_structural_log`]). Takes `&mut Universe`
-    /// because the structural-log drain mutates Universe-level state.
+    /// **Before** the closed-core phases — after
+    /// [`Universe::prepare_sync_bitmaps_all`], before
+    /// [`Universe::run_closed_tick_core_pre`].
     ///
-    /// **Renamed from `pre_core_structural` post-Phase-7 review** for
-    /// clarity — the hook's role is reconciliation, not just
-    /// positioning.
-    fn reconcile(&mut self, core: &mut Universe);
-
-    /// After `prepare_sync_bitmaps_all`, before
-    /// [`Universe::run_closed_tick_core_pre`]. Observe a frozen core
-    /// snapshot, run the addon's own deterministic decision/scheduler
-    /// step, and enqueue this tick's scheduled effects onto core
-    /// (future-stamped) — the single ordered addon→core handoff point.
+    /// The addon's single ordered handoff *into* the tick. In order:
+    /// reconcile addon-side per-segment state with core's live segment
+    /// set; observe the frozen core snapshot and run the addon's own
+    /// deterministic decision/scheduler step, enqueueing this tick's
+    /// scheduled effects onto core (future-stamped); then apply this
+    /// tick's **due** effects — the per-segment effect/cancellation
+    /// drain — so the closed-core phases observe a fully-applied
+    /// substrate.
     ///
     /// Takes `&Universe` — per-segment mutation flows through
-    /// `Arc<Mutex<Segment>>` interior mutability. Renamed from
-    /// `decide` post-Phase-7 review for trait-surface verb-noun
-    /// consistency.
-    fn plan(&mut self, core: &Universe);
-
-    /// After `run_closed_tick_core_pre`, before
-    /// [`Universe::run_closed_tick_core_wave`]. Apply due
-    /// cancellations/effects and run the addon's pre-segment-wave
-    /// core interaction (e.g. per-segment effect drain).
+    /// `Arc<Mutex<Segment>>` interior mutability. (The prior-tick
+    /// core→addon `structural_log` is **not** consumed here: it requires
+    /// `&mut Universe`; production drains it per-commit in
+    /// `SpatialSim::commit_segment_batch_paired`, and this hook only
+    /// `debug_assert!`s it is empty at tick start.)
     ///
-    /// Takes `&Universe` — same interior-mutability story as
-    /// [`plan`](Self::plan). Renamed from `core_effect_phase`
-    /// post-Phase-7 review.
-    fn apply_due_effects(&mut self, core: &Universe);
+    /// **#128 plan-fold:** the due-effect drain folded here from the
+    /// former dedicated middle hook. It now runs *before* `core_pre`
+    /// (the front-half power phase) rather than after it — byte-identical
+    /// because `core_pre` is inert w.r.t. everything the drain touches
+    /// (module doc, "The 4→2 seam collapse").
+    fn pre_core(&mut self, core: &Universe);
 
-    /// After `run_closed_tick_core_wave`, before the trailing
-    /// [`Universe::advance_tick`]. Drain observation channels
+    /// **After** the closed-core segment wave
+    /// ([`Universe::run_closed_tick_core_wave`]), before the single
+    /// trailing [`Universe::advance_tick`].
+    ///
+    /// React to the just-completed wave: drain observation channels
     /// (e.g. `Segment::take_port_observables`), generate next-tick
-    /// demand/outputs from the just-completed segment wave, and
-    /// publish the addon's per-tick bookkeeping.
+    /// demand/outputs from the wave, broadcast capacity, swap buffers,
+    /// and publish the addon's per-tick bookkeeping.
     ///
     /// Takes `&Universe` — same interior-mutability story as
-    /// [`plan`](Self::plan). Renamed from `post_core` post-Phase-7
-    /// review for active-verb clarity.
-    fn observe(&mut self, core: &Universe);
+    /// [`pre_core`](Self::pre_core).
+    fn post_core(&mut self, core: &Universe);
 }
 
 /// The generic, addon-agnostic composition orchestrator. Stateless —
@@ -200,8 +250,9 @@ impl CompositionDriver {
     ///
     /// For the single-addon case this is byte-identical to the former
     /// `SpatialSim::tick` body (a verbatim statement partition across
-    /// the four hooks; the `world_tick` span + the four core seams keep
-    /// their exact positions). Drone `NetworkOutputs` are recovered via
+    /// the two hooks; the `world_tick` span + the four core seams keep
+    /// their exact relative positions). Drone `NetworkOutputs` are
+    /// recovered via
     /// [`SpatialSim::take_outputs`](crate::SpatialSim::take_outputs)
     /// after `run` (or use [`SpatialSim::tick`](crate::SpatialSim::tick),
     /// which wraps run+take).
@@ -215,23 +266,21 @@ impl CompositionDriver {
         let _tick_span = info_span!("world_tick", tick = core.current_tick()).entered();
 
         // **D5 post-Phase-7 review** — wake-trace ambient-tick
-        // ownership hoisted into the orchestrator. Pre-fix
-        // `SpatialSim::pre_core_structural` set this; a hypothetical
+        // ownership hoisted into the orchestrator. A hypothetical
         // second addon calling `set_current_tick` mid-tick would
         // corrupt the parity-oracle byte-identity bucket. The
         // orchestrator owns it — runs immediately after the span
-        // enter, before any addon hook. Single-addon byte-identity
-        // is preserved: pre-fix the call ran inside
-        // `pre_core_structural` AFTER `reconcile_segment_spatial`
-        // (which doesn't trip wake-trace); post-fix it runs BEFORE
-        // any addon hook, so any wake recorded by any hook lands in
-        // the same tick-N bucket either way.
+        // enter, before any addon hook, so any wake recorded by any
+        // hook lands in the same tick-N bucket.
         factory_core::utils::wake_trace::set_current_tick(core.current_tick());
 
         // **D3 post-Phase-7 review** — reset per-tick drain counters
         // so the channel-ownership debug-assert is fresh each tick.
-        // Per-tick: at most one addon may drain each shared
-        // core→addon channel (e.g. `structural_log`).
+        // Per-tick: at most one tick-time caller may drain each shared
+        // core→addon channel (e.g. `structural_log` — post-#128 drained
+        // per-commit by production, not by any addon hook, since the
+        // hooks are `&Universe`; the counter guards direct
+        // `&mut Universe` callers).
         core.reset_per_tick_drain_counters();
 
         // **Post-#118 review #121 footgun-2** — reset the per-segment
@@ -242,41 +291,55 @@ impl CompositionDriver {
         // channels reset themselves inside the addon's first hook —
         // the drone addon resets `SegmentSpatialState::drain_scheduler_events_at`
         // via `SpatialSim::reset_segment_spatial_drain_counters` inside
-        // `reconcile`, since `factory-core` doesn't see the spatial
+        // `pre_core`, since `factory-core` doesn't see the spatial
         // state type.
         core.reset_per_tick_segment_drain_counters();
-
-        for addon in &mut *addons {
-            addon.reconcile(core);
-        }
 
         // Prepare per-tick sync bitmaps on all segments (clear +
         // resize). Must happen before the power phase, which sets
         // satisfaction_changed bits. CORE SEAM.
+        //
+        // **#128** — hoisted ahead of `pre_core` (pre-collapse it sat
+        // between the old `reconcile` and `decide` hooks). Byte-neutral:
+        // it only resizes the per-segment core sync bitmaps (disjoint
+        // from any addon's reconcile-work), still precedes `core_pre`,
+        // and the pre_core drain's `mark_stations_dirty_batch` still
+        // lands after `prepare_sync_bitmaps_all` (a resize that preserves
+        // set bits, not a clear) in both layouts; `core_pre` never
+        // touches the station-dirty bitmap, so the end-of-tick dirty set
+        // is identical.
         core.prepare_sync_bitmaps_all();
 
+        // Before-core hook: reconcile addon state, run the addon's
+        // decision/scheduler step + enqueue this tick's effects, then
+        // apply this tick's DUE effects (the drain) — all before the
+        // closed-core phases observe them. **#128 plan-fold:** the drain
+        // (formerly its own middle hook between the two core seams below)
+        // now folds into `pre_core`'s tail; it crosses only the inert
+        // `core_pre`, so this is byte-identical (module doc).
         for addon in &mut *addons {
-            addon.plan(core);
+            addon.pre_core(core);
         }
 
         // Closed deterministic core front half (power + fill active
         // buffers), drone-free. CORE SEAM.
         core.run_closed_tick_core_pre();
 
-        for addon in &mut *addons {
-            addon.apply_due_effects(core);
-        }
-
         // Closed deterministic core back half (|segment wave| +
-        // research merge), drone-free. CORE SEAM.
+        // research merge), drone-free. Back-to-back with `core_pre`
+        // post-#128 (no addon hook sits between the two core seams).
+        // CORE SEAM.
         core.run_closed_tick_core_wave();
 
+        // After-core hook: drain observation channels, generate
+        // next-tick demand/outputs from the just-completed wave, and
+        // publish the addon's per-tick bookkeeping.
         for addon in &mut *addons {
-            addon.observe(core);
+            addon.post_core(core);
         }
 
         // Tick clock advance — the SINGLE trailing seam, strictly after
-        // every addon's observe. The whole composition design exists
+        // every addon's post_core. The whole composition design exists
         // so two addons cannot both own the loop or both advance the
         // clock. CORE SEAM (last).
         core.advance_tick();

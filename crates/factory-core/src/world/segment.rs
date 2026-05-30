@@ -220,7 +220,7 @@ pub struct Segment {
     /// ignore it harmlessly). Same observable type, two different
     /// ownership/drain regimes — split because commingling on
     /// `Segment` leaked across bare-commit boundaries and tripped the
-    /// `SpatialSim::reconcile` sanity-check.
+    /// `SpatialSim::pre_core` sanity-check.
     ///
     /// **Tick-time push sites (2)**:
     /// * `wake_station_slot_neighbors` upstream branch (only when
@@ -232,17 +232,17 @@ pub struct Segment {
     /// One push per pre-7c `pending_station_wakes.push` site —
     /// cardinality preserved → wake_traj BYTE-IDENTICAL.
     ///
-    /// **Drain**: `factory_spatial::SpatialSim::observe` calls
+    /// **Drain**: `factory_spatial::SpatialSim::post_core` calls
     /// `take_port_observables()` per segment before
     /// `generate_demand_requests` reads spatial `is_awake`, and
     /// applies `spatial.station_index.wake(obs.port.port.station)`
     /// per event.
     ///
     /// Empty at every tick boundary by construction (filled in
-    /// `run_closed_tick_core_wave`, drained in `observe`, both
+    /// `run_closed_tick_core_wave`, drained in `post_core`, both
     /// inside one `CompositionDriver::run`). `#[rkyv(with = Skip)]`
     /// ⇒ excluded from snapshot / save / `state_hash`. The
-    /// sanity-check assert in `SpatialSim::reconcile`
+    /// sanity-check assert in `SpatialSim::pre_core`
     /// enforces "empty at tick start" via
     /// [`Self::port_observables_len_for_sanity_check`].
     ///
@@ -647,7 +647,7 @@ impl Segment {
             // commit-time observables ride
             // `CommitResult.port_observables` (return-value Vec).
             // Empty at every tick boundary; drained in
-            // `SpatialSim::observe` via `take_port_observables()`.
+            // `SpatialSim::post_core` via `take_port_observables()`.
             port_observables: Vec::new(),
             #[cfg(debug_assertions)]
             port_observables_drain_count: 0,
@@ -1966,7 +1966,7 @@ impl Segment {
 
     /// Phase 7c (#106): cross-crate drain of the per-segment
     /// **tick-time** [`PortObservable`] log. Called by
-    /// `factory_spatial::SpatialSim::observe` to apply tick-time
+    /// `factory_spatial::SpatialSim::post_core` to apply tick-time
     /// station wakes onto the spatial-owned `is_awake`. The
     /// counterpart commit-time channel rides
     /// `crate::world::mutation::CommitResult.port_observables` (a
@@ -2025,7 +2025,7 @@ impl Segment {
 
     /// Phase 7c (#106): non-destructive length read of the
     /// `port_observables` field for the
-    /// `factory_spatial::SpatialSim::reconcile` "empty at
+    /// `factory_spatial::SpatialSim::pre_core` "empty at
     /// tick boundary" sanity-check. Returns the current Vec length
     /// without taking ownership; cross-crate-callable via this
     /// narrower `pub` accessor (so we don't have to widen the field
@@ -2416,7 +2416,7 @@ impl Segment {
     /// projection design was obsoleted by the #104 cache-source split
     /// (counts already join from spatial side); the remaining gap was
     /// cache freshness on per-flight Dispatch / Return scheduler events,
-    /// which `SpatialSim::apply_due_effects` now closes by collecting
+    /// which `SpatialSim::pre_core` now closes by collecting
     /// the owner station IDs from drained events and calling
     /// `mark_stations_dirty_batch` once per segment (same shape as
     /// `apply_station_drone_count_change`'s post-#108 call site).

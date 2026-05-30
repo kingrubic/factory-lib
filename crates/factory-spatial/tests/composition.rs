@@ -7,11 +7,11 @@
 //! `CompositionDriver` alongside the production drone addon
 //! (`SpatialSim`) and the contract is asserted:
 //!
-//! 1. **Phase order + single trailing advance** — every addon's four
-//!    hooks fire in `reconcile → plan → apply_due_effects → observe`
-//!    order, `core.current_tick()` is constant within a
-//!    driver tick and increments by exactly 1 across ticks (⇒ exactly
-//!    one trailing `advance_tick`, after all addons).
+//! 1. **Phase order + single trailing advance** — every addon's two
+//!    hooks fire in `pre_core → post_core` order (the addon seam was
+//!    collapsed 4 hooks → 2 at #128), `core.current_tick()` is constant
+//!    within a driver tick and increments by exactly 1 across ticks (⇒
+//!    exactly one trailing `advance_tick`, after all addons).
 //! 2. **Addon isolation + `take_outputs` recovery** — the proven 1s:2d
 //!    drone scenario run under `[SpatialSim, ProbeAddon]` produces a
 //!    byte-identical `state_hash` trajectory **and** identical per-tick
@@ -22,7 +22,7 @@
 //! 3. **Cross-addon ordering** — with `[A, B]` every phase runs A's
 //!    hook before B's (deterministic slice/registration order).
 //! 4. **Negative control** — `[ProbeAddon]` alone still advances
-//!    `core.current_tick()` by 1/tick and fires all four hooks: the
+//!    `core.current_tick()` by 1/tick and fires both hooks: the
 //!    orchestrator is genuinely addon-agnostic.
 //!
 //! `ProbeAddon` is **purely observational** (no core mutation): that
@@ -63,9 +63,7 @@ const SUPPLIER_INITIAL_ITEMS: u16 = 50;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Phase {
-    PreCoreStructural,
-    Decide,
-    CoreEffect,
+    PreCore,
     PostCore,
 }
 
@@ -108,16 +106,10 @@ impl ProbeAddon {
 }
 
 impl Addon for ProbeAddon {
-    fn reconcile(&mut self, core: &mut Universe) {
-        self.record(Phase::PreCoreStructural, core);
+    fn pre_core(&mut self, core: &Universe) {
+        self.record(Phase::PreCore, core);
     }
-    fn plan(&mut self, core: &Universe) {
-        self.record(Phase::Decide, core);
-    }
-    fn apply_due_effects(&mut self, core: &Universe) {
-        self.record(Phase::CoreEffect, core);
-    }
-    fn observe(&mut self, core: &Universe) {
+    fn post_core(&mut self, core: &Universe) {
         self.record(Phase::PostCore, core);
     }
 }
@@ -220,14 +212,9 @@ fn composition_phase_order_and_single_advance() {
     );
 
     let log = log.borrow();
-    assert_eq!(log.len() as u32, K * 4, "4 probe hooks per driver tick");
-    let expected = [
-        Phase::PreCoreStructural,
-        Phase::Decide,
-        Phase::CoreEffect,
-        Phase::PostCore,
-    ];
-    for (g, group) in log.chunks(4).enumerate() {
+    assert_eq!(log.len() as u32, K * 2, "2 probe hooks per driver tick");
+    let expected = [Phase::PreCore, Phase::PostCore];
+    for (g, group) in log.chunks(2).enumerate() {
         let tick = start + g as u32;
         for (i, ev) in group.iter().enumerate() {
             assert_eq!(ev.phase, expected[i], "phase order within tick {tick}");
@@ -315,18 +302,13 @@ fn composition_cross_addon_ordering() {
     }
 
     let log = log.borrow();
-    assert_eq!(log.len() as u32, K * 4 * 2, "2 addons × 4 hooks × K ticks");
+    assert_eq!(log.len() as u32, K * 2 * 2, "2 addons × 2 hooks × K ticks");
     // The flattened order must be, per tick:
-    // (0,Pre)(1,Pre)(0,Decide)(1,Decide)(0,CoreEffect)(1,CoreEffect)(0,Post)(1,Post)
-    let phase_cycle = [
-        Phase::PreCoreStructural,
-        Phase::Decide,
-        Phase::CoreEffect,
-        Phase::PostCore,
-    ];
+    // (0,PreCore)(1,PreCore)(0,PostCore)(1,PostCore)
+    let phase_cycle = [Phase::PreCore, Phase::PostCore];
     for (i, ev) in log.iter().enumerate() {
         let expected_addon = (i % 2) as u32;
-        let phase = phase_cycle[(i / 2) % 4];
+        let phase = phase_cycle[(i / 2) % 2];
         assert_eq!(
             ev.addon, expected_addon,
             "addon A precedes B at every phase"
@@ -338,7 +320,7 @@ fn composition_cross_addon_ordering() {
 
 /// Assertion 4 — negative control: `[ProbeAddon]` alone (no drone
 /// addon) still advances `core.current_tick()` by exactly 1/tick and
-/// fires all four hooks. The orchestrator is addon-agnostic.
+/// fires both hooks. The orchestrator is addon-agnostic.
 #[test]
 fn composition_negative_control_probe_only_advances_core() {
     const K: u32 = 16;
@@ -358,21 +340,16 @@ fn composition_negative_control_probe_only_advances_core() {
         "orchestrator drives the single trailing advance_tick with no drone addon present",
     );
     let log = log.borrow();
-    assert_eq!(log.len() as u32, K * 4, "all four hooks fire each tick");
-    let expected = [
-        Phase::PreCoreStructural,
-        Phase::Decide,
-        Phase::CoreEffect,
-        Phase::PostCore,
-    ];
+    assert_eq!(log.len() as u32, K * 2, "both hooks fire each tick");
+    let expected = [Phase::PreCore, Phase::PostCore];
     for (i, ev) in log.iter().enumerate() {
-        assert_eq!(ev.phase, expected[i % 4]);
-        assert_eq!(ev.tick, start + (i as u32 / 4));
+        assert_eq!(ev.phase, expected[i % 2]);
+        assert_eq!(ev.tick, start + (i as u32 / 2));
     }
 }
 
 /// Test-only [`Addon`] that pushes one `EnqueuedEffect` to a known
-/// `(segment, tick)` during `decide`, tagged by `marker`. Closes the
+/// `(segment, tick)` during `pre_core`, tagged by `marker`. Closes the
 /// `closed-core-boundary.md` §5 chain from "hooks fire in addon slice
 /// order" to "the per-segment apply queue ends up in addon-slice push
 /// order" — the property that obviated the `AddonIndex` discriminator
@@ -384,8 +361,7 @@ struct EnqueuingAddon {
 }
 
 impl Addon for EnqueuingAddon {
-    fn reconcile(&mut self, _core: &mut Universe) {}
-    fn plan(&mut self, core: &Universe) {
+    fn pre_core(&mut self, core: &Universe) {
         let seg_arc = core.segment_arc(self.segment).expect("segment exists");
         let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let port = seg.port_state_mut();
@@ -416,8 +392,7 @@ impl Addon for EnqueuingAddon {
             },
         );
     }
-    fn apply_due_effects(&mut self, _core: &Universe) {}
-    fn observe(&mut self, _core: &Universe) {}
+    fn post_core(&mut self, _core: &Universe) {}
 }
 
 fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec<u32> {
@@ -434,10 +409,11 @@ fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec
 /// tracks addon slice order.
 ///
 /// `composition_cross_addon_ordering` proves orchestrator hook order
-/// (`addon[0].decide` before `addon[1].decide`). This test closes the
-/// chain to the queue: when N addons each push one [`EnqueuedEffect`] to
-/// the same `(segment, tick)` during `decide`, `drain_effects_at`
-/// returns them in addon-slice order — **and the order flips when the
+/// (`addon[0].pre_core` before `addon[1].pre_core`). This test closes
+/// the chain to the queue: when N addons each push one
+/// [`EnqueuedEffect`] to the same `(segment, tick)` during `pre_core`,
+/// `drain_effects_at` returns them in addon-slice order — **and the
+/// order flips when the
 /// slice flips**, ruling out any incidental same-order coincidence. This
 /// is the executable teeth behind
 /// [`closed-core-boundary.md`](../../../docs/claude/closed-core-boundary.md)
@@ -505,63 +481,57 @@ fn composition_push_order_matches_addon_slice_order() {
 }
 
 // =============================================================================
-// D3 post-Phase-7 review — channel-ownership runtime enforcement.
+// D3 post-Phase-7 review — `structural_log` channel-ownership runtime
+// enforcement.
 // =============================================================================
 //
-// The per-tick `Universe::drain_structural_log` channel is owned by
-// exactly one composition addon per orchestrator tick. Pre-fix the
-// contract was documented but doc-only; a hypothetical second addon
-// draining the same channel silently got an empty `Vec` and behaved
-// incorrectly. Post-fix the second drain trips `debug_assert!` (off
-// in release; on under the per-commit sanity-check gate).
-
-/// A test-only addon that drains `structural_log` from its `reconcile`
-/// hook — meant to collide with the production `SpatialSim`, which
-/// drains structural events per-commit (via the bypass variant) but
-/// would conflict with any other tick-time addon also draining.
-struct StructuralDrainingAddon {
-    drained_count: usize,
-}
-
-impl Addon for StructuralDrainingAddon {
-    fn reconcile(&mut self, core: &mut Universe) {
-        self.drained_count += core.drain_structural_log().len();
-    }
-    fn plan(&mut self, _core: &Universe) {}
-    fn apply_due_effects(&mut self, _core: &Universe) {}
-    fn observe(&mut self, _core: &Universe) {}
-}
+// The tick-level `Universe::drain_structural_log` channel is
+// debug-asserted to a single drain per orchestrator tick. Pre-#128 the
+// four-hook trait gave `reconcile` a `&mut Universe`, so the contract
+// guarded a composition addon draining the channel in its hook.
+// **Post-#128 the two hooks take `&Universe`, so no addon CAN drain the
+// tick-level channel in-hook — it is compile-time enforced** (an
+// `&Universe` hook cannot call the `&mut self` drain). Production drains
+// it per-commit inside `SpatialSim::commit_segment_batch_paired` (via
+// the `_per_commit` bypass variant, which does not touch the counter).
+// The runtime debug-assert therefore now guards a DIRECT `&mut Universe`
+// caller (e.g. an embedder) that drains the tick-level channel more than
+// once between the orchestrator's per-tick
+// `reset_per_tick_drain_counters` — so this regression drives the
+// channel directly rather than through an addon.
 
 #[test]
 fn solitary_structural_drain_is_allowed() {
-    // Single tick-time draining addon: never trips the contract.
+    // A single tick-time drain per tick never trips the contract, and
+    // the per-tick reset clears the counter so the next tick's drain is
+    // also allowed. Models the orchestrator's tick-start reset + one
+    // drain, repeated across two ticks.
     let mut universe = Universe::new_sequential();
     universe.add_world(WorldCoords::default());
-    let mut addon = StructuralDrainingAddon { drained_count: 0 };
-    CompositionDriver::run(&mut universe, &mut [&mut addon as &mut dyn Addon]);
-    CompositionDriver::run(&mut universe, &mut [&mut addon as &mut dyn Addon]);
-    assert_eq!(
-        addon.drained_count, 0,
-        "no structural events were produced (no structural mutations)"
-    );
+    for _ in 0..2 {
+        universe.reset_per_tick_drain_counters();
+        assert_eq!(
+            universe.drain_structural_log().len(),
+            0,
+            "no structural events were produced (no structural mutations)"
+        );
+    }
 }
 
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "channel-ownership contract violated")]
-fn two_addons_both_draining_structural_log_trips_assert() {
-    // Two tick-time draining addons: the second drain in the same
-    // orchestrator tick MUST trip the channel-ownership debug-assert.
-    // This is the runtime enforcement of the D3 contract documented
-    // on `Addon` / `CompositionDriver`.
+fn two_structural_drains_in_one_tick_trip_assert() {
+    // Two tick-time drains of `structural_log` between resets MUST trip
+    // the D3 channel-ownership debug-assert. Post-#128 the `Addon` hooks
+    // are `&Universe`, so this can no longer arise from composing two
+    // draining addons — it models a direct `&mut Universe` caller
+    // (embedder) draining the tick-level channel twice in one tick.
     let mut universe = Universe::new_sequential();
     universe.add_world(WorldCoords::default());
-    let mut a = StructuralDrainingAddon { drained_count: 0 };
-    let mut b = StructuralDrainingAddon { drained_count: 0 };
-    CompositionDriver::run(
-        &mut universe,
-        &mut [&mut a as &mut dyn Addon, &mut b as &mut dyn Addon],
-    );
+    universe.reset_per_tick_drain_counters();
+    let _ = universe.drain_structural_log();
+    let _ = universe.drain_structural_log();
 }
 
 // =============================================================================
@@ -581,34 +551,30 @@ fn two_addons_both_draining_structural_log_trips_assert() {
 // release builds compile to no-ops). Reset per tick by
 // `Universe::reset_per_tick_segment_drain_counters` +
 // `SpatialSim::reset_segment_spatial_drain_counters` (driven from
-// `CompositionDriver::run` + `SpatialSim::reconcile` respectively).
+// `CompositionDriver::run` + `SpatialSim::pre_core` respectively).
 
 /// Test-only addon that drains `port.drain_effects_at(current_tick)`
-/// on every segment from its `apply_due_effects` hook. Composed with
+/// on every segment from its `pre_core` hook. Composed with
 /// another instance of itself, the second drain trips the per-segment
 /// debug-assert.
 struct EffectsDrainingAddon;
 impl Addon for EffectsDrainingAddon {
-    fn reconcile(&mut self, _core: &mut Universe) {}
-    fn plan(&mut self, _core: &Universe) {}
-    fn apply_due_effects(&mut self, core: &Universe) {
+    fn pre_core(&mut self, core: &Universe) {
         let ctick = core.current_tick();
         for (_, seg_arc) in core.all_segments_with_ids() {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let _ = seg.port_state_mut().drain_effects_at(ctick);
         }
     }
-    fn observe(&mut self, _core: &Universe) {}
+    fn post_core(&mut self, _core: &Universe) {}
 }
 
 /// Test-only addon that drains `take_port_observables` on every
-/// segment from its `observe` hook.
+/// segment from its `post_core` hook.
 struct PortObservablesDrainingAddon;
 impl Addon for PortObservablesDrainingAddon {
-    fn reconcile(&mut self, _core: &mut Universe) {}
-    fn plan(&mut self, _core: &Universe) {}
-    fn apply_due_effects(&mut self, _core: &Universe) {}
-    fn observe(&mut self, core: &Universe) {
+    fn pre_core(&mut self, _core: &Universe) {}
+    fn post_core(&mut self, core: &Universe) {
         for (_, seg_arc) in core.all_segments_with_ids() {
             let mut seg = seg_arc.lock().expect("segment lock poisoned");
             let _ = seg.take_port_observables();
@@ -620,7 +586,7 @@ impl Addon for PortObservablesDrainingAddon {
 fn solitary_per_segment_drains_reset_between_ticks() {
     // Both single-drainer addons run two ticks in a row; the per-tick
     // reset (driven from `CompositionDriver::run` /
-    // `SpatialSim::reconcile`) must clear the per-segment counters so
+    // `SpatialSim::pre_core`) must clear the per-segment counters so
     // the second tick's drain stays under the contract.
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
@@ -719,8 +685,7 @@ struct CollidingDepositAddon {
 }
 
 impl Addon for CollidingDepositAddon {
-    fn reconcile(&mut self, _core: &mut Universe) {}
-    fn plan(&mut self, core: &Universe) {
+    fn pre_core(&mut self, core: &Universe) {
         if self.fired {
             return;
         }
@@ -755,8 +720,7 @@ impl Addon for CollidingDepositAddon {
         );
         self.fired = true;
     }
-    fn apply_due_effects(&mut self, _core: &Universe) {}
-    fn observe(&mut self, _core: &Universe) {}
+    fn post_core(&mut self, _core: &Universe) {}
 }
 
 /// Captures the first live pending-requests correlation across the
@@ -805,14 +769,26 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
         .copied()
         .expect("victim correlation present at snapshot time");
 
-    // Compose [SpatialSim, CollidingDepositAddon]. The addon enqueues
-    // its colliding `PortDeposit` at the next tick (== universe's
-    // current_tick), targeting the demander's real `(station, slot)`
-    // captured from the live pending. Pre-fix the cleanup keyed on
-    // `cp.port.station/slot` (the deposit's port), so SAME-port
-    // collisions still corrupted `pending_requests` via the destructive
-    // `.remove`. Post-fix the substrate seam is namespace-agnostic ⇒
-    // the cleanup doesn't run at all.
+    // Compose [CollidingDepositAddon, SpatialSim]. The addon enqueues
+    // its colliding `PortDeposit` at the tick about to be processed
+    // (== universe's current_tick), targeting the demander's real
+    // `(station, slot)` captured from the live pending. Pre-fix the
+    // cleanup keyed on `cp.port.station/slot` (the deposit's port), so
+    // SAME-port collisions still corrupted `pending_requests` via the
+    // destructive `.remove`. Post-fix the substrate seam is
+    // namespace-agnostic ⇒ the cleanup doesn't run at all.
+    //
+    // **#128 ordering:** the collider must precede `SpatialSim` in the
+    // slice. Post-collapse `SpatialSim` drains the per-segment effect
+    // queue inside its own `pre_core` (the folded ex-`apply_due_effects`
+    // drain); a same-tick enqueue from a *later*-slice addon would land
+    // after that drain and never be applied this tick (a vacuous test).
+    // Running the collider first makes its `dispatch_tick ==
+    // current_tick` deposit visible to `SpatialSim`'s `pre_core` drain,
+    // so the deposit IS applied via `apply_core_effect` — the exact path
+    // whose pre-#121 inline `pending_requests.remove` this test guards.
+    // Slice order does not affect the namespace-isolation property under
+    // test.
     let next_tick = universe.current_tick();
     let mut collider = CollidingDepositAddon {
         target_port: CorePort {
@@ -830,8 +806,8 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
     CompositionDriver::run(
         &mut universe,
         &mut [
-            &mut spatial as &mut dyn Addon,
             &mut collider as &mut dyn Addon,
+            &mut spatial as &mut dyn Addon,
         ],
     );
 
@@ -863,7 +839,7 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
 fn double_drain_scheduler_events_trips_assert() {
     // Direct double-drain of the addon-resident scheduler-event
     // channel (post-#118 review #121 footgun-2). The reset happens
-    // inside `SpatialSim::reconcile` (the drone addon owns this
+    // inside `SpatialSim::pre_core` (the drone addon owns this
     // channel) — since `SpatialSim` is excluded here, no reset
     // happens, and a second drain trips the per-segment debug-assert.
     // Same shape as the two-addon tests above but driven directly,

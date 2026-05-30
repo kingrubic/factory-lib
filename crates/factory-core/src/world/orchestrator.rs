@@ -451,7 +451,8 @@ pub struct Universe {
     /// the pre-#107 `NetworkIdResolver` eager-capture safety. Pre-7d
     /// the log was `Vec<(StructuralEvent, DroneNetworkId)>` carrying
     /// the eager-captured `network_id` and was drained per-tick in
-    /// `reconcile`; #107 moved the join consumer-side and
+    /// the tick-start hook (now folded into `pre_core`); #107 moved the
+    /// join consumer-side and
     /// the drain per-commit. Generic substrate seam vocab only — no
     /// spatial type, no moving state — STAYS `factory-core`.
     structural_log: Vec<StructuralEvent>,
@@ -1503,8 +1504,8 @@ impl Universe {
     /// tuple). Substrate vocab only (`StructuralEvent`).
     ///
     /// **Channel-ownership contract (post-Phase-7 review D3):** at
-    /// most one orchestrator-side caller (composition addon) may drain
-    /// this log per orchestrator tick. Per-commit drains inside
+    /// most one tick-time caller may drain this log per orchestrator
+    /// tick. Per-commit drains inside
     /// `SpatialSim::commit_segment_batch_paired` do not count toward
     /// this limit (they target the tail of an individual commit, not
     /// the orchestrator's tick boundary). The drain counter is
@@ -1512,6 +1513,14 @@ impl Universe {
     /// pointing at the channel-ownership contract. Reset per tick by
     /// [`Self::reset_per_tick_drain_counters`], which the orchestrator
     /// calls immediately after `wake_trace::set_current_tick`.
+    ///
+    /// **Post-#128 (addon seam 4→2 collapse):** the `factory_spatial`
+    /// `Addon` hooks now take `&Universe`, so no composition addon can
+    /// drain this `&mut self` channel in-hook (compile-time enforced).
+    /// In production the drone addon drains the structural log per-commit
+    /// (the `_per_commit` bypass variant); this counted tick-time variant
+    /// is for direct `&mut Universe` callers (e.g. an embedder), and the
+    /// debug-assert guards them.
     pub fn drain_structural_log(&mut self) -> Vec<StructuralEvent> {
         #[cfg(debug_assertions)]
         {
@@ -1525,9 +1534,10 @@ impl Universe {
             debug_assert!(
                 prev == 0,
                 "Universe::structural_log drained {} times this orchestrator tick — \
-                 channel-ownership contract violated. At most one composition addon may \
-                 drain `structural_log` per tick (see CompositionDriver / Addon docs in \
-                 factory-spatial).",
+                 channel-ownership contract violated. At most one tick-time caller may \
+                 drain `structural_log` per tick (post-#128 the Addon hooks are \
+                 `&Universe`, so this is a direct `&mut Universe` caller; see \
+                 CompositionDriver / Addon docs in factory-spatial).",
                 prev + 1
             );
         }
@@ -1580,7 +1590,7 @@ impl Universe {
     /// **Sibling**: addon-resident channels reset themselves. The
     /// drone addon's per-segment scheduler-event counter
     /// (`SegmentSpatialState::drain_scheduler_events_at`) is reset
-    /// inside `SpatialSim::reconcile` since `factory-core` doesn't see
+    /// inside `SpatialSim::pre_core` since `factory-core` doesn't see
     /// the spatial state type.
     pub fn reset_per_tick_segment_drain_counters(&self) {
         #[cfg(debug_assertions)]
@@ -2152,7 +2162,7 @@ impl Universe {
         // at its tail (after the add-mirror loop), where the
         // spatial-side `station_index` is freshly mirrored so the
         // `port → network_id` join hits the just-added value. Pre-7d
-        // the consume ran tick-start (`reconcile`) and the
+        // the consume ran tick-start (`pre_core`) and the
         // log carried `(StructuralEvent, DroneNetworkId)` with the
         // `network_id` eagerly captured by `NetworkIdResolver`; the
         // slot-reuse hazard between between-tick commits made eager
@@ -2397,13 +2407,14 @@ impl Universe {
         // than the tail of `run_closed_tick_core_pre`) so the mirror
         // update is an immediate precondition of the read: a
         // hypothetical second composition addon mutating the bitmap
-        // during its `apply_due_effects` would still produce a fresh
+        // during its `pre_core` would still produce a fresh
         // mirror here.
         //
         // Pre-Phase 5 this walk shared a segment-loop with the
         // drone-effect drain inside the legacy `run_closed_tick`
-        // pre-phase; it lived in the spatial addon's
-        // `apply_due_effects` between the spatial extraction and now
+        // pre-phase; it lived in the spatial addon's drone-effect drain
+        // (the ex-`apply_due_effects` hook, folded into `pre_core` at
+        // #128) between the spatial extraction and now
         // for byte-identity, then relocated here so the closed core
         // owns its own per-segment state synchronization.
         {
@@ -2538,7 +2549,7 @@ impl Universe {
     /// **Caller contract (post-Phase-7 review D5):** the SOLE
     /// production caller is `factory_spatial::composition::CompositionDriver::run`,
     /// which runs this as the **single trailing seam** after every
-    /// addon's `observe` hook. `factory_spatial::composition::Addon`
+    /// addon's `post_core` hook. `factory_spatial::composition::Addon`
     /// implementations must NOT call this themselves — doing so would
     /// double-advance the clock and break the multi-addon contract
     /// (one driver tick == one clock advance, regardless of addon
@@ -2598,13 +2609,13 @@ impl Universe {
         assert!(
             self.structural_log.is_empty(),
             "Universe::snapshot called mid-tick — mutation apply populated \
-             the structural log but `SpatialSim::tick` has not yet drained \
-             + consumed it (factory-spatial Step 5c-i-b/5c-ii: a \
-             station-removal commit appends to `structural_log`; the \
-             tick-start drain in `SpatialSim::tick` runs `consume_structural`, \
-             which then populates + drains the spatial-side \
-             `pending_drone_demand_expirations` within that same tick — so a \
-             capture between a direct apply and the next tick would read \
+             the structural log but it has not been drained + consumed \
+             (factory-spatial Step 5c-i-b/5c-ii + #107: a \
+             station-removal commit appends to `structural_log` and \
+             `SpatialSim::commit_segment_batch_paired` drains it per-commit \
+             via `consume_structural`, which populates the spatial-side \
+             `pending_drone_demand_expirations` — so a capture mid-commit \
+             (after the apply, before that commit-tail drain) would read \
              pre-consume `drone_networks`/`pending_requests`, diverging from \
              the post-consume state HEAD captured at commit time). This core \
              guard checks the `structural_log` half only — the spatial-side \
@@ -2985,7 +2996,8 @@ impl Universe {
             research_blocked_bitmap: snapshot.research_blocked_bitmap,
             pool: Arc::new(ThreadPool::new(1)),
             // Structural-log is transient between-tick scratch (drained
-            // every tick at tick-start); the snapshot-capture invariant
+            // per-commit at the tail of `commit_segment_batch_paired`);
+            // the snapshot-capture invariant
             // guarantees it was empty at capture time — restore empty.
             structural_log: Vec::new(),
             #[cfg(debug_assertions)]

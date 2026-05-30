@@ -5305,7 +5305,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 
 /// Phase 7f / #109 — MF1 regression: the observed station's
 /// drone-count cache entry reflects per-flight Dispatch and Return
-/// applied during `SpatialSim::apply_due_effects`.
+/// applied during `SpatialSim::pre_core`.
 ///
 /// Pre-MF1, `apply_scheduler_event(Dispatch|Return)` mutated the
 /// spatial-side `SegmentStationSpatialIndex::{available,in_flight}_*_drones`
@@ -5318,7 +5318,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 ///
 /// MF1 collects the owner station IDs from drained scheduler events
 /// and calls `segment.mark_stations_dirty_batch(&affected_stations)`
-/// after the drain (`crates/factory-spatial/src/sim.rs` `apply_due_effects`).
+/// after the drain (`crates/factory-spatial/src/sim.rs` `pre_core`).
 /// This test exercises a synthetic flight injected via
 /// `SpatialSim::enqueue_flight_events`, ticks past both `dispatch_tick`
 /// and `return_tick`, and asserts the observed cache entry reports the
@@ -5421,7 +5421,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     // Inject a synthetic flight. `enqueue_flight_events` enqueues
     // Dispatch on `dispatch_tick` + Return on `return_tick` onto the
     // SOURCE segment's spatial scheduler queue (the segment that owns
-    // the supplier station). `apply_due_effects` drains them at the
+    // the supplier station). `pre_core` drains them at the
     // matching tick — this is the exact path MF1 covers.
     let current = host.universe().current_tick();
     let dispatch_tick = current + 1;
@@ -5450,7 +5450,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
         spatial.enqueue_flight_events(universe, &flight);
     }
 
-    // Tick to `dispatch_tick` so `apply_due_effects` drains the
+    // Tick to `dispatch_tick` so `pre_core` drains the
     // Dispatch event. Post-Dispatch, the cache MUST reflect
     // `available -= 1` AND `in_flight += 1`. Pre-MF1 this fails —
     // the spatial state changed but the cache stayed stale.
@@ -5511,7 +5511,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 
 /// Post-Phase-7 review **C4-symmetric** regression: the observed
 /// DEMANDER station's cache reflects per-flight `PortDeposit` items
-/// applied during `SpatialSim::apply_due_effects`.
+/// applied during `SpatialSim::pre_core`.
 ///
 /// C4 (commit `40ad1063`) fixed the cancel path: adding
 /// `mark_stations_dirty_batch` after `slot_clear_incoming_reservation`
@@ -5529,7 +5529,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 /// `PortWithdraw` / `PortDeposit` left the affected station's cache
 /// stale until some unrelated mutation dirtied the segment.
 ///
-/// Fix: `apply_due_effects` now also collects the local station from
+/// Fix: `pre_core`'s drain now also collects the local station from
 /// every drained `PortWithdraw` / `PortDeposit` substrate effect and
 /// merges them into the `affected_stations` set before
 /// `mark_stations_dirty_batch`. This test injects a Push flight into
@@ -5658,7 +5658,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
         spatial.enqueue_flight_events(universe, &flight);
     }
 
-    // Tick past dst_arrival_tick so apply_due_effects drains the
+    // Tick past dst_arrival_tick so pre_core drains the
     // PortDeposit. Pre-fix the demander cache stays stale (item_count
     // == 0) because no dirty bit fires on demander_seg_id; post-fix
     // the substrate-effect collection marks it.

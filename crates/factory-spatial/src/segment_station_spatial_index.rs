@@ -14,8 +14,8 @@
 //!   effect application, and by the post-#106 wake channels:
 //!   commit-time (`CommitResult.port_observables`) drained in
 //!   `commit_segment_batch_paired`; tick-time
-//!   (`Segment.port_observables`) drained in `observe` (the post-D5
-//!   rename of `post_core`). Each drained
+//!   (`Segment.port_observables`) drained in `post_core` (the drone
+//!   addon's after-core hook). Each drained
 //!   observable's `port.port.station` is wake()d on the spatial-owned
 //!   `is_awake` (1:1 retitling of the pre-7c StationId channels —
 //!   `CommitResult.stations_woken` + `Segment.pending_station_wakes`

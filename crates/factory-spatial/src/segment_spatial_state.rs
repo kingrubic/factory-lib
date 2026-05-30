@@ -50,8 +50,7 @@ use factory_spatial_types::{CapacityUpdate, DemandRequest};
 /// per-tick drain runs after the substrate effect drain inside the
 /// same per-segment lock acquisition (see
 /// [`apply_scheduler_event`] + the pre-phase drain in
-/// `SpatialSim::apply_due_effects`, the post-D5 rename of
-/// `core_effect_phase`).
+/// `SpatialSim::pre_core`).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SchedulerApplyEvent {
     /// Same `CoreCorrelationId` as the substrate effects for this
@@ -205,8 +204,8 @@ pub struct SegmentSpatialState {
     /// substrate queue (`SegmentPortState::effect_apply_queue`) now
     /// names only `{PortReserve, PortDeposit, PortWithdraw,
     /// PortEnergyWithdraw}`. Drained at each tick after the substrate
-    /// effects in `SpatialSim::apply_due_effects`'s pre-phase drain
-    /// (post-D5 rename of `core_effect_phase`); cancel-lane sweeps it
+    /// effects in `SpatialSim::pre_core`'s pre-phase drain;
+    /// cancel-lane sweeps it
     /// in parallel to the substrate sweep via
     /// [`Self::sweep_scheduler_events`].
     ///
@@ -219,7 +218,7 @@ pub struct SegmentSpatialState {
     /// [`Self::drain_scheduler_events_at`] (post-#118 review #121
     /// footgun-2). Counts per-tick drains; reset by
     /// [`Self::reset_per_tick_drain_counters`] (driver-invoked from
-    /// `SpatialSim::reconcile` at tick start). A second tick-time call
+    /// `SpatialSim::pre_core` at tick start). A second tick-time call
     /// fires `debug_assert!` pointing at the channel-ownership contract:
     /// each core→addon channel has **exactly one** consuming addon per
     /// orchestrator tick (see [`crate::composition::Addon`]); a second
@@ -245,7 +244,7 @@ impl PartialEq for SegmentSpatialState {
         // `scheduler_events_drain_count` is intentionally skipped —
         // it's a debug-only transient channel-ownership counter
         // (post-#118 review #121 footgun-2) that's reset per tick by
-        // `SpatialSim::reconcile`. Snapshot round-trip equality must
+        // `SpatialSim::pre_core`. Snapshot round-trip equality must
         // not depend on its value (rkyv `Skip` deserializes it to 0
         // regardless of the source's runtime value).
         self.drone_queues == other.drone_queues
@@ -286,8 +285,8 @@ impl SegmentSpatialState {
     }
 
     /// Drains all spatial-side scheduler events for `tick`. Empty
-    /// vec if none pending. Called by `SpatialSim::apply_due_effects`'s
-    /// pre-phase drain (post-D5 rename of `core_effect_phase`) in
+    /// vec if none pending. Called by `SpatialSim::pre_core`'s
+    /// pre-phase drain in
     /// parallel to the substrate drain.
     ///
     /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
@@ -296,7 +295,7 @@ impl SegmentSpatialState {
     /// debug-asserted: a second tick-time call fires `debug_assert!`.
     /// Reset per tick by [`Self::reset_per_tick_drain_counters`] (driver-
     /// invoked from [`crate::SpatialSim::reset_segment_spatial_drain_counters`]
-    /// inside `SpatialSim::reconcile`). Mirrors the
+    /// inside `SpatialSim::pre_core`). Mirrors the
     /// [`factory_core::world::Universe::drain_structural_log`] D3
     /// pattern for the addon's per-segment side.
     pub fn drain_scheduler_events_at(&mut self, tick: Ticks) -> Vec<SchedulerApplyEvent> {
@@ -318,7 +317,7 @@ impl SegmentSpatialState {
     /// Reset the per-tick drain counter that backs
     /// [`Self::drain_scheduler_events_at`]'s channel-ownership debug-
     /// assert (post-#118 review #121 footgun-2). Invoked per-segment
-    /// by `SpatialSim::reconcile` at tick start (via
+    /// by `SpatialSim::pre_core` at tick start (via
     /// [`crate::SpatialSim::reset_segment_spatial_drain_counters`]).
     /// No-op outside debug builds.
     pub fn reset_per_tick_drain_counters(&mut self) {
@@ -731,8 +730,8 @@ pub fn apply_core_effect(
 /// Applies a single spatial-side [`SchedulerApplyEvent`] against this
 /// segment's spatial state. Counterpart to [`apply_core_effect`] for
 /// the agent-domain side of the post-Phase-7b split. Called by
-/// `SpatialSim::apply_due_effects`'s pre-phase drain (post-D5 rename
-/// of `core_effect_phase`) immediately after the substrate effects
+/// `SpatialSim::pre_core`'s pre-phase drain immediately after the
+/// substrate effects
 /// for the same tick.
 ///
 /// Per-kind effect:
@@ -846,7 +845,7 @@ pub fn apply_scheduler_event(
             // Post-#121 footgun-1: drone-private cleanup for a
             // successfully-delivered flight. The paired substrate
             // `PortDeposit` ran first (substrate drain precedes
-            // spatial drain in `SpatialSim::apply_due_effects`); this
+            // spatial drain in `SpatialSim::pre_core`); this
             // arm now does the demander-side reservation cleanup that
             // used to ride inline in `apply_core_effect`'s
             // `PortDeposit` arm.
