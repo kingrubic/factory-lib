@@ -180,14 +180,6 @@ impl StationPowerBuffers {
         }
     }
 
-    /// Marks a consumer as waiting for power (will be woken when power arrives).
-    pub fn mark_waiting_for_power(&mut self, id: PowerConsumerId) {
-        let idx = id.idx();
-        if self.is_valid(id) {
-            self.waiting_for_power.set(idx);
-        }
-    }
-
     /// Returns the power network ID for a consumer.
     pub fn network_id(&self, id: PowerConsumerId) -> Option<PowerNetworkId> {
         if !self.is_valid(id) {

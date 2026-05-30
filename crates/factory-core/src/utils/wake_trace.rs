@@ -49,7 +49,9 @@ mod imp {
     use std::sync::Mutex;
 
     struct WakeTraceState {
-        /// Ambient tick of the wake context, set at `Universe::run` entry and
+        /// Ambient tick of the wake context, set once per orchestrator tick
+        /// by `factory_spatial::composition::CompositionDriver::run` (see the
+        /// public `set_current_tick` doc below; `Universe::run` is deleted) and
         /// by the harness around between-tick mutation batches. Immediate
         /// station wakes take no tick argument, so this supplies their event
         /// tick.

@@ -489,6 +489,12 @@ impl SpatialSim {
     /// let drone_outputs = spatial.take_outputs(); // == SpatialSim::tick's return
     /// ```
     ///
+    /// (Slice order is illustrative here. A `my_addon` that enqueues a
+    /// *same-tick* core effect onto the shared per-segment queue must be
+    /// ordered BEFORE `spatial` — see the `composition` module doc,
+    /// "Same-tick producer ordering". Output recovery itself is
+    /// order-independent.)
+    ///
     /// [`Self::tick`] is exactly `run([self]); take_outputs()`. Call
     /// once per driver tick, immediately after `run`; returns
     /// [`NetworkOutputs::default`] if called twice or before any `run`.
@@ -733,13 +739,14 @@ impl SpatialSim {
 
     /// #127 + codex MF2 — validate-then-act gate shared by both flight
     /// ingress paths ([`Self::enqueue_flight_events`] and
-    /// [`Self::enqueue_outputs`]). Returns `false` iff some station the
-    /// flight will stamp is **dead/OOB on a segment this peer holds** —
-    /// the #127 hazard — across all three [`target_station_for`] targets:
-    /// the owner / energy station (`flight.src`), the cargo supplier
-    /// (`Withdraw`), and the cargo demander (`Deposit`) (the demander is
-    /// the one easiest to miss — it is only touched at the future delivery
-    /// tick, but must be validated at commit).
+    /// [`Self::enqueue_outputs`]). Returns the set of `request_id`s to
+    /// **reject**: a flight is rejected iff some station it will stamp is
+    /// **dead/OOB on a segment this peer holds** — the #127 hazard —
+    /// across all three [`target_station_for`] targets: the owner / energy
+    /// station (`flight.src`), the cargo supplier (`Withdraw`), and the
+    /// cargo demander (`Deposit`) (the demander is the one easiest to miss
+    /// — it is only touched at the future delivery tick, but must be
+    /// validated at commit).
     ///
     /// Callers MUST run this **before** [`Self::reserve_flight_energy`] so
     /// such a flight is rejected with **no orphaned reservation** (codex
@@ -753,57 +760,96 @@ impl SpatialSim {
     /// **Scope (deliberately narrow):** this gate only concerns a
     /// dead/OOB *station* on a segment the peer *holds*. A target whose
     /// *segment* is absent is **not** this gate's business — it skips that
-    /// target (returns `true` if no held-segment station is dead/OOB) and
-    /// lets the existing downstream handling run unchanged: the owner
-    /// reserve's `else { return }` and the substrate-enqueue loop's
-    /// `if let Some(segment_arc)` skip. A peer legitimately need not hold
-    /// every segment a flight references (e.g. a cross-world flight on a
-    /// client subscribed to only one endpoint's world, or a supplier
-    /// segment removed mid-flight, which downstream cleanup expires), so
-    /// missing segments must keep their prior behavior; widening this gate
-    /// to reject them would change that and is out of scope for #122/#127.
+    /// target (the flight stays out of the rejected set if no held-segment
+    /// station is dead/OOB) and lets the existing downstream handling run
+    /// unchanged: the owner reserve's `else { return }` and the
+    /// substrate-enqueue loop's `if let Some(segment_arc)` skip. A peer
+    /// legitimately need not hold every segment a flight references (e.g. a
+    /// cross-world flight on a client subscribed to only one endpoint's
+    /// world, or a supplier segment removed mid-flight, which downstream
+    /// cleanup expires), so missing segments must keep their prior
+    /// behavior; widening this gate to reject them would change that and is
+    /// out of scope for #122/#127.
     ///
-    /// On the happy path all three targets are present + valid ⇒ every
-    /// downstream `station_arrays().generation(idx)` read returns `Some` ⇒
-    /// the commit is byte-identical to the pre-#127 `.expect()` path
-    /// (parity unaffected). Each target segment lock is taken and released
-    /// independently (one at a time), so there is no lock-ordering hazard;
-    /// the few extra read-only lock acquisitions are off the memory-bound
-    /// segment wave and mutate nothing.
-    fn flight_substrate_targets_valid(core: &Universe, flight: &FlightInfo) -> bool {
-        for kind in [
-            EffectKind::EnergyWithdraw,
-            EffectKind::Withdraw,
-            EffectKind::Deposit,
-        ] {
-            let (seg_id, station) = target_station_for(kind, flight);
+    /// On the happy path all targets are present + valid ⇒ the returned
+    /// set is empty ⇒ every downstream `station_arrays().generation(idx)`
+    /// read returns `Some` ⇒ the commit is byte-identical to the pre-#127
+    /// `.expect()` path (parity unaffected).
+    ///
+    /// **Locking (P1 review follow-up):** targets are bucketed by segment,
+    /// so each held segment is locked **once** for all flights' targets on
+    /// it — was up to 3 locks per flight (owner/energy + supplier +
+    /// demander, even though a PUSH/PULL flight always shares the owner's
+    /// segment for two of those). The dev-loud `debug_assert!` tripwire for
+    /// a dead/OOB held-segment target fires **after every segment lock is
+    /// dropped** (collected into `dead`, asserted in a trailing loop),
+    /// preserving the codex DIFF-GO no-poison contract: an assert while a
+    /// segment `Mutex` is held would poison it and cascade a spurious
+    /// "segment lock poisoned" into the next access. All reads are pure
+    /// `&self` and off the memory-bound segment wave.
+    fn reject_invalid_flight_targets<'a>(
+        core: &Universe,
+        flights: impl IntoIterator<Item = &'a FlightInfo>,
+    ) -> HashSet<RequestId> {
+        // Bucket every (flight, target) pair by the target's segment so
+        // each held segment is locked once below.
+        let mut targets_per_segment: BTreeMap<SegmentId, Vec<(RequestId, StationId, EffectKind)>> =
+            BTreeMap::new();
+        for flight in flights {
+            for kind in [
+                EffectKind::EnergyWithdraw,
+                EffectKind::Withdraw,
+                EffectKind::Deposit,
+            ] {
+                let (seg_id, station) = target_station_for(kind, flight);
+                targets_per_segment.entry(seg_id).or_default().push((
+                    flight.request_id,
+                    station,
+                    kind,
+                ));
+            }
+        }
+        let mut rejected: HashSet<RequestId> = HashSet::new();
+        // Dead/OOB held-segment targets, collected so the dev-loud
+        // `debug_assert!` fires only AFTER every segment lock is released.
+        let mut dead: Vec<(RequestId, StationId, SegmentId, EffectKind)> = Vec::new();
+        for (seg_id, targets) in targets_per_segment {
             // Segment absent → not this gate's concern; leave it to the
             // existing owner-`else` / substrate-skip handling (see doc).
             let Some(seg_arc) = core.segment_arc(seg_id) else {
                 continue;
             };
-            // Read liveness, then DROP the guard before any panic: the
-            // `debug_assert!` below must not fire while the segment lock
-            // is held, or it would poison the `Mutex` and cascade a
-            // spurious "segment lock poisoned" into the next access
-            // (codex DIFF-GO must-fix). The check is a pure `&self` read.
-            let station_live = {
+            {
                 let seg = seg_arc.lock().expect("segment lock poisoned");
-                seg.port_state().station_arrays().is_valid(station)
-            };
-            if !station_live {
-                // Segment present but the station idx is dead/OOB — the
-                // #127 hazard. Loud in dev, fail-soft in release.
-                debug_assert!(
-                    false,
-                    "flight {:?} targets a dead/OOB station {:?} on present segment {:?} \
-                     (effect {:?}) — the scheduler should only commit against live stations",
-                    flight.request_id, station, seg_id, kind
-                );
-                return false;
-            }
+                let arrays = seg.port_state().station_arrays();
+                for (request_id, station, kind) in targets {
+                    if !arrays.is_valid(station) {
+                        rejected.insert(request_id);
+                        dead.push((request_id, station, seg_id, kind));
+                    }
+                }
+            } // segment lock dropped here, before any `debug_assert!` below
         }
-        true
+        // Segment present but the station idx is dead/OOB — the #127
+        // hazard. Loud in dev, fail-soft in release. Fired with NO segment
+        // lock held (see the no-poison note in the doc).
+        for (request_id, station, seg_id, kind) in dead {
+            debug_assert!(
+                false,
+                "flight {:?} targets a dead/OOB station {:?} on present segment {:?} \
+                 (effect {:?}) — the scheduler should only commit against live stations",
+                request_id, station, seg_id, kind
+            );
+        }
+        rejected
+    }
+
+    /// Single-flight convenience over [`Self::reject_invalid_flight_targets`]
+    /// for the per-flight [`Self::enqueue_flight_events`] ingress: returns
+    /// `false` iff this flight must be rejected (a target dead/OOB on a
+    /// held segment). See that method for the full #127 rationale.
+    fn flight_substrate_targets_valid(core: &Universe, flight: &FlightInfo) -> bool {
+        Self::reject_invalid_flight_targets(core, std::iter::once(flight)).is_empty()
     }
 
     /// Populates per-segment apply queues with the per-flight events
@@ -2075,7 +2121,6 @@ impl SpatialSim {
                 .or_default()
                 .push(flight);
         }
-        let mut rejected_flights: HashSet<RequestId> = HashSet::new();
         // #127 + codex MF2 validate-then-act pre-pass: reject (before
         // Pass 1 reserves its energy) any flight whose owner / supplier /
         // demander station is dead/OOB on a segment we hold, so a
@@ -2085,13 +2130,13 @@ impl SpatialSim {
         // held-segment stations only; a target whose *segment* is absent
         // falls through to the existing Pass-1 owner-`else` /
         // substrate-skip handling (see its doc). Happy path: all valid ⇒
-        // no pre-rejections ⇒ byte-identical to the pre-#127 path. Pass 1
-        // (below) skips `rejected_flights` before reserving.
-        for flight in &outputs.flights {
-            if !Self::flight_substrate_targets_valid(core, flight) {
-                rejected_flights.insert(flight.request_id);
-            }
-        }
+        // empty set ⇒ byte-identical to the pre-#127 path. Pass 1 (below)
+        // skips `rejected_flights` before reserving; Pass 2 skips them too.
+        // P1 review follow-up: the helper buckets all flights' targets by
+        // segment and locks each held segment once (was up to 3 locks per
+        // flight); `mut` because Pass 1 adds reserve-failures below.
+        let mut rejected_flights: HashSet<RequestId> =
+            Self::reject_invalid_flight_targets(core, &outputs.flights);
         // C1 follow-up to #119: capture owner-station generation INSIDE
         // the Pass-1 reserve lock (one lock per unique src segment) so
         // the stamp matches the slot that just took the reservation.

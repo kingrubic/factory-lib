@@ -1980,8 +1980,11 @@ fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: Dr
     // before `SendTick`, so a non-empty stash is always consumed by the
     // very next `ReceiveTick`; a second `ReceiveSpatialTick` arriving
     // first would only happen on a server bug (and the monotonic cursor
-    // above already rejects a non-advancing tick). Overwriting would be
-    // benign but cannot occur in the paired protocol — assert it.
+    // above already rejects a non-advancing tick). Overwriting would
+    // silently DROP the prior bundle (a lockstep desync, NOT benign — the
+    // client would miss flights the server applied), so the debug_assert
+    // is a real tripwire; it cannot occur in the paired protocol over an
+    // ordered transport — assert it.
     debug_assert!(
         sim_state.pending_drone_ingest.is_none(),
         "pending_drone_ingest overwritten at tick {}: a ReceiveSpatialTick \

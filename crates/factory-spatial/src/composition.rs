@@ -75,7 +75,12 @@
 //! ```ignore
 //! use factory_spatial::{CompositionDriver, SpatialSim};
 //!
-//! CompositionDriver::run(core, &mut [&mut spatial, &mut my_addon]);
+//! // `my_addon` BEFORE `spatial` — required if `my_addon` enqueues any
+//! // *same-tick* (`dispatch_tick == current_tick`) core effect onto the
+//! // shared per-segment effect queue (see "Same-tick producer ordering"
+//! // below). Safe in either order for a purely observational /
+//! // future-stamped addon.
+//! CompositionDriver::run(core, &mut [&mut my_addon, &mut spatial]);
 //! let drone_outputs = spatial.take_outputs(); // SpatialSim's typed result
 //! // `my_addon` exposes its own result via its own typed accessor
 //! ```
@@ -85,6 +90,29 @@
 //! consumes the pre-existing `pub` seams cross-crate); the closed-core
 //! boundary (`cargo tree -e normal -p factory-core ⊅ factory-spatial`,
 //! `tests/closed_core_boundary.rs`) is untouched.
+//!
+//! ### Same-tick producer ordering (a #128 consequence)
+//!
+//! The drone addon ([`SpatialSim`](crate::SpatialSim)) **drains** the
+//! shared per-segment effect queue (`drain_effects_at(current_tick)`)
+//! inside its own [`pre_core`](Addon::pre_core) — the folded ex-
+//! `apply_due_effects` drain. So any other addon that **enqueues a
+//! same-tick effect** (`dispatch_tick == current_tick`) onto that queue
+//! must run **before** `SpatialSim` in the slice, or its effect lands
+//! *after* the sole drain and is never applied (not this tick — the drain
+//! already ran; not next tick — it is stamped for the prior tick). Future-
+//! stamped effects (`dispatch_tick > current_tick`) are unaffected; they
+//! drain on their own tick. **Pre-#128 this was order-independent** —
+//! every addon's ex-`plan` (enqueue) hook ran before every addon's
+//! ex-`apply_due_effects` (drain) hook, so a same-tick enqueue was visible
+//! to the drain regardless of slice position. The 4→2 collapse traded that
+//! property for the simpler two-hook shape; it is harmless today (the
+//! drone addon is the sole production addon, and both its own enqueue
+//! paths — server `enqueue_outputs` and the client wire-ingest — precede
+//! its drain), but a future same-tick-producing second addon must be
+//! ordered ahead of the drainer. The test-only `CollidingDepositAddon`
+//! (`tests/composition.rs`) is composed `[collider, SpatialSim]` for
+//! exactly this reason.
 //!
 //! ## Channel-ownership contract
 //!
@@ -220,6 +248,14 @@ pub trait Addon {
     /// (the front-half power phase) rather than after it — byte-identical
     /// because `core_pre` is inert w.r.t. everything the drain touches
     /// (module doc, "The 4→2 seam collapse").
+    ///
+    /// **Same-tick producer ordering (#128 consequence).** Because the
+    /// drone addon both enqueues *and* drains the shared per-segment
+    /// effect queue inside this one hook, an addon that enqueues a
+    /// *same-tick* effect (`dispatch_tick == current_tick`) must be
+    /// ordered **before** the draining addon (`SpatialSim`) in the slice,
+    /// or its effect is never applied. See the module doc, "Same-tick
+    /// producer ordering". Future-stamped enqueues are order-independent.
     fn pre_core(&mut self, core: &Universe);
 
     /// **After** the closed-core segment wave
