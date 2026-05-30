@@ -2726,6 +2726,341 @@ fn bundle_replay_dropped_by_tick_cursor() {
     );
 }
 
+/// #122 (C1) wire-path keystone — the client's deferred drone-ingest runs
+/// POST-mutation through the *real* `NetworkedClient` plumbing.
+///
+/// The spatial-side invariant test
+/// (`factory-spatial/tests/drone/station_slot_aba.rs::
+/// c1_post_mutation_ingest_reserves_new_on_both_paths`) already proves the
+/// server reserves/stamps NEW and that `enqueue_flight_events` ==
+/// `enqueue_outputs` when both are *called* post-mutation. But it calls those
+/// entry points directly; it never drives the client wire path
+/// `ReceiveSpatialTick` → stash → `ReceiveTick` → `tick_sim_inner` →
+/// `ingest_drone_outputs`. So a misplaced stash consumption (e.g. ingesting
+/// *before* the mutation-apply families — the pre-#122 order — or never
+/// consuming the stash) would still pass it. This test closes that gap: it
+/// drives a real `NetworkedClient` (NOT `ListenHost`, which is the single-
+/// authoritative path and never re-ingests drone outputs) through the wire.
+///
+/// Scenario (slot reuse + flight ingest co-located on client tick 1):
+///   1. Set up supplier X at slot 0 (`StationId(0)`, `local_drones = 8`) on
+///      `supplier_seg` + demander at slot 0 on `demander_seg` + a drone
+///      network. (Initial state is built directly via the paired commit —
+///      only the slot-reuse remove/add MUST be wire-scheduled so the apply
+///      ordering is real.)
+///   2. Wire-schedule TWO `ReceiveSegmentMutationScheduled` at
+///      `apply_at_tick = 1`: a `RemoveStation(X)` then an `AddStation`
+///      (`local_drones = 8`). They land as two *separate* entries in
+///      `scheduled_mutations[1]`, so `apply_scheduled_mutations_impl` replays
+///      them as two separate `apply_wire_segment_batch` calls — the remove
+///      frees slot 0, the add's freelist pop reuses it (#119 lesson: a single
+///      batch applies ADDS before REMOVES and would tail-append, NOT reuse).
+///   3. `ReceiveSpatialTick { SpatialTick::new_drone_only(1, bundle) }` —
+///      a synthetic Push flight whose `src.local == X` (owner == slot 0) with
+///      `dispatch_tick = 2`. `handle_spatial_tick` stashes it on
+///      `SimState::pending_drone_ingest` (tick 1 > cursor 0 passes the replay
+///      guard); it is NOT ingested yet.
+///   4. `ReceiveTick { tick: 1 }` → `tick_sim_inner`: drains the two
+///      scheduled mutations (NEW lands at slot 0 with its 8 drones), THEN
+///      consumes the stash via `ingest_drone_outputs` →
+///      `enqueue_flight_events`, which stamps the flight's `Dispatch`/`Return`
+///      scheduler events with the OWNER's CURRENT (post-mutation) station
+///      generation, THEN `spatial.tick`.
+///   5. Tick to `dispatch_tick`: the `Dispatch` scheduler event fires iff its
+///      stamp matches NEW's generation, decrementing NEW's drone reservoir
+///      `available 8 → 7` and `in_flight 0 → 1`.
+///
+/// **The teeth.** After dispatch we assert NEW's reservoir is `available == 7`,
+/// `in_flight == 1`. Post-#122 the ingest runs AFTER the remove/add, so the
+/// `Dispatch` event is stamped with the live NEW occupant's generation and
+/// fires → reservoir decrements. Pre-#122 the ingest ran in
+/// `handle_spatial_tick` BEFORE the paired `ReceiveTick`'s mutation apply, so
+/// it would stamp the events with OLD's generation; the #119 ABA gate in
+/// `apply_scheduler_event` would then find `stamp (OLD) != NEW.generation` and
+/// SKIP the `Dispatch`, leaving NEW's reservoir untouched at `available == 8`,
+/// `in_flight == 0` — and this assertion would FAIL. (The same `reserved_energy`
+/// desync the issue names is proven on the server/spatial side by the test
+/// cited above and by `c1_pre_mutation_ingest_diverges_reserving_old`; here the
+/// drone reservoir is the wire-path-observable witness of the *same* post-vs-
+/// pre-mutation stamp, because a freshly wire-added station has zero buffered
+/// energy at ingest — there is no point in the wire path to seed it between the
+/// mutation apply and the co-located ingest — whereas its drone reservoir is
+/// seeded by the `AddStation` spec and is observable immediately. We therefore
+/// use `energy_cost = 0` so the energy reservation no-ops and the drone
+/// reservoir is the clean signal.)
+#[test]
+fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::utils::TombstonedArrays;
+    use factory_client::factory_core::world::StationSpec;
+    use factory_client::factory_core::world::mutation::{SegmentMutationBatch, StationIdRef};
+    // `SegmentOp` is already imported at module scope from
+    // `factory_protocol::mutation` (a re-export of
+    // `factory_core::world::SegmentOp`); reuse it for the wire-scheduled
+    // remove/add ops.
+    use factory_protocol::ScheduledMutationOrigin;
+    use factory_spatial_protocol::DroneSegmentOutputs;
+    use factory_spatial_types::{
+        DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition, LocalCoords, WorldCoords,
+    };
+    use factory_types::{
+        FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
+    };
+
+    const ITEM_X: ItemType = 1;
+    const DRONES: u16 = 8;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world_id = WorldId(0);
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+    let supplier_coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
+    let demander_coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(100, 0));
+
+    let supplier_supply_slot = || StationSlotConfig::supply(ITEM_X, 100, false);
+    let supplier_spec = || StationSpec {
+        config: StationConfig::new(vec![supplier_supply_slot()], cfg),
+        coordinates: supplier_coords,
+        network_id: drone_net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(DRONES),
+        global_drones: DroneModeConfig::default(),
+    };
+
+    // --- Initial state (direct; commits do not advance the tick) ---------
+    // Supplier segment with OLD station X at slot 0 (8 local drones).
+    let supplier_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let supplier_seg = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(supplier_seg)
+        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supplier_spec());
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .commit_segment_batch(supplier_seg, batch)
+            .unwrap()
+            .unwrap();
+    }
+
+    // Demander segment with a live station at slot 0 (so the Push flight's
+    // `Deposit` target validates in the #127 pre-pass).
+    let demander_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
+    let demander_seg = client
+        .world_mut(world_id)
+        .unwrap()
+        .add_segment(demander_seg)
+        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg),
+            coordinates: demander_coords,
+            network_id: drone_net,
+            power_network_id: None,
+            local_drones: DroneModeConfig::new(0),
+            global_drones: DroneModeConfig::default(),
+        });
+        client
+            .world_mut(world_id)
+            .unwrap()
+            .commit_segment_batch(demander_seg, batch)
+            .unwrap()
+            .unwrap();
+    }
+
+    // Read OLD's current generation so the wire RemoveStation claims it
+    // exactly (a fresh first-add is generation 0, but read it rather than
+    // hardcode so the test can't silently rot if the lifecycle changes).
+    let old_generation = {
+        let seg_arc = client.universe().segment(supplier_seg).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        seg.port_state()
+            .station_arrays()
+            .generation(StationId::new(0).idx())
+            .expect("OLD station slot 0 must be live")
+    };
+
+    // Clocks: standalone starts at tick 0; the first ReceiveTick applies
+    // mutations at `apply_tick = current_tick() + 1 = 1`.
+    assert_eq!(client.current_tick(), 0, "standalone starts at tick 0");
+    let apply_at_tick: Ticks = 1;
+
+    // --- Wire-schedule the slot reuse: remove THEN add, both at tick 1 ----
+    // Two separate scheduled entries → two separate apply_wire_segment_batch
+    // calls inside the single `apply_scheduled_mutations_impl` drain, so the
+    // remove's freed slot 0 is reused by the add (rather than tail-appended
+    // as a single batch would do — ADDS run before REMOVES intra-batch).
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id: 1,
+            handle: ScheduledMutationHandle(1),
+            origin: ScheduledMutationOrigin::Server,
+            segment_id: supplier_seg,
+            operations: vec![SegmentOp::RemoveStation {
+                station: StationIdRef::existing(StationId::new(0), old_generation),
+                cascade: false,
+            }],
+            accepted_at_tick: 0,
+            apply_at_tick,
+        },
+    ));
+    client.process(ClientInput::ReceiveSegmentMutationScheduled(
+        SegmentMutationScheduled {
+            request_id: 2,
+            handle: ScheduledMutationHandle(2),
+            origin: ScheduledMutationOrigin::Server,
+            segment_id: supplier_seg,
+            operations: vec![SegmentOp::AddStation {
+                spec: supplier_spec(),
+            }],
+            accepted_at_tick: 0,
+            apply_at_tick,
+        },
+    ));
+
+    // --- Stash the same-tick flight (owner == slot 0 == X) ---------------
+    // Push flight: owner = src = supplier slot 0; `enqueue_flight_events`
+    // stamps the Dispatch (dispatch_tick) + Return (return_tick) scheduler
+    // events on the owner segment with the owner's CURRENT generation, and
+    // reserves `energy_cost` against the owner. We set `energy_cost = 0`
+    // because a freshly wire-added station has zero buffered energy at ingest
+    // (no seam to seed it between the same-tick mutation apply and the
+    // co-located ingest); the drone reservoir — seeded by the AddStation spec
+    // and live immediately — is the wire-path-observable witness instead.
+    let flight = FlightInfo {
+        flight_id: FlightId(0),
+        request_id: RequestId::from_segment(supplier_seg, 1),
+        network_id: drone_net,
+        src: StationRef::new(supplier_seg, StationId::new(0)),
+        dst: StationRef::new(demander_seg, StationId::new(0)),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: ITEM_X,
+        quantity: 0,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: supplier_coords,
+        dst_pos: demander_coords,
+        energy_cost: 0,
+        dispatch_tick: apply_at_tick + 1,
+        dst_arrival_tick: apply_at_tick + 2,
+        return_tick: apply_at_tick + 5,
+    };
+    let dispatch_tick = flight.dispatch_tick;
+    let _ = client.process(ClientInput::ReceiveSpatialTick {
+        spatial: SpatialTick::new_drone_only(
+            apply_at_tick,
+            DroneSegmentOutputs {
+                flights: vec![flight],
+                demand_expirations: vec![],
+            },
+        ),
+    });
+
+    // --- Paired ReceiveTick: drains the remove+add, THEN ingests ----------
+    let _ = client.process(ClientInput::ReceiveTick {
+        tick: apply_at_tick,
+        segment_mutations_applied: Arc::from([]),
+        world_mutations_applied: Arc::from([]),
+        world_checksums: Arc::from([]),
+    });
+    assert_eq!(
+        client.current_tick(),
+        apply_at_tick,
+        "the paired ReceiveTick advances the cursor to the apply tick",
+    );
+
+    // --- Vacuity guards: NEW reused slot 0 AND starts with a full reservoir.
+    // If the slot were tail-appended instead of reused, NEW would be at a
+    // different index and the assertion below would target the wrong row,
+    // making the teeth vacuous. The generation bump proves reuse.
+    {
+        let seg_arc = client.universe().segment(supplier_seg).unwrap();
+        let seg = seg_arc.lock().unwrap();
+        assert!(
+            seg.port_state()
+                .station_arrays()
+                .is_valid(StationId::new(0)),
+            "NEW station must occupy slot 0 after the wire remove+add reuse",
+        );
+        let new_generation = seg
+            .port_state()
+            .station_arrays()
+            .generation(StationId::new(0).idx())
+            .expect("NEW station slot 0 must be live");
+        assert_eq!(
+            new_generation,
+            old_generation.wrapping_add(1),
+            "slot 0 reuse must bump the generation (proves remove+add reused the slot, \
+             not tail-appended) — otherwise the reservoir assertion is vacuous",
+        );
+    }
+    let pre_dispatch = station_reservoir(&client, supplier_seg, StationId::new(0));
+    assert_eq!(
+        pre_dispatch,
+        (DRONES, 0),
+        "NEW reservoir starts full (8 available, 0 in-flight) before dispatch fires",
+    );
+
+    // --- Tick to dispatch_tick: the Dispatch event fires (iff stamped NEW).
+    // Each `ReceiveTick` is preceded by an empty `ReceiveSpatialTick` per the
+    // paired protocol (cursor advance; no stash to ingest).
+    let mut tick = apply_at_tick + 1;
+    while client.current_tick() < dispatch_tick + 1 {
+        let _ = client.process(ClientInput::ReceiveSpatialTick {
+            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
+        });
+        let _ = client.process(ClientInput::ReceiveTick {
+            tick,
+            segment_mutations_applied: Arc::from([]),
+            world_mutations_applied: Arc::from([]),
+            world_checksums: Arc::from([]),
+        });
+        tick += 1;
+    }
+
+    // --- The teeth: NEW's reservoir was decremented by the Dispatch event --
+    // Post-#122 the deferred ingest stamped Dispatch with NEW's (post-mutation)
+    // generation, so it fired against NEW: available 8 → 7, in_flight 0 → 1.
+    // Pre-#122 the ingest stamped OLD's generation; the #119 ABA gate in
+    // `apply_scheduler_event` skips it (stamp != NEW.generation), leaving NEW
+    // untouched at (8, 0).
+    let post_dispatch = station_reservoir(&client, supplier_seg, StationId::new(0));
+    assert_eq!(
+        post_dispatch,
+        (DRONES - 1, 1),
+        "POST-#122: the client's deferred ingest stamped the flight's Dispatch with the \
+         NEW occupant's generation, so dispatch decremented NEW's reservoir \
+         (available 8 → 7, in_flight 0 → 1). Pre-#122 the ingest ran before the \
+         mutation apply and stamped OLD's generation; the #119 ABA gate would skip the \
+         Dispatch and NEW would stay at (8, 0) — the desync #122 fixes.",
+    );
+}
+
+/// Reads `(available_drones, in_flight_local_drones)` for a station from the
+/// client's mirror `SpatialSim`. Drops the segment-spatial lock before
+/// returning so a later assert panic can't poison it.
+fn station_reservoir(
+    client: &NetworkedClient,
+    seg_id: SegmentId,
+    station_id: factory_types::StationId,
+) -> (u16, u16) {
+    let arc = client
+        .spatial()
+        .segment_spatial(seg_id)
+        .expect("segment spatial present");
+    let s = arc.lock().expect("spatial lock");
+    let idx = s.station_index();
+    (
+        idx.available_drones(station_id),
+        idx.in_flight_drones_for_mode(station_id, factory_types::TransportMode::Local),
+    )
+}
+
 #[test]
 fn receive_world_unsubscribed_drops_world_from_local_universe() {
     // Phase 3C: `WorldUnsubscribed` now drops the world from the
