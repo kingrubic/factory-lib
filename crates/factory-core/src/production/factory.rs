@@ -1043,8 +1043,6 @@ impl FactoryArrays {
         id: FactoryId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -1058,7 +1056,6 @@ impl FactoryArrays {
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_factory_removed(self.wake_at_tick.len(), id);
         }
@@ -1173,21 +1170,11 @@ impl FactoryArrays {
         new_network: PowerNetworkId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
-        #[cfg(feature = "client-cache-tracking")]
         let mut tracking = tracking;
-        #[cfg(feature = "client-cache-tracking")]
         let arena_len = self.configs.len();
         for (idx, config) in self.configs.iter_mut().enumerate() {
-            // `idx` is only read by the `client-cache-tracking` dirty-mark
-            // below; discard it in server-only builds (same idiom as the
-            // `let _ = tracking;` above).
-            #[cfg(not(feature = "client-cache-tracking"))]
-            let _ = idx;
             if config.network_id == Some(old_network) {
                 config.network_id = Some(new_network);
-                #[cfg(feature = "client-cache-tracking")]
                 if let Some(t) = tracking.as_deref_mut() {
                     t.mark_factory_dirty(arena_len, FactoryId::new(idx as u16));
                 }

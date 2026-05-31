@@ -530,8 +530,6 @@ impl RouterArrays {
         id: RouterId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> Option<Vec<ConnectionBufferId>> {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return None;
         }
@@ -562,7 +560,6 @@ impl RouterArrays {
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_router_removed(self.wake_at_tick.len(), id);
         }

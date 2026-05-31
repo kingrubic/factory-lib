@@ -933,8 +933,6 @@ impl SegmentStationArrays {
         id: StationId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -953,7 +951,6 @@ impl SegmentStationArrays {
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_station_removed(self.generations.len(), id);
         }

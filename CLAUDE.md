@@ -65,7 +65,7 @@ The `stress-tests` feature flag scales up stress test constants (more entities, 
 
 ### Client-Cache-Tracking Feature
 
-The `client-cache-tracking` feature gates the per-segment `CacheTracking` substruct's mutators (`mark_*_dirty`, `mark_*_removed`, `mark_factory_buffer_ids_changed`, `prepare`, `clear`). Server-only builds (binaries depending on `factory-server` but not `factory-client`) compile every mutator to a no-op. The feature is implied by `sanity-check` and `testing`, and is declared unconditionally on `factory-client`'s `factory-core` dep — so the typical dev workflow always has it enabled. To verify the off-feature path doesn't bitrot:
+The `client-cache-tracking` feature gates the per-segment `CacheTracking` substruct's mutators (`mark_*_dirty`, `mark_*_removed`, `mark_factory_buffer_ids_changed`, `prepare`, `clear`). Server-only builds (binaries depending on `factory-server` but not `factory-client`) compile every mutator to a no-op. The feature is implied by `sanity-check`, and is declared unconditionally on `factory-client`'s `factory-core` dep — so the typical dev workflow always has it enabled. To verify the off-feature path doesn't bitrot:
 
 ```bash
 cargo check -p factory-server --no-default-features

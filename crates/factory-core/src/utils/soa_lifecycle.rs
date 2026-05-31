@@ -389,15 +389,11 @@ pub trait WakeableArrays: TombstonedArrays {
     fn wake(&mut self, id: Self::Id, tick: Ticks, tracking: Option<&mut CacheTracking>) {
         let idx = id.to_index();
         let slice = self.wake_at_tick_slice_mut();
-        #[cfg(feature = "client-cache-tracking")]
         let slice_len = slice.len();
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if let Some(slot) = slice.get_mut(idx)
             && *slot > tick
         {
             *slot = tick;
-            #[cfg(feature = "client-cache-tracking")]
             if let Some(t) = tracking {
                 Self::mark_dirty_in_tracking(t, slice_len, id);
             }

@@ -94,14 +94,11 @@ impl FluidTankArrays {
         id: FluidTankId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> Option<FluidVolume> {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return None;
         }
         let capacity = self.capacity[id.idx()];
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_tank_removed(self.generations.len(), id);
         }

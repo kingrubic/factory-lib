@@ -103,8 +103,6 @@ impl StorageArrays {
         id: StorageId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -112,7 +110,6 @@ impl StorageArrays {
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_storage_removed(self.items.len(), id);
         }

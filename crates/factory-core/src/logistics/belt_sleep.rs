@@ -157,8 +157,6 @@ impl BeltSleepArrays {
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) {
         let idx = id.idx();
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if let Some(slot) = self.wake_at_tick.get_mut(idx)
             && *slot > tick
         {
@@ -168,7 +166,6 @@ impl BeltSleepArrays {
                 *lct = tick.saturating_sub(1);
             }
             *slot = tick;
-            #[cfg(feature = "client-cache-tracking")]
             if let Some(t) = tracking {
                 t.mark_belt_dirty(self.wake_at_tick.len(), id);
             }
@@ -215,8 +212,6 @@ impl BeltSleepArrays {
         id: BeltId,
         tracking: Option<&mut crate::utils::CacheTracking>,
     ) -> bool {
-        #[cfg(not(feature = "client-cache-tracking"))]
-        let _ = tracking;
         if !self.is_valid(id) {
             return false;
         }
@@ -224,7 +219,6 @@ impl BeltSleepArrays {
         // After the early-return on `!is_valid`, `mark_removed` always
         // succeeds.
         self.mark_removed(id);
-        #[cfg(feature = "client-cache-tracking")]
         if let Some(t) = tracking {
             t.mark_belt_removed(self.wake_at_tick.len(), id);
         }
