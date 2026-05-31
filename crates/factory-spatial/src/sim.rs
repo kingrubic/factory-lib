@@ -2211,7 +2211,8 @@ impl SpatialSim {
         // release builds match the documented #118 contract.
         //
         // #119 refactor (codex Amendment 3): the substrate bucket
-        // carries `(tick, kind, FlightInfo)` triples rather than
+        // carries `(tick, kind, usize)` triples (the `usize` indexes
+        // `outputs.flights`; #126) rather than
         // pre-built `EnqueuedEffect`s, so the per-segment enqueue lock
         // loop below can read `station_arrays.generation(target)` and
         // stamp it onto the `CoreEffect` at construction time. Stamping
@@ -2325,7 +2326,8 @@ impl SpatialSim {
     /// registry upsert at the same point in the loop).
     ///
     /// #119 refactor (codex Amendment 3): substrate buckets carry
-    /// `(tick, kind, FlightInfo)` triples — `CoreEffect` construction
+    /// `(tick, kind, usize)` index triples (#126; the `usize` indexes
+    /// `outputs.flights`) — `CoreEffect` construction
     /// (and therefore `station_generation` capture) is deferred to
     /// the per-segment lock loop in [`Self::enqueue_outputs`] so the
     /// generation read happens inside the lock that owns the target

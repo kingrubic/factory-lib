@@ -55,13 +55,16 @@
 //! `PortEnergyWithdraw` infallible bookkeeping; the wire shape grows
 //! by one variant tag but no field on any existing variant changes.
 //! Issue #119 (`SAVE_VERSION 13 → 14`, `PROTOCOL_VERSION 31 → 32`)
-//! adds the `station_generation: u16` field to the three enqueued
+//! adds the `station_generation` field to the three enqueued
 //! variants (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) to
 //! close the station-slot reuse ABA hazard deferred from #118: apply
 //! / cancel-release sites validate the stamp + the slot's `is_valid`
 //! bit before mutation, silently skipping on mismatch (the OLD
 //! occupant's reservation/buffer was zeroed at tombstone; the NEW
-//! occupant's must not be touched).
+//! occupant's must not be touched). Issue #123 wraps that field in the
+//! `StationGeneration` newtype (a `#[repr(transparent)]` u16) — no
+//! version bump, since rkyv archives the single-`u16` `#[repr(C)]`
+//! wrapper byte-identically to the bare `u16` it replaced.
 
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId,
@@ -132,7 +135,7 @@ pub struct CorePort {
 ///
 /// **Station-slot ABA defense (#119).** The three enqueued variants
 /// (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) each carry a
-/// `station_generation: u16` captured at enqueue time from the target
+/// `station_generation: StationGeneration` captured at enqueue time from the target
 /// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
 /// `SegmentStationArrays`. Apply / cancel-release sites validate the
 /// stamp against the current slot's generation and silently skip on

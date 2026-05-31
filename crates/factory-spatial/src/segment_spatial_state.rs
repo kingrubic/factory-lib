@@ -67,7 +67,7 @@ pub struct SchedulerApplyEvent {
 /// substrate seam entirely into this consumer-owned queue.
 ///
 /// **Station-slot ABA defense (C1 follow-up to #119).** `Dispatch` and
-/// `Return` carry a `station_generation: u16` captured at flight
+/// `Return` carry a `station_generation: StationGeneration` captured at flight
 /// commit from the owner station's `SegmentStationArrays.generations[idx]`.
 /// `apply_scheduler_event` validates `is_valid(owner) && generation ==
 /// stamp` before any reservoir mutation / wake; mismatch silently
@@ -532,7 +532,7 @@ impl SegmentSpatialState {
 /// caller drains the queue and ignores the bool.
 ///
 /// **Station-slot ABA gate (#119)**: each of the three enqueued
-/// variants carries a `station_generation: u16` stamp captured at
+/// variants carries a `station_generation: StationGeneration` stamp captured at
 /// enqueue time. This arm validates `station_arrays.is_valid(st) &&
 /// generation(st.idx()) == Some(stamp)` before any mutation. A
 /// mismatch (slot reused or tombstoned since enqueue) is a silent
