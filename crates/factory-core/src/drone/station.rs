@@ -842,6 +842,21 @@ impl SegmentStationArrays {
         &self.is_alive
     }
 
+    /// ABA-defense gate: `true` iff `station` is still live AND its generation
+    /// sidecar still matches `stamp` (the generation captured when a drone
+    /// effect / scheduler event was enqueued). Both predicates are required:
+    /// a tombstoned-but-not-yet-reused slot keeps its pre-tombstone generation
+    /// (`generations[idx]` only bumps on REUSE), so `generation == stamp` alone
+    /// would falsely match a dead slot — `is_valid` rules that out; a reused slot
+    /// bumps the generation so the stamp mismatches the new occupant.
+    ///
+    /// Centralizes the predicate the spatial-side drone apply / cancel-release
+    /// seams duplicated (#124). See #119 / `docs/claude/closed-core-boundary.md`.
+    #[inline]
+    pub fn station_aba_ok(&self, station: StationId, stamp: u16) -> bool {
+        self.is_valid(station) && self.generation(station.idx()) == Some(stamp)
+    }
+
     /// Adds a station and returns its segment-local ID.
     ///
     /// Reuses a freed slot from `free_list` if one exists (bumping the

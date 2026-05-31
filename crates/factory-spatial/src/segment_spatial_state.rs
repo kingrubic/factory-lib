@@ -601,9 +601,7 @@ pub fn apply_core_effect(
             // `remove_items`, no `AppliedPortWithdraw` (so no
             // rebroadcast against the stale identity).
             let st = cp.port.station;
-            if !port.station_arrays.is_valid(st)
-                || port.station_arrays.generation(st.idx()) != Some(station_generation)
-            {
+            if !port.station_arrays.station_aba_ok(st, station_generation) {
                 return true;
             }
             port.station_arrays.remove_items(st, cp.port.slot, qty);
@@ -639,9 +637,7 @@ pub fn apply_core_effect(
             // wake on the NEW demander would advertise wake-state on
             // a slot that didn't actually receive items.
             let st = cp.port.station;
-            if !port.station_arrays.is_valid(st)
-                || port.station_arrays.generation(st.idx()) != Some(station_generation)
-            {
+            if !port.station_arrays.station_aba_ok(st, station_generation) {
                 return true;
             }
             port.station_arrays.add_items(st, cp.port.slot, qty);
@@ -706,9 +702,7 @@ pub fn apply_core_effect(
             // `PowerConsumerId` via the power-buffers freelist whose
             // generation has no meaningful relationship to OLD's.
             let st = node.port.station;
-            if !port.station_arrays.is_valid(st)
-                || port.station_arrays.generation(st.idx()) != Some(station_generation)
-            {
+            if !port.station_arrays.station_aba_ok(st, station_generation) {
                 return true;
             }
             // Station is the original ⇒ `power_consumer_id` returns
@@ -787,8 +781,9 @@ pub fn apply_scheduler_event(
             // Both `is_valid` AND generation are required — generation
             // alone matches a tombstoned-but-not-yet-reused slot
             // (`generations[idx]` only bumps on REUSE, not on tombstone).
-            if !port.station_arrays.is_valid(owner.station)
-                || port.station_arrays.generation(owner.station.idx()) != Some(station_generation)
+            if !port
+                .station_arrays
+                .station_aba_ok(owner.station, station_generation)
             {
                 return;
             }
@@ -831,8 +826,9 @@ pub fn apply_scheduler_event(
             // stamp is preserved by reusing the swept Return event
             // verbatim, so the gate fires correctly even on the
             // re-queued event.
-            if !port.station_arrays.is_valid(owner.station)
-                || port.station_arrays.generation(owner.station.idx()) != Some(station_generation)
+            if !port
+                .station_arrays
+                .station_aba_ok(owner.station, station_generation)
             {
                 return;
             }

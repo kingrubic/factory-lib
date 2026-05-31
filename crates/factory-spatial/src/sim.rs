@@ -1516,9 +1516,9 @@ impl SpatialSim {
                     } = ee.effect
                     {
                         let st = node.port.station;
-                        if !port_state.station_arrays().is_valid(st)
-                            || port_state.station_arrays().generation(st.idx())
-                                != Some(station_generation)
+                        if !port_state
+                            .station_arrays()
+                            .station_aba_ok(st, station_generation)
                         {
                             continue;
                         }
