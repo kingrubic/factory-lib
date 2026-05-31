@@ -12,7 +12,7 @@ use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_spatial_types::GlobalPosition;
 use factory_types::{
     CompactEnergy, CompactPower, ConnectionBufferId, DroneNetworkId, ItemType, PowerConsumerId,
-    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId,
+    SegmentId, SlotLimitConfigId, StationGeneration, StationId, StationRef, StationSlotId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -853,8 +853,8 @@ impl SegmentStationArrays {
     /// Centralizes the predicate the spatial-side drone apply / cancel-release
     /// seams duplicated (#124). See #119 / `docs/claude/closed-core-boundary.md`.
     #[inline]
-    pub fn station_aba_ok(&self, station: StationId, stamp: u16) -> bool {
-        self.is_valid(station) && self.generation(station.idx()) == Some(stamp)
+    pub fn station_aba_ok(&self, station: StationId, stamp: StationGeneration) -> bool {
+        self.is_valid(station) && self.generation(station.idx()) == Some(stamp.0)
     }
 
     /// Adds a station and returns its segment-local ID.

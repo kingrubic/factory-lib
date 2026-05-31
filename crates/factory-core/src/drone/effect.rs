@@ -64,8 +64,8 @@
 //! occupant's must not be touched).
 
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId, StationId,
-    Ticks, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId,
+    StationGeneration, StationId, Ticks, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -164,7 +164,7 @@ pub enum CoreEffect {
     /// defense).
     PortWithdraw {
         port: CorePort,
-        station_generation: u16,
+        station_generation: StationGeneration,
         item: ItemType,
         qty: u16,
     },
@@ -180,7 +180,7 @@ pub enum CoreEffect {
     /// (#119 station-slot ABA defense).
     PortDeposit {
         port: CorePort,
-        station_generation: u16,
+        station_generation: StationGeneration,
         item: ItemType,
         qty: u16,
     },
@@ -220,7 +220,7 @@ pub enum CoreEffect {
     /// `scheduler_apply_queue`, NOT this substrate effect.
     PortEnergyWithdraw {
         node: CorePort,
-        station_generation: u16,
+        station_generation: StationGeneration,
         qty: CompactEnergy,
     },
 }

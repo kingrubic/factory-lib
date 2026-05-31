@@ -498,7 +498,7 @@ fn apply_station_drone_count_change_seam_rejects_u16_overflow() {
 fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
     use factory_core::drone::DroneError;
     use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, StationSlotId};
+    use factory_types::{PortId, RequestId, StationGeneration, StationSlotId};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -521,7 +521,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
                 correlation: RequestId::new(0, 0, 0),
                 kind: SchedulerEventKind::Dispatch {
                     owner,
-                    station_generation: 0,
+                    station_generation: StationGeneration(0),
                     mode: TransportMode::Local,
                 },
             },
@@ -578,7 +578,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
 fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor() {
     use factory_core::drone::DroneError;
     use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-    use factory_types::{PortId, RequestId, StationSlotId};
+    use factory_types::{PortId, RequestId, StationGeneration, StationSlotId};
 
     let (mut universe, mut spatial, _world, _power_node, _cfg, segment_id) = setup_world();
     let _station_ref = add_station(&mut universe, &mut spatial, segment_id);
@@ -599,7 +599,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
                         station: StationId::new(0),
                         slot: StationSlotId(0),
                     },
-                    station_generation: 0,
+                    station_generation: StationGeneration(0),
                     mode: TransportMode::Local,
                 },
             },

@@ -540,6 +540,40 @@ pub enum NodeId {
 define_simple_id!(SlotLimitConfigId, u32);
 
 // =============================================================================
+// Station generation (ABA-defense sidecar value)
+// =============================================================================
+
+/// A station row's ABA-defense generation counter (the `SegmentStationArrays`
+/// `generations` sidecar value, bumped on slot REUSE). A `#[repr(transparent)]`
+/// newtype over `u16` so its rkyv-archived form is byte-identical to the bare
+/// `u16` it replaces on `CoreEffect` / `SchedulerEventKind` carriers — no
+/// SAVE/PROTOCOL/SPATIAL_PROTOCOL bump. Prevents mixing with other `u16`
+/// generation sidecars (`StationPowerBuffers.generations`, etc.) — #123.
+///
+/// Not an ID (no `NONE` sentinel — it's a wrapping counter), so it is defined
+/// directly rather than via `define_simple_id!`, but it copies the IDs' exact
+/// derive list + rkyv attribute so it archives identically.
+#[derive(
+    Debug,
+    Clone,
+    Copy,
+    PartialEq,
+    Eq,
+    PartialOrd,
+    Ord,
+    Hash,
+    Default,
+    Serialize,
+    Deserialize,
+    Archive,
+    RkyvDeserialize,
+    RkyvSerialize,
+)]
+#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+#[repr(transparent)]
+pub struct StationGeneration(pub u16);
+
+// =============================================================================
 // World ID (Universe-scoped)
 // =============================================================================
 

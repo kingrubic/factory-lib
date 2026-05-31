@@ -17,8 +17,8 @@ use std::collections::BTreeMap;
 
 use factory_core::power::StationPowerBuffers;
 use factory_types::{
-    DroneNetworkId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
-    TransportCostConfigId, TransportMode,
+    DroneNetworkId, RequestId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId,
+    Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -91,7 +91,7 @@ pub enum SchedulerEventKind {
     /// the event was enqueued.
     Dispatch {
         owner: PortId,
-        station_generation: u16,
+        station_generation: StationGeneration,
         mode: TransportMode,
     },
     /// Return-tick reservoir increment + owner wake (ex
@@ -107,7 +107,7 @@ pub enum SchedulerEventKind {
     /// gen if owner was already reused, defeating the gate.
     Return {
         owner: PortId,
-        station_generation: u16,
+        station_generation: StationGeneration,
         mode: TransportMode,
     },
     /// Delivery-tick demander-side cleanup (post-#118 review #121

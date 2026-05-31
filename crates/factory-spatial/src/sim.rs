@@ -33,8 +33,8 @@ use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
-    Ticks, TransportCostConfigId, TransportMode, WorldId,
+    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, StationGeneration, StationId,
+    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -72,7 +72,7 @@ fn return_scheduler_event(
     correlation: factory_core::drone::effect::CoreCorrelationId,
     src_station: StationId,
     transport_mode: TransportMode,
-    station_generation: u16,
+    station_generation: StationGeneration,
 ) -> SchedulerApplyEvent {
     SchedulerApplyEvent {
         correlation,
@@ -109,7 +109,11 @@ fn return_scheduler_event(
 /// * `EnergyWithdraw` — owner station (`flight.src.local` on `flight.src.segment`).
 /// * `Withdraw` — supplier station (PUSH=src, PULL=dst).
 /// * `Deposit` — demander station (PUSH=dst, PULL=src).
-fn core_effect_for(kind: EffectKind, flight: &FlightInfo, station_generation: u16) -> CoreEffect {
+fn core_effect_for(
+    kind: EffectKind,
+    flight: &FlightInfo,
+    station_generation: StationGeneration,
+) -> CoreEffect {
     match kind {
         EffectKind::EnergyWithdraw => CoreEffect::PortEnergyWithdraw {
             node: CorePort {
@@ -972,22 +976,24 @@ impl SpatialSim {
                 );
                 return;
             }
-            seg.port_state()
-                .station_arrays()
-                .generation(flight.src.local.idx())
-                .unwrap_or_else(|| {
-                    // #127 fail-soft: unreachable here — the pre-pass
-                    // already validated the owner live — but keep release
-                    // builds panic-free. The 0-stamp would be skipped by
-                    // the apply-side `is_valid` gate on a dead slot.
-                    debug_assert!(
-                        false,
-                        "owner station idx {} OOB at flight commit \
-                         (pre-pass should have rejected)",
-                        flight.src.local.idx()
-                    );
-                    0
-                })
+            StationGeneration(
+                seg.port_state()
+                    .station_arrays()
+                    .generation(flight.src.local.idx())
+                    .unwrap_or_else(|| {
+                        // #127 fail-soft: unreachable here — the pre-pass
+                        // already validated the owner live — but keep release
+                        // builds panic-free. The 0-stamp would be skipped by
+                        // the apply-side `is_valid` gate on a dead slot.
+                        debug_assert!(
+                            false,
+                            "owner station idx {} OOB at flight commit \
+                             (pre-pass should have rejected)",
+                            flight.src.local.idx()
+                        );
+                        0
+                    }),
+            )
         } else {
             // Owner segment vanished mid-tick — drop the flight.
             // (Unreachable post-pre-pass; kept as defense-in-depth.)
@@ -1056,22 +1062,24 @@ impl SpatialSim {
                         "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
                         kind, target_seg, seg_id
                     );
-                    let station_generation = port_state
-                        .station_arrays()
-                        .generation(target_station.idx())
-                        .unwrap_or_else(|| {
-                            // #127 fail-soft: unreachable (pre-pass
-                            // validated this target live); release-safe.
-                            // A 0-stamp is skipped by the apply-side
-                            // `is_valid` gate on a dead slot anyway.
-                            debug_assert!(
-                                false,
-                                "target station idx {} OOB at enqueue time \
-                                 (pre-pass should have rejected)",
-                                target_station.idx()
-                            );
-                            0
-                        });
+                    let station_generation = StationGeneration(
+                        port_state
+                            .station_arrays()
+                            .generation(target_station.idx())
+                            .unwrap_or_else(|| {
+                                // #127 fail-soft: unreachable (pre-pass
+                                // validated this target live); release-safe.
+                                // A 0-stamp is skipped by the apply-side
+                                // `is_valid` gate on a dead slot anyway.
+                                debug_assert!(
+                                    false,
+                                    "target station idx {} OOB at enqueue time \
+                                     (pre-pass should have rejected)",
+                                    target_station.idx()
+                                );
+                                0
+                            }),
+                    );
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
@@ -2144,7 +2152,7 @@ impl SpatialSim {
         // (`Dispatch` + `Return`) can pull the stamp without re-locking
         // (which would introduce a race window for owner ABA between
         // the reserve and the stamp).
-        let mut owner_generations: BTreeMap<RequestId, u16> = BTreeMap::new();
+        let mut owner_generations: BTreeMap<RequestId, StationGeneration> = BTreeMap::new();
         for (seg_id, flights) in &energy_reservations_per_segment {
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
@@ -2168,21 +2176,22 @@ impl SpatialSim {
                     // Owner gen captured against the same slot the
                     // reserve just hit. Used for the spatial Dispatch
                     // + Return stamps in Pass 2 below.
-                    let owner_gen = seg
-                        .port_state()
-                        .station_arrays()
-                        .generation(flight.src.local.idx())
-                        .unwrap_or_else(|| {
-                            // #127 fail-soft: unreachable (pre-pass
-                            // validated the owner live); release-safe.
-                            debug_assert!(
-                                false,
-                                "owner station idx {} OOB at flight commit \
-                                 (pre-pass should have rejected)",
-                                flight.src.local.idx()
-                            );
-                            0
-                        });
+                    let owner_gen = StationGeneration(
+                        seg.port_state()
+                            .station_arrays()
+                            .generation(flight.src.local.idx())
+                            .unwrap_or_else(|| {
+                                // #127 fail-soft: unreachable (pre-pass
+                                // validated the owner live); release-safe.
+                                debug_assert!(
+                                    false,
+                                    "owner station idx {} OOB at flight commit \
+                                     (pre-pass should have rejected)",
+                                    flight.src.local.idx()
+                                );
+                                0
+                            }),
+                    );
                     owner_generations.insert(flight.request_id, owner_gen);
                 }
             } else {
@@ -2250,22 +2259,24 @@ impl SpatialSim {
                         "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
                         kind, target_seg, seg_id
                     );
-                    let station_generation = port_state
-                        .station_arrays()
-                        .generation(target_station.idx())
-                        .unwrap_or_else(|| {
-                            // #127 fail-soft: unreachable (pre-pass
-                            // validated this target live); release-safe.
-                            // A 0-stamp is skipped by the apply-side
-                            // `is_valid` gate on a dead slot anyway.
-                            debug_assert!(
-                                false,
-                                "target station idx {} OOB at enqueue time \
-                                 (pre-pass should have rejected)",
-                                target_station.idx()
-                            );
-                            0
-                        });
+                    let station_generation = StationGeneration(
+                        port_state
+                            .station_arrays()
+                            .generation(target_station.idx())
+                            .unwrap_or_else(|| {
+                                // #127 fail-soft: unreachable (pre-pass
+                                // validated this target live); release-safe.
+                                // A 0-stamp is skipped by the apply-side
+                                // `is_valid` gate on a dead slot anyway.
+                                debug_assert!(
+                                    false,
+                                    "target station idx {} OOB at enqueue time \
+                                     (pre-pass should have rejected)",
+                                    target_station.idx()
+                                );
+                                0
+                            }),
+                    );
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
@@ -2327,7 +2338,7 @@ impl SpatialSim {
     fn collect_flight_events(
         &mut self,
         flight: &FlightInfo,
-        owner_station_generation: u16,
+        owner_station_generation: StationGeneration,
         substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {

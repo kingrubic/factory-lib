@@ -38,6 +38,7 @@
 #[path = "common/mod.rs"]
 mod common;
 
+use factory_types::StationGeneration;
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
@@ -385,7 +386,7 @@ impl Addon for EnqueuingAddon {
                     // produces the same observable as the gated apply).
                     // The test fingerprints the queue via `correlation`,
                     // not slot mutation.
-                    station_generation: 0,
+                    station_generation: StationGeneration(0),
                     item: 0,
                     qty: 0,
                 },
@@ -701,10 +702,11 @@ impl Addon for CollidingDepositAddon {
         // takes the deposit path (not the ABA skip path), and the
         // assertion that the drone's `pending_requests` is not touched
         // still holds (substrate `add_items` is namespace-agnostic).
-        let station_generation = port
-            .station_arrays()
-            .generation(self.target_port.port.station.idx())
-            .expect("target station is live");
+        let station_generation = StationGeneration(
+            port.station_arrays()
+                .generation(self.target_port.port.station.idx())
+                .expect("target station is live"),
+        );
         port.enqueue_effect(
             self.target_tick,
             EnqueuedEffect {
