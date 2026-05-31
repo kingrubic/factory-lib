@@ -2219,11 +2219,11 @@ impl SpatialSim {
         // could change between collect and enqueue under a parallel
         // mutator) and would require an extra `station_arrays.generation`
         // read per-bucket outside the lock anyway.
-        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>> =
+        let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>> =
             BTreeMap::new();
         let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
             BTreeMap::new();
-        for flight in &outputs.flights {
+        for (flight_idx, flight) in outputs.flights.iter().enumerate() {
             if rejected_flights.contains(&flight.request_id) {
                 continue;
             }
@@ -2234,6 +2234,7 @@ impl SpatialSim {
                 .expect("owner generation must be captured for every non-rejected flight");
             self.collect_flight_events(
                 flight,
+                flight_idx,
                 owner_gen,
                 &mut substrate_per_segment,
                 &mut spatial_per_segment,
@@ -2252,8 +2253,9 @@ impl SpatialSim {
             if let Some(seg_arc) = core.segment_arc(seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 let port_state = seg.port_state_mut();
-                for (tick, kind, flight) in events {
-                    let (target_seg, target_station) = target_station_for(kind, &flight);
+                for (tick, kind, flight_idx) in events {
+                    let flight = &outputs.flights[flight_idx];
+                    let (target_seg, target_station) = target_station_for(kind, flight);
                     debug_assert_eq!(
                         target_seg, seg_id,
                         "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
@@ -2282,7 +2284,7 @@ impl SpatialSim {
                         EnqueuedEffect {
                             correlation: flight.request_id,
                             kind,
-                            effect: core_effect_for(kind, &flight, station_generation),
+                            effect: core_effect_for(kind, flight, station_generation),
                         },
                     );
                 }
@@ -2338,8 +2340,9 @@ impl SpatialSim {
     fn collect_flight_events(
         &mut self,
         flight: &FlightInfo,
+        flight_idx: usize,
         owner_station_generation: StationGeneration,
-        substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>>,
+        substrate_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>>,
         spatial_per_segment: &mut BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>>,
     ) {
         // Direction selects which endpoint is supplier vs demander.
@@ -2360,15 +2363,15 @@ impl SpatialSim {
         substrate_per_segment
             .entry(flight.src.segment)
             .or_default()
-            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw, *flight));
+            .push((flight.dispatch_tick, EffectKind::EnergyWithdraw, flight_idx));
         substrate_per_segment
             .entry(supplier_seg)
             .or_default()
-            .push((flight.dispatch_tick, EffectKind::Withdraw, *flight));
+            .push((flight.dispatch_tick, EffectKind::Withdraw, flight_idx));
         substrate_per_segment
             .entry(demander_seg)
             .or_default()
-            .push((delivery_tick, EffectKind::Deposit, *flight));
+            .push((delivery_tick, EffectKind::Deposit, flight_idx));
 
         // Spatial scheduler events — Dispatch + Return on owner
         // (= flight.src).
