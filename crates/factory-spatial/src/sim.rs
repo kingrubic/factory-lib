@@ -995,8 +995,12 @@ impl SpatialSim {
                     }),
             )
         } else {
-            // Owner segment vanished mid-tick — drop the flight.
-            // (Unreachable post-pre-pass; kept as defense-in-depth.)
+            // Owner segment absent — drop the flight. This branch IS
+            // reachable: the #127 pre-pass (`reject_invalid_flight_targets`)
+            // only rejects dead/OOB stations on segments it HOLDS and
+            // skips absent segments, deliberately leaving the
+            // owner-segment-absent case to this branch (see that helper's
+            // "Segment absent → not this gate's concern" note).
             return;
         };
 
@@ -2215,11 +2219,16 @@ impl SpatialSim {
         // `outputs.flights`; #126) rather than
         // pre-built `EnqueuedEffect`s, so the per-segment enqueue lock
         // loop below can read `station_arrays.generation(target)` and
-        // stamp it onto the `CoreEffect` at construction time. Stamping
-        // upstream of the lock would be racy (the slot's generation
-        // could change between collect and enqueue under a parallel
-        // mutator) and would require an extra `station_arrays.generation`
-        // read per-bucket outside the lock anyway.
+        // stamp it onto the `CoreEffect` at construction time. The read is
+        // deferred into that lock so the stamp is captured against the exact
+        // slot the effect targets, and to avoid a second
+        // `station_arrays.generation` read per-bucket outside the lock.
+        // Today that is consistency / future-proofing, not a live-race
+        // guard: structural mutations are between-tick (`commit_segment_batch`)
+        // and `enqueue_outputs` runs sequentially in `SpatialSim::pre_core`,
+        // so no concurrent mutator exists during the call — the "parallel
+        // mutator" it also covers is hypothetical, for if per-segment
+        // parallelism is ever introduced.
         let mut substrate_per_segment: BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>> =
             BTreeMap::new();
         let mut spatial_per_segment: BTreeMap<SegmentId, Vec<(Ticks, SchedulerApplyEvent)>> =
