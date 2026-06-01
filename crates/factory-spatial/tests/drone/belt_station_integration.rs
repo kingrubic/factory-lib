@@ -1246,3 +1246,76 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
     );
     assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 0);
 }
+
+/// F1 (post-#129 review): the ADD side of the same belt-wake gap MF4 closed
+/// for cancel-release. A supply slot fully reserved (`available_to_supply = 0`)
+/// blocks its output belt, which sleeps. ADDING items (here the external
+/// `StationSlotAddItems` mutation — the input-belt `drain_input_buffers_into`
+/// path shares the identical `add_items` fix) raises available 0 → positive
+/// WITHOUT a raw `item_count` transition, so the wake must key off the
+/// AVAILABLE transition, not raw emptiness. Pre-fix `became_non_empty` keyed
+/// off raw `item_count` (already nonzero under the reservation), the output
+/// belt was never woken, and the freshly-added surplus stranded. With the fix
+/// the belt resumes and the surplus flows to storage.
+#[test]
+fn add_to_fully_reserved_supply_slot_resumes_blocked_output_belt() {
+    let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();
+    let (_pn_b, pnet_b) = add_second_power(&mut universe, world);
+    // Seed EXACTLY the flight quantity → fully reserved → belt fully blocked.
+    let seg_a =
+        build_supply_with_output_belt(&mut universe, &mut spatial, world, pnet_a, cfg, 20, 10_000);
+    let seg_b = build_demander(&mut universe, &mut spatial, world, pnet_b, cfg);
+
+    // Dispatch far in the future so the reservation stays live through the
+    // whole test window (the flight must NOT fire — we're testing the add, not
+    // the withdraw).
+    let dispatch_tick = universe.current_tick() + 200;
+    let flight = synthetic_push(seg_a, seg_b, dispatch_tick, 20, 100, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // Fully reserved (available 0) → belt drains nothing → sleeps.
+    for _ in 0..30 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 20);
+    assert_eq!(station_slot_reserved_outgoing(&universe, seg_a, 0, 0), 20);
+    assert_eq!(
+        universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap(),
+        0,
+        "fully-reserved slot: the belt drained nothing and is asleep"
+    );
+
+    // ADD 15 UNRESERVED items while the reservation is still live: item_count
+    // goes 20 → 35 (raw never crosses 0) but available rises 0 → 15. The
+    // sleeping output belt must wake on that available transition.
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(seg_a, StationId::new(0)),
+        StationSlotId(0),
+        15,
+    );
+
+    for _ in 0..40 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_slot_reserved_outgoing(&universe, seg_a, 0, 0),
+        20,
+        "the flight's reservation stayed intact through the add"
+    );
+    assert_eq!(
+        universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap(),
+        15,
+        "the added unreserved surplus flowed to storage — the output belt \
+         resumed on the available 0 → positive transition (F1 fix)"
+    );
+    assert_eq!(
+        station_slot_items(&universe, seg_a, 0, 0),
+        20,
+        "slot settled back at the reserved 20 (surplus drained, reservation held)"
+    );
+}

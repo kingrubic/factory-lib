@@ -1196,15 +1196,26 @@ impl SegmentStationArrays {
     }
 
     /// Adds items to a station slot.
-    /// Sets the `became_non_empty` transition flag if the slot was empty.
+    ///
+    /// #129: sets the `became_non_empty` transition flag when the slot's
+    /// **available-to-supply** count (`item_count - reserved_outgoing`) rises
+    /// from `0` to positive — not raw `item_count`. That flag drives the
+    /// downstream output-belt wake in `Segment::wake_station_slot_neighbors`,
+    /// and a belt can only pull *unreserved* cargo (the supply that
+    /// `fill_output_buffers_into` exposes). For an unreserved slot
+    /// (`reserved_outgoing == 0`) `available == item_count`, so this is
+    /// byte-identical to the prior raw-emptiness check; it diverges only for a
+    /// drone-supplier slot whose cargo is committed to a flight, closing the
+    /// ADD-side half of the belt-wake gap (the cancel-release half is
+    /// `SpatialSim::cancel` → `Segment::wake_supply_slot_output_belts`).
     pub fn add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
         let sl = slot_id.idx();
         if let Some(slots) = self.slot_states.get_mut(station_id.idx())
             && sl < slots.slot_count()
         {
-            let was_empty = slots.item_count_unchecked(sl) == 0;
+            let supply_was_empty = slots.available_to_supply_unchecked(sl) == 0;
             slots.add_items(sl, quantity);
-            if was_empty && quantity > 0 {
+            if supply_was_empty && quantity > 0 {
                 slots.set_became_non_empty(sl);
             }
         }
@@ -1397,7 +1408,8 @@ impl SegmentStationArrays {
     /// Drains items from input connection buffers into the station slot's item_count.
     ///
     /// For each input buffer connected to this slot, pulls items up to remaining capacity.
-    /// Sets the `became_non_empty` transition flag if the slot was empty and items arrived.
+    /// Sets the `became_non_empty` transition flag when available-to-supply
+    /// (`item_count - reserved_outgoing`) rises 0 → positive (#129).
     pub fn drain_input_buffers(
         &mut self,
         station_id: StationId,
@@ -1485,9 +1497,17 @@ impl SegmentStationArrays {
                 let remainder = input_buf.dec_item_count(space);
                 let drained = space - remainder;
                 if drained > 0 {
-                    let was_empty = slots.item_count_unchecked(sl) == 0;
+                    // #129: wake the output belt when AVAILABLE-to-supply
+                    // (`item_count - reserved_outgoing`) rises 0 → positive,
+                    // not raw `item_count`. A belt only pulls unreserved cargo;
+                    // for a drone-supplier slot whose items are committed to a
+                    // flight, raw `item_count` was already nonzero, so the prior
+                    // raw check missed the wake and stranded the freshly-drained
+                    // surplus. Unreserved slots (`reserved_outgoing == 0`) are
+                    // byte-identical (`available == item_count`).
+                    let supply_was_empty = slots.available_to_supply_unchecked(sl) == 0;
                     slots.add_items_unchecked(sl, drained);
-                    if was_empty {
+                    if supply_was_empty {
                         slots.set_became_non_empty(sl);
                     }
                 }
