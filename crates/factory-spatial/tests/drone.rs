@@ -8,6 +8,7 @@ mod drone {
     mod drone_coordinates;
     mod flight_info_apply;
     mod inter_segment;
+    mod outgoing_reservation;
     mod seed_uniqueness;
     mod sleep_scheduling;
     mod snapshot;

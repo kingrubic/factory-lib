@@ -20,10 +20,25 @@ const ITEM_A: ItemType = 1;
 
 /// Delegates to the shared [`common::setup_two_segment_pair`] with the
 /// supplier drone count this suite uses (8). See issue #125.
+///
+/// #129: a flight now requires the supplier to have available cargo to
+/// commit (else it is dropped at the outgoing reserve, which would also
+/// roll back the energy reserve). Seed the supply slot with 100 items so
+/// these energy-focused flights commit; the incidental outgoing
+/// reservation does not affect the energy assertions (which read
+/// `supplier_buffer_pair` — energy only).
 fn setup_supplier_demander(
     supplier_energy: u32,
 ) -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
-    common::setup_two_segment_pair(supplier_energy, 8)
+    let (mut universe, spatial, supplier_seg, demander_seg, cid) =
+        common::setup_two_segment_pair(supplier_energy, 8);
+    common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(supplier_seg, StationId::new(0)),
+        StationSlotId(0),
+        100,
+    );
+    (universe, spatial, supplier_seg, demander_seg, cid)
 }
 
 /// Delegates to the shared 7-arg [`common::synthetic_flight`] with this

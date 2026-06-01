@@ -706,9 +706,24 @@ pub(crate) fn buffer_slot_info_for(
 /// Walks priors that touch the same `(station, slot)` domain and
 /// computes the predicted item count after replaying them, starting
 /// from `cached_count`. Each prior either adds its quantity (Add) or
-/// subtracts what was actually removed (Remove, clamped against the
-/// running count).
-fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 {
+/// subtracts what was actually removed (Remove).
+///
+/// #129: a Remove prior subtracts `min(qty, available)` where
+/// `available = running_count - cached_reserved_outgoing`, mirroring the
+/// authoritative `apply_station_slot_remove_items` clamp against
+/// `available_to_supply` (a supply slot's items committed to a drone
+/// flight are NOT externally removable). `reserved_outgoing` is constant
+/// through the replay — priors only mutate `item_count` (the drone
+/// reserve/release is a server-authoritative sync, not a client-predicted
+/// op) — so the cached value is the correct basis at every step.
+/// Saturating arithmetic handles `running_count < reserved` (⇒ 0 removed,
+/// matching the server). For demand slots (`reserved_outgoing == 0`) this
+/// is byte-identical to clamping against the raw running count.
+fn replayed_station_slot_count(
+    cached_count: u16,
+    cached_reserved_outgoing: u16,
+    priors: &[&PendingOp],
+) -> u16 {
     let mut count = cached_count;
     for prior in priors {
         match &prior.op_inputs {
@@ -716,7 +731,8 @@ fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 
                 count = count.saturating_add(*quantity);
             }
             PendingOpInputs::StationSlotRemoveItems { quantity, .. } => {
-                count = count.saturating_sub((*quantity).min(count));
+                let available = count.saturating_sub(cached_reserved_outgoing);
+                count = count.saturating_sub((*quantity).min(available));
             }
             // Other PendingOpInputs variants only touch storage / factory
             // domains — they should never appear on a StationSlot-keyed
@@ -730,26 +746,35 @@ fn replayed_station_slot_count(cached_count: u16, priors: &[&PendingOp]) -> u16 
 /// Predict `station_slot_add_items` against the cached slot count plus
 /// priors. Returns the new item count after the add. Mirrors the sim
 /// path's unchecked `count + quantity` (no capacity clamp at apply
-/// time).
+/// time). #129: `cached_reserved_outgoing` is threaded only so the prior
+/// replay clamps Remove priors against available; the add itself is
+/// unaffected by outgoing reservations.
 pub fn predict_station_slot_add_items(
     cached_count: u16,
+    cached_reserved_outgoing: u16,
     priors: &[&PendingOp],
     quantity: u16,
 ) -> u16 {
-    let count = replayed_station_slot_count(cached_count, priors);
+    let count = replayed_station_slot_count(cached_count, cached_reserved_outgoing, priors);
     count.saturating_add(quantity)
 }
 
 /// Predict `station_slot_remove_items` against the cached slot count
-/// plus priors. Returns the count actually removed (clamped to the
-/// running count, mirroring the sim path's `quantity.min(count)`).
+/// plus priors. Returns the count actually removed. #129: clamps against
+/// `available = running_count - cached_reserved_outgoing`, mirroring the
+/// sim path's new `quantity.min(available_to_supply)` — so a predicted
+/// removal on a supply slot with committed drone cargo matches the
+/// authoritative result (otherwise `PendingResultMismatch` fires on
+/// reconciliation).
 pub fn predict_station_slot_remove_items(
     cached_count: u16,
+    cached_reserved_outgoing: u16,
     priors: &[&PendingOp],
     quantity: u16,
 ) -> u16 {
-    let count = replayed_station_slot_count(cached_count, priors);
-    quantity.min(count)
+    let count = replayed_station_slot_count(cached_count, cached_reserved_outgoing, priors);
+    let available = count.saturating_sub(cached_reserved_outgoing);
+    quantity.min(available)
 }
 
 #[cfg(test)]

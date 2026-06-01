@@ -1,5 +1,6 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
+use factory_core::drone::effect::{CancelFlightRef, CancelOp};
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -8,10 +9,13 @@ use factory_core::world::mutation::{
 };
 use factory_core::world::{StorageSpec, Universe};
 use factory_spatial::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig};
-use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+use factory_spatial_types::{
+    DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
+};
 use factory_types::{
-    DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,
-    StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, WorldId,
+    DroneNetworkId, FactoryId, FlightId, ItemType, PowerNetworkRef, PowerNodeRef, RequestId,
+    SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef,
+    TICK_NEVER, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -963,4 +967,282 @@ fn concurrent_drone_deliveries_respect_capacity() {
         final_items > 0,
         "Demand station should have received items from concurrent suppliers"
     );
+}
+
+// =========================================================================
+// #129: belt respects reserved_outgoing on a SUPPLY slot (over-delivery)
+// =========================================================================
+
+/// Reads a station slot's `reserved_outgoing` via segment lock (#129).
+fn station_slot_reserved_outgoing(
+    universe: &Universe,
+    segment_id: SegmentId,
+    station_idx: u16,
+    slot_idx: usize,
+) -> u16 {
+    universe
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .station_arrays()
+        .slot_state_reserved_outgoing(station_idx as usize, slot_idx)
+        .unwrap_or(0)
+}
+
+/// Builds a SUPPLY station (slot 0) on a fresh segment with an OUTPUT belt
+/// draining slot 0 → storage 0, pre-seeded with `items` and `energy` J.
+/// `local_drones = 0` so the scheduler never dispatches a competing flight
+/// (the #129 contended tests inject synthetic flights via
+/// `enqueue_flight_events`). Energy is bumped directly to bypass charging.
+fn build_supply_with_output_belt(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    world: WorldId,
+    power_net: PowerNetworkRef,
+    cfg: SlotLimitConfigId,
+    items: u16,
+    energy: u32,
+) -> SegmentId {
+    let segment = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_for_world(&*universe, world);
+    let seg_id = spatial.add_segment(universe, world, segment).unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(StationSpec {
+            // push_enabled = false so the SCHEDULER never dispatches a
+            // competing PUSH flight; the synthetic flight is injected
+            // directly via `enqueue_flight_events`. `local_drones = 2`
+            // gives the synthetic flight's Dispatch an available drone to
+            // decrement (the demander has 0 drones, so no PULL either).
+            config: StationConfig::new(
+                vec![StationSlotConfig::supply(ITEM_A, 200, false)],
+                SlotLimitConfigId(0),
+            )
+            .with_energy_buffer_capacity(10_000),
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_net.local),
+            local_drones: DroneModeConfig::new(2),
+            global_drones: DroneModeConfig::default(),
+        });
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            to: BeltEndpointRef::storage(StorageId::new(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        spatial.commit_segment_batch_paired(universe, seg_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+    super::super::common::station_slot_add_items_via_queue(
+        universe,
+        StationRef::new(seg_id, StationId::new(0)),
+        StationSlotId(0),
+        items,
+    );
+    {
+        let seg_arc = universe.segment(seg_id).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let cid = seg
+            .port_state()
+            .station_arrays()
+            .power_consumer_id(StationId::new(0));
+        seg.power_buffers_mut().add_energy(cid, energy);
+    }
+    seg_id
+}
+
+/// A synthetic PUSH flight supplier→demander (slot 0 → slot 0).
+fn synthetic_push(
+    src_seg: SegmentId,
+    dst_seg: SegmentId,
+    dispatch_tick: u32,
+    quantity: u16,
+    energy_cost: u32,
+    idx: u32,
+) -> FlightInfo {
+    FlightInfo {
+        flight_id: FlightId(idx),
+        request_id: RequestId::from_segment(src_seg, idx),
+        network_id: DroneNetworkId(0),
+        src: StationRef::new(src_seg, StationId::new(0)),
+        dst: StationRef::new(dst_seg, StationId::new(0)),
+        direction: FlightDirection::Push,
+        transport_mode: TransportMode::Local,
+        item_type: ITEM_A,
+        quantity,
+        src_slot: StationSlotId(0),
+        dst_slot: StationSlotId(0),
+        src_pos: GlobalPosition::at_origin(0, 0),
+        dst_pos: GlobalPosition::at_origin(10, 0),
+        energy_cost,
+        dispatch_tick,
+        dst_arrival_tick: dispatch_tick + 2,
+        return_tick: dispatch_tick + 4,
+    }
+}
+
+/// Builds a bare demand station (0 drones) on a fresh segment — the Deposit
+/// target for a synthetic flight.
+fn build_demander(
+    universe: &mut Universe,
+    spatial: &mut SpatialSim,
+    world: WorldId,
+    power_net: PowerNetworkRef,
+    cfg: SlotLimitConfigId,
+) -> SegmentId {
+    let segment = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_for_world(&*universe, world);
+    let seg_id = spatial.add_segment(universe, world, segment).unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(demand_station_spec(ITEM_A, 100, 1, 0, Some(power_net)));
+        spatial.commit_segment_batch_paired(universe, seg_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+    seg_id
+}
+
+/// THE #129 bug: a belt draining a drone-supply slot must not race the
+/// drone's `Withdraw`. A flight reserves 30 of the supplier's 50; the belt
+/// may drain only the 20 UNRESERVED items, the drone withdraws exactly its
+/// 30, and the demander receives exactly 30 — conservation holds (total
+/// out = 50, no duplication). Pre-fix, the belt would drain all 50 while
+/// the `Deposit` still delivered 30 → over-delivery.
+#[test]
+fn belt_respects_reserved_outgoing_during_drone_flight() {
+    let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();
+    let (_pn_b, pnet_b) = add_second_power(&mut universe, world);
+    let seg_a =
+        build_supply_with_output_belt(&mut universe, &mut spatial, world, pnet_a, cfg, 50, 10_000);
+    let seg_b = build_demander(&mut universe, &mut spatial, world, pnet_b, cfg);
+
+    let dispatch_tick = universe.current_tick() + 60;
+    let flight = synthetic_push(seg_a, seg_b, dispatch_tick, 30, 100, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+    assert_eq!(station_slot_reserved_outgoing(&universe, seg_a, 0, 0), 30);
+
+    // Through the flight window: the belt drains only the unreserved 20;
+    // item_count never drops below the reserved 30.
+    let mut saw_belt_drain = false;
+    while universe.current_tick() < dispatch_tick {
+        spatial.tick(&mut universe);
+        let item_count = station_slot_items(&universe, seg_a, 0, 0);
+        let reserved = station_slot_reserved_outgoing(&universe, seg_a, 0, 0);
+        assert_eq!(reserved, 30, "reservation held through the flight window");
+        assert!(
+            item_count >= reserved,
+            "tick {}: belt drained reserved cargo (item_count {item_count} < reserved {reserved})",
+            universe.current_tick()
+        );
+        if universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap()
+            > 0
+        {
+            saw_belt_drain = true;
+        }
+    }
+    assert!(
+        saw_belt_drain,
+        "belt should have drained the 20 unreserved items"
+    );
+    assert_eq!(
+        station_slot_items(&universe, seg_a, 0, 0),
+        30,
+        "slot settled at the reserved 30 (belt blocked from the reservation)"
+    );
+
+    // Past dispatch + delivery: drone withdraws exactly 30, demander gets 30.
+    while universe.current_tick() < dispatch_tick + 5 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 0);
+    assert_eq!(station_slot_reserved_outgoing(&universe, seg_a, 0, 0), 0);
+    assert_eq!(
+        station_slot_items(&universe, seg_b, 0, 0),
+        30,
+        "demander received exactly the drone's 30"
+    );
+    assert_eq!(
+        universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap(),
+        20,
+        "belt drained exactly the 20 unreserved — conservation: 30 + 20 = 50, no duplication"
+    );
+}
+
+/// MF4: cancelling a flight before pickup releases the reservation and must
+/// RESUME a sleeping output belt. The supply slot is fully reserved
+/// (`available_to_supply = 0`), so the belt drains nothing and goes to
+/// sleep; the cancel raises available 0 → positive WITHOUT a raw item_count
+/// transition, so only the explicit `wake_supply_slot_output_belts` wake
+/// gets the freed cargo flowing. Without MF4 the belt stays asleep and the
+/// storage stays empty.
+#[test]
+fn cancel_before_pickup_resumes_blocked_output_belt() {
+    let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();
+    let (_pn_b, pnet_b) = add_second_power(&mut universe, world);
+    // Seed EXACTLY the flight quantity → fully reserved → belt fully blocked.
+    let seg_a =
+        build_supply_with_output_belt(&mut universe, &mut spatial, world, pnet_a, cfg, 20, 10_000);
+    let seg_b = build_demander(&mut universe, &mut spatial, world, pnet_b, cfg);
+
+    let dispatch_tick = universe.current_tick() + 60;
+    let flight = synthetic_push(seg_a, seg_b, dispatch_tick, 20, 100, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+
+    // Fully reserved (available 0) → belt drains nothing → sleeps.
+    for _ in 0..30 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 20);
+    assert_eq!(
+        universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap(),
+        0,
+        "fully-reserved slot: the belt drained nothing"
+    );
+
+    // Cancel before pickup → release → MF4 must wake the blocked belt.
+    let cancel_tick = universe.current_tick() + 1;
+    spatial.queue_cancel(CancelOp {
+        correlation: flight.request_id,
+        network_id: flight.network_id,
+        flight_id: flight.flight_id,
+        demander_segment: seg_b,
+        disposition: FlightDisposition::OwnerKilledOutbound,
+        apply_at_tick: cancel_tick,
+        flight: Some(CancelFlightRef {
+            src_segment: seg_a,
+            dst_segment: seg_b,
+            src_station: StationId::new(0),
+            transport_mode: TransportMode::Local,
+        }),
+    });
+
+    for _ in 0..40 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_slot_reserved_outgoing(&universe, seg_a, 0, 0),
+        0,
+        "cancel released the reservation"
+    );
+    assert_eq!(
+        universe
+            .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
+            .unwrap(),
+        20,
+        "released cargo flowed to storage — the output belt resumed (MF4 wake)"
+    );
+    assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 0);
 }

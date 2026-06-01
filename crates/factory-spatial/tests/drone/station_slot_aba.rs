@@ -39,11 +39,12 @@ use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_spatial::{NetworkOutputs, SpatialSim};
 use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightDisposition, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, TransportMode,
+    DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
 };
 
 use super::super::common::{
-    ITEM_A, setup_two_segment_pair, supplier_buffer_pair, synthetic_flight,
+    ITEM_A, setup_two_segment_pair, station_slot_add_items_via_queue, supplier_buffer_pair,
+    synthetic_flight,
 };
 
 /// Re-add a station at the same slot index (= StationId::new(0)) by
@@ -121,6 +122,31 @@ fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: Statio
         .unwrap_or(0)
 }
 
+/// #129: seed a supply slot so a synthetic flight can commit. A flight on
+/// an item-less supplier is now dropped at the outgoing reserve (the item
+/// analog of the energy reserve), so the ABA tests must give the supplier
+/// cargo or the flight never enqueues its substrate/spatial effects (the
+/// ABA scenario would then be vacuous).
+fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
+    station_slot_add_items_via_queue(
+        universe,
+        StationRef::new(seg, StationId::new(0)),
+        StationSlotId(0),
+        items,
+    );
+}
+
+/// Returns slot-0 `reserved_outgoing` for a station (#129 T7).
+fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
+    let seg_arc = universe.segment(seg_id).unwrap();
+    let seg = seg_arc.lock().unwrap();
+    seg.port_state()
+        .station_arrays()
+        .station_slots(station_id)
+        .and_then(|s| s.reserved_outgoing(0))
+        .unwrap_or(0)
+}
+
 /// Returns the NEW owner's drone reservoir state on the given segment.
 /// Used by TS1/TS2 (C1 follow-up to #119) to verify that ABA-skipped
 /// Dispatch/Return events leave NEW's reservoir untouched.
@@ -173,6 +199,10 @@ fn t1_energy_cancel_release_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
+    // #129: seed OLD supplier so flight_A commits (else dropped at the
+    // outgoing reserve, taking the energy reserve with it → vacuous).
+    seed_supply(&mut universe, supplier_seg, 100);
+
     let current = universe.current_tick();
     let dispatch_tick = current + 5;
     let flight_a = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
@@ -211,6 +241,10 @@ fn t1_energy_cancel_release_skipped_on_aba() {
         let mut seg = seg_arc.lock().unwrap();
         seg.power_buffers_mut().add_energy(new_cid, 5000);
     }
+    // #129: seed NEW supplier so flight_B commits its energy reservation
+    // (its outgoing reserve would otherwise fail on the empty NEW slot and
+    // roll back the 300 J — the reservation T1 needs as the observable).
+    seed_supply(&mut universe, supplier_seg, 50);
     let flight_b = synthetic_flight(
         supplier_seg,
         demander_seg,
@@ -285,6 +319,10 @@ fn t2_energy_apply_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
+    // #129: seed the supplier so the flight commits (else dropped at the
+    // outgoing reserve → the ABA scenario would be vacuous).
+    seed_supply(&mut universe, supplier_seg, 100);
+
     let current = universe.current_tick();
     let dispatch_tick = current + 2;
     let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
@@ -349,6 +387,10 @@ fn t3_item_deposit_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
+    // #129: seed the (un-replaced) supplier so the flight commits and its
+    // PortDeposit is enqueued (else dropped → vacuous ABA).
+    seed_supply(&mut universe, supplier_seg, 100);
+
     let current = universe.current_tick();
     let dispatch_tick = current + 2;
     // delivery_offset = 1 → dst_arrival_tick = dispatch_tick + 1 = T0+3.
@@ -395,6 +437,10 @@ fn t4_item_withdraw_skipped_on_aba() {
         setup_two_segment_pair(2000, 8);
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
+
+    // #129: seed OLD supplier so the flight commits and its PortWithdraw is
+    // enqueued (the OLD-stamped Withdraw is what must ABA-skip NEW below).
+    seed_supply(&mut universe, supplier_seg, 100);
 
     let current = universe.current_tick();
     let dispatch_tick = current + 2;
@@ -515,6 +561,10 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
+    // #129: seed OLD supplier so the flight commits and enqueues its
+    // Dispatch event (else dropped at the outgoing reserve → vacuous ABA).
+    seed_supply(&mut universe, supplier_seg, 100);
+
     let current = universe.current_tick();
     let dispatch_tick = current + 2;
     let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 1, 1);
@@ -588,6 +638,10 @@ fn ts2_spatial_return_skipped_on_aba() {
         setup_two_segment_pair(2000, 8);
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
+
+    // #129: seed OLD supplier so the flight commits and enqueues its
+    // Return event (else dropped at the outgoing reserve → vacuous ABA).
+    seed_supply(&mut universe, supplier_seg, 100);
 
     let current = universe.current_tick();
     // dispatch_tick=T0+2, return_tick=T0+8 (synthetic_flight sets
@@ -1094,5 +1148,124 @@ fn c1_pre_mutation_ingest_diverges_reserving_old() {
         supplier_buffer_pair(&universe, sup, new_cid),
         (ABA_ENERGY, ABA_ENERGY),
         "pre-C1: NEW energy never debited — OLD-stamped PortEnergyWithdraw ABA-skips NEW",
+    );
+}
+
+// =============================================================================
+// T7 — Item outgoing cancel-release ABA (#129)
+// =============================================================================
+
+/// T7: Cancel-release of an unfired `PortWithdraw` on a re-keyed SUPPLIER
+/// station MUST NOT clear the NEW occupant's `reserved_outgoing` row — the
+/// item-side analog of T1 (energy), exercising the `station_aba_ok` gate on
+/// the #129 `slot_clear_outgoing_reservation` arm of `SpatialSim::cancel`.
+///
+/// Sequence (mirrors T1):
+///   - enqueue flight_A (qty=30) → reserves 30 on OLD supplier slot 0.
+///   - remove + re-add the supplier at slot 0 (two paired commits) → OLD's
+///     slot reset (reserved_outgoing zeroed); NEW gets a bumped generation.
+///   - seed NEW with 50 items + a 20-item reservation (flight_B) so a
+///     wrong-row release is observable in ANY build (a pre-fix
+///     saturating-sub of 30 would drop NEW's 20 → 0).
+///   - queue_cancel(flight_A, OwnerKilledOutbound) before flight_A dispatch.
+///   - ASSERT: NEW supplier's reserved_outgoing == 20 (UNCHANGED) — the
+///     OLD-stamped PortWithdraw's release ABA-skips NEW's bumped generation.
+#[test]
+fn t7_item_outgoing_cancel_release_skipped_on_aba() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
+        setup_two_segment_pair(2000, 8);
+    let cfg = factory_types::SlotLimitConfigId(0);
+    let drone_net = DroneNetworkId(0);
+
+    // Seed OLD supplier with items, then reserve 30 against flight_A.
+    station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(supplier_seg, StationId::new(0)),
+        StationSlotId(0),
+        100,
+    );
+    let current = universe.current_tick();
+    let dispatch_tick = current + 5;
+    let flight_a = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 2, 400, 30, 1);
+    spatial.enqueue_flight_events(&universe, &flight_a);
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        30
+    );
+
+    // ABA: replace the supplier at slot 0 (NEW gets a bumped generation;
+    // OLD's slot_states[0] reset to default → reserved_outgoing = 0).
+    replace_station_at_slot(
+        &mut universe,
+        &mut spatial,
+        supplier_seg,
+        /*is_supplier=*/ true,
+        drone_net,
+        cfg,
+        5000,
+    );
+    let new_cid = station_consumer_id(&universe, supplier_seg, StationId::new(0));
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        0,
+        "NEW supplier starts with zero outgoing reservation",
+    );
+
+    // Seed NEW with items + energy, then reserve 20 against flight_B so the
+    // wrong-row release is observable in non-sanity builds.
+    station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef::new(supplier_seg, StationId::new(0)),
+        StationSlotId(0),
+        50,
+    );
+    {
+        let seg_arc = universe.segment(supplier_seg).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        seg.power_buffers_mut().add_energy(new_cid, 5000);
+    }
+    let flight_b = synthetic_flight(
+        supplier_seg,
+        demander_seg,
+        dispatch_tick + 100,
+        2,
+        300,
+        20,
+        2,
+    );
+    spatial.enqueue_flight_events(&universe, &flight_b);
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        20,
+        "NEW supplier has reserved_outgoing=20 after flight_B",
+    );
+
+    // Cancel flight_A BEFORE its dispatch_tick.
+    let cancel_apply_tick = current + 1;
+    spatial.queue_cancel(factory_core::drone::effect::CancelOp {
+        correlation: flight_a.request_id,
+        network_id: flight_a.network_id,
+        flight_id: flight_a.flight_id,
+        demander_segment: demander_seg,
+        disposition: FlightDisposition::OwnerKilledOutbound,
+        apply_at_tick: cancel_apply_tick,
+        flight: Some(factory_core::drone::effect::CancelFlightRef {
+            src_segment: supplier_seg,
+            dst_segment: demander_seg,
+            src_station: StationId::new(0),
+            transport_mode: TransportMode::Local,
+        }),
+    });
+    while universe.current_tick() < cancel_apply_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+
+    // The OLD-stamped PortWithdraw was swept, but its release ABA-skips
+    // NEW: reserved_outgoing stays 20 (a pre-fix wrong-row clear of 30 would
+    // saturating-sub NEW's 20 → 0, observable in any build mode).
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        20,
+        "NEW supplier reserved_outgoing untouched after ABA-skipped cancel-release",
     );
 }

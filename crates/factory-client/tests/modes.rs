@@ -5569,11 +5569,13 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     let drone_net = host.client_mut().add_drone_network();
     const DEPOSIT_QTY: u16 = 7;
 
-    // Supplier station (drones + supply slot — count is irrelevant
-    // since we inject the flight directly).
+    // Supplier station (drones + supply slot). #129: the supply slot must
+    // actually hold the cargo, or the injected flight's outgoing reserve
+    // fails at commit and the flight is dropped (the item analog of the
+    // energy reserve) — so seed it well above DEPOSIT_QTY.
     {
         let mut batch = SegmentMutationBatch::new();
-        batch.add_station(StationSpec {
+        let pending = batch.add_station(StationSpec {
             config: StationConfig::new(vec![StationSlotConfig::supply(1, 100, false)], cfg)
                 .with_energy_buffer_capacity(10_000),
             coordinates: GlobalPosition::at_origin(0, 0),
@@ -5582,6 +5584,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
             local_drones: DroneModeConfig::new(4),
             global_drones: DroneModeConfig::default(),
         });
+        batch.station_slot_add_items(pending, StationSlotId(0), 100);
         let _ = host
             .client_view()
             .commit_segment_batch(supplier_seg_id, batch);

@@ -177,6 +177,29 @@ fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, Stat
     }
 }
 
+/// Outcome of [`SpatialSim::reserve_flight_outgoing`] (#129). Distinguishes
+/// the EXPECTED belt-race shortfall from a malformed flight so the callers
+/// can keep the right loud/quiet posture:
+/// * `Reserved` — the outgoing cargo was reserved; the flight proceeds.
+/// * `Insufficient` — live `available_to_supply < quantity`. EXPECTED: the
+///   supplier cache is only refreshed every `CAPACITY_BROADCAST_INTERVAL`
+///   ticks, so a belt can drain the live slot between broadcasts and the
+///   scheduler commits against stale availability. Drop the flight quietly
+///   (roll back energy); the demander re-requests next broadcast.
+/// * `InvalidSlot` — `slot_available_to_supply` returned `None`, i.e. a
+///   dead/OOB supplier slot on a segment the peer HOLDS. The #127 pre-pass
+///   validates the station but NOT the slot index, so this is the
+///   slot-level tripwire: a malformed flight the scheduler should never
+///   commit. Drop + roll back energy AND `debug_assert!` at the caller —
+///   **after the segment lock is released** (a panic under the lock would
+///   poison the `Mutex`; the #122/MF2 no-poison contract).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum OutgoingReserveOutcome {
+    Reserved,
+    Insufficient,
+    InvalidSlot,
+}
+
 /// Per-disposition cancel-lane masks (Phase 7b — split substrate /
 /// spatial mirrors the post-#105 dual-queue model). The two halves
 /// are swept independently in `SpatialSim::cancel`:
@@ -741,6 +764,78 @@ impl SpatialSim {
         port_state.apply_port_energy_reserve(owner_node, flight.energy_cost, power_buffers)
     }
 
+    /// Releases the energy reservation taken by [`Self::reserve_flight_energy`]
+    /// on the owner (`flight.src`). #129: used to ROLL BACK the energy
+    /// reserve when the *subsequent* outgoing-cargo reserve fails (a stale
+    /// supplier cache committed a flight against availability a belt has
+    /// since drained), so a dropped flight never orphans its energy
+    /// reservation. `seg` must be `flight.src.segment`.
+    /// `release_energy_reservation` is `is_valid`-guarded and the reserve
+    /// succeeded immediately prior, so `reserved_energy >= energy_cost`.
+    fn release_flight_energy(seg: &mut Segment, flight: &FlightInfo) {
+        let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
+        let consumer_id = port_state
+            .station_arrays()
+            .power_consumer_id(flight.src.local);
+        power_buffers.release_energy_reservation(consumer_id, flight.energy_cost);
+    }
+
+    /// #129: resolves the cargo **supplier** `(station, slot)` for a flight
+    /// — the `Withdraw` target. PUSH supplies from `src`, PULL from `dst`
+    /// (matches [`core_effect_for`]'s `Withdraw` arm and
+    /// [`target_station_for`]`(Withdraw, _)`).
+    fn flight_supplier_station_slot(flight: &FlightInfo) -> (StationId, StationSlotId) {
+        match flight.direction {
+            FlightDirection::Push => (flight.src.local, flight.src_slot),
+            FlightDirection::Pull => (flight.dst.local, flight.dst_slot),
+        }
+    }
+
+    /// #129: attempts the outgoing-cargo reservation for `flight` on the
+    /// supplier slot, inside `seg` (which MUST be the supplier segment —
+    /// `target_station_for(Withdraw, flight).0`). Mirrors energy's checked
+    /// reserve ([`StationPowerBuffers::slot_reserve_energy`]): a stale
+    /// supplier cache can commit a flight against availability a belt has
+    /// since drained, so the live `available_to_supply` is re-checked here.
+    /// On success the supplier station is marked dirty (`reserved_outgoing`
+    /// is client-visible via `StationSlotInfo`, unlike `reserved_energy`).
+    ///
+    /// Returns an [`OutgoingReserveOutcome`] so callers can keep the right
+    /// posture: `Insufficient` (live `< quantity`) is the EXPECTED belt-race
+    /// drop; `InvalidSlot` (`slot_available_to_supply == None` — a dead/OOB
+    /// slot on a held segment, which the #127 pre-pass does not catch at the
+    /// slot level) is a malformed-flight tripwire the caller `debug_assert!`s
+    /// **after releasing the segment lock** (no-poison). Both failures must
+    /// roll back the energy reserve. Callers handle the
+    /// supplier-segment-ABSENT case separately (do NOT call this — leave the
+    /// pre-existing partial-apply behavior, #122/#127 narrow scope).
+    #[must_use = "a failed outgoing reserve must abort the flight commit and roll back energy"]
+    fn reserve_flight_outgoing(seg: &mut Segment, flight: &FlightInfo) -> OutgoingReserveOutcome {
+        let (supplier_station, supplier_slot) = Self::flight_supplier_station_slot(flight);
+        let available = seg
+            .port_state()
+            .station_arrays()
+            .slot_available_to_supply(supplier_station, supplier_slot);
+        match available {
+            None => OutgoingReserveOutcome::InvalidSlot,
+            Some(avail) if avail < flight.quantity => OutgoingReserveOutcome::Insufficient,
+            Some(_) => {
+                let ok = seg
+                    .port_state_mut()
+                    .station_arrays_mut()
+                    .slot_reserve_outgoing(supplier_station, supplier_slot, flight.quantity);
+                debug_assert!(
+                    ok,
+                    "slot_reserve_outgoing failed after a Some(available) read \
+                     (flight {:?}, supplier {:?} slot {:?})",
+                    flight.request_id, supplier_station, supplier_slot
+                );
+                seg.mark_stations_dirty_batch(&[supplier_station]);
+                OutgoingReserveOutcome::Reserved
+            }
+        }
+    }
+
     /// #127 + codex MF2 — validate-then-act gate shared by both flight
     /// ingress paths ([`Self::enqueue_flight_events`] and
     /// [`Self::enqueue_outputs`]). Returns the set of `request_id`s to
@@ -1015,6 +1110,57 @@ impl SpatialSim {
             ),
             FlightDirection::Pull => (flight.dst.segment, flight.src.segment, flight.return_tick),
         };
+
+        // #129: reserve the supplier's outgoing cargo, mirroring the energy
+        // reserve above. Three cases (codex round-3):
+        //  - supplier segment ABSENT: do NOT reserve, do NOT reject — the
+        //    substrate `Withdraw` enqueue below also skips an absent segment
+        //    (`if let Some(seg_arc)`); rejecting here would break the
+        //    pre-existing partial-apply the #122 stale_reservation_timeout /
+        //    #127 narrow-scope contract relies on (and a partially-subscribed
+        //    client legitimately lacks a segment the server holds).
+        //  - supplier segment PRESENT but slot dead/OOB, OR live
+        //    `available_to_supply < quantity` (stale supplier-cache
+        //    over-commit, since broadcasts are only every
+        //    `CAPACITY_BROADCAST_INTERVAL`): roll back the energy reserve
+        //    taken above and drop the flight wholesale — symmetric to the
+        //    energy skip-on-fail (no substrate/spatial enqueue, no
+        //    `active_flights` upsert, no orphaned reservation).
+        if let Some(supplier_arc) = core.segment_arc(supplier_seg) {
+            let outcome = {
+                let mut supplier = supplier_arc.lock().expect("segment lock poisoned");
+                Self::reserve_flight_outgoing(&mut supplier, flight)
+            };
+            if outcome != OutgoingReserveOutcome::Reserved {
+                // The supplier lock is released here (the block above ended),
+                // so the `debug_assert!` below cannot poison it (#122/MF2
+                // no-poison). `Insufficient` is EXPECTED — a belt drained the
+                // live slot between the periodic capacity broadcasts, so the
+                // scheduler committed against stale availability; drop the
+                // flight quietly (the demander re-requests next broadcast, its
+                // `reserved_incoming` self-corrects via the stale-reservation
+                // timeout, exactly as a dropped #118 energy flight). Energy
+                // never FALLS between broadcasts (charging only adds; a
+                // withdraw decrements buffer + reserved equally), so its own
+                // reserve keeps a tripwire while this item path does not.
+                // `InvalidSlot` is the slot-level tripwire (a dead/OOB slot on
+                // a held segment the #127 pre-pass does not catch). Either
+                // failure rolls back the energy reserve taken above so the
+                // dropped flight leaves no orphan (no substrate/spatial
+                // enqueue, no `active_flights` upsert).
+                debug_assert!(
+                    outcome != OutgoingReserveOutcome::InvalidSlot,
+                    "supplier slot dead/OOB on a held segment at outgoing reserve \
+                     (the #127 pre-pass validates the station, not the slot) — flight {:?}",
+                    flight.request_id
+                );
+                if let Some(owner_arc) = core.segment_arc(flight.src.segment) {
+                    let mut owner = owner_arc.lock().expect("segment lock poisoned");
+                    Self::release_flight_energy(&mut owner, flight);
+                }
+                return;
+            }
+        }
 
         // Phase 7b (#105): substrate queue now carries only `{EnergyWithdraw,
         // Withdraw, Deposit}` (renamed from `{Dispatch, Pickup, Delivery}`
@@ -1518,25 +1664,101 @@ impl SpatialSim {
                 // fresh `PowerConsumerId` via the power-buffers freelist
                 // whose generation has no meaningful relationship to
                 // OLD's.
-                let (port_state, power_buffers, _, _) = seg.port_power_parts_mut();
-                let swept = port_state.sweep_effects(op.correlation, masks.substrate);
-                for ee in swept {
-                    if let CoreEffect::PortEnergyWithdraw {
-                        node,
-                        station_generation,
-                        qty,
-                    } = ee.effect
-                    {
-                        let st = node.port.station;
-                        if !port_state
-                            .station_arrays()
-                            .station_aba_ok(st, station_generation)
-                        {
-                            continue;
+                // #129: suppliers whose outgoing reservation we released
+                // (for the MF3 cache dirty-mark), and the subset whose
+                // `available_to_supply` went 0 → positive (for the MF4
+                // output-belt wake — see below).
+                let mut released_suppliers: Vec<StationId> = Vec::new();
+                let mut belt_wake_slots: Vec<(StationId, StationSlotId)> = Vec::new();
+                let current_tick = {
+                    let (port_state, power_buffers, _, ctick) = seg.port_power_parts_mut();
+                    let swept = port_state.sweep_effects(op.correlation, masks.substrate);
+                    for ee in swept {
+                        match ee.effect {
+                            CoreEffect::PortEnergyWithdraw {
+                                node,
+                                station_generation,
+                                qty,
+                            } => {
+                                let st = node.port.station;
+                                if !port_state
+                                    .station_arrays()
+                                    .station_aba_ok(st, station_generation)
+                                {
+                                    continue;
+                                }
+                                let consumer_id = port_state.station_arrays().power_consumer_id(st);
+                                power_buffers.release_energy_reservation(consumer_id, qty);
+                            }
+                            // #129: a swept (unfired) `PortWithdraw` means the
+                            // drone never picked up the cargo (cancelled before
+                            // `dispatch_tick`), so the items stay in the slot and
+                            // the outgoing reservation must be released — pure
+                            // release, no item removal. Queue-presence is the
+                            // discriminator (same as energy): a FIRED Withdraw
+                            // already cleared `reserved_outgoing` via
+                            // `remove_items_with_reservation` and is not in the
+                            // queue, so it is never swept ⇒ no double-release.
+                            // `Withdraw` is in both the `OwnerKilledOutbound` and
+                            // `Converted` substrate masks; both correctly release
+                            // (a Converted flight returns cargo to source, so the
+                            // supplier keeps its items). #119 ABA gate: a reused
+                            // slot is skipped so NEW's `reserved_outgoing` is
+                            // untouched.
+                            CoreEffect::PortWithdraw {
+                                port: cp,
+                                station_generation,
+                                qty,
+                                ..
+                            } => {
+                                let st = cp.port.station;
+                                if !port_state
+                                    .station_arrays()
+                                    .station_aba_ok(st, station_generation)
+                                {
+                                    continue;
+                                }
+                                let slot = cp.port.slot;
+                                let avail_before = port_state
+                                    .station_arrays()
+                                    .station_slots(st)
+                                    .and_then(|s| s.available_to_supply(slot.idx()))
+                                    .unwrap_or(0);
+                                port_state
+                                    .station_arrays_mut()
+                                    .slot_clear_outgoing_reservation(st, slot, qty);
+                                let avail_after = port_state
+                                    .station_arrays()
+                                    .station_slots(st)
+                                    .and_then(|s| s.available_to_supply(slot.idx()))
+                                    .unwrap_or(0);
+                                released_suppliers.push(st);
+                                // MF4: only when the release unblocks the
+                                // output belt (0 → positive) — avoids spurious
+                                // belt wakes / wake_traj churn.
+                                if avail_before == 0 && avail_after > 0 {
+                                    belt_wake_slots.push((st, slot));
+                                }
+                            }
+                            _ => {}
                         }
-                        let consumer_id = port_state.station_arrays().power_consumer_id(st);
-                        power_buffers.release_energy_reservation(consumer_id, qty);
                     }
+                    ctick
+                };
+                // MF3: `reserved_outgoing` is client-visible via
+                // `StationSlotInfo` (unlike `reserved_energy`), so the
+                // release must dirty the supplier station's cache. Symmetric
+                // to the demander-side `slot_clear_incoming_reservation` +
+                // `mark_stations_dirty_batch` above.
+                if !released_suppliers.is_empty() {
+                    seg.mark_stations_dirty_batch(&released_suppliers);
+                }
+                // MF4: a release raises `available_to_supply` without a raw
+                // `item_count` transition, so the normal `became_non_empty`
+                // downstream wake never fires — a sleeping output belt would
+                // miss the freed cargo. Wake it directly.
+                for (st, slot) in belt_wake_slots {
+                    seg.wake_supply_slot_output_belts(st, slot, current_tick);
                 }
             }
             if let Some(spatial_mut) = self.segment_spatial.get(seg_id) {
@@ -2204,6 +2426,103 @@ impl SpatialSim {
                 // passes below skip these by `request_id`.
                 for flight in flights {
                     rejected_flights.insert(flight.request_id);
+                }
+            }
+        }
+
+        // #129 (Pass 1.5) — reserve outgoing cargo, bucketed by SUPPLIER
+        // segment (= `target_station_for(Withdraw).0`: `src` for PUSH,
+        // `dst` for PULL — distinct from the owner/`src` segment Pass 1
+        // buckets for energy). Mirrors energy's checked reserve: the
+        // supplier cache is only refreshed every `CAPACITY_BROADCAST_INTERVAL`
+        // ticks, so a belt can drain the live slot between broadcasts and
+        // the scheduler then commits against stale availability — the live
+        // `available_to_supply` is re-checked here. Skips flights already
+        // rejected (dead station / vanished owner / energy-fail in Pass 1).
+        // A flight whose item reserve fails is added to `rejected_flights`
+        // AND `item_reserve_failed` so Pass 1.6 rolls back its energy.
+        // Supplier-segment-ABSENT flights are not bucketed for reserve here
+        // (segment_arc None) ⇒ no reserve, no reject — the pre-existing
+        // partial-apply (#122/#127 narrow scope); the substrate `Withdraw`
+        // enqueue below skips the absent segment too.
+        let mut outgoing_reservations_per_segment: BTreeMap<SegmentId, Vec<&FlightInfo>> =
+            BTreeMap::new();
+        for flight in &outputs.flights {
+            if rejected_flights.contains(&flight.request_id) {
+                continue;
+            }
+            let (supplier_seg, _) = target_station_for(EffectKind::Withdraw, flight);
+            outgoing_reservations_per_segment
+                .entry(supplier_seg)
+                .or_default()
+                .push(flight);
+        }
+        let mut item_reserve_failed: Vec<&FlightInfo> = Vec::new();
+        // #129: malformed flights (dead/OOB supplier slot on a held segment)
+        // collected so their `debug_assert!` tripwire fires AFTER every
+        // segment lock is released (no-poison, #122/MF2) — mirrors
+        // `reject_invalid_flight_targets`'s deferred-assert pattern.
+        let mut invalid_slot_flights: Vec<&FlightInfo> = Vec::new();
+        for (seg_id, flights) in &outgoing_reservations_per_segment {
+            if let Some(seg_arc) = core.segment_arc(*seg_id) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                for &flight in flights {
+                    match Self::reserve_flight_outgoing(&mut seg, flight) {
+                        OutgoingReserveOutcome::Reserved => {}
+                        // EXPECTED belt race (see the note in
+                        // `enqueue_flight_events`): a belt drained the live
+                        // supply slot between the periodic capacity broadcasts,
+                        // so the scheduler committed against stale availability.
+                        // Drop it (Pass 1.6 rolls back its energy); the demander
+                        // re-requests next broadcast.
+                        OutgoingReserveOutcome::Insufficient => {
+                            rejected_flights.insert(flight.request_id);
+                            item_reserve_failed.push(flight);
+                        }
+                        // Malformed flight (dead/OOB slot on a held segment the
+                        // #127 pre-pass does not catch at the slot level): same
+                        // drop + energy rollback, plus a deferred tripwire.
+                        OutgoingReserveOutcome::InvalidSlot => {
+                            rejected_flights.insert(flight.request_id);
+                            item_reserve_failed.push(flight);
+                            invalid_slot_flights.push(flight);
+                        }
+                    }
+                }
+            }
+            // else: supplier segment absent — pre-existing partial-apply.
+        }
+        // #129: dev-loud tripwire for any malformed (dead/OOB-slot) flight,
+        // fired with NO segment lock held (no-poison, #122/MF2).
+        for flight in &invalid_slot_flights {
+            debug_assert!(
+                false,
+                "supplier slot dead/OOB on a held segment at outgoing reserve \
+                 (the #127 pre-pass validates the station, not the slot) — flight {:?}",
+                flight.request_id
+            );
+        }
+        // #129 (Pass 1.6) — roll back energy for flights whose outgoing
+        // reserve failed (rare stale-cache over-commit), so a dropped flight
+        // leaves no orphaned energy reservation taken in Pass 1. Bucketed by
+        // owner/`src` segment; empty on the happy path. The re-lock is safe:
+        // `enqueue_outputs` runs sequentially in `SpatialSim::pre_core` with
+        // no concurrent mutator.
+        if !item_reserve_failed.is_empty() {
+            let mut energy_rollback_per_segment: BTreeMap<SegmentId, Vec<&FlightInfo>> =
+                BTreeMap::new();
+            for &flight in &item_reserve_failed {
+                energy_rollback_per_segment
+                    .entry(flight.src.segment)
+                    .or_default()
+                    .push(flight);
+            }
+            for (seg_id, flights) in &energy_rollback_per_segment {
+                if let Some(seg_arc) = core.segment_arc(*seg_id) {
+                    let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                    for &flight in flights {
+                        Self::release_flight_energy(&mut seg, flight);
+                    }
                 }
             }
         }

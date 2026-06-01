@@ -339,6 +339,29 @@ impl StationSlots {
         }
     }
 
+    /// Releases an outgoing reservation WITHOUT removing items — the
+    /// cancel-lane counterpart to [`Self::remove_items_with_reservation`]
+    /// (#129). When a drone flight is cancelled before its `Withdraw`
+    /// fires, the reserved cargo stays in the slot and only the
+    /// reservation is freed. Outgoing analog of
+    /// [`Self::clear_incoming_reservation`]; `saturating_sub` matches the
+    /// item-side posture (and energy's `release_energy_reservation`).
+    /// Returns `true` on success, `false` if `slot_idx` is out of bounds.
+    #[inline]
+    pub fn clear_outgoing_reservation(&mut self, slot_idx: usize, quantity: u16) -> bool {
+        if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
+            debug_assert!(
+                *slot >= quantity,
+                "clear_outgoing_reservation: reserved_outgoing ({}) < qty ({quantity})",
+                *slot
+            );
+            *slot = slot.saturating_sub(quantity);
+            true
+        } else {
+            false
+        }
+    }
+
     /// Sets item count directly (for reconfiguration/reset).
     #[inline]
     pub fn set_item_count(&mut self, slot_idx: usize, value: u16) {
@@ -674,6 +697,23 @@ pub trait StationSlotOps {
     ) -> bool {
         match self.station_slots_mut(station_id) {
             Some(slots) => slots.clear_incoming_reservation(slot_id.idx(), quantity),
+            None => false,
+        }
+    }
+
+    /// Releases an outgoing reservation without removing items (#129
+    /// cancel-lane release of an unfired pickup). Returns `true` on
+    /// success, `false` if the station or slot is gone. Outgoing analog of
+    /// [`slot_clear_incoming_reservation`](Self::slot_clear_incoming_reservation).
+    #[inline]
+    fn slot_clear_outgoing_reservation(
+        &mut self,
+        station_id: Self::StationId,
+        slot_id: StationSlotId,
+        quantity: u16,
+    ) -> bool {
+        match self.station_slots_mut(station_id) {
+            Some(slots) => slots.clear_outgoing_reservation(slot_id.idx(), quantity),
             None => false,
         }
     }
@@ -1192,6 +1232,47 @@ impl SegmentStationArrays {
         }
     }
 
+    /// Removes up to `quantity` **unreserved** items for an external
+    /// (non-drone) mutation (#129). Clamps the removal against
+    /// `available_to_supply` (= `item_count - reserved_outgoing`) so cargo
+    /// a drone has already committed to is never drained, and removes raw
+    /// items WITHOUT clearing the outgoing reservation. Contrast
+    /// [`Self::remove_items`], the drone-pickup path that fulfils AND
+    /// clears the reservation. Sets the `became_non_full` transition flag
+    /// if the slot dropped below capacity (so input belts wake on the
+    /// opened space). Returns the actual amount removed.
+    ///
+    /// For demand slots (`reserved_outgoing == 0`) this is byte-identical
+    /// to clamping against the raw count.
+    pub fn remove_unreserved_items(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+        quantity: u16,
+    ) -> u16 {
+        let si = station_id.idx();
+        let sl = slot_id.idx();
+        let capacity = self
+            .configs
+            .get(si)
+            .and_then(|c| c.slots.get(sl))
+            .map_or(0, |s| s.capacity);
+        if let Some(slots) = self.slot_states.get_mut(si)
+            && sl < slots.slot_count()
+        {
+            let removed = quantity.min(slots.available_to_supply_unchecked(sl));
+            let was_full = slots.item_count_unchecked(sl) >= capacity;
+            // Plain removal: leaves `reserved_outgoing` intact.
+            slots.remove_items(sl, removed);
+            if was_full && slots.item_count_unchecked(sl) < capacity {
+                slots.set_became_non_full(sl);
+            }
+            removed
+        } else {
+            0
+        }
+    }
+
     // Phase 7a-ii (closed-core boundary): `awake_stations()` deleted
     // (zero production callers; only `spatial::segment_spatial_state::
     // generate_demand_requests` iterated stations, and it iterates via
@@ -1425,7 +1506,14 @@ impl SegmentStationArrays {
     ) {
         let buffer_count = slots.output_buffer_ids(sl).len();
         for i in 0..buffer_count {
-            let current_count = slots.item_count_unchecked(sl);
+            // #129: push only UNRESERVED items. `available_to_supply =
+            // item_count - reserved_outgoing` — a belt must not drain cargo
+            // a drone flight has committed to (the over-delivery this
+            // closes). `reserved_outgoing == 0` (the common / no-flight
+            // case) ⇒ this is byte-identical to the raw `item_count`. The
+            // `was_full` / `became_non_full` checks below intentionally
+            // stay on the RAW count (physical incoming-capacity wake).
+            let current_count = slots.available_to_supply_unchecked(sl);
             if current_count == 0 {
                 break;
             }

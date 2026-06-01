@@ -677,13 +677,18 @@ impl<'a> WorldMutator<'a> {
                 let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let count = self
+                // #129: thread `reserved_outgoing` so the prior replay
+                // clamps Remove priors against available (mirrors the sim).
+                let (count, reserved_outgoing) = self
                     .cache_view
                     .observed_station(segment, station_id)
                     .and_then(|entry| entry.slots().get(slot.0 as usize))
-                    .map(|info| info.item_count)?;
+                    .map(|info| (info.item_count, info.reserved_outgoing))?;
                 let predicted = OpPrediction::StationSlotAddItems(predict_station_slot_add_items(
-                    count, &priors, *quantity,
+                    count,
+                    reserved_outgoing,
+                    &priors,
+                    *quantity,
                 ));
                 Some(mk_op(
                     predicted,
@@ -703,13 +708,15 @@ impl<'a> WorldMutator<'a> {
                 let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                let count = self
+                // #129: thread `reserved_outgoing` so the predicted removal
+                // clamps against available (mirrors the sim's new clamp).
+                let (count, reserved_outgoing) = self
                     .cache_view
                     .observed_station(segment, station_id)
                     .and_then(|entry| entry.slots().get(slot.0 as usize))
-                    .map(|info| info.item_count)?;
+                    .map(|info| (info.item_count, info.reserved_outgoing))?;
                 let predicted = OpPrediction::StationSlotRemoveItems(
-                    predict_station_slot_remove_items(count, &priors, *quantity),
+                    predict_station_slot_remove_items(count, reserved_outgoing, &priors, *quantity),
                 );
                 Some(mk_op(
                     predicted,

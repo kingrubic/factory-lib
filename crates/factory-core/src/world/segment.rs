@@ -1938,6 +1938,51 @@ impl Segment {
         }
     }
 
+    /// Wakes the **output** belts of a supply station slot (#129
+    /// cancel-lane seam, called cross-crate by `SpatialSim::cancel`).
+    ///
+    /// When a drone flight is cancelled before its `Withdraw` fires,
+    /// releasing the slot's `reserved_outgoing` raises
+    /// `available_to_supply` from `0` → positive WITHOUT any raw
+    /// `item_count` transition. The normal `became_non_empty`
+    /// downstream-belt wake in `Self::wake_station_slot_neighbors`
+    /// (driven by raw empty→non-empty) therefore does NOT fire, so a
+    /// sleeping output belt would never learn the freed cargo is
+    /// pushable — a silent stall. The cancel path calls this after a
+    /// successful `slot_clear_outgoing_reservation` **only** when the
+    /// release took `available_to_supply` `0` → positive, so it never
+    /// spuriously wakes belts that were not blocked.
+    ///
+    /// Body mirrors the `wake_downstream` branch of
+    /// `Self::wake_station_slot_neighbors` verbatim (full belts are
+    /// skipped — they can't pull anything anyway). A slot with no output
+    /// belt is a no-op (no transition flag is set, so codex's
+    /// spurious-flag concern does not apply). Disjoint field borrows:
+    /// `station_slot_output_belts` / `belts` (read) vs `belt_sleep_arrays`
+    /// / `cache_tracking` / `batch_metrics` (write).
+    pub fn wake_supply_slot_output_belts(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+        current_tick: Ticks,
+    ) {
+        let key = (station_id, slot_id);
+        let next_tick = current_tick + 1;
+        if let Some(belts) = self.station_slot_output_belts.get(&key) {
+            let belt_sleep_arrays = &mut self.belt_sleep_arrays;
+            let cache_tracking = &mut self.cache_tracking;
+            for &belt_id in belts {
+                if let Some(belt) = self.belts.get(belt_id.idx())
+                    && belt.is_full()
+                {
+                    continue;
+                }
+                belt_sleep_arrays.wake(belt_id, next_tick, Some(cache_tracking));
+                self.batch_metrics.belts_event_wakes += 1;
+            }
+        }
+    }
+
     /// Requests a station wake for the current tick + marks the cache
     /// dirty. Phase 7c (#106): the wake is recorded as a
     /// [`PortObservable`] push onto the post-7c

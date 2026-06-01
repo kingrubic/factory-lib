@@ -6502,14 +6502,23 @@ fn apply_station_slot_remove_items(
 ) {
     let sl = slot.0 as usize;
     let arrays = segment.port_state.station_arrays_mut();
-    let Some(slots) = arrays.station_slots(station_id) else {
+    // Skip (no `OpResult`) if the station or slot is gone — byte-identical
+    // to the prior `station_slots` / `item_count` early returns.
+    if arrays
+        .station_slots(station_id)
+        .and_then(|s| s.item_count(sl))
+        .is_none()
+    {
         return;
-    };
-    let Some(count) = slots.item_count(sl) else {
-        return;
-    };
-    let removed = quantity.min(count);
-    arrays.remove_items(station_id, slot, removed);
+    }
+    // #129: external removal must respect outgoing drone reservations.
+    // `remove_unreserved_items` clamps against `available_to_supply`
+    // (= item_count - reserved_outgoing) and removes WITHOUT clearing the
+    // reservation, so a legal `StationSlotRemoveItems` can't drain cargo a
+    // drone has already committed to (which would recreate the
+    // over-delivery #129 closes). Drone pickup still uses `remove_items`
+    // (fulfil + clear) in `apply_core_effect`'s `PortWithdraw` arm.
+    let removed = arrays.remove_unreserved_items(station_id, slot, quantity);
     segment.mark_station_dirty(station_id);
     // Phase 7c (#106): see `apply_station_slot_add_items` above.
     let observable = {
