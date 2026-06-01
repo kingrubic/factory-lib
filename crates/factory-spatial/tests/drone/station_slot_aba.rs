@@ -34,146 +34,17 @@
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
-use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, SlotLimitConfig, Storage};
-use factory_core::production::FactoryArrays;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
-use factory_core::world::segment::Segment;
 use factory_spatial::{NetworkOutputs, SpatialSim};
-use factory_spatial_types::{
-    DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition, WorldCoords,
-};
+use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightDisposition, GlobalPosition};
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
-    StationRef, StationSlotId, TransportMode,
+    DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationSlotId, TransportMode,
 };
 
-const ITEM_A: ItemType = 1;
-
-/// Setup mirrors `tests/power/energy_reservation.rs::setup_supplier_demander`
-/// but with explicit `supply_capacity` / `demand_capacity` so tests can
-/// pre-load items or assert untouched-ness. Returns the supplier + demander
-/// segment ids and the supplier station's `PowerConsumerId` (so tests
-/// can read raw buffer state).
-fn setup_two_segment_pair(
-    supplier_energy: u32,
-    supplier_drones: u16,
-) -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
-    let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
-    let world = universe.add_world(WorldCoords::default());
-    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
-
-    let drone_net = spatial.add_drone_network();
-
-    let supplier_seg_id = SegmentId::new(0, 0);
-    let supplier_seg = Segment::with_id(
-        supplier_seg_id,
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![Storage::new(100, cfg)],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-    spatial
-        .add_segment(&mut universe, world, supplier_seg)
-        .unwrap();
-
-    let demander_seg_id = SegmentId::new(1, 0);
-    let demander_seg = Segment::with_id(
-        demander_seg_id,
-        vec![],
-        FactoryArrays::new(),
-        RouterArrays::new(),
-        vec![Storage::new(100, cfg)],
-        ConnectionBufferArrays::new(),
-        vec![],
-    );
-    spatial
-        .add_segment(&mut universe, world, demander_seg)
-        .unwrap();
-
-    let mut supply_batch = SegmentMutationBatch::new();
-    supply_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg)
-            .with_energy_buffer_capacity(supplier_energy),
-        coordinates: GlobalPosition::at_origin(0, 0),
-        network_id: drone_net,
-        power_network_id: None,
-        local_drones: DroneModeConfig::new(supplier_drones),
-        global_drones: DroneModeConfig::default(),
-    });
-    spatial
-        .commit_segment_batch_paired(&mut universe, supplier_seg_id, supply_batch)
-        .unwrap()
-        .unwrap();
-
-    let mut demand_batch = SegmentMutationBatch::new();
-    demand_batch.add_station(StationSpec {
-        config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_A, 100)], cfg),
-        coordinates: GlobalPosition::at_origin(100, 0),
-        network_id: drone_net,
-        power_network_id: None,
-        local_drones: DroneModeConfig::new(0),
-        global_drones: DroneModeConfig::default(),
-    });
-    spatial
-        .commit_segment_batch_paired(&mut universe, demander_seg_id, demand_batch)
-        .unwrap()
-        .unwrap();
-
-    // Bump the supplier's energy directly to bypass charging.
-    let consumer_id = {
-        let seg_arc = universe.segment(supplier_seg_id).unwrap();
-        let mut seg = seg_arc.lock().unwrap();
-        let supplier_station = StationId::new(0);
-        let cid = seg
-            .port_state()
-            .station_arrays()
-            .power_consumer_id(supplier_station);
-        seg.power_buffers_mut().add_energy(cid, supplier_energy);
-        cid
-    };
-
-    (
-        universe,
-        spatial,
-        supplier_seg_id,
-        demander_seg_id,
-        consumer_id,
-    )
-}
-
-fn synthetic_flight(
-    supplier_seg: SegmentId,
-    demander_seg: SegmentId,
-    dispatch_tick: u32,
-    delivery_offset: u32,
-    energy_cost: u32,
-    quantity: u16,
-    request_idx: u16,
-) -> FlightInfo {
-    FlightInfo {
-        flight_id: FlightId(request_idx as u32),
-        request_id: RequestId::from_segment(supplier_seg, request_idx as u32),
-        network_id: DroneNetworkId(0),
-        src: StationRef::new(supplier_seg, StationId::new(0)),
-        dst: StationRef::new(demander_seg, StationId::new(0)),
-        direction: FlightDirection::Push,
-        transport_mode: TransportMode::Local,
-        item_type: ITEM_A,
-        quantity,
-        src_slot: StationSlotId(0),
-        dst_slot: StationSlotId(0),
-        src_pos: GlobalPosition::at_origin(0, 0),
-        dst_pos: GlobalPosition::at_origin(100, 0),
-        energy_cost,
-        dispatch_tick,
-        dst_arrival_tick: dispatch_tick + delivery_offset,
-        return_tick: dispatch_tick + delivery_offset + 2,
-    }
-}
+use super::super::common::{
+    ITEM_A, setup_two_segment_pair, supplier_buffer_pair, synthetic_flight,
+};
 
 /// Re-add a station at the same slot index (= StationId::new(0)) by
 /// removing then adding in **two separate paired commits**. The
@@ -226,17 +97,6 @@ fn replace_station_at_slot(
         .commit_segment_batch_paired(universe, seg_id, batch)
         .unwrap()
         .unwrap();
-}
-
-fn supplier_buffer_pair(
-    universe: &Universe,
-    supplier_seg: SegmentId,
-    cid: PowerConsumerId,
-) -> (u32, u32) {
-    let seg_arc = universe.segment(supplier_seg).unwrap();
-    let seg = seg_arc.lock().unwrap();
-    let buffers = seg.power_buffers();
-    (buffers.buffer_level(cid), buffers.available_energy(cid))
 }
 
 fn station_consumer_id(
