@@ -543,12 +543,28 @@ define_simple_id!(SlotLimitConfigId, u32);
 // Station generation (ABA-defense sidecar value)
 // =============================================================================
 
-/// A station row's ABA-defense generation counter (the `SegmentStationArrays`
-/// `generations` sidecar value, bumped on slot REUSE). A `#[repr(transparent)]`
-/// newtype over `u16` so its rkyv-archived form is byte-identical to the bare
-/// `u16` it replaces on `CoreEffect` / `SchedulerEventKind` carriers — no
-/// SAVE/PROTOCOL/SPATIAL_PROTOCOL bump. Prevents mixing with other `u16`
-/// generation sidecars (`StationPowerBuffers.generations`, etc.) — #123.
+/// A station row's ABA-defense generation counter, as carried on
+/// `CoreEffect` / `SchedulerEventKind` — the stamp captured from the
+/// `SegmentStationArrays` `generations` sidecar (which bumps on slot REUSE)
+/// at the moment an effect is built.
+///
+/// This is a **carrier / stamp** newtype, not a storage type. The sidecar
+/// columns themselves stay `Vec<u16>` (fixed by the shared `TombstonedArrays`
+/// trait), and call sites wrap the `u16` the `generation()` accessor returns
+/// when stamping an effect. It exists to keep that stamp from being confused
+/// with a bare `u16` on the carriers / wire — #123. Sibling sidecars such as
+/// `StationPowerBuffers.generations` feed a *different* validation path
+/// (`PowerConsumerId` staleness) and are never wrapped in or compared against
+/// a `StationGeneration`, so there is no storage-level "mixing" for the
+/// newtype to defend (see #130).
+///
+/// Byte-identical on the wire to the bare `u16` it replaced — no
+/// SAVE/PROTOCOL/SPATIAL_PROTOCOL bump. The mechanism is rkyv's derive, which
+/// emits a single-field `#[repr(C)]` archived wrapper over `ArchivedU16`, so
+/// the archived layout matches a plain `u16`. The source-side
+/// `#[repr(transparent)]` documents the in-memory intent but is *not* what
+/// makes the archive byte-identical (the source repr is not propagated to the
+/// archived type).
 ///
 /// Not an ID (no `NONE` sentinel — it's a wrapping counter), so it is defined
 /// directly rather than via `define_simple_id!`, but it copies the IDs' exact
