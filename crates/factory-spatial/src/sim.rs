@@ -159,6 +159,19 @@ fn core_effect_for(
     }
 }
 
+/// The cargo SUPPLIER endpoint `(segment, station, slot)` for a flight — the
+/// `Withdraw` target. PUSH supplies from `src`, PULL from `dst` (#129). Single
+/// source of truth for "which endpoint supplies": `reserve_flight_outgoing`
+/// takes the `(station, slot)` and `target_station_for(Withdraw, _)` delegates
+/// here for the `(segment, station)`, so the Push/Pull selection lives in one
+/// place.
+fn flight_supplier(flight: &FlightInfo) -> (SegmentId, StationId, StationSlotId) {
+    match flight.direction {
+        FlightDirection::Push => (flight.src.segment, flight.src.local, flight.src_slot),
+        FlightDirection::Pull => (flight.dst.segment, flight.dst.local, flight.dst_slot),
+    }
+}
+
 /// Helper for [`core_effect_for`] callers: returns the target station's
 /// `(segment, station_id)` for a given `(kind, flight)`. Pure routing —
 /// no segment access — so callers can decide which segment lock to
@@ -166,10 +179,10 @@ fn core_effect_for(
 fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, StationId) {
     match kind {
         EffectKind::EnergyWithdraw => (flight.src.segment, flight.src.local),
-        EffectKind::Withdraw => match flight.direction {
-            FlightDirection::Push => (flight.src.segment, flight.src.local),
-            FlightDirection::Pull => (flight.dst.segment, flight.dst.local),
-        },
+        EffectKind::Withdraw => {
+            let (seg, station, _slot) = flight_supplier(flight);
+            (seg, station)
+        }
         EffectKind::Deposit => match flight.direction {
             FlightDirection::Push => (flight.dst.segment, flight.dst.local),
             FlightDirection::Pull => (flight.src.segment, flight.src.local),
@@ -780,17 +793,6 @@ impl SpatialSim {
         power_buffers.release_energy_reservation(consumer_id, flight.energy_cost);
     }
 
-    /// #129: resolves the cargo **supplier** `(station, slot)` for a flight
-    /// — the `Withdraw` target. PUSH supplies from `src`, PULL from `dst`
-    /// (matches [`core_effect_for`]'s `Withdraw` arm and
-    /// [`target_station_for`]`(Withdraw, _)`).
-    fn flight_supplier_station_slot(flight: &FlightInfo) -> (StationId, StationSlotId) {
-        match flight.direction {
-            FlightDirection::Push => (flight.src.local, flight.src_slot),
-            FlightDirection::Pull => (flight.dst.local, flight.dst_slot),
-        }
-    }
-
     /// #129: attempts the outgoing-cargo reservation for `flight` on the
     /// supplier slot, inside `seg` (which MUST be the supplier segment —
     /// `target_station_for(Withdraw, flight).0`). Mirrors energy's checked
@@ -811,7 +813,7 @@ impl SpatialSim {
     /// pre-existing partial-apply behavior, #122/#127 narrow scope).
     #[must_use = "a failed outgoing reserve must abort the flight commit and roll back energy"]
     fn reserve_flight_outgoing(seg: &mut Segment, flight: &FlightInfo) -> OutgoingReserveOutcome {
-        let (supplier_station, supplier_slot) = Self::flight_supplier_station_slot(flight);
+        let (_supplier_seg, supplier_station, supplier_slot) = flight_supplier(flight);
         let available = seg
             .port_state()
             .station_arrays()
@@ -1636,6 +1638,10 @@ impl SpatialSim {
         // ABA gate. Codex DESIGN-GO amendment 1.
         let mut original_return: Option<SchedulerApplyEvent> = None;
         for seg_id in &sweep_segments {
+            // post-#129 review (no-poison, #122/MF2): a release-side underflow
+            // is collected here and asserted AFTER the segment lock drops —
+            // a `debug_assert!` panic under the lock would poison the `Mutex`.
+            let mut outgoing_release_underflow = false;
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 // #118: sweep_effects now returns the swept entries so
@@ -1724,9 +1730,12 @@ impl SpatialSim {
                                     .station_slots(st)
                                     .and_then(|s| s.available_to_supply(slot.idx()))
                                     .unwrap_or(0);
-                                port_state
+                                if port_state
                                     .station_arrays_mut()
-                                    .slot_clear_outgoing_reservation(st, slot, qty);
+                                    .slot_clear_outgoing_reservation(st, slot, qty)
+                                {
+                                    outgoing_release_underflow = true;
+                                }
                                 let avail_after = port_state
                                     .station_arrays()
                                     .station_slots(st)
@@ -1761,6 +1770,21 @@ impl SpatialSim {
                     seg.wake_supply_slot_output_belts(st, slot, current_tick);
                 }
             }
+            // post-#129 review (no-poison, #122/MF2): the segment lock has now
+            // dropped. A release-side underflow — clearing more
+            // `reserved_outgoing` than was reserved — is a release-accounting
+            // bug that would under-reserve the slot and risk re-opening the
+            // #129 over-delivery. It was `saturating_sub`-clamped above (no
+            // corruption); assert it here so the tripwire never poisons the
+            // `Mutex` (the energy/incoming sibling releases keep the same
+            // pre-existing in-method assert — tightening those is a separate
+            // sweep).
+            debug_assert!(
+                !outgoing_release_underflow,
+                "cancel released more reserved_outgoing than reserved on \
+                 segment {seg_id:?} (correlation {:?})",
+                op.correlation
+            );
             if let Some(spatial_mut) = self.segment_spatial.get(seg_id) {
                 let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
                 let swept_spatial = sp.sweep_scheduler_events(op.correlation, masks.spatial);

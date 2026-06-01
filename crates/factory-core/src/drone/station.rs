@@ -346,17 +346,21 @@ impl StationSlots {
     /// reservation is freed. Outgoing analog of
     /// [`Self::clear_incoming_reservation`]; `saturating_sub` matches the
     /// item-side posture (and energy's `release_energy_reservation`).
-    /// Returns `true` on success, `false` if `slot_idx` is out of bounds.
+    ///
+    /// Returns `true` if the release UNDERFLOWED — `reserved_outgoing <
+    /// quantity`, i.e. releasing more than was reserved (a release-accounting
+    /// bug that would under-reserve the slot and risk re-opening the #129
+    /// over-delivery). The column is `saturating_sub`-clamped either way (no
+    /// corruption); the boolean is *surfaced rather than asserted in-place* so
+    /// the cancel caller can `debug_assert!` it AFTER dropping the segment lock
+    /// — a panic under the lock would poison the `Mutex` (#122/MF2 no-poison;
+    /// post-#129 review). A nonexistent `slot_idx` is a silent no-op (`false`).
     #[inline]
     pub fn clear_outgoing_reservation(&mut self, slot_idx: usize, quantity: u16) -> bool {
         if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
-            debug_assert!(
-                *slot >= quantity,
-                "clear_outgoing_reservation: reserved_outgoing ({}) < qty ({quantity})",
-                *slot
-            );
+            let underflow = *slot < quantity;
             *slot = slot.saturating_sub(quantity);
-            true
+            underflow
         } else {
             false
         }
@@ -702,8 +706,10 @@ pub trait StationSlotOps {
     }
 
     /// Releases an outgoing reservation without removing items (#129
-    /// cancel-lane release of an unfired pickup). Returns `true` on
-    /// success, `false` if the station or slot is gone. Outgoing analog of
+    /// cancel-lane release of an unfired pickup). Returns `true` if the release
+    /// UNDERFLOWED (see [`StationSlots::clear_outgoing_reservation`] — surfaced
+    /// for a post-lock `debug_assert!`, #122/MF2 no-poison); a missing
+    /// station/slot is a silent no-op (`false`). Outgoing analog of
     /// [`slot_clear_incoming_reservation`](Self::slot_clear_incoming_reservation).
     #[inline]
     fn slot_clear_outgoing_reservation(
@@ -731,19 +737,15 @@ pub trait StationSlotOps {
         }
     }
 
-    /// Removes items from a station slot and clears outgoing reservation.
-    /// Used for drone pickup (reservation is fulfilled when items depart).
-    #[inline]
-    fn slot_remove_items(
-        &mut self,
-        station_id: Self::StationId,
-        slot_id: StationSlotId,
-        quantity: u16,
-    ) {
-        if let Some(slots) = self.station_slots_mut(station_id) {
-            slots.remove_items_with_reservation(slot_id.idx(), quantity);
-        }
-    }
+    // NOTE: a `slot_remove_items` default method (raw removal that ALSO cleared
+    // `reserved_outgoing` via `remove_items_with_reservation`) was removed in
+    // the post-#129 review — it had zero callers and was a latent
+    // over-delivery footgun: an "external remove" wired to it would have
+    // drained cargo a drone flight committed to (exactly the hazard #129
+    // closes). Drone pickup fulfils-and-clears via
+    // `SegmentStationArrays::remove_items` in `apply_core_effect`'s
+    // `PortWithdraw` arm; external removal clamps to available via
+    // `SegmentStationArrays::remove_unreserved_items`.
 }
 
 // =============================================================================
