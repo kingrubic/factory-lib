@@ -1974,6 +1974,92 @@ impl SpatialSim {
         self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
     }
 
+    /// Snapshots `(StationRef, DroneNetworkId)` for every live station on
+    /// `seg_id`, reading the core station arrays and the paired spatial
+    /// `station_index` under the segment-then-spatial lock order. Purely
+    /// read-only — it mutates nothing — so callers may collect across many
+    /// segments before invoking the `&mut self`
+    /// [`Self::cleanup_drone_network_for_removed_station`] per pair (the
+    /// collect-all-then-clean shape both callers rely on for byte-identity).
+    ///
+    /// Returns an empty `Vec` if `seg_id` has no live core segment. For a live
+    /// segment, every alive station is collected; its network id comes from the
+    /// paired `SegmentSpatialState`'s `station_index`. A station-bearing
+    /// segment always has a `segment_spatial` entry (the paired commit API that
+    /// adds stations requires it); were one somehow missing, the stations are
+    /// still collected, each with a default (`DroneNetworkId::default()`) id —
+    /// which [`Self::cleanup_drone_network_for_removed_station`]'s
+    /// `drone_networks.get(network_id)` lookup treats as a no-op miss.
+    ///
+    /// Shared by [`Self::cascade_drone_state_for_removed_world`] (per-world)
+    /// and [`Self::cleanup_drone_state_for_removed_segment`] (per-segment,
+    /// GH #133).
+    fn collect_segment_stations_to_clean(
+        &self,
+        core: &Universe,
+        seg_id: SegmentId,
+    ) -> Vec<(StationRef, DroneNetworkId)> {
+        let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
+        let Some(segment_arc) = core.segment_arc(seg_id) else {
+            return to_clean;
+        };
+        let segment = segment_arc.lock().expect("segment lock poisoned");
+        let stations = segment.port_state().station_arrays();
+        use factory_core::utils::soa_lifecycle::TombstonedArrays;
+        // Phase 7a-i (closed-core boundary): `network_id` relocated to the
+        // spatial-owned `station_index`. Lock the paired `SegmentSpatialState`
+        // (segment-then-spatial order).
+        let spatial_guard = self
+            .segment_spatial
+            .get(&seg_id)
+            .map(|m| m.lock().expect("spatial lock poisoned"));
+        for idx in stations.is_alive().iter_set_bits() {
+            let sid = StationId::new(idx as u16);
+            let Some(station_ref) = stations.global_id(sid) else {
+                continue;
+            };
+            let network_id = spatial_guard
+                .as_ref()
+                .map(|s| s.station_index().network_id(sid))
+                .unwrap_or_default();
+            to_clean.push((station_ref, network_id));
+        }
+        to_clean
+    }
+
+    /// Cleans the drone-network state — supplier cache, pending demands, and
+    /// in-flight trips — for every live station on `segment`, mirroring the
+    /// per-station removal seam (`consume_structural` →
+    /// [`crate::network::DroneNetwork::cleanup_for_removed_station`]). Used by
+    /// the wholesale segment-removal entry points, which (unlike per-station
+    /// removal) otherwise bypass that seam and leak the segment's stations'
+    /// network state. GH #133.
+    ///
+    /// MUST run BEFORE the core segment is removed and BEFORE its
+    /// `segment_spatial` entry is dropped — the collection reads both.
+    ///
+    /// Server-authoritative only: no-ops on a client mirror. A mirror runs no
+    /// scheduler, so a stale supplier cache is benign (it converges on the
+    /// next resync), and a mirror must NOT locally emit [`CancelOp`]s — they
+    /// are never broadcast (so they would diverge from the server's
+    /// authoritative per-flight cancellation fan-out) and must not sit in
+    /// `pending_drone_demand_expirations` across a snapshot (the snapshot path
+    /// asserts that buffer empty). This is the same `!is_client_mirror()`
+    /// condition the `UniverseOp::RemoveWorld` apply path puts around
+    /// [`Self::cascade_drone_state_for_removed_world`]; the gate lives inside
+    /// this method because both wholesale segment-removal callers
+    /// ([`Self::remove_segment`] and the embedder-owner path through
+    /// `factory_client`'s `ClientWorldMut::remove_segment`) funnel here.
+    pub fn cleanup_drone_state_for_removed_segment(&mut self, core: &Universe, segment: SegmentId) {
+        if self.is_client_mirror() {
+            return;
+        }
+        let to_clean = self.collect_segment_stations_to_clean(core, segment);
+        for (station_ref, network_id) in to_clean {
+            self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
+        }
+    }
+
     /// Phase 3D: drives the station-removal cascade for every station
     /// in every segment of `world_id`. For each alive station, this
     /// calls the private `cleanup_drone_network_for_removed_station`
@@ -2026,42 +2112,20 @@ impl SpatialSim {
             return;
         }
 
-        // Snapshot (station_ref, network_id) pairs in one pass while
-        // holding immutable borrows; release before invoking the
-        // mut-self cleanup helper.
+        // Snapshot (station_ref, network_id) pairs across ALL of the world's
+        // segments first (read-only), then invoke the mut-self cleanup helper
+        // per pair. The collect-all-then-clean shape is load-bearing for
+        // byte-identity: `segment_ids()` is world-major / ascending, the
+        // within-segment station order is `is_alive().iter_set_bits()`, and
+        // the cleanup mutates only network/buffer state (never the station
+        // arrays or `station_index` a later collect reads), so the cleanup
+        // call sequence is identical to the pre-extraction inline loop.
         let mut to_clean: Vec<(StationRef, DroneNetworkId)> = Vec::new();
         for seg_id in core.segment_ids() {
             if core.world_for_segment(seg_id) != Some(world_id) {
                 continue;
             }
-            let Some(segment_arc) = core.segment_arc(seg_id) else {
-                continue;
-            };
-            let segment = segment_arc.lock().expect("segment lock poisoned");
-            let stations = segment.port_state().station_arrays();
-            use factory_core::utils::soa_lifecycle::TombstonedArrays;
-            // Phase 7a-i (closed-core boundary): `network_id` relocated
-            // to the spatial-owned `station_index`. Lock the paired
-            // `SegmentSpatialState` (segment-then-spatial order); a
-            // station-bearing segment always has a `segment_spatial`
-            // entry — the paired commit API that adds stations requires
-            // it — so a missing entry ⇒ no live stations and the inner
-            // loop is empty.
-            let spatial_guard = self
-                .segment_spatial
-                .get(&seg_id)
-                .map(|m| m.lock().expect("spatial lock poisoned"));
-            for idx in stations.is_alive().iter_set_bits() {
-                let sid = StationId::new(idx as u16);
-                let Some(station_ref) = stations.global_id(sid) else {
-                    continue;
-                };
-                let network_id = spatial_guard
-                    .as_ref()
-                    .map(|s| s.station_index().network_id(sid))
-                    .unwrap_or_default();
-                to_clean.push((station_ref, network_id));
-            }
+            to_clean.extend(self.collect_segment_stations_to_clean(core, seg_id));
         }
 
         for (station_ref, network_id) in to_clean {
@@ -3868,6 +3932,14 @@ impl SpatialSim {
     /// `Universe::remove_segment`'s return-value semantics (`true` if
     /// the segment existed).
     pub fn remove_segment(&mut self, core: &mut Universe, segment: SegmentId) -> bool {
+        // GH #133: clean the drone network for this segment's stations BEFORE
+        // dropping the spatial entry and the core segment (the collection reads
+        // both), matching the per-station removal seam. Otherwise the network's
+        // supplier_cache / pending demands / in-flight trips for the removed
+        // segment's stations leak, letting the scheduler dispatch a flight
+        // whose supplier segment is absent → a `Deposit` with no matching
+        // `Withdraw` (item creation). Server-authoritative-gated inside.
+        self.cleanup_drone_state_for_removed_segment(core, segment);
         self.segment_spatial.remove(&segment);
         core.remove_segment(segment)
     }
@@ -4114,9 +4186,12 @@ impl crate::composition::Addon for SpatialSim {
 
         // ---- Phase 5: spatial→core ENQUEUE (the single ordered merge
         // point — factory-spatial Step 5d Reposition 1). The
-        // cleanup-merge (mutation-driven `CancelOp`s buffered by the
-        // per-commit `consume_structural`, the ONLY writer of
-        // `pending_drone_demand_expirations`) folds into `outputs`
+        // cleanup-merge (station-removal `CancelOp`s buffered into
+        // `pending_drone_demand_expirations` by the removal cleanups —
+        // the per-commit `consume_structural`, the `RemoveWorld`
+        // `cascade_drone_state_for_removed_world`, and the wholesale
+        // `cleanup_drone_state_for_removed_segment` (GH #133), all via
+        // `cleanup_drone_network_for_removed_station`) folds into `outputs`
         // here, then `enqueue_outputs` routes flight events + cancels
         // onto the server's segments BEFORE the closed core tick's
         // cancel-drain / effect-drain. Byte-identical: nothing between

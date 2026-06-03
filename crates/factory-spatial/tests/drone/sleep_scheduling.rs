@@ -586,8 +586,18 @@ fn items_never_exceed_capacity_stress() {
 // Test 5: Stale reservation timeout cleanup
 // =========================================================================
 
-/// Demand generates request, supplier is removed. Run past DEMAND_REQUEST_TIMEOUT.
-/// Verify reservation is cleared and slot can generate new requests.
+/// Demand generates a request, then the supplier's whole segment is removed.
+/// Run past `DEMAND_REQUEST_TIMEOUT` and verify the stale reservation is
+/// cleared (the network demand-expiry path releases it) while the demander
+/// keeps generating fresh requests — without leaking or tripping the 200-tick
+/// safety-net `debug_assert`.
+///
+/// GH #133: removing the supplier's segment now cleans the drone network for
+/// that segment's stations, so the scheduler can no longer match the absent
+/// supplier. The demander therefore receives NOTHING. (Pre-#133 the stale
+/// `supplier_cache` let the scheduler keep dispatching doomed deliveries that
+/// "satisfied" the demand — a `Deposit` with no matching `Withdraw`, i.e. item
+/// creation; that masked the leak this test guards against.)
 #[test]
 fn stale_reservation_timeout_cleanup() {
     let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
@@ -652,26 +662,71 @@ fn stale_reservation_timeout_cleanup() {
         "Demand should have generated a reservation"
     );
 
-    // Remove the supply segment to prevent delivery
+    // Capture the `submitted_at` of the request outstanding when the supplier
+    // is removed, so we can prove that stale request gets expired and replaced
+    // (rather than leaking forever / tripping the 200-tick safety net).
+    let submitted_at_removal = spatial
+        .segment_spatial(seg_b_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .pending_requests()
+        .values()
+        .next()
+        .map(|pr| pr.submitted_at);
+    assert!(
+        submitted_at_removal.is_some(),
+        "a demand request should be outstanding when the supplier is removed"
+    );
+
+    // Remove the supply segment to prevent delivery. GH #133: this now also
+    // cleans the drone network for the removed segment's stations (supplier
+    // cache + in-flight trips), so the scheduler can no longer match the
+    // now-absent supplier. The demander therefore receives NOTHING — pre-fix
+    // it was "satisfied" by stale-cache doomed deliveries (a `Deposit` with no
+    // matching `Withdraw` = item creation), which is exactly the bug #133 fixes.
     spatial.remove_segment(&mut universe, seg_a_id);
 
-    // Run past the timeout
+    // Run well past the network demand-expiry window — and past the 200-tick
+    // segment-side safety net, whose sweep `debug_assert!`s (so this loop would
+    // panic if a single stale request ever aged that far instead of being
+    // expired by the network path).
     for _ in 0..(DEMAND_REQUEST_TIMEOUT + 50) {
         spatial.tick(&mut universe);
     }
 
-    // After timeout, reservations should be cleared
-    let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
-    let pending = pending_request_count(&spatial, seg_b_id);
-
-    // All stale requests should have been cleaned up
+    // No item creation: with the only supplier's segment gone and its cache
+    // entry dropped, no flight is dispatched, so no `Deposit` fires.
     assert_eq!(
-        pending, 0,
-        "All stale pending requests should have been cleaned up after timeout"
+        station_slot_items(&universe, seg_b_id, 0, 0),
+        0,
+        "demander must receive no items after its only supplier's segment is removed \
+         (a non-zero count is a `Deposit` with no matching `Withdraw` — item creation)"
     );
-    assert_eq!(
-        reserved, 0,
-        "All stale reservations should have been cleared after timeout"
+
+    // The stale reservation outstanding at removal was cleared (the network
+    // demand-expiry path released it) and the demander kept generating fresh
+    // requests — the outstanding request's `submitted_at` advanced rather than
+    // the original leaking forever. The reservation cycles in place (released
+    // then re-made each expiry window), so it never accumulates beyond a single
+    // demand's worth.
+    let submitted_at_now = spatial
+        .segment_spatial(seg_b_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .pending_requests()
+        .values()
+        .next()
+        .map(|pr| pr.submitted_at);
+    assert!(
+        submitted_at_now > submitted_at_removal,
+        "the stale request should have been expired and replaced by newer ones \
+         (submitted_at advanced from {submitted_at_removal:?} to {submitted_at_now:?})"
+    );
+    assert!(
+        station_slot_reserved_incoming(&universe, seg_b_id, 0, 0) <= 50,
+        "reservation must not accumulate; it cycles via expiry + re-demand"
     );
 }
 

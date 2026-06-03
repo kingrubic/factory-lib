@@ -2219,6 +2219,22 @@ impl Universe {
     /// - Reports online power generators as going offline
     ///
     /// Returns `true` if the segment was removed, `false` if it didn't exist.
+    ///
+    /// **Closed-core primitive — pair it on spatial sims.** This removes only
+    /// core state; the closed core knows nothing about the `factory-spatial`
+    /// drone subsystem. On a sim paired with an authoritative `SpatialSim`
+    /// (dedicated server, listen-host, or standalone authoritative client),
+    /// remove segments through the paired API instead —
+    /// `SpatialSim::remove_segment` or `factory-client`'s
+    /// `ClientWorldMut::remove_segment` — which clean the drone network for the
+    /// segment's stations (supplier cache + pending demands + in-flight trips)
+    /// *before* this core removal. Removing a drone-participating segment
+    /// through this bare core path leaks that state and lets the scheduler
+    /// match the now-absent supplier (a `Deposit` with no matching `Withdraw`
+    /// = item creation, GH #133): the station list is gone by the time
+    /// `SpatialSim`'s tick-start `reconcile_segment_spatial` runs, so the
+    /// cleanup can no longer collect it (the bare path is only entry-reconciled,
+    /// never drone-cleaned).
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         let Some(&world_id) = self.segment_to_world.get(&segment) else {
             return false;

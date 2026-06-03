@@ -612,8 +612,14 @@ impl<'a> WorldMut<'a> {
         self.universe
     }
 
+    /// Returns `true` if `segment` belongs to this world. Mirrors
+    /// [`WorldRef::contains_segment`]; the mutation-side scoped methods
+    /// (`remove_segment`, `commit_segment_batch`, …) gate on it, and
+    /// callers that pair a `WorldMut` with sidecar state (e.g.
+    /// `factory-client`'s `ClientWorldMut`) need the same world-scoped check
+    /// before touching universe-wide sidecars.
     #[inline]
-    fn contains_segment(&self, segment: SegmentId) -> bool {
+    pub fn contains_segment(&self, segment: SegmentId) -> bool {
         self.universe.world_for_segment(segment) == Some(self.world_id)
     }
 
@@ -691,6 +697,11 @@ impl<'a> WorldMut<'a> {
 
     /// Removes a segment from this world. Returns `false` if the segment
     /// isn't in this world (or doesn't exist).
+    ///
+    /// Closed-core primitive: on a spatial sim, prefer the paired removal API
+    /// (`SpatialSim::remove_segment` / `factory-client`'s
+    /// `ClientWorldMut::remove_segment`) so the drone network is cleaned before
+    /// the core removal — see [`Universe::remove_segment`] (GH #133).
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         if !self.contains_segment(segment) {
             return false;

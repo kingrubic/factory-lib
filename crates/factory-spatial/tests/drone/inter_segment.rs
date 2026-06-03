@@ -865,6 +865,110 @@ fn pull_mode_multi_segment_transfer() {
     );
 }
 
+/// Issue #133 regression: wholesale segment removal must clean the drone
+/// network for the removed segment's stations, exactly like the per-station
+/// removal seam (`consume_structural` → `cleanup_for_removed_station`).
+///
+/// Pre-fix, `SpatialSim::remove_segment` dropped the segment's core + spatial
+/// state but left the network's `supplier_cache` / pending demands / in-flight
+/// trips intact. On the authoritative server the scheduler then keeps matching
+/// the now-absent supplier and dispatches a doomed flight whose `Withdraw` (on
+/// the absent supplier segment) is skipped while the `Deposit` (on the
+/// surviving demander) still fires — creating items with no matching withdraw
+/// (a conservation violation).
+///
+/// The bug only manifests for **PULL** (supplier = `dst`, demander/owner =
+/// `src` survives). A PUSH variant cannot reproduce it: there supplier ==
+/// owner == `src`, and an absent owner is rejected in the energy-reserve Pass 1
+/// before any `Deposit` is queued.
+///
+/// Setup: a pure pull source (push-enabled slot but ZERO drones, so it never
+/// pushes) and a single-drone demander that pulls from it. We tick until a pull
+/// is mid-Outbound — the demander has reserved/dispatched but not yet received
+/// anything — then remove the supplier's whole segment. The fix must (a) cancel
+/// the in-flight pull so its queued `Deposit` is swept, and (b) drop the
+/// supplier-cache entry so no fresh doomed pull is dispatched. Net: the demander
+/// must receive nothing.
+#[test]
+fn remove_segment_cleans_drone_network_no_item_creation() {
+    let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let (_power_node_0, power_net_0) = create_segment_power_network(&mut universe, world);
+    let (_power_node_1, power_net_1) = create_segment_power_network(&mut universe, world);
+    let _drone_network = spatial.add_drone_network();
+
+    // Supplier (seg 0): pure PULL source — push-enabled slot but ZERO drones,
+    // so it never initiates a push; the demander must pull from it.
+    let supplier_seg = build_push_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(0, 0),
+        ITEM_A,
+        power_net_0,
+        GlobalPosition::at_origin(0, 0),
+        50, // initial items
+        0,  // ZERO supplier drones → cannot push, only pulled-from
+        DroneNetworkId(0),
+    );
+
+    // Demander (seg 1): owns a single drone → pulls ITEM_A from the supplier.
+    let demander_seg = build_demander_segment_with_drones(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(1, 0),
+        power_net_1,
+        &[(ITEM_A, GlobalPosition::at_origin(50, 0))],
+        1, // demander owns the drone (pull)
+        DroneNetworkId(0),
+    );
+
+    // Tick until a pull is in flight (supplier cache populated, drone
+    // dispatched, slot reserved) but BEFORE any delivery — the demander is
+    // still empty. Distance 50 ⇒ ~35-tick one-way, so dispatch precedes the
+    // first delivery by a wide margin.
+    let mut dispatched = false;
+    for _ in 0..80 {
+        spatial.tick(&mut universe);
+        if spatial.active_flights().count() > 0 {
+            dispatched = true;
+            break;
+        }
+    }
+    assert!(dispatched, "a pull flight should have dispatched");
+    assert_eq!(
+        get_station_slot_items(&universe, demander_seg, 0, 0),
+        0,
+        "no delivery should have completed yet (pull is still Outbound)",
+    );
+    assert!(
+        get_station_slot_items(&universe, supplier_seg, 0, 0) > 0,
+        "supplier still stocked at removal, so its cache entry advertises supply",
+    );
+
+    // Wholesale-remove the supplier's segment mid-flight. Pre-#133 this left
+    // the supplier in the network's `supplier_cache` and the in-flight pull's
+    // queued `Deposit` intact.
+    assert!(spatial.remove_segment(&mut universe, supplier_seg));
+
+    // Tick well past several full pull round-trips + apply delays. With the
+    // bug, the orphaned `Deposit` (and fresh doomed pulls) deliver into the
+    // demander; with the fix the demander receives nothing.
+    for _ in 0..250 {
+        spatial.tick(&mut universe);
+    }
+
+    let demander_after = get_station_slot_items(&universe, demander_seg, 0, 0);
+    assert_eq!(
+        demander_after, 0,
+        "after its only supplier's segment was removed, the demander must \
+         receive nothing — a non-zero count means a `Deposit` fired with no \
+         matching `Withdraw` (item creation): got {demander_after}",
+    );
+}
+
 // ============================================================================
 // Test 2: Flight Timing Verification
 // ============================================================================

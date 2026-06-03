@@ -310,6 +310,25 @@ impl<'a> ClientWorldMut<'a> {
     /// Returns `false` if the segment does not belong to this world.
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         self.assert_not_resyncing("remove_segment");
+        // World-scoped, exactly like `WorldMut::remove_segment`: a segment that
+        // isn't in this world is a no-op returning `false`. Gate the GH #133
+        // cleanup on the same membership check so it only ever touches a segment
+        // we actually remove — `self.core.universe()` spans every world, so an
+        // unguarded cleanup would scrub the drone state of a same-id-resolving
+        // segment in *another* world without removing it.
+        if !self.core.contains_segment(segment) {
+            return false;
+        }
+        // GH #133: clean the paired drone network for this segment's stations
+        // BEFORE the core remove (the cleanup reads core station arrays + the
+        // spatial `station_index`), matching the per-station removal seam. The
+        // helper self-gates on server-authoritative sims, so this is a no-op on
+        // a client mirror (byte-identical) but closes the wholesale-removal
+        // leak on an authoritative sim — the listen-host (which funnels through
+        // here) and a standalone authoritative client. `core` and `spatial` are
+        // disjoint fields, so the borrows do not conflict.
+        self.spatial
+            .cleanup_drone_state_for_removed_segment(self.core.universe(), segment);
         let removed = self.core.remove_segment(segment);
         if removed {
             self.services.remove_segment(segment);
