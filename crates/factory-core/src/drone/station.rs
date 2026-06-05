@@ -763,9 +763,10 @@ pub trait StationSlotOps {
 /// ## Slot lifecycle invariants
 ///
 /// `StationId` is a narrow `u16` slot index. The per-slot `generations:
-/// Vec<u16>` sidecar is consulted only at wire ingress via
-/// `Universe::validate_station_ref` + `ValidatedStationRef`. Internal `is_valid`
-/// checks are pure liveness.
+/// Vec<StationGeneration>` sidecar (born-typed since #135) is consulted only at
+/// wire ingress via `Universe::validate_station_ref` + `ValidatedStationRef`
+/// (lowered to `u16` there) and by `station_aba_ok` against drone-effect stamps.
+/// Internal `is_valid` checks are pure liveness.
 ///
 /// Stations participate in the standard `TombstonedArrays` lifecycle:
 /// `add` consumes freed slots from `free_list` (bumping the per-slot
@@ -835,8 +836,10 @@ pub struct SegmentStationArrays {
     // === TOMBSTONE STATE ===
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
-    /// Per-slot generation counters for stale ID detection (wire ABA defense).
-    generations: Vec<u16>,
+    /// Per-slot generation counters for stale ID detection (wire ABA defense),
+    /// born typed as `StationGeneration` (#135) — the only in-sim producer of
+    /// the stamp `CoreEffect` / `SchedulerEventKind` carriers propagate.
+    generations: Vec<StationGeneration>,
     /// Min-first set of reusable slot indices.
     free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
@@ -853,6 +856,7 @@ impl_tombstoned_arrays!(
     StationId,
     narrow,
     u16,
+    generation = StationGeneration,
     columns = [slot_states, power_consumer_ids, configs, global_ids]
 );
 
@@ -896,7 +900,7 @@ impl SegmentStationArrays {
     /// seams duplicated (#124). See #119 / `docs/claude/closed-core-boundary.md`.
     #[inline]
     pub fn station_aba_ok(&self, station: StationId, stamp: StationGeneration) -> bool {
-        self.is_valid(station) && self.generation(station.idx()) == Some(stamp.0)
+        self.is_valid(station) && self.generation(station.idx()) == Some(stamp)
     }
 
     /// Adds a station and returns its segment-local ID.
@@ -918,7 +922,7 @@ impl SegmentStationArrays {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
             let local = StationId::new(reuse_idx);
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             // Phase 7a-ii: `is_awake`/`wake_at_tick` reuse-branch
             // overwrites moved to `SegmentStationSpatialIndex::add`
@@ -942,7 +946,7 @@ impl SegmentStationArrays {
             let local = StationId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(StationGeneration::ZERO);
             // Phase 7a-ii: `is_awake`/`wake_at_tick` tail-push moved
             // to `SegmentStationSpatialIndex::add` (spatial-owned).
             // Phase 7a-iii: reservoir tail-push moved to

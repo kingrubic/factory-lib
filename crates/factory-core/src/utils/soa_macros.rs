@@ -1,14 +1,19 @@
 //! Macros for reducing SoA tombstone boilerplate.
 //!
-//! - `impl_tombstoned_arrays!`: Generates a `TombstonedArrays` trait impl plus
-//!   an inherent `generation(idx) -> Option<u16>` accessor for wire validation.
+//! - `impl_tombstoned_arrays!`: Generates a `TombstonedArrays` trait impl; the
+//!   trait's default `generation(idx) -> Option<Self::Generation>` accessor is
+//!   what wire validation reads.
 
 /// Generates a `TombstonedArrays` trait implementation for a SoA type.
 ///
 /// The target type must have these fields:
 /// - `is_alive: PackedBitmap`
-/// - `generations: Vec<u16>` (the drift-threshold precondition from #76 locks
-///   the sidecar width at `u16` for every container)
+/// - `generations: Vec<G>` where `G` is the optional `generation = G` argument
+///   (default `u16`). #135 makes the element type parametric so a column whose
+///   stamp escapes onto a carrier/wire can be a `#[repr(transparent)]` newtype
+///   over `u16` (e.g. `StationGeneration`) — born typed at 0 runtime cost. The
+///   #76 drift-threshold precondition still locks the on-wire generation
+///   *width* at `u16` for every container.
 /// - `dead_count: usize`
 /// - `free_list: BTreeSet<$Width>` (min-first, so `compact_tail` can
 ///   reliably reclaim trailing tombstones)
@@ -34,12 +39,21 @@
 ///     RouterArrays, RouterId, narrow, u16,
 ///     columns = [flat(port_lists), wake_at_tick]
 /// );
+/// // Opt a column into a typed generation newtype (#135):
+/// impl_tombstoned_arrays!(
+///     SegmentStationArrays, StationId, narrow, u16,
+///     generation = StationGeneration, columns = [slot_states, configs]
+/// );
 /// ```
 macro_rules! impl_tombstoned_arrays {
-    ($Type:ty, $IdType:ty, narrow, $Width:ty, columns = [$($col:tt)*]) => {
+    // Explicit generation newtype (#135). This arm MUST precede the default
+    // arm: the default arm's greedy `$($col:tt)*` would otherwise swallow
+    // `generation = …, columns = […]` as column tokens and mis-parse.
+    ($Type:ty, $IdType:ty, narrow, $Width:ty, generation = $Gen:ty, columns = [$($col:tt)*]) => {
         impl $crate::utils::soa_lifecycle::TombstonedArrays for $Type {
             type Id = $IdType;
             type Width = $Width;
+            type Generation = $Gen;
 
             #[inline]
             fn is_alive(&self) -> &$crate::utils::PackedBitmap {
@@ -52,12 +66,12 @@ macro_rules! impl_tombstoned_arrays {
             }
 
             #[inline]
-            fn generations(&self) -> &[u16] {
+            fn generations(&self) -> &[$Gen] {
                 &self.generations
             }
 
             #[inline]
-            fn generations_mut(&mut self) -> &mut Vec<u16> {
+            fn generations_mut(&mut self) -> &mut Vec<$Gen> {
                 &mut self.generations
             }
 
@@ -97,6 +111,14 @@ macro_rules! impl_tombstoned_arrays {
             }
         }
 
+    };
+
+    // Default: `generation = u16` (every container whose stamp never escapes a
+    // carrier/wire). Forwards to the explicit arm above.
+    ($Type:ty, $IdType:ty, narrow, $Width:ty, columns = [$($col:tt)*]) => {
+        $crate::utils::soa_macros::impl_tombstoned_arrays!(
+            $Type, $IdType, narrow, $Width, generation = u16, columns = [$($col)*]
+        );
     };
 }
 

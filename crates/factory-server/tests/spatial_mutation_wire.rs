@@ -114,6 +114,7 @@ fn setup(num_clients: usize) -> Setup {
             .station_arrays()
             .generation(station_ref.local.idx())
             .expect("station id in range")
+            .raw()
     };
 
     let mut clients = Vec::new();

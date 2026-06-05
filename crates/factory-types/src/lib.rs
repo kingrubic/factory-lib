@@ -548,15 +548,17 @@ define_simple_id!(SlotLimitConfigId, u32);
 /// `SegmentStationArrays` `generations` sidecar (which bumps on slot REUSE)
 /// at the moment an effect is built.
 ///
-/// This is a **carrier / stamp** newtype, not a storage type. The sidecar
-/// columns themselves stay `Vec<u16>` (fixed by the shared `TombstonedArrays`
-/// trait), and call sites wrap the `u16` the `generation()` accessor returns
-/// when stamping an effect. It exists to keep that stamp from being confused
-/// with a bare `u16` on the carriers / wire — #123. Sibling sidecars such as
-/// `StationPowerBuffers.generations` feed a *different* validation path
-/// (`PowerConsumerId` staleness) and are never wrapped in or compared against
-/// a `StationGeneration`, so there is no storage-level "mixing" for the
-/// newtype to defend (see #130).
+/// It is the **element type of the `SegmentStationArrays.generations` storage
+/// column** (`TombstonedArrays::Generation`, #135), so the stamp is *born
+/// typed*: the `generation()` accessor returns `Option<StationGeneration>` and
+/// the `CoreEffect` / `SchedulerEventKind` carriers propagate it without
+/// re-wrapping a bare `u16`. The wire ref still carries a `u16`
+/// (`validate_station_ref`), bridged via `From<StationGeneration> for u16`.
+/// Sibling sidecars such as `StationPowerBuffers.generations` stay `Vec<u16>`
+/// (a *different* validation path — `PowerConsumerId` staleness — that never
+/// compares against a `StationGeneration`); the type system now *enforces* that
+/// separation the #123 doc once only asserted in prose (#130 item 1 — giving
+/// the power sidecar its own newtype — is left as an opt-in follow-up).
 ///
 /// Byte-identical on the wire to the bare `u16` it replaced — no
 /// SAVE/PROTOCOL/SPATIAL_PROTOCOL bump. The mechanism is rkyv's derive, which
@@ -567,8 +569,12 @@ define_simple_id!(SlotLimitConfigId, u32);
 /// archived type).
 ///
 /// Not an ID (no `NONE` sentinel — it's a wrapping counter), so it is defined
-/// directly rather than via `define_simple_id!`, but it copies the IDs' exact
-/// derive list + rkyv attribute so it archives identically.
+/// directly rather than via `define_simple_id!`. It copies the IDs' exact
+/// derive list + rkyv attribute so it archives identically, but — unlike the
+/// `pub`-field `define_simple_id!` convention — its inner field is **private**
+/// (#132/#135): constructed via [`from_raw`](Self::from_raw) /
+/// [`bumped`](Self::bumped) / [`ZERO`](Self::ZERO), so the storage column is
+/// the only in-sim producer of a non-trivial stamp.
 #[derive(
     Debug,
     Clone,
@@ -587,7 +593,45 @@ define_simple_id!(SlotLimitConfigId, u32);
 )]
 #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
 #[repr(transparent)]
-pub struct StationGeneration(pub u16);
+pub struct StationGeneration(u16);
+
+impl StationGeneration {
+    /// The initial generation for a freshly-allocated (never-reused) slot.
+    pub const ZERO: Self = StationGeneration(0);
+
+    /// Wraps a raw counter value into a typed stamp.
+    ///
+    /// The `SegmentStationArrays.generations` column is the only in-sim
+    /// producer of live stamps; this constructor additionally serves the
+    /// wire/test paths where a `u16` crosses an ABA boundary.
+    #[inline]
+    pub const fn from_raw(raw: u16) -> Self {
+        StationGeneration(raw)
+    }
+
+    /// The raw counter value — for the `u16` wire ref and the `Into<u16>`
+    /// bridge in `check_tombstoned_generation`.
+    #[inline]
+    pub const fn raw(self) -> u16 {
+        self.0
+    }
+
+    /// The next generation on slot **reuse** (wrapping).
+    ///
+    /// Wraparound is unreachable within the liveness window — see the #76
+    /// drift-threshold precondition documented at `LIVENESS_TIMEOUT_TICKS`.
+    #[inline]
+    pub const fn bumped(self) -> Self {
+        StationGeneration(self.0.wrapping_add(1))
+    }
+}
+
+impl From<StationGeneration> for u16 {
+    #[inline]
+    fn from(g: StationGeneration) -> u16 {
+        g.0
+    }
+}
 
 // =============================================================================
 // World ID (Universe-scoped)

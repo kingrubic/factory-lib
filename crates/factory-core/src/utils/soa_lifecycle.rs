@@ -6,7 +6,8 @@
 //! # Traits
 //!
 //! - [`TombstonedArrays`]: Arrays supporting tombstone-based removal with a
-//!   liveness bitmap and a `Vec<u16>` generation sidecar (consulted only at
+//!   liveness bitmap and a generation sidecar (element type
+//!   [`TombstonedArrays::Generation`], `u16` by default; consulted only at
 //!   wire ingress, never on internal hot paths).
 //! - [`WakeableArrays`]: Arrays supporting wake/sleep scheduling.
 //!
@@ -113,8 +114,10 @@ impl WidthToUsize for u32 {
 /// Tombstoning allows O(1) removal while preserving indices for other live entries.
 /// Removed slots are marked dead and added to a free list for reuse.
 ///
-/// Every container tracks a parallel `Vec<u16>` of generation counters alongside
-/// the alive bitmap. The generation sidecar is consulted **only** at wire
+/// Every container tracks a parallel `Vec<Self::Generation>` of generation
+/// counters alongside the alive bitmap (`Self::Generation` is `u16` by default;
+/// a `#[repr(transparent)]` newtype for the columns whose stamp escapes onto a
+/// carrier/wire — #135). The generation sidecar is consulted **only** at wire
 /// ingress via the `Universe::validate_*_ref` functions — internal `is_valid`
 /// calls are pure liveness bitmap checks.
 ///
@@ -145,6 +148,20 @@ pub trait TombstonedArrays {
     /// `Ord` is required because the free list is a min-first `BTreeSet`.
     type Width: Copy + Ord + std::fmt::Display + WidthToUsize;
 
+    /// The element type of the generation sidecar (#135).
+    ///
+    /// Defaults to `u16` via `impl_tombstoned_arrays!` for every container
+    /// whose generation never escapes onto a carrier/wire. Containers whose
+    /// stamp *travels* (today only `SegmentStationArrays` → `StationGeneration`)
+    /// opt into a `#[repr(transparent)]` newtype over `u16` so the value is
+    /// born typed in the storage column — 0 runtime cost, byte-identical
+    /// archive. `Copy` backs the `generation()` accessor's `.copied()`; that is
+    /// the only bound the trait's own defaults need (concrete callers that
+    /// compare carry their own `Eq`). No `Into<u16>` bound here — the wire
+    /// bridge in `check_tombstoned_generation` adds it per-call, leaving #76's
+    /// future "widen a sidecar to `u32`" escape hatch open.
+    type Generation: Copy + Eq;
+
     /// Returns the is_alive bitmap.
     fn is_alive(&self) -> &PackedBitmap;
 
@@ -152,10 +169,10 @@ pub trait TombstonedArrays {
     fn is_alive_mut(&mut self) -> &mut PackedBitmap;
 
     /// Returns the generation counters.
-    fn generations(&self) -> &[u16];
+    fn generations(&self) -> &[Self::Generation];
 
     /// Returns mutable access to the generation counters.
-    fn generations_mut(&mut self) -> &mut Vec<u16>;
+    fn generations_mut(&mut self) -> &mut Vec<Self::Generation>;
 
     /// Returns the dead count.
     fn dead_count(&self) -> usize;
@@ -204,7 +221,7 @@ pub trait TombstonedArrays {
     /// this; tests and the few public `*_generation()` accessors on `Universe`
     /// also call it directly.
     #[inline]
-    fn generation(&self, idx: usize) -> Option<u16> {
+    fn generation(&self, idx: usize) -> Option<Self::Generation> {
         self.generations().get(idx).copied()
     }
 
@@ -481,6 +498,7 @@ mod tests {
     impl TombstonedArrays for MockArrays {
         type Id = MockId;
         type Width = u16;
+        type Generation = u16;
         fn is_alive(&self) -> &PackedBitmap {
             &self.is_alive
         }

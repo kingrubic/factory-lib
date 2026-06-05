@@ -1073,24 +1073,22 @@ impl SpatialSim {
                 );
                 return;
             }
-            StationGeneration(
-                seg.port_state()
-                    .station_arrays()
-                    .generation(flight.src.local.idx())
-                    .unwrap_or_else(|| {
-                        // #127 fail-soft: unreachable here — the pre-pass
-                        // already validated the owner live — but keep release
-                        // builds panic-free. The 0-stamp would be skipped by
-                        // the apply-side `is_valid` gate on a dead slot.
-                        debug_assert!(
-                            false,
-                            "owner station idx {} OOB at flight commit \
-                             (pre-pass should have rejected)",
-                            flight.src.local.idx()
-                        );
-                        0
-                    }),
-            )
+            seg.port_state()
+                .station_arrays()
+                .generation(flight.src.local.idx())
+                .unwrap_or_else(|| {
+                    // #127 fail-soft: unreachable here — the pre-pass
+                    // already validated the owner live — but keep release
+                    // builds panic-free. The ZERO stamp would be skipped by
+                    // the apply-side `is_valid` gate on a dead slot.
+                    debug_assert!(
+                        false,
+                        "owner station idx {} OOB at flight commit \
+                         (pre-pass should have rejected)",
+                        flight.src.local.idx()
+                    );
+                    StationGeneration::ZERO
+                })
         } else {
             // Owner segment absent — drop the flight. This branch IS
             // reachable: the #127 pre-pass (`reject_invalid_flight_targets`)
@@ -1214,24 +1212,22 @@ impl SpatialSim {
                         "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
                         kind, target_seg, seg_id
                     );
-                    let station_generation = StationGeneration(
-                        port_state
-                            .station_arrays()
-                            .generation(target_station.idx())
-                            .unwrap_or_else(|| {
-                                // #127 fail-soft: unreachable (pre-pass
-                                // validated this target live); release-safe.
-                                // A 0-stamp is skipped by the apply-side
-                                // `is_valid` gate on a dead slot anyway.
-                                debug_assert!(
-                                    false,
-                                    "target station idx {} OOB at enqueue time \
-                                     (pre-pass should have rejected)",
-                                    target_station.idx()
-                                );
-                                0
-                            }),
-                    );
+                    let station_generation = port_state
+                        .station_arrays()
+                        .generation(target_station.idx())
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated this target live); release-safe.
+                            // A ZERO stamp is skipped by the apply-side
+                            // `is_valid` gate on a dead slot anyway.
+                            debug_assert!(
+                                false,
+                                "target station idx {} OOB at enqueue time \
+                                 (pre-pass should have rejected)",
+                                target_station.idx()
+                            );
+                            StationGeneration::ZERO
+                        });
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {
@@ -2490,22 +2486,21 @@ impl SpatialSim {
                     // Owner gen captured against the same slot the
                     // reserve just hit. Used for the spatial Dispatch
                     // + Return stamps in Pass 2 below.
-                    let owner_gen = StationGeneration(
-                        seg.port_state()
-                            .station_arrays()
-                            .generation(flight.src.local.idx())
-                            .unwrap_or_else(|| {
-                                // #127 fail-soft: unreachable (pre-pass
-                                // validated the owner live); release-safe.
-                                debug_assert!(
-                                    false,
-                                    "owner station idx {} OOB at flight commit \
-                                     (pre-pass should have rejected)",
-                                    flight.src.local.idx()
-                                );
-                                0
-                            }),
-                    );
+                    let owner_gen = seg
+                        .port_state()
+                        .station_arrays()
+                        .generation(flight.src.local.idx())
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated the owner live); release-safe.
+                            debug_assert!(
+                                false,
+                                "owner station idx {} OOB at flight commit \
+                                 (pre-pass should have rejected)",
+                                flight.src.local.idx()
+                            );
+                            StationGeneration::ZERO
+                        });
                     owner_generations.insert(flight.request_id, owner_gen);
                 }
             } else {
@@ -2678,24 +2673,22 @@ impl SpatialSim {
                         "enqueue routing mismatch: kind {:?} targets {:?}, bucket {:?}",
                         kind, target_seg, seg_id
                     );
-                    let station_generation = StationGeneration(
-                        port_state
-                            .station_arrays()
-                            .generation(target_station.idx())
-                            .unwrap_or_else(|| {
-                                // #127 fail-soft: unreachable (pre-pass
-                                // validated this target live); release-safe.
-                                // A 0-stamp is skipped by the apply-side
-                                // `is_valid` gate on a dead slot anyway.
-                                debug_assert!(
-                                    false,
-                                    "target station idx {} OOB at enqueue time \
-                                     (pre-pass should have rejected)",
-                                    target_station.idx()
-                                );
-                                0
-                            }),
-                    );
+                    let station_generation = port_state
+                        .station_arrays()
+                        .generation(target_station.idx())
+                        .unwrap_or_else(|| {
+                            // #127 fail-soft: unreachable (pre-pass
+                            // validated this target live); release-safe.
+                            // A ZERO stamp is skipped by the apply-side
+                            // `is_valid` gate on a dead slot anyway.
+                            debug_assert!(
+                                false,
+                                "target station idx {} OOB at enqueue time \
+                                 (pre-pass should have rejected)",
+                                target_station.idx()
+                            );
+                            StationGeneration::ZERO
+                        });
                     port_state.enqueue_effect(
                         tick,
                         EnqueuedEffect {

@@ -64,6 +64,13 @@ pub(super) fn check_generation_parts<R: Copy>(
 /// bespoke-SoA storage. Used by both `validate_*_ref` cohorts (segment-local
 /// and universe-level) so the only thing each call site has to provide is the
 /// container reference and the typed id.
+///
+/// The container's generation is lowered to `u16` via `Into` (#135): the wire
+/// `claimed_generation` is a `u16` and stays one. For the default `u16`
+/// containers this is the reflexive identity; for a typed column (e.g.
+/// `SegmentStationArrays::Generation = StationGeneration`) it is the
+/// `#[repr(transparent)]` no-op unwrap. The bound lives here, not on the trait,
+/// so #76's future "widen a sidecar to `u32`" stays open.
 #[inline]
 pub(super) fn check_tombstoned_generation<C, R>(
     container: &C,
@@ -73,10 +80,11 @@ pub(super) fn check_tombstoned_generation<C, R>(
 ) -> Result<(), StaleRefError<R>>
 where
     C: TombstonedArrays,
+    C::Generation: Into<u16>,
     R: Copy,
 {
     check_generation_parts(
-        container.generation(id.to_index()),
+        container.generation(id.to_index()).map(Into::into),
         container.is_valid(id),
         r,
         claimed_generation,

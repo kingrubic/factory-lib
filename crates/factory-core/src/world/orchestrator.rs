@@ -4227,7 +4227,10 @@ mod station_sidecar_tests {
     fn current_generation(universe: &Universe, r: StationRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.port_state().station_arrays().generation(r.local.idx())
+        seg.port_state()
+            .station_arrays()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]

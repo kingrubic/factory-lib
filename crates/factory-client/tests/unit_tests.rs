@@ -2882,6 +2882,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
             .station_arrays()
             .generation(StationId::new(0).idx())
             .expect("OLD station slot 0 must be live")
+            .raw()
     };
 
     // Clocks: standalone starts at tick 0; the first ReceiveTick applies
@@ -2991,7 +2992,8 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
             .port_state()
             .station_arrays()
             .generation(StationId::new(0).idx())
-            .expect("NEW station slot 0 must be live");
+            .expect("NEW station slot 0 must be live")
+            .raw();
         assert_eq!(
             new_generation,
             old_generation.wrapping_add(1),

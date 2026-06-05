@@ -95,6 +95,7 @@ fn station_generation(universe: &Universe, segment: SegmentId, sid: StationId) -
         .station_arrays()
         .generation(sid.idx())
         .expect("station id in range")
+        .raw()
 }
 
 /// Add a station via the in-process paired commit so a subsequent
@@ -521,7 +522,7 @@ fn apply_station_drone_count_change_seam_floors_at_pending_dispatches() {
                 correlation: RequestId::new(0, 0, 0),
                 kind: SchedulerEventKind::Dispatch {
                     owner,
-                    station_generation: StationGeneration(0),
+                    station_generation: StationGeneration::ZERO,
                     mode: TransportMode::Local,
                 },
             },
@@ -599,7 +600,7 @@ fn apply_station_drone_count_change_seam_remove_respects_pending_dispatch_floor(
                         station: StationId::new(0),
                         slot: StationSlotId(0),
                     },
-                    station_generation: StationGeneration(0),
+                    station_generation: StationGeneration::ZERO,
                     mode: TransportMode::Local,
                 },
             },

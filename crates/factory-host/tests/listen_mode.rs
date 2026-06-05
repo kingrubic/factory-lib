@@ -964,7 +964,8 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
         .port_state()
         .station_arrays()
         .generation(station_local_id.idx())
-        .expect("station id in range");
+        .expect("station id in range")
+        .raw();
 
     // Submit the spatial mutation: add 3 local drones (current = 2).
     let req = SpatialSegmentMutationRequest {

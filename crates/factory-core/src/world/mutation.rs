@@ -5224,7 +5224,8 @@ fn add_station_to_segment(
         .port_state
         .station_arrays()
         .generation(station_ref.local.idx())
-        .expect("slot just allocated has a generation");
+        .expect("slot just allocated has a generation")
+        .raw();
     set_slot(
         &mut result.added_stations,
         pending_id.0,
