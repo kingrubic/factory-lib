@@ -195,7 +195,7 @@ Same predicate at every fan-out point — Schedule, Cancel, and Applied for both
 
 **World/universe family enforcement.** `WorldOp` today carries only `PendingInBatch`, not `PendingInScheduled` — so cross-batch refs across world-scope batches don't exist. Same-world enforcement on the world tier is conditional on `PendingInScheduled` ever landing for that family (likewise `UniverseOp`). The cross-scope reject defends preemptively: a segment batch whose `PendingInScheduled` resolves to a `World { .. }` mappings entry surfaces `CrossScopeRef`, regardless of whether intentional cross-tier refs ever land.
 
-**Adjacent concern: `SegmentId` ABA.** If a `SegmentId` is reusable inside the handle-index GC window, the same-segment check passes structurally but actually points at a different segment. Tracked separately under `segment-id-aba-audit` (§9).
+**Adjacent concern: `SegmentId` ABA.** If a `SegmentId` is reusable inside the handle-index GC window, the same-segment check passes structurally but actually points at a different segment. Tracked separately as **#139** (`segment-id-aba-audit`, under the #137 wire-ABA umbrella) — audit first, guard only if reachable.
 
 ### 6.4 Universe-level mutation API audit ✅ landed (audit), 🛠 per-slice ops in progress (Phase 2 lands first two)
 
@@ -208,14 +208,11 @@ Audit doc: [`universe-mutation-audit.md`](universe-mutation-audit.md). The audit
 - `UniverseOp::SetResearchCap { rt, cap: Option<u64> }` — server-origin (game logic on server).
 - `UniverseOp::UpdateResearchBlocked { bitmap }` — server-origin, fired when `compute_research_blocked` detects a flip.
 
-These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. Subsequent ops land per-slice issue:
+These are the simplest possible universe-mutation ops (single field, predictable side-effects) and validate the lifecycle. The remaining slices are tracked per-family under the #138 epic — config registries (**#143**), world lifecycle (**#144**), drone-network lifecycle (**#145**); the families and their ops:
 
-- `SetSlotLimitConfig`, `AddSlotLimitConfig`
-- `SetTransportCostConfig`, `AddTransportCostConfig`
-- `SetStackSizeConfig`
-- `AddWorld`, `AddWorldSegment`
-- `AddDroneNetwork`, `SetDroneNetworkTransportCostConfig`
-- (`RemoveDroneNetwork` when remove paths land — needs wire-ABA generation tracking)
+- config registries (#143): `SetSlotLimitConfig`, `AddSlotLimitConfig`, `SetTransportCostConfig`, `AddTransportCostConfig`, `SetStackSizeConfig`
+- world lifecycle (#144): `AddWorld`, `AddWorldSegment` (`RemoveWorld` already landed Phase 3D)
+- drone-network lifecycle (#145): `AddDroneNetwork`, `SetDroneNetworkTransportCostConfig`, and `RemoveDroneNetwork` when remove paths land — the latter needs the wire-ABA generation gate tracked as **#142**
 
 **Origin: server-only, uniformly.** All universe-tier mutations originate in server-side game logic and are injected via `ServerSubsystem::schedule_server_universe_mutation`. There is no client-origin wire path for universe mutations — player intent (e.g., spend research points to unlock tech X) flows through embedder-specific channels first, where server-side game logic validates the intent and decides whether to fire the universe mutation.
 
@@ -442,6 +439,8 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 
 `DroneNetworkId` has a generation sidecar today. Other universe-level IDs are insert-only monotonic. `UniverseContext` carries `drone_network_generations` so resync after a remove-then-readd cycle doesn't ABA-confuse a stale wire ref.
 
+`WorldId` itself becomes reusable after `RemoveWorld` (the `worlds` `DenseMap` slot rejoins the free list). No `world_generations` sidecar exists yet; mirroring the `drone_network_generations` pattern — a `world_generations: Vec<u16>` on `Universe` + a `WorldRef { id, generation }` for wire-ingress validation — is deferred until a wire-facing op names a world via cross-batch ref. Tracked as **#140** (`world-id-aba-sidecar`, under #137).
+
 #### Universe-level checksum
 
 `Universe::state_hash` (over the full `UniverseSnapshot`) is no longer meaningful for partial-subscription clients. **Decision:** drop universe-level checksum from the partial-subscription client lifecycle. Per-world `state_hash` (`world_checksums` in `ServerTick`, filtered by `assigned_worlds`) is the only end-to-end checksum. Universe-level checksum stays as a server-only diagnostic for save/load and listen-host parity.
@@ -526,19 +525,20 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 - **universe-op-remove-world** (§6.6 / §6.4, Phase 3D/3E) — `UniverseOp::RemoveWorld { world_id }` + `UnsubscribeReason { UserRequested, WorldRemoved }` + `ClientRequestId::NONE` sentinel + `DedicatedServer::schedule_server_universe_mutation` forwarder. Server runs the station-removal cascade; client-side apply is `is_client_mirror`-gated (cascade is server-only). `PROTOCOL_VERSION` 21 → 22.
 - **multi-world-test-harness** (§6.6, Phase 3F) — `dispatch` helper + `build_three_world_universe` + `partial_subscription_keeps_per_world_state_hash_in_lockstep_under_traffic`. Phase 3 exit-criterion test.
 
-### Outstanding
-- **universe-mutation-ops, remaining slices** (§6.4 children) — slot-limit / transport-cost / stack-size / world lifecycle / drone-network lifecycle ops. Per-slice issues in [`universe-mutation-audit.md`](universe-mutation-audit.md).
-- **segment-id-aba-audit** (§6.3 adjacent, GH #137) — are `SegmentId`s reusable inside the handle-index GC window?
-- **drone-multi-world-test-coverage** (Phase 1.5 follow-up) — four deferred regression tests. Multi-world harness scaffolding shipped in Phase 3F; these tests can now be written.
-- **world-id-aba-sidecar** (Phase 3 adjacent, GH #137) — `WorldId` becomes reusable post-`RemoveWorld` apply (the `DenseMap` slot rejoins `free_list`). Stale wire refs to `WorldId(N)` after a remove-then-readd cycle could ABA-confuse. Mirror the `drone_network_generations` pattern: add a `world_generations: Vec<u16>` sidecar to `Universe` and a `WorldRef { id, generation }` shape for wire-ingress validation. Defer until the audit doc lists a wire-facing op that names a world via cross-batch ref.
-- **research-bitmap-cross-world-production-test** (Phase 2 follow-up) — bitmap-flip event driven by accumulator hits in an *unsubscribed* world; requires production-capable segments + cap-tuning + segment broadcast wiring.
-- **client-drone-network-scrub-on-remove-world** (§6.6 known limitation, Phase 3D) — client's `drone_networks` retains stale `pending_demands` / `pending_dispatches` / `supplier_cache` entries for stations in a removed world. Harmless (no scheduler on client) and rebuilt on next full resync. Add a hook if observed memory pressure surfaces.
-- **bootstrap-grace-state** (§6.8, Phase 4 conditional).
-- **spectator-demotion** (Phase 4).
+### Outstanding — tracked as GitHub issues
 
-### Deferred from Phase 0 / 1 review
-- **client-world-mapping-symmetry** (§6.3 follow-up): the client's `apply_scheduled_power_topology_impl` (`crates/factory-client/src/mutation_pump.rs`) does not insert `AppliedMappings::World { world_id, mappings }` into its local `handle_mappings` mirror, while the server does. A buggy `SegmentOp::*PendingInScheduled { handle }` naming a world handle therefore emits `CrossScopeRef` on the server but `UnresolvedHandle` on the client — divergent failure-reason strings for the same op (state convergence preserved, `id_mappings` stay equal, drift detection doesn't fire). Today only buggy-by-construction clients can hit this; widening to a full client-side mirror is conditional on world-tier `PendingInScheduled` ever landing. Fix is ~3 lines mirroring the segment path.
-- **phase-0-resolver-test-tightening** (§6.0 follow-up): the new resolver reject tests in `crates/factory-protocol/src/resolver.rs` use `..` to discard `op_index` / `handle` / `kind` fields. Also missing: explicit `AppliedMappings::Universe` rejection coverage and a dedicated multi-ref-per-op test (e.g. `AddEdge` with both endpoints `PendingInScheduled` cross-segment) to pin `failed: bool` short-circuit behaviour.
+The outstanding worklist now lives in GitHub under the **#138** multiplayer / authoritative-server epic (wire-ABA residuals under **#137**). Per the "Doc vs. issue tracking" clause (§ intro), the mechanism explanations stay in §6 above; the issues own the *what's-left*. Map:
+
+| Concern | Roadmap § | Issue |
+|---|---|---|
+| Universe-mutation-op slices — config registries / world lifecycle / drone-network lifecycle | §6.4 | #143 / #144 / #145 |
+| `segment-id-aba-audit` — `SegmentId` reuse inside the handle-index GC window | §6.3 | #139 (under #137) |
+| `world-id-aba-sidecar` — `world_generations` + `WorldRef` for post-`RemoveWorld` ABA | §6.7 | #140 (under #137) |
+| Dead-code `validate_*_ref` wire-op coverage | [`wire-aba-validation.md`](wire-aba-validation.md) | #141 (under #137) |
+| `RemoveDroneNetwork` wire-ABA generation gate | §6.4 | #142 (under #137) |
+| Test-coverage gaps — drone multi-world regressions, research-bitmap cross-world, phase-0 resolver tightening | §6.0 / §6.5 | #146 |
+| Client known limitations — drone-network scrub on `RemoveWorld`, world-mapping symmetry | §6.6 / §6.3 | #147 |
+| Phase 4 UX — bootstrap-grace, spectator demotion, subscribe-time auth | §6.8 | #148 |
 
 ## 10. Migration order
 
