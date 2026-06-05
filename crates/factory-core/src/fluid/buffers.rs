@@ -17,7 +17,8 @@
 //! # Slot lifecycle invariants
 //!
 //! `FluidConsumerId` and `FluidProducerId` are narrow `u16` slot indices
-//! (post-#90); the per-slot `generations: Vec<u16>` sidecars live inside each
+//! (post-#90); the per-slot `generations` sidecars (`FluidConsumerGeneration`
+//! / `FluidProducerGeneration`) live inside each
 //! container and are consulted only at wire ingress via
 //! `Universe::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
 //! Internal `is_valid` checks are pure liveness.
@@ -74,8 +75,8 @@ use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    CompactFluidVolume, FactoryId, FluidConsumerId, FluidNetworkId, FluidProducerId, FluidType,
-    FluidVolume, Ticks,
+    CompactFluidVolume, FactoryId, FluidConsumerGeneration, FluidConsumerId, FluidNetworkId,
+    FluidProducerGeneration, FluidProducerId, FluidType, FluidVolume, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -148,7 +149,7 @@ pub struct FluidConsumerBufferArrays {
 
     // === Tombstone / slot reuse ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<FluidConsumerGeneration>,
     pub(crate) free_list: BTreeSet<u16>,
     pub(crate) dead_count: usize,
 }
@@ -158,6 +159,7 @@ impl_tombstoned_arrays!(
     FluidConsumerId,
     narrow,
     u16,
+    generation = FluidConsumerGeneration,
     columns = [
         levels,
         capacities,
@@ -194,7 +196,7 @@ impl FluidConsumerBufferArrays {
     ) -> FluidConsumerId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.levels[idx] = 0;
             self.capacities[idx] = capacity;
@@ -211,7 +213,7 @@ impl FluidConsumerBufferArrays {
             let idx = self.levels.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.levels.push(0);
             self.capacities.push(capacity);
             self.volume_per_cycle.push(volume_per_cycle);
@@ -649,7 +651,7 @@ pub struct FluidProducerBufferArrays {
 
     // === Tombstone / slot reuse ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<FluidProducerGeneration>,
     pub(crate) free_list: BTreeSet<u16>,
     pub(crate) dead_count: usize,
 }
@@ -659,6 +661,7 @@ impl_tombstoned_arrays!(
     FluidProducerId,
     narrow,
     u16,
+    generation = FluidProducerGeneration,
     columns = [
         levels,
         capacities,
@@ -685,7 +688,7 @@ impl FluidProducerBufferArrays {
     ) -> FluidProducerId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.levels[idx] = 0;
             self.capacities[idx] = capacity;
@@ -700,7 +703,7 @@ impl FluidProducerBufferArrays {
             let idx = self.levels.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.levels.push(0);
             self.capacities.push(capacity);
             self.volume_per_cycle.push(volume_per_cycle);
@@ -2221,14 +2224,20 @@ mod tests {
     fn consumer_reuse_bumps_sidecar() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
-        assert_eq!(buffers.consumers.generation(id.idx()), Some(0));
+        assert_eq!(
+            buffers.consumers.generation(id.idx()).map(u16::from),
+            Some(0)
+        );
 
         buffers.tombstone_consumer(id);
         assert_eq!(buffers.consumers.dead_count(), 1);
 
         let id2 = buffers.add_consumer(1000, VPC_10, TPC_10, WATER);
         assert_eq!(id2.idx(), id.idx(), "should reuse slot");
-        assert_eq!(buffers.consumers.generation(id2.idx()), Some(1));
+        assert_eq!(
+            buffers.consumers.generation(id2.idx()).map(u16::from),
+            Some(1)
+        );
         assert_eq!(buffers.consumers.dead_count(), 0);
     }
 
@@ -2236,14 +2245,20 @@ mod tests {
     fn producer_reuse_bumps_sidecar() {
         let mut buffers = FluidBuffers::new();
         let id = buffers.add_producer(500, 0, WATER);
-        assert_eq!(buffers.producers.generation(id.idx()), Some(0));
+        assert_eq!(
+            buffers.producers.generation(id.idx()).map(u16::from),
+            Some(0)
+        );
 
         buffers.tombstone_producer(id);
         assert_eq!(buffers.producers.dead_count(), 1);
 
         let id2 = buffers.add_producer(500, 0, WATER);
         assert_eq!(id2.idx(), id.idx(), "should reuse slot");
-        assert_eq!(buffers.producers.generation(id2.idx()), Some(1));
+        assert_eq!(
+            buffers.producers.generation(id2.idx()).map(u16::from),
+            Some(1)
+        );
         assert_eq!(buffers.producers.dead_count(), 0);
     }
 

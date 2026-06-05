@@ -7,7 +7,7 @@
 //! ## Slot lifecycle invariants
 //!
 //! `PassiveFluidSourceId` is a narrow `u16` slot index (post-#82); the per-slot
-//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! `generations: Vec<PassiveFluidSourceGeneration>` sidecar lives inside this struct and is consulted
 //! only at wire ingress via `Universe::validate_passive_fluid_source_ref` +
 //! `ValidatedPassiveFluidSourceRef`. Internal `is_valid` checks are pure
 //! liveness.
@@ -22,7 +22,7 @@
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
-use factory_types::{FluidNodeId, FluidRate, PassiveFluidSourceId};
+use factory_types::{FluidNodeId, FluidRate, PassiveFluidSourceGeneration, PassiveFluidSourceId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -43,7 +43,7 @@ pub struct PassiveFluidSourceArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u16>,
+    generations: Vec<PassiveFluidSourceGeneration>,
     /// Min-first set of reusable slot indices.
     free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
@@ -55,6 +55,7 @@ impl_tombstoned_arrays!(
     PassiveFluidSourceId,
     narrow,
     u16,
+    generation = PassiveFluidSourceGeneration,
     columns = [rate, node]
 );
 
@@ -71,7 +72,7 @@ impl PassiveFluidSourceArrays {
     pub fn add(&mut self, rate: FluidRate) -> PassiveFluidSourceId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.rate[idx] = rate;
             self.node[idx] = FluidNodeId::NONE;
@@ -81,7 +82,7 @@ impl PassiveFluidSourceArrays {
             let idx = self.rate.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(PassiveFluidSourceGeneration::ZERO);
             self.rate.push(rate);
             self.node.push(FluidNodeId::NONE);
             PassiveFluidSourceId::new(idx as u16)
@@ -273,7 +274,7 @@ mod tests {
         let src2 = sources.add(999);
         sources.node[src2.idx()] = node;
         assert_eq!(src2.idx(), src.idx());
-        assert_eq!(sources.generation(src2.idx()), Some(1));
+        assert_eq!(sources.generation(src2.idx()).map(u16::from), Some(1));
         assert_eq!(sources.rate(src2), Some(999));
         assert_eq!(sources.node(src2), Some(node));
     }
@@ -292,7 +293,7 @@ mod tests {
         assert_eq!(src2.idx(), 0);
         // Sidecar bumps on reuse; narrow ids compare equal but the
         // per-slot generation counter has advanced.
-        assert_eq!(sources.generation(src2.idx()), Some(1));
+        assert_eq!(sources.generation(src2.idx()).map(u16::from), Some(1));
         assert_eq!(sources.rate(src2), Some(200));
         assert_eq!(sources.alive_count(), 1);
     }

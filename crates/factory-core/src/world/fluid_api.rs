@@ -818,7 +818,7 @@ pub(super) fn add_tank_to_segment(
         network.add_tank_capacity(capacity);
     }
 
-    Ok((tank_id, generation))
+    Ok((tank_id, generation.raw()))
 }
 
 /// Segment-local equivalent of `Universe::remove_tank`. Removes the tank's
@@ -879,7 +879,7 @@ pub(super) fn add_passive_fluid_source_to_segment(
         .fluid_sources()
         .generation(source_id.idx())
         .expect("slot just allocated has a generation");
-    (source_id, generation)
+    (source_id, generation.raw())
 }
 
 /// Segment-local equivalent of `Universe::remove_passive_fluid_source`.
@@ -1810,7 +1810,11 @@ impl Universe {
             .segment_arc(r.segment)?
             .lock()
             .expect("segment lock poisoned");
-        segment.fluid_buffers().consumers.generation(r.local.idx())
+        segment
+            .fluid_buffers()
+            .consumers
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     /// Returns the current sidecar generation for a fluid producer, or
@@ -1820,7 +1824,11 @@ impl Universe {
             .segment_arc(r.segment)?
             .lock()
             .expect("segment lock poisoned");
-        segment.fluid_buffers().producers.generation(r.local.idx())
+        segment
+            .fluid_buffers()
+            .producers
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     /// Returns the current sidecar generation for a fluid network, or
@@ -3005,7 +3013,7 @@ mod fluid_tank_sidecar_tests {
 
     fn current_generation(universe: &Universe, r: FluidTankRef) -> Option<u16> {
         let seg = universe.segment_arc(r.segment)?.lock().unwrap();
-        seg.fluid_tanks().generation(r.local.idx())
+        seg.fluid_tanks().generation(r.local.idx()).map(Into::into)
     }
 
     #[test]
@@ -3185,7 +3193,9 @@ mod passive_fluid_source_sidecar_tests {
 
     fn current_generation(universe: &Universe, r: PassiveFluidSourceRef) -> Option<u16> {
         let seg = universe.segment_arc(r.segment)?.lock().unwrap();
-        seg.fluid_sources().generation(r.local.idx())
+        seg.fluid_sources()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]

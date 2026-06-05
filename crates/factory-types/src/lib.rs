@@ -162,6 +162,82 @@ macro_rules! define_ref_type {
     };
 }
 
+/// Defines a generation-counter newtype (#135) — a `#[repr(transparent)]`
+/// wrapper over `u16` for a `TombstonedArrays` generation sidecar.
+///
+/// Distinct per container so the type system blocks cross-wiring one sidecar's
+/// generation into another, at **0 runtime cost** (byte-identical archive;
+/// lowered back to `u16` at wire ingress via the generated `From<Self> for
+/// u16`, which `check_tombstoned_generation` calls through its `Into<u16>`
+/// bound).
+///
+/// Unlike [`define_simple_id!`] a generation is a wrapping counter — no `NONE`
+/// sentinel, no `DenseId` — and its inner field is **private** (#132): the
+/// storage column is the only in-sim producer of a non-trivial stamp.
+/// Constructed via `ZERO` (fresh slot), `bumped` (slot reuse), or `from_raw`
+/// (wire/test). Copies `define_simple_id!`'s exact derive + rkyv attribute so
+/// the archived layout matches a plain `u16`.
+macro_rules! define_generation {
+    ($(#[$meta:meta])* $name:ident) => {
+        $(#[$meta])*
+        #[derive(
+            Debug,
+            Clone,
+            Copy,
+            PartialEq,
+            Eq,
+            PartialOrd,
+            Ord,
+            Hash,
+            Default,
+            Serialize,
+            Deserialize,
+            Archive,
+            RkyvDeserialize,
+            RkyvSerialize,
+        )]
+        #[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
+        #[repr(transparent)]
+        pub struct $name(u16);
+
+        impl $name {
+            /// The initial generation for a freshly-allocated (never-reused) slot.
+            pub const ZERO: Self = $name(0);
+
+            /// Wraps a raw counter value into a typed stamp. The generation
+            /// storage column is the only in-sim producer of live stamps; this
+            /// also serves the wire/test paths where a `u16` crosses an ABA
+            /// boundary.
+            #[inline]
+            pub const fn from_raw(raw: u16) -> Self {
+                $name(raw)
+            }
+
+            /// The raw counter value — for the `u16` wire ref and the
+            /// `Into<u16>` bridge in `check_tombstoned_generation`.
+            #[inline]
+            pub const fn raw(self) -> u16 {
+                self.0
+            }
+
+            /// The next generation on slot **reuse** (wrapping). Wraparound is
+            /// unreachable within the liveness window — see the #76
+            /// drift-threshold precondition at `LIVENESS_TIMEOUT_TICKS`.
+            #[inline]
+            pub const fn bumped(self) -> Self {
+                $name(self.0.wrapping_add(1))
+            }
+        }
+
+        impl From<$name> for u16 {
+            #[inline]
+            fn from(g: $name) -> u16 {
+                g.0
+            }
+        }
+    };
+}
+
 // =============================================================================
 // Primitive Type Aliases
 // =============================================================================
@@ -540,98 +616,106 @@ pub enum NodeId {
 define_simple_id!(SlotLimitConfigId, u32);
 
 // =============================================================================
-// Station generation (ABA-defense sidecar value)
+// Generation newtypes (ABA-defense sidecar values, #135)
 // =============================================================================
+//
+// One `#[repr(transparent)]` newtype per `TombstonedArrays` generation sidecar,
+// via `define_generation!`, so the type system blocks cross-wiring one
+// container's generation into another (0 runtime cost; lowered to `u16` at wire
+// ingress). `StationGeneration` additionally rides the deferred `CoreEffect` /
+// `SchedulerEventKind` carriers; every other generation is wire-ingress-only.
 
-/// A station row's ABA-defense generation counter, as carried on
-/// `CoreEffect` / `SchedulerEventKind` — the stamp captured from the
-/// `SegmentStationArrays` `generations` sidecar (which bumps on slot REUSE)
-/// at the moment an effect is built.
-///
-/// It is the **element type of the `SegmentStationArrays.generations` storage
-/// column** (`TombstonedArrays::Generation`, #135), so the stamp is *born
-/// typed*: the `generation()` accessor returns `Option<StationGeneration>` and
-/// the `CoreEffect` / `SchedulerEventKind` carriers propagate it without
-/// re-wrapping a bare `u16`. The wire ref still carries a `u16`
-/// (`validate_station_ref`), bridged via `From<StationGeneration> for u16`.
-/// Sibling sidecars such as `StationPowerBuffers.generations` stay `Vec<u16>`
-/// (a *different* validation path — `PowerConsumerId` staleness — that never
-/// compares against a `StationGeneration`); the type system now *enforces* that
-/// separation the #123 doc once only asserted in prose (#130 item 1 — giving
-/// the power sidecar its own newtype — is left as an opt-in follow-up).
-///
-/// Byte-identical on the wire to the bare `u16` it replaced — no
-/// SAVE/PROTOCOL/SPATIAL_PROTOCOL bump. The mechanism is rkyv's derive, which
-/// emits a single-field `#[repr(C)]` archived wrapper over `ArchivedU16`, so
-/// the archived layout matches a plain `u16`. The source-side
-/// `#[repr(transparent)]` documents the in-memory intent but is *not* what
-/// makes the archive byte-identical (the source repr is not propagated to the
-/// archived type).
-///
-/// Not an ID (no `NONE` sentinel — it's a wrapping counter), so it is defined
-/// directly rather than via `define_simple_id!`. It copies the IDs' exact
-/// derive list + rkyv attribute so it archives identically, but — unlike the
-/// `pub`-field `define_simple_id!` convention — its inner field is **private**
-/// (#132/#135): constructed via [`from_raw`](Self::from_raw) /
-/// [`bumped`](Self::bumped) / [`ZERO`](Self::ZERO), so the storage column is
-/// the only in-sim producer of a non-trivial stamp.
-#[derive(
-    Debug,
-    Clone,
-    Copy,
-    PartialEq,
-    Eq,
-    PartialOrd,
-    Ord,
-    Hash,
-    Default,
-    Serialize,
-    Deserialize,
-    Archive,
-    RkyvDeserialize,
-    RkyvSerialize,
-)]
-#[rkyv(derive(Hash, PartialEq, Eq, PartialOrd, Ord))]
-#[repr(transparent)]
-pub struct StationGeneration(u16);
-
-impl StationGeneration {
-    /// The initial generation for a freshly-allocated (never-reused) slot.
-    pub const ZERO: Self = StationGeneration(0);
-
-    /// Wraps a raw counter value into a typed stamp.
+define_generation!(
+    /// ABA-defense generation for `SegmentStationArrays` (`StationId`).
     ///
-    /// The `SegmentStationArrays.generations` column is the only in-sim
-    /// producer of live stamps; this constructor additionally serves the
-    /// wire/test paths where a `u16` crosses an ABA boundary.
-    #[inline]
-    pub const fn from_raw(raw: u16) -> Self {
-        StationGeneration(raw)
-    }
+    /// The one generation that also rides a *deferred* carrier: it is stamped
+    /// onto `CoreEffect` / `SchedulerEventKind` when a drone effect is enqueued
+    /// and re-checked against the column at apply time (`station_aba_ok`), on
+    /// top of the shared wire-ingress `validate_station_ref` path. The archived
+    /// layout matches a plain `u16` (rkyv emits a single-field `#[repr(C)]`
+    /// wrapper over `ArchivedU16`), so it is byte-identical on the wire — no
+    /// SAVE/PROTOCOL bump. #123/#135.
+    StationGeneration
+);
 
-    /// The raw counter value — for the `u16` wire ref and the `Into<u16>`
-    /// bridge in `check_tombstoned_generation`.
-    #[inline]
-    pub const fn raw(self) -> u16 {
-        self.0
-    }
-
-    /// The next generation on slot **reuse** (wrapping).
+define_generation!(
+    /// ABA-defense generation for `StationPowerBuffers` (`PowerConsumerId`).
     ///
-    /// Wraparound is unreachable within the liveness window — see the #76
-    /// drift-threshold precondition documented at `LIVENESS_TIMEOUT_TICKS`.
-    #[inline]
-    pub const fn bumped(self) -> Self {
-        StationGeneration(self.0.wrapping_add(1))
-    }
-}
+    /// Sibling of [`StationGeneration`]: the #123/#130 docs name this exact
+    /// pair as the cross-confusion the distinct newtypes prevent. Wire-ingress
+    /// only (`validate_power_consumer_ref`) — never rides a deferred carrier.
+    PowerConsumerGeneration
+);
 
-impl From<StationGeneration> for u16 {
-    #[inline]
-    fn from(g: StationGeneration) -> u16 {
-        g.0
-    }
-}
+define_generation!(
+    /// ABA-defense generation for `FactoryArrays` (`FactoryId`).
+    FactoryGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `BeltSleepArrays` (`BeltId`).
+    BeltGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `RouterArrays` (`RouterId`).
+    RouterGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `StorageArrays` (`StorageId`).
+    StorageGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `ConnectionBufferArrays` (`ConnectionBufferId`).
+    ConnectionBufferGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `FluidTankArrays` (`FluidTankId`).
+    FluidTankGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `PassiveFluidSourceArrays` (`PassiveFluidSourceId`).
+    PassiveFluidSourceGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `FluidConsumerBufferArrays` (`FluidConsumerId`).
+    FluidConsumerGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `FluidProducerBufferArrays` (`FluidProducerId`).
+    FluidProducerGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `EnergyBufferArrays` (`EnergyBufferId`).
+    EnergyBufferGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `PassiveConsumerArrays` (`PassiveConsumerId`).
+    PassiveConsumerGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `ActivePowerBufferArrays` (`ActivePowerBufferId`).
+    ActivePowerBufferGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `PassiveGeneratorArrays` (`PassiveGeneratorId`).
+    PassiveGeneratorGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `CyclicGeneratorArrays` (`CyclicGeneratorId`).
+    CyclicGeneratorGeneration
+);
 
 // =============================================================================
 // World ID (Universe-scoped)

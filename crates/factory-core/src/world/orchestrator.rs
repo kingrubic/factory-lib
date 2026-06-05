@@ -1121,7 +1121,10 @@ impl Universe {
     pub fn storage_generation(&self, r: StorageRef) -> Option<u16> {
         let seg_arc = self.segment(r.segment)?;
         let segment = seg_arc.lock().ok()?;
-        segment.storage_arrays().generation(r.local.idx())
+        segment
+            .storage_arrays()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     /// Validates an external `StorageRef` against the server's current
@@ -3241,7 +3244,9 @@ mod connection_buffer_sidecar_tests {
     fn current_generation(universe: &Universe, r: ConnectionBufferRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.connection_buffers().generation(r.local.idx())
+        seg.connection_buffers()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]
@@ -3408,7 +3413,9 @@ mod router_sidecar_tests {
     fn current_generation(universe: &Universe, r: RouterRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.router_arrays().generation(r.local.idx())
+        seg.router_arrays()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]
@@ -3577,7 +3584,9 @@ mod belt_sidecar_tests {
     fn current_generation(universe: &Universe, r: BeltRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.belt_sleep_arrays().generation(r.local.idx())
+        seg.belt_sleep_arrays()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]
@@ -3799,7 +3808,9 @@ mod factory_sidecar_tests {
     fn current_generation(universe: &Universe, r: FactoryRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.factory_arrays().generation(r.local.idx())
+        seg.factory_arrays()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]
@@ -4048,7 +4059,9 @@ mod power_consumer_sidecar_tests {
     fn current_generation(universe: &Universe, r: PowerConsumerRef) -> Option<u16> {
         let seg_arc = universe.segment(r.segment)?;
         let seg = seg_arc.lock().unwrap();
-        seg.power_buffers().generation(r.local.idx())
+        seg.power_buffers()
+            .generation(r.local.idx())
+            .map(Into::into)
     }
 
     #[test]
@@ -4845,7 +4858,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .energy_buffer_arrays
-                .generation(id.idx()),
+                .generation(id.idx())
+                .map(u16::from),
             Some(0)
         );
         universe.validate_energy_buffer_ref(world, id, 0).unwrap();
@@ -4868,7 +4882,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .energy_buffer_arrays
-                .generation(id1.idx()),
+                .generation(id1.idx())
+                .map(u16::from),
             Some(1)
         );
 
@@ -4938,7 +4953,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .passive_consumer_arrays
-                .generation(id1.idx()),
+                .generation(id1.idx())
+                .map(u16::from),
             Some(1)
         );
         let err = universe
@@ -4988,7 +5004,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .passive_generator_arrays
-                .generation(id1.idx()),
+                .generation(id1.idx())
+                .map(u16::from),
             Some(1)
         );
         assert!(matches!(
@@ -5050,7 +5067,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .cyclic_generator_arrays
-                .generation(id1.idx()),
+                .generation(id1.idx())
+                .map(u16::from),
             Some(1)
         );
         assert!(matches!(
@@ -5102,7 +5120,8 @@ mod world_power_sidecar_tests {
                 .world_data(WorldId(0))
                 .unwrap()
                 .active_power_buffer_arrays
-                .generation(id1.idx()),
+                .generation(id1.idx())
+                .map(u16::from),
             Some(1)
         );
         assert!(matches!(

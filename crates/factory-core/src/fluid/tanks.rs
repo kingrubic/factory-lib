@@ -7,7 +7,7 @@
 //! ## Slot lifecycle invariants
 //!
 //! `FluidTankId` is a narrow `u16` slot index (post-#82); the per-slot
-//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! `generations: Vec<FluidTankGeneration>` sidecar lives inside this struct and is consulted
 //! only at wire ingress via `Universe::validate_fluid_tank_ref` +
 //! `ValidatedFluidTankRef`. Internal `is_valid` checks are pure liveness.
 //!
@@ -21,7 +21,7 @@
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
-use factory_types::{FluidNodeId, FluidTankId, FluidVolume};
+use factory_types::{FluidNodeId, FluidTankGeneration, FluidTankId, FluidVolume};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
 
@@ -41,7 +41,7 @@ pub struct FluidTankArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u16>,
+    generations: Vec<FluidTankGeneration>,
     /// Min-first set of reusable slot indices.
     free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
@@ -53,6 +53,7 @@ impl_tombstoned_arrays!(
     FluidTankId,
     narrow,
     u16,
+    generation = FluidTankGeneration,
     columns = [capacity, node]
 );
 
@@ -66,7 +67,7 @@ impl FluidTankArrays {
     pub fn add(&mut self, capacity: FluidVolume, node: FluidNodeId) -> FluidTankId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.capacity[idx] = capacity;
             self.node[idx] = node;
@@ -76,7 +77,7 @@ impl FluidTankArrays {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(FluidTankGeneration::ZERO);
             self.capacity.push(capacity);
             self.node.push(node);
             FluidTankId::new(idx as u16)
@@ -231,7 +232,7 @@ mod tests {
         // `Universe::validate_fluid_tank_ref` via the sidecar.
         let tank2 = tanks.add(9999, node);
         assert_eq!(tank2.idx(), tank.idx());
-        assert_eq!(tanks.generation(tank2.idx()), Some(1));
+        assert_eq!(tanks.generation(tank2.idx()).map(u16::from), Some(1));
         assert_eq!(tanks.capacity(tank2), Some(9999));
         assert_eq!(tanks.node(tank2), Some(node));
     }
@@ -251,7 +252,7 @@ mod tests {
         assert_eq!(tank2.idx(), 0);
         // Sidecar bumps on reuse; narrow ids compare equal but the
         // per-slot generation counter has advanced.
-        assert_eq!(tanks.generation(tank2.idx()), Some(1));
+        assert_eq!(tanks.generation(tank2.idx()).map(u16::from), Some(1));
         assert_eq!(tanks.capacity(tank2), Some(2000));
         assert_eq!(tanks.alive_count(), 1);
     }

@@ -28,7 +28,7 @@ use crate::logistics::storage::Storage;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
-use factory_types::StorageId;
+use factory_types::{StorageGeneration, StorageId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
 
@@ -47,14 +47,21 @@ pub struct StorageArrays {
     /// Per-slot generation counters. Bumped on slot reuse via `add`. Used
     /// only by `Universe::validate_storage_ref` for wire-level ABA protection;
     /// `is_valid` itself is pure liveness on the narrow-id path.
-    generations: Vec<u16>,
+    generations: Vec<StorageGeneration>,
     /// Min-first set of reusable slot indices.
     free_list: BTreeSet<u16>,
     /// Number of dead (tombstoned) slots.
     dead_count: usize,
 }
 
-impl_tombstoned_arrays!(StorageArrays, StorageId, narrow, u16, columns = [items]);
+impl_tombstoned_arrays!(
+    StorageArrays,
+    StorageId,
+    narrow,
+    u16,
+    generation = StorageGeneration,
+    columns = [items]
+);
 
 impl StorageArrays {
     /// Creates an empty container.
@@ -69,7 +76,7 @@ impl StorageArrays {
     pub fn add(&mut self, storage: Storage) -> StorageId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.items[idx] = storage;
             self.dead_count -= 1;
@@ -78,7 +85,7 @@ impl StorageArrays {
             let idx = self.items.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(StorageGeneration::ZERO);
             self.items.push(storage);
             StorageId::new(idx as u16)
         }
@@ -212,7 +219,7 @@ mod tests {
         assert_eq!(b, StorageId::new(1));
         assert_eq!(c, StorageId::new(2));
         assert_eq!(arr.alive_count(), 3);
-        assert_eq!(arr.generation(0), Some(0));
+        assert_eq!(arr.generation(0).map(u16::from), Some(0));
 
         assert!(arr.remove(b, None));
         assert_eq!(arr.alive_count(), 2);
@@ -221,7 +228,7 @@ mod tests {
         let d = arr.add(mk());
         assert_eq!(d, StorageId::new(1), "should reuse slot 1");
         assert_eq!(
-            arr.generation(1),
+            arr.generation(1).map(u16::from),
             Some(1),
             "reused slot bumps generation sidecar"
         );

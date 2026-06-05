@@ -5168,7 +5168,7 @@ fn add_factory_to_segment(
     set_slot(
         &mut result.added_factories,
         pending_id.0,
-        (factory_id, generation),
+        (factory_id, generation.raw()),
     );
     Ok(())
 }
@@ -5203,7 +5203,7 @@ fn add_storage_to_segment(
     set_slot(
         &mut result.added_storages,
         pending_id.0,
-        (storage_id, generation),
+        (storage_id, generation.raw()),
     );
     Ok(())
 }
@@ -5554,7 +5554,7 @@ fn add_router_to_segment(
     set_slot(
         &mut result.added_routers,
         pending_id.0,
-        (router_id, router_generation),
+        (router_id, router_generation.raw()),
     );
 
     if spec.priority_input_count > 0
@@ -5629,7 +5629,7 @@ fn add_edge_to_segment(
     set_slot(
         &mut result.added_belts,
         pending_id.0,
-        (belt_id, belt_generation),
+        (belt_id, belt_generation.raw()),
     );
     Ok(())
 }
@@ -9198,8 +9198,14 @@ mod tests {
 
         assert_eq!(factory1.idx(), 0);
         assert_eq!(factory2.idx(), 1);
-        assert_eq!(segment.factory_arrays().generation(0), Some(0));
-        assert_eq!(segment.factory_arrays().generation(1), Some(0));
+        assert_eq!(
+            segment.factory_arrays().generation(0).map(u16::from),
+            Some(0)
+        );
+        assert_eq!(
+            segment.factory_arrays().generation(1).map(u16::from),
+            Some(0)
+        );
 
         // Remove the first factory
         {
@@ -9230,7 +9236,10 @@ mod tests {
 
         // Slot 0 is reused with the sidecar bumped to 1.
         assert_eq!(factory3.idx(), 0);
-        assert_eq!(segment.factory_arrays().generation(0), Some(1));
+        assert_eq!(
+            segment.factory_arrays().generation(0).map(u16::from),
+            Some(1)
+        );
         assert!(segment.factory_arrays().is_valid(factory3));
 
         // Post-#81: `factory1` and `factory3` are equal as narrow ids —

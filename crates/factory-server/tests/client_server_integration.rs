@@ -2092,7 +2092,7 @@ fn determinism_two_clients_agree_on_state_hash() {
             .map(factory_types::FactoryId::new)
             .find(|id| arrays.is_valid(*id))?;
         let generation = arrays.generation(id.to_index())?;
-        Some((id, generation))
+        Some((id, generation.raw()))
     };
 
     let mut request_id: u64 = 0;
@@ -2467,7 +2467,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             .generation(original_id.to_index())
             .unwrap()
     };
-    assert_eq!(reused_generation, 1, "slot should have been reused");
+    assert_eq!(reused_generation.raw(), 1, "slot should have been reused");
 
     // 4. Submit a batch citing `Existing { id, generation: 0 }` — stale.
     //    Server's wire validator filters it; client's (now matching

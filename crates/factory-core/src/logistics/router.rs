@@ -133,7 +133,7 @@ use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::ConnectionBufferId;
-use factory_types::{RouterId, TICK_NEVER, Ticks};
+use factory_types::{RouterGeneration, RouterId, TICK_NEVER, Ticks};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
 
@@ -342,7 +342,7 @@ pub struct RouterClassificationResult {
 /// keys with a `PackedBitmap` liveness bitmap and parallel `Vec` columns.
 ///
 /// `RouterId` is a narrow `u16` slot index (post-#79); the per-slot
-/// `generations: Vec<u16>` sidecar lives inside this struct and is
+/// `generations: Vec<RouterGeneration>` sidecar lives inside this struct and is
 /// consulted only at wire ingress via
 /// `Universe::validate_router_ref` + `ValidatedRouterRef`. Internal
 /// `is_valid` checks are pure liveness.
@@ -396,7 +396,7 @@ pub struct RouterArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u16>,
+    generations: Vec<RouterGeneration>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Min-first set of reusable slot indices (from removed routers).
@@ -460,7 +460,7 @@ impl RouterArrays {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             // Reuse a tombstoned slot
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.wake_at_tick[idx] = 1; // Schedule for tick 1
 
@@ -487,7 +487,7 @@ impl RouterArrays {
             let id = RouterId::new(idx as u16);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(RouterGeneration::ZERO);
             self.wake_at_tick.push(1); // Schedule for tick 1
 
             // Empty connection lists — ports added via append_port when belts connect
@@ -1355,6 +1355,7 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
     RouterId,
     narrow,
     u16,
+    generation = RouterGeneration,
     columns = [
         wake_at_tick,
         input_rr_indices,

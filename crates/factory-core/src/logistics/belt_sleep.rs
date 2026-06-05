@@ -12,7 +12,7 @@ use crate::logistics::belt_endpoints::{
 };
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
-use factory_types::{BeltId, TICK_NEVER, Ticks};
+use factory_types::{BeltGeneration, BeltId, TICK_NEVER, Ticks};
 use std::collections::BTreeSet;
 
 // =============================================================================
@@ -27,7 +27,7 @@ use std::collections::BTreeSet;
 /// ## Slot lifecycle invariants
 ///
 /// `BeltId` is a narrow `u16` slot index (post-#80); the per-slot
-/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+/// `generations: Vec<BeltGeneration>` sidecar lives inside this struct and is consulted
 /// only at wire ingress via `Universe::validate_belt_ref` + `ValidatedBeltRef`.
 /// Internal `is_valid` checks are pure liveness.
 ///
@@ -42,7 +42,7 @@ pub struct BeltSleepArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u16>,
+    generations: Vec<BeltGeneration>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Min-first set of reusable slot indices (from removed belts).
@@ -87,7 +87,7 @@ impl BeltSleepArrays {
         let wake_tick = current_tick + 1;
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.wake_at_tick[idx] = wake_tick;
             self.last_computed_tick[idx] = current_tick;
@@ -97,7 +97,7 @@ impl BeltSleepArrays {
             let idx = self.wake_at_tick.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(BeltGeneration::ZERO);
             self.wake_at_tick.push(wake_tick);
             self.last_computed_tick.push(current_tick);
             BeltId::new(idx as u16)
@@ -333,6 +333,7 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
     BeltId,
     narrow,
     u16,
+    generation = BeltGeneration,
     columns = [wake_at_tick, last_computed_tick]
 );
 

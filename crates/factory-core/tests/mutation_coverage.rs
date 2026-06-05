@@ -1911,7 +1911,8 @@ fn test_factory_create_remove_create_reuses_slots() {
         .generation(factory_id_1.idx())
         .expect("slot in range");
     assert_ne!(
-        sidecar, 0,
+        sidecar.raw(),
+        0,
         "sidecar should be bumped after remove+reuse of the slot"
     );
 
@@ -1981,7 +1982,10 @@ fn test_router_create_remove_create_reuses_slots() {
         "second router should reuse the same slot index"
     );
     assert_ne!(
-        segment.router_arrays().generation(router_id_2.idx()),
+        segment
+            .router_arrays()
+            .generation(router_id_2.idx())
+            .map(u16::from),
         Some(0),
         "reused slot should have a non-zero sidecar generation"
     );

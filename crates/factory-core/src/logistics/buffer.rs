@@ -25,7 +25,9 @@ use crate::logistics::config::{SlotLimitConfig, SlotLimitConfigRegistry, StackSi
 use crate::logistics::{MultiStack, Stack};
 use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
-use factory_types::{ConnectionBufferId, ItemType, SlotLimitConfigId, StorageId};
+use factory_types::{
+    ConnectionBufferGeneration, ConnectionBufferId, ItemType, SlotLimitConfigId, StorageId,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
 
@@ -1484,7 +1486,7 @@ pub struct ConnectionBufferArrays {
     buffers: Vec<ConnectionBuffer>,
     /// Per-slot generation sidecar for wire-level ABA defense. Bumped on
     /// slot reuse in `allocate`; never read by internal `is_valid`.
-    generations: Vec<u16>,
+    generations: Vec<ConnectionBufferGeneration>,
     /// Bitmap tracking which slots are alive.
     is_alive: PackedBitmap,
     /// Min-first set of reusable slot indices.
@@ -1541,7 +1543,7 @@ impl ConnectionBufferArrays {
     pub(crate) fn allocate(&mut self, buffer: ConnectionBuffer) -> ConnectionBufferId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.buffers[idx] = buffer;
             self.is_alive.set(idx);
             self.dead_count -= 1;
@@ -1549,7 +1551,7 @@ impl ConnectionBufferArrays {
         } else {
             let idx = self.buffers.len();
             self.buffers.push(buffer);
-            self.generations.push(0);
+            self.generations.push(ConnectionBufferGeneration::ZERO);
             // Resize bitmap to accommodate new index
             if idx >= self.is_alive.len() {
                 self.is_alive.resize(idx + 1);
@@ -2021,6 +2023,7 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
     ConnectionBufferId,
     narrow,
     u16,
+    generation = ConnectionBufferGeneration,
     columns = [buffers]
 );
 
@@ -2274,7 +2277,7 @@ mod tests {
         assert_eq!(buffers.len(), 2);
         assert_eq!(id3.0, id1.0, "reused slot must share the index");
         let gen_after = buffers.generation(id3.idx()).unwrap();
-        assert_eq!(gen_after, gen_before.wrapping_add(1));
+        assert_eq!(gen_after, gen_before.bumped());
 
         // is_valid no longer distinguishes stale ids from fresh ones once the
         // slot has been reused — that is wire-ingress's job via the sidecar.

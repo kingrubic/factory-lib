@@ -9,7 +9,8 @@
 //! `EnergyBufferId`, `PassiveConsumerId`, `PassiveGeneratorId`,
 //! `CyclicGeneratorId`, and `ActivePowerBufferId` are narrow `u32` slot
 //! indices (post-#83). Each of the five SoA containers carries a per-slot
-//! `generations: Vec<u16>` sidecar that is consulted only at wire ingress
+//! `generations` sidecar (a distinct `*Generation` newtype per container)
+//! that is consulted only at wire ingress
 //! via `Universe::validate_*_ref` + the corresponding `Validated*Ref` newtype.
 //! Internal `is_valid` checks are pure liveness (`is_alive` bitmap).
 //!
@@ -31,9 +32,11 @@ use crate::utils::packed_bitmap::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    ActivePowerBufferId, CompactEnergy, CompactPower, CyclicGeneratorId, Energy, EnergyBufferId,
-    FactoryRef, PassiveConsumerId, PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId,
-    PowerRemainder, PowerRole, PoweredEntityId, Ticks,
+    ActivePowerBufferGeneration, ActivePowerBufferId, CompactEnergy, CompactPower,
+    CyclicGeneratorGeneration, CyclicGeneratorId, Energy, EnergyBufferGeneration, EnergyBufferId,
+    FactoryRef, PassiveConsumerGeneration, PassiveConsumerId, PassiveGeneratorGeneration,
+    PassiveGeneratorId, Power, PowerNetworkId, PowerNodeId, PowerRemainder, PowerRole,
+    PoweredEntityId, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{BTreeSet, HashSet};
@@ -71,7 +74,7 @@ pub(crate) const POWER_CHANGED_BIT: u8 = 0b10;
 pub(crate) struct EnergyBufferArrays {
     // === TOMBSTONE TRACKING ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<EnergyBufferGeneration>,
     pub(crate) dead_count: usize,
     pub(crate) free_list: BTreeSet<u32>,
 
@@ -92,7 +95,7 @@ impl EnergyBufferArrays {
     pub(crate) fn add(&mut self, capacity: CompactEnergy) -> EnergyBufferId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.capacity[idx] = capacity;
             self.charge[idx] = 0;
@@ -103,7 +106,7 @@ impl EnergyBufferArrays {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.capacity.push(capacity);
             self.charge.push(0);
             self.node.push(PowerNodeId::NONE);
@@ -139,6 +142,7 @@ impl_tombstoned_arrays!(
     EnergyBufferId,
     narrow,
     u32,
+    generation = EnergyBufferGeneration,
     columns = [capacity, charge, node]
 );
 
@@ -155,7 +159,7 @@ impl_tombstoned_arrays!(
 pub(crate) struct PassiveConsumerArrays {
     // === TOMBSTONE TRACKING ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<PassiveConsumerGeneration>,
     pub(crate) dead_count: usize,
     pub(crate) free_list: BTreeSet<u32>,
 
@@ -174,7 +178,7 @@ impl PassiveConsumerArrays {
     pub(crate) fn add(&mut self, power: CompactPower) -> PassiveConsumerId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.power[idx] = power;
             self.node[idx] = PowerNodeId::NONE;
@@ -184,7 +188,7 @@ impl PassiveConsumerArrays {
             let idx = self.power.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.power.push(power);
             self.node.push(PowerNodeId::NONE);
             PassiveConsumerId::new(idx as u32)
@@ -208,6 +212,7 @@ impl_tombstoned_arrays!(
     PassiveConsumerId,
     narrow,
     u32,
+    generation = PassiveConsumerGeneration,
     columns = [power, node]
 );
 
@@ -224,7 +229,7 @@ impl_tombstoned_arrays!(
 pub(crate) struct PassiveGeneratorArrays {
     // === TOMBSTONE TRACKING ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<PassiveGeneratorGeneration>,
     pub(crate) dead_count: usize,
     pub(crate) free_list: BTreeSet<u32>,
 
@@ -243,7 +248,7 @@ impl PassiveGeneratorArrays {
     pub(crate) fn add(&mut self, output: CompactPower) -> PassiveGeneratorId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.output[idx] = output;
             self.node[idx] = PowerNodeId::NONE;
@@ -253,7 +258,7 @@ impl PassiveGeneratorArrays {
             let idx = self.output.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.output.push(output);
             self.node.push(PowerNodeId::NONE);
             PassiveGeneratorId::new(idx as u32)
@@ -277,6 +282,7 @@ impl_tombstoned_arrays!(
     PassiveGeneratorId,
     narrow,
     u32,
+    generation = PassiveGeneratorGeneration,
     columns = [output, node]
 );
 
@@ -293,7 +299,7 @@ impl_tombstoned_arrays!(
 pub(crate) struct CyclicGeneratorArrays {
     // === TOMBSTONE TRACKING ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<CyclicGeneratorGeneration>,
     pub(crate) dead_count: usize,
     pub(crate) free_list: BTreeSet<u32>,
 
@@ -319,7 +325,7 @@ impl CyclicGeneratorArrays {
     ) -> CyclicGeneratorId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.cycle_id[idx] = cycle_id;
             self.peak_power[idx] = peak_power;
@@ -330,7 +336,7 @@ impl CyclicGeneratorArrays {
             let idx = self.cycle_id.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.cycle_id.push(cycle_id);
             self.peak_power.push(peak_power);
             self.node.push(node);
@@ -356,6 +362,7 @@ impl_tombstoned_arrays!(
     CyclicGeneratorId,
     narrow,
     u32,
+    generation = CyclicGeneratorGeneration,
     columns = [cycle_id, peak_power, node]
 );
 
@@ -376,7 +383,7 @@ impl_tombstoned_arrays!(
 pub(crate) struct ActivePowerBufferArrays {
     // === TOMBSTONE TRACKING ===
     pub(crate) is_alive: PackedBitmap,
-    pub(crate) generations: Vec<u16>,
+    pub(crate) generations: Vec<ActivePowerBufferGeneration>,
     pub(crate) dead_count: usize,
     pub(crate) free_list: BTreeSet<u32>,
 
@@ -409,7 +416,7 @@ impl ActivePowerBufferArrays {
     ) -> ActivePowerBufferId {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.capacity[idx] = capacity;
             self.charge[idx] = 0;
@@ -423,7 +430,7 @@ impl ActivePowerBufferArrays {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(Default::default());
             self.capacity.push(capacity);
             self.charge.push(0);
             self.energy_remainder.push(0);
@@ -465,6 +472,7 @@ impl_tombstoned_arrays!(
     ActivePowerBufferId,
     narrow,
     u32,
+    generation = ActivePowerBufferGeneration,
     columns = [
         capacity,
         charge_rate,

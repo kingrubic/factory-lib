@@ -209,9 +209,10 @@ use crate::utils::FlatVecMap;
 use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::{TombstonedArrays, WakeableArrays};
 use factory_types::{
-    CompactFluidVolume, ConnectionBufferId, FactoryId, FluidBatch, FluidConsumerId, FluidNetworkId,
-    FluidProducerId, FluidRequirement, FluidType, FluidVolume, ItemBatch, ItemType, PowerNetworkId,
-    PowerNodeId, PowerRole, ResearchContribution, SlotLimitConfigId, TICK_NEVER, Ticks,
+    CompactFluidVolume, ConnectionBufferId, FactoryGeneration, FactoryId, FluidBatch,
+    FluidConsumerId, FluidNetworkId, FluidProducerId, FluidRequirement, FluidType, FluidVolume,
+    ItemBatch, ItemType, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution,
+    SlotLimitConfigId, TICK_NEVER, Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -822,7 +823,7 @@ pub enum FactoryStatus {
 /// ## Slot lifecycle invariants
 ///
 /// `FactoryId` is a narrow `u16` slot index (post-#81); the per-slot
-/// `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+/// `generations: Vec<FactoryGeneration>` sidecar lives inside this struct and is consulted
 /// only at wire ingress via `Universe::validate_factory_ref` +
 /// `ValidatedFactoryRef`. Internal `is_valid` checks are pure liveness
 /// (`is_alive.get(idx)`).
@@ -844,7 +845,7 @@ pub struct FactoryArrays {
     /// Whether each slot is alive (not removed). Used for validity checks.
     is_alive: PackedBitmap,
     /// Generation counter per slot. Incremented on removal for ABA protection.
-    generations: Vec<u16>,
+    generations: Vec<FactoryGeneration>,
     /// Number of dead (tombstoned) slots. Used to trigger compaction.
     dead_count: usize,
     /// Min-first set of reusable slot indices (from removed factories).
@@ -977,7 +978,7 @@ impl FactoryArrays {
         if let Some(reuse_idx) = self.free_list.pop_first() {
             // Reuse a tombstoned slot
             let idx = reuse_idx as usize;
-            let generation = self.generations[idx].wrapping_add(1);
+            let generation = self.generations[idx].bumped();
             self.generations[idx] = generation;
             self.is_alive.set(idx);
             self.wake_at_tick[idx] = 1; // Schedule for tick 1
@@ -1001,7 +1002,7 @@ impl FactoryArrays {
 
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(FactoryGeneration::ZERO);
             self.wake_at_tick.push(1); // Schedule for tick 1
             self.remaining_ticks_in_cycle.push(0);
             self.last_computed_tick.push(0);
@@ -3643,6 +3644,7 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
     FactoryId,
     narrow,
     u16,
+    generation = FactoryGeneration,
     columns = [
         wake_at_tick,
         remaining_ticks_in_cycle,

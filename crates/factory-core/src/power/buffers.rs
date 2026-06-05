@@ -6,7 +6,7 @@
 //! ## Slot lifecycle invariants
 //!
 //! `PowerConsumerId` is a narrow `u16` slot index (post-#82); the per-slot
-//! `generations: Vec<u16>` sidecar lives inside this struct and is consulted
+//! `generations: Vec<PowerConsumerGeneration>` sidecar lives inside this struct and is consulted
 //! only at wire ingress via `Universe::validate_power_consumer_ref` +
 //! `ValidatedPowerConsumerRef`. Internal `is_valid` checks are pure liveness.
 //!
@@ -23,7 +23,8 @@ use crate::utils::PackedBitmap;
 use crate::utils::soa_lifecycle::TombstonedArrays;
 use crate::utils::soa_macros::impl_tombstoned_arrays;
 use factory_types::{
-    CompactEnergy, CompactPower, Power, PowerConsumerId, PowerNetworkId, PowerRemainder, StationId,
+    CompactEnergy, CompactPower, Power, PowerConsumerGeneration, PowerConsumerId, PowerNetworkId,
+    PowerRemainder, StationId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeSet;
@@ -89,7 +90,7 @@ pub struct StationPowerBuffers {
 
     // === Generational slot reuse ===
     /// Per-slot generation counters for stale ID detection.
-    generations: Vec<u16>,
+    generations: Vec<PowerConsumerGeneration>,
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Min-first set of reusable slot indices.
@@ -103,6 +104,7 @@ impl_tombstoned_arrays!(
     PowerConsumerId,
     narrow,
     u16,
+    generation = PowerConsumerGeneration,
     columns = [
         energy_buffers,
         reserved_energy,
@@ -149,7 +151,7 @@ impl StationPowerBuffers {
 
         if let Some(reuse_idx) = self.free_list.pop_first() {
             let idx = reuse_idx as usize;
-            self.generations[idx] = self.generations[idx].wrapping_add(1);
+            self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
             self.energy_buffers[idx] = 0;
             self.reserved_energy[idx] = 0;
@@ -175,7 +177,7 @@ impl StationPowerBuffers {
             self.is_charging_online.resize(idx + 1);
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(0);
+            self.generations.push(PowerConsumerGeneration::ZERO);
             PowerConsumerId::new(idx as u16)
         }
     }
@@ -724,7 +726,7 @@ mod tests {
         // counter has advanced — wire-level ABA protection consults
         // `generation(idx)` via `Universe::validate_power_consumer_ref`.
         assert_eq!(id2.idx(), 0);
-        assert_eq!(buffers.generation(id2.idx()), Some(1));
+        assert_eq!(buffers.generation(id2.idx()).map(u16::from), Some(1));
         assert_eq!(buffers.buffer_level(id2), 0);
         assert!(buffers.is_valid(id2));
     }
@@ -778,7 +780,7 @@ mod tests {
             buffers.add_station_consumer(Some(PowerNetworkId(0)), 2000, 200, StationId::new(1));
 
         assert_eq!(id2.idx(), id1.idx());
-        assert_eq!(buffers.generation(id2.idx()), Some(1));
+        assert_eq!(buffers.generation(id2.idx()).map(u16::from), Some(1));
         assert_eq!(buffers.buffer_level(id2), 0);
         assert!(buffers.is_valid(id2));
     }
