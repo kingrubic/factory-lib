@@ -8,6 +8,8 @@ High-level architecture and roadmap for the authoritative simulation server in `
 
 **Phases 0, 1, 1.5, 1.6, 2, and 3 have all landed** (see [`networking.md`](networking.md), [`drone-subsystem.md`](drone-subsystem.md), [`universe-mutation-audit.md`](universe-mutation-audit.md) for the resulting design surface). This doc is now forward-looking for Phase 4 onward.
 
+**Doc vs. issue tracking.** This doc explains how the server *works* (the WHY and high-level WHAT). **Outstanding-work planning lives in GitHub issues, not here** — the wire-ABA residual items are tracked under umbrella **#137**. Keep the two loosely in sync: when planning/TODO detail accretes here (e.g. the "Outstanding" list below), prefer migrating it into issues and leaving the doc to explain the code. Rule of thumb — issues are the source of truth for *what's left to do*; this doc for *how it works*.
+
 ## 1. Purpose & scope
 
 ### In scope
@@ -526,9 +528,9 @@ For universe-mutation ops (`SetResearchCap`, `UpdateResearchBlocked`): no short-
 
 ### Outstanding
 - **universe-mutation-ops, remaining slices** (§6.4 children) — slot-limit / transport-cost / stack-size / world lifecycle / drone-network lifecycle ops. Per-slice issues in [`universe-mutation-audit.md`](universe-mutation-audit.md).
-- **segment-id-aba-audit** (§6.3 adjacent) — are `SegmentId`s reusable inside the handle-index GC window?
+- **segment-id-aba-audit** (§6.3 adjacent, GH #137) — are `SegmentId`s reusable inside the handle-index GC window?
 - **drone-multi-world-test-coverage** (Phase 1.5 follow-up) — four deferred regression tests. Multi-world harness scaffolding shipped in Phase 3F; these tests can now be written.
-- **world-id-aba-sidecar** (Phase 3 adjacent) — `WorldId` becomes reusable post-`RemoveWorld` apply (the `DenseMap` slot rejoins `free_list`). Stale wire refs to `WorldId(N)` after a remove-then-readd cycle could ABA-confuse. Mirror the `drone_network_generations` pattern: add a `world_generations: Vec<u16>` sidecar to `Universe` and a `WorldRef { id, generation }` shape for wire-ingress validation. Defer until the audit doc lists a wire-facing op that names a world via cross-batch ref.
+- **world-id-aba-sidecar** (Phase 3 adjacent, GH #137) — `WorldId` becomes reusable post-`RemoveWorld` apply (the `DenseMap` slot rejoins `free_list`). Stale wire refs to `WorldId(N)` after a remove-then-readd cycle could ABA-confuse. Mirror the `drone_network_generations` pattern: add a `world_generations: Vec<u16>` sidecar to `Universe` and a `WorldRef { id, generation }` shape for wire-ingress validation. Defer until the audit doc lists a wire-facing op that names a world via cross-batch ref.
 - **research-bitmap-cross-world-production-test** (Phase 2 follow-up) — bitmap-flip event driven by accumulator hits in an *unsubscribed* world; requires production-capable segments + cap-tuning + segment broadcast wiring.
 - **client-drone-network-scrub-on-remove-world** (§6.6 known limitation, Phase 3D) — client's `drone_networks` retains stale `pending_demands` / `pending_dispatches` / `supplier_cache` entries for stations in a removed world. Harmless (no scheduler on client) and rebuilt on next full resync. Add a hook if observed memory pressure surfaces.
 - **bootstrap-grace-state** (§6.8, Phase 4 conditional).

@@ -213,7 +213,7 @@ impl FluidConsumerBufferArrays {
             let idx = self.levels.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(FluidConsumerGeneration::ZERO);
             self.levels.push(0);
             self.capacities.push(capacity);
             self.volume_per_cycle.push(volume_per_cycle);
@@ -703,7 +703,7 @@ impl FluidProducerBufferArrays {
             let idx = self.levels.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(FluidProducerGeneration::ZERO);
             self.levels.push(0);
             self.capacities.push(capacity);
             self.volume_per_cycle.push(volume_per_cycle);

@@ -106,7 +106,7 @@ impl EnergyBufferArrays {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(EnergyBufferGeneration::ZERO);
             self.capacity.push(capacity);
             self.charge.push(0);
             self.node.push(PowerNodeId::NONE);
@@ -188,7 +188,7 @@ impl PassiveConsumerArrays {
             let idx = self.power.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(PassiveConsumerGeneration::ZERO);
             self.power.push(power);
             self.node.push(PowerNodeId::NONE);
             PassiveConsumerId::new(idx as u32)
@@ -258,7 +258,7 @@ impl PassiveGeneratorArrays {
             let idx = self.output.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(PassiveGeneratorGeneration::ZERO);
             self.output.push(output);
             self.node.push(PowerNodeId::NONE);
             PassiveGeneratorId::new(idx as u32)
@@ -336,7 +336,7 @@ impl CyclicGeneratorArrays {
             let idx = self.cycle_id.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(CyclicGeneratorGeneration::ZERO);
             self.cycle_id.push(cycle_id);
             self.peak_power.push(peak_power);
             self.node.push(node);
@@ -430,7 +430,7 @@ impl ActivePowerBufferArrays {
             let idx = self.capacity.len();
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
-            self.generations.push(Default::default());
+            self.generations.push(ActivePowerBufferGeneration::ZERO);
             self.capacity.push(capacity);
             self.charge.push(0);
             self.energy_remainder.push(0);

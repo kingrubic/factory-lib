@@ -174,9 +174,9 @@ macro_rules! define_ref_type {
 /// Unlike [`define_simple_id!`] a generation is a wrapping counter — no `NONE`
 /// sentinel, no `DenseId` — and its inner field is **private** (#132): the
 /// storage column is the only in-sim producer of a non-trivial stamp.
-/// Constructed via `ZERO` (fresh slot), `bumped` (slot reuse), or `from_raw`
-/// (wire/test). Copies `define_simple_id!`'s exact derive + rkyv attribute so
-/// the archived layout matches a plain `u16`.
+/// Constructed via `ZERO` (fresh slot) or `bumped` (slot reuse). Copies
+/// `define_simple_id!`'s exact derive + rkyv attribute so the archived layout
+/// matches a plain `u16`.
 macro_rules! define_generation {
     ($(#[$meta:meta])* $name:ident) => {
         $(#[$meta])*
@@ -203,15 +203,6 @@ macro_rules! define_generation {
         impl $name {
             /// The initial generation for a freshly-allocated (never-reused) slot.
             pub const ZERO: Self = $name(0);
-
-            /// Wraps a raw counter value into a typed stamp. The generation
-            /// storage column is the only in-sim producer of live stamps; this
-            /// also serves the wire/test paths where a `u16` crosses an ABA
-            /// boundary.
-            #[inline]
-            pub const fn from_raw(raw: u16) -> Self {
-                $name(raw)
-            }
 
             /// The raw counter value — for the `u16` wire ref and the
             /// `Into<u16>` bridge in `check_tombstoned_generation`.

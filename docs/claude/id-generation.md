@@ -19,8 +19,16 @@ sidecar at the wire boundary.
   construction inside a single segment/world tick. ABA protection is only
   meaningful at the boundary where a caller hands us back an ID they received
   an arbitrary amount of time ago.
-- A sidecar is a single `Vec<u16>` indexed in parallel. Reading it is one extra
-  load, paid once at the wire ingress check.
+- A sidecar is a single generation column indexed in parallel. Reading it is one
+  extra load, paid once at the wire ingress check. The element type is a distinct
+  `#[repr(transparent)]` newtype over `u16` per container (`define_generation!`,
+  #135) — `BeltGeneration`, `StationGeneration`, etc. — so the type system blocks
+  cross-wiring one container's stamp into another's validation, at zero runtime
+  cost (byte-identical archive; lowered back to `u16` at wire ingress via
+  `Into<u16>`). The two `DenseMap`-backed network sidecars
+  (`power_network_generations`, `fluid_network_generations`) stay bare `Vec<u16>`
+  — they validate through a different path (`check_dense_map_generation`) and are
+  outside the `TombstonedArrays` trait #135 covers.
 
 ## Shape
 
@@ -29,11 +37,14 @@ sidecar at the wire boundary.
 define_simple_id!(FactoryId, u16);
 define_simple_id!(BeltId, u16);
 
-// In factory-core: per-array sidecar.
+// In factory-types: a distinct generation newtype per container (#135).
+define_generation!(BeltGeneration); // #[repr(transparent)] over u16
+
+// In factory-core: per-array sidecar, born typed.
 pub struct BeltSleepArrays {
     pub is_awake: Vec<bool>,
     pub wake_at_tick: Vec<Ticks>,
-    pub generations: Vec<u16>,   // parallel to slots
+    pub generations: Vec<BeltGeneration>,   // parallel to slots
     // ...
 }
 
