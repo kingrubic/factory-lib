@@ -8,7 +8,7 @@ High-level architecture and roadmap for the authoritative simulation server in `
 
 **Phases 0, 1, 1.5, 1.6, 2, and 3 have all landed** (see [`networking.md`](networking.md), [`drone-subsystem.md`](drone-subsystem.md), [`universe-mutation-audit.md`](universe-mutation-audit.md) for the resulting design surface). This doc is now forward-looking for Phase 4 onward.
 
-**Doc vs. issue tracking.** This doc explains how the server *works* (the WHY and high-level WHAT). **Outstanding-work planning lives in GitHub issues, not here** — the wire-ABA residual items are tracked under umbrella **#137**. Keep the two loosely in sync: when planning/TODO detail accretes here (e.g. the "Outstanding" list below), prefer migrating it into issues and leaving the doc to explain the code. Rule of thumb — issues are the source of truth for *what's left to do*; this doc for *how it works*.
+**Doc vs. issue tracking.** This doc explains how the server *works* (the WHY and high-level WHAT). **Outstanding-work planning lives in GitHub issues, not here** — the top-level tracker is the **#138** multiplayer / authoritative-server epic (wire-ABA residuals under **#137**). Keep the two loosely in sync: when planning/TODO detail accretes here (e.g. the "Outstanding" list below), prefer migrating it into issues and leaving the doc to explain the code. Rule of thumb — issues are the source of truth for *what's left to do*; this doc for *how it works*.
 
 ## 1. Purpose & scope
 
