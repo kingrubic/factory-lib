@@ -22,11 +22,11 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Fluid tank | `FluidTankArrays` (SoA) | u16 | Hot | `fluid/tanks.rs` |
 | Passive fluid source | `PassiveFluidSourceArrays` (SoA) | u16 | Hot | `fluid/sources.rs` |
 | Fluid network | `DenseMap<FluidNetworkId, FluidNetwork>` | `FluidNetworkId` u16 | Hot | `world/segment.rs` |
-| Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (monotonic) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
+| Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (monotonic, no reuse — #149) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
 | Station (segment-side) | `SegmentStationArrays` (SoA) | `StationId` u32 | Hot | `drone/station.rs` |
 | Station power buffer | `StationPowerBuffers` (SoA) | `PowerConsumerId` u16 | Hot | `power/buffers.rs` |
 | Power network | `DenseMap<PowerNetworkId, PowerNetwork>` | `PowerNetworkId` u32 | Hot | `world/orchestrator.rs` |
-| Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
+| Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic, no reuse) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
 | Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs:148-156` |
 | Energy buffer / passive consumer / passive generator / cyclic generator / active power buffer | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
 | Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `world/orchestrator.rs` |
@@ -69,6 +69,25 @@ Ordered iteration is bytewise-stable across rebuilds (required by `Universe::sta
 
 - **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined at `world/orchestrator.rs:148-156`.
 
+### Node graphs: monotonic node IDs, no reuse (deferred — #149)
+
+`FluidNodeGraph` and `PowerNodeGraph` (both via `define_node_graph!`) mint node IDs from a monotonic `next_node_id` and **never reuse freed slots**. This is a deliberate, accepted state — *not* the anti-pattern below:
+
+- **No leak.** The backing `BTreeMap` truly removes entries on node deletion, so memory tracks live count, not high-water mark.
+- **ABA-free today.** A freed node ID is never re-minted, so a stale wire ref (`FluidNodeIdRef` / `PowerNodeIdRef`) resolves cleanly to "not found" — no generation sidecar is needed *as long as there is no reuse*.
+- **Not a SoA candidate.** Node graphs are cold (topology-only; the per-tick hot loop iterates `fluid_networks` / `power_networks` and the consumer/producer membership `Vec`s, never the graph) and their payload is a variable-width vertex (`connections` / `attached_entities` `BTreeSet`s). The "prefer SoA" principle (per-tick fixed-width iteration) does not apply; `BTreeMap` is the right container.
+
+The one latent risk is **ID-space exhaustion**, asymmetric by ID width:
+
+| Graph | Node ID | Exhaustion risk |
+|---|---|---|
+| `FluidNodeGraph` | `FluidNodeId` u16 | Real but distant — ~65 k node alloc/free cycles in one segment's lifetime. Tracked: **#149**. |
+| `PowerNodeGraph` | `PowerNodeId` u32 | ~4.3 B → effectively impossible; no action planned. |
+
+The fix (when needed) is **free-list reuse + a generation sidecar + wire-ingress validation, staying in `BTreeMap`** — not a `DenseMap`/SoA conversion. Reuse and generations are one coupled change: adding reuse creates the ABA hazard that the sidecar + ingress check defend. See #149 and [id-generation.md](id-generation.md).
+
+By contrast, the **network** IDs that pair with these graphs are already fully hardened — `DenseMap` + `allocate()` reuse + generation sidecar (`FluidNetAlloc` / `PowerNetAlloc`), justified by per-tick iteration (see the `DenseMap`-with-`allocate` section above). The `insert` paths on those maps (snapshot/bundle restore, and the heir re-key in `reconcile_node_removal_split`) are all bounded — IDs come from `allocate` or a mirrored server layout, never a monotonic external counter — and `DenseMap::insert` is free-list-safe by construction (it pushes skipped holes onto the free list and removes a reused ID from it).
+
 ### `HashMap` for derived non-serialized lookups
 
 Non-deterministic but never serialized; built once per mutation; consulted on the dispatch setup path. Determinism doesn't matter because nothing downstream depends on iteration order.
@@ -97,7 +116,7 @@ The fix is either:
 1. Switch to `BTreeMap`. Removed entries are truly removed.
 2. Switch to `DenseMap::allocate` so reuse pops freed slots — but this only works if you can also redesign the ID's source allocator.
 
-Historical reference: `world/orchestrator.rs:148-156` previously held five `DenseMap<PowerNodeId, Vec<X>>` reverse indexes. `PowerNodeId` is allocated by a monotonic counter (`power/node_graph.rs:185-186`) that never reuses — exactly the leaky configuration. They are now `BTreeMap`. The decision is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
+Example in the codebase: the five power-node reverse indexes at `world/orchestrator.rs:148-156` (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) are `BTreeMap<PowerNodeId, Vec<X>>`, not `DenseMap`. `PowerNodeId` is minted by a monotonic counter that never reuses, so a `DenseMap` here would leak exactly as described above. The choice is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
 
 ## Verification
 

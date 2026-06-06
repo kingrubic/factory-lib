@@ -13,8 +13,7 @@ use crate::power::PowerNetwork;
 use crate::utils::DenseMap;
 use crate::utils::node_graph::NetworkIdAllocator;
 
-/// Slot-reusing allocator backing `PowerNetworkId` with `DenseMap::allocate`
-/// (post-#83 Part B).
+/// Slot-reusing allocator backing `PowerNetworkId` with `DenseMap::allocate`.
 ///
 /// Every mint for power networks flows through this — `add_power_node`,
 /// `reconcile_node_removal_split`, and `disconnect_power_nodes` all call
@@ -23,7 +22,7 @@ use crate::utils::node_graph::NetworkIdAllocator;
 /// loops and network merges do not climb the `u32` counter.
 ///
 /// Also owns the bump on the per-slot generation sidecar
-/// (`Universe::power_network_generations`, see umbrella #72): a fresh slot
+/// (`Universe::power_network_generations`): a fresh slot
 /// starts at generation `0`, and every reuse of a freed slot increments
 /// its sidecar entry (`wrapping_add(1)`). This is the single mint point
 /// for the power network ABA defense.
@@ -62,8 +61,7 @@ impl NetworkIdAllocator<PowerNetworkId> for PowerNetAlloc<'_> {
 }
 
 /// Maintains a per-slot generation sidecar after a `DenseMap::allocate`
-/// call. Fresh slot → push `0`. Reused slot → `wrapping_add(1)`. See
-/// #76/#83 for the u16 safety precondition.
+/// call. Fresh slot → push `0`. Reused slot → `wrapping_add(1)`.
 ///
 /// Generic over id type (the caller passes `id.idx()`) so the same
 /// helper serves `PowerNetAlloc` and `DroneNetAlloc`.

@@ -8,9 +8,10 @@
 /// Strategy for minting fresh network IDs inside the graph.
 ///
 /// The graph doesn't own the network storage — it asks an allocator whenever a
-/// split or fresh singleton needs an ID. Each domain (fluid, power) provides
-/// its own impl: fluid's wraps a `DenseMap::allocate` call so freed slots are
-/// reused; power's currently bumps a `u32` counter stored on `Universe`.
+/// split or fresh singleton needs an ID. Each domain provides its own impl, and
+/// both wrap a `DenseMap::allocate` call so freed network slots are reused (and
+/// bump a per-slot generation sidecar for ABA defense): fluid's `FluidNetAlloc`,
+/// power's `PowerNetAlloc`.
 ///
 /// Using a trait (rather than `&mut FnMut`) keeps the graph monomorphized and
 /// gives a single, greppable mint point per domain — by construction there is
