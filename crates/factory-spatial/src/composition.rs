@@ -188,14 +188,19 @@
 //!
 //! ## Ambient tick contract
 //!
-//! `factory_core::utils::wake_trace::current_tick` is per-thread
-//! ambient state that the parity oracle hashes per-tick. It MUST be
-//! set exactly once per orchestrator tick, by the orchestrator itself.
+//! `factory_core::utils::wake_trace::current_tick` is process-global
+//! ambient state (a `static Mutex<WakeTraceState>`) that the parity
+//! oracle hashes per-tick. It MUST be set exactly once per orchestrator
+//! tick, by the orchestrator itself.
 //! [`CompositionDriver::run`] owns this setter call (post-Phase-7
 //! review D5); addons must not call
 //! [`factory_core::utils::wake_trace::set_current_tick`] from any
 //! hook — doing so corrupts the byte-identity bucket the parity oracle
-//! asserts.
+//! asserts. This is a **doc-only** contract: compile-time enforcement
+//! was investigated in GH #117 and deferred until a second
+//! channel-consuming addon is concrete (see
+//! [`closed-core-boundary.md`](../../../../docs/claude/closed-core-boundary.md)
+//! §5, "Deferred contract-hardening").
 
 use factory_core::world::Universe;
 use tracing::info_span;

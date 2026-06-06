@@ -429,7 +429,8 @@ lands:
    the same per-segment lock, lockstep-safe via the SPATIAL_PROTOCOL
    bump).
 3. **Ambient wake-trace ownership.** `wake_trace::current_tick` is
-   per-thread ambient state that the parity oracle hashes per-tick.
+   process-global ambient state (a `static Mutex<WakeTraceState>`) that
+   the parity oracle hashes per-tick.
    It MUST be set exactly once per orchestrator tick.
    **Post-Phase-7 review D5:** `CompositionDriver::run` owns the
    `wake_trace::set_current_tick` call (right after the per-tick
@@ -438,6 +439,50 @@ lands:
    folded it into `pre_core`). The function stays `pub` (cross-crate) but
    carries a strong doc-comment warning that addon hooks must NOT
    call it — the orchestrator alone owns it.
+
+### Deferred contract-hardening (GH #117)
+
+GH #117 investigated pushing the three contracts above into the **type
+system** (so they fail at compile time instead of relying on
+doc-comments or debug-asserts). Conclusion — corroborated by Codex
+(gpt-5.5, high effort) and an internal review — **defer all three**
+until a second channel-consuming addon is concrete: each is only
+load-bearing once ≥2 effect-seam consumers exist, so landing them now
+would be a speculative abstraction with no driver. The validated shapes,
+recorded so the next implementer doesn't re-derive them:
+
+- **#1 (drain ownership).** A `&mut Universe`-derived capability does
+  **not** work: addons legitimately hold `&mut Segment` via
+  `Arc<Mutex<Segment>>`, so drain access is gated on the `MutexGuard`,
+  not on `Universe` exclusivity. The real type shape is per-channel
+  drain **leases** handed to selected addons by the orchestrator — a
+  larger API redesign. The #121 footgun-2 runtime counters are the
+  proportionate enforcement until then.
+- **#2 (correlation namespace).** The apply-path collision is already
+  closed (item 2 above). The **residual** hazard is the cancel-lane
+  sweep: `SegmentPortState::sweep_effects` and
+  `SegmentSpatialState::sweep_scheduler_events` match on the raw
+  `correlation` field, so a second producer's colliding `RequestId`
+  could be swept by a drone cancel. Fixing it means putting the
+  namespace discriminator *in the serialized field* (a typed
+  `CoreCorrelationId` enum) — `EnqueuedEffect` and `CancelOp` are
+  rkyv-serialized, so that is a `SAVE_VERSION` + core `PROTOCOL_VERSION`
+  + `SPATIAL_PROTOCOL_VERSION` bump. A producer-side `enqueue_*` split
+  does not help (both producers still store indistinguishable
+  correlations in the same queue). The enum's second variant **cannot
+  be designed** until a real second producer states its identifier
+  requirements.
+- **#3 (wake-trace ownership).** The validated compile-time fence is
+  **not** a `TickStamp` token (a token minted from `&mut Universe` is
+  hoardable — it can be moved into an addon and reused via `&TickStamp`
+  inside a hook, so it is only an accidental-misuse barrier). The
+  correct shape is: make `wake_trace::set_current_tick` `pub(crate)` and
+  expose `Universe::stamp_wake_trace_current_tick(&mut self)`. The setter
+  then requires `&mut Universe` *at the call site*, which addon hooks
+  (holding only `&Universe`) structurally cannot satisfy — a real fence,
+  no wire/save bump. Deferred only because `wake-trace` is a test-only
+  feature (no-op in production), so the fence guards test instrumentation
+  against a second addon that does not yet exist.
 
 ## 6. Data-layout constraints
 
