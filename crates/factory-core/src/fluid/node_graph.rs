@@ -11,7 +11,10 @@
 //! typed by fluid type. Connecting two nodes whose networks have different fluid
 //! types is an error.
 
-use factory_types::{FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeId, FluidType, SegmentId};
+use factory_types::{
+    FactoryRef, FluidEntityId, FluidNetworkId, FluidNodeGeneration, FluidNodeId, FluidType,
+    SegmentId,
+};
 
 use crate::fluid::FluidNetwork;
 use crate::utils::DenseMap;
@@ -211,11 +214,18 @@ crate::utils::node_graph::define_node_graph! {
     error_not_connected: NotConnected,
     error_entity_not_found: EntityNotFound,
     error_entity_already_attached: EntityAlreadyAttached,
+    // Opts the fluid graph into slot reuse + a generation sidecar: `FluidNodeId`
+    // is u16, so the monotonic counter could exhaust the 65 536-ID space (#149).
+    node_generation: FluidNodeGeneration,
 }
 
 impl FluidNodeGraph {
     /// Add a new fluid node. Returns the node ID.
     /// The node is created in its own singleton network.
+    ///
+    /// Reuses the lowest freed `FluidNodeId` if one is available (bumping its
+    /// generation), otherwise mints a fresh slot at the high-water mark. Read
+    /// the new slot's generation back with [`Self::node_generation`].
     ///
     /// `alloc` mints the new network's ID (and materializes the backing
     /// `FluidNetwork` storage, in the `FluidNetAlloc` case).
@@ -223,8 +233,7 @@ impl FluidNodeGraph {
         &mut self,
         alloc: &mut A,
     ) -> (FluidNodeId, FluidNetworkId) {
-        let node_id = FluidNodeId(self.next_node_id as u16);
-        self.next_node_id += 1;
+        let node_id = self.reuse_or_mint_node();
 
         let network_id = alloc.allocate();
 
@@ -242,6 +251,38 @@ impl FluidNodeGraph {
             .insert(node_id);
 
         (node_id, network_id)
+    }
+
+    /// Picks the node ID for a new node: the lowest freed slot (bumping its
+    /// generation), else a fresh slot at the high-water mark (generation
+    /// `ZERO`). Keeps `node_generations.len() == next_node_id`.
+    fn reuse_or_mint_node(&mut self) -> FluidNodeId {
+        if let Some(id) = self.node_free_list.pop_first() {
+            let idx = id.0 as usize;
+            self.node_generations[idx] = self.node_generations[idx].bumped();
+            id
+        } else {
+            // Guard the u16 cast: at `next_node_id == 65_536` the cast would
+            // wrap to 0 and clobber the live node 0 — a silent determinism
+            // break. `AddFluidNode` is infallible, so this degenerate
+            // "65 536 concurrent fluid nodes in one segment" state fails loud.
+            let raw = u16::try_from(self.next_node_id).expect(
+                "FluidNodeId space exhausted: >65536 concurrent fluid nodes in one segment (#149)",
+            );
+            let id = FluidNodeId(raw);
+            self.next_node_id += 1;
+            self.node_generations.push(FluidNodeGeneration::ZERO);
+            id
+        }
+    }
+
+    /// Current generation stamp for a node-ID slot, or `None` if the slot was
+    /// never allocated (`id >= next_node_id`). A freed-but-not-reused slot still
+    /// returns its last generation (the sidecar persists across free). Read at
+    /// wire ingress by `Universe::validate_fluid_node_ref` and at egress
+    /// (`add_fluid_node_to_segment`) to stamp the outgoing wire ref.
+    pub fn node_generation(&self, id: FluidNodeId) -> Option<FluidNodeGeneration> {
+        self.node_generations.get(id.0 as usize).copied()
     }
 
     /// Remove a fluid node and all its connections.
@@ -274,6 +315,10 @@ impl FluidNodeGraph {
 
         let node = self.nodes.remove(&node_id).unwrap();
         let old_network = node.network;
+
+        // Reclaim the slot for lowest-first reuse. The generation stays in
+        // `node_generations` so the next reuse can bump it (#149).
+        self.node_free_list.insert(node_id);
 
         // Remove from reverse index
         if let Some(set) = self.network_to_nodes.get_mut(&old_network) {
@@ -562,5 +607,110 @@ mod tests {
 
         // Old network should have no nodes
         assert!(graph.nodes_in_network(result.old_network).is_empty());
+    }
+
+    // === Node-ID reuse + generation sidecar (#149) ===
+
+    #[test]
+    fn fresh_slots_start_at_generation_zero() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        let (a, _) = graph.add_node(&mut nid);
+        let (b, _) = graph.add_node(&mut nid);
+        assert_eq!(a, FluidNodeId(0));
+        assert_eq!(b, FluidNodeId(1));
+        assert_eq!(graph.node_generation(a).unwrap().raw(), 0);
+        assert_eq!(graph.node_generation(b).unwrap().raw(), 0);
+        // Never-allocated slot has no generation.
+        assert_eq!(graph.node_generation(FluidNodeId(2)), None);
+    }
+
+    #[test]
+    fn remove_then_add_reuses_slot_and_bumps_generation() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        let (_a, _) = graph.add_node(&mut nid); // id 0
+        let (b, _) = graph.add_node(&mut nid); // id 1
+        let (_c, _) = graph.add_node(&mut nid); // id 2
+
+        graph.remove_node(b, &mut nid).unwrap();
+        // Freed-without-reuse: id still has its generation, but is not live.
+        assert_eq!(graph.node_generation(b).unwrap().raw(), 0);
+        assert!(!graph.contains_node(b));
+
+        let (d, _) = graph.add_node(&mut nid);
+        assert_eq!(d, b, "lowest freed slot is reused");
+        assert_eq!(
+            graph.node_generation(d).unwrap().raw(),
+            1,
+            "reused slot bumps its generation"
+        );
+    }
+
+    #[test]
+    fn reuse_is_lowest_first() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        let (a, _) = graph.add_node(&mut nid); // id 0
+        let (_b, _) = graph.add_node(&mut nid); // id 1
+        let (c, _) = graph.add_node(&mut nid); // id 2
+
+        // Free 2 then 0 — reuse must pick the lowest (0) first regardless of
+        // free order.
+        graph.remove_node(c, &mut nid).unwrap();
+        graph.remove_node(a, &mut nid).unwrap();
+
+        let (first, _) = graph.add_node(&mut nid);
+        assert_eq!(first, a, "lowest freed id reused first");
+        let (second, _) = graph.add_node(&mut nid);
+        assert_eq!(second, c, "next-lowest freed id reused next");
+    }
+
+    #[test]
+    fn no_reuse_keeps_monotonic_ids() {
+        // Without any removal, ids climb monotonically and the high-water mark
+        // tracks the add count — identical to the pre-#149 monotonic behavior.
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        for expected in 0..5u16 {
+            let (id, _) = graph.add_node(&mut nid);
+            assert_eq!(id, FluidNodeId(expected));
+            assert_eq!(graph.node_generation(id).unwrap().raw(), 0);
+        }
+    }
+
+    #[test]
+    #[should_panic(expected = "FluidNodeId space exhausted")]
+    fn mint_panics_when_id_space_exhausted() {
+        // Drive the high-water mark to the u16 ceiling with an empty free list,
+        // so the next fresh mint's `u16::try_from` fails loud instead of
+        // wrapping to slot 0 and clobbering a live node (#149).
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        graph.next_node_id = u16::MAX as usize + 1; // 65_536 — all slots used
+        graph.add_node(&mut nid);
+    }
+
+    #[test]
+    fn freed_slot_and_generation_survive_rkyv_round_trip() {
+        let mut graph = FluidNodeGraph::new();
+        let mut nid = CounterAlloc(0);
+        let (a, _) = graph.add_node(&mut nid); // id 0
+        let (_b, _) = graph.add_node(&mut nid); // id 1
+        graph.remove_node(a, &mut nid).unwrap(); // free slot 0 (generation 0)
+
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&graph).unwrap();
+        let mut restored = rkyv::from_bytes::<FluidNodeGraph, rkyv::rancor::Error>(&bytes).unwrap();
+
+        // The free-list + generation sidecar survived: slot 0 is freed (not
+        // live) with generation 0, and the next add reuses it at generation 1.
+        assert!(!restored.contains_node(a));
+        assert_eq!(restored.node_generation(a).unwrap().raw(), 0);
+        let (reused, _) = restored.add_node(&mut nid);
+        assert_eq!(
+            reused, a,
+            "freed slot survived the round trip and is reused"
+        );
+        assert_eq!(restored.node_generation(reused).unwrap().raw(), 1);
     }
 }

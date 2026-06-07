@@ -510,21 +510,20 @@ pub struct SegmentIdMappings {
     pub routers: Vec<(u16, RouterId, u16)>,
     pub belts: Vec<(u16, BeltId, u16)>,
     pub stations: Vec<(u16, StationId, u16)>,
-    /// Fluid-node id mappings. Fluid nodes have no per-slot generation
-    /// sidecar today, so the third tuple element is always `0` — it remains
-    /// in the schema for wire-format symmetry with the other kinds and to
-    /// let a future per-node sidecar be adopted without a further wire
-    /// break.
+    /// Fluid-node id mappings. The third tuple element is the slot's
+    /// generation (`FluidNodeGeneration` lowered to `u16`): `0` for a fresh
+    /// slot, bumped for a reused (freed-then-readded) slot. Clients record it
+    /// and supply it back via `FluidNodeIdRef::External { id, generation }` so
+    /// later wire ops pass `validate_wire_ops` (#149).
     pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,
-    /// Fluid-tank id mappings. First fluid-kind mapping with a real
-    /// generation: clients record the third tuple element and supply it
-    /// back via `FluidTankIdRef::External { id, generation }` so later
-    /// wire ops pass `validate_wire_ops`.
+    /// Fluid-tank id mappings. Clients record the third tuple element (the
+    /// per-slot generation) and supply it back via
+    /// `FluidTankIdRef::External { id, generation }` so later wire ops pass
+    /// `validate_wire_ops`.
     pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
-    /// Passive-fluid-source id mappings. Second fluid-kind mapping with a
-    /// real per-slot generation sidecar (after tanks). Used by
-    /// `{Remove,Attach,Detach}PassiveFluidSource` wire ops that cite the
-    /// generation on `External` refs.
+    /// Passive-fluid-source id mappings. The third tuple element is the
+    /// per-slot generation; used by `{Remove,Attach,Detach}PassiveFluidSource`
+    /// wire ops that cite the generation on `External` refs.
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }
 

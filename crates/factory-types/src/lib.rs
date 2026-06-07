@@ -163,13 +163,16 @@ macro_rules! define_ref_type {
 }
 
 /// Defines a generation-counter newtype (#135) — a `#[repr(transparent)]`
-/// wrapper over `u16` for a `TombstonedArrays` generation sidecar.
+/// wrapper over `u16` for an ABA-defense generation sidecar.
 ///
-/// Distinct per container so the type system blocks cross-wiring one sidecar's
-/// generation into another, at **0 runtime cost** (byte-identical archive;
-/// lowered back to `u16` at wire ingress via the generated `From<Self> for
-/// u16`, which `check_tombstoned_generation` calls through its `Into<u16>`
-/// bound).
+/// Most sidecars are the `generations` column of a `TombstonedArrays` SoA
+/// container, but the pattern also serves the `BTreeMap`-graph parallel `Vec`
+/// sidecar `FluidNodeGeneration` (#149). Distinct per container so the type
+/// system blocks cross-wiring one sidecar's generation into another, at
+/// **0 runtime cost** (byte-identical archive; lowered back to `u16` at wire
+/// ingress via the generated `From<Self> for u16`, which
+/// `check_tombstoned_generation` / `check_generation_parts` call through their
+/// `Into<u16>` bound).
 ///
 /// Unlike [`define_simple_id!`] a generation is a wrapping counter — no `NONE`
 /// sentinel, no `DenseId` — and its inner field is **private** (#132): the
@@ -706,6 +709,18 @@ define_generation!(
 define_generation!(
     /// ABA-defense generation for `CyclicGeneratorArrays` (`CyclicGeneratorId`).
     CyclicGeneratorGeneration
+);
+
+define_generation!(
+    /// ABA-defense generation for `FluidNodeGraph`'s node-ID slots (`FluidNodeId`).
+    ///
+    /// Unlike the other generation newtypes this rides a `BTreeMap`-backed node
+    /// graph, not a `TombstonedArrays` SoA column (#149): the sidecar is a
+    /// parallel `Vec<FluidNodeGeneration>` indexed by `FluidNodeId`, sized to
+    /// the graph's high-water mark and bounded by peak concurrent node count via
+    /// lowest-first free-list reuse. Bumped on slot reuse; checked at wire
+    /// ingress by `Universe::validate_fluid_node_ref`.
+    FluidNodeGeneration
 );
 
 // =============================================================================

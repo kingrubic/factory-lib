@@ -213,13 +213,18 @@ same checks.
 
 ## Forward-compat fields with no real sidecar
 
-Two pending IDs use a monotonic counter (no slot reuse): `FluidNodeId`
-and `PowerNodeId`. Their `External` wire variant still carries a
-`generation: u16` field for symmetry, but the validator only fires
-`NotFound` (slot doesn't exist) and accepts the claimed generation
-as-is. Adopting a slot-reusing allocator for either kind would only
-need a new sidecar wired into `validate_*_ref`; the wire format stays
-the same.
+`PowerNodeId` uses a monotonic counter (no slot reuse): it is `u32`, so
+exhaustion is effectively impossible. Its `External` wire variant still
+carries a `generation: u16` field for symmetry, but the validator only
+fires `NotFound` (slot doesn't exist) and accepts the claimed generation
+as-is. Adopting a slot-reusing allocator for it would only need a new
+sidecar wired into `validate_*_ref`; the wire format stays the same.
+
+`FluidNodeId` was the sibling here until #149: it is `u16`, so its graph
+now reuses freed slots with a real generation sidecar
+(`FluidNodeGraph.node_generations`) and `validate_fluid_node_ref` fires
+`Mismatch` on a reused slot. See [id-generation.md](id-generation.md)
+and [storage-strategies.md](storage-strategies.md).
 
 ## Save-file migration
 

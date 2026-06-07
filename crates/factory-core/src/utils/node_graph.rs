@@ -45,6 +45,12 @@ macro_rules! define_node_graph {
         error_not_connected: $err_not_connected:ident,
         error_entity_not_found: $err_entity_not_found:ident,
         error_entity_already_attached: $err_entity_already_attached:ident,
+        // Optional: opt a graph into slot reuse + a generation sidecar by
+        // naming the per-slot generation newtype. Present only for fluid
+        // (`FluidNodeId` is u16 — exhaustion is reachable). Power omits it and
+        // keeps the monotonic `next_node_id` with byte-identical struct/archive
+        // (`PowerNodeId` is u32 — exhaustion is effectively impossible). #149.
+        $( node_generation: $GenTy:ty, )?
     ) => {
         use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
         use std::collections::{BTreeMap, BTreeSet, VecDeque};
@@ -97,12 +103,27 @@ macro_rules! define_node_graph {
         pub struct $GraphName {
             /// Storage for all nodes.
             nodes: BTreeMap<$NodeId, $NodeName>,
-            /// Next node ID to assign.
+            /// High-water node-ID counter. With a generation sidecar (fluid),
+            /// this is the high-water mark of the slot space and stays equal to
+            /// `node_generations.len()`; freed slots below it are reclaimed via
+            /// `node_free_list`. Without one (power), it climbs monotonically.
             next_node_id: usize,
             /// Reverse mapping: entity -> node.
             entity_to_node: BTreeMap<$EntityId, $NodeId>,
             /// Reverse index: network -> set of nodes in that network.
             network_to_nodes: BTreeMap<$NetworkId, BTreeSet<$NodeId>>,
+            $(
+                /// Freed node-ID slots available for deterministic lowest-first
+                /// reuse (`pop_first`). Emitted only for graphs with a
+                /// generation sidecar (#149). A slot's generation persists in
+                /// `node_generations` while it sits here, so reuse bumps it.
+                node_free_list: BTreeSet<$NodeId>,
+                /// Per-slot generation sidecar, parallel to the node-ID space
+                /// (indexed by `$NodeId`), sized to `next_node_id`. A fresh slot
+                /// starts at `ZERO`; reuse `bumped()`s it. Read at wire ingress
+                /// by `validate_*_node_ref` and at egress to stamp the wire ref.
+                node_generations: Vec<$GenTy>,
+            )?
         }
 
         impl $GraphName {
@@ -113,6 +134,10 @@ macro_rules! define_node_graph {
                     next_node_id: 0,
                     entity_to_node: BTreeMap::new(),
                     network_to_nodes: BTreeMap::new(),
+                    $(
+                        node_free_list: BTreeSet::new(),
+                        node_generations: Vec::<$GenTy>::new(),
+                    )?
                 }
             }
 
@@ -473,6 +498,53 @@ macro_rules! define_node_graph {
                     reverse_total,
                     self.nodes.len()
                 );
+                $(
+                    // Node-ID slots exactly partition `[0, next_node_id)`: every
+                    // slot below the high-water mark is either live (`nodes`) or
+                    // free (`node_free_list`), never both, never neither. This
+                    // is what proves "no leak / bounded by peak concurrency"
+                    // (#149) — a missing free-list entry would orphan a
+                    // reclaimable id and let `next_node_id` climb unbounded.
+                    debug_assert_eq!(
+                        self.node_generations.len(),
+                        self.next_node_id,
+                        "node_generations sidecar ({}) desynced from next_node_id ({})",
+                        self.node_generations.len(),
+                        self.next_node_id,
+                    );
+                    debug_assert_eq!(
+                        self.nodes.len() + self.node_free_list.len(),
+                        self.next_node_id,
+                        "node id partition broken: live ({}) + free ({}) != next_node_id ({})",
+                        self.nodes.len(),
+                        self.node_free_list.len(),
+                        self.next_node_id,
+                    );
+                    for free_id in &self.node_free_list {
+                        debug_assert!(
+                            !self.nodes.contains_key(free_id),
+                            "node {} is in the free list but still live",
+                            free_id.0,
+                        );
+                        debug_assert!(
+                            (free_id.0 as usize) < self.next_node_id,
+                            "free node id {} >= next_node_id ({})",
+                            free_id.0,
+                            self.next_node_id,
+                        );
+                    }
+                    for node_id in self.nodes.keys() {
+                        debug_assert!(
+                            (node_id.0 as usize) < self.next_node_id,
+                            "live node id {} >= next_node_id ({})",
+                            node_id.0,
+                            self.next_node_id,
+                        );
+                    }
+                    // Tie this optional region to `$GenTy` so the macro
+                    // repetition resolves (no-op; `$GenTy: Copy`).
+                    let _: Option<$GenTy> = self.node_generations.first().copied();
+                )?
             }
         }
 

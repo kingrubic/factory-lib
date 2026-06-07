@@ -346,7 +346,7 @@ pub struct SegmentIdMappings {
     pub routers: Vec<(u16, RouterId, u16)>,
     pub belts: Vec<(u16, BeltId, u16)>,
     pub stations: Vec<(u16, StationId, u16)>,
-    pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,     // generation always 0 today
+    pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,     // generation bumped on slot reuse (#149)
     pub fluid_tanks: Vec<(u16, FluidTankId, u16)>,
     pub fluid_sources: Vec<(u16, PassiveFluidSourceId, u16)>,
 }

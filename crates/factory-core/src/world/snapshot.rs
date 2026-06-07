@@ -535,7 +535,12 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `DeliveryCleanup` stays unstamped — `consume_structural`'s retain
 ///   on station removal clears the demander's `pending_requests` before
 ///   the cleanup can fire.
-pub const SAVE_VERSION: u32 = 15;
+/// - `16`: #149 — fluid node-ID reuse hardening. `FluidNodeGraph` gains a
+///   `node_free_list` + `node_generations` sidecar (deterministic lowest-first
+///   reuse + ABA defense); the graph rides the save via `Segment`, so its rkyv
+///   archive shape changes. `factory_protocol::PROTOCOL_VERSION 32 → 33` bumps
+///   in parallel. `SPATIAL_PROTOCOL_VERSION` unchanged (core-only change).
+pub const SAVE_VERSION: u32 = 16;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

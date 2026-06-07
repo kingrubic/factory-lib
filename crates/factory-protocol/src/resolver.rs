@@ -980,6 +980,66 @@ mod tests {
         }
     }
 
+    /// Resolver half of the #149 wire chain: a cross-batch `FluidNodeIdRef`
+    /// resolves to `External { id, generation }` carrying the slot's REAL
+    /// generation from `SegmentIdMappings.fluid_nodes` (bumped on slot reuse),
+    /// not a hardcoded `0`.
+    #[test]
+    fn fluid_node_cross_batch_ref_propagates_generation() {
+        use factory_core::world::FluidNodeIdRef;
+        use factory_types::FluidNodeId;
+        let segment_a = SegmentId::new(1, 0);
+        let handle = ScheduledMutationHandle(7);
+        let mut mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        mirror.insert(
+            handle,
+            AppliedMappings::Segment {
+                segment_id: segment_a,
+                mappings: SegmentIdMappings {
+                    // op_index 0 created a node at a reused slot (generation 1).
+                    fluid_nodes: vec![(0, FluidNodeId(5), 1), (1, FluidNodeId(6), 0)],
+                    ..Default::default()
+                },
+            },
+        );
+
+        let mut ops = vec![SegmentOp::ConnectFluidNodes {
+            a: FluidNodeIdRef::PendingInScheduled {
+                handle,
+                op_index: 0,
+            },
+            b: FluidNodeIdRef::PendingInScheduled {
+                handle,
+                op_index: 1,
+            },
+        }];
+        let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_a);
+        assert!(
+            failures.is_empty(),
+            "both refs should resolve, got {failures:?}"
+        );
+        match &ops[0] {
+            SegmentOp::ConnectFluidNodes {
+                a:
+                    FluidNodeIdRef::External {
+                        id: ida,
+                        generation: gena,
+                    },
+                b:
+                    FluidNodeIdRef::External {
+                        id: idb,
+                        generation: genb,
+                    },
+            } => {
+                assert_eq!(*ida, FluidNodeId(5));
+                assert_eq!(*gena, 1, "reused-slot generation propagated, not 0");
+                assert_eq!(*idb, FluidNodeId(6));
+                assert_eq!(*genb, 0, "fresh-slot generation stays 0");
+            }
+            other => panic!("expected both refs External after resolve, got {other:?}"),
+        }
+    }
+
     #[test]
     fn cross_segment_cross_batch_ref_rejects_with_cross_segment_ref() {
         let request_segment = SegmentId::new(1, 0);

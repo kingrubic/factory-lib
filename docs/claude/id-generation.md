@@ -28,7 +28,10 @@ sidecar at the wire boundary.
   `Into<u16>`). The two `DenseMap`-backed network sidecars
   (`power_network_generations`, `fluid_network_generations`) stay bare `Vec<u16>`
   — they validate through a different path (`check_dense_map_generation`) and are
-  outside the `TombstonedArrays` trait #135 covers.
+  outside the `TombstonedArrays` trait #135 covers. `FluidNodeGeneration` (#149)
+  is also a typed newtype but sits on neither a `TombstonedArrays` SoA nor a
+  `DenseMap`: it is a parallel `Vec` on the `BTreeMap`-backed `FluidNodeGraph`,
+  validated via `check_generation_parts` directly.
 
 ## Shape
 
@@ -77,7 +80,7 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `FactoryId` | `FactoryArrays.generations` | `validate_factory_ref` | yes |
 | `StationId` | `SegmentStationArrays.generations` | `validate_station_ref` | yes |
 | `FluidTankId` | `FluidTankArrays.generations` | `validate_fluid_tank_ref` | yes |
-| `FluidNodeId` | (monotonic; no sidecar) | `validate_fluid_node_ref` | yes (existence-only) |
+| `FluidNodeId` | `FluidNodeGraph.node_generations` (`BTreeMap`-graph parallel `Vec`, #149) | `validate_fluid_node_ref` | yes |
 | `PassiveFluidSourceId` | `PassiveFluidSourceArrays.generations` | `validate_passive_fluid_source_ref` | yes |
 | `PassiveGeneratorId` | `World.passive_generator_arrays.generations` | `validate_passive_generator_ref` | yes |
 | `EnergyBufferId` | `World.energy_buffer_arrays.generations` | `validate_energy_buffer_ref` | yes |

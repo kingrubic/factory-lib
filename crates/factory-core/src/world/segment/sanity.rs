@@ -50,6 +50,10 @@ impl Segment {
         // 6a. Station power buffers — #118 `reserved_energy` invariant.
         self.power_buffers.sanity_check();
 
+        // 6a-ii. Fluid node graph: reverse-index consistency + the node-ID
+        //        free-list/generation partition (#149).
+        self.fluid_node_graph.sanity_check();
+
         // 6b. Fluid network membership lists consistent with buffer network IDs
         {
             // Forward check: every alive consumer/producer with a network ID

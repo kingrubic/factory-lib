@@ -1486,9 +1486,10 @@ pub struct CommitResult {
     pub added_belts: Vec<Option<(BeltId, u16)>>,
     /// Per-position results for queued `AddStation` ops.
     pub added_stations: Vec<Option<(StationId, u16)>>,
-    /// Per-position results for queued `AddFluidNode` ops. Fluid nodes
-    /// have no per-slot generation sidecar today; the second tuple
-    /// element is always `0`.
+    /// Per-position results for queued `AddFluidNode` ops. The second tuple
+    /// element is the slot's generation (`FluidNodeGeneration` lowered to `u16`)
+    /// — `0` for a fresh slot, bumped for a reused (freed-then-readded) slot
+    /// (#149).
     pub added_fluid_nodes: Vec<Option<(FluidNodeId, u16)>>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
@@ -1605,19 +1606,19 @@ pub struct CommitResult {
     /// Fluid node disconnections applied during this mutation. Each entry
     /// is the full disconnection result. Emitted in op order.
     pub fluid_disconnections: Vec<FluidDisconnectionMutationResult>,
-    /// Per-position results for queued `AddTank` ops. First fluid-kind
-    /// with a real per-slot generation sidecar — the second tuple
-    /// element flows into `SegmentIdMappings.fluid_tanks` for client-side
+    /// Per-position results for queued `AddTank` ops. The second tuple
+    /// element is the per-slot generation, which flows into
+    /// `SegmentIdMappings.fluid_tanks` for client-side
     /// `FluidTankIdRef::External { id, generation }` construction.
     pub added_fluid_tanks: Vec<Option<(FluidTankId, u16)>>,
     /// Fluid tanks removed during this mutation. Each entry is
     /// `(tank_id, capacity)` — the capacity is the value the direct-path
     /// shim `Universe::remove_tank` returns.
     pub removed_tanks: Vec<(FluidTankId, FluidVolume)>,
-    /// Per-position results for queued `AddPassiveFluidSource` ops.
-    /// Second fluid-kind with a real per-slot generation sidecar (after
-    /// tanks). Surfaced in `SegmentIdMappings.fluid_sources` so clients can
-    /// cite them on subsequent wire ops that must pass `validate_wire_ops`.
+    /// Per-position results for queued `AddPassiveFluidSource` ops. The
+    /// second tuple element is the per-slot generation, surfaced in
+    /// `SegmentIdMappings.fluid_sources` so clients can cite it on subsequent
+    /// wire ops that must pass `validate_wire_ops`.
     pub added_fluid_sources: Vec<Option<(PassiveFluidSourceId, u16)>>,
     /// Passive fluid sources removed during this mutation. Each entry is
     /// `(source_id, rate)` — the rate is what `Universe::remove_passive_fluid_source`
@@ -5243,12 +5244,21 @@ fn add_fluid_node_to_segment(
     result: &mut CommitResult,
 ) {
     let (node_id, _network_id) = segment.fluid_graph_add_node();
-    // FluidNode has no per-slot generation sidecar today (unlike
-    // `FactoryArrays.generations` etc.). The wire `FluidNodeIdRef::External`
-    // still carries a generation for future use, but `validate_wire_ops`
-    // currently accepts any claim. Emit 0 here until the per-node sidecar
-    // lands; clients observe 0 and re-claim 0 on subsequent refs.
-    set_slot(&mut result.added_fluid_nodes, pending_id.0, (node_id, 0));
+    // Stamp the slot's real generation onto the wire ref. Fresh slots are
+    // `ZERO`; a reused (freed-then-readded) slot carries its bumped value, so a
+    // client's later `FluidNodeIdRef::External { id, generation }` claim is
+    // validated against the live sidecar by `Universe::validate_fluid_node_ref`
+    // (#149).
+    let generation = segment
+        .fluid_node_graph()
+        .node_generation(node_id)
+        .expect("freshly added fluid node has a generation")
+        .raw();
+    set_slot(
+        &mut result.added_fluid_nodes,
+        pending_id.0,
+        (node_id, generation),
+    );
 }
 
 /// Applies a queued `RemoveFluidNode`. Resolves the ref, then delegates to
@@ -10232,6 +10242,39 @@ mod tests {
         );
     }
 
+    /// Egress half of the #149 wire chain: a reused fluid-node slot stamps its
+    /// bumped generation into `CommitResult.added_fluid_nodes` (which becomes
+    /// `SegmentIdMappings.fluid_nodes` on the wire), not a hardcoded `0`. The
+    /// add/remove/add MUST span separate commits — within one batch the apply
+    /// pipeline runs every `Add*` before any `Remove*`, so the slot wouldn't be
+    /// free in time to reuse.
+    #[test]
+    fn fluid_node_reuse_stamps_bumped_generation_in_commit() {
+        let mut segment = empty_segment();
+
+        // Batch 1: add a node → slot 0, generation 0.
+        let mut m = segment.begin_mutation();
+        let p0 = m.add_fluid_node();
+        let c0 = m.commit_default().expect("commit 1");
+        let (id0, gen0) =
+            c0.added_fluid_nodes[p0.position() as usize].expect("added node at position 0");
+        assert_eq!(gen0, 0, "fresh slot generation is 0");
+
+        // Batch 2: remove it → frees slot 0 (its generation persists).
+        let mut m = segment.begin_mutation();
+        m.remove_fluid_node(id0);
+        m.commit_default().expect("commit 2");
+
+        // Batch 3: add again → reuses slot 0 at the bumped generation 1.
+        let mut m = segment.begin_mutation();
+        let p1 = m.add_fluid_node();
+        let c1 = m.commit_default().expect("commit 3");
+        let (id1, gen1) =
+            c1.added_fluid_nodes[p1.position() as usize].expect("added node at position 0");
+        assert_eq!(id1, id0, "lowest freed slot is reused");
+        assert_eq!(gen1, 1, "egress stamps the bumped generation, not 0");
+    }
+
     #[test]
     fn test_tank_add_then_remove_in_one_batch() {
         use crate::world::mutation::{PendingFluidNodeId, PendingFluidTankId};
@@ -10343,8 +10386,8 @@ mod tests {
             .expect("remove_passive_fluid_source populates removed_fluid_sources");
         assert_eq!(removed_id, real_source);
         assert_eq!(removed_rate, 500);
-        // Fresh allocation: generation starts at 0 (second fluid-kind with a
-        // real sidecar captured in CommitResult).
+        // Fresh allocation: generation starts at 0 (per-slot sidecar captured
+        // in CommitResult).
         assert_eq!(
             commit
                 .added_fluid_sources

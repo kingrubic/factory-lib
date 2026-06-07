@@ -527,7 +527,17 @@ pub struct UnsubscribeWorld {
 ///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (stamps are LOCAL captures by each peer in `enqueue_flight_events`
 ///   / `collect_flight_events`; `FlightInfo` is not widened).
-pub const PROTOCOL_VERSION: u32 = 32;
+/// - `33`: #149 — fluid node-ID reuse hardening. `FluidNodeGraph` gains a
+///   `node_free_list: BTreeSet<FluidNodeId>` + `node_generations:
+///   Vec<FluidNodeGeneration>` sidecar for deterministic lowest-first slot
+///   reuse + ABA defense. The graph rides the wire via `Segment` in
+///   `WorldSnapshotBundle.segments` / `UniverseSnapshot.segments`, so its rkyv
+///   archive shape changes. `factory_core::world::SAVE_VERSION 15 → 16` bumps
+///   in parallel. `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION`
+///   unchanged (the fluid node graph is core, not spatial). The wire ref shape
+///   is unchanged — `FluidNodeIdRef::External { id, generation }` already
+///   carried a `u16` generation; only its value is now meaningful.
+pub const PROTOCOL_VERSION: u32 = 33;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

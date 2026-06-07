@@ -2361,8 +2361,7 @@ fn test_intra_batch_pending_ref_skipped_when_add_fails() {
 /// generation = 1) must be rejected as
 /// `WireStaleRefDetail::Mismatch { claimed_generation: 0, current_generation: 1 }`
 /// — the live-slot-with-wrong-gen case. Distinct from the tombstoned-slot
-/// `NotFound` case covered by the sibling test below. First fluid-kind
-/// ABA lock-in on the wire.
+/// `NotFound` case covered by the sibling test below.
 #[test]
 fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
     use factory_core::utils::builders::SegmentBuilder;
@@ -2479,7 +2478,6 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
 /// `PassiveFluidSourceIdRef::External { generation: 0 }` claim on a slot
 /// that was freed and reallocated (gen 0 → 1) must surface as
 /// `WireStaleRefDetail::Mismatch` with `WireRefKind::PassiveFluidSource`.
-/// Second fluid-kind ABA lock-in on the wire (after tanks).
 #[test]
 fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     use factory_core::utils::builders::SegmentBuilder;
@@ -2667,10 +2665,11 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 
 /// Wire-ingress validation for fluid-node refs: a removed node's id
 /// claimed on a subsequent wire op must surface `WireStaleRefDetail::NotFound`
-/// with `WireRefKind::FluidNode`. Fluid nodes use a monotonic ID counter
-/// (no slot reuse), so `Mismatch` is structurally impossible — only
-/// `NotFound` fires. One test per op family that carries a
-/// `FluidNodeIdRef::External` arg (RemoveFluidNode covers the
+/// with `WireRefKind::FluidNode`. `FluidNodeGraph` reuses freed slots with a
+/// generation sidecar (#149); this test covers the freed-**without**-reuse
+/// case (`NotFound`). The reused-slot case (`Mismatch`) is covered by
+/// `fluid_node_sidecar_tests` in `world::fluid_api`. One test per op family
+/// that carries a `FluidNodeIdRef::External` arg (RemoveFluidNode covers the
 /// `validate_fluid_node_id_ref` helper shared by all seven arms).
 #[test]
 fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {

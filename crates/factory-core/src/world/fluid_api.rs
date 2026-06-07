@@ -867,9 +867,8 @@ pub(super) fn remove_tank_from_segment(
 
 /// Segment-local equivalent of `Universe::add_passive_fluid_source`.
 /// Allocates an unattached source with the given production `rate` and
-/// returns the new id plus its per-slot generation sidecar value (second
-/// fluid-kind kind with a real sidecar). Attach happens via a separate
-/// call.
+/// returns the new id plus its per-slot generation sidecar value. Attach
+/// happens via a separate call.
 pub(super) fn add_passive_fluid_source_to_segment(
     segment: &mut Segment,
     rate: FluidRate,
@@ -1676,19 +1675,20 @@ impl Universe {
     }
 
     /// Validates an external `FluidNodeRef` against the target segment's
-    /// current `FluidNodeGraph`. Rejects claims that reference a node id
-    /// that doesn't exist (never allocated or already removed).
+    /// current `FluidNodeGraph` generation sidecar (#149).
     ///
-    /// Fluid nodes use a monotonic ID counter — freed slots are never
-    /// reused — so `Mismatch` is structurally impossible; the validator
-    /// only emits `NotFound` for missing segments or missing nodes. The
-    /// `claimed_generation` is accepted as-is for forward-compat with a
-    /// future slot-reusing allocator.
+    /// `FluidNodeGraph` reuses freed `FluidNodeId` slots (lowest-first) and
+    /// bumps a per-slot generation on reuse, so a stale ref to a reused slot
+    /// must be rejected. Returns `Ok(())` when the slot is live and the claim
+    /// matches, `Mismatch` when the slot is live but the generation differs
+    /// (the slot was reused), and `NotFound` when the segment is missing, the
+    /// slot was never allocated, or the slot is freed without reuse.
     pub(super) fn validate_fluid_node_ref(
         &self,
         r: FluidNodeRef,
         claimed_generation: u16,
     ) -> Result<(), StaleRefError<FluidNodeRef>> {
+        use super::ref_validation::check_generation_parts;
         let Some(segment_arc) = self.segment_arc(r.segment) else {
             return Err(StaleRefError::NotFound {
                 r,
@@ -1696,13 +1696,15 @@ impl Universe {
             });
         };
         let segment = segment_arc.lock().expect("segment lock poisoned");
-        if !segment.fluid_node_graph.contains_node(r.local) {
-            return Err(StaleRefError::NotFound {
-                r,
-                claimed_generation,
-            });
-        }
-        Ok(())
+        check_generation_parts(
+            segment
+                .fluid_node_graph
+                .node_generation(r.local)
+                .map(Into::into),
+            segment.fluid_node_graph.contains_node(r.local),
+            r,
+            claimed_generation,
+        )
     }
 
     /// Validates an external `FluidTankRef` against the server's current
@@ -3106,10 +3108,10 @@ mod fluid_tank_sidecar_tests {
 
 #[cfg(test)]
 mod fluid_node_sidecar_tests {
-    //! Tests for `Universe::validate_fluid_node_ref`. Fluid nodes use a
-    //! monotonic ID counter — freed slots are never reused — so there is
-    //! no per-slot generation sidecar and `Mismatch` is structurally
-    //! impossible. All validation failures surface as `NotFound`.
+    //! Tests for `Universe::validate_fluid_node_ref`. `FluidNodeGraph` reuses
+    //! freed `FluidNodeId` slots (lowest-first) with a per-slot generation
+    //! sidecar (#149): a stale claim to a reused slot is `Mismatch`, a missing
+    //! / freed-without-reuse / unknown-segment claim is `NotFound`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -3129,18 +3131,63 @@ mod fluid_node_sidecar_tests {
     }
 
     #[test]
-    fn validate_accepts_live_node_at_any_generation() {
+    fn validate_accepts_live_node_at_matching_generation() {
         let (universe, _seg_id, node) = make_world_with_node();
-        // Generation is irrelevant for fluid nodes today — accept both
-        // the canonical-0 claim and any forward-compat claim.
+        // First node in a fresh segment: slot 0, generation 0.
         universe.validate_fluid_node_ref(node, 0).unwrap();
-        universe.validate_fluid_node_ref(node, 7).unwrap();
+    }
+
+    #[test]
+    fn validate_rejects_wrong_generation_on_live_node_with_mismatch() {
+        let (universe, _seg_id, node) = make_world_with_node();
+        let err = universe.validate_fluid_node_ref(node, 7).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StaleRefError::Mismatch {
+                    current_generation: 0,
+                    claimed_generation: 7,
+                    ..
+                }
+            ),
+            "wrong generation on a live node is Mismatch, got {err:?}"
+        );
+    }
+
+    /// The ABA negative control: remove a node, re-add it (reusing the slot at
+    /// a bumped generation), and confirm a stale claim to the old generation is
+    /// rejected at ingress while the new generation is accepted.
+    #[test]
+    fn validate_rejects_reused_slot_stale_claim_with_mismatch() {
+        let (mut universe, seg_id, node) = make_world_with_node();
+        assert_eq!(node.local, factory_types::FluidNodeId(0));
+        universe.remove_fluid_node(node).unwrap();
+        let (readded, _net) = universe.add_fluid_node(seg_id).unwrap();
+        assert_eq!(readded.local, node.local, "lowest freed slot reused");
+
+        // Stale claim to the pre-reuse generation (0) is rejected.
+        let err = universe.validate_fluid_node_ref(readded, 0).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                StaleRefError::Mismatch {
+                    current_generation: 1,
+                    claimed_generation: 0,
+                    ..
+                }
+            ),
+            "stale reused-slot claim is Mismatch, got {err:?}"
+        );
+        // Current generation (1) is accepted.
+        universe.validate_fluid_node_ref(readded, 1).unwrap();
     }
 
     #[test]
     fn validate_rejects_removed_node_with_not_found() {
         let (mut universe, _seg_id, node) = make_world_with_node();
         universe.remove_fluid_node(node).unwrap();
+        // Freed without reuse: the slot's generation persists but the node is
+        // not live → NotFound regardless of the claimed generation.
         let err = universe.validate_fluid_node_ref(node, 0).unwrap_err();
         assert!(matches!(err, StaleRefError::NotFound { .. }));
     }

@@ -148,7 +148,6 @@ pub enum SegmentOp {
     },
     /// Remove a fluid tank. Maps to `SegmentMutation::remove_tank`. The
     /// tank's capacity is subtracted from the enclosing network's pool.
-    /// First fluid-kind op with a real per-slot sidecar on the wire:
     /// `validate_wire_ops` checks the generation claim against
     /// `FluidTankArrays.generations` via `Universe::validate_fluid_tank_ref`.
     RemoveTank { tank: FluidTankIdRef },
@@ -159,13 +158,12 @@ pub enum SegmentOp {
     /// Remove a passive fluid source. Maps to
     /// `SegmentMutation::remove_passive_fluid_source`. If attached, detaches
     /// first. `validate_wire_ops` checks the generation claim via
-    /// `Universe::validate_passive_fluid_source_ref` — second fluid-kind
-    /// sidecar consumer on the wire.
+    /// `Universe::validate_passive_fluid_source_ref`.
     RemovePassiveFluidSource { source: PassiveFluidSourceIdRef },
     /// Attach an existing passive fluid source to a node. Maps to
     /// `SegmentMutation::attach_passive_fluid_source`. `validate_wire_ops`
-    /// validates the source generation; the node ref passes unchecked
-    /// (fluid-node sidecar still deferred).
+    /// validates the source generation; the node ref's generation is checked
+    /// via `Universe::validate_fluid_node_ref` (#149).
     AttachPassiveFluidSource {
         source: PassiveFluidSourceIdRef,
         node: FluidNodeIdRef,
@@ -176,8 +174,8 @@ pub enum SegmentOp {
     DetachPassiveFluidSource { source: PassiveFluidSourceIdRef },
     /// Connect a factory's fluid input port to a fluid node. Maps to
     /// `SegmentMutation::connect_fluid_input`. `validate_wire_ops`
-    /// validates the factory generation; the node ref passes unchecked
-    /// (fluid-node sidecar still deferred).
+    /// validates the factory generation; the node ref's generation is checked
+    /// via `Universe::validate_fluid_node_ref` (#149).
     ConnectFluidInput {
         factory: FactoryIdRef,
         port: u8,
@@ -940,7 +938,6 @@ fn validate_op_at_index(
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
         SegmentOp::RemoveTank { tank } => {
-            // First fluid-kind op with real ABA validation on ingress.
             // `FluidTankArrays.generations` is the sidecar;
             // `Universe::validate_fluid_tank_ref` checks the claim.
             if let FluidTankIdRef::External { id, generation } = tank {
@@ -960,10 +957,8 @@ fn validate_op_at_index(
         }
         SegmentOp::RemovePassiveFluidSource { source }
         | SegmentOp::DetachPassiveFluidSource { source } => {
-            // Second fluid-kind op family with real ABA validation (after
-            // `RemoveTank`). `PassiveFluidSourceArrays.generations` is the
-            // sidecar; `Universe::validate_passive_fluid_source_ref` checks
-            // the claim.
+            // `PassiveFluidSourceArrays.generations` is the sidecar;
+            // `Universe::validate_passive_fluid_source_ref` checks the claim.
             if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
@@ -993,8 +988,9 @@ fn validate_op_at_index(
 }
 
 /// Validates the `node` arg on any op that takes a `FluidNodeIdRef::External`.
-/// Fluid nodes use a monotonic ID counter so only `NotFound` fires here; the
-/// claimed generation is accepted as-is (see `validate_fluid_node_ref`).
+/// `FluidNodeGraph` reuses freed slots with a generation sidecar, so the claim
+/// is checked against the live generation — `Mismatch` on a reused slot,
+/// `NotFound` on a missing one (see `validate_fluid_node_ref`, #149).
 fn validate_fluid_node_id_ref(
     universe: &Universe,
     segment_id: SegmentId,
