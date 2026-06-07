@@ -817,26 +817,26 @@ fn validate_op_at_index(
         | SegmentOp::FactoryBufferPull { factory, .. } => {
             if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
-                universe.validate_factory_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_factory_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Factory,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::ConnectFluidInput { factory, node, .. }
         | SegmentOp::ConnectFluidOutput { factory, node, .. } => {
             if let FactoryIdRef::External { id, generation } = factory {
                 let r = FactoryRef::new(segment_id, *id);
-                universe.validate_factory_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_factory_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Factory,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             validate_fluid_node_id_ref(universe, segment_id, op_index, node)?;
         }
@@ -851,25 +851,25 @@ fn validate_op_at_index(
         | SegmentOp::StoragePushStacks { storage, .. } => {
             if let StorageIdRef::External { id, generation } = storage {
                 let r = StorageRef::new(segment_id, *id);
-                universe.validate_storage_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_storage_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Storage,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::RemoveRouter { router, .. } => {
             if let RouterIdRef::External { id, generation } = router {
                 let r = RouterRef::new(segment_id, *id);
-                universe.validate_router_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_router_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Router,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::RemoveStation { station, .. }
@@ -880,47 +880,47 @@ fn validate_op_at_index(
         | SegmentOp::StationSlotRemoveItems { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
-                universe.validate_station_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_station_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Station,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
-                universe.validate_belt_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_belt_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Belt,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::ConnectBeltToRouter { belt, router, .. } => {
             if let BeltIdRef::External { id, generation } = belt {
                 let r = BeltRef::new(segment_id, *id);
-                universe.validate_belt_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_belt_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Belt,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             if let RouterIdRef::External { id, generation } = router {
                 let r = RouterRef::new(segment_id, *id);
-                universe.validate_router_ref(r, *generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_router_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Router,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
         }
         SegmentOp::AddFluidNode => {
@@ -943,7 +943,7 @@ fn validate_op_at_index(
             if let FluidTankIdRef::External { id, generation } = tank {
                 let r = FluidTankRef::new(segment_id, *id);
                 universe
-                    .validate_fluid_tank_ref(r, *generation)
+                    .validate_fluid_tank_ref(r, generation.raw())
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::FluidTank,
@@ -962,7 +962,7 @@ fn validate_op_at_index(
             if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
-                    .validate_passive_fluid_source_ref(r, *generation)
+                    .validate_passive_fluid_source_ref(r, generation.raw())
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::PassiveFluidSource,
@@ -974,7 +974,7 @@ fn validate_op_at_index(
             if let PassiveFluidSourceIdRef::External { id, generation } = source {
                 let r = PassiveFluidSourceRef::new(segment_id, *id);
                 universe
-                    .validate_passive_fluid_source_ref(r, *generation)
+                    .validate_passive_fluid_source_ref(r, generation.raw())
                     .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::PassiveFluidSource,
@@ -1000,7 +1000,7 @@ fn validate_fluid_node_id_ref(
     if let FluidNodeIdRef::External { id, generation } = node {
         let r = FluidNodeRef::new(segment_id, *id);
         universe
-            .validate_fluid_node_ref(r, *generation)
+            .validate_fluid_node_ref(r, generation.raw())
             .map_err(|e| WireValidationError::StaleRef {
                 op_index,
                 kind: WireRefKind::FluidNode,
@@ -1027,33 +1027,33 @@ fn validate_endpoint(
         ConnectionTarget::Buffered { node, .. } => match *node {
             BufferedNodeRef::ExistingFactory { id, generation } => {
                 let r = FactoryRef::new(segment_id, id);
-                universe.validate_factory_ref(r, generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_factory_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Factory,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             BufferedNodeRef::ExistingStorage { id, generation } => {
                 let r = StorageRef::new(segment_id, id);
-                universe.validate_storage_ref(r, generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_storage_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Storage,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             BufferedNodeRef::ExistingStationSlot { id, generation, .. } => {
                 let r = StationRef::new(segment_id, id);
-                universe.validate_station_ref(r, generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_station_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Station,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             // Pending* variants reference entities created by this same
             // batch — the builder's pending→real map resolves them at
@@ -1072,13 +1072,13 @@ fn validate_endpoint(
         ConnectionTarget::Router { router, .. } => match *router {
             RouterIdRef::External { id, generation } => {
                 let r = RouterRef::new(segment_id, id);
-                universe.validate_router_ref(r, generation).map_err(|e| {
-                    WireValidationError::StaleRef {
+                universe
+                    .validate_router_ref(r, generation.raw())
+                    .map_err(|e| WireValidationError::StaleRef {
                         op_index,
                         kind: WireRefKind::Router,
                         error: e.into(),
-                    }
-                })?;
+                    })?;
             }
             RouterIdRef::Pending(_) | RouterIdRef::PendingInScheduled { .. } => {}
         },
@@ -1356,7 +1356,9 @@ mod cascade_remap_tests {
         BeltEnd, BeltEndpointRef, BeltIdRef, FluidTankIdRef, PendingBeltId, PendingFluidTankId,
         SegmentMutationBatch,
     };
-    use factory_types::FluidVolume;
+    use factory_types::{
+        BeltGeneration, FactoryGeneration, FluidVolume, RouterGeneration, StorageGeneration,
+    };
 
     fn add_edge_op() -> SegmentOp {
         SegmentOp::AddEdge {
@@ -1580,7 +1582,7 @@ mod cascade_remap_tests {
         let mut op = SegmentOp::RemoveBelt {
             belt: BeltIdRef::External {
                 id: factory_types::BeltId::new(7),
-                generation: 3,
+                generation: BeltGeneration::from_raw(3),
             },
         };
         assert!(remap_pending_refs_in_op(&mut op, &[None], &[]).is_ok());
@@ -1589,7 +1591,7 @@ mod cascade_remap_tests {
                 belt: BeltIdRef::External { id, generation },
             } => {
                 assert_eq!(id.idx(), 7);
-                assert_eq!(generation, 3);
+                assert_eq!(generation.raw(), 3);
             }
             _ => panic!("Existing ref must not be rewritten"),
         }
@@ -1608,7 +1610,7 @@ mod cascade_remap_tests {
             belt_end: BeltEnd::Front,
             router: RouterIdRef::External {
                 id: factory_types::RouterId::new(1),
-                generation: 0,
+                generation: RouterGeneration::ZERO,
             },
             port_slot: RouterPortSlot::append(RouterPortKind::RoundRobin),
         };
@@ -1957,7 +1959,7 @@ mod cascade_remap_tests {
         // Batch 2: disconnect via concrete refs. Separate batch so
         // disconnects-before-connects ordering doesn't fail on unconnected
         // ports queued in the same batch as their connect.
-        let factory_ref = FactoryIdRef::existing(real_factory, 0);
+        let factory_ref = FactoryIdRef::existing(real_factory, FactoryGeneration::ZERO);
         let disconnect_ops = vec![
             SegmentOp::DisconnectFluidInput {
                 factory: factory_ref,
@@ -2040,7 +2042,7 @@ mod cascade_remap_tests {
         assert_eq!(reused_id, factory_id, "slot should be reused");
 
         let ops = vec![SegmentOp::ConnectFluidInput {
-            factory: FactoryIdRef::existing(factory_id, 0),
+            factory: FactoryIdRef::existing(factory_id, FactoryGeneration::ZERO),
             port: 0,
             node: FluidNodeIdRef::Pending(PendingFluidNodeId::from_position(0)),
         }];
@@ -2179,7 +2181,7 @@ mod cascade_remap_tests {
         .unwrap();
 
         let ops = vec![SegmentOp::SetStorageSlotLimitConfigId {
-            storage: StorageIdRef::existing(storage_id, 0), // stale gen
+            storage: StorageIdRef::existing(storage_id, StorageGeneration::ZERO), // stale gen
             config_id: cfg,
         }];
         let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -2323,7 +2325,7 @@ mod cascade_remap_tests {
         .unwrap();
 
         let ops = vec![SegmentOp::StoragePull {
-            storage: StorageIdRef::existing(storage_id, 0), // stale gen
+            storage: StorageIdRef::existing(storage_id, StorageGeneration::ZERO), // stale gen
             max_stacks: 1,
             stack_size: 10,
         }];
@@ -2537,7 +2539,7 @@ mod cascade_remap_tests {
         }
         .unwrap()
         .unwrap();
-        let stale = StorageIdRef::existing(storage_id, 0);
+        let stale = StorageIdRef::existing(storage_id, StorageGeneration::ZERO);
         let cases: Vec<SegmentOp> = vec![
             SegmentOp::StorageSetSlot {
                 storage: stale,
@@ -2613,7 +2615,7 @@ mod cascade_remap_tests {
         let factory_id = FactoryId::new(0);
         // External factory ref with current generation 0 (only one
         // factory ever added, so generation is 0).
-        let factory_ref = FactoryIdRef::existing(factory_id, 0);
+        let factory_ref = FactoryIdRef::existing(factory_id, FactoryGeneration::ZERO);
 
         // Push 4 items into input port 0 — predicted leftover 0.
         let push_ops = vec![SegmentOp::FactoryBufferPush {
@@ -2741,7 +2743,7 @@ mod cascade_remap_tests {
         }
         .unwrap()
         .unwrap();
-        let stale = FactoryIdRef::existing(factory_id, 0);
+        let stale = FactoryIdRef::existing(factory_id, FactoryGeneration::ZERO);
         let cases: Vec<SegmentOp> = vec![
             SegmentOp::FactoryBufferPush {
                 factory: stale,

@@ -37,7 +37,8 @@ use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
 use factory_spatial_protocol::{DroneSegmentOutputs, SpatialTick};
 use factory_types::{
-    FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId, WorldId,
+    FactoryGeneration, FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId,
+    StationGeneration, WorldId,
 };
 
 /// Creates an empty segment for testing.
@@ -2336,7 +2337,7 @@ fn pending_constructions_skip_non_add_ops() {
             vec![SegmentOp::ClearFactoryRecipe {
                 factory: factory_client::factory_core::world::FactoryIdRef::External {
                     id: FactoryId(0),
-                    generation: 0,
+                    generation: FactoryGeneration::ZERO,
                 },
             }],
         )
@@ -2902,7 +2903,10 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
             origin: ScheduledMutationOrigin::Server,
             segment_id: supplier_seg,
             operations: vec![SegmentOp::RemoveStation {
-                station: StationIdRef::existing(StationId::new(0), old_generation),
+                station: StationIdRef::existing(
+                    StationId::new(0),
+                    StationGeneration::from_raw(old_generation),
+                ),
                 cascade: false,
             }],
             accepted_at_tick: 0,

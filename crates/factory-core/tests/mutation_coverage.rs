@@ -20,7 +20,10 @@ use factory_core::world::mutation::{
     BuilderPendingEdgeSpec, FactorySpec, FailureKind, MutationError, RouterSpec,
     SegmentMutationBatch, StorageSpec,
 };
-use factory_types::{BeltDistance, BeltSpeed, FactoryId, RouterId, SlotLimitConfigId, StorageId};
+use factory_types::{
+    BeltDistance, BeltSpeed, FactoryGeneration, FactoryId, FluidNodeGeneration,
+    FluidTankGeneration, PassiveFluidSourceGeneration, RouterId, SlotLimitConfigId, StorageId,
+};
 
 /// Assert that `failures` has exactly one `StaleRef` entry at `op_index: 0`
 /// matching the expected kind and detail. Shared by the wire-ingress
@@ -2389,7 +2392,7 @@ fn test_wire_remove_tank_rejects_reused_slot_with_mismatch() {
 
     // Stale ref: caller still claims generation 0 on the reused slot.
     let ops = vec![SegmentOp::RemoveTank {
-        tank: FluidTankIdRef::existing(tank_id, 0),
+        tank: FluidTankIdRef::existing(tank_id, FluidTankGeneration::ZERO),
     }];
 
     let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -2449,7 +2452,7 @@ fn test_wire_remove_tank_rejects_tombstoned_slot_with_not_found() {
     // Slot is tombstoned (not reallocated).
 
     let ops = vec![SegmentOp::RemoveTank {
-        tank: FluidTankIdRef::existing(tank_id, 0),
+        tank: FluidTankIdRef::existing(tank_id, FluidTankGeneration::ZERO),
     }];
 
     let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -2503,7 +2506,7 @@ fn test_wire_remove_passive_fluid_source_rejects_reused_slot_with_mismatch() {
     assert_eq!(source_id_reused, source_id, "slot should be reused");
 
     let ops = vec![SegmentOp::RemovePassiveFluidSource {
-        source: PassiveFluidSourceIdRef::existing(source_id, 0),
+        source: PassiveFluidSourceIdRef::existing(source_id, PassiveFluidSourceGeneration::ZERO),
     }];
 
     let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -2557,7 +2560,7 @@ fn test_wire_detach_passive_fluid_source_rejects_tombstoned_slot_with_not_found(
     // Slot is tombstoned (not reallocated).
 
     let ops = vec![SegmentOp::DetachPassiveFluidSource {
-        source: PassiveFluidSourceIdRef::existing(source_id, 0),
+        source: PassiveFluidSourceIdRef::existing(source_id, PassiveFluidSourceGeneration::ZERO),
     }];
 
     let failures = universe.collect_wire_validation_failures(seg_id, &ops);
@@ -2689,7 +2692,7 @@ fn test_wire_remove_fluid_node_rejects_tombstoned_slot_with_not_found() {
     universe.remove_fluid_node(node_ref).unwrap();
 
     let ops = vec![SegmentOp::RemoveFluidNode {
-        node: FluidNodeIdRef::existing(node_ref.local, 0),
+        node: FluidNodeIdRef::existing(node_ref.local, FluidNodeGeneration::ZERO),
     }];
 
     assert_single_stale_ref(
@@ -2745,9 +2748,9 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
     universe.remove_fluid_node(node_ref).unwrap();
 
     let ops = vec![SegmentOp::ConnectFluidInput {
-        factory: FactoryIdRef::existing(factory_id, 0),
+        factory: FactoryIdRef::existing(factory_id, FactoryGeneration::ZERO),
         port: 0,
-        node: FluidNodeIdRef::existing(node_ref.local, 0),
+        node: FluidNodeIdRef::existing(node_ref.local, FluidNodeGeneration::ZERO),
     }];
 
     assert_single_stale_ref(

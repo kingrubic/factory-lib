@@ -96,16 +96,17 @@ pub fn build_id_mappings_remapped(
     /// against the wire-side numbering the user wrote (only meaningful
     /// for `belts` / `fluid_tanks`, which can be filtered by the wire
     /// pre-pass; other kinds pass identity via empty inverse).
-    fn collect<I: Copy>(
-        slots: &[Option<(I, u16)>],
+    fn collect<I: Copy, G: Copy + Into<u16>>(
+        slots: &[Option<(I, G)>],
         translate: impl Fn(u16) -> u16,
     ) -> Vec<(u16, I, u16)> {
         slots
             .iter()
             .enumerate()
             .filter_map(|(builder_pos, slot)| {
-                slot.as_ref()
-                    .map(|(id, generation)| (translate(builder_pos as u16), *id, *generation))
+                slot.as_ref().map(|(id, generation)| {
+                    (translate(builder_pos as u16), *id, (*generation).into())
+                })
             })
             .collect()
     }
@@ -973,7 +974,10 @@ mod tests {
     use factory_core::world::{
         BeltEnd, BeltIdRef, FactoryIdRef, FactorySpec, RouterIdRef, RouterSpec, StorageSpec,
     };
-    use factory_types::{ItemBatch, PowerRole, SlotLimitConfigId};
+    use factory_types::{
+        BeltGeneration, FactoryGeneration, ItemBatch, PowerRole, RouterGeneration,
+        SlotLimitConfigId,
+    };
 
     /// Serialize and deserialize via rkyv zero-copy archive, returning the deserialized value.
     macro_rules! roundtrip {
@@ -1010,7 +1014,7 @@ mod tests {
                     spec: StorageSpec::new(1000, SlotLimitConfigId::NONE),
                 },
                 SegmentOp::RemoveBelt {
-                    belt: BeltIdRef::existing(BeltId::new(5), 0),
+                    belt: BeltIdRef::existing(BeltId::new(5), BeltGeneration::ZERO),
                 },
             ],
         };
@@ -1095,7 +1099,7 @@ mod tests {
     #[test]
     fn mutation_op_remove_factory_roundtrip() {
         let op = SegmentOp::RemoveFactory {
-            factory: FactoryIdRef::existing(FactoryId::new(3), 7),
+            factory: FactoryIdRef::existing(FactoryId::new(3), FactoryGeneration::from_raw(7)),
             cascade: true,
         };
         let rt = roundtrip!(op, SegmentOp);
@@ -1105,7 +1109,7 @@ mod tests {
                 cascade,
             } => {
                 assert_eq!(id.idx(), 3);
-                assert_eq!(generation, 7);
+                assert_eq!(generation.raw(), 7);
                 assert!(cascade);
             }
             _ => panic!("expected RemoveFactory with existing ref"),
@@ -1115,7 +1119,7 @@ mod tests {
     #[test]
     fn mutation_op_set_recipe_roundtrip() {
         let op = SegmentOp::SetFactoryRecipe {
-            factory: FactoryIdRef::existing(FactoryId::new(0), 0),
+            factory: FactoryIdRef::existing(FactoryId::new(0), FactoryGeneration::ZERO),
             recipe: Recipe {
                 input_requirements: vec![ItemBatch {
                     item_type: 1,
@@ -1151,9 +1155,9 @@ mod tests {
     #[test]
     fn mutation_op_connect_belt_to_router_roundtrip() {
         let op = SegmentOp::ConnectBeltToRouter {
-            belt: BeltIdRef::existing(BeltId::new(1), 4),
+            belt: BeltIdRef::existing(BeltId::new(1), BeltGeneration::from_raw(4)),
             belt_end: BeltEnd::Front,
-            router: RouterIdRef::existing(RouterId::new(2), 9),
+            router: RouterIdRef::existing(RouterId::new(2), RouterGeneration::from_raw(9)),
             port_slot: RouterPortSlot::new(RouterPortKind::RoundRobin, 3),
         };
         let rt = roundtrip!(op, SegmentOp);
@@ -1173,10 +1177,10 @@ mod tests {
                 port_slot,
             } => {
                 assert_eq!(belt.idx(), 1);
-                assert_eq!(belt_gen, 4);
+                assert_eq!(belt_gen.raw(), 4);
                 assert_eq!(belt_end, BeltEnd::Front);
                 assert_eq!(router.idx(), 2);
-                assert_eq!(router_gen, 9);
+                assert_eq!(router_gen.raw(), 9);
                 assert_eq!(port_slot.kind, RouterPortKind::RoundRobin);
                 assert_eq!(port_slot.index, 3);
             }
@@ -1198,7 +1202,7 @@ mod tests {
             origin: ScheduledMutationOrigin::Client(ClientId(5)),
             segment_id: SegmentId::new(0, 0),
             operations: vec![SegmentOp::ClearFactoryRecipe {
-                factory: FactoryIdRef::existing(FactoryId::new(0), 0),
+                factory: FactoryIdRef::existing(FactoryId::new(0), FactoryGeneration::ZERO),
             }],
             accepted_at_tick: 100,
             apply_at_tick: 101,

@@ -34,8 +34,8 @@ use factory_spatial::mutation::{
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::StationSlotId;
 use factory_types::{
-    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationId, StationRef,
-    TransportMode, WorldId,
+    DroneNetworkId, ItemType, PowerNodeRef, SegmentId, SlotLimitConfigId, StationGeneration,
+    StationId, StationRef, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -601,7 +601,7 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
         operations: vec![SegmentOp::StationSlotAddItems {
             station: StationIdRef::External {
                 id: s.station_ref.local,
-                generation: s.station_generation,
+                generation: StationGeneration::from_raw(s.station_generation),
             },
             slot: StationSlotId(0),
             quantity: 17,

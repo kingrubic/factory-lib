@@ -43,7 +43,7 @@ mod cascade_remap_drone_tests {
         use factory_core::world::mutation::{OpResult, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
         use factory_spatial_types::{DroneModeConfig, GlobalPosition};
-        use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
+        use factory_types::{ItemType, PowerNodeRef, StationGeneration, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
@@ -85,7 +85,7 @@ mod cascade_remap_drone_tests {
         .unwrap()
         .unwrap();
         let station_id = StationId::new(0);
-        let station_ref = StationIdRef::existing(station_id, 0);
+        let station_ref = StationIdRef::existing(station_id, StationGeneration::ZERO);
 
         // Add 25 items to slot 0 — predicted new count = 25.
         let add_ops = vec![SegmentOp::StationSlotAddItems {
@@ -154,7 +154,7 @@ mod cascade_remap_drone_tests {
         use factory_core::world::mutation::StationSpec;
         use factory_core::world::{StationIdRef, Universe};
         use factory_spatial_types::{DroneModeConfig, GlobalPosition};
-        use factory_types::{ItemType, PowerNodeRef, StationId, StationSlotId};
+        use factory_types::{ItemType, PowerNodeRef, StationGeneration, StationId, StationSlotId};
         const ITEM_X: ItemType = 7;
         const SLOT_CAP: u16 = 100;
         let mut universe = Universe::new();
@@ -222,7 +222,7 @@ mod cascade_remap_drone_tests {
         }
         .unwrap()
         .unwrap();
-        let stale = StationIdRef::existing(station_id, 0);
+        let stale = StationIdRef::existing(station_id, StationGeneration::ZERO);
         let cases: Vec<SegmentOp> = vec![
             SegmentOp::StationSlotAddItems {
                 station: stale,

@@ -214,6 +214,17 @@ macro_rules! define_generation {
                 self.0
             }
 
+            /// Rehydrate a typed generation from its raw `u16` wire value — the
+            /// inverse of [`raw`](Self::raw). The **only** legitimate callers are
+            /// the wire-ingress resolver (which reconstructs typed refs from the
+            /// `u16` generations carried in `SegmentIdMappings`) and tests; the
+            /// storage column remains the sole in-sim producer of a non-trivial
+            /// stamp (#132). Not a general-purpose constructor.
+            #[inline]
+            pub const fn from_raw(raw: u16) -> Self {
+                $name(raw)
+            }
+
             /// The next generation on slot **reuse** (wrapping). Wraparound is
             /// unreachable within the liveness window — see the #76
             /// drift-threshold precondition at `LIVENESS_TIMEOUT_TICKS`.

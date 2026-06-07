@@ -13,7 +13,10 @@ use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::{SegmentMutationBatch, StorageSpec, Universe};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_server::{ClientHandle, ClientSyncState, DedicatedServer, ServerInput, ServerOutput};
-use factory_types::{SegmentId, SlotLimitConfigId, StorageId, StorageRef, WorldId};
+use factory_types::{
+    FactoryGeneration, RouterGeneration, SegmentId, SlotLimitConfigId, StationGeneration,
+    StorageGeneration, StorageId, StorageRef, WorldId,
+};
 
 /// Test sugar wrapper: forwards to
 /// [`DedicatedServer::register_client_for_test`] so the integration
@@ -1875,11 +1878,11 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
             segment_id: h.segment_id,
             operations: vec![
                 CoreSegmentOp::RemoveFactory {
-                    factory: FactoryIdRef::existing(live_ids[0], 0),
+                    factory: FactoryIdRef::existing(live_ids[0], FactoryGeneration::ZERO),
                     cascade: true,
                 },
                 CoreSegmentOp::RemoveFactory {
-                    factory: FactoryIdRef::existing(live_ids[1], 99),
+                    factory: FactoryIdRef::existing(live_ids[1], FactoryGeneration::from_raw(99)),
                     cascade: true,
                 },
             ],
@@ -1982,7 +1985,7 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
                     to: BeltEndpointRef::Connected(ConnectionTarget::Router {
                         router: RouterIdRef::External {
                             id: router_id,
-                            generation: 77,
+                            generation: RouterGeneration::from_raw(77),
                         },
                         slot: RouterPortSlot::append(RouterPortKind::Priority),
                     }),
@@ -2084,16 +2087,17 @@ fn determinism_two_clients_agree_on_state_hash() {
     check("post-join", &server, &client_a, &client_b);
 
     // Find one live factory on the server; clients agree by invariant.
-    let first_live_factory = |server: &DedicatedServer| -> Option<(factory_types::FactoryId, u16)> {
-        let seg = server.universe().segment(segment_id).unwrap();
-        let seg = seg.lock().unwrap();
-        let arrays = seg.factory_arrays();
-        let id = (0u16..u16::MAX)
-            .map(factory_types::FactoryId::new)
-            .find(|id| arrays.is_valid(*id))?;
-        let generation = arrays.generation(id.to_index())?;
-        Some((id, generation.raw()))
-    };
+    let first_live_factory =
+        |server: &DedicatedServer| -> Option<(factory_types::FactoryId, FactoryGeneration)> {
+            let seg = server.universe().segment(segment_id).unwrap();
+            let seg = seg.lock().unwrap();
+            let arrays = seg.factory_arrays();
+            let id = (0u16..u16::MAX)
+                .map(factory_types::FactoryId::new)
+                .find(|id| arrays.is_valid(*id))?;
+            let generation = arrays.generation(id.to_index())?;
+            Some((id, generation))
+        };
 
     let mut request_id: u64 = 0;
     let mut submit = |server: &mut DedicatedServer,
@@ -2442,7 +2446,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_b,
         2,
         vec![CoreSegmentOp::RemoveFactory {
-            factory: FactoryIdRef::existing(original_id, 0),
+            factory: FactoryIdRef::existing(original_id, FactoryGeneration::ZERO),
             cascade: true,
         }],
     );
@@ -2488,7 +2492,7 @@ fn stale_generation_filter_matches_across_server_and_clients() {
         &mut client_b,
         4,
         vec![CoreSegmentOp::SetFactoryRecipe {
-            factory: FactoryIdRef::existing(original_id, 0),
+            factory: FactoryIdRef::existing(original_id, FactoryGeneration::ZERO),
             recipe,
             ticks_per_cycle: 30,
         }],
@@ -2849,7 +2853,7 @@ mod overlay_pr3 {
             .request_segment(
                 segment,
                 vec![SegmentOp::StoragePull {
-                    storage: StorageIdRef::existing(StorageId::new(0), 0),
+                    storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
                     max_stacks,
                     stack_size,
                 }],
@@ -2975,12 +2979,12 @@ mod overlay_pr3 {
                 segment,
                 vec![
                     SegmentOp::StoragePull {
-                        storage: StorageIdRef::existing(StorageId::new(0), 0),
+                        storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
                         max_stacks: 2,
                         stack_size: 10,
                     },
                     SegmentOp::StoragePull {
-                        storage: StorageIdRef::existing(StorageId::new(0), 0),
+                        storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
                         max_stacks: 2,
                         stack_size: 10,
                     },
@@ -3133,7 +3137,7 @@ mod overlay_pr3 {
             .request_segment(
                 segment,
                 vec![SegmentOp::StoragePull {
-                    storage: StorageIdRef::existing(StorageId::new(0), 0),
+                    storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
                     max_stacks: 1,
                     stack_size: 10,
                 }],
@@ -3350,7 +3354,7 @@ mod overlay_pr4 {
 
     /// Helper: storage_id_ref for the harness's only chest.
     fn chest_ref() -> StorageIdRef {
-        StorageIdRef::existing(StorageId::new(0), 0)
+        StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO)
     }
 
     /// `set_slot` on an empty slot: predicted None, auth None, no
@@ -3882,12 +3886,12 @@ mod overlay_pr5 {
     /// FactoryId(0) on the first add (segment is otherwise empty of
     /// factories). Generation 0 — never removed in these tests.
     fn factory_ref_external() -> FactoryIdRef {
-        FactoryIdRef::existing(FactoryId::new(0), 0)
+        FactoryIdRef::existing(FactoryId::new(0), FactoryGeneration::ZERO)
     }
 
     /// Storage ID 0 (the chest) at generation 0.
     fn chest_ref() -> StorageIdRef {
-        StorageIdRef::existing(StorageId::new(0), 0)
+        StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO)
     }
 
     /// Mark the harness's factory as observed on `client_index`.
@@ -4657,15 +4661,15 @@ mod overlay_pr6 {
     }
 
     fn station_ref_external() -> StationIdRef {
-        StationIdRef::existing(StationId::new(0), 0)
+        StationIdRef::existing(StationId::new(0), StationGeneration::ZERO)
     }
 
     fn chest_ref() -> StorageIdRef {
-        StorageIdRef::existing(StorageId::new(0), 0)
+        StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO)
     }
 
     fn factory_ref_external() -> FactoryIdRef {
-        FactoryIdRef::existing(FactoryId::new(0), 0)
+        FactoryIdRef::existing(FactoryId::new(0), FactoryGeneration::ZERO)
     }
 
     fn observe_station(h: &mut TestHarness, client_index: usize) {
@@ -5840,7 +5844,7 @@ mod world_removal_cascade_wire_routing {
         // core commit, no spatial mirror).
         let mut batch = SegmentMutationBatch::new();
         batch.station_slot_add_items(
-            factory_core::world::StationIdRef::existing(station_local, 0),
+            factory_core::world::StationIdRef::existing(station_local, StationGeneration::ZERO),
             StationSlotId(0),
             SUPPLIER_INITIAL_ITEMS,
         );

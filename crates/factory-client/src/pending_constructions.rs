@@ -456,7 +456,7 @@ mod tests {
         let recipe_op = SegmentOp::ClearFactoryRecipe {
             factory: factory_core::world::FactoryIdRef::External {
                 id: factory_types::FactoryId(0),
-                generation: 0,
+                generation: factory_types::FactoryGeneration::ZERO,
             },
         };
         assert!(ConstructionSpec::from_op(&recipe_op).is_none());

@@ -30,8 +30,9 @@ use factory_core::world::{
     PendingEdgeSpec, RouterIdRef, SegmentOp, StationIdRef, StorageIdRef,
 };
 use factory_types::{
-    BeltId, FactoryId, FluidNodeId, PassiveFluidSourceId, RouterId, ScheduledMutationHandle,
-    SegmentId, StationId, StorageId,
+    BeltGeneration, BeltId, FactoryGeneration, FactoryId, FluidNodeGeneration, FluidNodeId,
+    PassiveFluidSourceGeneration, PassiveFluidSourceId, RouterGeneration, RouterId,
+    ScheduledMutationHandle, SegmentId, StationGeneration, StationId, StorageGeneration, StorageId,
 };
 
 use crate::AppliedMappings;
@@ -407,7 +408,7 @@ fn resolve_by_handle<ID: Copy + std::fmt::Debug, H: HandleMappingLookup>(
 
 macro_rules! rewrite_ref {
     ($r:expr, $kind:expr, $op_idx:expr, $handle_index:expr, $req_seg:expr, $failures:expr, $failed:expr,
-     $wire_ty:ident, $id_ty:ty, $project:expr) => {{
+     $wire_ty:ident, $id_ty:ty, $gen_ty:ty, $project:expr) => {{
         // Short-circuit on prior failure in the same op: ops like
         // `ConnectBeltToRouter` or `AddEdge` carry multiple refs; once
         // one fails the op is already destined for
@@ -424,7 +425,13 @@ macro_rules! rewrite_ref {
                     $project,
                 ) {
                     Ok((id, generation)) => {
-                        *$r = $wire_ty::External { id, generation };
+                        // The `SegmentIdMappings` mirror keeps generations at
+                        // wire-width `u16` (#76); rehydrate the typed claim the
+                        // `External` variant now carries (#136).
+                        *$r = $wire_ty::External {
+                            id,
+                            generation: <$gen_ty>::from_raw(generation),
+                        };
                     }
                     Err(kind) => {
                         $failures.push(($op_idx, kind));
@@ -507,6 +514,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FactoryIdRef,
                 FactoryId,
+                FactoryGeneration,
                 |m: &SegmentIdMappings| m.factories.as_slice()
             );
         }
@@ -538,6 +546,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 StorageIdRef,
                 StorageId,
+                StorageGeneration,
                 |m: &SegmentIdMappings| m.storages.as_slice()
             );
         }
@@ -576,6 +585,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 StationIdRef,
                 StationId,
+                StationGeneration,
                 |m: &SegmentIdMappings| m.stations.as_slice()
             );
         }
@@ -593,6 +603,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 BeltIdRef,
                 BeltId,
+                BeltGeneration,
                 |m: &SegmentIdMappings| m.belts.as_slice()
             );
         }
@@ -607,6 +618,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 BeltIdRef,
                 BeltId,
+                BeltGeneration,
                 |m: &SegmentIdMappings| m.belts.as_slice()
             );
             rewrite_ref!(
@@ -619,6 +631,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 RouterIdRef,
                 RouterId,
+                RouterGeneration,
                 |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
@@ -643,6 +656,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
+                FluidNodeGeneration,
                 |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
@@ -657,6 +671,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
+                FluidNodeGeneration,
                 |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
             rewrite_ref!(
@@ -669,6 +684,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
+                FluidNodeGeneration,
                 |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
@@ -703,6 +719,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 PassiveFluidSourceIdRef,
                 PassiveFluidSourceId,
+                PassiveFluidSourceGeneration,
                 |m: &SegmentIdMappings| m.fluid_sources.as_slice()
             );
         }
@@ -717,6 +734,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 PassiveFluidSourceIdRef,
                 PassiveFluidSourceId,
+                PassiveFluidSourceGeneration,
                 |m: &SegmentIdMappings| m.fluid_sources.as_slice()
             );
             rewrite_ref!(
@@ -729,6 +747,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
+                FluidNodeGeneration,
                 |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
@@ -744,6 +763,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FactoryIdRef,
                 FactoryId,
+                FactoryGeneration,
                 |m: &SegmentIdMappings| m.factories.as_slice()
             );
             rewrite_ref!(
@@ -756,6 +776,7 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
                 failed,
                 FluidNodeIdRef,
                 FluidNodeId,
+                FluidNodeGeneration,
                 |m: &SegmentIdMappings| m.fluid_nodes.as_slice()
             );
         }
@@ -832,6 +853,7 @@ fn rewrite_endpoint<H: HandleMappingLookup>(
                 failed,
                 RouterIdRef,
                 RouterId,
+                RouterGeneration,
                 |m: &SegmentIdMappings| m.routers.as_slice()
             );
         }
@@ -862,7 +884,10 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.factories.as_slice(),
             ) {
                 Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingFactory { id, generation };
+                    *node = BufferedNodeRef::ExistingFactory {
+                        id,
+                        generation: FactoryGeneration::from_raw(generation),
+                    };
                 }
                 Err(kind) => {
                     failures.push((op_idx, kind));
@@ -880,7 +905,10 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
                 |m: &SegmentIdMappings| m.storages.as_slice(),
             ) {
                 Ok((id, generation)) => {
-                    *node = BufferedNodeRef::ExistingStorage { id, generation };
+                    *node = BufferedNodeRef::ExistingStorage {
+                        id,
+                        generation: StorageGeneration::from_raw(generation),
+                    };
                 }
                 Err(kind) => {
                     failures.push((op_idx, kind));
@@ -905,7 +933,7 @@ fn rewrite_buffered_node<H: HandleMappingLookup>(
                     *node = BufferedNodeRef::ExistingStationSlot {
                         id,
                         slot,
-                        generation,
+                        generation: StationGeneration::from_raw(generation),
                     };
                 }
                 Err(kind) => {
@@ -974,7 +1002,7 @@ mod tests {
                 ..
             } => {
                 assert_eq!(*id, FactoryId(42));
-                assert_eq!(*generation, 3);
+                assert_eq!(generation.raw(), 3);
             }
             other => panic!("expected External after resolve, got {other:?}"),
         }
@@ -1032,9 +1060,9 @@ mod tests {
                     },
             } => {
                 assert_eq!(*ida, FluidNodeId(5));
-                assert_eq!(*gena, 1, "reused-slot generation propagated, not 0");
+                assert_eq!(gena.raw(), 1, "reused-slot generation propagated, not 0");
                 assert_eq!(*idb, FluidNodeId(6));
-                assert_eq!(*genb, 0, "fresh-slot generation stays 0");
+                assert_eq!(genb.raw(), 0, "fresh-slot generation stays 0");
             }
             other => panic!("expected both refs External after resolve, got {other:?}"),
         }
@@ -1329,13 +1357,13 @@ mod tests {
     #[test]
     fn remove_belt_with_external_ref_passes_through() {
         use factory_core::world::BeltIdRef;
-        use factory_types::BeltId;
+        use factory_types::{BeltGeneration, BeltId};
         let segment_id = SegmentId::new(1, 0);
         let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
         let mut ops = vec![SegmentOp::RemoveBelt {
             belt: BeltIdRef::External {
                 id: BeltId(99),
-                generation: 4,
+                generation: BeltGeneration::from_raw(4),
             },
         }];
         let failures = resolve_cross_batch_refs(&mut ops, &mirror, segment_id);
@@ -1348,7 +1376,7 @@ mod tests {
                 belt: BeltIdRef::External { id, generation },
             } => {
                 assert_eq!(*id, BeltId(99));
-                assert_eq!(*generation, 4);
+                assert_eq!(generation.raw(), 4);
             }
             other => panic!("expected RemoveBelt(External) unchanged, got {other:?}"),
         }
@@ -1360,13 +1388,13 @@ mod tests {
     #[test]
     fn remove_station_with_external_ref_passes_through() {
         use factory_core::world::StationIdRef;
-        use factory_types::StationId;
+        use factory_types::{StationGeneration, StationId};
         let segment_id = SegmentId::new(1, 0);
         let mirror: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
         let mut ops = vec![SegmentOp::RemoveStation {
             station: StationIdRef::External {
                 id: StationId(7),
-                generation: 2,
+                generation: StationGeneration::from_raw(2),
             },
             cascade: true,
         }];
@@ -1381,7 +1409,7 @@ mod tests {
                 cascade,
             } => {
                 assert_eq!(*id, StationId(7));
-                assert_eq!(*generation, 2);
+                assert_eq!(generation.raw(), 2);
                 assert!(*cascade);
             }
             other => panic!("expected RemoveStation(External) unchanged, got {other:?}"),

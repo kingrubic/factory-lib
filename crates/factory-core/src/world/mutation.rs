@@ -82,11 +82,13 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId, FactoryId,
-    FluidConsumerId, FluidNetworkId, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
-    FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceId, PortId, Power,
-    PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterId,
-    ScheduledMutationHandle, SlotLimitConfigId, StationId, StationSlotId, StorageId,
+    BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId,
+    FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId, FluidNodeGeneration,
+    FluidNodeId, FluidProducerId, FluidRate, FluidRequirement, FluidTankGeneration, FluidTankId,
+    FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration, PassiveFluidSourceId, PortId,
+    Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterGeneration,
+    RouterId, ScheduledMutationHandle, SlotLimitConfigId, StationGeneration, StationId,
+    StationSlotId, StorageGeneration, StorageId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -250,16 +252,19 @@ pending_id!(
 ///   `RemovalTargetsPending` failure before the rewrite would have
 ///   made it indistinguishable from an `External` ref.
 macro_rules! id_ref {
-    ($(#[$meta:meta])* $ref_name:ident, $id:ty, $pending:ty) => {
+    ($(#[$meta:meta])* $ref_name:ident, $id:ty, $pending:ty, $gen:ty) => {
         $(#[$meta])*
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
         pub enum $ref_name {
             External {
                 id: $id,
-                /// Generation claimed at ref-creation time. On the wire path
-                /// this is checked against the server's per-slot sidecar;
-                /// local runtime paths ignore the field.
-                generation: u16,
+                /// Generation claimed at ref-creation time, as the
+                /// entity-specific newtype (e.g. `FactoryGeneration`). On the
+                /// wire path this is checked against the server's per-slot
+                /// sidecar (lowered to `u16` at the `validate_*_ref` join via
+                /// `raw()`); local runtime paths ignore the field. Archives
+                /// byte-identically to a bare `u16` — no wire/save bump (#136).
+                generation: $gen,
             },
             Pending($pending),
             /// References an entity created by an earlier scheduled
@@ -282,14 +287,14 @@ macro_rules! id_ref {
         }
 
         // No `From<$id>` on the wire ref — forcing callers to supply a
-        // generation explicitly via `existing(id, gen)` or the `(id, u16)`
+        // generation explicitly via `existing(id, gen)` or the `(id, $gen)`
         // `From` below. If you have a bare `$id` with no tracked
         // generation, your local state is desynced; resync rather than
         // fabricating a ref that `validate_wire_ops` will reject the
         // moment the slot has been reused.
 
-        impl From<($id, u16)> for $ref_name {
-            fn from((id, generation): ($id, u16)) -> Self {
+        impl From<($id, $gen)> for $ref_name {
+            fn from((id, generation): ($id, $gen)) -> Self {
                 Self::External { id, generation }
             }
         }
@@ -302,7 +307,7 @@ macro_rules! id_ref {
 
         impl $ref_name {
             /// Construct an `External` ref with an explicit claimed generation.
-            pub fn existing(id: $id, generation: u16) -> Self {
+            pub fn existing(id: $id, generation: $gen) -> Self {
                 Self::External { id, generation }
             }
 
@@ -325,7 +330,7 @@ macro_rules! id_ref {
             /// invariant, the apply-time pre-pass rewrites cross-batch
             /// refs into `Existing` before `commit()` runs. If this
             /// fires, the pre-pass bypassed a code path.
-            pub fn resolve(&self, slots: &[Option<($id, u16)>]) -> Option<$id> {
+            pub fn resolve<G>(&self, slots: &[Option<($id, G)>]) -> Option<$id> {
                 match self {
                     Self::External { id, .. } => Some(*id),
                     Self::Pending(p) => slots.get(p.0 as usize)?.as_ref().map(|(id, _)| *id),
@@ -344,49 +349,50 @@ macro_rules! id_ref {
 id_ref!(
     /// Reference to a factory: either an existing one, or a factory being added
     /// earlier in the same mutation batch.
-    FactoryIdRef, FactoryId, PendingFactoryId
+    FactoryIdRef, FactoryId, PendingFactoryId, FactoryGeneration
 );
 
 id_ref!(
     /// Reference to a storage: either an existing one, or a storage being added
     /// earlier in the same mutation batch.
-    StorageIdRef, StorageId, PendingStorageId
+    StorageIdRef, StorageId, PendingStorageId, StorageGeneration
 );
 
 id_ref!(
     /// Reference to a belt: either an existing one, or a belt being added earlier
     /// in the same mutation batch.
-    BeltIdRef, BeltId, PendingBeltId
+    BeltIdRef, BeltId, PendingBeltId, BeltGeneration
 );
 
 id_ref!(
     /// Reference to a station: either an existing one, or a station being added
     /// earlier in the same mutation batch.
-    StationIdRef, StationId, PendingStationId
+    StationIdRef, StationId, PendingStationId, StationGeneration
 );
 
 id_ref!(
     /// Reference to a router: either an existing one, or a router being added
     /// earlier in the same mutation batch.
-    RouterIdRef, RouterId, PendingRouterId
+    RouterIdRef, RouterId, PendingRouterId, RouterGeneration
 );
 
 id_ref!(
     /// Reference to a fluid node: either an existing one, or a node being
     /// added earlier in the same mutation batch.
-    FluidNodeIdRef, FluidNodeId, PendingFluidNodeId
+    FluidNodeIdRef, FluidNodeId, PendingFluidNodeId, FluidNodeGeneration
 );
 
 id_ref!(
     /// Reference to a fluid tank: either an existing one, or a tank being
     /// added earlier in the same mutation batch.
-    FluidTankIdRef, FluidTankId, PendingFluidTankId
+    FluidTankIdRef, FluidTankId, PendingFluidTankId, FluidTankGeneration
 );
 
 id_ref!(
     /// Reference to a passive fluid source: either an existing one, or a
     /// source being added earlier in the same mutation batch.
-    PassiveFluidSourceIdRef, PassiveFluidSourceId, PendingPassiveFluidSourceId
+    PassiveFluidSourceIdRef, PassiveFluidSourceId, PendingPassiveFluidSourceId,
+    PassiveFluidSourceGeneration
 );
 
 // =============================================================================
@@ -458,8 +464,10 @@ macro_rules! builder_ref {
         impl $builder {
             /// Resolve against the position-indexed `added_*` slots
             /// populated by `commit()`. See the `id_ref!`-generated
-            /// `resolve` for slot semantics.
-            pub fn resolve(&self, slots: &[Option<($id, u16)>]) -> Option<$id> {
+            /// `resolve` for slot semantics. Generic over the slot's
+            /// generation type — factory/storage/station columns carry a
+            /// typed `*Generation` (#136); the rest stay `u16`.
+            pub fn resolve<G>(&self, slots: &[Option<($id, G)>]) -> Option<$id> {
                 match self {
                     Self::Existing(id) => Some(*id),
                     Self::Pending(p) => slots.get(p.0 as usize)?.as_ref().map(|(id, _)| *id),
@@ -526,14 +534,20 @@ builder_ref!(
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum BufferedNodeRef {
     /// An existing factory in the segment.
-    ExistingFactory { id: FactoryId, generation: u16 },
+    ExistingFactory {
+        id: FactoryId,
+        generation: FactoryGeneration,
+    },
     /// An existing storage container in the segment.
-    ExistingStorage { id: StorageId, generation: u16 },
+    ExistingStorage {
+        id: StorageId,
+        generation: StorageGeneration,
+    },
     /// An existing station slot in the segment.
     ExistingStationSlot {
         id: StationId,
         slot: StationSlotId,
-        generation: u16,
+        generation: StationGeneration,
     },
     /// A factory that will be created by this mutation.
     PendingFactory(PendingFactoryId),
@@ -563,17 +577,21 @@ pub enum BufferedNodeRef {
 
 impl BufferedNodeRef {
     /// Construct a wire `ExistingFactory` ref with an explicit generation claim.
-    pub fn existing_factory(id: FactoryId, generation: u16) -> Self {
+    pub fn existing_factory(id: FactoryId, generation: FactoryGeneration) -> Self {
         Self::ExistingFactory { id, generation }
     }
 
     /// Construct a wire `ExistingStorage` ref with an explicit generation claim.
-    pub fn existing_storage(id: StorageId, generation: u16) -> Self {
+    pub fn existing_storage(id: StorageId, generation: StorageGeneration) -> Self {
         Self::ExistingStorage { id, generation }
     }
 
     /// Construct a wire `ExistingStationSlot` ref with an explicit generation claim.
-    pub fn existing_station_slot(id: StationId, slot: StationSlotId, generation: u16) -> Self {
+    pub fn existing_station_slot(
+        id: StationId,
+        slot: StationSlotId,
+        generation: StationGeneration,
+    ) -> Self {
         Self::ExistingStationSlot {
             id,
             slot,
@@ -631,7 +649,10 @@ impl ConnectionTarget {
     /// should use [`BuilderConnectionTarget::factory`] instead.
     pub fn factory(id: FactoryId, index: usize) -> Self {
         ConnectionTarget::Buffered {
-            node: BufferedNodeRef::ExistingFactory { id, generation: 0 },
+            node: BufferedNodeRef::ExistingFactory {
+                id,
+                generation: FactoryGeneration::ZERO,
+            },
             index,
         }
     }
@@ -640,7 +661,10 @@ impl ConnectionTarget {
     /// index. Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn storage(id: StorageId, index: usize) -> Self {
         ConnectionTarget::Buffered {
-            node: BufferedNodeRef::ExistingStorage { id, generation: 0 },
+            node: BufferedNodeRef::ExistingStorage {
+                id,
+                generation: StorageGeneration::ZERO,
+            },
             index,
         }
     }
@@ -649,7 +673,10 @@ impl ConnectionTarget {
     /// Defaults `generation = 0`; see [`ConnectionTarget::factory`].
     pub fn router(id: RouterId, slot: RouterPortSlot) -> Self {
         ConnectionTarget::Router {
-            router: RouterIdRef::External { id, generation: 0 },
+            router: RouterIdRef::External {
+                id,
+                generation: RouterGeneration::ZERO,
+            },
             slot,
         }
     }
@@ -687,7 +714,7 @@ impl ConnectionTarget {
             node: BufferedNodeRef::ExistingStationSlot {
                 id,
                 slot,
-                generation: 0,
+                generation: StationGeneration::ZERO,
             },
             index: 0,
         }
@@ -1475,17 +1502,21 @@ pub enum OpResult {
 pub struct CommitResult {
     /// Per-position results for queued `AddFactory` ops in this batch.
     /// `Some((id, gen))` for each successful add; `None` for failed adds.
-    /// Pre-allocated to `pending_factory_count` at commit start.
-    pub added_factories: Vec<Option<(FactoryId, u16)>>,
+    /// Pre-allocated to `pending_factory_count` at commit start. The
+    /// generation is the typed `FactoryGeneration` captured at allocation;
+    /// `build_id_mappings` lowers it to `u16` at the wire boundary (#136).
+    pub added_factories: Vec<Option<(FactoryId, FactoryGeneration)>>,
     /// Per-position results for queued `AddStorage` ops. See
     /// [`Self::added_factories`] for the shape rationale.
-    pub added_storages: Vec<Option<(StorageId, u16)>>,
+    pub added_storages: Vec<Option<(StorageId, StorageGeneration)>>,
     /// Per-position results for queued `AddRouter` ops.
     pub added_routers: Vec<Option<(RouterId, u16)>>,
     /// Per-position results for queued `AddEdge` ops.
     pub added_belts: Vec<Option<(BeltId, u16)>>,
-    /// Per-position results for queued `AddStation` ops.
-    pub added_stations: Vec<Option<(StationId, u16)>>,
+    /// Per-position results for queued `AddStation` ops. The generation is
+    /// the typed `StationGeneration` captured at allocation; lowered to
+    /// `u16` at the wire boundary (#136).
+    pub added_stations: Vec<Option<(StationId, StationGeneration)>>,
     /// Per-position results for queued `AddFluidNode` ops. The second tuple
     /// element is the slot's generation (`FluidNodeGeneration` lowered to `u16`)
     /// — `0` for a fresh slot, bumped for a reused (freed-then-readded) slot
@@ -1697,7 +1728,7 @@ impl CommitResult {
     }
 }
 
-fn lookup_id<I: Copy>(slots: &[Option<(I, u16)>], position: u16) -> Option<I> {
+fn lookup_id<I: Copy, G>(slots: &[Option<(I, G)>], position: u16) -> Option<I> {
     slots.get(position as usize)?.as_ref().map(|(id, _)| *id)
 }
 
@@ -5169,7 +5200,7 @@ fn add_factory_to_segment(
     set_slot(
         &mut result.added_factories,
         pending_id.0,
-        (factory_id, generation.raw()),
+        (factory_id, generation),
     );
     Ok(())
 }
@@ -5204,7 +5235,7 @@ fn add_storage_to_segment(
     set_slot(
         &mut result.added_storages,
         pending_id.0,
-        (storage_id, generation.raw()),
+        (storage_id, generation),
     );
     Ok(())
 }
@@ -5225,8 +5256,7 @@ fn add_station_to_segment(
         .port_state
         .station_arrays()
         .generation(station_ref.local.idx())
-        .expect("slot just allocated has a generation")
-        .raw();
+        .expect("slot just allocated has a generation");
     set_slot(
         &mut result.added_stations,
         pending_id.0,
@@ -8670,7 +8700,7 @@ mod tests {
         let pending_router = PendingRouterId(1);
 
         assert!(matches!(
-            RouterIdRef::from((router_id, 0u16)),
+            RouterIdRef::from((router_id, RouterGeneration::ZERO)),
             RouterIdRef::External { .. }
         ));
         assert!(matches!(
@@ -8727,7 +8757,11 @@ mod tests {
 
         let pending = PendingFactoryId(0);
         let actual = FactoryId::new(5);
-        set_slot(&mut result.added_factories, pending.0, (actual, 0));
+        set_slot(
+            &mut result.added_factories,
+            pending.0,
+            (actual, FactoryGeneration::ZERO),
+        );
 
         assert_eq!(result.factory(pending), Some(actual));
         assert_eq!(result.factory(PendingFactoryId(1)), None);
