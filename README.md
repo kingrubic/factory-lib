@@ -135,8 +135,9 @@ Other:
 cargo nextest run --features sanity-check
 cargo test --doc
 
-# Full stress test scale (~45s extra)
-cargo nextest run --all-features
+# Full-scale stress tests (~45s extra) — scale is selected by nextest profile,
+# not a feature flag; the `stress` profile runs only the `*_stress_full` variants
+cargo nextest run --profile stress --features sanity-check
 
 # Lint (must pass with no warnings — pre-commit hook enforces)
 cargo clippy --all-targets --all-features -- -D warnings

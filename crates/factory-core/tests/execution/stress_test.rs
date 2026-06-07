@@ -22,34 +22,32 @@ use factory_types::{
     StorageId,
 };
 
-#[cfg(feature = "stress-tests")]
-const NUM_PRODUCERS: usize = 50;
-#[cfg(not(feature = "stress-tests"))]
-const NUM_PRODUCERS: usize = 10;
-
 const CYCLE_TICKS: u16 = 10;
-
-#[cfg(feature = "stress-tests")]
-const SIMULATION_TICKS: u32 = 2500;
-#[cfg(not(feature = "stress-tests"))]
-const SIMULATION_TICKS: u32 = 200;
 
 const LARGE_STORAGE_CAPACITY: u32 = 1_000_000;
 
-/// Creates a test with 50 producers and 1 consumer that needs all 50 inputs
-/// Runs for 2500 ticks with large storage and no power requirements.
-#[test]
-fn dense_connection_50_inputs() {
+// Scale parameters. The smoke variants run every commit (small scale); the
+// `*_stress_full` variants run only under the `stress` nextest profile
+// (`cargo nextest run --profile stress`). See `.config/nextest.toml`.
+const SMOKE_PRODUCERS: usize = 10;
+const SMOKE_TICKS: u32 = 200;
+const FULL_PRODUCERS: usize = 50;
+const FULL_TICKS: u32 = 2500;
+
+/// Creates a test with `num_producers` producers and 1 consumer that needs all
+/// of their inputs. Runs for `simulation_ticks` ticks with large storage and no
+/// power requirements.
+fn run_dense_connection(num_producers: usize, simulation_ticks: u32) {
     let mut universe = Universe::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment (no power network needed - factories run freely)
-    let segment = build_dense_segment(cfg);
+    let segment = build_dense_segment(cfg, num_producers);
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks to exercise belt scheduling under high fan-in
-    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, simulation_ticks);
 
     // Check that we didn't crash and produced something
     let storage_items = universe
@@ -60,29 +58,38 @@ fn dense_connection_50_inputs() {
         .storages()[0]
         .total_item_count();
 
-    // With 50 producers each producing 1 item per 10 ticks,
-    // and a processor that consumes all 50 to make 1 output per 10 ticks,
-    // we expect roughly SIMULATION_TICKS / CYCLE_TICKS = 250 items (minus startup time)
+    // With N producers each producing 1 item per 10 ticks, and a processor that
+    // consumes all N to make 1 output per 10 ticks, we expect roughly
+    // simulation_ticks / CYCLE_TICKS items (minus startup time).
     assert!(
         storage_items > 0,
         "Expected some items in storage after {} ticks",
-        SIMULATION_TICKS
+        simulation_ticks
     );
 }
 
-/// Same high fan-in scenario with mixed belt speeds to exercise timing edge cases
 #[test]
-fn dense_connection_various_belt_speeds() {
+fn dense_connection_50_inputs() {
+    run_dense_connection(SMOKE_PRODUCERS, SMOKE_TICKS);
+}
+
+#[test]
+fn dense_connection_50_inputs_stress_full() {
+    run_dense_connection(FULL_PRODUCERS, FULL_TICKS);
+}
+
+/// Same high fan-in scenario with mixed belt speeds to exercise timing edge cases
+fn run_dense_connection_various_belt_speeds(num_producers: usize, simulation_ticks: u32) {
     let mut universe = Universe::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     // Build segment with various belt speeds (no power network)
-    let segment = build_dense_segment_with_speeds(cfg);
+    let segment = build_dense_segment_with_speeds(cfg, num_producers);
     let segment_id = universe.add_segment(world, segment).unwrap();
 
     // Run for many ticks
-    run_checked(&mut universe, segment_id, SIMULATION_TICKS);
+    run_checked(&mut universe, segment_id, simulation_ticks);
 
     // Check that we didn't crash and produced something
     let storage_items = universe
@@ -96,13 +103,23 @@ fn dense_connection_various_belt_speeds() {
     assert!(
         storage_items > 0,
         "Expected some items in storage after {} ticks",
-        SIMULATION_TICKS
+        simulation_ticks
     );
 }
 
-/// Builds a segment with NUM_PRODUCERS source factories and 1 processor
+#[test]
+fn dense_connection_various_belt_speeds() {
+    run_dense_connection_various_belt_speeds(SMOKE_PRODUCERS, SMOKE_TICKS);
+}
+
+#[test]
+fn dense_connection_various_belt_speeds_stress_full() {
+    run_dense_connection_various_belt_speeds(FULL_PRODUCERS, FULL_TICKS);
+}
+
+/// Builds a segment with num_producers source factories and 1 processor
 /// No power requirements - factories run freely.
-fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
+fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId, num_producers: usize) -> Segment {
     let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
@@ -112,9 +129,9 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Track buffer IDs for processor's inputs
     let mut processor_input_buffers = Vec::new();
 
-    // Create NUM_PRODUCERS source factories (item types 1..=50)
+    // Create num_producers source factories (item types 1..=50)
     // No power requirements
-    for item_type in 1..=NUM_PRODUCERS as u16 {
+    for item_type in 1..=num_producers as u16 {
         // Allocate output buffer for this producer (for belt endpoints)
         let output_buffer = pool.allocate_output_item(
             slot_limit_cfg,
@@ -158,7 +175,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     );
 
     // Create 1 processor factory that needs all 50 inputs
-    let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
+    let input_requirements: Vec<ItemBatch> = (1..=num_producers as u16)
         .map(|item_type| ItemBatch {
             item_type,
             quantity: 1,
@@ -193,7 +210,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     factory_arrays.set_output_buffer_ids(processor_id, &[processor_output_buffer]);
 
     // Create belts - one for each producer -> processor connection, plus one for output
-    let mut belts: Vec<Belt> = (0..NUM_PRODUCERS)
+    let mut belts: Vec<Belt> = (0..num_producers)
         .map(|_| Belt::new(ITEM_SIZE as BeltDistance * 4, ITEM_SIZE as BeltSpeed))
         .collect();
 
@@ -208,7 +225,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();
-    for producer_idx in 0..NUM_PRODUCERS {
+    for producer_idx in 0..num_producers {
         edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u16),
             GraphEndpoint::new(
@@ -221,7 +238,7 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16)), // The processor
+                    GraphNode::Factory(FactoryId::new(num_producers as u16)), // The processor
                     GraphConnectionKind::Input,
                     producer_idx,
                 ),
@@ -233,10 +250,10 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
     // Add edge from processor to storage
     let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u16),
+        BeltId::new(num_producers as u16),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16)),
+                GraphNode::Factory(FactoryId::new(num_producers as u16)),
                 GraphConnectionKind::Output,
                 0,
             ),
@@ -264,7 +281,10 @@ fn build_dense_segment(slot_limit_cfg: SlotLimitConfigId) -> Segment {
 
 /// Builds a segment with various belt speeds to test different conditions
 /// No power requirements - factories run freely.
-fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment {
+fn build_dense_segment_with_speeds(
+    slot_limit_cfg: SlotLimitConfigId,
+    num_producers: usize,
+) -> Segment {
     let (_registry, _) = SlotLimitConfigRegistry::with_unlimited();
     let mut factory_arrays = FactoryArrays::new();
     let mut pool = ConnectionBufferArrays::new();
@@ -274,8 +294,8 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Track buffer IDs for processor's inputs
     let mut processor_input_buffers = Vec::new();
 
-    // Create NUM_PRODUCERS source factories (item types 1..=50)
-    for item_type in 1..=NUM_PRODUCERS as u16 {
+    // Create num_producers source factories (item types 1..=50)
+    for item_type in 1..=num_producers as u16 {
         // Allocate output buffer for this producer (for belt endpoints)
         let output_buffer = pool.allocate_output_item(
             slot_limit_cfg,
@@ -319,7 +339,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     );
 
     // Create 1 processor factory that needs all 50 inputs
-    let input_requirements: Vec<ItemBatch> = (1..=NUM_PRODUCERS as u16)
+    let input_requirements: Vec<ItemBatch> = (1..=num_producers as u16)
         .map(|item_type| ItemBatch {
             item_type,
             quantity: 1,
@@ -356,7 +376,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Create belts with DIFFERENT SPEEDS - this tests various timing scenarios
     // Note: Belt speed cannot exceed ITEM_SIZE due to router throughput limits
     let mut belts: Vec<Belt> = Vec::new();
-    for i in 0..NUM_PRODUCERS {
+    for i in 0..num_producers {
         // Vary the belt speeds within valid range (1 to ITEM_SIZE)
         let speed: BeltSpeed = match i % 4 {
             0 => (ITEM_SIZE / 4) as BeltSpeed, // Slow (takes 4 ticks per item)
@@ -379,7 +399,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
 
     // Create edges: each producer -> processor
     let mut edges: Vec<GraphEdge> = Vec::new();
-    for producer_idx in 0..NUM_PRODUCERS {
+    for producer_idx in 0..num_producers {
         edges.push(GraphEdge::new(
             BeltId::new(producer_idx as u16),
             GraphEndpoint::new(
@@ -392,7 +412,7 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
             ),
             GraphEndpoint::new(
                 GraphConnectionHandle::new(
-                    GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16)), // The processor
+                    GraphNode::Factory(FactoryId::new(num_producers as u16)), // The processor
                     GraphConnectionKind::Input,
                     producer_idx,
                 ),
@@ -404,10 +424,10 @@ fn build_dense_segment_with_speeds(slot_limit_cfg: SlotLimitConfigId) -> Segment
     // Add edge from processor to storage
     let storage_id = StorageId::new(0);
     edges.push(GraphEdge::new(
-        BeltId::new(NUM_PRODUCERS as u16),
+        BeltId::new(num_producers as u16),
         GraphEndpoint::new(
             GraphConnectionHandle::new(
-                GraphNode::Factory(FactoryId::new(NUM_PRODUCERS as u16)),
+                GraphNode::Factory(FactoryId::new(num_producers as u16)),
                 GraphConnectionKind::Output,
                 0,
             ),

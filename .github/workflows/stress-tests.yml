@@ -87,7 +87,11 @@ jobs:
           tool: cargo-nextest
 
       - name: Run stress tests
-        run: cargo nextest run --profile ci --all-features --verbose
+        # The `stress` profile's default-filter selects only the large
+        # `*_stress_full` variants (see .config/nextest.toml). sanity-check
+        # turns on the per-tick invariant validation we want to exercise at
+        # full scale.
+        run: cargo nextest run --profile stress --features sanity-check --verbose
 
       - name: Save current SHA for next run
         run: echo "${{ github.sha }}" > .last-stress-test-sha

@@ -33,8 +33,13 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 cargo nextest run --features sanity-check
 cargo test --doc
 
-# Run all tests including full stress tests (~45s extra)
-# Use --all-features to enable stress-tests feature (larger entity counts, more ticks)
+# Run all tests including full-scale stress tests (~45s extra)
+# The `stress` nextest profile selects the large `*_stress_full` variants
+# (larger entity counts, more ticks); see "Stress Tests" below.
+cargo nextest run --profile stress --features sanity-check
+
+# Run everything else at full feature scope (no stress-test scaling — that is
+# profile-selected, not feature-gated)
 cargo nextest run --all-features
 
 # Run a specific test
@@ -57,11 +62,26 @@ cargo clippy --all-targets --all-features -- -D warnings
 
 The `sanity-check` feature flag enables runtime invariant checking (`debug_assert!`) inside `sanity_check()` methods on `Segment`, `ConnectionBufferArrays`, `RouterArrays`, `FactoryArrays`, etc. These checks catch bugs like tombstone bookkeeping errors that are invisible without the flag.
 
-**Always run tests with `--features sanity-check`** (or `--all-features` for full stress tests). Test failures are almost never transient — if a test fails, it's a real bug. The sanity-check feature is the most common reason a test passes without flags but fails with them.
+**Always run tests with `--features sanity-check`** (or `--all-features`). Test failures are almost never transient — if a test fails, it's a real bug. The sanity-check feature is the most common reason a test passes without flags but fails with them.
 
-### Stress-Tests Feature
+### Stress Tests
 
-The `stress-tests` feature flag scales up stress test constants (more entities, more ticks). Without it, stress tests run with smaller configurations (~10 producers, ~200 ticks) that still exercise the same code paths. With it, tests use the full scale (~50 producers, ~2500-5000 ticks). Use `--all-features` to include stress tests, or `--features sanity-check` for fast per-commit runs.
+Stress-test scale is selected by **nextest profile**, not a Cargo feature. Each scaled stress test ships two variants sharing one helper body:
+
+- a small **smoke** variant (e.g. `dense_connection_50_inputs`, ~10 producers / ~200 ticks) that runs every commit and in regular CI, giving cheap per-commit coverage of the belt-scheduling / cross-segment / fluid code paths; and
+- a large **`*_stress_full`** variant (e.g. `dense_connection_50_inputs_stress_full`, ~50 producers / ~2500–5000 ticks).
+
+The `default` and `ci` profiles exclude the full-scale variants (`default-filter = "not test(stress_full)"`); the dedicated `stress` profile runs *only* them (`default-filter = "test(stress_full)"`, with a `stress` test-group capping concurrency). See `.config/nextest.toml`.
+
+```bash
+# Full-scale stress run (what .github/workflows/stress-tests.yml uses)
+cargo nextest run --profile stress --features sanity-check
+
+# A single full-scale test outside the stress profile
+cargo nextest run --features sanity-check -E 'test(stress_full)' --ignore-default-filter
+```
+
+`stress_test_large_factory_count` is a fixed-scale stress test (no smoke/full split) and runs every commit.
 
 ### Client-Cache-Tracking Feature
 

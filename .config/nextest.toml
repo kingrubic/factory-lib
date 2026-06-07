@@ -5,6 +5,16 @@
 #   cargo nextest run --features sanity-check
 #
 # The CI and pre-commit hooks pass --features sanity-check automatically.
+#
+# Stress-test scaling is selected by PROFILE, not a Cargo feature. Each scaled
+# stress test ships two variants: a small "smoke" variant (runs every commit)
+# and a large `*_stress_full` variant. The `default`/`ci` profiles exclude the
+# full-scale variants via `default-filter`; the dedicated `stress` profile runs
+# only them:
+#   cargo nextest run --profile stress --features sanity-check
+# To run a single full-scale test outside the stress profile, bypass the
+# default filter:
+#   cargo nextest run --features sanity-check -E 'test(stress_full)' --ignore-default-filter
 
 [profile.default]
 # Fail fast on first test failure
@@ -13,6 +23,9 @@ fail-fast = true
 retries = 0
 # Default timeout for tests (terminate after 10 seconds)
 slow-timeout = { period = "10s", terminate-after = 1 }
+# Skip the large `*_stress_full` variants in normal runs (per-commit gate,
+# regular CI). The matching smoke variants still run here.
+default-filter = "not test(stress_full)"
 
 # Stress tests run thousands of ticks with hundreds of entities.
 # With sanity-check enabled, they need extra time for per-tick invariant validation.
@@ -27,7 +40,29 @@ fail-fast = false
 retries = 0
 # Longer timeout for CI
 slow-timeout = { period = "30s", terminate-after = 1 }
+# Same exclusion as `default`: regular CI (ci.yml) skips full-scale stress.
+default-filter = "not test(stress_full)"
 
 [[profile.ci.overrides]]
 filter = "test(stress)"
 slow-timeout = { period = "540s", terminate-after = 1 }
+
+# Dedicated full-scale stress profile (used by .github/workflows/stress-tests.yml).
+# Runs ONLY the large `*_stress_full` variants — the rest of the suite already
+# ran under the `default`/`ci` profiles.
+[profile.stress]
+fail-fast = false
+retries = 0
+# Full-scale runs (50 producers / thousands of ticks) need a generous ceiling,
+# especially under sanity-check's per-tick invariant validation.
+slow-timeout = { period = "600s", terminate-after = 1 }
+default-filter = "test(stress_full)"
+
+# Cap concurrency: each full-scale test is itself a multi-threaded sim with
+# hundreds of entities, so running them all at once oversubscribes cores/memory.
+[[profile.stress.overrides]]
+filter = "test(stress_full)"
+test-group = "stress"
+
+[test-groups.stress]
+max-threads = 2

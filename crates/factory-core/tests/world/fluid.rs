@@ -3044,18 +3044,11 @@ fn adding_passive_source_recovers_from_brownout() {
 
 /// Stress test: many producers and consumers on a shared fluid network.
 /// Exercises proportional drain fairness and atomic pool contention.
-#[test]
-fn fluid_stress_many_factories_shared_network() {
-    #[cfg(feature = "stress-tests")]
-    const NUM_FACTORIES: usize = 50;
-    #[cfg(not(feature = "stress-tests"))]
-    const NUM_FACTORIES: usize = 10;
-
-    #[cfg(feature = "stress-tests")]
-    const TICKS: u32 = 2000;
-    #[cfg(not(feature = "stress-tests"))]
-    const TICKS: u32 = 200;
-
+///
+/// The smoke variant runs every commit (small scale); the `*_stress_full`
+/// variant runs only under the `stress` nextest profile. See
+/// `.config/nextest.toml`.
+fn run_fluid_stress_many_factories_shared_network(num_factories: usize, ticks: u32) {
     let mut universe = Universe::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let power_node = {
@@ -3079,7 +3072,7 @@ fn fluid_stress_many_factories_shared_network() {
 
     // Build a segment with many producer factories and many consumer factories.
     let mut builder = SegmentBuilder::new();
-    for _ in 0..NUM_FACTORIES {
+    for _ in 0..num_factories {
         // Producer: outputs fluid
         builder = builder.factory(
             FactoryBuilder::source(ITEM_A, 1, tpc)
@@ -3087,7 +3080,7 @@ fn fluid_stress_many_factories_shared_network() {
                 .with_fluid_output(WATER, vpc, 500),
         );
     }
-    for _ in 0..NUM_FACTORIES {
+    for _ in 0..num_factories {
         // Consumer: inputs fluid
         builder = builder.factory(
             FactoryBuilder::source(ITEM_B, 1, tpc)
@@ -3097,10 +3090,10 @@ fn fluid_stress_many_factories_shared_network() {
     }
 
     // Add storages and connect each factory to its own storage.
-    for _ in 0..(NUM_FACTORIES * 2) {
+    for _ in 0..(num_factories * 2) {
         builder = builder.storage(100_000, cfg);
     }
-    for i in 0..(NUM_FACTORIES * 2) {
+    for i in 0..(num_factories * 2) {
         builder = builder.connect_factory_to_storage(i, i);
     }
 
@@ -3112,25 +3105,25 @@ fn fluid_stress_many_factories_shared_network() {
     universe.add_fluid_to_pool(fluid_net, 500_000).unwrap();
     // Add passive source to keep network healthy.
     universe
-        .add_passive_production_to_network(fluid_net, 500 * NUM_FACTORIES as u32)
+        .add_passive_production_to_network(fluid_net, 500 * num_factories as u32)
         .unwrap();
 
-    // Attach producers (factory indices 0..NUM_FACTORIES) to fluid output
-    for i in 0..NUM_FACTORIES {
+    // Attach producers (factory indices 0..num_factories) to fluid output
+    for i in 0..num_factories {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
         universe
             .attach_fluid_output_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
-    // Attach consumers (factory indices NUM_FACTORIES..NUM_FACTORIES*2) to fluid input
-    for i in NUM_FACTORIES..(NUM_FACTORIES * 2) {
+    // Attach consumers (factory indices num_factories..num_factories*2) to fluid input
+    for i in num_factories..(num_factories * 2) {
         let factory_ref = FactoryRef::new(segment_id, FactoryId::new(i as u16));
         universe
             .attach_fluid_input_to_network(factory_ref, 0, fluid_net)
             .unwrap();
     }
 
-    for _ in 0..TICKS {
+    for _ in 0..ticks {
         tick_core(&mut universe);
     }
 
@@ -3138,7 +3131,7 @@ fn fluid_stress_many_factories_shared_network() {
     let seg = universe.segment(segment_id).unwrap();
     let seg = seg.lock().unwrap();
 
-    for i in 0..(NUM_FACTORIES * 2) {
+    for i in 0..(num_factories * 2) {
         let items = seg.storages()[i].total_item_count();
         assert!(
             items >= 1,
@@ -3159,6 +3152,16 @@ fn fluid_stress_many_factories_shared_network() {
     let stats = universe.fluid_network_stats(fluid_net).unwrap();
     assert!(stats.production > 0, "Network should report production");
     assert!(stats.consumption > 0, "Network should report consumption");
+}
+
+#[test]
+fn fluid_stress_many_factories_shared_network() {
+    run_fluid_stress_many_factories_shared_network(10, 200);
+}
+
+#[test]
+fn fluid_stress_many_factories_shared_network_stress_full() {
+    run_fluid_stress_many_factories_shared_network(50, 2000);
 }
 
 // =========================================================================

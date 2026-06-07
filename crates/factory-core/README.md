@@ -149,8 +149,8 @@ Inline `#[cfg(test)]` modules live alongside the code they test. See [`docs/clau
 ### Build and Test Commands
 
 ```bash
-cargo nextest run --features sanity-check   # fast per-commit
-cargo nextest run --all-features            # full stress-test scale
+cargo nextest run --features sanity-check                  # fast per-commit
+cargo nextest run --profile stress --features sanity-check # full stress-test scale (profile-selected)
 cargo test --doc
 cargo clippy --all-targets --all-features -- -D warnings
 ```
