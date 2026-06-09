@@ -1,13 +1,13 @@
 //! Drone logistics coordination carrier structs.
 //!
-//! factory-spatial Step 5c-ii: the scheduler-IPC methods
-//! (`collect_pending_from_segments` / `run_drone_networks_with_pending`
-//! / `sync_drone_queues`) relocated to `impl SpatialSim`
-//! (`crate::sim`). Only the two transient carrier structs
-//! [`CollectedPending`] + [`NetworkOutputs`] live here — moved
-//! verbatim from `factory_core::world::drone_coord`. `NetworkOutputs`
-//! is the in-core transient the `SpatialSim` driver owns and the
-//! embedder fans out to clients; it never names the wire envelopes.
+//! The scheduler-IPC methods (`collect_pending_from_segments` /
+//! `run_drone_networks_with_pending` / `enqueue_outputs` /
+//! `sync_capacity_and_swap`) live on `impl SpatialSim` (`crate::sim`).
+//! Only the two transient carrier structs
+//! [`CollectedPending`] + [`NetworkOutputs`] live here.
+//! `NetworkOutputs` is the in-core transient the `SpatialSim` driver
+//! owns and the embedder fans out to clients; it never names the wire
+//! envelopes.
 
 use crate::network::CancelBatch;
 use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};

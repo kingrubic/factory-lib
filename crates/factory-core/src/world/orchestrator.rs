@@ -2558,15 +2558,14 @@ impl Universe {
         }
     }
 
-    /// Advances the simulation clock by one tick (factory-spatial Step
-    /// 5c-i-b — the extracted `current_tick.wrapping_add(1)`). `pub`
-    /// CORE seam: the driver calls it as the tick-end phase, strictly
-    /// AFTER `sync_drone_queues` (which reads `current_tick`
-    /// pre-increment — `step5c-design` §3.3 MF1). Value-identical to
-    /// the prior end-of-`run` statement.
+    /// Advances the simulation clock by one tick. `pub` CORE seam: the
+    /// driver calls it as the tick-end phase, strictly after every
+    /// addon's per-tick work (addon code that reads
+    /// `core.current_tick()` within a tick therefore sees the
+    /// pre-increment value `N` throughout).
     ///
-    /// **Caller contract (post-Phase-7 review D5):** the SOLE
-    /// production caller is `factory_spatial::composition::CompositionDriver::run`,
+    /// **Caller contract:** the SOLE production caller is
+    /// `factory_spatial::composition::CompositionDriver::run`,
     /// which runs this as the **single trailing seam** after every
     /// addon's `post_core` hook. `factory_spatial::composition::Addon`
     /// implementations must NOT call this themselves — doing so would
@@ -2577,8 +2576,6 @@ impl Universe {
     pub fn advance_tick(&mut self) {
         self.current_tick = self.current_tick.wrapping_add(1);
     }
-
-    // sync_drone_queues is in drone_coord.rs
 
     /// Prepares and runs a single segment.
     ///
