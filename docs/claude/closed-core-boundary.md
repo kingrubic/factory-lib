@@ -321,7 +321,8 @@ effect seam.
 ## 5. Multi-consumer extensibility
 
 Step 6 (`composition::{Addon, CompositionDriver}` in
-`factory-spatial/src/composition.rs`) makes ≥2 effect-seam consumers
+`factory-composition/src/lib.rs`, its own crate since #153,
+re-exported as `factory_spatial::composition`) makes ≥2 effect-seam consumers
 *structurally* possible. The agent-agnostic seam vocabulary makes
 that *semantically* sound: each consumer (a) owns its agent state,
 (b) reads only the pure-core observable + its own join, (c) emits
@@ -360,7 +361,7 @@ that ordering does not address, and that must be revisited before it
 lands:
 
 1. **Drain ownership.** The channel-ownership contract
-   ([`composition.rs` "Channel-ownership contract"](../../crates/factory-spatial/src/composition.rs))
+   ([`factory-composition` "Channel-ownership contract"](../../crates/factory-composition/src/lib.rs))
    gives each core→addon channel (e.g. `effect_apply_queue` drained
    via `drain_effects_at`) **exactly one** consuming addon. A second
    consumer may *push* freely, but must not *drain* — a second drain

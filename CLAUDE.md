@@ -120,9 +120,11 @@ factory-lib/
 │   ├── factory-types/            # Shared primitives + IDs (wire format)
 │   ├── factory-spatial-types/    # Leaf: geometry + drone/spatial wire enums
 │   ├── factory-core/             # CLOSED deterministic sim (no drone/scheduler)
+│   ├── factory-composition/      # Addon/CompositionDriver — generic multi-addon
+│   │                             #   tick orchestrator (addon-agnostic, deps: core)
 │   ├── factory-protocol/         # Core network messages (rkyv serialization)
 │   ├── factory-spatial/          # Drone/spatial subsystem + SpatialSim driver
-│   │                             #   + the Addon/CompositionDriver orchestrator
+│   │                             #   (re-exports factory-composition as ::composition)
 │   ├── factory-spatial-protocol/ # Spatial wire messages (no factory-protocol edge)
 │   ├── factory-server/           # Authoritative server (composes core ⊕ SpatialSim)
 │   ├── factory-client/           # Game-engine integration (core ⊕ mirror SpatialSim)
@@ -141,22 +143,26 @@ maintenance clause); the summary:
         factory-types          factory-spatial-types   (leaf primitives)
              │  └──────┬───────────┘   │
              ▼         ▼               ▼
-       ┌──── factory-core ────┐   (CLOSED deterministic sim; no drone/
-       │  (dev-only ⇕ cycle)  │    scheduler; exposes the pub sub-tick
-       │                      ▼    seams the orchestrator drives)
-       │              factory-spatial ──────► (SpatialSim: Addon +
-       │              ▲       ▲                 CompositionDriver/Addon;
-       ▼              │       │                 drone scheduler/flights)
-  factory-protocol    │   factory-spatial-protocol   (NO factory-protocol
-       │              │       │                       edge — one-way)
-       └──────┬───────┴───┬───┘
-              ▼            ▼
+            factory-core          (CLOSED deterministic sim; no drone/
+             │   ▲   ▲             scheduler; exposes the pub sub-tick
+             │   │   │             seams the orchestrator drives)
+             │   │  factory-composition   (Addon + CompositionDriver —
+             │   │   ▲             the generic, addon-agnostic orchestrator)
+             │   │   │
+             │  factory-spatial ──────► (SpatialSim: the production Addon;
+             │   ▲       ▲               drone scheduler/flights; re-exports
+             │   │       │               factory_composition as ::composition)
+             ▼   │       │
+  factory-protocol   factory-spatial-protocol   (NO factory-protocol
+       │         │       │                       edge — one-way)
+       └──────┬──┴───┬───┘
+              ▼      ▼
    factory-server   factory-client   ──►  factory-host
    (compose core ⊕ SpatialSim, PAIRED; the embedder runs the
     CompositionDriver / SpatialSim::tick — core never calls into spatial)
 
-  closed-core proof:  cargo tree -e normal -p factory-core  ⊅  factory-spatial
-  (factory-core's ONLY factory-spatial edge is [dev-dependencies]; CI #[test]
+  closed-core proof:  cargo tree -p factory-core  ⊅  {factory-spatial,
+  factory-composition}  (no edge on ANY type, NORMAL or DEV; CI #[test]
    `crates/factory-spatial/tests/closed_core_boundary.rs`)
 ```
 
@@ -167,8 +173,9 @@ maintenance clause); the summary:
 | **factory-types** | Shared ID types and primitives with rkyv derives for wire format |
 | **factory-spatial-types** | Leaf crate: world/station geometry + the drone/spatial wire enums (`DemandExpired`, `FlightInfo`, …) — split out so the closed core can name them without a spatial dep |
 | **factory-core** | **Closed** deterministic simulation: segments, factories, belts, power, fluid, research. **No drone scheduler/networks** (extracted). Exposes the generic two-lane effect seam + the `pub` closed-tick sub-phase seams (`run_closed_tick_core_pre`/`_core_wave`/`advance_tick`/`prepare_sync_bitmaps_all`/`drain_structural_log`) the external driver sequences |
+| **factory-composition** | The generic **`Addon`/`CompositionDriver`** multi-addon tick orchestrator over core's `pub` seams — addon-agnostic, no spatial/drone knowledge (deps: `factory-core` + `tracing` only). Re-exported by `factory-spatial` as `factory_spatial::composition` |
 | **factory-protocol** | Core network messages: `ServerTick`, `ClientHello`, `ServerWelcome`, etc. |
-| **factory-spatial** | The drone/spatial subsystem layered on top of the closed core: `DroneNetwork`/scheduler/`FlightArrays`, the `SpatialSim` driver, per-segment spatial state, and the generic **`composition::{Addon, CompositionDriver}`** multi-addon orchestrator (`SpatialSim` is the production `Addon`; `SpatialSim::tick` = `CompositionDriver::run([self]); take_outputs()`) |
+| **factory-spatial** | The drone/spatial subsystem layered on top of the closed core: `DroneNetwork`/scheduler/`FlightArrays`, the `SpatialSim` driver, per-segment spatial state. `SpatialSim` is the production `Addon`; `SpatialSim::tick` = `CompositionDriver::run([self]); take_outputs()` |
 | **factory-spatial-protocol** | Spatial wire messages (`SpatialTick`, `DroneSegmentOutputs`, resync projections). Depends on `factory-spatial`/`factory-core`; **no `factory-protocol` edge** (one-way) |
 | **factory-server** | Authoritative simulation: composes `core ⊕ SpatialSim` (paired), ticks via the driver, validates mutations, emits protocol messages — transport is the embedder's job |
 | **factory-client** | Client library for Bevy/Godot: local closed core + a mirror `SpatialSim` (scheduler gated off) synced from the wire |

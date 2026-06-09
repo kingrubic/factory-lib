@@ -55,7 +55,8 @@
 //! composes it alongside (or instead of) the drone addon:
 //!
 //! ```ignore
-//! use factory_spatial::{CompositionDriver, SpatialSim};
+//! use factory_composition::CompositionDriver;
+//! use factory_spatial::SpatialSim; // re-exports this crate as `factory_spatial::composition`
 //!
 //! // `my_addon` BEFORE `spatial` — required if `my_addon` enqueues any
 //! // *same-tick* (`dispatch_tick == current_tick`) core effect onto the
@@ -88,8 +89,8 @@
 //! `enqueue_outputs` and the client wire-ingest — both precede its
 //! drain, and everything they enqueue is stamped `≥ current_tick + 1`
 //! (`drone_apply_delay` is floored to ≥ 1). The test-only
-//! `CollidingDepositAddon` (`tests/composition.rs`) is composed
-//! `[collider, SpatialSim]` for exactly this reason. **Runtime backstop
+//! `CollidingDepositAddon` (factory-spatial's `tests/composition.rs`)
+//! is composed `[collider, SpatialSim]` for exactly this reason. **Runtime backstop
 //! (#152):** the tick-keyed drains (`drain_effects_at` /
 //! `drain_scheduler_events_at` / `apply_due_demand_expirations`)
 //! debug-assert that no key below the drained tick remains, so a
@@ -177,6 +178,8 @@
 //! channel-consuming addon is concrete (see
 //! `docs/claude/closed-core-boundary.md` §5, "Deferred
 //! contract-hardening").
+
+#![forbid(unsafe_code)]
 
 use factory_core::world::Universe;
 use tracing::info_span;

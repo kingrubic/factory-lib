@@ -19,7 +19,6 @@
 #![forbid(unsafe_code)]
 
 pub mod cache;
-pub mod composition;
 pub mod drone_coord;
 pub mod flight;
 pub mod mutation;
@@ -32,6 +31,16 @@ pub mod sim;
 pub mod spatial_snapshot;
 pub mod transport;
 pub mod transport_cost;
+
+/// Re-export of the [`factory_composition`] orchestrator crate under
+/// its pre-split module path: `factory_spatial::composition::{Addon,
+/// CompositionDriver}` keeps working for existing consumers. The
+/// orchestrator is addon-agnostic and lives in its own crate
+/// (`crates/factory-composition`) so a future non-drone addon author
+/// doesn't have to depend on the drone crate to obtain the trait.
+pub mod composition {
+    pub use factory_composition::*;
+}
 
 pub use cache::{CachedCapacity, SupplierCache};
 pub use composition::{Addon, CompositionDriver};

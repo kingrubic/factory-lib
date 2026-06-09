@@ -1,7 +1,9 @@
 # Spatial boundary — the `factory-core` ⊥ `factory-spatial` crate cut
 
 **Status: landed at 6a-i (atop 5e `51e917d`); addon seam collapsed
-4 hooks → 2 at #128.** This is the canonical
+4 hooks → 2 at #128; the orchestrator split into its own
+`factory-composition` crate at #153 (re-exported as
+`factory_spatial::composition`).** This is the canonical
 crate-boundary / ownership reference for the factory-spatial extraction.
 Promoted from `step5c-design-woolly-zebra.md` §7 per the
 persist-design-diagrams discipline; kept current through 5d
@@ -31,40 +33,59 @@ this file in the same commit. It must stay true to the as-built tree.
    │  structural_log + drain_structural_log (pub producer);    │
    │  UniverseSnapshot/UniverseContext + snapshot/from_snapshot │
    │  (drone-free). `Universe::run` is DELETED.                 │
-   └───────▲───────────────────────────────▲──────────────────┘
-           │ spatial→core (NORMAL, allowed) │ spatial→core (NORMAL)
-   ┌───────┴───────────────┐        ┌───────┴───────────────────┐
-   │  factory-spatial      │        │  factory-spatial-protocol  │
-   │  SpatialSim driver     │        │  Spatial* re-export (now   │
-   │  (::tick = the ex-     │        │  factory_spatial::*);      │
-   │  Universe::run body);  │        │  DroneSegmentOutputs/      │
-   │  DroneNetwork/Flight   │        │  SpatialTick. NO           │
-   │  Arrays/SupplierCache/ │        │  factory-protocol edge.    │
-   │  DroneQueues/scheduler; │       └────────────▲───────────────┘
-   │  segment_spatial(+§7.4 │                     │
-   │  lazy reconcile);      │        factory-server / factory-client
-   │  active_flights;       │        / factory-host (compose core ⊕
-   │  cancel-lane;          │        SpatialSim, PAIRED; SpatialSim
-   │  consume_structural    │        drives the scheduler via core's
-   │  consumer; Spatial*/   │        PUBLIC seams; spatial()/
-   │  SaveBlob/state_hash/  │        spatial_mut()/universe_and_
-   │  to_save_bytes         │        spatial_mut() accessors)
-   └───────────────────────┘
+   └───────▲───────────────────▲───────────────▲──────────────┘
+           │                   │               │
+           │ composition→core  │ spatial→core  │ spatial-protocol→
+           │ (NORMAL)          │ (NORMAL)      │ core (NORMAL)
+   ┌───────┴──────────────┐    │       ┌───────┴────────────────┐
+   │ factory-composition  │    │       │ factory-spatial-       │
+   │ Addon +              │    │       │ protocol               │
+   │ CompositionDriver —  │    │       │ Spatial* wire          │
+   │ the generic, addon-  │    │       │ envelopes:             │
+   │ agnostic orchestrator│    │       │ DroneSegmentOutputs/   │
+   │ over core's pub seams│    │       │ SpatialTick. NO        │
+   │ (deps: core+tracing) │    │       │ factory-protocol edge. │
+   └───────▲──────────────┘    │       └──────────▲─────────────┘
+           │ spatial→          │                  │
+           │ composition       │                  │
+           │ (NORMAL; re-      │      factory-server / factory-client
+           │ exported as       │      / factory-host (compose core ⊕
+           │ ::composition)    │      SpatialSim, PAIRED; SpatialSim
+   ┌───────┴──────────────────┴──┐    drives the scheduler via core's
+   │  factory-spatial            │    PUBLIC seams; spatial()/
+   │  SpatialSim driver — the    │    spatial_mut()/universe_and_
+   │  production Addon (::tick = │    spatial_mut() accessors)
+   │  CompositionDriver::        │
+   │  run([self]) +              │
+   │  take_outputs());           │
+   │  DroneNetwork/FlightArrays/ │
+   │  SupplierCache/DroneQueues/ │
+   │  scheduler; segment_spatial │
+   │  (+§7.4 lazy reconcile);    │
+   │  active_flights;            │
+   │  cancel-lane;               │
+   │  consume_structural         │
+   │  consumer; Spatial*/        │
+   │  SaveBlob/state_hash/       │
+   │  to_save_bytes              │
+   └─────────────────────────────┘
 
-   cargo tree -p factory-core  ⊅  factory-spatial
-       (the closed-core compile-time proof — no qualifier
-        needed post-#112; the #[test]/CI assertion of this
-        is 5e + #112)
+   cargo tree -p factory-core  ⊅  {factory-spatial, factory-composition}
+       (the closed-core compile-time proof — no edge on ANY type,
+        NORMAL or DEV; the #[test]/CI assertion is
+        crates/factory-spatial/tests/closed_core_boundary.rs)
 ```
 
 ## The dependency posture (as-built, after the 5c-ii AskUserQuestions)
 
-- **The only NORMAL edges are `factory-spatial → factory-core` and
+- **The only NORMAL edges are `factory-composition → factory-core`,
+  `factory-spatial → factory-core`/`→ factory-composition`, and
   `factory-spatial-protocol → factory-spatial`/`→ factory-core`.** No
-  `factory-core` *library/build* code ever names `factory_spatial::*`.
+  `factory-core` *library/build* code ever names `factory_spatial::*`
+  or `factory_composition::*`.
   The closed-core proof is **`cargo tree -p factory-core ⊅
-  factory-spatial`** — no `-e normal` qualifier needed (post-#112 the
-  dev-dep is gone too).
+  {factory-spatial, factory-composition}`** — no `-e normal` qualifier
+  needed (no dev-dep edge exists either).
 - **`factory-core` has NO `factory-spatial` edge** (NORMAL or DEV).
   The 2026-05-17 Option-A dev-dep was retired by GH
   [#112](https://github.com/richkcho/factory-lib/issues/112). Of the
@@ -92,10 +113,11 @@ this file in the same commit. It must stay true to the as-built tree.
   (byte-faithful for the core-sidecar invariant they assert) and
   stay in-`src`, and only the ~4 genuinely-spatial in-`src` modules
   relocated to `factory-spatial/tests/`.
-- `factory-spatial` deps: `factory-core` + `factory-types` +
-  `factory-spatial-types` + rkyv/tracing/xxhash/flate2, plus a
-  `[features]` table forwarding `sanity-check`/`wake-trace` to
-  `factory-core`. **NO `factory-spatial-protocol` dep** (it produces the
+- `factory-spatial` deps: `factory-core` + `factory-composition` +
+  `factory-types` + `factory-spatial-types` + rkyv/tracing/xxhash/flate2,
+  plus a `[features]` table forwarding `sanity-check`/`wake-trace` to
+  `factory-core`. `factory-composition` deps: `factory-core` + `tracing`
+  only (no feature table — feature unification supplies core's features). **NO `factory-spatial-protocol` dep** (it produces the
   in-core transient `NetworkOutputs`, never the wire envelopes ⇒ the
   edge is one-way `factory-spatial-protocol → factory-spatial`, no
   cycle).
@@ -199,7 +221,10 @@ anti-composable. The genuine end-state — hoisting a single trailing
 **Multi-addon composition (as-built, Step 6a-i + post-Phase-7 D5
 rename; addon seam collapsed 4 hooks → 2 at #128).** The generic
 orchestrator is realized:
-`factory_spatial::composition::{Addon, CompositionDriver}`.
+`factory_composition::{Addon, CompositionDriver}` — its own crate
+(`crates/factory-composition`, #153; deps `factory-core` + `tracing`
+only, no spatial/drone knowledge), re-exported as
+`factory_spatial::composition` so consumer imports are unchanged.
 `CompositionDriver::run(core, &mut [&mut dyn Addon])` owns the
 closed-core seam skeleton — `prepare_sync_bitmaps_all` →
 (addons `pre_core`) → `run_closed_tick_core_pre` →

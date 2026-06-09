@@ -16,6 +16,7 @@ redundant_explicit_links = "deny"
 [workspace.dependencies]
 factory-types = { path = "crates/factory-types" }
 factory-spatial-types = { path = "crates/factory-spatial-types" }
+factory-composition = { path = "crates/factory-composition" }
 factory-spatial = { path = "crates/factory-spatial" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }

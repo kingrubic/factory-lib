@@ -34,6 +34,7 @@ client-cache-tracking = ["factory-core/client-cache-tracking"]
 [dependencies]
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
+factory-composition = { workspace = true }
 factory-core = { workspace = true }
 rkyv = { workspace = true }
 tracing = { workspace = true }
