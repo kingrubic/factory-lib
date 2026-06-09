@@ -31,7 +31,9 @@ use factory_core::drone::effect::{
 };
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
-use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS};
+use factory_core::drone::{
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
+};
 use factory_core::utils::TombstonedArrays;
 use factory_spatial_types::{CapacityUpdate, DemandRequest};
 
@@ -453,6 +455,25 @@ impl SegmentSpatialState {
 
     pub fn pending_requests_mut(&mut self) -> &mut BTreeMap<RequestId, PendingRequest> {
         &mut self.pending_requests
+    }
+
+    /// GH #156: at flight commit, a `DeliveryCleanup` enqueue extends
+    /// the demander's pending-request deadline to the delivery tick +
+    /// [`DEMAND_REQUEST_SLACK`] (never shortened — `tick_later`), so a
+    /// legitimately long flight outlives the base
+    /// [`DEMAND_REQUEST_TIMEOUT`] without tripping the message-loss
+    /// sweep. Called by BOTH flight-commit ingress paths (server batch
+    /// enqueue + client wire-ingest) under the demander's spatial lock,
+    /// at the same tick, from the same wire-carried delivery tick —
+    /// lockstep-symmetric by construction. No-op for non-cleanup event
+    /// kinds or a missing pending entry (synchronous test paths).
+    pub fn note_delivery_cleanup_enqueued(&mut self, tick: Ticks, event: &SchedulerApplyEvent) {
+        if matches!(event.kind, SchedulerEventKind::DeliveryCleanup { .. })
+            && let Some(pr) = self.pending_requests.get_mut(&event.correlation)
+        {
+            pr.deadline =
+                factory_types::tick_later(pr.deadline, tick.wrapping_add(DEMAND_REQUEST_SLACK));
+        }
     }
 
     /// Read access to the per-station spatial column-mirror
@@ -928,15 +949,16 @@ pub fn generate_demand_requests(
     >,
 ) {
     // Sweep stale pending requests to prevent reservation leaks. The
-    // primary cancellation path is the network → segment `DemandExpired`
-    // route, applied via `Universe::apply_demand_expired` at
-    // `expired.apply_at_tick` — that path fires at
-    // `NETWORK_DEMAND_EXPIRY_TICKS`, well before this safety-net
-    // threshold. If we land here it means the network either never
-    // received the original `DemandRequest` or the `DemandExpired`
-    // notification was dropped on the way back — both genuine
-    // pipeline-message-loss bugs worth surfacing in debug builds.
-    // Production cleanup still runs so the station can recover.
+    // primary cancellation path is the network → segment cancel route,
+    // applied at `op.apply_at_tick` — it fires at
+    // `NETWORK_DEMAND_EXPIRY_TICKS`, well before the base deadline,
+    // and a committed flight EXTENDS the entry's deadline to its
+    // demander-delivery tick + `DEMAND_REQUEST_SLACK` (GH #156). If we
+    // land here it means the network either never received the
+    // original `DemandRequest` or the cancel/`DeliveryCleanup` was
+    // dropped on the way back — genuine pipeline-message-loss bugs
+    // worth surfacing in debug builds. Production cleanup still runs
+    // so the station can recover.
     //
     // Phase 7a-ii: pre-hoist disjoint `&mut` borrows of
     // `port.station_arrays` and `spatial.station_index` so the
@@ -948,12 +970,13 @@ pub fn generate_demand_requests(
     let station_arrays = &mut port.station_arrays;
     let station_index = &mut spatial.station_index;
     spatial.pending_requests.retain(|request_id, pr| {
-        if current_tick.wrapping_sub(pr.submitted_at) > DEMAND_REQUEST_TIMEOUT {
+        if factory_types::tick_is_after(current_tick, pr.deadline) {
             debug_assert!(
                 false,
-                "demand request {request_id:?} hit safety-net timeout after {} ticks — \
-                 network-side DemandExpired path failed to deliver (DemandRequest lost or \
-                 DemandExpired dropped en route to segment)",
+                "demand request {request_id:?} passed its safety-net deadline ({} ticks \
+                 after submission) — network-side cancel path failed to deliver \
+                 (DemandRequest lost, or the cancel/DeliveryCleanup dropped en route to \
+                 the segment)",
                 current_tick.wrapping_sub(pr.submitted_at)
             );
             station_arrays.slot_clear_incoming_reservation(
@@ -1155,6 +1178,7 @@ fn process_station_demand_requests(
                     station_id,
                     consumer_id,
                     submitted_at: tick,
+                    deadline: tick.wrapping_add(DEMAND_REQUEST_TIMEOUT),
                     slot_id: info.slot_id,
                     reserved_quantity: batch,
                 },

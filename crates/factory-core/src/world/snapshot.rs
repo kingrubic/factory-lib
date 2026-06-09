@@ -540,7 +540,12 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   reuse + ABA defense); the graph rides the save via `Segment`, so its rkyv
 ///   archive shape changes. `factory_protocol::PROTOCOL_VERSION 32 → 33` bumps
 ///   in parallel. `SPATIAL_PROTOCOL_VERSION` unchanged (core-only change).
-pub const SAVE_VERSION: u32 = 16;
+/// - `17`: #156 (pre-pipeline hardening) — `PendingRequest` gains a
+///   `deadline: Ticks` field (flight-aware message-loss sweep: extended at
+///   flight commit to delivery + `DEMAND_REQUEST_SLACK`); rides the save via
+///   `SpatialSnapshot.segment_spatial`. `SPATIAL_PROTOCOL_VERSION 13 → 14`
+///   bumps in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SAVE_VERSION: u32 = 17;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

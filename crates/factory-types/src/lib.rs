@@ -298,6 +298,27 @@ pub type Ticks = u32;
 /// since no real tick will ever equal u32::MAX.
 pub const TICK_NEVER: Ticks = Ticks::MAX;
 
+/// Serial-number comparison for wrapping [`Ticks`]: `a` is strictly
+/// after `b`, valid while the true distance between them is below
+/// `2^31` ticks (~2 years @ 32 TPS — every scheduling/deadline horizon
+/// in the sim is orders of magnitude smaller; horizon ingress points
+/// enforce the bound). Compose deadlines with `wrapping_add`, never
+/// raw `+`, and compare with this — direct `>` misorders across
+/// rollover.
+#[inline]
+pub fn tick_is_after(a: Ticks, b: Ticks) -> bool {
+    let d = a.wrapping_sub(b);
+    d > 0 && d < (1 << 31)
+}
+
+/// The later of two wrapping [`Ticks`] under the [`tick_is_after`]
+/// serial ordering. Used when extending a deadline: an extension must
+/// never shorten.
+#[inline]
+pub fn tick_later(a: Ticks, b: Ticks) -> Ticks {
+    if tick_is_after(a, b) { a } else { b }
+}
+
 /// Belt movement speed in distance units per tick.
 ///
 /// Constrained to `1..=ITEM_SIZE` (128), so u8 is sufficient.
@@ -1693,4 +1714,56 @@ pub enum ScheduledMutationOrigin {
     /// `schedule_server_power_topology` (upper-layer game rules, NPC
     /// actions, timed events, construction-drone dispatch).
     Server,
+}
+
+#[cfg(test)]
+mod tick_serial_tests {
+    use super::{Ticks, tick_is_after, tick_later};
+
+    #[test]
+    fn is_after_basic_and_equality() {
+        assert!(tick_is_after(10, 5));
+        assert!(!tick_is_after(5, 10));
+        assert!(!tick_is_after(7, 7), "equal ticks are not after");
+    }
+
+    #[test]
+    fn is_after_across_rollover() {
+        let near_max: Ticks = Ticks::MAX - 10;
+        let wrapped = near_max.wrapping_add(256);
+        assert!(
+            tick_is_after(wrapped, near_max),
+            "post-wrap is after pre-wrap"
+        );
+        assert!(!tick_is_after(near_max, wrapped));
+    }
+
+    #[test]
+    fn is_after_half_range_boundary() {
+        // Strictly inside the half-range: after. At/over: not.
+        assert!(tick_is_after((1 << 31) - 1, 0));
+        assert!(
+            !tick_is_after(1 << 31, 0),
+            "half-range distance is unordered"
+        );
+    }
+
+    #[test]
+    fn later_selects_under_serial_order_including_wrap() {
+        assert_eq!(tick_later(10, 5), 10);
+        assert_eq!(tick_later(5, 10), 10);
+        assert_eq!(tick_later(7, 7), 7);
+        let near_max: Ticks = Ticks::MAX - 10;
+        let wrapped = near_max.wrapping_add(300);
+        assert_eq!(tick_later(near_max, wrapped), wrapped);
+        assert_eq!(tick_later(wrapped, near_max), wrapped);
+    }
+
+    #[test]
+    fn deadline_composition_wraps() {
+        let base: Ticks = Ticks::MAX - 50;
+        let deadline = base.wrapping_add(256);
+        // The composed deadline is after the base even across rollover.
+        assert!(tick_is_after(deadline, base));
+    }
 }

@@ -1296,6 +1296,11 @@ impl SpatialSim {
         );
         if let Some(spatial_mut) = self.segment_spatial.get(&demander_seg) {
             let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
+            // GH #156: a committed flight extends the demander's
+            // pending deadline to delivery + slack (message-loss sweep
+            // stays silent for long flights). Same call on the server
+            // batch path — lockstep-symmetric.
+            spatial.note_delivery_cleanup_enqueued(delivery_tick_for_cleanup, &cleanup_event);
             spatial.enqueue_scheduler_event(delivery_tick_for_cleanup, cleanup_event);
         }
 
@@ -2205,8 +2210,11 @@ impl SpatialSim {
     }
 
     /// Sets the wire-propagation budget for drone flight events.
-    /// Clamped to the floor of 1 — a 0-tick budget would strand
-    /// events at the same tick the scheduler ran.
+    /// Clamped to `1..=MAX_DRONE_APPLY_DELAY` via the shared
+    /// [`factory_core::drone::clamp_drone_apply_delay`] (GH #156 —
+    /// values above the demand-expiry horizon would let cancels
+    /// outlive the requests they release; a 0-tick budget would
+    /// strand events at the same tick the scheduler ran).
     ///
     /// Re-validates every registered [`TransportCostConfig`] so the
     /// soft warning fires for any config whose static-tick floor is
@@ -2214,7 +2222,7 @@ impl SpatialSim {
     /// silent (cancellations land in the no-rescind window from the
     /// next scheduling pass forward without operator notice).
     pub fn set_drone_apply_delay(&mut self, ticks: Ticks) {
-        self.drone_apply_delay = ticks.max(1);
+        self.drone_apply_delay = factory_core::drone::clamp_drone_apply_delay(ticks);
         // Re-validate every existing TransportCostConfig against the
         // new delay; cloning the registry view keeps the borrow
         // checker happy across the helper call.
@@ -2729,6 +2737,13 @@ impl SpatialSim {
             if let Some(spatial_mut) = self.segment_spatial.get(&seg_id) {
                 let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
                 for (tick, event) in events {
+                    // GH #156: DeliveryCleanup commits extend the
+                    // demander's pending deadline to delivery + slack
+                    // (self-filters on event kind; this loop holds the
+                    // demander's spatial lock for cleanup events by
+                    // construction). Same call on the client per-flight
+                    // path — lockstep-symmetric.
+                    spatial.note_delivery_cleanup_enqueued(tick, &event);
                     spatial.enqueue_scheduler_event(tick, event);
                 }
             }
@@ -3005,10 +3020,11 @@ impl SpatialSim {
         spatial: crate::spatial_snapshot::SpatialUniverseContext,
     ) {
         self.transport_cost_registry = spatial.transport_cost_registry;
-        // Phase 1.6 floor: never let `drone_apply_delay` slip below 1
+        // Shared `1..=MAX_DRONE_APPLY_DELAY` clamp at every ingress
         // (matches `Self::apply_spatial_snapshot` and
-        // `Self::set_drone_apply_delay`).
-        self.drone_apply_delay = spatial.drone_apply_delay.max(1);
+        // `Self::set_drone_apply_delay` — GH #156).
+        self.drone_apply_delay =
+            factory_core::drone::clamp_drone_apply_delay(spatial.drone_apply_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
         // `pending_drone_demand_expirations` is a single-tick transient
         // and is never carried on `SpatialUniverseContext`. The local
@@ -3130,8 +3146,8 @@ impl SpatialSim {
     /// [`SpatialSnapshot`](crate::spatial_snapshot::SpatialSnapshot)
     /// onto a freshly-`new()` driver. The writes — the
     /// `network_config_ids` rebuild from
-    /// [`DroneNetwork::transport_cost_config_id`], the
-    /// `drone_apply_delay.max(1)` floor, and the `segment_spatial`
+    /// [`DroneNetwork::transport_cost_config_id`], the shared
+    /// `clamp_drone_apply_delay` ingress clamp, and the `segment_spatial`
     /// rebuild — are **verbatim** the pre-5a-ii monolithic
     /// `from_snapshot` drone reconstruction.
     pub fn apply_spatial_snapshot(&mut self, spatial: crate::spatial_snapshot::SpatialSnapshot) {
@@ -3147,7 +3163,8 @@ impl SpatialSim {
         self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;
         self.transport_cost_registry = spatial.transport_cost_registry;
-        self.drone_apply_delay = spatial.drone_apply_delay.max(1);
+        self.drone_apply_delay =
+            factory_core::drone::clamp_drone_apply_delay(spatial.drone_apply_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
 
         // Rebuild `SpatialSim.segment_spatial` from the sibling Vec

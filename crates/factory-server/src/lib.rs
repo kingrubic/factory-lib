@@ -4384,21 +4384,34 @@ fn filter_drone_outputs_for_client(
         }
     }
     // Same broadcast/dedup pattern for the self-contained CancelOps
-    // (factory-spatial Step 5b — was DemandExpired). Dedupe key
-    // includes disposition because a single flight could legally
-    // produce different cancel events at different ticks (extremely
-    // rare in practice but cheap to dedup) — top-level CancelOp
-    // fields, unchanged from the legacy DemandExpired key.
+    // (factory-spatial Step 5b — was DemandExpired). The dedupe exists
+    // because a cancel touching both a src- and dst-world bucket must
+    // reach a client subscribed to both exactly once. The key is the
+    // op's full identity — `correlation` + demander + apply tick +
+    // disposition (GH #156): keying on `(network, flight,
+    // disposition)` alone collapsed DISTINCT same-tick `AgedOut`
+    // cancels, which all share `FlightId::NONE`, leaking every
+    // demander after the first on multi-expiry ticks.
     let mut demand_expirations: Vec<factory_core::drone::CancelOp> = Vec::new();
     let mut seen_expirations: std::collections::HashSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
+        factory_types::RequestId,
+        factory_types::SegmentId,
+        factory_types::Ticks,
         factory_spatial_types::FlightDisposition,
     )> = std::collections::HashSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.demand_expirations.get(w) {
             for cancel in b {
-                let key = (cancel.network_id, cancel.flight_id, cancel.disposition);
+                let key = (
+                    cancel.network_id,
+                    cancel.flight_id,
+                    cancel.correlation,
+                    cancel.demander_segment,
+                    cancel.apply_at_tick,
+                    cancel.disposition,
+                );
                 if seen_expirations.insert(key) {
                     demand_expirations.push(*cancel);
                 }
@@ -4506,9 +4519,13 @@ fn wire_validation_error_to_kind(
 // concurrent listen-host wrapper holds it inside the sim-side Mutex
 // alongside `SimHost` + `SimState`. A regression that breaks `Send` /
 // `Sync` fails the build before any wrapper code touches it.
+// `DedicatedServer` is asserted directly as well (GH #156): it embeds
+// `SpatialSim`, whose scheduler-worker channel ends must stay
+// Mutex-wrapped to preserve `Sync`.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
     assert_send_sync::<ServerSubsystem>();
+    assert_send_sync::<DedicatedServer>();
 };
 
 #[cfg(test)]

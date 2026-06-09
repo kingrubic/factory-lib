@@ -1570,14 +1570,14 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
         .expect("commit must succeed");
     let _ = spatial.tick(&mut universe);
 
-    // Run well past DEMAND_REQUEST_TIMEOUT (200 ticks) to confirm
+    // Run well past DEMAND_REQUEST_TIMEOUT (256 ticks) to confirm
     // the safety-net `debug_assert!(false)` doesn't trip.
-    for _ in 0..250 {
+    for _ in 0..(factory_core::drone::DEMAND_REQUEST_TIMEOUT as usize + 64) {
         let _ = spatial.tick(&mut universe);
     }
 
     // Demander's `pending_requests` should be drained — either by the
-    // cleanup-emitted DemandExpired (the design) or by some legitimate
+    // cleanup-emitted cancel (the design) or by some legitimate
     // delivery path. Either way, no entry older than DEMAND_REQUEST_TIMEOUT
     // should remain.
     let pending_count_after = {

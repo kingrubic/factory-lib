@@ -92,7 +92,14 @@ impl TransportCostConfig {
         } else {
             0
         };
-        let travel_ticks = self.local_static_ticks + distance_ticks;
+        // GH #156: leg-horizon clamp — keeps every flight-derived
+        // deadline inside the serial-comparison half-range (see
+        // `MAX_FLIGHT_LEG_TICKS`). Saturating add also absorbs
+        // static+distance u32 overflow.
+        let travel_ticks = self
+            .local_static_ticks
+            .saturating_add(distance_ticks)
+            .min(factory_core::drone::MAX_FLIGHT_LEG_TICKS);
 
         TripCost::new(energy_cost, travel_ticks)
     }
@@ -109,7 +116,12 @@ impl TransportCostConfig {
         } else {
             0
         };
-        let travel_ticks = self.global_static_ticks + distance_ticks;
+        // GH #156: leg-horizon clamp (see `local_cost` / the
+        // `MAX_FLIGHT_LEG_TICKS` doc).
+        let travel_ticks = self
+            .global_static_ticks
+            .saturating_add(distance_ticks)
+            .min(factory_core::drone::MAX_FLIGHT_LEG_TICKS);
 
         TripCost::new(energy_cost, travel_ticks)
     }

@@ -355,7 +355,15 @@ impl SpatialTick {
 ///   (resync) / `SpatialWorldBundle` / `SpatialTick`. `factory_core::world::SAVE_VERSION
 ///   14 → 15` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 13;
+/// - `14`: #156 (pre-pipeline hardening) — `PendingRequest` gains a
+///   `deadline: Ticks` field (flight-aware message-loss sweep, extended at
+///   flight commit to the demander-delivery tick + `DEMAND_REQUEST_SLACK`).
+///   `PendingRequest` rides the spatial wire via
+///   `SpatialSnapshot.segment_spatial` / `SpatialWorldBundle
+///   .segment_spatial_touching_world`. `factory_core::world::SAVE_VERSION
+///   16 → 17` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
+///   unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 14;
 
 #[cfg(test)]
 mod tests {
