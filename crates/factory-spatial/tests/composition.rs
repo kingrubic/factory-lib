@@ -51,6 +51,7 @@ use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_spatial::composition::{Addon, CompositionDriver};
+use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_spatial::{NetworkOutputs, SpatialSim};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
@@ -860,4 +861,146 @@ fn double_drain_scheduler_events_trips_assert() {
     let mut state = state_mtx.lock().expect("spatial lock");
     let _ = state.drain_scheduler_events_at(0);
     let _ = state.drain_scheduler_events_at(0);
+}
+
+// =============================================================================
+// #152 — stale-key debug-asserts on the tick-keyed apply queues.
+// =============================================================================
+//
+// The tick-keyed drains remove exactly their own key (`BTreeMap::remove`),
+// so an entry whose drain tick has already passed can never fire — it
+// would sit in the (serialized) queue forever, identically on both
+// lockstep peers, invisible to every other assert (the channel-ownership
+// counters catch DOUBLE drains, not MISSED entries). The #152 stale-key
+// debug-asserts turn that silent permanent leak into a deterministic
+// panic on the next drain. The canonical producer is a same-tick-
+// enqueueing addon ordered AFTER the draining addon (the composition
+// module doc's "Same-tick producer ordering" hazard); future-stamped
+// producers are order-independent (negative control below).
+
+/// A same-tick producer ordered AFTER the drainer leaks a never-applied
+/// entry; the next tick's drain trips the stale-key assert.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "stale effect_apply_queue entry below drain tick")]
+fn same_tick_enqueue_after_drainer_trips_stale_key_assert() {
+    let mut spatial = SpatialSim::new();
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let segment_id = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
+        .expect("add segment");
+
+    // Push at the tick about to be processed — ordered AFTER the
+    // draining addon, so the push lands after `SpatialSim::pre_core`'s
+    // drain for that tick already ran. (The mirror of the #121 test's
+    // `[collider, SpatialSim]` ordering note.)
+    let mut late = EnqueuingAddon {
+        segment: segment_id,
+        marker: 1,
+        push_at_tick: universe.current_tick(),
+    };
+
+    // Tick 1: spatial drains tick N (clean), then `late` pushes at N —
+    // a key whose drain has passed. Tick 2: spatial's drain at N+1
+    // sees the stale key N and panics (debug builds). The panic fires
+    // at drain time, before any apply, so the marker effect's
+    // `StationId::NONE` target is never dereferenced.
+    for _ in 0..2 {
+        CompositionDriver::run(
+            &mut universe,
+            &mut [&mut spatial as &mut dyn Addon, &mut late as &mut dyn Addon],
+        );
+    }
+}
+
+/// Negative control — a FUTURE-stamped producer ordered after the
+/// drainer is order-independent (the documented safe case): its entry
+/// drains and applies on its own tick, and no stale-key assert fires.
+#[test]
+fn future_stamped_enqueue_after_drainer_is_order_independent() {
+    let (mut universe, mut spatial) = build_drone_universe();
+
+    // Warm up until a pending request is live so a REAL (station, slot)
+    // can be targeted: the production drain's cache-tracking collection
+    // marks the deposit's station dirty unconditionally, and a sentinel
+    // station would trip `set_with_grow`'s bounds debug-assert instead
+    // of exercising the queue path under test.
+    for _ in 0..16 {
+        spatial.tick(&mut universe);
+    }
+    let demander_segs = [SegmentId::new(1, 0), SegmentId::new(2, 0)];
+    let (demander_seg, corr) = first_pending_correlation(&spatial, &demander_segs);
+    let pending = spatial
+        .segment_spatial(demander_seg)
+        .expect("segment_spatial entry present")
+        .lock()
+        .expect("spatial lock poisoned")
+        .pending_requests()
+        .get(&corr)
+        .copied()
+        .expect("pending present at snapshot time");
+
+    // Future-stamped (current + 1) qty-0 deposit, fresh non-colliding
+    // correlation, ordered AFTER the drainer. (`CollidingDepositAddon`
+    // doubles as a generic one-shot substrate producer here; the
+    // correlation-collision aspect of its #121 home is irrelevant —
+    // post-#121 the substrate seam is namespace-agnostic.)
+    let mut producer = CollidingDepositAddon {
+        target_port: CorePort {
+            segment: demander_seg,
+            port: PortId {
+                station: pending.station_id,
+                slot: pending.slot_id,
+            },
+        },
+        target_tick: universe.current_tick() + 1,
+        correlation: RequestId::new(0, 0, 4242),
+        fired: false,
+    };
+
+    // Tick 1: spatial drains N, producer pushes at N+1. Tick 2: spatial
+    // drains N+1 — removes the entry (no stale key remains) and applies
+    // the qty-0 deposit against the live station. Tick 3: clean. No
+    // panic in debug builds is the assertion.
+    for _ in 0..3 {
+        CompositionDriver::run(
+            &mut universe,
+            &mut [
+                &mut spatial as &mut dyn Addon,
+                &mut producer as &mut dyn Addon,
+            ],
+        );
+    }
+}
+
+/// Direct stale-key trip on the addon-resident scheduler-event queue —
+/// same standalone shape as `double_drain_scheduler_events_trips_assert`.
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "stale scheduler_apply_queue entry below drain tick")]
+fn stale_scheduler_event_below_drain_tick_trips_assert() {
+    let mut spatial = SpatialSim::new();
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(WorldCoords::default());
+    let seg_id = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
+        .expect("add segment");
+    let state_mtx = spatial.segment_spatial(seg_id).expect("seeded");
+    let mut state = state_mtx.lock().expect("spatial lock");
+    state.enqueue_scheduler_event(
+        0,
+        SchedulerApplyEvent {
+            correlation: RequestId::new(0, 0, 7),
+            kind: SchedulerEventKind::DeliveryCleanup {
+                demander: PortId {
+                    station: StationId::NONE,
+                    slot: StationSlotId(0),
+                },
+            },
+        },
+    );
+    // Draining tick 1 with the tick-0 entry still queued models a
+    // missed drain; the stale-key assert fires before the removal.
+    let _ = state.drain_scheduler_events_at(1);
 }

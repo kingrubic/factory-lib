@@ -1450,6 +1450,25 @@ impl SpatialSim {
     /// self-contained (factory-spatial Step 5b) ⇒ `cancel()` is called
     /// directly, with **no** `active_flights` read.
     pub fn apply_due_demand_expirations(&mut self, core: &Universe, current_tick: Ticks) {
+        // Stale-key check (#152): every key strictly below the current
+        // tick must already have been applied — a remaining lower key
+        // is a CancelOp that can never fire (each apply pass removes
+        // only its own key). `queue_cancel` does not validate
+        // `apply_at_tick`, so this is the debug-time detector for a
+        // past-stamped wire-ingest op or a missed per-tick apply pass.
+        debug_assert!(
+            self.pending_demand_expired_applies
+                .range(..current_tick)
+                .next()
+                .is_none(),
+            "stale pending_demand_expired_applies entry below tick {current_tick} (first \
+             stale: {:?}) — a CancelOp was queued for a tick whose apply pass already ran \
+             and can never fire (past-stamped wire ingest, or a missed per-tick apply).",
+            self.pending_demand_expired_applies
+                .range(..current_tick)
+                .next()
+                .map(|(k, v)| (*k, v.len()))
+        );
         let due = self
             .pending_demand_expired_applies
             .remove(&current_tick)

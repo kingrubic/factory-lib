@@ -212,6 +212,15 @@ impl SegmentPortState {
     /// before any addon hook. Mirrors the
     /// [`crate::world::Universe::drain_structural_log`] D3 pattern for
     /// per-segment channels.
+    ///
+    /// **Stale-key check (#152):** every key strictly below `tick` must
+    /// already have been drained — a remaining lower key is an effect
+    /// that can never fire (each drain removes only its own key). The
+    /// canonical producer of such an entry is a same-tick-producing
+    /// composition addon ordered *after* the draining addon (see the
+    /// factory-spatial `composition` module doc, "Same-tick producer
+    /// ordering"). Debug-asserted; drain ticks must therefore be
+    /// visited in nondecreasing order.
     pub fn drain_effects_at(&mut self, tick: Ticks) -> Vec<EnqueuedEffect> {
         #[cfg(debug_assertions)]
         {
@@ -225,6 +234,18 @@ impl SegmentPortState {
                 self.effect_drain_count
             );
         }
+        debug_assert!(
+            self.effect_apply_queue.range(..tick).next().is_none(),
+            "stale effect_apply_queue entry below drain tick {tick} (first stale: {:?}) — an \
+             effect was enqueued for a tick whose drain already ran and can never be applied. \
+             A same-tick-producing addon must be ordered BEFORE the draining addon in the \
+             composition slice (see the factory-spatial `composition` module doc, \"Same-tick \
+             producer ordering\").",
+            self.effect_apply_queue
+                .range(..tick)
+                .next()
+                .map(|(k, v)| (*k, v.len()))
+        );
         self.effect_apply_queue.remove(&tick).unwrap_or_default()
     }
 

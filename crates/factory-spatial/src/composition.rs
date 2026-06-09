@@ -112,7 +112,12 @@
 //! its drain), but a future same-tick-producing second addon must be
 //! ordered ahead of the drainer. The test-only `CollidingDepositAddon`
 //! (`tests/composition.rs`) is composed `[collider, SpatialSim]` for
-//! exactly this reason.
+//! exactly this reason. **Runtime backstop (#152):** the tick-keyed
+//! drains (`drain_effects_at` / `drain_scheduler_events_at` /
+//! `apply_due_demand_expirations`) debug-assert that no key below the
+//! drained tick remains, so a mis-ordered same-tick producer panics on
+//! the next tick's drain in debug builds instead of leaking a
+//! never-applied entry silently.
 //!
 //! ## Channel-ownership contract
 //!
