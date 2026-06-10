@@ -430,14 +430,15 @@ struct SchedulerJob {
 /// wave needs every worker, so a long-running scheduler cannot squat
 /// on one).
 ///
-/// The channel ends are `Mutex`-wrapped — **load-bearing for `Sync`**:
-/// `std::sync::mpsc::{Sender, Receiver}` are `!Sync`, and `SpatialSim`
-/// is contained by `NetworkedClient` / `ListenHost` / `DedicatedServer`,
-/// which all carry compile-time `Send + Sync` assertions. All access is
-/// via `&mut self` hooks, so the locks are uncontended. `tx` is
-/// `Option` so `Drop` can close the channel before joining.
+/// Channel ends: `mpsc::Sender` is `Send + Sync`, so it sits bare in
+/// an `Option` (`Drop` takes it to close the channel before joining).
+/// `mpsc::Receiver` is `!Sync`, so it keeps a `Mutex` wrapper —
+/// **load-bearing for `Sync`**: `SpatialSim` is contained by
+/// `NetworkedClient` / `ListenHost` / `DedicatedServer`, which all
+/// carry compile-time `Send + Sync` assertions. All access is via
+/// `&mut self` hooks, so the lock is uncontended.
 struct SchedulerWorker {
-    tx: Mutex<Option<mpsc::Sender<SchedulerJob>>>,
+    tx: Option<mpsc::Sender<SchedulerJob>>,
     rx: Mutex<mpsc::Receiver<NetworkOutputs>>,
     handle: Option<JoinHandle<()>>,
 }
@@ -448,10 +449,12 @@ impl Drop for SchedulerWorker {
         // the channel close and exits → join. The worker is always
         // joined (result received) before `tick()` returns, so no job
         // is in flight here; a defensively-finishing job's `send`
-        // failing is harmless (the worker breaks out either way).
-        if let Ok(mut tx) = self.tx.lock() {
-            tx.take();
-        }
+        // failing is harmless (the worker breaks out either way). The
+        // join result is deliberately discarded — re-raising a worker
+        // panic from a destructor would double-panic during unwind;
+        // the live propagation path is
+        // `SpatialSim::propagate_scheduler_worker_panic`.
+        self.tx.take();
         if let Some(handle) = self.handle.take() {
             let _ = handle.join();
         }
@@ -711,6 +714,12 @@ impl SpatialSim {
     pub fn drone_networks_iter(
         &self,
     ) -> impl Iterator<Item = (DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> + '_ {
+        debug_assert!(
+            !self.scheduler_job_in_flight,
+            "drone_networks_iter while a scheduler job is in flight — the GH #156 \
+             worker owns DroneNetwork state from the pre_core hand-off to the \
+             post_core barrier (see the ownership contract above)"
+        );
         self.drone_networks.iter()
     }
 
@@ -2464,7 +2473,7 @@ impl SpatialSim {
     /// `DroneNetwork`: `set_tick`-derived ⇒ `enqueue_tick`;
     /// `advance_flights` param ⇒ `decide_tick`.
     pub(crate) fn run_drone_networks_with_pending(
-        drone_networks: &[(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)],
+        drone_networks: &[(DroneNetworkId, Arc<Mutex<DroneNetwork>>)],
         collected: CollectedPending,
         enqueue_tick: Ticks,
         decide_tick: Ticks,
@@ -2484,7 +2493,8 @@ impl SpatialSim {
         // `DenseMap` could have holes and the index would mis-map
         // networks; today there is no remove path so this is a no-op
         // fix on current behavior (the parity goldens are unaffected).
-        for &(network_id, network_arc) in drone_networks.iter() {
+        for (network_id, network_arc) in drone_networks {
+            let network_id = *network_id;
             // Filter messages for this network
             let network_capacity: Vec<_> = outputs
                 .pending_capacity
@@ -2566,7 +2576,15 @@ impl SpatialSim {
     /// [`Self::recv_scheduler_outputs`] blocks on the result. Never
     /// called on a client mirror.
     fn hand_off_scheduler_job(&mut self, job: SchedulerJob) {
-        debug_assert!(
+        // Unconditional (not debug_assert): a release-mode double
+        // hand-off would queue two jobs and permanently skew the
+        // result barrier to returning stale outputs — silent lockstep
+        // corruption, the worst failure class. Unreachable through the
+        // production driver (single hand-off site in `pre_core`,
+        // single join site at the `post_core` tail); this guards
+        // embedder/driver regressions, and a `bool` check is free at
+        // this once-per-tick altitude.
+        assert!(
             !self.scheduler_job_in_flight,
             "scheduler hand-off with a job already in flight — post_core's join did not run"
         );
@@ -2587,10 +2605,8 @@ impl SpatialSim {
                             delay,
                             registry,
                         } = job;
-                        let network_refs: Vec<(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> =
-                            networks.iter().map(|(id, arc)| (*id, arc)).collect();
                         let outputs = SpatialSim::run_drone_networks_with_pending(
-                            &network_refs,
+                            &networks,
                             collected,
                             enqueue_tick,
                             decide_tick,
@@ -2604,24 +2620,65 @@ impl SpatialSim {
                 })
                 .expect("failed to spawn the drone-scheduler worker thread");
             self.scheduler_worker = Some(SchedulerWorker {
-                tx: Mutex::new(Some(job_tx)),
+                tx: Some(job_tx),
                 rx: Mutex::new(out_rx),
                 handle: Some(handle),
             });
         }
-        let worker = self
+        let send_result = self
             .scheduler_worker
             .as_ref()
-            .expect("scheduler worker just ensured");
-        worker
+            .expect("scheduler worker just ensured")
             .tx
-            .lock()
-            .expect("scheduler worker tx lock poisoned")
             .as_ref()
             .expect("scheduler worker tx taken only by Drop")
-            .send(job)
-            .expect("scheduler worker thread terminated unexpectedly");
+            .send(job);
+        if send_result.is_err() {
+            // The worker's receive loop only exits when the driver
+            // drops the sender (still held) or the thread died — i.e.
+            // it panicked. Join + re-raise the worker's own payload
+            // instead of masking the root cause behind a channel
+            // error.
+            self.propagate_scheduler_worker_panic("job hand-off");
+        }
         self.scheduler_job_in_flight = true;
+    }
+
+    /// The scheduler worker's channel closed while the driver still
+    /// holds its ends — the worker thread is dead, which means it
+    /// panicked mid-job. Join the thread and re-raise its actual
+    /// panic payload on the driver thread, so the root cause surfaces
+    /// at the failure site instead of a generic channel-disconnect
+    /// `expect` (with the real message only on stderr via the default
+    /// panic hook).
+    fn propagate_scheduler_worker_panic(&mut self, during: &str) -> ! {
+        let mut worker = self
+            .scheduler_worker
+            .take()
+            .expect("propagate_scheduler_worker_panic requires a spawned worker");
+        let handle = worker
+            .handle
+            .take()
+            .expect("scheduler worker handle taken only here or by Drop");
+        // Drop the remaining channel ends now; the handle was taken,
+        // so `SchedulerWorker::drop` joins nothing.
+        drop(worker);
+        match handle.join() {
+            Err(payload) => std::panic::resume_unwind(payload),
+            Ok(()) => unreachable!(
+                "drone-scheduler worker exited cleanly during {during} — its loop only \
+                 returns when the driver drops the job sender, which is still held"
+            ),
+        }
+    }
+
+    /// `true` between `pre_core`'s scheduler hand-off and `post_core`'s
+    /// result barrier — exactly one job is on the worker's channel.
+    /// Always `false` at tick boundaries (the barrier is the last
+    /// statement of `post_core`) and on client mirrors / network-free
+    /// servers (no hand-off). Diagnostics / test-teeth accessor.
+    pub fn scheduler_job_in_flight(&self) -> bool {
+        self.scheduler_job_in_flight
     }
 
     /// GH #156: the pipeline barrier — blocks (a channel `recv`, NOT a
@@ -2639,16 +2696,20 @@ impl SpatialSim {
             return;
         }
         self.scheduler_job_in_flight = false;
-        let worker = self
+        let recv_result = self
             .scheduler_worker
             .as_ref()
-            .expect("a job in flight implies a spawned worker");
-        let outputs = worker
+            .expect("a job in flight implies a spawned worker")
             .rx
             .lock()
             .expect("scheduler worker rx lock poisoned")
-            .recv()
-            .expect("scheduler worker thread terminated with a job in flight");
+            .recv();
+        let outputs = match recv_result {
+            Ok(outputs) => outputs,
+            // The worker died with a job in flight ⇒ it panicked:
+            // join + re-raise the real payload on the driver thread.
+            Err(_) => self.propagate_scheduler_worker_panic("result barrier"),
+        };
         // Normalize all-empty results to `None` (≡ by construction:
         // the enqueue side does `take().unwrap_or_default()`). Keeps
         // the serialized pipeline state from being a gratuitous
@@ -3418,6 +3479,14 @@ impl SpatialSim {
              rationale). Snapshots are only valid between ticks; call \
              `tick()` before snapshotting."
         );
+        assert!(
+            !self.scheduler_job_in_flight,
+            "SpatialSim::spatial_snapshot called with a scheduler job in flight — the \
+             GH #156 worker owns DroneNetwork state from the pre_core hand-off to the \
+             post_core barrier; locking the networks here would race the worker and \
+             hash the transient enqueue-tick clock. Snapshots are only valid between \
+             ticks."
+        );
 
         let drone_networks: Vec<_> = self
             .drone_networks
@@ -3472,6 +3541,14 @@ impl SpatialSim {
              Step 5c-i-b — see `Universe::snapshot`'s guard for the full \
              rationale). Snapshots are only valid between ticks; call `tick()` \
              before snapshotting."
+        );
+        assert!(
+            !self.scheduler_job_in_flight,
+            "SpatialSim::spatial_universe_context called with a scheduler job in \
+             flight — the GH #156 worker owns DroneNetwork state from the pre_core \
+             hand-off to the post_core barrier; locking the networks here would race \
+             the worker and project the transient enqueue-tick clock. Snapshots are \
+             only valid between ticks."
         );
 
         let drone_networks: Vec<(DroneNetworkId, DroneNetwork)> = self
@@ -4731,6 +4808,12 @@ impl crate::composition::Addon for SpatialSim {
         //
         // `is_client_mirror` gate: mirrors collect-and-drop (the drain
         // side effect must be preserved) and never spawn the worker.
+        // Network-free servers with nothing collected take the same
+        // skip: the scheduler pass would be a pure no-op (its empty
+        // outputs normalize to `None` at the barrier), so skipping the
+        // hand-off is byte-identical, and a drone-free server never
+        // spawns the worker thread or pays the per-tick channel
+        // round-trips.
         // The hand-off passes the split clocks (`enqueue_tick = N+1` =
         // the tick the outputs will be enqueued at; `decide_tick =
         // N` for `advance_flights` — see
@@ -4740,7 +4823,7 @@ impl crate::composition::Addon for SpatialSim {
         // during `core_pre` + the wave + post_core's demand-gen;
         // `post_core`'s tail joins.
         let collected = self.collect_pending_from_segments(core);
-        if self.is_client_mirror {
+        if self.is_client_mirror || (self.drone_networks.is_empty() && collected.is_empty()) {
             drop(collected);
         } else {
             let networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)> = self

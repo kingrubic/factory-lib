@@ -2102,13 +2102,20 @@ impl Segment {
     /// * `PortEnergyReserve` — `unreachable!`: applied in-place at
     ///   flight commit, never enqueued.
     ///
-    /// The per-arm `port/node.segment != self.id` misroute guard is a
-    /// defensive no-op (callers route effects onto the owning segment).
+    /// The per-arm `port/node.segment != self.id` misroute guard is
+    /// debug-asserted, then release-skipped (#127 fail-soft posture —
+    /// callers route effects onto the owning segment, so a misroute is
+    /// a routing bug surfaced loudly in debug builds).
     pub fn apply_due_port_effects(&mut self, current_tick: Ticks) {
         let effects = self.port_state.drain_effects_at(current_tick);
         for ee in &effects {
             match ee.effect {
                 CoreEffect::PortReserve { port: cp, qty } => {
+                    debug_assert_eq!(
+                        cp.segment, self.id,
+                        "misrouted PortReserve drained on segment {:?} (correlation {:?})",
+                        self.id, ee.correlation
+                    );
                     if cp.segment != self.id {
                         continue;
                     }
@@ -2120,6 +2127,11 @@ impl Segment {
                     item,
                     qty,
                 } => {
+                    debug_assert_eq!(
+                        cp.segment, self.id,
+                        "misrouted PortWithdraw drained on segment {:?} (correlation {:?})",
+                        self.id, ee.correlation
+                    );
                     if cp.segment != self.id {
                         continue;
                     }
@@ -2171,6 +2183,11 @@ impl Segment {
                     qty,
                     ..
                 } => {
+                    debug_assert_eq!(
+                        cp.segment, self.id,
+                        "misrouted PortDeposit drained on segment {:?} (correlation {:?})",
+                        self.id, ee.correlation
+                    );
                     if cp.segment != self.id {
                         continue;
                     }
@@ -2215,6 +2232,11 @@ impl Segment {
                     station_generation,
                     qty,
                 } => {
+                    debug_assert_eq!(
+                        node.segment, self.id,
+                        "misrouted PortEnergyWithdraw drained on segment {:?} (correlation {:?})",
+                        self.id, ee.correlation
+                    );
                     if node.segment != self.id {
                         continue;
                     }

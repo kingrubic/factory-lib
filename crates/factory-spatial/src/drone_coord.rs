@@ -23,6 +23,23 @@ pub struct CollectedPending {
     pub dispatch_failures: Vec<DispatchFailure>,
 }
 
+impl CollectedPending {
+    /// `true` iff this tick's collect drained nothing. Used by the
+    /// GH #156 hand-off to skip a no-op scheduler job on network-free
+    /// servers (byte-identical: an all-empty result normalizes to
+    /// `pending_outputs = None` at the barrier anyway).
+    pub fn is_empty(&self) -> bool {
+        // Destructure so adding a field forces this check to be
+        // revisited.
+        let Self {
+            capacity,
+            demand_requests,
+            dispatch_failures,
+        } = self;
+        capacity.is_empty() && demand_requests.is_empty() && dispatch_failures.is_empty()
+    }
+}
+
 /// Collected outputs from drone network processing.
 ///
 /// Used to defer pushing messages to segments until the sync barrier,
@@ -92,10 +109,19 @@ impl NetworkOutputs {
     /// intended canonical server-only state. The per-world desync
     /// checksums (`world_state_hash`) never cover any of this.
     pub fn is_empty(&self) -> bool {
-        self.pending_capacity.is_empty()
-            && self.pending_demand_requests.is_empty()
-            && self.pending_dispatch_failures.is_empty()
-            && self.demand_expirations.is_empty()
-            && self.flights.is_empty()
+        // Destructure so adding a field can't silently break the
+        // `None`-normalization invariant this backs.
+        let Self {
+            pending_capacity,
+            pending_demand_requests,
+            pending_dispatch_failures,
+            demand_expirations,
+            flights,
+        } = self;
+        pending_capacity.is_empty()
+            && pending_demand_requests.is_empty()
+            && pending_dispatch_failures.is_empty()
+            && demand_expirations.is_empty()
+            && flights.is_empty()
     }
 }
