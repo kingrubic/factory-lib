@@ -6,5 +6,6 @@ mod common;
 mod execution {
     mod batch_scheduling;
     mod compiled_mode;
+    mod parallel_visit;
     mod stress_test;
 }

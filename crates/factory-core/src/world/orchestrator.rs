@@ -577,30 +577,52 @@ impl Universe {
         self.pool.worker_count()
     }
 
-    /// Runs `f(worker_idx)` once on every simulation worker,
-    /// concurrently, and returns after all complete — the scoped
-    /// worker-broadcast seam for composition addons (GH #157).
-    /// Forwards to the pool's
-    /// [`SimulationPool::run_per_worker`](crate::execution::SimulationPool::run_per_worker);
-    /// [`Self::thread_count`] is the bin-construction input.
+    /// The segment→worker partition — the single source of truth shared
+    /// by the wave ([`Self::run_closed_tick_core_wave`]) and the
+    /// parallel-visit seam ([`Self::for_each_segment_parallel`]), so a
+    /// consumer riding the seam gets the wave's L1/L2 residency by
+    /// construction and the two mappings cannot drift apart.
+    #[inline]
+    fn worker_bin_for_segment(id: SegmentId, worker_count: usize) -> usize {
+        id.idx() % worker_count
+    }
+
+    /// Visits every segment exactly once, in parallel across the
+    /// simulation workers, and returns after all visits complete — the
+    /// scoped parallel-visit seam for composition addons (GH #157).
+    ///
+    /// The work is scoped **per segment**, not per worker: `f` receives
+    /// the segment it should care about, and core owns the
+    /// segment→worker partition (`worker_bin_for_segment` — the
+    /// SAME partition as the segment wave), so per-segment work runs on
+    /// the OS thread whose L1/L2 just ran that segment's wave slot
+    /// without the caller naming, or being able to diverge from, the
+    /// partition. Pool topology (`worker_count`) never enters the
+    /// caller's vocabulary.
     ///
     /// **Contract** (the documented home for addon-side callers):
     ///
-    /// * **Broadcast-barrier semantics** — every worker runs `f`
-    ///   exactly once; the call blocks until all invocations return.
-    ///   `f` may borrow non-`'static` data (scoped dispatch).
-    /// * **Dispatches must not overlap** — enforced by the pool, not
-    ///   by caller discipline: the default [`ThreadPool`]
-    ///   unconditionally panics on a concurrent or recursive dispatch
-    ///   (see the `SimulationPool` dispatch-exclusion contract).
-    ///   Production callers (addon hooks under `CompositionDriver::run`)
-    ///   execute in the driver's sequential sections, where overlap
-    ///   cannot arise.
-    /// * **Affinity** — partition work by `id.idx() % thread_count()`
-    ///   (the same partition as the segment wave,
-    ///   [`Self::run_closed_tick_core_wave`]) so per-segment work runs
-    ///   on the OS thread whose L1/L2 just ran that segment's wave
-    ///   slot.
+    /// * **Broadcast-barrier semantics** — every segment is visited
+    ///   exactly once; the call blocks until all visits return. `f`
+    ///   may borrow non-`'static` data (scoped dispatch, forwarded to
+    ///   [`SimulationPool::run_per_worker`](crate::execution::SimulationPool::run_per_worker)).
+    /// * **Cross-segment independence** — visits run concurrently with
+    ///   no cross-segment ordering guarantee; per-segment work must not
+    ///   depend on another segment's visit having happened (the wave's
+    ///   own rule). Within one worker's bin, segments are visited in
+    ///   `all_segments_with_ids()` order.
+    /// * **The seam itself takes no lock on the visited segment** —
+    ///   lock what you need (consumers that touch only their own
+    ///   sibling state, like the capacity scatter, never take the
+    ///   segment lock). Keep the uniform lock order: segment first,
+    ///   then any addon-sibling state.
+    /// * **Calls must not overlap** — enforced by the pool, not by
+    ///   caller discipline: the default [`ThreadPool`] unconditionally
+    ///   panics on a concurrent or recursive dispatch (see the
+    ///   `SimulationPool` dispatch-exclusion contract). Production
+    ///   callers (addon hooks under `CompositionDriver::run`) execute
+    ///   in the driver's sequential sections, where overlap cannot
+    ///   arise.
     ///
     /// This scoped method is deliberately the ONLY exposure of the
     /// pool to addons — a raw `&Arc<dyn SimulationPool>` accessor would
@@ -608,9 +630,29 @@ impl Universe {
     /// `'static`-transmute soundness argument in
     /// [`ThreadPool::run_per_worker`](crate::execution::ThreadPool).
     ///
+    /// Access posture: the visited `&Mutex<Segment>` grants full
+    /// `&mut Segment` after locking — the same surface
+    /// [`Self::all_segments_with_ids`] already exposes, so this seam
+    /// adds scheduling, not access. Consumer writes are expected to go
+    /// through the mutation API / effect seam
+    /// (`docs/claude/closed-core-boundary.md` §4); narrowing the
+    /// locked-segment surface itself is tracked in GH #159.
+    ///
     /// [`ThreadPool`]: crate::execution::ThreadPool
-    pub fn run_on_simulation_workers(&self, f: &(dyn Fn(usize) + Sync)) {
-        self.pool.run_per_worker(f);
+    pub fn for_each_segment_parallel(&self, f: &(dyn Fn(SegmentId, &Mutex<Segment>) + Sync)) {
+        let worker_count = self.pool.worker_count();
+        type SegmentBinEntry<'a> = (SegmentId, &'a Arc<Mutex<Segment>>);
+        let mut segment_bins: Vec<Vec<SegmentBinEntry<'_>>> =
+            (0..worker_count).map(|_| Vec::new()).collect();
+        for (id, arc) in self.all_segments_with_ids() {
+            segment_bins[Self::worker_bin_for_segment(id, worker_count)].push((id, arc));
+        }
+        let segment_bins = &segment_bins;
+        self.pool.run_per_worker(&|worker_idx| {
+            for &(id, arc) in &segment_bins[worker_idx] {
+                f(id, arc);
+            }
+        });
     }
 
     // =========================================================================
@@ -2432,7 +2474,10 @@ impl Universe {
     /// strictly after — the exact prior `run_closed_tick` interleave.
     ///
     /// Execution model:
-    /// - Segments are bin-partitioned by `segment_id % worker_count`.
+    /// - Segments are bin-partitioned by `worker_bin_for_segment`
+    ///   (`segment_id % worker_count`) — the partition shared with
+    ///   [`Self::for_each_segment_parallel`], so addon visits ride the
+    ///   wave's thread assignment by construction.
     ///   Each worker locks its bin's segments and runs them. Bins are
     ///   stable as long as the segment set and worker count are
     ///   unchanged, so each segment runs on the same OS thread every
@@ -2506,7 +2551,7 @@ impl Universe {
                 .segment_to_world
                 .get(&id)
                 .expect("segment_to_world out of sync with worlds");
-            segment_bins[id.idx() % worker_count].push((world, arc));
+            segment_bins[Self::worker_bin_for_segment(id, worker_count)].push((world, arc));
         }
 
         // Drone scheduling is no longer interleaved here — it ran

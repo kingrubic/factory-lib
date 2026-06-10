@@ -98,11 +98,11 @@ pub trait SimulationPool: Send + Sync {
     ///    rejects unconditionally.
     ///
     /// Production callers (`Universe::run_closed_tick_core_wave`, the
-    /// addon hooks via [`Universe::run_on_simulation_workers`]) run in
+    /// addon hooks via [`Universe::for_each_segment_parallel`]) run in
     /// the driver's sequential sections where overlap cannot arise;
     /// the enforcement guards embedder threads and recursion.
     ///
-    /// [`Universe::run_on_simulation_workers`]: crate::world::Universe::run_on_simulation_workers
+    /// [`Universe::for_each_segment_parallel`]: crate::world::Universe::for_each_segment_parallel
     fn run_per_worker<'a>(&self, f: &'a (dyn Fn(usize) + Sync + 'a));
 }
 
