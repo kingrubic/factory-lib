@@ -328,6 +328,36 @@ that *semantically* sound: each consumer (a) owns its agent state,
 (b) reads only the pure-core observable + its own join, (c) emits
 only the §2.1 effects.
 
+### The five composition surfaces (second-stateful-addon checklist)
+
+The `Addon` trait covers only the **tick** surface. A *stateful*
+addon composes with core on five surfaces; the other four are
+single-consumer today — hard-wired to `SpatialSim` or left as
+convention — with no generic slot:
+
+| Surface | Today |
+|---|---|
+| 1. Tick | **Generic** — `Addon::{pre_core, post_core}` under `CompositionDriver::run` |
+| 2. Commit | **Hard-wired** — `SpatialSim::commit_segment_batch_paired` bookends core's commit and owns the per-commit structural-log drain (single-owner) |
+| 3. Save / hash | **Hard-wired** — `SaveBlob { universe, spatial }` ([`spatial_snapshot.rs`](../../crates/factory-spatial/src/spatial_snapshot.rs)); `SpatialSim::state_hash` / `to_save_bytes` |
+| 4. Resync / wire | **Hard-wired** — the `Spatial*` sibling envelopes (`SpatialSnapshot` / `SpatialUniverseContext` / `SpatialWorldBundle`), per-world bundle pairing, `SpatialTick` checksums |
+| 5. Segment lifecycle | **Convention** — paired `SpatialSim::{add,insert,remove}_segment` hooks + the lazy reconcile ([`spatial-boundary.md`](spatial-boundary.md) §7.4) each addon must reimplement |
+
+A second stateful addon must co-design all five before it lands: it
+has no snapshot slot (3), no paired-commit sequencing (2), no resync
+envelope or per-world bundle pairing (4), and must hand-copy the
+lifecycle/reconcile pattern (5). Generalizing surfaces 2–5 is
+**deliberately deferred** until such a consumer is concrete — the
+same logic as the #117 deferral below: each generic slot is only
+load-bearing once a real second consumer states its requirements
+(e.g. the snapshot slot's shape depends on whether the addon's state
+is per-segment, universe-level, or both; the commit slot on whether
+it needs the structural log per-commit). Tracked on GH #150
+("Explicitly deferred"). The rest of this section covers the
+tick-surface concerns the generic slot already raises: queue
+ordering, drain ownership, correlation namespace, wake-trace
+ownership.
+
 ### Ordering is the orchestrator's responsibility
 
 Cross-consumer **queue ordering** is a property of the orchestrator,
