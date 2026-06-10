@@ -235,9 +235,10 @@ impl SegmentPortState {
             debug_assert!(
                 self.effect_drain_count == 1,
                 "SegmentPortState::drain_effects_at called {} times this orchestrator tick — \
-                 channel-ownership contract violated. At most one composition addon may drain \
-                 `effect_apply_queue` per tick (see CompositionDriver / Addon docs in \
-                 factory-spatial). Tick argument: {tick}.",
+                 channel-ownership contract violated. Core owns this drain (GH #157): the sole \
+                 tick-time caller is the wave-head `Segment::apply_due_port_effects`; addons are \
+                 pure producers on this channel (see the factory-composition crate docs). \
+                 Tick argument: {tick}.",
                 self.effect_drain_count
             );
         }

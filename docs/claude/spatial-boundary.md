@@ -358,13 +358,13 @@ no addon can drain the tick-level `structural_log` in-hook — compile-time
 enforced). No `SAVE`/`PROTOCOL`/`SPATIAL_PROTOCOL` bump. (The historical
 phase-7 narrative further below names the hook *current at that phase*;
 map `reconcile`/`plan`/`apply_due_effects` → `pre_core` and `observe`
-→ `post_core`.) **GH #157 then moved the SUBSTRATE half of that drain
-out of the addon entirely**: core applies `effect_apply_queue` at the
+→ `post_core`.) **The SUBSTRATE half of that drain is core-owned
+(GH #157)**: core applies `effect_apply_queue` at the
 wave head (`Segment::apply_due_port_effects`, the first statement of
-`prepare_and_run_segment`), the applied-withdraw log rides the new
+`prepare_and_run_segment`), the applied-withdraw log rides the
 `Segment.applied_port_withdraws` channel into the addon's `post_core`
 (`rebuild_pickup_broadcasts`), and only the cancel sweeps + the
-agent-domain scheduler-event drain remain in `pre_core` — the
+agent-domain scheduler-event drain live in `pre_core` — the
 inertness analysis above stays load-bearing for exactly those (see the
 factory-composition module doc, "The in-wave apply contract").
 
@@ -391,8 +391,9 @@ drones are an upper-layer `schedule_server_mutation` concern — neither
 is a sub-tick phase-injection addon), so it is **deliberately deferred**
 until a real second *spatial* sim is designed. `factory-core` gains
 **no** `Addon`/`CompositionDriver` knowledge, **no** new public API,
-**no** Cargo edge — the closed-core proof (`cargo tree -e normal -p
-factory-core ⊅ factory-spatial`, `tests/closed_core_boundary.rs`) is
+**no** Cargo edge — the closed-core proof (`cargo tree -p
+factory-core` ⊅ {`factory-spatial`, `factory-composition`} on any
+edge type, `tests/closed_core_boundary.rs`) is
 untouched. **Channel-ownership contract:** five tick-time channels —
 `drain_structural_log` (Universe-resident), `drain_effects_at` +
 `take_port_observables` + `take_applied_port_withdraws` (per-segment,

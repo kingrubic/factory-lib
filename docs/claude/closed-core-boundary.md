@@ -339,7 +339,7 @@ future-stamp.
 ## 5. Multi-consumer extensibility
 
 Step 6 (`composition::{Addon, CompositionDriver}` in
-`factory-composition/src/lib.rs`, its own crate since #153,
+`factory-composition/src/lib.rs`, its own crate — #153,
 re-exported as `factory_spatial::composition`) makes ≥2 effect-seam consumers
 *structurally* possible. The agent-agnostic seam vocabulary makes
 that *semantically* sound: each consumer (a) owns its agent state,

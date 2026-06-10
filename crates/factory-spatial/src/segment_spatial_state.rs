@@ -206,9 +206,12 @@ pub struct SegmentSpatialState {
     /// and return-tick reservoir increment + scheduler wake. The
     /// substrate queue (`SegmentPortState::effect_apply_queue`) now
     /// names only `{PortReserve, PortDeposit, PortWithdraw,
-    /// PortEnergyWithdraw}`. Drained at each tick after the substrate
-    /// effects in `SpatialSim::pre_core`'s pre-phase drain;
-    /// cancel-lane sweeps it
+    /// PortEnergyWithdraw}`. Drained each tick by `SpatialSim::pre_core`'s
+    /// pre-phase drain — BEFORE the substrate effects, which core
+    /// applies later at the wave head (GH #157,
+    /// `Segment::apply_due_port_effects`; the spatial-before-substrate
+    /// order is state-equivalent — disjoint saturating fields, see the
+    /// factory-composition module doc). Cancel-lane sweeps it
     /// in parallel to the substrate sweep via
     /// [`Self::sweep_scheduler_events`].
     ///
@@ -410,11 +413,13 @@ impl SegmentSpatialState {
     /// flight with no drone departed (cause C2 of the post-Phase-7
     /// review).
     ///
-    /// O(N) in queue size — called only from the player-paced
-    /// `apply_station_drone_count_change` ingress, so worst-case cost
-    /// is one scan per player mutation. Production servers see ~10s of
-    /// pending dispatches per segment in steady state; bound is
-    /// `scheduler_apply_queue.total_events()`.
+    /// O(N) in queue size. Two callers: the player-paced
+    /// `apply_station_drone_count_change` ingress, and the GH #156
+    /// enqueue-time availability gate — once per unique
+    /// `(owner station, mode)` per server tick, so this scan IS on the
+    /// per-tick path; revisit the linear walk if queue depth grows.
+    /// Production servers see ~10s of pending dispatches per segment
+    /// in steady state; bound is `scheduler_apply_queue.total_events()`.
     pub fn count_pending_dispatches(&self, station: StationId, mode: TransportMode) -> u16 {
         let mut count: u32 = 0;
         for events in self.scheduler_apply_queue.values() {
@@ -696,9 +701,10 @@ pub fn apply_scheduler_event(
             // `Segment::apply_due_port_effects`) AFTER this pre_core
             // cleanup — the two touch disjoint saturating fields
             // (`reserved_incoming` vs `item_count`), so the order is
-            // state-equivalent. This arm does the demander-side
-            // reservation cleanup that used to ride inline in the
-            // substrate `PortDeposit` arm.
+            // state-equivalent. This arm owns the demander-side
+            // reservation cleanup; the substrate `PortDeposit` arm
+            // deliberately leaves `pending_requests` untouched
+            // (#121 footgun-1).
             //
             // The `demander` payload duplicates the authoritative
             // `(station_id, slot_id)` stored on the `PendingRequest`

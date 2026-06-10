@@ -835,10 +835,10 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
     let (mut universe, mut spatial) = build_drone_universe();
 
     // Warm up: run the drone scenario until a flight has committed
-    // and the demander's `pending_requests` is non-empty. The baseline
-    // 1s2d sequence first inserts a pending around tick ~5-10 (demand
-    // gen → network match → flight emission); 16 ticks is well past
-    // that threshold and well before the first delivery (~tick 12+).
+    // and the demander's `pending_requests` is non-empty. 16 ticks is
+    // reliably inside that window for this fixture; the
+    // `first_pending_correlation` expect below loud-fails (rather than
+    // vacuously passing) if scheduler timing ever drifts past it.
     for _ in 0..16 {
         spatial.tick(&mut universe);
     }

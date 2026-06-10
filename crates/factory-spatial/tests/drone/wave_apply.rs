@@ -511,7 +511,9 @@ fn same_tick_converted_requeue_applies_this_tick() {
 }
 
 // =========================================================================
-// 6. Deposit-wake relocation: same-tick visibility to demand-gen
+// 5. Deposit-wake relocation: same-tick visibility to demand-gen
+// (the sibling pin — DeliveryCleanup-in-pre_core vs wave-head deposit
+// ordering — lives in belt_station_integration.rs Test 7b)
 // =========================================================================
 
 /// The deposit wake now rides core's `wake_station` -> `port_observables`

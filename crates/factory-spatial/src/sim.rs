@@ -609,11 +609,11 @@ impl SpatialSim {
     /// let drone_outputs = spatial.take_outputs(); // == SpatialSim::tick's return
     /// ```
     ///
-    /// (Slice order is illustrative here. A `my_addon` that enqueues a
-    /// *same-tick* core effect onto the shared per-segment queue must be
-    /// ordered BEFORE `spatial` — see the `composition` module doc,
-    /// "Same-tick producer ordering". Output recovery itself is
-    /// order-independent.)
+    /// (Slice order is illustrative — the substrate effect lane is
+    /// slice-order-independent: core drains it at the wave head, after
+    /// every addon's `pre_core` (GH #157; see the `composition` module
+    /// doc, "The in-wave apply contract"). Output recovery is
+    /// order-independent too.)
     ///
     /// [`Self::tick`] is exactly `run([self]); take_outputs()`. Call
     /// once per driver tick, immediately after `run`; returns
@@ -2828,7 +2828,12 @@ impl SpatialSim {
         // below. Reservoir values are pre-read with one spatial lock
         // per unique owner segment; stable during the pre-pass (no
         // mutator runs between — `enqueue_outputs` is sequential in
-        // `pre_core`).
+        // `pre_core`). The read deliberately precedes Section 3's
+        // scheduler-event drain, so a Return due THIS tick is not yet
+        // credited to `available` — the gate is conservative (a flight
+        // satisfiable only after this tick's Return is rejected; the
+        // demander re-requests). Moving the read after the drain would
+        // silently change accepted sets across peers' replays.
         let mut reservoir: BTreeMap<(SegmentId, StationId, TransportMode), (u16, u16)> =
             BTreeMap::new();
         {
@@ -4525,10 +4530,9 @@ impl SpatialSim {
     /// Returns the [`NetworkOutputs`] produced by the drone scheduler.
     /// Server-mode drivers use this to drive per-client wire fan-out
     /// (see `docs/claude/drone-subsystem.md` §5). Client-mirror drivers
-    /// (`is_client_mirror == true`) skip the scheduler and return
-    /// [`NetworkOutputs::default()`] — the segment-targeted output Vecs
-    /// are empty, the `pending_*` input fields still echo back the
-    /// drained segment messages.
+    /// (`is_client_mirror == true`) skip the scheduler entirely — the
+    /// collected segment messages are drained and dropped (no worker,
+    /// no echo) — and return [`NetworkOutputs::default()`].
     pub fn tick(&mut self, core: &mut Universe) -> NetworkOutputs {
         // The `&mut [self as &mut dyn Addon]` reborrow ends when `run`
         // returns, so the post-`run` `take_outputs()` is a fresh
@@ -4643,9 +4647,9 @@ impl crate::composition::Addon for SpatialSim {
         );
 
         // ===== Section 2 — enqueue + hand-off: the pipelined scheduler
-        // step (GH #156). The scheduler no longer runs inline here — it
-        // runs one tick deep on the persistent SpatialSim-owned worker,
-        // overlapping the core wave. This tick ENQUEUES the outputs the
+        // step (GH #156). The scheduler runs one tick deep on the
+        // persistent SpatialSim-owned worker, overlapping the core
+        // wave. This tick ENQUEUES the outputs the
         // worker decided during tick N-1, then hands off a fresh frozen
         // snapshot. Every enqueue/drain/reserve phase position is
         // unchanged from the sequential shape; only the scheduler's

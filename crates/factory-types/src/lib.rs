@@ -305,6 +305,12 @@ pub const TICK_NEVER: Ticks = Ticks::MAX;
 /// enforce the bound). Compose deadlines with `wrapping_add`, never
 /// raw `+`, and compare with this — direct `>` misorders across
 /// rollover.
+///
+/// Scope: these helpers serve *deadline* composition and comparison.
+/// The tick-keyed apply queues drain by exact-key `remove`
+/// (wrap-agnostic) and their stale-key debug-asserts use this serial
+/// ordering; queue *iteration* order remains the natural `BTreeMap`
+/// order.
 #[inline]
 pub fn tick_is_after(a: Ticks, b: Ticks) -> bool {
     let d = a.wrapping_sub(b);

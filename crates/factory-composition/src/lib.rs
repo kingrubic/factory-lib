@@ -94,7 +94,8 @@
 //! `factory-core` gains **no** knowledge of [`Addon`] /
 //! [`CompositionDriver`] (the orchestrator consumes core's `pub` seams
 //! cross-crate, never the reverse); the closed-core
-//! boundary (`cargo tree -e normal -p factory-core ⊅ factory-spatial`,
+//! boundary (`cargo tree -p factory-core` names neither
+//! `factory-spatial` nor `factory-composition` on any edge type;
 //! `tests/closed_core_boundary.rs`) is untouched. Core's seam surface
 //! is addon-agnostic: the GH #157 wave-head apply
 //! (`Segment::apply_due_port_effects`) and the observation-channel
@@ -105,9 +106,8 @@
 //!
 //! With the substrate drain at the wave head (GH #157), *any* addon's
 //! `pre_core` enqueue — same-tick included — lands before the drain
-//! regardless of slice order; the historical "same-tick producers must
-//! precede the draining addon" constraint no longer exists for
-//! `effect_apply_queue`. What remains:
+//! regardless of slice order; there is NO producer-ordering constraint
+//! on `effect_apply_queue`. What remains:
 //!
 //! * A **`post_core`** producer must future-stamp (`dispatch_tick >=
 //!   current_tick + 1`) — the wave drain for this tick already ran.
@@ -338,8 +338,8 @@ impl CompositionDriver {
         // Prepare per-tick sync bitmaps on all segments. Must precede
         // the power phase (which sets satisfaction_changed bits); a
         // resize that preserves set bits — NOT a clear — so addon
-        // dirty-marks landed in `pre_core` survive (module doc, "Drain
-        // placement"). CORE SEAM.
+        // dirty-marks landed in `pre_core` survive (module doc, "The
+        // in-wave apply contract"). CORE SEAM.
         core.prepare_sync_bitmaps_all();
 
         // Before-core hook: reconcile addon state, run the addon's
@@ -355,8 +355,7 @@ impl CompositionDriver {
 
         // Closed deterministic core front half (power + fill active
         // buffers), drone-free. Inert w.r.t. addon-drain-touched state
-        // (module doc, "Drain placement & the `core_pre` inertness
-        // contract"). CORE SEAM.
+        // (module doc, "The in-wave apply contract"). CORE SEAM.
         core.run_closed_tick_core_pre();
 
         // Closed deterministic core back half (research-blocked
