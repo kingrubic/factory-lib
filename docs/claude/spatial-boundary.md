@@ -176,7 +176,7 @@ pre_core(N):  outputs := pending_outputs.take()        ← DECIDED during tick N
               retire rejected flights' network rows (driver-owned window)
               stash last_outputs (the wire fan-out = the ACCEPTED set)
               collect(N) → HAND OFF {collected, Arc'd networks,
-                stamp_clock = N+1, lifecycle_clock = N, delay, registry}
+                enqueue_tick = N+1, decide_tick = N, delay, registry}
               cancel drain + effect drain               ← unchanged
 [core_pre, wave]            ∥ worker computes scheduler(collected@N)
 post_core(N): demand-gen / capacity / sync_capacity_and_swap → BARRIER:
@@ -197,11 +197,13 @@ Load-bearing facts:
   symmetry with the client wire-ingest); only the scheduler's *input*
   is one tick stale.
 - **Split clocks** (`run_drone_networks_with_pending`): `set_tick`
-  gets the **stamp clock** = spawn + 1 (the enqueue tick — all output
-  stamps stay ≥ enqueue + 1); `advance_flights` gets the **lifecycle
-  clock** = spawn, and stays LAST in the pass (boundary-tick
-  disposition classification vs the mutation-ingress window is
-  unchanged).
+  gets the **`enqueue_tick`** = spawn + 1 (the tick the outputs land
+  at — all output stamps stay ≥ enqueue + 1); `advance_flights` gets
+  the **`decide_tick`** = spawn ("now" on the worker), and stays LAST
+  in the pass (boundary-tick disposition classification vs the
+  mutation-ingress window is unchanged). Rule: `set_tick`-derived
+  consumers ⇒ `enqueue_tick`; the `advance_flights` param ⇒
+  `decide_tick`.
 - **The bundle pre-pass** in `enqueue_outputs` (now
   `&mut NetworkOutputs`, returns the rejected set) re-validates the
   tick-stale batch before any reservation: (a) suppression — drop

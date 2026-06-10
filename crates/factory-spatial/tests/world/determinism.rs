@@ -209,11 +209,11 @@ fn world_state_hash_detects_drone_mutation() {
 /// instantly (`request.tick > 0`). Both bug directions are observable as
 /// a stuck `DroneNetwork::current_tick`.
 ///
-/// The network's tick is set to the scheduler STAMP clock — under the
-/// GH #156 pipeline that is `spawn_tick + 1`, the tick the worker's
-/// outputs will be enqueued at (see
+/// The network's tick is set to the pipeline's ENQUEUE tick — under
+/// the GH #156 pipeline that is `spawn_tick + 1`, the tick the
+/// worker's outputs will be enqueued at (see
 /// `run_drone_networks_with_pending`'s split-clock doc). A job handed
-/// off during tick N runs with stamp clock N+1, and the trailing
+/// off during tick N runs with `enqueue_tick` N+1, and the trailing
 /// `advance_tick` then brings `Universe::current_tick` to N+1 — so
 /// between ticks the two clocks coincide. The assertion pins both
 /// pieces — any drift to "always 0" is immediately visible as a large
@@ -239,7 +239,7 @@ fn drone_network_current_tick_advances_with_universe() {
     assert_eq!(
         network_tick, universe_tick,
         "DroneNetwork::current_tick must track Universe::current_tick \
-         (set to the pipeline stamp clock = spawn + 1, which the trailing \
+         (set to the pipeline enqueue_tick = spawn + 1, which the trailing \
          advance_tick catches up to between ticks) so age-based logic \
          (expire_old_demands, supplier_cache TTL) sees real time"
     );

@@ -200,7 +200,7 @@ fn run_until_first_flight(
 /// on the WORKER during tick 12 → enqueued at tick 13 (pre-pipeline:
 /// decided and enqueued at tick 12). The stamp invariant holds at the
 /// enqueue tick: `dispatch_tick == enqueue_tick + drone_apply_delay`
-/// (the worker's stamp clock is `spawn + 1` = the enqueue tick).
+/// (the worker is told its `enqueue_tick` = spawn + 1 at hand-off).
 #[test]
 fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
     let (mut universe, mut spatial, _sup, _dem) = build_pipeline_pair(false, 4, 0);
@@ -217,7 +217,7 @@ fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
         flight.dispatch_tick,
         enqueue_tick.wrapping_add(delay),
         "stamp invariant: dispatch_tick = enqueue_tick + drone_apply_delay \
-         (the worker stamp clock is spawn + 1 = the enqueue tick)"
+         (the worker is told its enqueue_tick = spawn + 1 at hand-off)"
     );
 }
 

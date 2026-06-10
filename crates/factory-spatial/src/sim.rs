@@ -417,8 +417,8 @@ pub enum FlightStatus {
 struct SchedulerJob {
     collected: CollectedPending,
     networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)>,
-    stamp_clock: Ticks,
-    lifecycle_clock: Ticks,
+    enqueue_tick: Ticks,
+    decide_tick: Ticks,
     delay: Ticks,
     registry: TransportCostConfigRegistry,
 }
@@ -702,7 +702,7 @@ impl SpatialSim {
     /// escaped through this iterator must not be **accessed at all —
     /// reads included — for the full `tick()` duration**: holding the
     /// lock risks deadlock against the worker, and even a post-barrier
-    /// read observes the transient stamp clock
+    /// read observes the transient enqueue-tick clock
     /// ([`DroneNetwork::current_tick`] = N+1 while core is still at N).
     /// Production embedders never touch networks mid-tick (the driver
     /// holds `&mut SpatialSim` for the whole `tick()`); addon hooks
@@ -2443,7 +2443,7 @@ impl SpatialSim {
     /// under the one-tick-deep pipeline the clock has two distinct
     /// consumers with different correct values:
     ///
-    /// * `stamp_clock` = **spawn_tick + 1** (the tick the outputs will
+    /// * `enqueue_tick` = **spawn_tick + 1** (the tick the outputs will
     ///   be enqueued at, known at hand-off) — feeds `set_tick` and
     ///   everything that inherits the network's `current_tick`: the
     ///   dispatch-tick stamping in `schedule_trips`/`fulfill_demand`,
@@ -2453,7 +2453,7 @@ impl SpatialSim {
     ///   `≥ enqueue_tick + delay ≥ enqueue_tick + 1` — the documented
     ///   "future-stamped ≥ N+1" invariant (and the #152 stale-key
     ///   asserts) hold verbatim at the enqueue tick.
-    /// * `lifecycle_clock` = **spawn_tick** — feeds `advance_flights`
+    /// * `decide_tick` = **spawn_tick** — feeds `advance_flights`
     ///   ONLY, which KEEPS its today-position (last in the per-network
     ///   pass). `advance_flights(N)` therefore runs during tick N,
     ///   before the N→N+1 mutation-ingress window — exactly today's
@@ -2462,13 +2462,13 @@ impl SpatialSim {
     ///   Outbound/Returning status it sees today.
     ///
     /// Rule for any future `current_tick` consumer inside
-    /// `DroneNetwork`: `set_tick`-derived ⇒ stamp clock;
-    /// `advance_flights` param ⇒ lifecycle clock.
+    /// `DroneNetwork`: `set_tick`-derived ⇒ `enqueue_tick`;
+    /// `advance_flights` param ⇒ `decide_tick`.
     pub(crate) fn run_drone_networks_with_pending(
         drone_networks: &[(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)],
         collected: CollectedPending,
-        stamp_clock: Ticks,
-        lifecycle_clock: Ticks,
+        enqueue_tick: Ticks,
+        decide_tick: Ticks,
         drone_apply_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
@@ -2515,7 +2515,7 @@ impl SpatialSim {
             // `invalidate_stale_cache`) and all output stamping compare
             // against the tick the outputs will actually be enqueued at
             // (see the split-clock doc above).
-            network.set_tick(stamp_clock);
+            network.set_tick(enqueue_tick);
 
             // Handle dispatch failures from previous tick - re-schedule failed demands
             network.handle_dispatch_failures(&network_failures);
@@ -2553,7 +2553,7 @@ impl SpatialSim {
             // sequential run, preserving boundary-tick disposition
             // classification against the mutation-ingress window (see
             // the split-clock doc above).
-            network.advance_flights(lifecycle_clock);
+            network.advance_flights(decide_tick);
         }
 
         outputs
@@ -2583,8 +2583,8 @@ impl SpatialSim {
                         let SchedulerJob {
                             collected,
                             networks,
-                            stamp_clock,
-                            lifecycle_clock,
+                            enqueue_tick,
+                            decide_tick,
                             delay,
                             registry,
                         } = job;
@@ -2593,8 +2593,8 @@ impl SpatialSim {
                         let outputs = SpatialSim::run_drone_networks_with_pending(
                             &network_refs,
                             collected,
-                            stamp_clock,
-                            lifecycle_clock,
+                            enqueue_tick,
+                            decide_tick,
                             delay,
                             &registry,
                         );
@@ -4650,9 +4650,9 @@ impl crate::composition::Addon for SpatialSim {
         // routes flight events + cancels onto the server's segments
         // BEFORE this tick's cancel-drain / effect-drain in Section 3.
         // Ordering invariant: everything enqueued here is
-        // future-stamped `≥ N+1` (worker stamps are computed from
-        // `stamp_clock = N`'s-spawn + 1 = this enqueue tick, then +
-        // `drone_apply_delay` floored ≥ 1), so this tick's
+        // future-stamped `≥ N+1` (the worker was told THIS tick as its
+        // `enqueue_tick` — its spawn tick + 1 — and stamps everything
+        // `enqueue_tick + drone_apply_delay`, delay floored ≥ 1), so this tick's
         // `drain_effects_at(N)` / cancel `remove(&N)` never see it;
         // `cancel()` reads no `active_flights`. The
         // capacity-bookkeeping + `swap_buffers` half runs
@@ -4701,8 +4701,8 @@ impl crate::composition::Addon for SpatialSim {
         //
         // `is_client_mirror` gate: mirrors collect-and-drop (the drain
         // side effect must be preserved) and never spawn the worker.
-        // The hand-off passes the split clocks (`stamp_clock = N+1` =
-        // the tick the outputs will be enqueued at; `lifecycle_clock =
+        // The hand-off passes the split clocks (`enqueue_tick = N+1` =
+        // the tick the outputs will be enqueued at; `decide_tick =
         // N` for `advance_flights` — see
         // `run_drone_networks_with_pending`), `Arc` clones of the
         // network list (the worker owns `DroneNetwork` state from
@@ -4721,8 +4721,8 @@ impl crate::composition::Addon for SpatialSim {
             let job = SchedulerJob {
                 collected,
                 networks,
-                stamp_clock: current_tick.wrapping_add(1),
-                lifecycle_clock: current_tick,
+                enqueue_tick: current_tick.wrapping_add(1),
+                decide_tick: current_tick,
                 delay: self.drone_apply_delay,
                 registry: self.transport_cost_registry.clone(),
             };
