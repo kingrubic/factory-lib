@@ -34,6 +34,7 @@
 //! [`SpatialSim::apply_spatial_universe_context`]: crate::sim::SpatialSim::apply_spatial_universe_context
 //! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
+use crate::drone_coord::NetworkOutputs;
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::SegmentSpatialState;
 use crate::sim::ActiveFlight;
@@ -91,6 +92,19 @@ pub struct SpatialSnapshot {
     /// (`Universe::segment_ids()`), and consumed by
     /// `Universe::apply_spatial_snapshot` into `Universe.segment_spatial`.
     pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
+
+    /// GH #156 (scheduler pipeline) — the decided-but-not-yet-enqueued
+    /// scheduler outputs (`SpatialSim::pending_outputs`): the result of
+    /// the scheduler worker's run during the last completed tick,
+    /// awaiting the next tick's `pre_core` enqueue. `Some` in steady
+    /// state on a server; always `None` on a client mirror (mirrors
+    /// never schedule). Persisted so a server restored from save
+    /// resumes the one-tick-deep pipeline exactly where it stopped —
+    /// the worker is always joined before `tick()` returns, so a save
+    /// never has an in-flight job to serialize. Server-only scheduling
+    /// state: it does NOT ride `SpatialUniverseContext` /
+    /// `SpatialWorldBundle` resync.
+    pub pending_scheduler_outputs: Option<NetworkOutputs>,
 }
 
 /// Resync-wire spatial sibling of

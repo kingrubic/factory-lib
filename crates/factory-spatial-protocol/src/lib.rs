@@ -363,7 +363,20 @@ impl SpatialTick {
 ///   .segment_spatial_touching_world`. `factory_core::world::SAVE_VERSION
 ///   16 → 17` bumps in parallel; `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 14;
+/// - `15`: #156 (scheduler pipeline) — `CancelOp` gains
+///   `target_never_enqueued: bool` (set when the cancel targets a
+///   flight in the server's decided-but-not-yet-enqueued
+///   `pending_outputs`, and on enqueue-time rejection cancels; gates
+///   the bundle pre-pass suppression and the `Converted`
+///   missing-Return assert). `CancelOp` rides the wire via
+///   `DroneSegmentOutputs.demand_expirations` (`SpatialTick`) and the
+///   resync carriers (`SpatialUniverseContext` / `SpatialWorldBundle`
+///   `pending_demand_expired_applies*`). The wire now ships only the
+///   ACCEPTED flight set (`outputs.flights` is filtered by the enqueue
+///   pre-pass before fan-out) — content change, no envelope change.
+///   `factory_core::world::SAVE_VERSION 17 → 18` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 15;
 
 #[cfg(test)]
 mod tests {

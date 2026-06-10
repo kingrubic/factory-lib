@@ -101,6 +101,7 @@ fn owner_cancel(flight: &FlightInfo, demander_seg: SegmentId, apply_at_tick: u32
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     }
 }
 
@@ -233,14 +234,14 @@ fn enqueue_outputs_reserves_in_batched_path() {
     let flights: Vec<FlightInfo> = (0..3)
         .map(|i| push_flight(supplier_seg, demander_seg, dispatch_tick, 10, i as u16 + 1))
         .collect();
-    let outputs = NetworkOutputs {
+    let mut outputs = NetworkOutputs {
         pending_capacity: Vec::new(),
         pending_demand_requests: Vec::new(),
         pending_dispatch_failures: Vec::new(),
         demand_expirations: Vec::new(),
         flights,
     };
-    spatial.enqueue_outputs(&universe, &outputs);
+    spatial.enqueue_outputs(&universe, &mut outputs);
     assert_eq!(supplier_item_pair(&universe, supplier_seg, 0), (100, 30));
 
     while universe.current_tick() < dispatch_tick + 1 {

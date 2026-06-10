@@ -172,6 +172,7 @@ fn cancel_before_dispatch_releases_reservation() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
 
     // Tick until cancel fires (BEFORE dispatch_tick). Cancel sweeps
@@ -236,6 +237,7 @@ fn cancel_after_apply_no_op_on_reservation() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
 
     while universe.current_tick() < cancel_apply_tick + 1 {
@@ -360,7 +362,7 @@ fn enqueue_outputs_reserves_in_batched_path() {
         .map(|i| synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 300, i as u16 + 1))
         .collect();
 
-    let outputs = NetworkOutputs {
+    let mut outputs = NetworkOutputs {
         pending_capacity: Vec::new(),
         pending_demand_requests: Vec::new(),
         pending_dispatch_failures: Vec::new(),
@@ -368,7 +370,7 @@ fn enqueue_outputs_reserves_in_batched_path() {
         flights: flights.clone(),
     };
 
-    spatial.enqueue_outputs(&universe, &outputs);
+    spatial.enqueue_outputs(&universe, &mut outputs);
 
     // 3 flights × 300 = 900 reserved total.
     assert_eq!(
@@ -426,6 +428,7 @@ fn converted_disposition_retains_energy_reservation() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
 
     // Tick to cancel-apply. Withdraw+Deposit get swept; EnergyWithdraw

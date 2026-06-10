@@ -342,6 +342,28 @@ pub struct CancelOp {
     /// just-upserted `active_flights` entry. Value-identical to what
     /// the deleted `active_flights[(net,fid)].flight` lookup yielded.
     pub flight: Option<CancelFlightRef>,
+    /// GH #156 (scheduler pipeline): `true` iff this cancel targets a
+    /// flight that was **never enqueued** on either peer — the target
+    /// sat in the server's decided-but-not-yet-enqueued
+    /// `pending_outputs` when the cancel was composed (a between-tick
+    /// removal cleanup), or the cancel IS the enqueue-time rejection
+    /// for a flight the bundle pre-pass dropped (suppression /
+    /// validity / availability / reservation failure). Drives two
+    /// consumers:
+    /// 1. the enqueue pre-pass **suppression** — a same-batch flight
+    ///    whose correlation matches a flagged cancel is dropped before
+    ///    any reservation;
+    /// 2. the `Converted` missing-Return `debug_assert` in
+    ///    `SpatialSim::cancel` is gated on `!target_never_enqueued`
+    ///    (nothing was enqueued, so an empty sweep is the expected
+    ///    case, not a missing-Return bug).
+    ///
+    /// Composition sites default to `false`; the flag is stamped at
+    /// the single SpatialSim buffering funnel
+    /// (`cleanup_drone_network_for_removed_station`) via a
+    /// `pending_outputs` membership check, and set directly on
+    /// enqueue-time rejection cancels.
+    pub target_never_enqueued: bool,
 }
 
 /// The exact — and only — flight identity `SpatialSim::cancel`

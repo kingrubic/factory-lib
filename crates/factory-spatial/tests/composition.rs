@@ -350,6 +350,40 @@ fn composition_negative_control_probe_only_advances_core() {
     }
 }
 
+/// GH #156 — the scheduler worker is joined inside `post_core` (the
+/// pipeline barrier), so when `CompositionDriver::run` returns the
+/// addon is quiescent: the between-tick capture surfaces
+/// (`state_hash` / `spatial_snapshot` / save) see the COMPLETE
+/// pipeline state, including the decided-but-not-yet-enqueued
+/// `pending_scheduler_outputs`, and no worker mutates `DroneNetwork`
+/// state after the hook returns. Pinned by hashing immediately after
+/// `run`, sleeping, and hashing again — an unjoined worker mutating
+/// network state between the two reads would diverge them — plus a
+/// between-tick save round-trip every tick (the snapshot would assert
+/// or lose pipeline state if the worker were still in flight).
+#[test]
+fn composition_worker_joined_and_state_quiescent_after_run() {
+    let (mut universe, mut spatial) = build_drone_universe();
+    for _ in 0..30 {
+        CompositionDriver::run(&mut universe, &mut [&mut spatial as &mut dyn Addon]);
+        let _ = spatial.take_outputs();
+        let h1 = spatial.state_hash(&universe);
+        std::thread::sleep(std::time::Duration::from_millis(1));
+        let h2 = spatial.state_hash(&universe);
+        assert_eq!(
+            h1, h2,
+            "spatial state mutated after run() returned — worker not joined?"
+        );
+        let bytes = spatial.to_save_bytes(&universe).expect("between-tick save");
+        let (r_universe, r_spatial) = SpatialSim::from_save_bytes(&bytes).expect("load");
+        assert_eq!(
+            r_spatial.state_hash(&r_universe),
+            h1,
+            "between-tick save round-trip must capture the full pipeline state"
+        );
+    }
+}
+
 /// Test-only [`Addon`] that pushes one `EnqueuedEffect` to a known
 /// `(segment, tick)` during `pre_core`, tagged by `marker`. Closes the
 /// `closed-core-boundary.md` §5 chain from "hooks fire in addon slice

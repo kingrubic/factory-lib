@@ -278,6 +278,7 @@ fn t1_energy_cancel_release_skipped_on_aba() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
 
     while universe.current_tick() < cancel_apply_tick + 1 {
@@ -774,7 +775,7 @@ fn m1_reject_oob_owner_both_paths() {
     assert_ingress_rejects("m1/enqueue_outputs (OOB owner)", || {
         spatial.enqueue_outputs(
             &universe,
-            &NetworkOutputs {
+            &mut NetworkOutputs {
                 flights: vec![flight],
                 ..Default::default()
             },
@@ -819,7 +820,7 @@ fn m2_reject_oob_supplier_pull_no_orphan() {
     assert_ingress_rejects("m2/enqueue_outputs (OOB supplier, owner live)", || {
         spatial.enqueue_outputs(
             &universe,
-            &NetworkOutputs {
+            &mut NetworkOutputs {
                 flights: vec![flight],
                 ..Default::default()
             },
@@ -862,7 +863,7 @@ fn m3_reject_tombstoned_demander_push_no_orphan() {
     assert_ingress_rejects("m3/enqueue_outputs (tombstoned demander)", || {
         spatial.enqueue_outputs(
             &universe,
-            &NetworkOutputs {
+            &mut NetworkOutputs {
                 flights: vec![flight],
                 ..Default::default()
             },
@@ -899,7 +900,7 @@ fn m4_reject_oob_demander_push_no_orphan() {
     assert_ingress_rejects("m4/enqueue_outputs (OOB demander)", || {
         spatial.enqueue_outputs(
             &universe,
-            &NetworkOutputs {
+            &mut NetworkOutputs {
                 flights: vec![flight],
                 ..Default::default()
             },
@@ -1012,7 +1013,7 @@ fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
     // POST-mutation ingest on both peers.
     ss.enqueue_outputs(
         &su,
-        &NetworkOutputs {
+        &mut NetworkOutputs {
             flights: vec![s_flight],
             ..Default::default()
         },
@@ -1255,6 +1256,7 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
     while universe.current_tick() < cancel_apply_tick + 1 {
         spatial.tick(&mut universe);

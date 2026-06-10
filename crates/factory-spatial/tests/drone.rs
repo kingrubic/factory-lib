@@ -10,6 +10,7 @@ mod drone {
     mod flight_info_apply;
     mod inter_segment;
     mod outgoing_reservation;
+    mod pipeline;
     mod seed_uniqueness;
     mod sleep_scheduling;
     mod snapshot;

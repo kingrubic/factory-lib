@@ -106,6 +106,14 @@ pub type FlightInfoBatch = Vec<FlightInfo>;
 ///
 /// Transport costs are determined by a [`TransportCostConfig`] referenced by
 /// `transport_cost_config_id` from the Universe's `TransportCostConfigRegistry`.
+///
+/// **Ownership contract (GH #156, the scheduler pipeline).** During a
+/// driver tick the persistent scheduler worker owns this state from the
+/// `pre_core` hand-off to the `post_core` barrier; an
+/// `Arc<Mutex<DroneNetwork>>` escaped via
+/// `SpatialSim::drone_networks_iter` must not be accessed (reads
+/// included) for the full `tick()` duration — see that method's doc.
+/// All mutators below are driver-/worker-side only.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DroneNetwork {
     /// Network identifier.
@@ -314,6 +322,11 @@ impl DroneNetwork {
                 // is live (factory-spatial Step 5b). Every cleanup
                 // entry IS a flight ⇒ always `Some`.
                 flight: Some(entry.flight),
+                // GH #156: this composer cannot see the driver's
+                // `pending_outputs`; the flag is stamped at the single
+                // SpatialSim buffering funnel
+                // (`cleanup_drone_network_for_removed_station`).
+                target_never_enqueued: false,
             });
         }
 
@@ -401,6 +414,13 @@ impl DroneNetwork {
                     // AgedOut never had a flight; cancel() step 2
                     // returns before the sweep needs it.
                     flight: None,
+                    // GH #156: an age-based expiry sweeps
+                    // `pending_demands` only — its request was never
+                    // scheduled, so it can never target a
+                    // decided-but-unenqueued flight in
+                    // `pending_outputs` (those requests sit in
+                    // `pending_dispatches`).
+                    target_never_enqueued: false,
                 });
                 false
             } else {
@@ -777,6 +797,53 @@ impl DroneNetwork {
             if let Some(mut demand) = self.pending_dispatches.remove(&failure.request_id) {
                 demand.tick = self.current_tick;
                 self.pending_demands.insert(demand.request_id, demand);
+            }
+        }
+    }
+
+    /// GH #156 (scheduler pipeline): retires the network-side state of
+    /// a flight the enqueue bundle pre-pass REJECTED (suppression /
+    /// validity / availability / reservation failure): removes its
+    /// `pending_dispatches` entry and frees its flight row. Called by
+    /// the driver in `pre_core`, after `enqueue_outputs` computes the
+    /// final rejected set and **before** the networks are handed off to
+    /// the scheduler worker — so a later station removal can never walk
+    /// the phantom row and emit a second cancel for the same
+    /// correlation (the "one cancel per correlation" invariant). The
+    /// demander side is NOT returned to `pending_demands`: the
+    /// rejection cancel wakes the demander, which re-issues demand
+    /// through normal demand-gen.
+    ///
+    /// Validates `(flight_id, request_id)` before freeing —
+    /// `FlightId` slots are reusable:
+    /// * row inactive/missing ⇒ idempotent no-op on the row (a
+    ///   suppressed flight's row was already cleaned by the removal
+    ///   cleanup that flagged its cancel); the `pending_dispatches`
+    ///   entry is still removed (idempotent — `remove` of an absent
+    ///   key is a no-op).
+    /// * row active but `request_id` mismatched ⇒ the slot was freed
+    ///   and reused since decide — `debug_assert!` (no production
+    ///   sequence frees + reuses a slot inside the decide→enqueue
+    ///   window: `start_flight` only runs on the scheduler worker) and
+    ///   leave the row AND the `pending_dispatches` entry untouched.
+    pub fn retire_rejected_flight(&mut self, flight_id: FlightId, request_id: RequestId) {
+        match self.flight_arrays.request_id(flight_id) {
+            Some(rid) if rid == request_id => {
+                self.flight_arrays.complete_flight(flight_id);
+                self.pending_dispatches.remove(&request_id);
+            }
+            Some(other) => {
+                debug_assert!(
+                    false,
+                    "retire_rejected_flight: flight slot {flight_id:?} is active with \
+                     request {other:?}, not the rejected {request_id:?} — a slot was \
+                     freed and reused inside the decide→enqueue window",
+                );
+            }
+            None => {
+                // Row already cleaned (e.g. a suppressed flight whose
+                // removal cleanup freed it) — idempotent.
+                self.pending_dispatches.remove(&request_id);
             }
         }
     }

@@ -438,8 +438,8 @@ each event to its effect (direction-aware slot selection):
 
 ### Apply-at-tick discipline
 
-`Universe::drone_apply_delay` is a separate knob (default 1, floor
-1 via `Universe::set_drone_apply_delay`). The scheduler stamps
+`Universe::drone_apply_delay` is a separate knob (default 1,
+clamped `1..=MAX_DRONE_APPLY_DELAY` = 100 at every ingress — GH #156). The scheduler stamps
 `dispatch_tick = T_decide + drone_apply_delay` on every `FlightInfo`,
 and `expire_old_demands` / `cleanup_for_removed_station` stamp
 `apply_at_tick = current_tick + drone_apply_delay` on every

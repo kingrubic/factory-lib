@@ -85,6 +85,7 @@ fn cancel_for(
             src_station: flight.src.local,
             transport_mode: flight.transport_mode,
         }),
+        target_never_enqueued: false,
     }
 }
 

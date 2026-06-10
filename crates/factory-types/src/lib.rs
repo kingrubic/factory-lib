@@ -1572,6 +1572,10 @@ pub struct ResearchContribution {
     Copy,
     PartialEq,
     Eq,
+    // `Ord` so `(SegmentId, StationId, TransportMode)` can key the
+    // deterministic BTreeMaps in the GH #156 enqueue availability gate.
+    PartialOrd,
+    Ord,
     Hash,
     Default,
     Serialize,

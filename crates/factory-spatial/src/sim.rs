@@ -15,7 +15,8 @@
 //! paths. No logic, ordering, or arithmetic change.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
@@ -404,6 +405,60 @@ pub enum FlightStatus {
     DeliveryComplete,
 }
 
+/// One hand-off to the persistent scheduler worker (GH #156). Owns
+/// everything the scheduler pass reads: the frozen per-segment
+/// `collected` snapshot, `Arc` clones of the network list (the worker
+/// owns `DroneNetwork` state from hand-off to join — the documented
+/// ownership contract on [`SpatialSim::drone_networks_iter`]), the two
+/// split clocks (see [`SpatialSim::run_drone_networks_with_pending`]),
+/// the delay, and a clone of the transport-cost registry (small config
+/// struct; cloned per hand-off — revisit as `Arc` only if profiling
+/// objects).
+struct SchedulerJob {
+    collected: CollectedPending,
+    networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)>,
+    stamp_clock: Ticks,
+    lifecycle_clock: Ticks,
+    delay: Ticks,
+    registry: TransportCostConfigRegistry,
+}
+
+/// The persistent SpatialSim-owned scheduler worker thread (GH #156).
+/// Lazily spawned on the first server-mode hand-off (client mirrors
+/// never spawn it); parked on channel `recv` between jobs — the same
+/// persistent-thread shape as core's `ThreadPool` workers, but NOT a
+/// `SimulationPool` worker (the pool is broadcast-barrier: the segment
+/// wave needs every worker, so a long-running scheduler cannot squat
+/// on one).
+///
+/// The channel ends are `Mutex`-wrapped — **load-bearing for `Sync`**:
+/// `std::sync::mpsc::{Sender, Receiver}` are `!Sync`, and `SpatialSim`
+/// is contained by `NetworkedClient` / `ListenHost` / `DedicatedServer`,
+/// which all carry compile-time `Send + Sync` assertions. All access is
+/// via `&mut self` hooks, so the locks are uncontended. `tx` is
+/// `Option` so `Drop` can close the channel before joining.
+struct SchedulerWorker {
+    tx: Mutex<Option<mpsc::Sender<SchedulerJob>>>,
+    rx: Mutex<mpsc::Receiver<NetworkOutputs>>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for SchedulerWorker {
+    fn drop(&mut self) {
+        // Take + drop the sender → the worker's `recv` loop observes
+        // the channel close and exits → join. The worker is always
+        // joined (result received) before `tick()` returns, so no job
+        // is in flight here; a defensively-finishing job's `send`
+        // failing is harmless (the worker breaks out either way).
+        if let Ok(mut tx) = self.tx.lock() {
+            tx.take();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
 /// The external spatial/drone subsystem driver. Owns the runtime state
 /// that left [`Universe`] in the factory-spatial Step 5c-ii crate cut.
 ///
@@ -478,6 +533,29 @@ pub struct SpatialSim {
     /// the hand-written `spatial_snapshot(core)` projection, which 6a-i
     /// does not modify. Byte-identity is therefore preserved.
     last_outputs: NetworkOutputs,
+    /// GH #156 (scheduler pipeline) — the decided-but-not-yet-enqueued
+    /// scheduler outputs: the worker's result for the job handed off
+    /// during the previous tick, stashed at the `post_core` join and
+    /// taken by the next tick's `pre_core` enqueue. **Serialized** as
+    /// `SpatialSnapshot.pending_scheduler_outputs` (canonical server
+    /// state — a restored server resumes the pipeline from here);
+    /// covered by `state_hash` / `to_save_bytes` via the
+    /// `spatial_snapshot` projection, and verified EXCLUDED from
+    /// `world_state_hash` (per-segment repr only). Always `None` on a
+    /// client mirror (no worker, no scheduler).
+    pending_outputs: Option<NetworkOutputs>,
+    /// GH #156 — the persistent scheduler worker. Lazily spawned on the
+    /// first server-mode hand-off; `None` forever on client mirrors.
+    /// Runtime-only (never serialized — `SpatialSim`'s save path is the
+    /// hand-written `spatial_snapshot` projection, so exclusion is by
+    /// construction).
+    scheduler_worker: Option<SchedulerWorker>,
+    /// GH #156 — `true` between `pre_core`'s hand-off and `post_core`'s
+    /// join: exactly one job is on the worker's channel. The `post_core`
+    /// tail joins (blocking `recv`) iff set. Never `true` across a tick
+    /// boundary — the worker is always joined before `tick()` returns
+    /// (so saves never have an in-flight job). Runtime-only.
+    scheduler_job_in_flight: bool,
 }
 
 impl SpatialSim {
@@ -497,6 +575,9 @@ impl SpatialSim {
             active_flights: BTreeMap::new(),
             is_client_mirror: false,
             last_outputs: NetworkOutputs::default(),
+            pending_outputs: None,
+            scheduler_worker: None,
+            scheduler_job_in_flight: false,
         }
     }
 
@@ -613,6 +694,21 @@ impl SpatialSim {
     /// drone network in `DroneNetworkId` order. Iteration order is stable
     /// across thread counts (DenseMap is index-keyed) — required for
     /// determinism when projecting in-flight cargo for client broadcast.
+    ///
+    /// **Ownership contract (GH #156, the scheduler pipeline).** During
+    /// `tick()` / `CompositionDriver::run` the persistent scheduler
+    /// worker owns `DroneNetwork` state from the `pre_core` hand-off to
+    /// the `post_core` barrier. A pre-cloned `Arc<Mutex<DroneNetwork>>`
+    /// escaped through this iterator must not be **accessed at all —
+    /// reads included — for the full `tick()` duration**: holding the
+    /// lock risks deadlock against the worker, and even a post-barrier
+    /// read observes the transient stamp clock
+    /// ([`DroneNetwork::current_tick`] = N+1 while core is still at N).
+    /// Production embedders never touch networks mid-tick (the driver
+    /// holds `&mut SpatialSim` for the whole `tick()`); addon hooks
+    /// must not lock these either. Same doc-contract posture as the
+    /// channel-ownership contracts; compile-time sealing is deferred
+    /// until a second addon is concrete (GH #117-class).
     pub fn drone_networks_iter(
         &self,
     ) -> impl Iterator<Item = (DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> + '_ {
@@ -1524,6 +1620,9 @@ impl SpatialSim {
                 disposition: expired.disposition,
                 apply_at_tick: expired.apply_at_tick,
                 flight,
+                // Synchronous ingress: the caller upserted the flight
+                // (or it's AgedOut) — never a pending-decided target.
+                target_never_enqueued: false,
             },
         );
     }
@@ -1847,14 +1946,23 @@ impl SpatialSim {
             } else {
                 // Converted with no swept Return — sweep mask must
                 // include Return for Converted (per cancel_sweep_kinds);
-                // the only way to land here is a missing original
-                // Return in the queue (already drained at the cancel
-                // tick? cleanup bug?). Loud-fail under sanity-check;
-                // release builds silently skip the re-queue (matches
-                // the prior behaviour where a missing flight produced
-                // no Return re-queue either).
+                // the only way to land here unexpectedly is a missing
+                // original Return in the queue (already drained at the
+                // cancel tick? cleanup bug?). Loud-fail under
+                // sanity-check; release builds silently skip the
+                // re-queue (matches the prior behaviour where a missing
+                // flight produced no Return re-queue either).
+                //
+                // GH #156: gated on `!op.target_never_enqueued` — a
+                // cancel flagged at composition as targeting a
+                // never-enqueued flight (the target sat in
+                // `pending_outputs` and was suppressed by the enqueue
+                // pre-pass) legitimately sweeps nothing; an empty sweep
+                // is the EXPECTED case there, not a missing-Return bug.
+                // The gate keeps catching real missing-Return bugs for
+                // ordinary (enqueued-target) cancels.
                 debug_assert!(
-                    false,
+                    op.target_never_enqueued,
                     "Converted cancel for correlation={:?} on src_station={:?} found no \
                      swept Return event in the spatial sweep — the Return was either \
                      drained ahead of the cancel apply, or never enqueued.",
@@ -1911,8 +2019,25 @@ impl SpatialSim {
             let mut net = arc.lock().expect("drone network lock poisoned");
             net.cleanup_for_removed_station(removed, current_tick, drone_apply_delay)
         };
+        // GH #156 (design R4.2): stamp `target_never_enqueued` here —
+        // the single funnel every production cleanup path buffers
+        // through (per-commit `consume_structural`, the `RemoveWorld`
+        // cascade, the wholesale removed-segment cleanup). The
+        // `DroneNetwork` composer cannot see the driver's
+        // `pending_outputs`; this membership check is what flags a
+        // cancel whose target flight was DECIDED last tick but not yet
+        // enqueued, so the enqueue pre-pass suppresses the pair in the
+        // same merged batch and the `Converted` missing-Return assert
+        // tolerates the empty sweep. Always `false` on mirrors
+        // (`pending_outputs` is never set there).
         self.pending_drone_demand_expirations
-            .extend(demand_expirations);
+            .extend(demand_expirations.into_iter().map(|mut op| {
+                op.target_never_enqueued = self
+                    .pending_outputs
+                    .as_ref()
+                    .is_some_and(|o| o.flights.iter().any(|f| f.request_id == op.correlation));
+                op
+            }));
     }
 
     /// Drives the generic [`StructuralEvent`] seam. For each
@@ -2310,11 +2435,40 @@ impl SpatialSim {
     /// Processes drone networks using pre-collected pending data.
     ///
     /// This variant does not access segments, enabling parallel execution
-    /// with the segment phase.
+    /// with the segment phase — under the GH #156 pipeline it runs on
+    /// the persistent scheduler worker, overlapping the core wave.
+    ///
+    /// **Split clocks (GH #156, design R2.2).** The pass is fed two
+    /// explicit clocks instead of one ambient `current_tick`, because
+    /// under the one-tick-deep pipeline the clock has two distinct
+    /// consumers with different correct values:
+    ///
+    /// * `stamp_clock` = **spawn_tick + 1** (the tick the outputs will
+    ///   be enqueued at, known at hand-off) — feeds `set_tick` and
+    ///   everything that inherits the network's `current_tick`: the
+    ///   dispatch-tick stamping in `schedule_trips`/`fulfill_demand`,
+    ///   the expiry `apply_at` composition and demand aging in
+    ///   `expire_old_demands`, capacity-staleness comparisons, and the
+    ///   dispatch-failure retry timestamps. Every output stamp is then
+    ///   `≥ enqueue_tick + delay ≥ enqueue_tick + 1` — the documented
+    ///   "future-stamped ≥ N+1" invariant (and the #152 stale-key
+    ///   asserts) hold verbatim at the enqueue tick.
+    /// * `lifecycle_clock` = **spawn_tick** — feeds `advance_flights`
+    ///   ONLY, which KEEPS its today-position (last in the per-network
+    ///   pass). `advance_flights(N)` therefore runs during tick N,
+    ///   before the N→N+1 mutation-ingress window — exactly today's
+    ///   relative order — so a removal in that window classifies a
+    ///   boundary-tick flight (arrival == N+1) by the same
+    ///   Outbound/Returning status it sees today.
+    ///
+    /// Rule for any future `current_tick` consumer inside
+    /// `DroneNetwork`: `set_tick`-derived ⇒ stamp clock;
+    /// `advance_flights` param ⇒ lifecycle clock.
     pub(crate) fn run_drone_networks_with_pending(
         drone_networks: &[(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)],
         collected: CollectedPending,
-        current_tick: Ticks,
+        stamp_clock: Ticks,
+        lifecycle_clock: Ticks,
         drone_apply_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
@@ -2355,11 +2509,13 @@ impl SpatialSim {
 
             let mut network = network_arc.lock().expect("lock poisoned");
 
-            // Sync the network's tick with the Universe so age-based logic
+            // Sync the network's tick to the STAMP clock (= the enqueue
+            // tick, spawn + 1 under the pipeline) so age-based logic
             // (`expire_old_demands`, `ingest_capacity_updates`,
-            // `invalidate_stale_cache`) compares against a real time
-            // reference instead of the construction-time 0.
-            network.set_tick(current_tick);
+            // `invalidate_stale_cache`) and all output stamping compare
+            // against the tick the outputs will actually be enqueued at
+            // (see the split-clock doc above).
+            network.set_tick(stamp_clock);
 
             // Handle dispatch failures from previous tick - re-schedule failed demands
             network.handle_dispatch_failures(&network_failures);
@@ -2391,10 +2547,119 @@ impl SpatialSim {
             // No longer emits CargoDelivery / DroneReturn — those side-effects
             // are driven entirely by the per-segment apply queue populated
             // from each FlightInfo broadcast.
-            network.advance_flights(current_tick);
+            //
+            // LIFECYCLE clock (GH #156): kept last in the pass, fed the
+            // spawn tick — zero within-pass reorder vs the pre-pipeline
+            // sequential run, preserving boundary-tick disposition
+            // classification against the mutation-ingress window (see
+            // the split-clock doc above).
+            network.advance_flights(lifecycle_clock);
         }
 
         outputs
+    }
+
+    /// GH #156: hands this tick's frozen scheduler job to the
+    /// persistent worker, lazily spawning it on the first server-mode
+    /// call. The worker computes
+    /// [`Self::run_drone_networks_with_pending`] on the job while the
+    /// driver thread proceeds through the core wave; `post_core`'s
+    /// [`Self::recv_scheduler_outputs`] blocks on the result. Never
+    /// called on a client mirror.
+    fn hand_off_scheduler_job(&mut self, job: SchedulerJob) {
+        debug_assert!(
+            !self.scheduler_job_in_flight,
+            "scheduler hand-off with a job already in flight — post_core's join did not run"
+        );
+        if self.scheduler_worker.is_none() {
+            let (job_tx, job_rx) = mpsc::channel::<SchedulerJob>();
+            let (out_tx, out_rx) = mpsc::channel::<NetworkOutputs>();
+            let handle = std::thread::Builder::new()
+                .name("drone-scheduler".into())
+                .spawn(move || {
+                    // Parked on `recv` between jobs; exits when the
+                    // driver drops `tx` (SchedulerWorker::drop).
+                    while let Ok(job) = job_rx.recv() {
+                        let SchedulerJob {
+                            collected,
+                            networks,
+                            stamp_clock,
+                            lifecycle_clock,
+                            delay,
+                            registry,
+                        } = job;
+                        let network_refs: Vec<(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> =
+                            networks.iter().map(|(id, arc)| (*id, arc)).collect();
+                        let outputs = SpatialSim::run_drone_networks_with_pending(
+                            &network_refs,
+                            collected,
+                            stamp_clock,
+                            lifecycle_clock,
+                            delay,
+                            &registry,
+                        );
+                        if out_tx.send(outputs).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .expect("failed to spawn the drone-scheduler worker thread");
+            self.scheduler_worker = Some(SchedulerWorker {
+                tx: Mutex::new(Some(job_tx)),
+                rx: Mutex::new(out_rx),
+                handle: Some(handle),
+            });
+        }
+        let worker = self
+            .scheduler_worker
+            .as_ref()
+            .expect("scheduler worker just ensured");
+        worker
+            .tx
+            .lock()
+            .expect("scheduler worker tx lock poisoned")
+            .as_ref()
+            .expect("scheduler worker tx taken only by Drop")
+            .send(job)
+            .expect("scheduler worker thread terminated unexpectedly");
+        self.scheduler_job_in_flight = true;
+    }
+
+    /// GH #156: the pipeline barrier — blocks (a channel `recv`, NOT a
+    /// thread join; the worker thread is persistent and parks between
+    /// jobs) until the worker finishes this tick's job, and stashes the
+    /// decided outputs in [`Self::pending_outputs`] for the next tick's
+    /// `pre_core` enqueue. No-op when no job is in flight (client
+    /// mirrors; a server tick always hands off in `pre_core`). Called
+    /// at the `post_core` tail, after `sync_capacity_and_swap` — the
+    /// worker therefore never RUNS between ticks (no contention with
+    /// the between-tick mutation-ingress window, and saves never
+    /// observe an in-flight job).
+    fn recv_scheduler_outputs(&mut self) {
+        if !self.scheduler_job_in_flight {
+            return;
+        }
+        self.scheduler_job_in_flight = false;
+        let worker = self
+            .scheduler_worker
+            .as_ref()
+            .expect("a job in flight implies a spawned worker");
+        let outputs = worker
+            .rx
+            .lock()
+            .expect("scheduler worker rx lock poisoned")
+            .recv()
+            .expect("scheduler worker thread terminated with a job in flight");
+        // Normalize all-empty results to `None` (≡ by construction:
+        // the enqueue side does `take().unwrap_or_default()`). Keeps
+        // the serialized pipeline state from being a gratuitous
+        // full-blob hash divergence in the no-network case; see
+        // `NetworkOutputs::is_empty` for the precise claim.
+        self.pending_outputs = if outputs.is_empty() {
+            None
+        } else {
+            Some(outputs)
+        };
     }
 
     /// Syncs drone state at the barrier between phases.
@@ -2415,8 +2680,9 @@ impl SpatialSim {
     /// **Phase 5** — the single ordered spatial→core handoff. Routes
     /// the scheduler's `outputs` (flight events + self-contained
     /// `CancelOp`s) onto the server's own segments. Called from
-    /// `pre_core` immediately after the scheduler + cleanup-merge and
-    /// **before** the closed core tick's cancel-drain/effect-drain.
+    /// `pre_core` immediately after the pending-outputs take +
+    /// cleanup-merge and **before** the closed core tick's
+    /// cancel-drain/effect-drain.
     /// Ordering invariant: every enqueued
     /// effect/cancel is future-stamped (`≥ N+1`; `drone_apply_delay`
     /// floored ≥ 1) so neither this tick's `drain_effects_at(N)` nor
@@ -2424,7 +2690,48 @@ impl SpatialSim {
     /// no `active_flights`; the fresh `active_flights` upsert is not
     /// GC-eligible. The capacity/swap half is the separate post-core
     /// [`Self::sync_capacity_and_swap`].
-    pub fn enqueue_outputs(&mut self, core: &Universe, outputs: &NetworkOutputs) {
+    ///
+    /// **GH #156 (the pipelined bundle pre-pass).** `outputs` were
+    /// decided against LAST tick's state (the one-tick-deep pipeline),
+    /// so before any reservation a deterministic bundle-level pre-pass
+    /// re-validates the batch against live state, in order:
+    /// (a) **suppression** — drop flights whose correlation matches a
+    /// same-batch cancel flagged `target_never_enqueued` (a between-tick
+    /// removal cleanup saw the flight in `pending_outputs`; the cleanup
+    /// cancel owns the demander release, and running the #127 validity
+    /// tripwire on these would loud-fail on the expected removed-target
+    /// case, so they are dropped first);
+    /// (b) the existing **#127 validity** pre-pass;
+    /// (c) the **availability gate** (design R3.1) —
+    /// `u32::from(available) >= u32::from(pending_dispatches) +
+    /// accepted_this_batch + 1` per `(owner, mode)`, the same
+    /// accounting as the C2 mutation floor, so a between-tick
+    /// drone-count reduction invisible to the decide pass rejects here
+    /// instead of tripping the #113 dispatch-time phantom-flight gate.
+    ///
+    /// Every rejected flight (validity / availability / energy-reserve
+    /// / outgoing-cargo failure — NOT suppression, whose cleanup cancel
+    /// already owns the release) composes one AgedOut-class rejection
+    /// `CancelOp` (`flight: None`, `target_never_enqueued: true`,
+    /// `apply_at = enqueue_tick + drone_apply_delay`), composed ONCE
+    /// from the final rejected set in original flight order and pushed
+    /// into the same `outputs.demand_expirations` batch — reusing the
+    /// existing AgedOut demander release verbatim on both peers (design
+    /// R4.1). Finally `outputs.flights` **retains only the accepted
+    /// set**: the wire fans out exactly what was enqueued, so client
+    /// batch symmetry holds by construction and the client's per-flight
+    /// checks remain defense-in-depth only (design R3.3).
+    ///
+    /// Returns the rejected flights' `(network_id, flight_id,
+    /// request_id)` triples in original flight order (suppressed
+    /// included) — the caller retires their network-side rows via
+    /// [`DroneNetwork::retire_rejected_flight`] while the networks are
+    /// still driver-owned (design R5.1).
+    pub fn enqueue_outputs(
+        &mut self,
+        core: &Universe,
+        outputs: &mut NetworkOutputs,
+    ) -> Vec<(DroneNetworkId, FlightId, RequestId)> {
         let _span = info_span!("sync_phase").entered();
 
         // **P2 post-Phase-7 review** — bucket flight events by target
@@ -2466,22 +2773,113 @@ impl SpatialSim {
                 .or_default()
                 .push(flight);
         }
-        // #127 + codex MF2 validate-then-act pre-pass: reject (before
-        // Pass 1 reserves its energy) any flight whose owner / supplier /
-        // demander station is dead/OOB on a segment we hold, so a
-        // reservation is never taken for a flight that would later be
-        // dropped (no orphan) and no `.expect()` panics in release. The
-        // helper owns the dev-loud `debug_assert!` and is scoped to
-        // held-segment stations only; a target whose *segment* is absent
-        // falls through to the existing Pass-1 owner-`else` /
-        // substrate-skip handling (see its doc). Happy path: all valid ⇒
-        // empty set ⇒ byte-identical to the pre-#127 path. Pass 1 (below)
-        // skips `rejected_flights` before reserving; Pass 2 skips them too.
-        // P1 review follow-up: the helper buckets all flights' targets by
-        // segment and locks each held segment once (was up to 3 locks per
-        // flight); `mut` because Pass 1 adds reserve-failures below.
-        let mut rejected_flights: HashSet<RequestId> =
-            Self::reject_invalid_flight_targets(core, &outputs.flights);
+        // ===== GH #156 bundle pre-pass (a): suppression. A same-batch
+        // cancel flagged `target_never_enqueued` was composed by a
+        // between-tick removal cleanup that saw its flight sitting in
+        // `pending_outputs` (the cleanup-merge precedes this call, so
+        // the pair is always co-batched). Drop the flight up-front: no
+        // reservation, no events, no `active_flights` upsert, and NO
+        // rejection cancel (the flagged cleanup cancel already owns the
+        // demander release — one cancel per correlation). Suppressed
+        // flights are excluded from the #127 validity pass below; its
+        // dead-station `debug_assert!` would loud-fail on this expected
+        // removed-target case.
+        let suppressed: HashSet<RequestId> = outputs
+            .demand_expirations
+            .iter()
+            .filter(|c| c.target_never_enqueued)
+            .map(|c| c.correlation)
+            .collect();
+
+        // ===== Pre-pass (b) — #127 + codex MF2 validate-then-act:
+        // reject (before Pass 1 reserves its energy) any flight whose
+        // owner / supplier / demander station is dead/OOB on a segment
+        // we hold, so a reservation is never taken for a flight that
+        // would later be dropped (no orphan) and no `.expect()` panics
+        // in release. The helper owns the dev-loud `debug_assert!` and
+        // is scoped to held-segment stations only; a target whose
+        // *segment* is absent falls through to the existing Pass-1
+        // owner-`else` / substrate-skip handling (see its doc). Happy
+        // path: all valid ⇒ empty set ⇒ byte-identical to the pre-#127
+        // path. Pass 1 (below) skips `rejected_flights` before
+        // reserving; Pass 2 skips them too. P1 review follow-up: the
+        // helper buckets all flights' targets by segment and locks each
+        // held segment once (was up to 3 locks per flight); `mut`
+        // because the availability gate + Pass 1 add rejections below.
+        let mut rejected_flights: HashSet<RequestId> = Self::reject_invalid_flight_targets(
+            core,
+            outputs
+                .flights
+                .iter()
+                .filter(|f| !suppressed.contains(&f.request_id)),
+        );
+        rejected_flights.extend(suppressed.iter().copied());
+
+        // ===== Pre-pass (c) — the GH #156 availability gate (design
+        // R2.1/R3.1/R4.3): a between-tick drone-count reduction (or a
+        // same-window competing commit) is invisible to the decide pass
+        // that ran one tick ago, and the C2 mutation floor cannot count
+        // decided-but-unenqueued flights (server-only data; the floor
+        // runs on both peers). Re-check live availability per flight,
+        // in original flight order, against the owner's reservoir minus
+        // already-enqueued unfired Dispatches minus earlier same-batch
+        // accepts. Widened u32 comparison — no chained u16 subtraction.
+        // An owner whose spatial entry is missing (segment absent) is
+        // not this gate's concern: Pass 1's owner-absent arm rejects it
+        // below. Reservoir values are pre-read with one spatial lock
+        // per unique owner segment; stable during the pre-pass (no
+        // mutator runs between — `enqueue_outputs` is sequential in
+        // `pre_core`).
+        let mut reservoir: BTreeMap<(SegmentId, StationId, TransportMode), (u16, u16)> =
+            BTreeMap::new();
+        {
+            let mut keys_per_segment: BTreeMap<SegmentId, Vec<(StationId, TransportMode)>> =
+                BTreeMap::new();
+            for flight in &outputs.flights {
+                if rejected_flights.contains(&flight.request_id) {
+                    continue;
+                }
+                keys_per_segment
+                    .entry(flight.src.segment)
+                    .or_default()
+                    .push((flight.src.local, flight.transport_mode));
+            }
+            for (seg_id, keys) in keys_per_segment {
+                let Some(spatial_mut) = self.segment_spatial.get(&seg_id) else {
+                    continue;
+                };
+                let spatial = spatial_mut.lock().expect("spatial lock poisoned");
+                for (station, mode) in keys {
+                    reservoir.entry((seg_id, station, mode)).or_insert_with(|| {
+                        (
+                            spatial
+                                .station_index()
+                                .available_drones_for_mode(station, mode),
+                            spatial.count_pending_dispatches(station, mode),
+                        )
+                    });
+                }
+            }
+        }
+        let mut accepted_this_batch: BTreeMap<(SegmentId, StationId, TransportMode), u32> =
+            BTreeMap::new();
+        for flight in &outputs.flights {
+            if rejected_flights.contains(&flight.request_id) {
+                continue;
+            }
+            let key = (flight.src.segment, flight.src.local, flight.transport_mode);
+            let Some(&(available, pending)) = reservoir.get(&key) else {
+                continue;
+            };
+            let accepted = accepted_this_batch.entry(key).or_insert(0);
+            // == the design formula `available >= pending + accepted + 1`
+            // (R4.3 widened-u32 form), written as `>` per clippy.
+            if u32::from(available) > u32::from(pending) + *accepted {
+                *accepted += 1;
+            } else {
+                rejected_flights.insert(flight.request_id);
+            }
+        }
         // C1 follow-up to #119: capture owner-station generation INSIDE
         // the Pass-1 reserve lock (one lock per unique src segment) so
         // the stamp matches the slot that just took the reservation.
@@ -2637,6 +3035,49 @@ impl SpatialSim {
             }
         }
 
+        // ===== GH #156 rejection cancels (design R4.1/R5.4): the
+        // rejected set is final here (validity + availability +
+        // energy-reserve + outgoing-cargo failures). Compose ONE
+        // AgedOut-class `CancelOp` per rejected flight, in original
+        // flight order — `flight: None` (nothing was enqueued; AgedOut's
+        // existing `flight_id == NONE ⇒ step-2 return` shape),
+        // `target_never_enqueued: true`, applying at `enqueue_tick +
+        // drone_apply_delay`. Pushed into the same batch so it rides
+        // the wire AND the queue_cancel loop below: the AgedOut
+        // demander arm releases `pending_requests` + `reserved_incoming`
+        // and wakes the station on both peers at the same stamped tick
+        // — the EXISTING primary cancellation machinery, not new
+        // rollback machinery. Without this, a routine rejection's
+        // dangling pending entry would age into the debug-fatal
+        // message-loss sweep (`DEMAND_REQUEST_TIMEOUT`). Suppressed
+        // flights are skipped — their flagged cleanup cancel already
+        // owns the release (one cancel per correlation).
+        let rejection_apply_at = core.current_tick().wrapping_add(self.drone_apply_delay);
+        let rejection_cancels: Vec<CancelOp> = outputs
+            .flights
+            .iter()
+            .filter(|f| {
+                rejected_flights.contains(&f.request_id) && !suppressed.contains(&f.request_id)
+            })
+            .map(|f| {
+                let demander_segment = match f.direction {
+                    FlightDirection::Push => f.dst.segment,
+                    FlightDirection::Pull => f.src.segment,
+                };
+                CancelOp {
+                    correlation: f.request_id,
+                    network_id: f.network_id,
+                    flight_id: FlightId::NONE,
+                    demander_segment,
+                    disposition: FlightDisposition::AgedOut,
+                    apply_at_tick: rejection_apply_at,
+                    flight: None,
+                    target_never_enqueued: true,
+                }
+            })
+            .collect();
+        outputs.demand_expirations.extend(rejection_cancels);
+
         // #118 (Pass 2) — collect substrate + spatial events + render
         // registry upserts only for flights whose reservation succeeded.
         // A rejected flight is dropped wholesale (no substrate effects,
@@ -2751,12 +3192,34 @@ impl SpatialSim {
 
         // Cancellation routing on the server's own segments: queue
         // each self-contained [`CancelOp`] for application at its
-        // stamped `apply_at_tick`. The demander's segment + the
+        // stamped `apply_at_tick` (now including the GH #156 rejection
+        // cancels composed above). The demander's segment + the
         // emission-composed flight ref are carried in the op
         // (factory-spatial Step 5b).
         for &cancel in &outputs.demand_expirations {
             self.queue_cancel(cancel);
         }
+
+        // ===== GH #156 accepted-set filtering (design R3.3): retain
+        // only accepted flights — `last_outputs` and therefore the wire
+        // fan-out carry exactly the enqueued set, so clients never
+        // receive rejected or suppressed flights (batch symmetry by
+        // construction). Runs LAST: Pass 2's substrate buckets index
+        // `outputs.flights` by position, so the retain must not run
+        // before those buckets are consumed. The returned triples (in
+        // original flight order, suppressed included) drive the
+        // caller's `retire_rejected_flight` network-row reconciliation
+        // (design R5.1).
+        let retired: Vec<(DroneNetworkId, FlightId, RequestId)> = outputs
+            .flights
+            .iter()
+            .filter(|f| rejected_flights.contains(&f.request_id))
+            .map(|f| (f.network_id, f.flight_id, f.request_id))
+            .collect();
+        outputs
+            .flights
+            .retain(|f| !rejected_flights.contains(&f.request_id));
+        retired
     }
 
     /// Helper for [`Self::enqueue_outputs`] — accumulates one flight's
@@ -2963,6 +3426,11 @@ impl SpatialSim {
             drone_apply_delay: self.drone_apply_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
             segment_spatial,
+            // GH #156: the decided-but-not-yet-enqueued outputs — the
+            // worker is always joined before `tick()` returns, so a
+            // between-tick snapshot never has an in-flight job; the
+            // field is the complete pipeline state.
+            pending_scheduler_outputs: self.pending_outputs.clone(),
         }
     }
 
@@ -3166,6 +3634,12 @@ impl SpatialSim {
         self.drone_apply_delay =
             factory_core::drone::clamp_drone_apply_delay(spatial.drone_apply_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
+        // GH #156: resume the one-tick-deep pipeline exactly where the
+        // saved server stopped — the restored outputs are enqueued by
+        // the next tick's `pre_core`. `None` for pre-pipeline saves'
+        // semantics is unreachable (SAVE_VERSION gates), and always
+        // `None` in mirror-bound snapshots (mirrors never schedule).
+        self.pending_outputs = spatial.pending_scheduler_outputs;
 
         // Rebuild `SpatialSim.segment_spatial` from the sibling Vec
         // (factory-spatial Step 5a-i, Blocker B). Pre-B1 this state
@@ -4142,73 +4616,118 @@ impl crate::composition::Addon for SpatialSim {
              drain (Phase 7d invariant)."
         );
 
-        // ===== Section 2 — decide + enqueue: the scheduler step.
-        // Runs before the due-effect drain in Section 3 below. =====
-        // ---- Phase 1: collect → snapshot --------------------------------
-        // Drain segment outgoing drone queues into a frozen snapshot.
-        // `collect` touches only segment `drone_queues` pending
-        // buffers — disjoint from everything the closed-core phases
-        // touch — so the scheduler below reads a stable input.
-        let collected = self.collect_pending_from_segments(core);
-
-        // ---- Phase 4: scheduler (sequential, on the driver thread —
-        // out of `run_per_worker`; re-overlap is tracked in GH #156) --
-        // The scheduler reads ONLY the frozen `collected` snapshot +
-        // `DroneNetwork` state, neither of which the closed tick
-        // mutates; its outputs are consumed only by the Phase-5
-        // enqueue below.
-        //
-        // `is_client_mirror` gate: client mirrors skip the scheduler
-        // entirely and drop the drained snapshot (they receive
-        // authoritative drone outputs on the wire). Iterate the real
-        // `DroneNetworkId` via `drone_networks_iter` rather than an
-        // `enumerate()` index (holey id space).
+        // ===== Section 2 — enqueue + hand-off: the pipelined scheduler
+        // step (GH #156). The scheduler no longer runs inline here — it
+        // runs one tick deep on the persistent SpatialSim-owned worker,
+        // overlapping the core wave. This tick ENQUEUES the outputs the
+        // worker decided during tick N-1, then hands off a fresh frozen
+        // snapshot. Every enqueue/drain/reserve phase position is
+        // unchanged from the sequential shape; only the scheduler's
+        // *input* is one tick stale (+1 tick demand→dispatch latency,
+        // the accepted tradeoff). =====
         let current_tick = core.current_tick();
-        let drone_apply_delay = self.drone_apply_delay;
-        let mut outputs = if self.is_client_mirror {
-            drop(collected);
-            NetworkOutputs::default()
-        } else {
-            let drone_networks: Vec<(DroneNetworkId, &Arc<Mutex<DroneNetwork>>)> =
-                self.drone_networks_iter().collect();
-            Self::run_drone_networks_with_pending(
-                &drone_networks,
-                collected,
-                current_tick,
-                drone_apply_delay,
-                &self.transport_cost_registry,
-            )
-        };
 
-        // ---- Phase 5: spatial→core ENQUEUE (the single ordered merge
-        // point). The cleanup-merge (station-removal `CancelOp`s
-        // buffered into `pending_drone_demand_expirations` by the
-        // removal cleanups — the per-commit `consume_structural`, the
-        // `RemoveWorld` `cascade_drone_state_for_removed_world`, and
-        // the wholesale `cleanup_drone_state_for_removed_segment`
-        // (GH #133), all via `cleanup_drone_network_for_removed_station`)
-        // folds into `outputs` here, then `enqueue_outputs` routes
-        // flight events + cancels onto the server's segments BEFORE
-        // this tick's cancel-drain / effect-drain in Section 3.
+        // ---- Phase 4′: ENQUEUE the tick-(N-1)-decided outputs (the
+        // single ordered merge point — same phase position as the
+        // pre-pipeline enqueue). `pending_outputs` was stashed by last
+        // tick's `post_core` join; `None` on the bootstrap tick (no
+        // decisions yet — the first tick enqueues only the
+        // cleanup-merge) and always `None` on client mirrors (no
+        // worker; mirrors receive authoritative drone outputs on the
+        // wire), reproducing the pre-pipeline mirror enqueue exactly.
+        let mut outputs = self.pending_outputs.take().unwrap_or_default();
+
+        // The cleanup-merge (station-removal `CancelOp`s buffered into
+        // `pending_drone_demand_expirations` by the removal cleanups —
+        // the per-commit `consume_structural`, the `RemoveWorld`
+        // `cascade_drone_state_for_removed_world`, and the wholesale
+        // `cleanup_drone_state_for_removed_segment` (GH #133), all via
+        // `cleanup_drone_network_for_removed_station`, which stamps
+        // `target_never_enqueued` against `pending_outputs`) folds into
+        // `outputs` here — so a cleanup cancel and the pending-decided
+        // flight it targets are ALWAYS co-batched for the suppression
+        // pre-pass. Then `enqueue_outputs` runs the bundle pre-pass +
+        // routes flight events + cancels onto the server's segments
+        // BEFORE this tick's cancel-drain / effect-drain in Section 3.
         // Ordering invariant: everything enqueued here is
-        // future-stamped `≥ N+1` (`drone_apply_delay` floored ≥ 1), so
-        // this tick's `drain_effects_at(N)` / cancel `remove(&N)` never
-        // see it; `cancel()` reads no `active_flights`. The
+        // future-stamped `≥ N+1` (worker stamps are computed from
+        // `stamp_clock = N`'s-spawn + 1 = this enqueue tick, then +
+        // `drone_apply_delay` floored ≥ 1), so this tick's
+        // `drain_effects_at(N)` / cancel `remove(&N)` never see it;
+        // `cancel()` reads no `active_flights`. The
         // capacity-bookkeeping + `swap_buffers` half runs
         // post-demand-gen (`sync_capacity_and_swap`, Phase 8 in
         // `post_core`) — it depends on this tick's demand-gen output.
         outputs
             .demand_expirations
             .extend(std::mem::take(&mut self.pending_drone_demand_expirations));
-        self.enqueue_outputs(core, &outputs);
+        let retired = self.enqueue_outputs(core, &mut outputs);
 
-        // Stash this driver tick's outputs into the non-projected
-        // `last_outputs` scratch; recovered by
-        // [`SpatialSim::take_outputs`] after the orchestrator's `run`.
-        // NOT read by the drain below or by `post_core`. Excluded from
-        // `spatial_snapshot()` ⇒ never enters `state_hash` /
-        // `to_save_bytes` / resync.
+        // R5.1 reconciliation: retire each rejected flight's
+        // network-side state (pending_dispatches entry + flight row)
+        // NOW, while the networks are still driver-owned — before the
+        // hand-off below. Leaving the phantom row to time-based healing
+        // would let a LATER station removal walk it and emit a second
+        // cancel for the same correlation (flag stamped `false` by then
+        // ⇒ a `Converted` cancel trips the missing-Return assert).
+        for (network_id, flight_id, request_id) in retired {
+            if let Some(arc) = self.drone_networks.get(network_id) {
+                arc.lock()
+                    .expect("drone network lock poisoned")
+                    .retire_rejected_flight(flight_id, request_id);
+            }
+        }
+
+        // Stash this driver tick's ENQUEUED outputs (decided last tick,
+        // accepted-set filtered) into the non-projected `last_outputs`
+        // scratch; recovered by [`SpatialSim::take_outputs`] after the
+        // orchestrator's `run` — exactly what the embedder must fan out
+        // on THIS tick's wire so client ingest stamps match server
+        // enqueue stamps. NOT read by the drain below or by
+        // `post_core`. Excluded from `spatial_snapshot()` ⇒ never
+        // enters `state_hash` / `to_save_bytes` / resync
+        // (`pending_outputs`, by contrast, IS serialized).
         self.last_outputs = outputs;
+
+        // ---- Phase 1′: collect → frozen snapshot → HAND-OFF. Drain
+        // segment outgoing drone queues into a frozen snapshot.
+        // `collect` touches only segment `drone_queues` pending buffers
+        // — disjoint from everything the closed-core phases touch — so
+        // the worker reads a stable input. Runs AFTER the enqueue above
+        // (the enqueue writes only apply queues / cancel queue / dirty
+        // bitmaps, never the collected buffers), preserving the
+        // pre-pipeline relative order between this tick's Section-3
+        // pickup-rebroadcast pushes and the NEXT tick's collect.
+        //
+        // `is_client_mirror` gate: mirrors collect-and-drop (the drain
+        // side effect must be preserved) and never spawn the worker.
+        // The hand-off passes the split clocks (`stamp_clock = N+1` =
+        // the tick the outputs will be enqueued at; `lifecycle_clock =
+        // N` for `advance_flights` — see
+        // `run_drone_networks_with_pending`), `Arc` clones of the
+        // network list (the worker owns `DroneNetwork` state from
+        // hand-off to join), and a registry clone. The worker computes
+        // during `core_pre` + the wave + post_core's demand-gen;
+        // `post_core`'s tail joins.
+        let collected = self.collect_pending_from_segments(core);
+        if self.is_client_mirror {
+            drop(collected);
+        } else {
+            let networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)> = self
+                .drone_networks
+                .iter()
+                .map(|(id, arc)| (id, Arc::clone(arc)))
+                .collect();
+            let job = SchedulerJob {
+                collected,
+                networks,
+                stamp_clock: current_tick.wrapping_add(1),
+                lifecycle_clock: current_tick,
+                delay: self.drone_apply_delay,
+                registry: self.transport_cost_registry.clone(),
+            };
+            self.hand_off_scheduler_job(job);
+        }
 
         // ===== Section 3 — apply due effects (the per-segment drain),
         // the tail of `pre_core`. Runs before BOTH core seams — sound
@@ -4422,10 +4941,23 @@ impl crate::composition::Addon for SpatialSim {
         // pre-increment; pulls `get_outgoing_capacity()` (written by
         // this tick's demand-gen above) and `swap_buffers()` so the
         // next tick's `collect` observes them — the data dependency
-        // that pins this half after demand-gen, while the Phase-5
+        // that pins this half after demand-gen, while the Phase-4′
         // enqueue half runs pre-core. (The orchestrator's single
         // trailing `core.advance_tick()` runs strictly after this
         // sync.)
         self.sync_capacity_and_swap(core);
+
+        // ---- GH #156 pipeline barrier (the post_core tail, after the
+        // swap): block on the worker's completion of this tick's job (a
+        // channel recv — the persistent worker thread parks for the
+        // next job) and stash the decided outputs in `pending_outputs`
+        // for the next tick's Phase-4′ enqueue. The worker therefore
+        // never RUNS between ticks — no contention with the
+        // between-tick mutation-ingress window (`consume_structural` →
+        // `cleanup_drone_network_for_removed_station` mutates
+        // `DroneNetwork` at commit time), and a between-tick save never
+        // has an in-flight job to serialize. No-op on client mirrors
+        // (no hand-off happened).
+        self.recv_scheduler_outputs();
     }
 }

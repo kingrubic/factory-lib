@@ -7371,6 +7371,71 @@ mod tests {
         );
     }
 
+    /// GH #156 (design R5.2/R5.4): distinct same-tick `AgedOut`-class
+    /// cancels — enqueue-time rejections AND natural age-based expiries
+    /// all share `flight_id == FlightId::NONE` — must each reach a
+    /// multi-world client exactly once. The per-client dedupe keys on
+    /// the op's full identity (correlation + demander segment + apply
+    /// tick + disposition); the pre-fix `(network, flight,
+    /// disposition)` key collapsed them to one, leaking every demander
+    /// after the first.
+    #[test]
+    fn multi_aged_out_cancels_fan_out_distinctly() {
+        use factory_core::drone::CancelOp;
+        use factory_spatial_types::FlightDisposition;
+        use factory_types::{DroneNetworkId, FlightId, RequestId};
+
+        let mut universe = Universe::new();
+        let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+        let world_b = universe.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let seg_a = universe
+            .add_segment(
+                world_a,
+                SegmentBuilder::new()
+                    .storage(10, cfg)
+                    .build_for_world(&universe, world_a),
+            )
+            .unwrap();
+        let seg_b = universe
+            .add_segment(
+                world_b,
+                SegmentBuilder::new()
+                    .storage(10, cfg)
+                    .build_for_world(&universe, world_b),
+            )
+            .unwrap();
+
+        let aged_out = |segment, sequence| CancelOp {
+            correlation: RequestId::from_segment(segment, sequence),
+            network_id: DroneNetworkId(0),
+            flight_id: FlightId::NONE,
+            demander_segment: segment,
+            disposition: FlightDisposition::AgedOut,
+            apply_at_tick: 5,
+            flight: None,
+            target_never_enqueued: true,
+        };
+        let outputs = NetworkOutputs {
+            demand_expirations: vec![aged_out(seg_a, 1), aged_out(seg_a, 2), aged_out(seg_b, 3)],
+            ..Default::default()
+        };
+
+        let buckets = bucket_drone_outputs_by_world(&universe, &outputs);
+        let both = filter_drone_outputs_for_client(&buckets, &[world_a, world_b]);
+        assert_eq!(
+            both.demand_expirations.len(),
+            3,
+            "a multi-world client receives every distinct AgedOut cancel"
+        );
+        let only_a = filter_drone_outputs_for_client(&buckets, &[world_a]);
+        assert_eq!(
+            only_a.demand_expirations.len(),
+            2,
+            "a single-world client receives exactly its worlds' cancels"
+        );
+    }
+
     // =========================================================================
     // Helpers
     // =========================================================================

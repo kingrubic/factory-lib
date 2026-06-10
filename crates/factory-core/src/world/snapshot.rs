@@ -545,7 +545,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   flight commit to delivery + `DEMAND_REQUEST_SLACK`); rides the save via
 ///   `SpatialSnapshot.segment_spatial`. `SPATIAL_PROTOCOL_VERSION 13 → 14`
 ///   bumps in parallel; `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SAVE_VERSION: u32 = 17;
+/// - `18`: #156 (scheduler pipeline) — `SpatialSnapshot` gains
+///   `pending_scheduler_outputs: Option<NetworkOutputs>` (the
+///   decided-but-not-yet-enqueued scheduler outputs; a server restored
+///   from save resumes the one-tick-deep pipeline from the field), and
+///   `CancelOp` gains `target_never_enqueued: bool` (suppression +
+///   Converted-assert gating for cancels targeting pending-decided
+///   flights). `CancelOp` rides the save via
+///   `SpatialSnapshot.pending_demand_expired_applies`.
+///   `SPATIAL_PROTOCOL_VERSION 14 → 15` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SAVE_VERSION: u32 = 18;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

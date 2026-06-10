@@ -1227,6 +1227,7 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
             src_station: StationId::new(0),
             transport_mode: TransportMode::Local,
         }),
+        target_never_enqueued: false,
     });
 
     for _ in 0..40 {

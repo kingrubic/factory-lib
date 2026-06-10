@@ -11,6 +11,7 @@
 
 use crate::network::CancelBatch;
 use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
+use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Pending messages collected from segments before parallel execution.
 ///
@@ -42,9 +43,15 @@ pub struct CollectedPending {
 /// Mutation-driven cleanup (e.g. station removal) populates
 /// `demand_expirations` via
 /// `SpatialSim::pending_drone_demand_expirations` — drained at the
-/// end of `SpatialSim::tick` so the wire-emit phase ships them
-/// alongside the scheduler-produced expirations.
-#[derive(Default, Clone)]
+/// start of `SpatialSim`'s `pre_core` (the cleanup-merge) so the
+/// wire-emit phase ships them alongside the scheduler-produced
+/// expirations.
+///
+/// rkyv-derived (GH #156, scheduler pipeline): the
+/// decided-but-not-yet-enqueued outputs persist across a save as
+/// `SpatialSnapshot.pending_scheduler_outputs` (every field is a wire
+/// type that already derives `Archive`).
+#[derive(Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct NetworkOutputs {
     /// Pending capacity updates collected from segments (for network processing).
     pub pending_capacity: Vec<CapacityUpdate>,
@@ -65,4 +72,30 @@ pub struct NetworkOutputs {
     /// `Universe::enqueue_flight_events`; clients receive the same
     /// payload on the wire and apply through the same entry-point.
     pub flights: Vec<FlightInfo>,
+}
+
+impl NetworkOutputs {
+    /// `true` iff every field is empty — equal to `Self::default()`.
+    ///
+    /// GH #156: the pipeline barrier normalizes an all-empty decided
+    /// result to `pending_outputs = None` (the enqueue side does
+    /// `take().unwrap_or_default()`, so `None` ≡ empty by
+    /// construction). This keeps the serialized
+    /// `SpatialSnapshot.pending_scheduler_outputs` from being a
+    /// gratuitous full-blob `state_hash` divergence in the no-network
+    /// case: a server with zero drone networks hashes identically to
+    /// its client mirrors (which never schedule and always hold
+    /// `None`). With networks present the full-blob hash diverges
+    /// server↔mirror regardless (scheduler-owned `DroneNetwork` state
+    /// — `current_tick`, flight rows — is serialized and only advances
+    /// server-side); genuinely pending decisions are likewise
+    /// intended canonical server-only state. The per-world desync
+    /// checksums (`world_state_hash`) never cover any of this.
+    pub fn is_empty(&self) -> bool {
+        self.pending_capacity.is_empty()
+            && self.pending_demand_requests.is_empty()
+            && self.pending_dispatch_failures.is_empty()
+            && self.demand_expirations.is_empty()
+            && self.flights.is_empty()
+    }
 }
