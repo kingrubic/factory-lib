@@ -188,11 +188,15 @@ pre_core(N):  outputs := pending_outputs.take()        ← DECIDED during tick N
                   (EnergyWithdraw/Withdraw/Deposit; deposit wake →
                    port_observables)
                 → power caching → charging wakes → segment.run()
-post_core(N): per segment: rebuild_pickup_broadcasts(
-                take_applied_port_withdraws(), N)  ← the wave's applied log
-              → observable wakes → demand-gen / capacity
-              sync_capacity_and_swap → BARRIER:
-              recv worker result → pending_outputs := Some(...)
+post_core(N): WORKER BROADCAST (GH #157 — same idx % worker_count bins
+              as the wave, via Universe::run_on_simulation_workers):
+                per segment: rebuild_pickup_broadcasts(
+                  take_applied_port_withdraws(), N) ← the wave's applied log
+                → observable wakes → demand-gen / capacity → D2 sanity
+              sync_capacity_and_swap: gather SEQUENTIAL in
+                all_segments order (scheduler input order — #158) →
+                scatter = second WORKER BROADCAST
+              → BARRIER: recv worker result → pending_outputs := Some(...)
 advance_tick (orchestrator)
 ```
 

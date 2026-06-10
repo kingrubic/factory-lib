@@ -76,6 +76,33 @@ pub trait SimulationPool: Send + Sync {
     /// still complete, and exactly one of the captured panics is propagated
     /// to the caller after the barrier. Implementations must never leave
     /// a worker running past the return of this method, even on panic.
+    ///
+    /// # Dispatch-exclusion contract (GH #157)
+    ///
+    /// An implementation must guarantee BOTH of the following, as hard
+    /// runtime properties (not rustdoc-only caller discipline — a safe
+    /// API that wraps a scoped-lifetime closure hand-off cannot rely on
+    /// callers behaving):
+    ///
+    /// 1. **No closure escape**: a dispatch's closure must never be
+    ///    referenced (by any worker, for any purpose) after
+    ///    `run_per_worker` returns — including the panic-propagation
+    ///    return path.
+    /// 2. **No overlapping dispatch**: a second `run_per_worker` that
+    ///    would overlap an in-flight dispatch (a concurrent call from
+    ///    another thread, or a recursive call from inside a worker
+    ///    closure) must be rejected (panic on the rejected caller's
+    ///    stack, leaving the in-flight dispatch and the pool's
+    ///    reusability untouched) or safely supported with both
+    ///    dispatches honoring property 1. The default [`ThreadPool`]
+    ///    rejects unconditionally.
+    ///
+    /// Production callers (`Universe::run_closed_tick_core_wave`, the
+    /// addon hooks via [`Universe::run_on_simulation_workers`]) run in
+    /// the driver's sequential sections where overlap cannot arise;
+    /// the enforcement guards embedder threads and recursion.
+    ///
+    /// [`Universe::run_on_simulation_workers`]: crate::world::Universe::run_on_simulation_workers
     fn run_per_worker<'a>(&self, f: &'a (dyn Fn(usize) + Sync + 'a));
 }
 
@@ -122,7 +149,42 @@ struct State {
     /// Number of workers still to complete the current generation. When this
     /// reaches zero, the main thread is woken via `main_cv`.
     remaining: usize,
+    /// Full-lifecycle dispatch-exclusion marker (GH #157). Set under the
+    /// mutex at `run_per_worker` entry; cleared by an RAII
+    /// re-acquire-on-drop guard at the very END of the dispatch —
+    /// strictly after the barrier wait, the closure clear, AND the
+    /// panic-slot collection, so it spans the `resume_unwind` path too.
+    /// A second dispatch observing `true` is rejected by a panic raised
+    /// AFTER the lock is dropped (never poisons the mutex; the in-flight
+    /// dispatch completes untouched). This is what upgrades the
+    /// `'static`-transmute SAFETY argument from debug-only invariant
+    /// checks to an unconditional runtime guarantee: without it, an
+    /// overlapping dispatch could overwrite `closure` while workers may
+    /// still reference the previous (non-`'static`) closure.
+    dispatch_active: bool,
     shutdown: bool,
+}
+
+/// RAII clear for [`State::dispatch_active`] — re-acquires the state
+/// lock on drop, so the marker is cleared on the normal return AND when
+/// `run_per_worker` unwinds via `resume_unwind` (a worker panic still
+/// leaves the pool reusable, matching `std::thread::scope`-style
+/// semantics).
+struct DispatchActiveClear<'p> {
+    shared: &'p Shared,
+}
+
+impl Drop for DispatchActiveClear<'_> {
+    fn drop(&mut self) {
+        // Never double-panic during an unwind: clear the marker even if
+        // the mutex was poisoned (a poisoned pool is already broken for
+        // future dispatches — `into_inner` just keeps this Drop quiet).
+        let mut state = match self.shared.state.lock() {
+            Ok(guard) => guard,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        state.dispatch_active = false;
+    }
 }
 
 impl ThreadPool {
@@ -146,6 +208,7 @@ impl ThreadPool {
                 generation: 0,
                 closure: None,
                 remaining: 0,
+                dispatch_active: false,
                 shutdown: false,
             }),
             workers_cv: Condvar::new(),
@@ -198,6 +261,16 @@ impl SimulationPool for ThreadPool {
         //  4. Dropping the pool blocks on worker join (see `Drop`), so the
         //     reference is released before the pool itself vanishes, and
         //     therefore before anything the closure borrowed can drop.
+        //  5. Overlapping dispatch — the one way a second caller could
+        //     overwrite `State::closure` while workers still reference the
+        //     previous non-`'static` closure — is rejected unconditionally
+        //     at runtime via `State::dispatch_active` (GH #157): the marker
+        //     spans the FULL dispatch lifecycle (set at entry, cleared by
+        //     the RAII `DispatchActiveClear` after the barrier wait, the
+        //     closure clear, and the panic-slot collection), and the
+        //     rejecting caller panics only after dropping the state lock,
+        //     so the mutex is never poisoned and the in-flight dispatch
+        //     completes untouched.
         //
         // This is the single `unsafe` site in `factory-core`; see the
         // module-level doc and the crate-level `#![deny(unsafe_code)]`.
@@ -212,6 +285,27 @@ impl SimulationPool for ThreadPool {
 
         {
             let mut state = self.shared.state.lock().expect("pool state poisoned");
+            if state.dispatch_active {
+                // Reject the overlap on the REJECTING caller's own stack:
+                // drop the lock first so the panic never poisons the state
+                // mutex (a poisoned mutex would cascade workers' `.expect`
+                // calls into panics that never decrement `remaining`,
+                // unwinding the in-flight dispatcher while workers may
+                // still reference its transmuted closure). A recursive
+                // dispatch from inside a worker closure lands here too:
+                // the panic is caught by that worker's `catch_unwind`,
+                // stored in its panic slot, `remaining` decremented
+                // normally, and re-raised by the outer dispatcher —
+                // rejection, termination, and pool reuse all hold.
+                drop(state);
+                panic!(
+                    "ThreadPool::run_per_worker: overlapping dispatch rejected — a dispatch \
+                     is already in flight on this pool (concurrent caller thread, or a \
+                     recursive call from inside a worker closure). See the SimulationPool \
+                     dispatch-exclusion contract."
+                );
+            }
+            state.dispatch_active = true;
             debug_assert_eq!(
                 state.remaining, 0,
                 "previous dispatch did not drain before new one began"
@@ -226,6 +320,12 @@ impl SimulationPool for ThreadPool {
             state.remaining = self.worker_count;
             expected_gen = state.generation;
         }
+        // From here every exit path — normal return or the
+        // `resume_unwind` below — must clear `dispatch_active`; the RAII
+        // guard's re-acquire-on-drop covers both.
+        let _dispatch_active_clear = DispatchActiveClear {
+            shared: &self.shared,
+        };
         self.shared.workers_cv.notify_all();
 
         // Wait for all workers to complete.
@@ -258,19 +358,51 @@ impl SimulationPool for ThreadPool {
         #[cfg(not(feature = "sanity-check"))]
         let _ = expected_gen;
 
-        // Propagate any captured panic. If multiple workers panicked we
-        // propagate the lowest-indexed one; the rest are dropped. This
-        // matches `std::thread::scope` behaviour.
+        // Propagate any captured panic — drain-ALL shape (GH #157). The
+        // pre-#157 collector resumed the FIRST populated slot and left
+        // the rest: a latent defect for any multi-worker-panic dispatch
+        // (stale payloads spuriously re-propagated by the NEXT
+        // dispatch), made load-bearing by the dispatch-exclusion
+        // rejection above (a recursive overlap makes EVERY worker
+        // panic). Destructor-panic-safe order:
         //
-        // Note: we take() the panic out under the lock and then drop the
-        // guard BEFORE calling resume_unwind — otherwise the panic would
-        // unwind past the live MutexGuard and poison the mutex, breaking
-        // future dispatches on this pool.
+        //  1. `take()` EVERY slot into local storage first — the pool's
+        //     slots are all cleared no matter what foreign destructors
+        //     do below.
+        //  2. Drop each discarded payload inside `catch_unwind` — the
+        //     payloads are `Box<dyn Any + Send>` whose `Drop` may itself
+        //     panic; a naive take-and-drop mid-sequence would leak later
+        //     slots. Pool invariants must not depend on foreign `Drop`
+        //     behavior.
+        //  3. `resume_unwind` the lowest-indexed retained payload
+        //     (matches `std::thread::scope` behaviour). The guard taken
+        //     in step 1 is dropped per-slot BEFORE the unwind, so no
+        //     `MutexGuard` is alive when the panic propagates.
+        let mut captured: Vec<Box<dyn Any + Send + 'static>> = Vec::new();
         for slot in &self.shared.panic_slots {
             let panic_opt = slot.lock().expect("panic slot poisoned").take();
             if let Some(panic) = panic_opt {
-                std::panic::resume_unwind(panic);
+                captured.push(panic);
             }
+        }
+        if !captured.is_empty() {
+            let lowest = captured.remove(0);
+            for discarded in captured {
+                if let Err(nested) = catch_unwind(AssertUnwindSafe(move || drop(discarded))) {
+                    // The discarded payload's destructor panicked with a
+                    // NEW payload. Dropping `nested` here would run THAT
+                    // payload's destructor too — an adversarial payload
+                    // chain (each drop panicking with another
+                    // drop-panicking payload) would escape containment
+                    // mid-loop, unwind-drop the remaining `captured`
+                    // entries and `lowest`, and abort on a double panic.
+                    // A destructor that panics during containment
+                    // forfeits its payload's Drop: leak it deliberately
+                    // (codex 157-ii DIFF gate must-fix).
+                    std::mem::forget(nested);
+                }
+            }
+            std::panic::resume_unwind(lowest);
         }
     }
 }
@@ -518,5 +650,178 @@ mod tests {
         // Pool is dropped here, workers should exit cleanly.
 
         assert_eq!(counter.load(SeqCst), 4);
+    }
+
+    // =====================================================================
+    // GH #157 — dispatch-exclusion + panic-slot drain-all regressions.
+    // Each asserts all three of: rejection, termination (no deadlock, the
+    // in-flight dispatch completes), and subsequent pool REUSE.
+    // =====================================================================
+
+    /// Concurrent overlap: thread A dispatches a closure blocked on a
+    /// channel; thread B's overlapping dispatch panics deterministically
+    /// (rejection); A is then unblocked and completes (termination); a
+    /// fresh dispatch on the same pool succeeds (reuse).
+    #[test]
+    fn concurrent_dispatch_rejected_in_flight_completes_and_pool_reusable() {
+        let pool = Arc::new(ThreadPool::new(3));
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        // Sender/Receiver are !Sync; the dispatch closure must be Sync.
+        let release_rx = Mutex::new(release_rx);
+        let entered_tx = Mutex::new(entered_tx);
+
+        thread::scope(|s| {
+            let pool_a = Arc::clone(&pool);
+            let entered_tx = &entered_tx;
+            let release_rx = &release_rx;
+            let a = s.spawn(move || {
+                pool_a.run_per_worker(&|i| {
+                    if i == 0 {
+                        entered_tx.lock().unwrap().send(()).unwrap();
+                        release_rx.lock().unwrap().recv().unwrap();
+                    }
+                });
+            });
+
+            // Worker 0 is inside A's closure ⇒ A's dispatch entry has
+            // completed ⇒ `dispatch_active` is set.
+            entered_rx.recv().unwrap();
+
+            // Rejection: B's overlapping dispatch panics on B's own
+            // stack, without poisoning the pool or touching A.
+            let b_result = catch_unwind(AssertUnwindSafe(|| {
+                pool.run_per_worker(&|_i| {});
+            }));
+            let payload = b_result.expect_err("overlapping dispatch must be rejected");
+            let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+            assert!(
+                msg.contains("overlapping dispatch rejected"),
+                "rejection must be the dispatch-exclusion panic, got: {msg}"
+            );
+
+            // Termination: unblock A; its dispatch completes cleanly.
+            release_tx.send(()).unwrap();
+            a.join()
+                .expect("in-flight dispatch must complete untouched");
+        });
+
+        // Reuse: a fresh dispatch on the same pool succeeds.
+        let count = AtomicUsize::new(0);
+        pool.run_per_worker(&|_i| {
+            count.fetch_add(1, SeqCst);
+        });
+        assert_eq!(count.load(SeqCst), 3);
+    }
+
+    /// Nested overlap: EVERY worker attempts a recursive dispatch. Each
+    /// rejection panic is caught by that worker's `catch_unwind` and
+    /// stored, populating ALL panic slots; the outer dispatcher
+    /// propagates the lowest-indexed one and must DRAIN the rest (the
+    /// pre-#157 collector left them stale, to be spuriously re-raised by
+    /// the next dispatch) — pinned by TWO clean follow-up dispatches.
+    #[test]
+    fn nested_dispatch_from_every_worker_rejected_and_pool_reusable() {
+        let pool = ThreadPool::new(4);
+
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.run_per_worker(&|_i| {
+                // Recursive dispatch from inside a worker closure.
+                pool.run_per_worker(&|_j| {});
+            });
+        }));
+        let payload = result.expect_err("recursive dispatch must be rejected");
+        let msg = payload.downcast_ref::<&str>().copied().unwrap_or_default();
+        assert!(
+            msg.contains("overlapping dispatch rejected"),
+            "the propagated panic must be the dispatch-exclusion rejection, got: {msg}"
+        );
+
+        // Reuse, twice: the first clean dispatch would re-raise any slot
+        // the drain-all missed; the second proves no deferred residue.
+        let count = AtomicUsize::new(0);
+        pool.run_per_worker(&|_i| {
+            count.fetch_add(1, SeqCst);
+        });
+        assert_eq!(count.load(SeqCst), 4);
+        pool.run_per_worker(&|_i| {});
+    }
+
+    /// A panic payload whose `Drop` itself panics. The discarded-payload
+    /// containment (`catch_unwind` around each non-propagated payload's
+    /// drop) must still leave every slot cleared and the pool reusable —
+    /// pool invariants must not depend on foreign `Drop` behavior.
+    #[test]
+    fn drop_panicking_payload_contained_and_pool_reusable() {
+        struct DropBomb;
+        impl Drop for DropBomb {
+            fn drop(&mut self) {
+                panic!("DropBomb::drop");
+            }
+        }
+
+        let pool = ThreadPool::new(3);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.run_per_worker(&|_i| {
+                // Every worker panics with a drop-panicking payload; the
+                // two non-lowest payloads are discarded inside the
+                // pool's contained drops.
+                std::panic::panic_any(DropBomb);
+            });
+        }));
+        let payload = result.expect_err("worker panic must propagate");
+        // Dispose of the propagated DropBomb without double-panicking
+        // the test thread.
+        let _ = catch_unwind(AssertUnwindSafe(move || drop(payload)));
+
+        // Every slot was cleared despite the foreign panicking
+        // destructors; the pool is reusable with no stale panic.
+        let count = AtomicUsize::new(0);
+        pool.run_per_worker(&|_i| {
+            count.fetch_add(1, SeqCst);
+        });
+        assert_eq!(count.load(SeqCst), 3);
+        pool.run_per_worker(&|_i| {});
+    }
+
+    /// Adversarial payload CHAIN (codex 157-ii DIFF gate must-fix): a
+    /// payload whose `Drop` panics with ANOTHER drop-panicking payload.
+    /// The discarded-payload containment must not drop the nested
+    /// payload it catches (that drop would panic again, escaping
+    /// containment mid-loop and aborting on a double panic) — it leaks
+    /// the nested payload instead, leaving every slot cleared and the
+    /// pool reusable.
+    #[test]
+    fn chained_drop_panicking_payload_contained_and_pool_reusable() {
+        struct ChainBomb(u8);
+        impl Drop for ChainBomb {
+            fn drop(&mut self) {
+                if self.0 > 0 {
+                    std::panic::panic_any(ChainBomb(self.0 - 1));
+                } else {
+                    panic!("ChainBomb bottom");
+                }
+            }
+        }
+
+        let pool = ThreadPool::new(3);
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            pool.run_per_worker(&|_i| {
+                std::panic::panic_any(ChainBomb(2));
+            });
+        }));
+        let payload = result.expect_err("worker panic must propagate");
+        // The propagated lowest payload is a ChainBomb — forfeit its
+        // Drop the same way the pool does for nested payloads.
+        std::mem::forget(payload);
+
+        // Containment held against the chain: slots cleared, pool
+        // reusable, no stale panic.
+        let count = AtomicUsize::new(0);
+        pool.run_per_worker(&|_i| {
+            count.fetch_add(1, SeqCst);
+        });
+        assert_eq!(count.load(SeqCst), 3);
+        pool.run_per_worker(&|_i| {});
     }
 }

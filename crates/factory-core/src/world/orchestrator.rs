@@ -577,6 +577,42 @@ impl Universe {
         self.pool.worker_count()
     }
 
+    /// Runs `f(worker_idx)` once on every simulation worker,
+    /// concurrently, and returns after all complete — the scoped
+    /// worker-broadcast seam for composition addons (GH #157).
+    /// Forwards to the pool's
+    /// [`SimulationPool::run_per_worker`](crate::execution::SimulationPool::run_per_worker);
+    /// [`Self::thread_count`] is the bin-construction input.
+    ///
+    /// **Contract** (the documented home for addon-side callers):
+    ///
+    /// * **Broadcast-barrier semantics** — every worker runs `f`
+    ///   exactly once; the call blocks until all invocations return.
+    ///   `f` may borrow non-`'static` data (scoped dispatch).
+    /// * **Dispatches must not overlap** — enforced by the pool, not
+    ///   by caller discipline: the default [`ThreadPool`]
+    ///   unconditionally panics on a concurrent or recursive dispatch
+    ///   (see the `SimulationPool` dispatch-exclusion contract).
+    ///   Production callers (addon hooks under `CompositionDriver::run`)
+    ///   execute in the driver's sequential sections, where overlap
+    ///   cannot arise.
+    /// * **Affinity** — partition work by `id.idx() % thread_count()`
+    ///   (the same partition as the segment wave,
+    ///   [`Self::run_closed_tick_core_wave`]) so per-segment work runs
+    ///   on the OS thread whose L1/L2 just ran that segment's wave
+    ///   slot.
+    ///
+    /// This scoped method is deliberately the ONLY exposure of the
+    /// pool to addons — a raw `&Arc<dyn SimulationPool>` accessor would
+    /// invite stashing + concurrent dispatch against the
+    /// `'static`-transmute soundness argument in
+    /// [`ThreadPool::run_per_worker`](crate::execution::ThreadPool).
+    ///
+    /// [`ThreadPool`]: crate::execution::ThreadPool
+    pub fn run_on_simulation_workers(&self, f: &(dyn Fn(usize) + Sync)) {
+        self.pool.run_per_worker(f);
+    }
+
     // =========================================================================
     // World management
     // =========================================================================

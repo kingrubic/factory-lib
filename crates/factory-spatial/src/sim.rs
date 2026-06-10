@@ -3335,17 +3335,20 @@ impl SpatialSim {
     pub fn sync_capacity_and_swap(&mut self, core: &Universe) {
         let _span = info_span!("sync_phase").entered();
 
-        // Capacity-broadcast bookkeeping (unchanged): pull
-        // outgoing_capacity from each segment, distribute back into
-        // each segment's supplier cache for the next scheduling
-        // cycle, and swap drone-queue buffers.
-        // Same `all_segments_with_ids()` order as `collect` (§2);
-        // `drone_queues` moved to `SpatialSim.segment_spatial`
+        // Capacity-broadcast bookkeeping: pull outgoing_capacity from
+        // each segment, distribute back into each segment's supplier
+        // cache for the next scheduling cycle, and swap drone-queue
+        // buffers. `drone_queues` moved to `SpatialSim.segment_spatial`
         // (factory-spatial Step 5a-i, Blocker B). Only the spatial
-        // `Mutex` is touched (no segment lock); the two per-segment
-        // halves (drain `outgoing_capacity`, then
-        // `supplier_cache.apply_updates` + `swap_buffers`) keep their
-        // exact order.
+        // `Mutex` is touched (no segment lock).
+        //
+        // The GATHER stays SEQUENTIAL in exact `all_segments_with_ids()`
+        // order (same order as `collect`, §2): the concatenated batch
+        // order is scheduler input — same-key `apply_updates`
+        // duplicates resolve by position (#158 territory — do NOT
+        // perturb). The post-gen broadcast above has fully completed
+        // (broadcast-barrier return), so every segment's demand-gen /
+        // rebroadcast output is visible here.
         let mut all_capacity_updates: Vec<factory_spatial_types::CapacityUpdate> = Vec::new();
         for (seg_id, _segment_arc) in core.all_segments_with_ids() {
             all_capacity_updates.extend(
@@ -3359,20 +3362,38 @@ impl SpatialSim {
             );
         }
 
+        // The SCATTER half (per-segment `apply_updates` +
+        // `swap_buffers`) is a second worker broadcast (GH #157): each
+        // segment consumes the SAME shared update batch in the same
+        // within-batch order, so per-segment results are independent of
+        // cross-segment scheduling; bins reuse the wave's
+        // `idx % thread_count()` partition for cache affinity. The two
+        // per-segment halves (drain `outgoing_capacity` in the gather,
+        // then `apply_updates` + `swap_buffers` here) keep their exact
+        // order.
         let current_tick = core.current_tick();
+        let worker_count = core.thread_count();
+        let mut segment_bins: Vec<Vec<SegmentId>> = (0..worker_count).map(|_| Vec::new()).collect();
         for (seg_id, _segment_arc) in core.all_segments_with_ids() {
-            let mut spatial = self
-                .segment_spatial
-                .get(&seg_id)
-                .expect("segment_spatial entry missing")
-                .lock()
-                .expect("spatial lock poisoned");
-            let queues = spatial.drone_queues_mut();
-            queues
-                .supplier_cache_mut()
-                .apply_updates(&all_capacity_updates, current_tick);
-            queues.swap_buffers();
+            segment_bins[seg_id.idx() % worker_count].push(seg_id);
         }
+        let segment_bins = &segment_bins;
+        let segment_spatial = &self.segment_spatial;
+        let all_capacity_updates = &all_capacity_updates;
+        core.run_on_simulation_workers(&|worker_idx| {
+            for seg_id in &segment_bins[worker_idx] {
+                let mut spatial = segment_spatial
+                    .get(seg_id)
+                    .expect("segment_spatial entry missing")
+                    .lock()
+                    .expect("spatial lock poisoned");
+                let queues = spatial.drone_queues_mut();
+                queues
+                    .supplier_cache_mut()
+                    .apply_updates(all_capacity_updates, current_tick);
+                queues.swap_buffers();
+            }
+        });
     }
 }
 
@@ -4860,72 +4881,112 @@ impl crate::composition::Addon for SpatialSim {
         let current_tick = core.current_tick();
 
         // -- drone post-gen: generate outgoing drone messages for the
-        // next tick's drone phase. Same `all_segments_with_ids()` order
-        // as the pre-phase drain; runs after the orchestrator's
-        // `run_closed_tick_core_wave()`.
-        for (seg_id, segment_arc) in core.all_segments_with_ids() {
-            let mut segment = segment_arc.lock().expect("segment lock poisoned");
-            let mut spatial = self
-                .segment_spatial
-                .get(&seg_id)
-                .expect("segment_spatial entry missing")
-                .lock()
-                .expect("spatial lock poisoned");
-            // GH #157: reconstruct the per-pickup capacity rebroadcast
-            // from the wave's applied-withdraw log (core applied the
-            // substrate effects at the wave head; this addon consumes
-            // the observation channel). #113 holds: Dispatch applied in
-            // `pre_core` ⇒ the `PortSupplyJoined` join sees
-            // post-Dispatch reservoir values, identical to the
-            // pre-#157 pre-core ordering. Runs at the loop HEAD so the
-            // rebroadcast keeps its position before demand-gen /
-            // periodic capacity broadcasts within each segment.
-            let applied_port_withdraws = segment.take_applied_port_withdraws();
-            spatial.rebuild_pickup_broadcasts(&applied_port_withdraws, current_tick);
-            // Drain the `Segment.port_observables` **tick-time** wake
-            // channel (#106). The commit-time half is separate and
-            // drains synchronously inside `commit_segment_batch_paired`
-            // from `CommitResult.port_observables`; this drain does not
-            // see commit-time pushes.
-            //
-            // Apply station wakes onto the spatial-owned `is_awake`
-            // BEFORE `generate_demand_requests` reads it. The
-            // `take_port_observables()` accessor's mem::take semantics
-            // release the `&mut segment` field borrow so the
-            // subsequent `segment.port_power_parts_mut()` can acquire
-            // its multi-field borrow. The wake's
-            // `wake_trace::record_immediate(WakeKind::Station, idx)`
-            // lands in the ambient tick bucket the orchestrator stamped
-            // at tick start.
-            let observables = segment.take_port_observables();
-            for obs in observables {
-                spatial.station_index_mut().wake(obs.port.port.station);
+        // next tick's drone phase — ONE worker broadcast (GH #157,
+        // the measured perf payload: the sequential walk was ~48% of
+        // tick at 768 segments). Segments are binned by
+        // `idx % thread_count()` — the SAME partition as the wave
+        // (`run_closed_tick_core_wave`), so segment X's post-gen runs
+        // on the OS thread whose L1/L2 just ran its wave slot.
+        //
+        // Disjointness: per-segment `Mutex<Segment>` +
+        // `Mutex<SegmentSpatialState>`, bins are disjoint, and the
+        // shared addon state captured below is read-only (`&self`
+        // captures in a `Fn(usize) + Sync` closure). Per-segment
+        // outputs (drone_queues pushes, `next_request_id` allocation)
+        // are segment-local, so per-segment results are identical to
+        // the sequential order's; wake-trace buckets sort before
+        // hashing, so cross-thread append order is irrelevant. Lock
+        // order is uniform (segment then spatial, as everywhere) and
+        // bins are disjoint ⇒ no deadlock surface. The #156 scheduler
+        // worker (NOT a pool worker) may still be computing
+        // concurrently — it owns `DroneNetwork` state per the hand-off
+        // contract; this loop touches only segment + segment-spatial
+        // state. Mirrors run the same broadcast (a 1-worker pool
+        // degenerates to today's sequential order).
+        {
+            let _span = info_span!("segment_post_gen").entered();
+            let worker_count = core.thread_count();
+            type SegmentBinEntry<'a> = (SegmentId, &'a Arc<Mutex<Segment>>);
+            let mut segment_bins: Vec<Vec<SegmentBinEntry<'_>>> =
+                (0..worker_count).map(|_| Vec::new()).collect();
+            for (seg_id, segment_arc) in core.all_segments_with_ids() {
+                segment_bins[seg_id.idx() % worker_count].push((seg_id, segment_arc));
             }
-            let (port, power, id, ctick) = segment.port_power_parts_mut();
-            crate::segment_spatial_state::generate_demand_requests(
-                port,
-                &mut spatial,
-                id,
-                ctick,
-                &*power,
-                &self.transport_cost_registry,
-                &self.network_config_ids,
-            );
-            crate::segment_spatial_state::maybe_broadcast_capacity_updates(
-                port,
-                &mut spatial,
-                id,
-                ctick,
-                &*power,
-            );
-            // Conservation invariant `available + in_flight ==
-            // drone_count` (D2): spatial owns both halves of the data;
-            // `is_alive` stays core-authoritative and gets passed in.
-            // `#[cfg(feature = "sanity-check")]` gated inside the
-            // method ⇒ zero release cost.
-            spatial
-                .station_index()
-                .sanity_check_against_is_alive(port.station_arrays().is_alive_bitmap());
+            let segment_bins = &segment_bins;
+            let segment_spatial = &self.segment_spatial;
+            let transport_cost_registry = &self.transport_cost_registry;
+            let network_config_ids = &self.network_config_ids;
+            core.run_on_simulation_workers(&|worker_idx| {
+                for (seg_id, segment_arc) in &segment_bins[worker_idx] {
+                    let mut segment = segment_arc.lock().expect("segment lock poisoned");
+                    let mut spatial = segment_spatial
+                        .get(seg_id)
+                        .expect("segment_spatial entry missing")
+                        .lock()
+                        .expect("spatial lock poisoned");
+                    // GH #157: reconstruct the per-pickup capacity
+                    // rebroadcast from the wave's applied-withdraw log
+                    // (core applied the substrate effects at the wave
+                    // head; this addon consumes the observation
+                    // channel). #113 holds: Dispatch applied in
+                    // `pre_core` ⇒ the `PortSupplyJoined` join sees
+                    // post-Dispatch reservoir values, identical to the
+                    // pre-#157 pre-core ordering. Runs at the loop HEAD
+                    // so the rebroadcast keeps its position before
+                    // demand-gen / periodic capacity broadcasts within
+                    // each segment.
+                    let applied_port_withdraws = segment.take_applied_port_withdraws();
+                    spatial.rebuild_pickup_broadcasts(&applied_port_withdraws, current_tick);
+                    // Drain the `Segment.port_observables` **tick-time**
+                    // wake channel (#106). The commit-time half is
+                    // separate and drains synchronously inside
+                    // `commit_segment_batch_paired` from
+                    // `CommitResult.port_observables`; this drain does
+                    // not see commit-time pushes.
+                    //
+                    // Apply station wakes onto the spatial-owned
+                    // `is_awake` BEFORE `generate_demand_requests` reads
+                    // it. The `take_port_observables()` accessor's
+                    // mem::take semantics release the `&mut segment`
+                    // field borrow so the subsequent
+                    // `segment.port_power_parts_mut()` can acquire its
+                    // multi-field borrow. The wake's
+                    // `wake_trace::record_immediate(WakeKind::Station,
+                    // idx)` lands in the ambient tick bucket the
+                    // orchestrator stamped at tick start (the bucket
+                    // sorts before hashing — append order across
+                    // workers is irrelevant).
+                    let observables = segment.take_port_observables();
+                    for obs in observables {
+                        spatial.station_index_mut().wake(obs.port.port.station);
+                    }
+                    let (port, power, id, ctick) = segment.port_power_parts_mut();
+                    crate::segment_spatial_state::generate_demand_requests(
+                        port,
+                        &mut spatial,
+                        id,
+                        ctick,
+                        &*power,
+                        transport_cost_registry,
+                        network_config_ids,
+                    );
+                    crate::segment_spatial_state::maybe_broadcast_capacity_updates(
+                        port,
+                        &mut spatial,
+                        id,
+                        ctick,
+                        &*power,
+                    );
+                    // Conservation invariant `available + in_flight ==
+                    // drone_count` (D2): spatial owns both halves of the
+                    // data; `is_alive` stays core-authoritative and gets
+                    // passed in. `#[cfg(feature = "sanity-check")]`
+                    // gated inside the method ⇒ zero release cost.
+                    spatial
+                        .station_index()
+                        .sanity_check_against_is_alive(port.station_arrays().is_alive_bitmap());
+                }
+            });
         }
 
         // ---- Phase 8: capacity-bookkeeping + buffer swap (post-core,

@@ -3321,9 +3321,17 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 /// engaged. Conservation against demanders is NOT a viable check
 /// here because the 70-tick round trip means deliveries don't complete
 /// within the 30-tick window.
-#[test]
-fn dispatch_contract_gate_no_phantom_flight_push() {
-    let mut universe = Universe::new();
+///
+/// GH #157: runs at BOTH worker counts (sequential + 4 workers) — the
+/// post-Dispatch join input (`rebuild_pickup_broadcasts` consuming the
+/// wave's applied log against the `pre_core`-drained reservoir) must
+/// hold under the parallelized `post_core` broadcast too.
+fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
     let mut spatial = SpatialSim::new();
     let world = universe.add_world(factory_spatial_types::WorldCoords::default());
     let (_, power_net_supplier) = create_segment_power_network(&mut universe, world);
@@ -3430,4 +3438,16 @@ fn dispatch_contract_gate_no_phantom_flight_push() {
          inside this 30-tick window. \
          (supplier_remaining = {supplier_remaining}, initial = {initial_supplier_items})."
     );
+}
+
+#[test]
+fn dispatch_contract_gate_no_phantom_flight_push() {
+    run_dispatch_contract_gate_no_phantom_flight_push(1);
+}
+
+/// GH #157 multi-worker matrix entry: same #113 regression under the
+/// parallelized `post_core` broadcasts.
+#[test]
+fn dispatch_contract_gate_no_phantom_flight_push_parallel4() {
+    run_dispatch_contract_gate_no_phantom_flight_push(4);
 }

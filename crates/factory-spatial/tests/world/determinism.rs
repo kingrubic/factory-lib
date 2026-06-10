@@ -167,6 +167,142 @@ fn world_state_hash_drone_determinism_parallel() {
     run_drone_state_hash_determinism(4);
 }
 
+// =========================================================================
+// GH #157 — post_core worker-broadcast equivalence (workers 1 vs 4)
+// =========================================================================
+
+/// Runs the drone scenario at `thread_count` and returns the per-tick
+/// `(state_hash, wake_trace rolling hash)` trajectories. `wake_trace`
+/// is process-global ambient state — sound here because nextest runs
+/// each test in its own process and the two runs within a test are
+/// strictly sequential, each behind its own `reset()`.
+fn drone_trajectories(thread_count: usize) -> (Vec<u64>, Vec<u64>) {
+    factory_core::utils::wake_trace::reset();
+    let (mut universe, mut spatial) = build_drone_universe(thread_count);
+    let mut state_traj = Vec::with_capacity(DRONE_TICK_COUNT as usize);
+    let mut wake_traj = Vec::with_capacity(DRONE_TICK_COUNT as usize);
+    for _ in 0..DRONE_TICK_COUNT {
+        spatial.tick(&mut universe);
+        state_traj.push(spatial.state_hash(&universe));
+        wake_traj.push(factory_core::utils::wake_trace::rolling_hash());
+    }
+    (state_traj, wake_traj)
+}
+
+/// GH #157 parallelized the addon's `post_core` (the per-segment
+/// post-gen loop + the capacity-scatter half of
+/// `sync_capacity_and_swap`) over the simulation workers. The state AND
+/// wake trajectories must be worker-count-INVARIANT: workers 1 vs 4,
+/// cross-compared every tick. (The `*_determinism_*` siblings above
+/// only compare same-config runs — they would miss a deterministic-but-
+/// different parallel schedule.) The wake half is real teeth only under
+/// `--all-features` / `wake-trace` (the rolling hash is 0 otherwise);
+/// the state half always bites.
+#[test]
+fn drone_parallel_trajectory_matches_sequential() {
+    let (state_seq, wake_seq) = drone_trajectories(1);
+    let (state_par, wake_par) = drone_trajectories(4);
+
+    if let Some(tick) = state_seq.iter().zip(&state_par).position(|(a, b)| a != b) {
+        panic!(
+            "state trajectory diverged between workers 1 and 4 at tick {tick}: \
+             {:016x} vs {:016x}",
+            state_seq[tick], state_par[tick]
+        );
+    }
+    if let Some(tick) = wake_seq.iter().zip(&wake_par).position(|(a, b)| a != b) {
+        panic!(
+            "wake trajectory diverged between workers 1 and 4 at tick {tick}: \
+             {:016x} vs {:016x}",
+            wake_seq[tick], wake_par[tick]
+        );
+    }
+}
+
+/// GH #157: duplicate SAME-key `CapacityUpdate`s within one gather
+/// batch resolve by position (`SupplierCache::apply_updates`
+/// REPLACE-per-key — last wins), and the resolution is worker-count
+/// invariant: the gather stays sequential in `all_segments_with_ids()`
+/// order, and the parallel scatter hands every segment the same batch
+/// in the same within-batch order.
+#[test]
+fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
+    use factory_spatial_types::CapacityUpdate;
+    use factory_types::{DroneNetworkId, StationId, StationRef, StationSlotId};
+
+    let mut observed = Vec::new();
+    for thread_count in [1usize, 4] {
+        let (mut universe, mut spatial) = build_drone_universe(thread_count);
+        for _ in 0..4 {
+            spatial.tick(&mut universe);
+        }
+        let supplier_seg = SegmentId::new(0, 0);
+        let demander_seg = SegmentId::new(1, 0);
+        let key_station = StationRef::new(supplier_seg, StationId::new(0));
+        let mk = |available: u16| CapacityUpdate {
+            supplier: key_station,
+            slot_id: StationSlotId(0),
+            item_type: ITEM,
+            available,
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            tick: universe.current_tick(),
+            push_enabled: false,
+            available_local_drones: 1,
+            available_global_drones: 0,
+            available_energy: 1000,
+        };
+        // Stage two same-key updates in DIFFERENT segments' outgoing
+        // queues (between ticks the outgoing buffers are empty, so
+        // these two are the whole batch): the gather concatenates
+        // per-segment queues in `all_segments_with_ids()` order —
+        // segment 0's update(7) before segment 1's update(3) — so what
+        // last-wins resolution pins here is the CROSS-SEGMENT
+        // concatenation order (the load-bearing sequential-gather
+        // guarantee), not just within-queue order.
+        {
+            let arc = spatial
+                .segment_spatial(supplier_seg)
+                .expect("supplier spatial");
+            let mut sp = arc.lock().expect("spatial lock poisoned");
+            sp.drone_queues_mut().push_capacity_update(mk(7));
+        }
+        {
+            let arc = spatial
+                .segment_spatial(demander_seg)
+                .expect("demander spatial");
+            let mut sp = arc.lock().expect("spatial lock poisoned");
+            sp.drone_queues_mut().push_capacity_update(mk(3));
+        }
+        spatial.sync_capacity_and_swap(&universe);
+
+        // Read from segment 2 — a vantage that staged neither update.
+        let arc = spatial
+            .segment_spatial(SegmentId::new(2, 0))
+            .expect("second demander spatial");
+        let sp = arc.lock().expect("spatial lock poisoned");
+        let found = sp.drone_queues().supplier_cache().find_suppliers_sorted(
+            ITEM,
+            1,
+            GlobalPosition::at_origin(30, 0),
+        );
+        let entry = found
+            .iter()
+            .find(|(st, slot, _, _)| *st == key_station && *slot == StationSlotId(0))
+            .expect("staged supplier entry must be present in the demander's cache");
+        assert_eq!(
+            entry.2.available, 3,
+            "same-key duplicates in one gather must resolve by CROSS-SEGMENT gather \
+             position — last wins (workers={thread_count})"
+        );
+        observed.push(entry.2.available);
+    }
+    assert_eq!(
+        observed[0], observed[1],
+        "resolution must be worker-count invariant"
+    );
+}
+
 /// Reproduces the gh #68 panic shape: 1 supplier seeded with finite items,
 /// 2 demanders pulling from it. Once the supplier slot drains, demander B's
 /// request can never match; the network-side `expire_old_demands` path
