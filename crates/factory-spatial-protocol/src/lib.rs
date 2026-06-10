@@ -331,7 +331,7 @@ impl SpatialTick {
 ///   `SpatialWorldBundle.segment_spatial` → `SaveBlob`).
 ///   `SchedulerEventKindTag` gains the matching `DeliveryCleanup`
 ///   discriminant for cancel-lane masking. The pre-#121 `pending_requests`
-///   cleanup inline in `apply_core_effect`'s `PortDeposit` arm is
+///   cleanup inline in the substrate `PortDeposit` arm is
 ///   relocated to `apply_scheduler_event`'s new `DeliveryCleanup`
 ///   arm; `SpatialSim::enqueue_flight_events` /
 ///   `collect_flight_events` enqueue the cleanup at delivery_tick

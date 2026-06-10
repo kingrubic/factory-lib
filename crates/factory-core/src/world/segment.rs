@@ -1,5 +1,8 @@
 use crate::drone::config::StationConfig;
-use crate::drone::{PortObservable, SegmentPortState, StationInfoCoreFields, StationSlotInfo};
+use crate::drone::{
+    AppliedPortWithdraw, CoreEffect, PortObservable, SegmentPortState, StationInfoCoreFields,
+    StationSlotInfo,
+};
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
     FluidBuffers, FluidNetwork, FluidNodeGraph, FluidTankArrays, PassiveFluidSourceArrays,
@@ -271,6 +274,35 @@ pub struct Segment {
     #[cfg(debug_assertions)]
     #[rkyv(with = rkyv::with::Skip)]
     port_observables_drain_count: u8,
+    /// GH #157: the per-tick applied-withdraw log — one
+    /// [`AppliedPortWithdraw`] per `CoreEffect::PortWithdraw` the wave-head
+    /// [`Self::apply_due_port_effects`] applied, in exact application
+    /// order. Sibling channel to [`Self::port_observables`] with the same
+    /// lifecycle: filled during `run_closed_tick_core_wave` (the wave-head
+    /// apply), drained once per tick by the spatial addon's `post_core`
+    /// (`take_applied_port_withdraws()` →
+    /// `SegmentSpatialState::rebuild_pickup_broadcasts`), empty at every
+    /// tick boundary by construction.
+    ///
+    /// Feeds the **advisory** supplier-cache freshness rebroadcast; the
+    /// ordering-critical signal is the #113 post-Dispatch drone-count
+    /// join (PUSH race surface), and the cargo over-commit gate is the
+    /// commit-time reservation, not this channel. Payload thinning is
+    /// tracked in GH #158.
+    ///
+    /// `#[rkyv(with = Skip)]` ⇒ excluded from snapshot / save /
+    /// `state_hash` (pure within-tick scratch). The sanity-check assert
+    /// in `SpatialSim::pre_core` enforces "empty at tick start" via
+    /// [`Self::applied_port_withdraws_len_for_sanity_check`].
+    #[rkyv(with = rkyv::with::Skip)]
+    pub(super) applied_port_withdraws: Vec<AppliedPortWithdraw>,
+    /// Channel-ownership debug counter for
+    /// [`Self::take_applied_port_withdraws`] (#121 pattern, same shape as
+    /// [`Self::port_observables_drain_count`]). Reset by
+    /// [`Self::reset_per_tick_drain_counters`].
+    #[cfg(debug_assertions)]
+    #[rkyv(with = rkyv::with::Skip)]
+    applied_port_withdraws_drain_count: u8,
     /// Pre-computed upstream belts for each factory (edges where to.node == Factory(id)).
     /// Indexed by FactoryId.0 for O(1) lookup, replacing O(E) edge scans.
     #[rkyv(with = rkyv::with::Skip)]
@@ -651,6 +683,12 @@ impl Segment {
             port_observables: Vec::new(),
             #[cfg(debug_assertions)]
             port_observables_drain_count: 0,
+            // GH #157: per-tick applied-withdraw log (sibling channel to
+            // `port_observables`, same lifecycle — filled by the
+            // wave-head apply, drained in `SpatialSim::post_core`).
+            applied_port_withdraws: Vec::new(),
+            #[cfg(debug_assertions)]
+            applied_port_withdraws_drain_count: 0,
             // Entity-to-belt indices (will be computed below)
             factory_to_upstream_belts: FlatVecMap::new(),
             factory_to_downstream_belts: FlatVecMap::new(),
@@ -2009,6 +2047,208 @@ impl Segment {
         self.port_observables.push(observable);
     }
 
+    /// GH #157: applies every queued substrate effect due at exactly
+    /// `current_tick` — the **wave-head apply**. Core owns the
+    /// `effect_apply_queue` drain: called once per segment per tick at
+    /// the head of [`super::Universe::prepare_and_run_segment`], on the
+    /// segment's pinned wave worker, under the same lock hold as
+    /// `segment.run()` — so this tick's effects are observable to this
+    /// segment's same-tick `run()` (deposit-before-belt-pull), and any
+    /// addon `pre_core` enqueue (same-tick included) lands before the
+    /// drain regardless of composition slice order.
+    ///
+    /// Addons are pure **producers** on this channel
+    /// ([`SegmentPortState::enqueue_effect`]); a tick-time addon drain
+    /// trips the #121 channel-ownership counter
+    /// ([`SegmentPortState::drain_effects_at`]). A `post_core` producer
+    /// must future-stamp (`>= current_tick + 1`); a same-tick `post_core`
+    /// enqueue is caught by the #152 stale-key assert at the next wave
+    /// drain. Cancel sweeps (`sweep_effects`) are addon `pre_core` work
+    /// and therefore always complete before this drain.
+    ///
+    /// Per-arm behavior (each substrate-only; #119 station-slot ABA
+    /// gate validates `is_valid && generation == stamp` before any
+    /// mutation — a mismatch is a silent skip, the NEW occupant's row
+    /// must not be touched):
+    /// * `PortWithdraw` — `remove_items` (items + `reserved_outgoing`
+    ///   atomically; sets `became_non_full`) →
+    ///   [`SegmentPortState::snapshot_port_observable`] (captured
+    ///   post-apply, pre-`run()`) → push an [`AppliedPortWithdraw`]
+    ///   onto the per-tick applied log (drained by the spatial addon's
+    ///   `post_core` for the capacity rebroadcast) → station cache
+    ///   dirty mark. **No wake.**
+    /// * `PortDeposit` — `add_items` (sets `became_non_empty`) →
+    ///   [`Self::wake_station`] (the same core wake the in-wave
+    ///   charging path uses: dirty mark + a [`PortObservable`] push;
+    ///   the spatial `is_awake` flip happens at the addon's `post_core`
+    ///   observable drain, before demand-gen reads it). ABA skip
+    ///   suppresses the deposit AND the wake. The demander-side
+    ///   reservation clear rides the drone-private
+    ///   `SchedulerEventKind::DeliveryCleanup` event, applied by the
+    ///   spatial addon's `pre_core` scheduler-event drain — the
+    ///   cleanup and this deposit touch disjoint saturating fields
+    ///   (`reserved_incoming` vs `item_count`), so the
+    ///   spatial-before-substrate order is state-equivalent.
+    /// * `PortEnergyWithdraw` — owner-station ABA gate **before** the
+    ///   `power_consumer_id` resolution (a stale-then-reused owner
+    ///   never reaches `consume_amount`) → infallible post-#118
+    ///   `consume_amount` debit (precondition: the flight-commit
+    ///   `PortEnergyReserve`). **No wake, no dirty mark**
+    ///   (`energy_level` is eventually-consistent). Within-Vec order
+    ///   keeps EnergyWithdraw-before-Withdraw exactly as enqueued.
+    /// * `PortReserve` — defensive: never enqueued (`EffectKind` has no
+    ///   Reserve tag); demand-gen applies it in place via
+    ///   [`SegmentPortState::apply_port_reserve`].
+    /// * `PortEnergyReserve` — `unreachable!`: applied in-place at
+    ///   flight commit, never enqueued.
+    ///
+    /// The per-arm `port/node.segment != self.id` misroute guard is a
+    /// defensive no-op (callers route effects onto the owning segment).
+    pub fn apply_due_port_effects(&mut self, current_tick: Ticks) {
+        let effects = self.port_state.drain_effects_at(current_tick);
+        for ee in &effects {
+            match ee.effect {
+                CoreEffect::PortReserve { port: cp, qty } => {
+                    if cp.segment != self.id {
+                        continue;
+                    }
+                    let _ = self.port_state.apply_port_reserve(cp, qty);
+                }
+                CoreEffect::PortWithdraw {
+                    port: cp,
+                    station_generation,
+                    item,
+                    qty,
+                } => {
+                    if cp.segment != self.id {
+                        continue;
+                    }
+                    // #119: station-slot ABA defense. Skip silently if
+                    // the supplier was tombstoned (`!is_valid`) or
+                    // reused (generation mismatch) since enqueue. Both
+                    // predicates are required — a tombstoned-but-not-
+                    // yet-reused slot keeps its pre-tombstone
+                    // `generations[idx]`, so the generation check alone
+                    // would falsely match. No `remove_items`, no
+                    // `AppliedPortWithdraw` (so no rebroadcast against
+                    // the stale identity), no dirty mark.
+                    let st = cp.port.station;
+                    if !self
+                        .port_state
+                        .station_arrays
+                        .station_aba_ok(st, station_generation)
+                    {
+                        continue;
+                    }
+                    self.port_state
+                        .station_arrays
+                        .remove_items(st, cp.port.slot, qty);
+                    // Phase 7c (#106): pure-core observable; the spatial
+                    // join (`coordinates`, `network_id`, drone counts)
+                    // happens consumer-side in
+                    // `rebuild_pickup_broadcasts` via
+                    // `PortSupplyJoined::from_observable_and_index`.
+                    let observable = self.port_state.snapshot_port_observable(
+                        self.id,
+                        st,
+                        cp.port.slot,
+                        &self.power_buffers,
+                    );
+                    self.applied_port_withdraws.push(AppliedPortWithdraw {
+                        port: cp,
+                        item,
+                        observable,
+                    });
+                    // Slot state (`item_count`, `reserved_outgoing`)
+                    // changed — mark for the client cache sync (the
+                    // `client-cache-tracking` cfg lives in the
+                    // `CacheTracking` method body, never at callsites).
+                    self.mark_station_dirty(st);
+                }
+                CoreEffect::PortDeposit {
+                    port: cp,
+                    station_generation,
+                    qty,
+                    ..
+                } => {
+                    if cp.segment != self.id {
+                        continue;
+                    }
+                    // #119: ABA skip suppresses the deposit AND the
+                    // wake — a stale wake on the NEW demander would
+                    // advertise wake-state on a slot that didn't
+                    // actually receive items.
+                    let st = cp.port.station;
+                    if !self
+                        .port_state
+                        .station_arrays
+                        .station_aba_ok(st, station_generation)
+                    {
+                        continue;
+                    }
+                    self.port_state
+                        .station_arrays
+                        .add_items(st, cp.port.slot, qty);
+                    // Wake intrinsic to items arriving (closed-core-
+                    // boundary §2.4) — dirty mark + observable push;
+                    // the spatial `is_awake` flip rides the `post_core`
+                    // observable drain, before demand-gen reads it.
+                    self.wake_station(st);
+                }
+                CoreEffect::PortEnergyReserve { .. } => {
+                    // #118: `PortEnergyReserve` is applied in-place at
+                    // flight commit via
+                    // `SegmentPortState::apply_port_energy_reserve`. It
+                    // is never enqueued onto `effect_apply_queue` —
+                    // `EffectKind` intentionally has no `EnergyReserve`
+                    // discriminant, mirroring `PortReserve`. If this
+                    // arm fires, an unknown caller has pushed an
+                    // `EnergyReserve` into the queue.
+                    unreachable!(
+                        "PortEnergyReserve is applied in-place at flight commit; \
+                         never enqueued onto effect_apply_queue (correlation={:?})",
+                        ee.correlation
+                    );
+                }
+                CoreEffect::PortEnergyWithdraw {
+                    node,
+                    station_generation,
+                    qty,
+                } => {
+                    if node.segment != self.id {
+                        continue;
+                    }
+                    // #119 station-slot ABA defense: validate the OWNER
+                    // station's liveness + generation BEFORE resolving
+                    // `power_consumer_id`. If the owner was
+                    // tombstoned/reused since enqueue, OLD's
+                    // `reserved_energy` was zeroed at tombstone AND its
+                    // `PowerConsumerId` slot is dead — the lookup would
+                    // return either the NEW occupant (slot reused) or a
+                    // stale dangling id. Either way, `consume_amount`
+                    // must not run.
+                    let st = node.port.station;
+                    if !self
+                        .port_state
+                        .station_arrays
+                        .station_aba_ok(st, station_generation)
+                    {
+                        continue;
+                    }
+                    // Post-#118 `consume_amount` is infallible
+                    // bookkeeping: its precondition is the prior
+                    // flight-commit `PortEnergyReserve`, so
+                    // `reserved_energy[consumer] >= qty` is guaranteed.
+                    // The agent-side reservoir decrement rides the
+                    // spatial `SchedulerEventKind::Dispatch` event,
+                    // applied by the addon's `pre_core` drain.
+                    let consumer_id = self.port_state.station_arrays.power_consumer_id(st);
+                    self.power_buffers.consume_amount(consumer_id, qty);
+                }
+            }
+        }
+    }
+
     /// Phase 7c (#106): cross-crate drain of the per-segment
     /// **tick-time** [`PortObservable`] log. Called by
     /// `factory_spatial::SpatialSim::post_core` to apply tick-time
@@ -2052,9 +2292,55 @@ impl Segment {
         std::mem::take(&mut self.port_observables)
     }
 
-    /// Reset the per-tick drain counters for the two
+    /// GH #157: cross-crate drain of the per-segment per-tick
+    /// [`AppliedPortWithdraw`] log filled by the wave-head
+    /// [`Self::apply_due_port_effects`]. Called by
+    /// `factory_spatial::SpatialSim::post_core` (the head of its
+    /// per-segment loop) to feed
+    /// `SegmentSpatialState::rebuild_pickup_broadcasts` — the
+    /// capacity-rebroadcast reconstruction consumes the wave's applied
+    /// log with post-Dispatch reservoir state (#113), exactly as the
+    /// pre-#157 pre-core drain did.
+    ///
+    /// Returns the current Vec and replaces the field with an empty Vec
+    /// — the post-drain invariant is `applied_port_withdraws.is_empty()`.
+    ///
+    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
+    /// at most one orchestrator-side caller (composition addon) may
+    /// drain this channel per orchestrator tick; a second tick-time call
+    /// fires `debug_assert!`. Reset per tick by
+    /// [`Self::reset_per_tick_drain_counters`].
+    pub fn take_applied_port_withdraws(&mut self) -> Vec<AppliedPortWithdraw> {
+        #[cfg(debug_assertions)]
+        {
+            self.applied_port_withdraws_drain_count =
+                self.applied_port_withdraws_drain_count.saturating_add(1);
+            debug_assert!(
+                self.applied_port_withdraws_drain_count == 1,
+                "Segment::take_applied_port_withdraws called {} times this orchestrator tick \
+                 on segment {:?} — channel-ownership contract violated. At most one \
+                 composition addon may drain `applied_port_withdraws` per tick (see \
+                 CompositionDriver / Addon docs in factory-spatial).",
+                self.applied_port_withdraws_drain_count,
+                self.id
+            );
+        }
+        std::mem::take(&mut self.applied_port_withdraws)
+    }
+
+    /// GH #157: non-destructive length read of the
+    /// `applied_port_withdraws` field for the
+    /// `factory_spatial::SpatialSim::pre_core` "empty at tick boundary"
+    /// sanity-check (same shape as
+    /// [`Self::port_observables_len_for_sanity_check`]).
+    pub fn applied_port_withdraws_len_for_sanity_check(&self) -> usize {
+        self.applied_port_withdraws.len()
+    }
+
+    /// Reset the per-tick drain counters for the three
     /// `Segment`-resident channel-ownership debug-asserts
     /// ([`Self::take_port_observables`] +
+    /// [`Self::take_applied_port_withdraws`] +
     /// [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)).
     /// Invoked per-segment by `CompositionDriver::run` at tick start
     /// via
@@ -2064,6 +2350,7 @@ impl Segment {
         #[cfg(debug_assertions)]
         {
             self.port_observables_drain_count = 0;
+            self.applied_port_withdraws_drain_count = 0;
         }
         self.port_state.reset_per_tick_drain_counters();
     }

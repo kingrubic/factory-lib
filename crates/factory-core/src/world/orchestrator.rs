@@ -2579,10 +2579,15 @@ impl Universe {
 
     /// Prepares and runs a single segment.
     ///
-    /// Caches per-network satisfaction and `power_delivered` from the
+    /// Applies this tick's due substrate effects (GH #157 — core owns
+    /// the per-segment `effect_apply_queue` drain at the wave head),
+    /// caches per-network satisfaction and `power_delivered` from the
     /// shared `&PowerNetwork` refs (no orchestrator-side `Vec<u64>`
     /// scratch), fills station power buffers, emits wake events, and runs
-    /// the segment's execution step.
+    /// the segment's execution step — all under one lock hold on the
+    /// segment's pinned wave worker, so the per-segment order
+    /// effects → charging → `run()` is fixed and this tick's effects are
+    /// observable to the same segment's same-tick `run()`.
     pub fn prepare_and_run_segment(
         segment: &mut Segment,
         networks: &[&PowerNetwork],
@@ -2590,6 +2595,15 @@ impl Universe {
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
+        // GH #157 wave-head apply: drain + apply the substrate effects
+        // due this tick (PortWithdraw / PortDeposit / PortEnergyWithdraw)
+        // before any power caching or the run — see
+        // `Segment::apply_due_port_effects` for the per-arm contract.
+        // Addon `pre_core` enqueues (same-tick included) always precede
+        // this; cancel sweeps are addon `pre_core` work and have already
+        // run.
+        segment.apply_due_port_effects(current_tick);
+
         // Power setup — populates segment.network_satisfactions and
         // segment.network_power_delivered from `networks`.
         segment.cache_network_state_from_refs(networks, current_tick);

@@ -20,34 +20,58 @@
 //! `SpatialSim::tick` is exactly
 //! `CompositionDriver::run(core, &mut [self]); self.take_outputs()`.
 //!
-//! ## Drain placement & the `core_pre` inertness contract
+//! ## The in-wave apply contract (GH #157)
 //!
-//! The drone addon applies this tick's **due** effects (the per-segment
-//! effect/cancellation drain) at the tail of its
-//! [`pre_core`](Addon::pre_core) — i.e. *before*
-//! [`Universe::run_closed_tick_core_pre`], not between the two core
-//! seams. This placement is sound only while `core_pre` stays **inert**
-//! w.r.t. every piece of state the drain touches (station item slots,
-//! the drone reservoir, station energy buffers + `reserved_energy`,
-//! spatial queues, `active_flights`, the station-dirty bitmap):
-//! `core_pre` only updates power networks + per-world **active** power
-//! buffers, and its sole read of the per-segment `StationPowerBuffers`
-//! is `is_charging_online` (via `sanity_check_power`,
-//! `--features sanity-check` only), which the drain's `consume_amount`
-//! debit does not mutate. The wave-side `StationPowerBuffers::sanity_check`
-//! that *does* read `energy_buffers`/`reserved_energy` runs in
-//! `run_closed_tick_core_wave`, after the drain, and asserts only the
-//! debit-preserved invariant `reserved_energy <= energy_buffers`.
-//! **A `core_pre` change that starts reading or writing drain-touched
-//! state re-times every addon's drain — re-derive this contract before
-//! landing one.**
+//! Core drains its own per-segment substrate mailbox
+//! (`SegmentPortState.effect_apply_queue`) at the **wave head**:
+//! `Segment::apply_due_port_effects(current_tick)` is the first
+//! statement of `Universe::prepare_and_run_segment`, executed per
+//! segment on its pinned wave worker under the same lock hold as
+//! `segment.run()`. Consequences, uniform across any addon
+//! composition:
+//!
+//! * **No addon's `pre_core` observes same-tick applied substrate
+//!   effects** — they become visible from the wave onward (an addon's
+//!   `post_core` sees them), regardless of slice order. Slice order no
+//!   longer changes what `pre_core` hooks see of the substrate lane.
+//! * **`pre_core` may enqueue same-tick effects freely** — *any*
+//!   addon's `pre_core` enqueue (`dispatch_tick == current_tick`
+//!   included) lands before the wave drain, slice-order-independent.
+//! * **`post_core` producers must future-stamp** (`dispatch_tick >=
+//!   current_tick + 1`): the wave drain for this tick has already run;
+//!   a same-tick `post_core` enqueue is caught by the #152 stale-key
+//!   `debug_assert` at the next wave drain.
+//! * **Cancel sweeps are `pre_core` work, ordered before the spatial
+//!   drain** (the drone addon runs `apply_due_demand_expirations`
+//!   immediately before its scheduler-event drain, both inside
+//!   `pre_core`): a `CancelOp` due at exactly tick N fully applies —
+//!   queued-effect sweeps and reservation releases complete — before
+//!   the spatial drain at N and before the wave drains tick-N
+//!   substrate effects. An addon must not queue a current-tick cancel
+//!   after its `pre_core` returns.
+//!
+//! The remaining `pre_core` work that still *precedes* the core seams
+//! (the drone addon's cancel sweeps + agent-domain scheduler-event
+//! drain) is sound only while `core_pre` stays **inert** w.r.t. the
+//! state it touches (station slot reservations, the drone reservoir,
+//! `reserved_energy` releases, spatial queues, `active_flights`, the
+//! station-dirty bitmap): `core_pre` only updates power networks +
+//! per-world **active** power buffers, and its sole read of the
+//! per-segment `StationPowerBuffers` is `is_charging_online` (via
+//! `sanity_check_power`, `--features sanity-check` only). **A
+//! `core_pre` change that starts reading or writing that state
+//! re-times every addon's `pre_core` work — re-derive this contract
+//! before landing one.** The substrate apply itself no longer depends
+//! on this inertness: nothing executes between an addon's `pre_core`
+//! and the wave-head apply that reads or writes substrate state.
 //!
 //! [`Universe::prepare_sync_bitmaps_all`] runs *before* any addon hook:
 //! it must precede `core_pre` (which sets `satisfaction_changed` bits),
 //! and it only *resizes* the per-segment sync bitmaps — set bits
 //! survive (it is NOT a clear), so dirty-marks an addon lands in
-//! `pre_core` (e.g. the drain's `mark_stations_dirty_batch`) persist to
-//! end-of-tick. `core_pre` never touches the station-dirty bitmap.
+//! `pre_core` (e.g. the scheduler-event drain's
+//! `mark_stations_dirty_batch`) persist to end-of-tick. `core_pre`
+//! never touches the station-dirty bitmap.
 //!
 //! ## Extending
 //!
@@ -58,44 +82,49 @@
 //! use factory_composition::CompositionDriver;
 //! use factory_spatial::SpatialSim; // re-exports this crate as `factory_spatial::composition`
 //!
-//! // `my_addon` BEFORE `spatial` — required if `my_addon` enqueues any
-//! // *same-tick* (`dispatch_tick == current_tick`) core effect onto the
-//! // shared per-segment effect queue (see "Same-tick producer ordering"
-//! // below). Safe in either order for a purely observational /
-//! // future-stamped addon.
+//! // Slice order fixes hook order (deterministic), but the substrate
+//! // effect lane is slice-order-independent: core drains it at the
+//! // wave head, after every addon's `pre_core` (GH #157 — see "The
+//! // in-wave apply contract" above).
 //! CompositionDriver::run(core, &mut [&mut my_addon, &mut spatial]);
 //! let drone_outputs = spatial.take_outputs(); // SpatialSim's typed result
 //! // `my_addon` exposes its own result via its own typed accessor
 //! ```
 //!
 //! `factory-core` gains **no** knowledge of [`Addon`] /
-//! [`CompositionDriver`] and **no** new public API (the orchestrator
-//! consumes the pre-existing `pub` seams cross-crate); the closed-core
+//! [`CompositionDriver`] (the orchestrator consumes core's `pub` seams
+//! cross-crate, never the reverse); the closed-core
 //! boundary (`cargo tree -e normal -p factory-core ⊅ factory-spatial`,
-//! `tests/closed_core_boundary.rs`) is untouched.
+//! `tests/closed_core_boundary.rs`) is untouched. Core's seam surface
+//! is addon-agnostic: the GH #157 wave-head apply
+//! (`Segment::apply_due_port_effects`) and the observation-channel
+//! accessors (`take_port_observables` /
+//! `take_applied_port_withdraws`) name no composition types.
 //!
-//! ### Same-tick producer ordering
+//! ### Same-tick producer ordering — DISSOLVED for the substrate queue
 //!
-//! The drone addon (`SpatialSim`) **drains** the shared per-segment
-//! effect queue (`drain_effects_at(current_tick)`) inside its own
-//! [`pre_core`](Addon::pre_core). So any other addon that **enqueues a
-//! same-tick effect** (`dispatch_tick == current_tick`) onto that queue
-//! must run **before** `SpatialSim` in the slice, or its effect lands
-//! *after* the sole drain and is never applied (not this tick — the
-//! drain already ran; not a later tick — it is stamped for a tick whose
-//! drain has passed). Future-stamped effects
-//! (`dispatch_tick > current_tick`) are order-independent; they drain
-//! on their own tick. The drone addon's own enqueue paths — the server
-//! `enqueue_outputs` and the client wire-ingest — both precede its
-//! drain, and everything they enqueue is stamped `≥ current_tick + 1`
-//! (`drone_apply_delay` is floored to ≥ 1). The test-only
-//! `CollidingDepositAddon` (factory-spatial's `tests/composition.rs`)
-//! is composed `[collider, SpatialSim]` for exactly this reason. **Runtime backstop
-//! (#152):** the tick-keyed drains (`drain_effects_at` /
-//! `drain_scheduler_events_at` / `apply_due_demand_expirations`)
-//! debug-assert that no key below the drained tick remains, so a
-//! mis-ordered same-tick producer panics on the next tick's drain in
-//! debug builds instead of leaking a never-applied entry silently.
+//! With the substrate drain at the wave head (GH #157), *any* addon's
+//! `pre_core` enqueue — same-tick included — lands before the drain
+//! regardless of slice order; the historical "same-tick producers must
+//! precede the draining addon" constraint no longer exists for
+//! `effect_apply_queue`. What remains:
+//!
+//! * A **`post_core`** producer must future-stamp (`dispatch_tick >=
+//!   current_tick + 1`) — the wave drain for this tick already ran.
+//! * `scheduler_apply_queue` keeps its existing single-owner story:
+//!   it is drone-private by construction (the enum + every enqueue
+//!   site live in factory-spatial), drained by the drone addon's own
+//!   `pre_core`.
+//! * The drone addon's own enqueue paths — the server
+//!   `enqueue_outputs` and the client wire-ingest — stamp everything
+//!   `≥ current_tick + 1` (`drone_apply_delay` is floored to ≥ 1).
+//!
+//! **Runtime backstop (#152):** the tick-keyed drains
+//! (`drain_effects_at` / `drain_scheduler_events_at` /
+//! `apply_due_demand_expirations`) debug-assert that no key below the
+//! drained tick remains, so a stale producer (e.g. a same-tick
+//! `post_core` enqueue) panics on the next tick's drain in debug
+//! builds instead of leaking a never-applied entry silently.
 //!
 //! ## Channel-ownership contract
 //!
@@ -115,16 +144,22 @@
 //!   touch the counter); the counted tick-level variant + its
 //!   debug-assert guard a direct `&mut Universe` caller (e.g. an
 //!   embedder).
-//! - Per-segment [`factory_core::drone::SegmentPortState::drain_effects_at`] +
-//!   [`factory_core::world::Segment::take_port_observables`] —
+//! - Per-segment [`factory_core::drone::SegmentPortState::drain_effects_at`] —
+//!   **core-owned** (GH #157): the sole tick-time drainer is the
+//!   wave-head `Segment::apply_due_port_effects`. Addons are pure
+//!   *producers* on this channel; an addon's tick-time drain is the
+//!   second call and fires the #121 `debug_assert!`.
+//! - Per-segment [`factory_core::world::Segment::take_port_observables`] +
+//!   [`factory_core::world::Segment::take_applied_port_withdraws`] —
 //!   **runtime debug-asserted** (#121): a second tick-time call fires
 //!   `debug_assert!` instead of silently returning an empty `Vec`
-//!   (`BTreeMap::remove` / `mem::take` semantics, respectively). Reset
+//!   (`mem::take` semantics). Reset
 //!   per-segment by [`CompositionDriver::run`] via
 //!   [`Universe::reset_per_tick_segment_drain_counters`] (iterates
-//!   every segment, debug-only). Drained by the drone addon in
-//!   `pre_core` (`drain_effects_at`) and `post_core`
-//!   (`take_port_observables`).
+//!   every segment, debug-only). Both drained by the drone addon in
+//!   `post_core` (the applied-withdraw log feeds
+//!   `rebuild_pickup_broadcasts`; the observables feed the spatial
+//!   `is_awake` wakes).
 //! - Per-segment `SegmentSpatialState::drain_scheduler_events_at`
 //!   (addon-resident, factory-spatial) — **runtime debug-asserted**
 //!   (#121), same shape as the two core-resident drains. Reset inside
@@ -147,7 +182,8 @@
 //!
 //! `factory_core::drone::effect::CoreCorrelationId` is a drone
 //! `RequestId` namespace in production, but the substrate seam is
-//! **namespace-agnostic**: `apply_core_effect`'s substrate arms perform
+//! **namespace-agnostic**: the wave-head apply's substrate arms
+//! (`Segment::apply_due_port_effects`) perform
 //! no correlation lookups, and the drone's demander-side delivery
 //! cleanup rides the drone-private
 //! `SchedulerEventKind::DeliveryCleanup` variant on the addon-resident
@@ -213,11 +249,14 @@ pub trait Addon {
     /// reconcile addon-side per-segment state with core's live segment
     /// set; observe the frozen core snapshot and run the addon's own
     /// deterministic decision/scheduler step, enqueueing this tick's
-    /// scheduled effects onto core (future-stamped); then apply this
-    /// tick's **due** effects — the per-segment effect/cancellation
-    /// drain — so the closed-core phases observe a fully-applied
-    /// substrate. The drain crosses only the inert `core_pre` (module
-    /// doc, "Drain placement & the `core_pre` inertness contract").
+    /// scheduled effects onto core; then apply this tick's **due**
+    /// addon-domain work — cancel sweeps followed by the addon's own
+    /// queue drains (e.g. the drone scheduler-event drain). The
+    /// substrate `effect_apply_queue` is **not** drained here: core
+    /// applies it at the wave head (GH #157 — module doc, "The in-wave
+    /// apply contract"), so no addon's `pre_core` observes same-tick
+    /// applied substrate effects, and a `pre_core` enqueue may be
+    /// same-tick-stamped regardless of slice order.
     ///
     /// Takes `&Universe` — per-segment mutation flows through
     /// `Arc<Mutex<Segment>>` interior mutability. The prior-tick
@@ -225,14 +264,6 @@ pub trait Addon {
     /// requires `&mut Universe`): production drains it per-commit in
     /// `SpatialSim::commit_segment_batch_paired`, and this hook only
     /// `debug_assert!`s it is empty at tick start.
-    ///
-    /// **Same-tick producer ordering.** The drone addon both enqueues
-    /// *and* drains the shared per-segment effect queue inside this one
-    /// hook: an addon that enqueues a *same-tick* effect
-    /// (`dispatch_tick == current_tick`) must be ordered **before** the
-    /// draining addon (`SpatialSim`) in the slice, or its effect is
-    /// never applied (module doc; debug-asserted per #152).
-    /// Future-stamped enqueues are order-independent.
     fn pre_core(&mut self, core: &Universe);
 
     /// **After** the closed-core segment wave
@@ -240,9 +271,14 @@ pub trait Addon {
     /// trailing [`Universe::advance_tick`].
     ///
     /// React to the just-completed wave: drain observation channels
-    /// (e.g. `Segment::take_port_observables`), generate next-tick
+    /// (e.g. `Segment::take_port_observables`,
+    /// `Segment::take_applied_port_withdraws` — the wave-applied
+    /// substrate state is visible here), generate next-tick
     /// demand/outputs from the wave, broadcast capacity, swap buffers,
-    /// and publish the addon's per-tick bookkeeping.
+    /// and publish the addon's per-tick bookkeeping. An effect enqueued
+    /// from this hook must be future-stamped (`>= current_tick + 1`) —
+    /// the wave drain for this tick has already run (module doc, "The
+    /// in-wave apply contract").
     ///
     /// Takes `&Universe` — same interior-mutability story as
     /// [`pre_core`](Self::pre_core).
@@ -307,9 +343,12 @@ impl CompositionDriver {
         core.prepare_sync_bitmaps_all();
 
         // Before-core hook: reconcile addon state, run the addon's
-        // decision/scheduler step + enqueue this tick's effects, then
-        // apply this tick's DUE effects (the drain) — all before the
-        // closed-core phases observe them.
+        // decision/scheduler step + enqueue this tick's effects
+        // (same-tick stamps are fine — the wave drain runs after every
+        // pre_core), then apply this tick's DUE addon-domain work
+        // (cancel sweeps + the addon's own queue drains). The substrate
+        // effect drain is NOT here — core owns it at the wave head
+        // (GH #157).
         for addon in &mut *addons {
             addon.pre_core(core);
         }
@@ -322,8 +361,11 @@ impl CompositionDriver {
 
         // Closed deterministic core back half (research-blocked
         // broadcast + |segment wave| + research merge), drone-free.
-        // Back-to-back with `core_pre` (no addon hook sits between the
-        // two core seams). CORE SEAM.
+        // Each segment's wave slot opens with the GH #157 wave-head
+        // substrate apply (`Segment::apply_due_port_effects`) — this is
+        // where every addon's enqueued due effects land, after all
+        // pre_core hooks. Back-to-back with `core_pre` (no addon hook
+        // sits between the two core seams). CORE SEAM.
         core.run_closed_tick_core_wave();
 
         // After-core hook: drain observation channels, generate

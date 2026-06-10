@@ -279,7 +279,8 @@ impl StationPowerBuffers {
     /// Stale-id calls (consumer tombstoned) silently no-op via `is_valid`.
     /// Stale-but-reused calls (the deferred-#118 ABA hazard) are now blocked
     /// at the apply seam by the #119 `station_generation` stamp on
-    /// `CoreEffect::PortEnergyWithdraw` — `apply_core_effect`'s arm validates
+    /// `CoreEffect::PortEnergyWithdraw` —
+    /// `crate::world::Segment::apply_due_port_effects`'s arm validates
     /// the owner station's liveness + generation BEFORE resolving
     /// `power_consumer_id`, so a reused-slot lookup never reaches
     /// `consume_amount`. The `reserved_energy[idx] = 0` zeroing in

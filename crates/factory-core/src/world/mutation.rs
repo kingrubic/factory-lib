@@ -6558,7 +6558,8 @@ fn apply_station_slot_remove_items(
     // reservation, so a legal `StationSlotRemoveItems` can't drain cargo a
     // drone has already committed to (which would recreate the
     // over-delivery #129 closes). Drone pickup still uses `remove_items`
-    // (fulfil + clear) in `apply_core_effect`'s `PortWithdraw` arm.
+    // (fulfil + clear) in `Segment::apply_due_port_effects`'s
+    // `PortWithdraw` arm.
     let removed = arrays.remove_unreserved_items(station_id, slot, quantity);
     segment.mark_station_dirty(station_id);
     // Phase 7c (#106): see `apply_station_slot_add_items` above.

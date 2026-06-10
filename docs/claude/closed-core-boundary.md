@@ -101,7 +101,16 @@ flight commit for energy via
 [`SegmentPortState::apply_port_energy_reserve`](../../crates/factory-core/src/drone/segment_state.rs)),
 never enqueued onto `effect_apply_queue`. The `EffectKind` tag set
 omits both — only the cancellable variants (`{EnergyWithdraw, Withdraw,
-Deposit}`) need cancel-lane sweep discriminants. **The post-#118
+Deposit}`) need cancel-lane sweep discriminants. **The queued variants
+apply core-side, at the wave head (GH #157)**:
+[`Segment::apply_due_port_effects`](../../crates/factory-core/src/world/segment.rs)
+drains `effect_apply_queue` as the first statement of
+`Universe::prepare_and_run_segment`, per segment on its pinned wave
+worker — a litmus upgrade (read-test, §1 part 1): the queue is read by
+core's **own per-tick simulation**, consumers are pure producers on
+the channel, and the per-withdraw observation rides the
+`Segment.applied_port_withdraws` sibling channel back out (drained by
+the consumer's `post_core`). **The post-#118
 contract**: every `PortEnergyWithdraw` enqueued onto a segment's
 `effect_apply_queue` has a matching, already-applied `PortEnergyReserve`
 on the supplier's `StationPowerBuffers.reserved_energy[supplier]` column;
@@ -112,7 +121,8 @@ can release the reservation per unfired `PortEnergyWithdraw`.
 **Station-slot ABA defense (#119).** Each of the three queued variants
 carries a `station_generation: u16` captured at enqueue time from the
 target station's `SegmentStationArrays.generations[idx]` sidecar.
-Apply (`apply_core_effect`) and energy cancel-release
+Apply (`Segment::apply_due_port_effects` — core-owned at the wave head
+as of GH #157) and energy cancel-release
 (`SpatialSim::cancel`'s swept-Vec loop) validate `is_valid(target_station)
 && generation(target_station.idx()) == Some(stamp)` before any slot
 mutation; a mismatch (slot reused or tombstoned since enqueue) silently
@@ -318,6 +328,14 @@ is the first effect-seam consumer; combat and construction sit on the
 mutation API today and were verified (codex C8) not to need the
 effect seam.
 
+The effect seam's **apply point is core's own wave** (GH #157):
+consumers enqueue, core drains at the head of each segment's wave slot
+(`Segment::apply_due_port_effects`), and the seam stays
+mailbox-in / observations-out — no callbacks. Any consumer's
+`pre_core` enqueue (same-tick included) lands before the drain
+regardless of composition slice order; `post_core` producers must
+future-stamp.
+
 ## 5. Multi-consumer extensibility
 
 Step 6 (`composition::{Addon, CompositionDriver}` in
@@ -392,13 +410,16 @@ lands:
 
 1. **Drain ownership.** The channel-ownership contract
    ([`factory-composition` "Channel-ownership contract"](../../crates/factory-composition/src/lib.rs))
-   gives each core→addon channel (e.g. `effect_apply_queue` drained
-   via `drain_effects_at`) **exactly one** consuming addon. A second
-   consumer may *push* freely, but must not *drain* — a second drain
-   yields empty. The new consumer either picks a different channel,
-   shares the existing drainer, or co-designs a fan-out.
+   gives each tick-time channel **exactly one** consuming caller. For
+   `effect_apply_queue` that caller is **core itself** (GH #157: the
+   wave-head `Segment::apply_due_port_effects`) — every addon is a
+   pure producer, may *push* freely, but must not *drain*; the
+   multi-consumer drain-ownership question for this channel is
+   dissolved, not deferred. For the observation channels the consuming
+   caller is an addon, and a second consumer either picks a different
+   channel, shares the existing drainer, or co-designs a fan-out.
    **Post-Phase-7 review D3 + post-#118 review #121 footgun-2 full
-   enforcement:** all four channels are now **runtime debug-asserted**
+   enforcement:** all channels are **runtime debug-asserted**
    (a per-tick drain counter; a second tick-time call fires
    `debug_assert!`).
    * `Universe::drain_structural_log` — Universe-resident `AtomicU8`,
@@ -411,11 +432,15 @@ lands:
      debug-assert now guards a direct `&mut Universe` caller; a future
      second consumer that needs the structural log reads it per-commit
      or via its own `&mut Universe` ingress.
-   * `SegmentPortState::drain_effects_at` + `Segment::take_port_observables`
+   * `SegmentPortState::drain_effects_at` +
+     `Segment::take_port_observables` +
+     `Segment::take_applied_port_withdraws`
      — per-segment `u8`, reset by `CompositionDriver::run` via
      `Universe::reset_per_tick_segment_drain_counters` (iterates every
-     segment, debug-only). Drained by the drone addon in `pre_core`
-     (`drain_effects_at`) and `post_core` (`take_port_observables`).
+     segment, debug-only). `drain_effects_at` is drained by **core**
+     (the GH #157 wave-head apply; an addon's tick-time drain trips
+     the counter); the two observation channels are drained by the
+     drone addon in `post_core`.
    * `SegmentSpatialState::drain_scheduler_events_at` — per-segment
      `u8`, reset inside the drone addon's first hook
      (`SpatialSim::pre_core` →
@@ -431,7 +456,7 @@ lands:
    owner or co-design a fan-out wrapper — the regression is now
    caught at debug-time, not silently in production.
 2. **Correlation-namespace collision (RESOLVED post-#118 review #121
-   footgun-1).** Pre-fix `apply_core_effect`'s `PortDeposit` arm called
+   footgun-1).** Pre-fix the substrate `PortDeposit` arm called
    `spatial.pending_requests.remove(&ee.correlation)`
    unconditionally — a drone-`RequestId` namespace lookup at a
    substrate-named seam. A second composition addon emitting
@@ -446,7 +471,8 @@ lands:
    via the shared `compose_delivery_cleanup` helper; cancel-lane
    `cancel_sweep_kinds` sweeps `DeliveryCleanup` in lockstep with the
    substrate `Deposit` for `OwnerKilledOutbound` / `Converted`. The
-   `apply_core_effect` `PortDeposit` arm is now purely substrate
+   substrate `PortDeposit` arm (in `Segment::apply_due_port_effects`
+   as of GH #157) is purely substrate
    (`add_items` + `wake`); the substrate seam is genuinely
    namespace-agnostic by construction (the enum lives in
    `factory-spatial`; only the drone subsystem can enqueue this

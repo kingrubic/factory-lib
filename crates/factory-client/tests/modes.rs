@@ -5511,13 +5511,14 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 
 /// Post-Phase-7 review **C4-symmetric** regression: the observed
 /// DEMANDER station's cache reflects per-flight `PortDeposit` items
-/// applied during `SpatialSim::pre_core`.
+/// applied by the wave-head substrate apply (GH #157,
+/// `Segment::apply_due_port_effects`).
 ///
 /// C4 (commit `40ad1063`) fixed the cancel path: adding
 /// `mark_stations_dirty_batch` after `slot_clear_incoming_reservation`
 /// in `cancel()`. The codex round-2 adversarial review found C4 did
-/// NOT cover the steady-state delivery path: `apply_core_effect`'s
-/// `PortDeposit` arm at `crates/factory-spatial/src/segment_spatial_state.rs:443-453`
+/// NOT cover the steady-state delivery path: the substrate
+/// `PortDeposit` arm
 /// mutates `item_count` (and `reserved_incoming` when a pending
 /// request exists), but the per-flight Phase 7f / #109 MF1
 /// `mark_stations_dirty_batch` block at `crates/factory-spatial/src/sim.rs`

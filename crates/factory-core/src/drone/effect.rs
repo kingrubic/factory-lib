@@ -87,12 +87,13 @@ use factory_spatial_types::FlightDisposition;
 /// **Correlation namespace contract (post-Phase-7 review D4 / post-#118
 /// review #121 footgun-1):** `CoreCorrelationId` is a drone-`RequestId`
 /// namespace in production today. Pre-#121 footgun-1,
-/// `apply_core_effect`'s `PortDeposit` arm called
+/// the substrate `PortDeposit` arm called
 /// `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
 /// treating every `PortDeposit` as a drone-flight delivery — a
 /// silent footgun for any second composition addon emitting
 /// `PortDeposit` with a colliding correlation. **Post-#121 footgun-1**
-/// (option (c) chosen): `apply_core_effect`'s `PortDeposit` arm no
+/// (option (c) chosen): the substrate `PortDeposit` arm (now in
+/// [`crate::world::Segment::apply_due_port_effects`], GH #157) no
 /// longer touches `pending_requests`. The demander-side cleanup
 /// relocated to a drone-private
 /// `factory_spatial::SchedulerEventKind::DeliveryCleanup { demander }`

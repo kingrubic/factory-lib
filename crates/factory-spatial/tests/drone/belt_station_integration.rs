@@ -882,6 +882,128 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 }
 
 // =========================================================================
+// Test 7b: GH #157 order-flip pin — delivery onto a boundary-blocked,
+// genuinely sleeping feeder belt
+// =========================================================================
+
+/// GH #157 moved the substrate `PortDeposit` to the wave head while the
+/// spatial `DeliveryCleanup` (the `reserved_incoming` clear) stays in
+/// `pre_core` — flipping the within-tick order from deposit-then-cleanup
+/// to cleanup-then-deposit. The two touch disjoint saturating fields, so
+/// the belt's `run()` must observe the same composed {items deposited,
+/// reservation cleared} state either way. This pin requires at least one
+/// delivery to land while the feeder belt is **boundary-blocked**
+/// (`item_count + reserved_incoming == capacity`, held for consecutive
+/// ticks — a blocked belt sleeps; the storage keeps its input buffer
+/// full), where a mid-tick interleave error (the belt observing
+/// cleared-reservation-without-items state) would push belt items into
+/// the reservation window and overshoot capacity.
+#[test]
+fn delivery_onto_boundary_blocked_sleeping_belt_stays_capacity_safe() {
+    // Same topology as Test 7 above; 50-cap drones for a predictable
+    // batch size.
+    let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) =
+        setup_world_with_drone_capacity(50);
+    let (_power_node_b, power_net_b) = add_second_power(&mut universe, world);
+
+    let segment_a = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_for_world(&universe, world);
+    let seg_a_id = spatial
+        .add_segment(&mut universe, world, segment_a)
+        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A, 200, 3, Some(power_net_a)));
+        spatial.commit_segment_batch_paired(&mut universe, seg_a_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+    super::super::common::station_slot_add_items_via_queue(
+        &mut universe,
+        StationRef {
+            segment: seg_a_id,
+            local: StationId::new(0),
+        },
+        StationSlotId(0),
+        150,
+    );
+
+    let segment_b = SegmentBuilder::new()
+        .storage(1000, cfg)
+        .build_for_world(&universe, world);
+    let seg_b_id = spatial
+        .add_segment(&mut universe, world, segment_b)
+        .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        let station = batch.add_station(demand_station_spec(ITEM_A, 100, 1, 2, Some(power_net_b)));
+        batch.add_edge(PendingEdgeSpec {
+            from: BeltEndpointRef::storage(StorageId::new(0)),
+            to: BeltEndpointRef::pending_station_slot(station, StationSlotId(0)),
+            belt_length: 1280,
+            belt_speed: 128,
+        });
+        spatial.commit_segment_batch_paired(&mut universe, seg_b_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.storage_push_stacks(
+            StorageId::new(0),
+            vec![factory_core::logistics::Stack::new(ITEM_A, 200)],
+        );
+        universe
+            .commit_segment_batch(seg_b_id, batch)
+            .unwrap()
+            .unwrap();
+    }
+
+    let capacity: u16 = 100;
+    let mut consecutive_boundary_ticks = 0u32;
+    let mut boundary_blocked_delivery_seen = false;
+    let mut prev_items = station_slot_items(&universe, seg_b_id, 0, 0);
+    let mut prev_reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
+    for tick in 0..400 {
+        spatial.tick(&mut universe);
+        let items = station_slot_items(&universe, seg_b_id, 0, 0);
+        let reserved = station_slot_reserved_incoming(&universe, seg_b_id, 0, 0);
+
+        assert!(
+            items <= capacity,
+            "tick {tick}: item_count ({items}) exceeded capacity ({capacity}), \
+             reserved_incoming={reserved} — the belt pushed into the reservation \
+             window on a delivery tick"
+        );
+
+        // A delivery tick: items jumped while the reservation dropped.
+        // The pinned event is one landing on a belt that had been
+        // boundary-blocked (items + reserved == capacity) for at least
+        // 2 consecutive prior ticks — blocked belts sleep, and the
+        // seeded storage keeps the belt's input buffer full.
+        if items > prev_items && reserved < prev_reserved && consecutive_boundary_ticks >= 2 {
+            boundary_blocked_delivery_seen = true;
+        }
+        consecutive_boundary_ticks = if items + reserved == capacity && items > 0 {
+            consecutive_boundary_ticks + 1
+        } else {
+            0
+        };
+        prev_items = items;
+        prev_reserved = reserved;
+    }
+
+    assert!(
+        boundary_blocked_delivery_seen,
+        "fixture teeth: at least one drone delivery must land while the feeder \
+         belt sits boundary-blocked (items + reserved_incoming == capacity, \
+         items > 0, sustained) — otherwise the order-flip window was never \
+         exercised (final: items={prev_items}, reserved={prev_reserved})"
+    );
+}
+
+// =========================================================================
 // Test 8: Concurrent drone deliveries respect capacity
 // =========================================================================
 

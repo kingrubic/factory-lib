@@ -743,8 +743,9 @@ pub trait StationSlotOps {
     // over-delivery footgun: an "external remove" wired to it would have
     // drained cargo a drone flight committed to (exactly the hazard #129
     // closes). Drone pickup fulfils-and-clears via
-    // `SegmentStationArrays::remove_items` in `apply_core_effect`'s
-    // `PortWithdraw` arm; external removal clamps to available via
+    // `SegmentStationArrays::remove_items` in
+    // `Segment::apply_due_port_effects`'s `PortWithdraw` arm; external
+    // removal clamps to available via
     // `SegmentStationArrays::remove_unreserved_items`.
 }
 

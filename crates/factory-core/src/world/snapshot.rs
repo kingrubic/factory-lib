@@ -492,7 +492,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   unchanged (spatial wire never carries `CoreEffect`).
 /// - `13`: post-#118 review #121 footgun-1 — drone-private
 ///   `SchedulerEventKind::DeliveryCleanup { demander: PortId }`
-///   variant. The substrate `PortDeposit` arm in `apply_core_effect`
+///   variant. The substrate `PortDeposit` arm (now in
+///   `Segment::apply_due_port_effects`, GH #157)
 ///   no longer touches `pending_requests`; the demander-side cleanup
 ///   now rides the drone-private `SegmentSpatialState.scheduler_apply_queue`
 ///   at delivery_tick (enqueued by `SpatialSim::enqueue_flight_events`

@@ -97,8 +97,9 @@ this file in the same commit. It must stay true to the as-built tree.
   (`prepare_sync_bitmaps_all` / `run_closed_tick_core_pre` /
   `run_closed_tick_core_wave` / `advance_tick`) plus the per-segment
   `set_research_blocked` broadcast that the drone path once ran
-  alongside its effect drain (now `SpatialSim::pre_core`'s folded drain —
-  the ex-`apply_due_effects` hook, collapsed at #128), all wrapped in a
+  alongside its effect drain (the substrate half of that drain is
+  core-owned at the wave head as of GH #157 —
+  `Segment::apply_due_port_effects`), all wrapped in a
   tiny `tick_core` helper in `crates/factory-core/tests/common/mod.rs`. The 3
   `factory-core/examples/` benchmarks (`factory_manifold_benchmark`,
   `priority_splitter_benchmark`, `modular_frame_benchmark`) — all
@@ -177,9 +178,20 @@ pre_core(N):  outputs := pending_outputs.take()        ← DECIDED during tick N
               stash last_outputs (the wire fan-out = the ACCEPTED set)
               collect(N) → HAND OFF {collected, Arc'd networks,
                 enqueue_tick = N+1, decide_tick = N, delay, registry}
-              cancel drain + effect drain               ← unchanged
-[core_pre, wave]            ∥ worker computes scheduler(collected@N)
-post_core(N): demand-gen / capacity / sync_capacity_and_swap → BARRIER:
+              cancel drain + SPATIAL scheduler-event drain
+                (Dispatch/Return/DeliveryCleanup; the cancels→spatial
+                 adjacency is load-bearing for same-tick Converted
+                 re-queues. The SUBSTRATE drain left this hook — GH #157)
+[core_pre]                  ∥ worker computes scheduler(collected@N)
+[wave]        per segment, pinned worker, one lock hold (GH #157):
+                apply_due_port_effects(N)  ← core-owned substrate apply
+                  (EnergyWithdraw/Withdraw/Deposit; deposit wake →
+                   port_observables)
+                → power caching → charging wakes → segment.run()
+post_core(N): per segment: rebuild_pickup_broadcasts(
+                take_applied_port_withdraws(), N)  ← the wave's applied log
+              → observable wakes → demand-gen / capacity
+              sync_capacity_and_swap → BARRIER:
               recv worker result → pending_outputs := Some(...)
 advance_tick (orchestrator)
 ```
@@ -340,7 +352,15 @@ no addon can drain the tick-level `structural_log` in-hook — compile-time
 enforced). No `SAVE`/`PROTOCOL`/`SPATIAL_PROTOCOL` bump. (The historical
 phase-7 narrative further below names the hook *current at that phase*;
 map `reconcile`/`plan`/`apply_due_effects` → `pre_core` and `observe`
-→ `post_core`.)
+→ `post_core`.) **GH #157 then moved the SUBSTRATE half of that drain
+out of the addon entirely**: core applies `effect_apply_queue` at the
+wave head (`Segment::apply_due_port_effects`, the first statement of
+`prepare_and_run_segment`), the applied-withdraw log rides the new
+`Segment.applied_port_withdraws` channel into the addon's `post_core`
+(`rebuild_pickup_broadcasts`), and only the cancel sweeps + the
+agent-domain scheduler-event drain remain in `pre_core` — the
+inertness analysis above stays load-bearing for exactly those (see the
+factory-composition module doc, "The in-wave apply contract").
 
 `SpatialSim` is the sole
 *production* `Addon`; `SpatialSim::tick` is now exactly
@@ -367,9 +387,10 @@ until a real second *spatial* sim is designed. `factory-core` gains
 **no** `Addon`/`CompositionDriver` knowledge, **no** new public API,
 **no** Cargo edge — the closed-core proof (`cargo tree -e normal -p
 factory-core ⊅ factory-spatial`, `tests/closed_core_boundary.rs`) is
-untouched. **Channel-ownership contract:** four core→addon channels —
+untouched. **Channel-ownership contract:** five tick-time channels —
 `drain_structural_log` (Universe-resident), `drain_effects_at` +
-`take_port_observables` (per-segment, core-resident), and
+`take_port_observables` + `take_applied_port_withdraws` (per-segment,
+core-resident), and
 `drain_scheduler_events_at` (per-segment, addon-resident on
 `SpatialSim.segment_spatial`) — each has exactly one consuming caller
 per orchestrator tick, **all runtime debug-asserted** (D3 + post-#118
@@ -378,9 +399,15 @@ instead of silently returning an empty `Vec`. Post-#128 the tick-level
 `drain_structural_log` is **no longer addon-drainable** (hooks are
 `&Universe`); production drains it per-commit (the `_per_commit` bypass
 variant, which doesn't count) and the debug-assert now guards a direct
-`&mut Universe` caller. The three per-segment channels ARE drained by
-addons: `drain_effects_at` + `drain_scheduler_events_at` in `pre_core`'s
-folded drain, `take_port_observables` in `post_core`. Per-tick reset is
+`&mut Universe` caller. As of GH #157 `drain_effects_at` is
+**core-owned** — the sole tick-time drainer is the wave-head
+`Segment::apply_due_port_effects`, addons are pure producers, and the
+#121 counter guards any addon attempting a tick-time drain. The other
+per-segment channels ARE drained by
+addons: `drain_scheduler_events_at` in `pre_core`,
+`take_port_observables` + `take_applied_port_withdraws` (the GH #157
+applied-withdraw log feeding `rebuild_pickup_broadcasts`) in
+`post_core`. Per-tick reset is
 split: core-resident counters reset via
 `Universe::reset_per_tick_{,segment_}drain_counters` from
 `CompositionDriver::run`; the spatial-resident counter resets via

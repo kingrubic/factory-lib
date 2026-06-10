@@ -16,5 +16,6 @@ mod drone {
     mod snapshot;
     mod station_mutation;
     mod station_slot_aba;
+    mod wave_apply;
     mod world_removal_cascade;
 }

@@ -45,6 +45,14 @@ use factory_types::{
 /// addon hook; without the stamp, mid-tick wakes would be attributed
 /// to whatever tick was set last. No-op when the feature is off.
 ///
+/// **The per-tick drain-counter resets** (`reset_per_tick_drain_counters`
+/// and `reset_per_tick_segment_drain_counters`) are likewise a driver
+/// duty mirrored from `CompositionDriver::run`. GH #157 made them
+/// load-bearing for ANY repeated-tick driver: core's wave-head apply
+/// (`Segment::apply_due_port_effects`) drains `effect_apply_queue`
+/// every tick, so the #121 channel-ownership counter increments every
+/// tick and must be reset at tick start (debug-only; no-op in release).
+///
 /// (The per-segment `set_research_blocked` mirror refresh that this
 /// helper used to perform inline is now handled inside
 /// `Universe::run_closed_tick_core_wave` itself — the closed core
@@ -61,6 +69,8 @@ use factory_types::{
 /// ticks through a real `SpatialSim`.
 pub fn tick_core(universe: &mut Universe) {
     factory_core::utils::wake_trace::set_current_tick(universe.current_tick());
+    universe.reset_per_tick_drain_counters();
+    universe.reset_per_tick_segment_drain_counters();
     universe.prepare_sync_bitmaps_all();
     universe.run_closed_tick_core_pre();
     universe.run_closed_tick_core_wave();

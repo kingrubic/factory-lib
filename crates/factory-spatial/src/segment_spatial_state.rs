@@ -4,9 +4,12 @@
 //! Carved verbatim out of `factory_core::drone::segment_state` in the
 //! factory-spatial extraction (Step 5c-i-a): [`SegmentSpatialState`]
 //! (drone IPC queues + the pending-request reservation ledger) plus the
-//! disjoint-`&mut` `port`/`spatial` free fns (`apply_core_effect`,
+//! disjoint-`&mut` `port`/`spatial` free fns ([`apply_scheduler_event`],
 //! `generate_demand_requests`, `process_station_demand_requests`,
 //! `maybe_broadcast_capacity_updates`, `broadcast_station_capacity`).
+//! The substrate effect apply is **core-owned** (GH #157):
+//! `factory_core::world::Segment::apply_due_port_effects` drains and
+//! applies the `effect_apply_queue` at the wave head.
 //! The belt-coupled [`SegmentPortState`] core port endpoint stays in
 //! `factory_core::drone::segment_state`; the free fns reach it through
 //! that module. This is a pure module relocation — no statement,
@@ -26,9 +29,7 @@ use crate::observable_join::PortSupplyJoined;
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
-use factory_core::drone::effect::{
-    AppliedPortWithdraw, CoreCorrelationId, CoreEffect, CorePort, EnqueuedEffect,
-};
+use factory_core::drone::effect::{AppliedPortWithdraw, CoreCorrelationId, CorePort};
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{
@@ -119,7 +120,7 @@ pub enum SchedulerEventKind {
     /// `pending_requests` entry and clears the demander slot's
     /// `reserved_incoming`. Replaces the pre-#121 inline
     /// `spatial.pending_requests.remove(&ee.correlation)` block inside
-    /// `apply_core_effect`'s `PortDeposit` arm — that block was a
+    /// the substrate `PortDeposit` arm — that block was a
     /// drone-namespace lookup at a substrate-named seam (a footgun for
     /// a hypothetical second composition addon that emits
     /// `PortDeposit` with a colliding correlation). Routing the
@@ -502,8 +503,14 @@ impl SegmentSpatialState {
     /// synchronous `broadcast_slot_capacity`: one `CapacityUpdate` per
     /// applied `PortWithdraw`, **in application (drain) order**, with
     /// the exact same field values (observables captured post-withdraw)
-    /// and the exact same push order, still in the segment pre-phase
-    /// (before the post-parallel periodic broadcast). Runs for the
+    /// and the exact same push order. GH #157: consumes the wave's
+    /// applied log (`Segment::take_applied_port_withdraws`) at the
+    /// HEAD of `SpatialSim::post_core`'s per-segment loop — before
+    /// demand-gen and the periodic capacity broadcast within each
+    /// segment; `tick` is the pre-increment universe tick N (the tick
+    /// the withdraws applied at). The #113 join still sees
+    /// post-Dispatch reservoir values (the scheduler-event drain ran
+    /// in `pre_core`). Runs for the
     /// server **and** client mirrors (it is part of the apply path,
     /// not scheduler-gated).
     pub fn rebuild_pickup_broadcasts(&mut self, log: &[AppliedPortWithdraw], tick: Ticks) {
@@ -557,215 +564,18 @@ impl SegmentSpatialState {
 // `broadcast_station_capacity(port, spatial, ..)`).
 // =============================================================================
 
-/// Applies a single generic [`CoreEffect`] against this segment's
-/// port + spatial state. The caller routes effects to the owning
-/// segment; effects whose port/node segment doesn't match `segment`
-/// are silently no-ops (defensive guard against misrouted enqueues —
-/// byte-identical to the legacy per-kind `!= segment` returns).
-///
-/// Returns `true` if the effect was processed (including silent ABA
-/// skip — see below). The bool is only meaningful for
-/// [`CoreEffect::PortReserve`], whose in-place demand-gen caller uses
-/// it to `break` on a vanished slot — mirroring the legacy
-/// `slot_reserve_incoming` bool. For the three enqueued variants the
-/// caller drains the queue and ignores the bool.
-///
-/// **Station-slot ABA gate (#119)**: each of the three enqueued
-/// variants carries a `station_generation: StationGeneration` stamp captured at
-/// enqueue time. This arm validates `station_arrays.is_valid(st) &&
-/// generation(st.idx()) == Some(stamp)` before any mutation. A
-/// mismatch (slot reused or tombstoned since enqueue) is a silent
-/// skip — the OLD slot's reservations/items/energy were zeroed at
-/// tombstone, and the NEW occupant's must not be touched. Both
-/// predicates are required: generation alone falsely matches a
-/// tombstoned-but-not-yet-reused slot (`generations[idx]` only bumps
-/// on REUSE, not on tombstone). See [`CoreEffect`]'s module doc for
-/// the full ABA defense rationale.
-///
-/// Per-variant effect (each substrate-only after Phase 7b — agent
-/// vocab moved to [`apply_scheduler_event`]):
-/// * `PortReserve` — `+= reserved_incoming`; **no wake**.
-/// * `PortWithdraw` — `-= item_count`; append an
-///   [`AppliedPortWithdraw`] to `log` for the capacity
-///   reconstruction; **no wake**. ABA skip suppresses both.
-/// * `PortDeposit` — `+= item_count`; wake the port
-///   **unconditionally** (intrinsic to items arriving — see
-///   `closed-core-boundary.md` §2.4 "no raw 'wake this entity' core
-///   primitive"). ABA skip suppresses both the deposit AND the wake.
-///   **Post-#121 footgun-1**: the demander-side
-///   reservation clear + `pending_requests` removal that was
-///   previously inline here now rides the drone-private
-///   [`SchedulerEventKind::DeliveryCleanup`] event on
-///   `scheduler_apply_queue`, enqueued by the drone at flight commit
-///   alongside the `PortDeposit`. The substrate seam is therefore
-///   namespace-agnostic by construction.
-/// * `PortEnergyWithdraw` — debit `qty` from the node's power
-///   buffer; **no wake**. ABA skip happens BEFORE the
-///   `power_consumer_id` resolution, so a stale-then-reused owner
-///   never reaches `consume_amount`. No agent-domain side-effects —
-///   the dispatch-tick reservoir decrement is a separate
-///   [`SchedulerApplyEvent`] on `spatial.scheduler_apply_queue`.
-pub fn apply_core_effect(
-    port: &mut SegmentPortState,
-    spatial: &mut SegmentSpatialState,
-    segment: SegmentId,
-    power_buffers: &mut StationPowerBuffers,
-    ee: &EnqueuedEffect,
-    log: &mut Vec<AppliedPortWithdraw>,
-) -> bool {
-    match ee.effect {
-        CoreEffect::PortReserve { port: cp, qty } => {
-            if cp.segment != segment {
-                return false;
-            }
-            port.apply_port_reserve(cp, qty)
-        }
-        CoreEffect::PortWithdraw {
-            port: cp,
-            station_generation,
-            item,
-            qty,
-        } => {
-            if cp.segment != segment {
-                return false;
-            }
-            // #119: station-slot ABA defense. Skip silently if the
-            // supplier was tombstoned (`!is_valid`) or reused
-            // (generation mismatch) since enqueue. OLD's slot state
-            // was reset at tombstone (`StationSlots::default()`); NEW
-            // must not be touched. Both `is_valid` AND `generation`
-            // are required — a tombstoned-but-not-yet-reused slot
-            // keeps its pre-tombstone `generations[idx]`, so the
-            // generation check alone would falsely match. No
-            // `remove_items`, no `AppliedPortWithdraw` (so no
-            // rebroadcast against the stale identity).
-            let st = cp.port.station;
-            if !port.station_arrays.station_aba_ok(st, station_generation) {
-                return true;
-            }
-            port.station_arrays.remove_items(st, cp.port.slot, qty);
-            // Phase 7c (#106): pure-core observable; spatial join
-            // happens consumer-side in `rebuild_pickup_broadcasts` via
-            // `PortSupplyJoined::from_observable_and_index`. The 4
-            // spatial-domain fields (`coordinates`, `network_id`,
-            // `available_local/global_drones`) that pre-7c had to be
-            // pre-extracted spatial-side and passed in to
-            // `snapshot_supply_observable` are no longer named in core.
-            let observable =
-                port.snapshot_port_observable(segment, st, cp.port.slot, power_buffers);
-            log.push(AppliedPortWithdraw {
-                port: cp,
-                item,
-                observable,
-            });
-            true
-        }
-        CoreEffect::PortDeposit {
-            port: cp,
-            station_generation,
-            qty,
-            ..
-        } => {
-            if cp.segment != segment {
-                return false;
-            }
-            // #119: station-slot ABA defense. Skip silently if the
-            // demander was tombstoned/reused since enqueue — no
-            // `add_items` AND no `wake(NEW)`. Per codex Amendment 2,
-            // the suppressed wake is the load-bearing half: a stale
-            // wake on the NEW demander would advertise wake-state on
-            // a slot that didn't actually receive items.
-            let st = cp.port.station;
-            if !port.station_arrays.station_aba_ok(st, station_generation) {
-                return true;
-            }
-            port.station_arrays.add_items(st, cp.port.slot, qty);
-            // Post-#121 footgun-1: the `pending_requests.remove` +
-            // `slot_clear_incoming_reservation` that lived inline here
-            // moved to `apply_scheduler_event`'s `DeliveryCleanup` arm.
-            // The drone subsystem enqueues a matching `DeliveryCleanup`
-            // event on the demander segment's drone-private
-            // `scheduler_apply_queue` at the same delivery tick (see
-            // `SpatialSim::enqueue_flight_events` /
-            // `collect_flight_events`). The substrate seam is now
-            // namespace-agnostic — a hypothetical second addon
-            // emitting `PortDeposit` with a colliding correlation
-            // cannot reach `pending_requests` from here.
-            // Phase 7a-ii: `is_awake` relocated to the spatial-owned
-            // `station_index`.
-            spatial.station_index.wake(st);
-            true
-        }
-        CoreEffect::PortEnergyReserve { .. } => {
-            // #118: `PortEnergyReserve` is applied in-place at
-            // flight commit via `SegmentPortState::apply_port_energy_reserve`
-            // (called from `SpatialSim::reserve_flight_energy` inside
-            // both `enqueue_outputs` and `enqueue_flight_events`). It is
-            // never enqueued onto `effect_apply_queue` — `EffectKind`
-            // intentionally has no `EnergyReserve` discriminant, mirroring
-            // `PortReserve`. If this arm fires, an unknown caller has
-            // pushed an `EnergyReserve` into the queue.
-            unreachable!(
-                "PortEnergyReserve is applied in-place at flight commit; \
-                 never enqueued onto effect_apply_queue (correlation={:?})",
-                ee.correlation
-            );
-        }
-        CoreEffect::PortEnergyWithdraw {
-            node,
-            station_generation,
-            qty,
-        } => {
-            if node.segment != segment {
-                return false;
-            }
-            // Phase 7b (#105) + #118: substrate-only energy debit.
-            // Post-#118 `consume_amount` is infallible bookkeeping:
-            // its precondition is a prior `PortEnergyReserve` (applied
-            // in-place at flight commit via `enqueue_outputs` /
-            // `enqueue_flight_events`), so `reserved_energy[consumer]
-            // >= qty` is guaranteed.
-            //
-            // #119 station-slot ABA defense: validate the owner
-            // station's liveness + generation BEFORE resolving
-            // `power_consumer_id`. If the owner was tombstoned/reused
-            // since enqueue, OLD's `reserved_energy` was zeroed at
-            // tombstone (`StationPowerBuffers::remove_consumer`) AND
-            // its `PowerConsumerId` slot is dead — the
-            // `power_consumer_id(stale_station)` lookup would return
-            // either the NEW occupant (slot reused) or a stale
-            // dangling id (slot still tombstoned). Either way, we
-            // must not call `consume_amount`. Stamping the OWNER
-            // station's generation (not the `PowerConsumerId`'s) is
-            // the load-bearing guard — a reused station gets a fresh
-            // `PowerConsumerId` via the power-buffers freelist whose
-            // generation has no meaningful relationship to OLD's.
-            let st = node.port.station;
-            if !port.station_arrays.station_aba_ok(st, station_generation) {
-                return true;
-            }
-            // Station is the original ⇒ `power_consumer_id` returns
-            // OLD's still-live `PowerConsumerId`, and `consume_amount`
-            // debits the correct buffer + reservation.
-            //
-            // The agent-side reservoir decrement that the old
-            // `StationDrone Out` arm did inline now lives in
-            // [`apply_scheduler_event`]'s `SchedulerEventKind::Dispatch`
-            // arm, applied at the same tick by the post-substrate
-            // spatial drain.
-            let consumer_id = port.station_arrays.power_consumer_id(st);
-            power_buffers.consume_amount(consumer_id, qty);
-            true
-        }
-    }
-}
-
 /// Applies a single spatial-side [`SchedulerApplyEvent`] against this
-/// segment's spatial state. Counterpart to [`apply_core_effect`] for
-/// the agent-domain side of the post-Phase-7b split. Called by
-/// `SpatialSim::pre_core`'s pre-phase drain immediately after the
-/// substrate effects
-/// for the same tick.
+/// segment's spatial state — the agent-domain side of the
+/// post-Phase-7b split (the substrate side is core-owned as of
+/// GH #157: `Segment::apply_due_port_effects` at the wave head).
+/// Called by `SpatialSim::pre_core`'s per-segment drain, after the
+/// cancel sweeps and **before** the wave applies the same tick's
+/// substrate effects. The spatial-before-substrate order is
+/// state-equivalent: every spatial/substrate pair touches disjoint
+/// saturating fields (reservoir vs cargo slot; DeliveryCleanup's
+/// `reserved_incoming` clear vs the deposit's `item_count`), and
+/// nothing executes between this drain and the wave-head apply that
+/// reads either half.
 ///
 /// Per-kind effect:
 /// * `Dispatch { owner, station_generation, mode }` —
@@ -781,11 +591,13 @@ pub fn apply_core_effect(
 /// * `DeliveryCleanup { demander }` — **post-#121 footgun-1**:
 ///   `pending_requests.remove(&event.correlation)` + (if Some)
 ///   `slot_clear_incoming_reservation` on the demander slot. Replaces
-///   the pre-#121 inline cleanup inside `apply_core_effect`'s
-///   `PortDeposit` arm; drone-private (the enum variant lives in
+///   the pre-#121 inline cleanup inside the substrate `PortDeposit`
+///   arm; drone-private (the enum variant lives in
 ///   `factory-spatial`). No wake — the paired substrate `PortDeposit`
-///   wakes the deposit-target station already (same `(segment, tick)`,
-///   substrate drain runs first). The `port` parameter is required
+///   wakes the deposit-target station already (same `(segment, tick)`;
+///   the deposit applies at the wave head, after this cleanup — the
+///   two touch disjoint fields, so the order is state-equivalent).
+///   The `port` parameter is required
 ///   here to call `slot_clear_incoming_reservation`. Unstamped: the
 ///   `consume_structural` retain on station removal clears the
 ///   demander's `pending_requests` before any queued `DeliveryCleanup`
@@ -814,7 +626,8 @@ pub fn apply_scheduler_event(
             // C1 follow-up to #119: station-slot ABA defense on the
             // spatial seam. Skip silently if the owner was tombstoned
             // or reused between enqueue and apply. Mirrors the
-            // substrate `apply_core_effect` gate from #119. Without
+            // substrate apply gate from #119 (now in
+            // `Segment::apply_due_port_effects`). Without
             // this, `dispatch_drone_for_mode(NEW_owner, mode)` would
             // decrement NEW's reservoir for a flight that targeted OLD.
             // Both `is_valid` AND generation are required — generation
@@ -879,11 +692,13 @@ pub fn apply_scheduler_event(
         SchedulerEventKind::DeliveryCleanup { demander } => {
             // Post-#121 footgun-1: drone-private cleanup for a
             // successfully-delivered flight. The paired substrate
-            // `PortDeposit` ran first (substrate drain precedes
-            // spatial drain in `SpatialSim::pre_core`); this
-            // arm now does the demander-side reservation cleanup that
-            // used to ride inline in `apply_core_effect`'s
-            // `PortDeposit` arm.
+            // `PortDeposit` applies at the wave head (GH #157,
+            // `Segment::apply_due_port_effects`) AFTER this pre_core
+            // cleanup — the two touch disjoint saturating fields
+            // (`reserved_incoming` vs `item_count`), so the order is
+            // state-equivalent. This arm does the demander-side
+            // reservation cleanup that used to ride inline in the
+            // substrate `PortDeposit` arm.
             //
             // The `demander` payload duplicates the authoritative
             // `(station_id, slot_id)` stored on the `PendingRequest`

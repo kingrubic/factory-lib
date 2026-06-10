@@ -2,9 +2,9 @@
 //!
 //! Exercises the reachable apply / cancel-release ABA scenarios:
 //! * **Substrate side (#119)**: `T1` (energy cancel-release), `T2`/`T3`/`T4`
-//!   (energy/item-deposit/item-withdraw apply) against
-//!   [`factory_spatial::segment_spatial_state::apply_core_effect`] and
-//!   [`factory_spatial::SpatialSim::cancel`].
+//!   (energy/item-deposit/item-withdraw apply) against the wave-head
+//!   apply (`factory_core::world::Segment::apply_due_port_effects`,
+//!   GH #157) and [`factory_spatial::SpatialSim::cancel`].
 //! * **Spatial side (C1 follow-up)**: `TS1` (Dispatch apply) + `TS2` (Return
 //!   apply) against [`factory_spatial::segment_spatial_state::apply_scheduler_event`].
 //! * **Baseline `T6`**: non-ABA happy path — gen-stamp gate is transparent.
@@ -27,8 +27,8 @@
 //! to confirm the matching test FAILS with the check removed. There is
 //! NO automated T5 — the negative control is a procedural check by the
 //! reviewer / committer. The revert sites:
-//!  - `apply_core_effect`'s three arms in `segment_spatial_state.rs`
-//!    (covers T1-T4).
+//!  - `Segment::apply_due_port_effects`'s three queued arms in
+//!    `factory-core/src/world/segment.rs` (covers T1-T4; GH #157).
 //!  - `apply_scheduler_event`'s `Dispatch` + `Return` arms in
 //!    `segment_spatial_state.rs` (covers TS1-TS2).
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).

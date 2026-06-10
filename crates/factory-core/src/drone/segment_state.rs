@@ -72,7 +72,7 @@ pub struct SegmentPortState {
     ///
     /// `pub` STAY-core seam (factory-spatial Step 5c-ii): the relocated
     /// `factory_spatial::segment_spatial_state` free fns
-    /// (`apply_core_effect` / `generate_demand_requests` / …) + the
+    /// (`apply_scheduler_event` / `generate_demand_requests` / …) + the
     /// `SpatialSim` cancel-lane access this field directly cross-crate
     /// (verbatim disjoint-field-borrow bodies). Pure visibility
     /// promotion, zero behavior (diff-gate audited).
@@ -87,11 +87,13 @@ pub struct SegmentPortState {
     /// lane can sweep a flight's effects) and an [`EffectKind`] tag
     /// (so the per-disposition kind-mask sweeps selectively).
     ///
-    /// Drained at the segment pre-phase by
-    /// [`crate::world::Segment::drain_and_process_drone_events_at`]
-    /// and consumed by [`apply_core_effect`](super::segment_spatial_state::apply_core_effect). Cancellations sweep
-    /// through [`SegmentPortState::sweep_effects`] before the next
-    /// pre-phase, with optional re-queue at `new_return_tick` for the
+    /// Drained + applied by core at the **wave head** (GH #157):
+    /// [`crate::world::Segment::apply_due_port_effects`], called once
+    /// per segment per tick from `Universe::prepare_and_run_segment`.
+    /// Addons are pure producers on this channel. Cancellations sweep
+    /// through [`SegmentPortState::sweep_effects`] (addon `pre_core`
+    /// work, always before the wave drain), with optional re-queue at
+    /// `new_return_tick` for the
     /// [`factory_spatial_types::FlightDisposition::Converted`]
     /// disposition.
     ///
@@ -178,11 +180,12 @@ impl SegmentPortState {
     // locally (via `SpatialSim::enqueue_outputs` →
     // `collect_flight_events`) into 3 generic substrate `CoreEffect`s
     // (`EnergyWithdraw` + `Withdraw` at `dispatch_tick`, `Deposit`
-    // at `delivery_tick`), enqueued at the wire-supplied tick. The
-    // segment pre-phase drains and applies them in order, then
-    // reconstructs the capacity rebroadcast from the per-tick applied
-    // log. (Pre-Phase-7b the queue carried `Dispatch / Pickup /
-    // Delivery / Return` agent-vocab kinds; #105 narrowed the
+    // at `delivery_tick`), enqueued at the wire-supplied tick. Core
+    // drains and applies them in order at the wave head (GH #157 —
+    // `Segment::apply_due_port_effects`); the spatial addon's
+    // `post_core` reconstructs the capacity rebroadcast from the
+    // per-tick applied log. (Pre-Phase-7b the queue carried `Dispatch /
+    // Pickup / Delivery / Return` agent-vocab kinds; #105 narrowed the
     // substrate kinds to `{EnergyWithdraw, Withdraw, Deposit}` and
     // moved the agent-side reservoir / wake to spatial's parallel
     // `scheduler_apply_queue`.)
@@ -202,11 +205,12 @@ impl SegmentPortState {
     /// Removes and returns all effects scheduled at exactly `tick`.
     /// Returns an empty `Vec` if there are no effects for the tick.
     ///
-    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
-    /// at most one orchestrator-side caller (composition addon) may
-    /// drain this channel per orchestrator tick. The drain counter is
-    /// debug-asserted: a second tick-time call fires `debug_assert!`.
-    /// Reset per tick by [`Self::reset_per_tick_drain_counters`], which
+    /// **Channel-ownership contract (post-#118 review #121 footgun-2,
+    /// GH #157):** core owns this drain — the sole tick-time caller is
+    /// the wave-head [`crate::world::Segment::apply_due_port_effects`].
+    /// Addons are pure producers; an addon's tick-time drain is the
+    /// second call and fires the `debug_assert!`. Reset per tick by
+    /// [`Self::reset_per_tick_drain_counters`], which
     /// `CompositionDriver::run` invokes for every segment via
     /// [`crate::world::Universe::reset_per_tick_segment_drain_counters`]
     /// before any addon hook. Mirrors the
@@ -215,12 +219,15 @@ impl SegmentPortState {
     ///
     /// **Stale-key check (#152):** every key strictly below `tick` must
     /// already have been drained — a remaining lower key is an effect
-    /// that can never fire (each drain removes only its own key). The
-    /// canonical producer of such an entry is a same-tick-producing
-    /// composition addon ordered *after* the draining addon (see the
-    /// factory-spatial `composition` module doc, "Same-tick producer
-    /// ordering"). Debug-asserted; drain ticks must therefore be
-    /// visited in nondecreasing order.
+    /// that can never fire (each drain removes only its own key). With
+    /// the drain at the wave head (GH #157), any addon's `pre_core`
+    /// enqueue — same-tick included — lands before the drain regardless
+    /// of slice order; the canonical producer of a stale entry is a
+    /// **`post_core`** same-tick enqueue (a `post_core` producer must
+    /// future-stamp `>= tick + 1` — see the factory-spatial
+    /// `composition` module doc, "The in-wave apply contract").
+    /// Debug-asserted; drain ticks must therefore be visited in
+    /// nondecreasing order.
     pub fn drain_effects_at(&mut self, tick: Ticks) -> Vec<EnqueuedEffect> {
         #[cfg(debug_assertions)]
         {
@@ -238,9 +245,9 @@ impl SegmentPortState {
             self.effect_apply_queue.range(..tick).next().is_none(),
             "stale effect_apply_queue entry below drain tick {tick} (first stale: {:?}) — an \
              effect was enqueued for a tick whose drain already ran and can never be applied. \
-             A same-tick-producing addon must be ordered BEFORE the draining addon in the \
-             composition slice (see the factory-spatial `composition` module doc, \"Same-tick \
-             producer ordering\").",
+             Core drains this queue at the wave head (GH #157), after every addon's pre_core — \
+             a post_core producer must future-stamp (>= current_tick + 1; see the \
+             factory-spatial `composition` module doc, \"The in-wave apply contract\").",
             self.effect_apply_queue
                 .range(..tick)
                 .next()
@@ -313,14 +320,16 @@ impl SegmentPortState {
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`, mirroring the legacy
     /// `slot_reserve_incoming` bool). Shared by the queued effect lane
-    /// (`apply_core_effect`, factory-spatial Step 5c-ii) and the in-place demand-gen
+    /// (the defensive `PortReserve` arm of
+    /// [`crate::world::Segment::apply_due_port_effects`] — never
+    /// enqueued in production) and the in-place demand-gen
     /// reservation — applied **in place at the same point** as the
     /// legacy `slot_reserve_incoming` (Step 1 does NOT defer it to the
     /// next tick; the deferred phase-7 form is Step 2's
     /// explicit-driver-phase work).
     // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
-    // `factory_spatial::segment_spatial_state::apply_core_effect` calls
-    // this cross-crate. Pure visibility, zero behavior.
+    // `factory_spatial::segment_spatial_state::generate_demand_requests`
+    // calls this cross-crate. Pure visibility, zero behavior.
     pub fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
         self.station_arrays
             .slot_reserve_incoming(port.port.station, port.port.slot, qty)

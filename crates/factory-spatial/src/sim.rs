@@ -20,8 +20,7 @@ use std::thread::JoinHandle;
 
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{
-    AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind,
-    EnqueuedEffect,
+    CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
 };
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DroneError, StationInfo};
@@ -1102,21 +1101,21 @@ impl SpatialSim {
         // against an already-advanced core). Returning here is safe:
         // there is no partial reservation to roll back yet.
         //
-        // **Same-tick enqueue contract**: the guard uses `<` (strict),
-        // so a flight with `dispatch_tick == current_tick` is accepted
-        // and its substrate effects are enqueued at the current tick.
-        // Whether they fire this tick or next depends on the caller's
-        // position in `CompositionDriver::run`'s phase order (post-#128
-        // 4→2 collapse: pre_core → [core_pre, core_wave] → post_core →
-        // advance_tick): the production path enqueues during
-        // `pre_core`'s decide/enqueue step, which is BEFORE the same
-        // hook's due-effect drain, so `dispatch_tick == current_tick`
-        // fires this tick; an enqueue from `post_core` (after the
-        // drain) would miss it and fire next tick. Callers outside the
-        // orchestrator (e.g. the client wire-ingest at
-        // `factory_client::lib.rs:1944`) must ensure their ingress runs
-        // before the same tick's `pre_core` drain if they want same-tick
-        // fire semantics.
+        // **Same-tick enqueue contract (GH #157)**: the guard uses `<`
+        // (strict), so a flight with `dispatch_tick == current_tick` is
+        // accepted and its substrate effects are enqueued at the
+        // current tick. Core drains the substrate queue at the WAVE
+        // HEAD (`Segment::apply_due_port_effects`), after every addon's
+        // `pre_core` — so any `pre_core` or between-tick enqueue
+        // (including the client wire-ingest at
+        // `factory_client::lib.rs:1944`) with `dispatch_tick ==
+        // current_tick` fires this tick, slice-order-independent. An
+        // enqueue from `post_core` is AFTER this tick's wave drain: a
+        // same-tick stamp there can never fire — it becomes a stale key
+        // that trips the #152 debug-assert at the next wave drain
+        // (`post_core` producers must future-stamp `>= current_tick +
+        // 1`; see the `composition` module doc, "The in-wave apply
+        // contract").
         if flight.dispatch_tick < core.current_tick() {
             return;
         }
@@ -4593,6 +4592,17 @@ impl crate::composition::Addon for SpatialSim {
                  (len={port_observables_len}) — last tick's post_core didn't drain it, OR a \
                  new pusher leaked",
             );
+            // GH #157: the sibling applied-withdraw log has the same
+            // lifecycle (filled by the wave-head apply, drained by this
+            // addon's `post_core` into `rebuild_pickup_broadcasts`) and
+            // the same tick-boundary invariant.
+            let applied_port_withdraws_len = seg.applied_port_withdraws_len_for_sanity_check();
+            debug_assert!(
+                applied_port_withdraws_len == 0,
+                "Segment.applied_port_withdraws non-empty at tick start for segment {seg_id:?} \
+                 (len={applied_port_withdraws_len}) — last tick's post_core didn't drain it, \
+                 OR a new pusher leaked",
+            );
         }
 
         // (Wake-trace ambient tick: owned by `CompositionDriver::run`,
@@ -4729,14 +4739,23 @@ impl crate::composition::Addon for SpatialSim {
             self.hand_off_scheduler_job(job);
         }
 
-        // ===== Section 3 — apply due effects (the per-segment drain),
-        // the tail of `pre_core`. Runs before BOTH core seams — sound
-        // because `core_pre` is inert w.r.t. every piece of state the
-        // drain touches (station item slots, the drone reservoir,
-        // station energy buffers + `reserved_energy`, spatial queues,
-        // `active_flights`, the station-dirty bitmap; see the
-        // `composition` module doc, "Drain placement & the `core_pre`
-        // inertness contract"). =====
+        // ===== Section 3 — cancels + the per-segment SPATIAL drain,
+        // the tail of `pre_core`. The SUBSTRATE half of the historical
+        // drain (effect_apply_queue → the three substrate arms) is
+        // core-owned as of GH #157: it applies at the **wave head**
+        // (`Segment::apply_due_port_effects`, the first statement of
+        // `Universe::prepare_and_run_segment`), so this hook no longer
+        // touches it. Only the agent-domain scheduler events
+        // (Dispatch / Return / DeliveryCleanup) drain here — they must
+        // stay ADJACENT to the cancel sweeps below (a same-tick
+        // `Converted` re-queue lands on `scheduler_apply_queue` and is
+        // drained by this very loop), and the resulting
+        // spatial-before-substrate order is state-equivalent because
+        // every spatial/substrate pair touches disjoint saturating
+        // fields (reservoir vs cargo slot; `reserved_incoming` via
+        // DeliveryCleanup vs `item_count` via the wave-head deposit —
+        // see the `composition` module doc, "The in-wave apply
+        // contract"). =====
         //
         // `current_tick` is the binding from Section 2 above: no seam
         // (hence no `advance_tick`) runs between there and here within
@@ -4755,14 +4774,21 @@ impl crate::composition::Addon for SpatialSim {
         const ACTIVE_FLIGHT_RENDER_MARGIN: Ticks = 4;
         self.cleanup_completed_flights(current_tick, ACTIVE_FLIGHT_RENDER_MARGIN);
 
-        // -- drone pre-phase: drain the per-segment effect apply
+        // -- drone pre-phase: drain the per-segment SPATIAL scheduler
         // queue. One segment-lock + spatial-lock pair per segment, in
-        // `all_segments_with_ids()` order. Drone side-effects flow
-        // exclusively through this queue (server-local + client
-        // wire-ingest); cancellations were applied by
-        // `apply_due_demand_expirations` above. The substrate
-        // research-blocked broadcast lives at the head of
-        // `Universe::run_closed_tick_core_wave`.
+        // `all_segments_with_ids()` order. Cancellations were applied
+        // by `apply_due_demand_expirations` above — that adjacency is
+        // load-bearing (a same-tick `Converted` re-queue must be
+        // drained by this loop). The substrate `effect_apply_queue`
+        // drain is core-owned (GH #157, the wave-head
+        // `Segment::apply_due_port_effects`); applying the scheduler
+        // events here, BEFORE the wave, keeps the #113 invariant for
+        // free: `rebuild_pickup_broadcasts` (now in `post_core`) joins
+        // the wave's applied log against POST-Dispatch reservoir
+        // values. The Return-tick wake fires in
+        // `apply_scheduler_event(Return)` under the ambient
+        // `wake_trace::current_tick` the orchestrator stamped at tick
+        // start.
         {
             let _span = info_span!("segment_pre_phase").entered();
             for (seg_id, segment_arc) in core.all_segments_with_ids() {
@@ -4773,75 +4799,24 @@ impl crate::composition::Addon for SpatialSim {
                     .expect("segment_spatial entry missing")
                     .lock()
                     .expect("spatial lock poisoned");
-                let (port, power, id, ctick) = segment.port_power_parts_mut();
-                // Drain substrate effects FIRST, then spatial scheduler
-                // events (#105). The substrate ordering keeps
-                // `PortEnergyWithdraw` (the energy half) before
-                // `PortWithdraw` (the cargo half) on the supplier side;
-                // the post-substrate spatial drain runs the dispatch
-                // reservoir decrement after the cargo withdraw.
-                // Reservoir + cargo slot are independent fields, so
-                // within-tick observable state does not depend on the
-                // substrate↔spatial interleave. The return-tick wake
-                // fires in `apply_scheduler_event(Return)` under the
-                // ambient `wake_trace::current_tick` the orchestrator
-                // stamped at tick start.
-                let effects = port.drain_effects_at(current_tick);
+                let id = segment.id();
                 let scheduler_events = spatial.drain_scheduler_events_at(current_tick);
-                let mut applied_log: Vec<AppliedPortWithdraw> = Vec::new();
                 // #109 MF1 + C4-symmetric: collect every station this
-                // loop will dirty for the client cache. Substrate
-                // `PortWithdraw`/`PortDeposit` mutate slot state
-                // (`item_count`, `reserved_incoming`) that
-                // `StationCacheEntry` mirrors via the dirty-bitmap-gated
-                // sync; the per-flight scheduler `Dispatch`/`Return`
-                // marks only cover the OWNER station, so PUSH demanders
-                // (on `dst.segment`) and PULL suppliers (also on
-                // `dst.segment`) would stay stale on every cross-segment
-                // delivery without the substrate-side collection (the
-                // cancel path has its own symmetric collection).
-                // `PortReserve` is never enqueued onto
-                // `effect_apply_queue` and `PortEnergyWithdraw` mutates
-                // the power buffer (`StationInfo.energy_level` is
-                // intentionally eventually-consistent — matches per-tick
-                // power-phase churn). Gated on `client-cache-tracking`
-                // per the P4 pattern: `mark_stations_dirty_batch`
-                // compiles to a no-op without the feature, so the
-                // alloc + sort + dedup + mark is pure waste on
-                // server-only builds.
+                // loop dirties for the client cache (the scheduler
+                // half — Dispatch/Return owner reservoir counts +
+                // DeliveryCleanup's `reserved_incoming` clear, all
+                // mirrored by `StationCacheEntry`). The SUBSTRATE half
+                // of the historical collection moved with the apply:
+                // `Segment::apply_due_port_effects` marks the
+                // withdraw/deposit stations dirty per-arm (GH #157).
+                // Gated on `client-cache-tracking` per the P4 pattern:
+                // `mark_stations_dirty_batch` compiles to a no-op
+                // without the feature, so the alloc + sort + dedup +
+                // mark is pure waste on server-only builds.
                 #[cfg(feature = "client-cache-tracking")]
                 let mut affected_stations: Vec<StationId> =
-                    Vec::with_capacity(effects.len() + scheduler_events.len());
-                for ee in &effects {
-                    crate::segment_spatial_state::apply_core_effect(
-                        port,
-                        &mut spatial,
-                        id,
-                        power,
-                        ee,
-                        &mut applied_log,
-                    );
-                    #[cfg(feature = "client-cache-tracking")]
-                    {
-                        let local_station = match ee.effect {
-                            CoreEffect::PortWithdraw { port, .. }
-                            | CoreEffect::PortDeposit { port, .. }
-                                if port.segment == id =>
-                            {
-                                Some(port.port.station)
-                            }
-                            _ => None,
-                        };
-                        if let Some(sid) = local_station {
-                            affected_stations.push(sid);
-                        }
-                    }
-                }
-                // #113: apply spatial scheduler events BEFORE
-                // `rebuild_pickup_broadcasts` so the joined
-                // `CapacityUpdate` sees POST-Dispatch reservoir values
-                // (PUSH-only race surface; PULL reads station_index
-                // live).
+                    Vec::with_capacity(scheduler_events.len());
+                let port = segment.port_state_mut();
                 for se in &scheduler_events {
                     crate::segment_spatial_state::apply_scheduler_event(
                         port,
@@ -4866,7 +4841,6 @@ impl crate::composition::Addon for SpatialSim {
                         }
                     }
                 }
-                spatial.rebuild_pickup_broadcasts(&applied_log, ctick);
                 #[cfg(feature = "client-cache-tracking")]
                 if !affected_stations.is_empty() {
                     affected_stations.sort_unstable();
@@ -4878,6 +4852,13 @@ impl crate::composition::Addon for SpatialSim {
     }
 
     fn post_core(&mut self, core: &Universe) {
+        // Pre-increment tick N — constant across the whole hook (the
+        // orchestrator's single trailing `advance_tick` runs after).
+        // Used for the pickup-rebroadcast stamp: `Segment.current_tick`
+        // is N+1 here (incremented inside the wave's `run()`), but the
+        // rebroadcast must stamp the tick the withdraws applied at.
+        let current_tick = core.current_tick();
+
         // -- drone post-gen: generate outgoing drone messages for the
         // next tick's drone phase. Same `all_segments_with_ids()` order
         // as the pre-phase drain; runs after the orchestrator's
@@ -4890,6 +4871,17 @@ impl crate::composition::Addon for SpatialSim {
                 .expect("segment_spatial entry missing")
                 .lock()
                 .expect("spatial lock poisoned");
+            // GH #157: reconstruct the per-pickup capacity rebroadcast
+            // from the wave's applied-withdraw log (core applied the
+            // substrate effects at the wave head; this addon consumes
+            // the observation channel). #113 holds: Dispatch applied in
+            // `pre_core` ⇒ the `PortSupplyJoined` join sees
+            // post-Dispatch reservoir values, identical to the
+            // pre-#157 pre-core ordering. Runs at the loop HEAD so the
+            // rebroadcast keeps its position before demand-gen /
+            // periodic capacity broadcasts within each segment.
+            let applied_port_withdraws = segment.take_applied_port_withdraws();
+            spatial.rebuild_pickup_broadcasts(&applied_port_withdraws, current_tick);
             // Drain the `Segment.port_observables` **tick-time** wake
             // channel (#106). The commit-time half is separate and
             // drains synchronously inside `commit_segment_batch_paired`
