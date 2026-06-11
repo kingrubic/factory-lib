@@ -48,10 +48,11 @@ impl CollectedPending {
 /// Returned by [`SpatialSim::tick`](crate::sim::SpatialSim::tick) so
 /// server-mode embedders can capture
 /// the per-tick drone outputs for per-client wire fan-out (see
-/// `docs/claude/drone-subsystem.md` §5). The `pending_*` input fields
-/// echo back the drained segment messages for diagnostics; the
-/// remaining fields hold the scheduler's per-target-segment outputs.
-/// In client-mirror drivers (`SpatialSim::is_client_mirror`) the
+/// `docs/claude/drone-subsystem.md` §5). Every field is a scheduler
+/// per-target-segment OUTPUT — the scheduler's inputs (the collected
+/// segment messages) are consumed by the pass and not echoed
+/// (GH #150 review). In client-mirror drivers
+/// (`SpatialSim::is_client_mirror`) the
 /// scheduler does not run and every segment-targeted output Vec
 /// returns empty; the segment-side pre-phase still drains incoming
 /// queues and the post-phase still produces outgoing capacity /
@@ -70,12 +71,6 @@ impl CollectedPending {
 /// type that already derives `Archive`).
 #[derive(Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct NetworkOutputs {
-    /// Pending capacity updates collected from segments (for network processing).
-    pub pending_capacity: Vec<CapacityUpdate>,
-    /// Pending demand requests collected from segments.
-    pub pending_demand_requests: Vec<DemandRequest>,
-    /// Pending dispatch failures from segments.
-    pub pending_dispatch_failures: Vec<DispatchFailure>,
     /// Self-contained cancel ops from networks to route to originating
     /// segments (factory-spatial Step 5b — was
     /// `DemandExpiredBatch`). Sourced from both the scheduler's
@@ -112,16 +107,9 @@ impl NetworkOutputs {
         // Destructure so adding a field can't silently break the
         // `None`-normalization invariant this backs.
         let Self {
-            pending_capacity,
-            pending_demand_requests,
-            pending_dispatch_failures,
             demand_expirations,
             flights,
         } = self;
-        pending_capacity.is_empty()
-            && pending_demand_requests.is_empty()
-            && pending_dispatch_failures.is_empty()
-            && demand_expirations.is_empty()
-            && flights.is_empty()
+        demand_expirations.is_empty() && flights.is_empty()
     }
 }

@@ -182,14 +182,12 @@ fn build_drone_universe() -> (Universe, SpatialSim) {
 /// neither `PartialEq` nor `Debug`; the per-field lengths are a
 /// deterministic projection sufficient to prove `take_outputs()`
 /// returns the same outputs as the drone-only `tick`).
-fn outputs_fingerprint(o: &NetworkOutputs) -> (usize, usize, usize, usize, usize) {
-    (
-        o.pending_capacity.len(),
-        o.pending_demand_requests.len(),
-        o.pending_dispatch_failures.len(),
-        o.demand_expirations.len(),
-        o.flights.len(),
-    )
+fn outputs_fingerprint(o: &NetworkOutputs) -> (usize, usize) {
+    let NetworkOutputs {
+        demand_expirations,
+        flights,
+    } = o;
+    (demand_expirations.len(), flights.len())
 }
 
 /// Assertion 1 — phase order within a tick + a single trailing
@@ -282,7 +280,7 @@ fn composition_addon_isolation_and_take_outputs_recovery() {
     // Teeth: the scenario actually exercised flights, so the equality
     // above is non-vacuous.
     assert!(
-        fp_a.iter().any(|f| f.4 > 0),
+        fp_a.iter().any(|f| f.1 > 0),
         "scenario must dispatch flights for the recovery assertion to be meaningful",
     );
 }

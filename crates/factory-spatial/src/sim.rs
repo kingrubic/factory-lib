@@ -2479,12 +2479,7 @@ impl SpatialSim {
         drone_apply_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
-        let mut outputs = NetworkOutputs {
-            pending_capacity: collected.capacity,
-            pending_demand_requests: collected.demand_requests,
-            pending_dispatch_failures: collected.dispatch_failures,
-            ..Default::default()
-        };
+        let mut outputs = NetworkOutputs::default();
 
         // Iterate the **real** `DroneNetworkId` carried per entry (from
         // `SpatialSim::drone_networks_iter`), NOT a re-derived
@@ -2494,22 +2489,26 @@ impl SpatialSim {
         // fix on current behavior (the parity goldens are unaffected).
         for (network_id, network_arc) in drone_networks {
             let network_id = *network_id;
-            // Filter messages for this network
-            let network_capacity: Vec<_> = outputs
-                .pending_capacity
+            // Filter the collected segment messages for this network.
+            // `collected` is consumed here and dropped at return — the
+            // scheduler's inputs are not echoed into `outputs`
+            // (GH #150 review: the ex-`pending_*` echo fields had zero
+            // readers and were dead weight on every save).
+            let network_capacity: Vec<_> = collected
+                .capacity
                 .iter()
                 .filter(|u| u.network_id == network_id)
                 .cloned()
                 .collect();
-            let network_demand_requests: Vec<_> = outputs
-                .pending_demand_requests
+            let network_demand_requests: Vec<_> = collected
+                .demand_requests
                 .iter()
                 .filter(|r| r.network_id == network_id)
                 .cloned()
                 .collect();
             // Filter dispatch failures by network_id (was previously unfiltered)
-            let network_failures: Vec<_> = outputs
-                .pending_dispatch_failures
+            let network_failures: Vec<_> = collected
+                .dispatch_failures
                 .iter()
                 .filter(|f| f.network_id == network_id)
                 .cloned()

@@ -376,7 +376,14 @@ impl SpatialTick {
 ///   pre-pass before fan-out) — content change, no envelope change.
 ///   `factory_core::world::SAVE_VERSION 17 → 18` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 15;
+/// - `16`: GH #150 review — `NetworkOutputs` drops the three
+///   `pending_*` echo fields (scheduler inputs echoed back into the
+///   outputs; zero readers anywhere — dead weight cloned per tick and
+///   serialized per save). `NetworkOutputs` rides the resync carriers
+///   via `SpatialSnapshot.pending_scheduler_outputs`.
+///   `factory_core::world::SAVE_VERSION 19 → 20` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 16;
 
 #[cfg(test)]
 mod tests {

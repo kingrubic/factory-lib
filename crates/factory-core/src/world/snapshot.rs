@@ -566,7 +566,13 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   so the rkyv archive shape changes (enum tag set + struct width).
 ///   `factory_protocol::PROTOCOL_VERSION 33 → 34` bumps in parallel;
 ///   `SPATIAL_PROTOCOL_VERSION` unchanged (core-resident queue).
-pub const SAVE_VERSION: u32 = 19;
+/// - `20`: GH #150 review — `NetworkOutputs` drops the three
+///   `pending_*` echo fields (scheduler inputs echoed into outputs;
+///   zero readers). Rides the save via
+///   `SpatialSnapshot.pending_scheduler_outputs`.
+///   `SPATIAL_PROTOCOL_VERSION 15 → 16` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SAVE_VERSION: u32 = 20;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

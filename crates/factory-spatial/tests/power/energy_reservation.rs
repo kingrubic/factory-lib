@@ -363,9 +363,6 @@ fn enqueue_outputs_reserves_in_batched_path() {
         .collect();
 
     let mut outputs = NetworkOutputs {
-        pending_capacity: Vec::new(),
-        pending_demand_requests: Vec::new(),
-        pending_dispatch_failures: Vec::new(),
         demand_expirations: Vec::new(),
         flights: flights.clone(),
     };
