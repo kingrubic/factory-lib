@@ -973,8 +973,8 @@ fn double_drain_scheduler_events_trips_assert() {
 /// CLEAN. The push lands before the wave-head drain regardless of
 /// slice order, the effect is applied (ABA-skipped here: the marker
 /// targets `StationId::NONE`), and no stale key remains to trip the
-/// next tick's drain. Pre-#157 this exact body panicked with "stale
-/// effect_apply_queue entry below drain tick".
+/// next tick's drain. Pre-#157 this exact body tripped the
+/// "stale effect_apply_queue entry" assert on the next drain.
 #[test]
 fn same_tick_enqueue_after_spatial_sim_leaves_no_stale_key() {
     let mut spatial = SpatialSim::new();
@@ -1049,7 +1049,7 @@ impl Addon for PostCoreSameTickEnqueuingAddon {
 /// producers must future-stamp" rule, runtime-backstopped per #152.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "stale effect_apply_queue entry below drain tick")]
+#[should_panic(expected = "stale effect_apply_queue entry before drain tick")]
 fn post_core_same_tick_enqueue_trips_stale_key_assert() {
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
@@ -1369,7 +1369,7 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
 /// same standalone shape as `double_drain_scheduler_events_trips_assert`.
 #[test]
 #[cfg(debug_assertions)]
-#[should_panic(expected = "stale scheduler_apply_queue entry below drain tick")]
+#[should_panic(expected = "stale scheduler_apply_queue entry before drain tick")]
 fn stale_scheduler_event_below_drain_tick_trips_assert() {
     let mut spatial = SpatialSim::new();
     let mut universe = Universe::new_sequential();

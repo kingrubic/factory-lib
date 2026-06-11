@@ -305,13 +305,14 @@ impl SegmentSpatialState {
     /// [`factory_core::world::Universe::drain_structural_log`] D3
     /// pattern for the addon's per-segment side.
     ///
-    /// **Stale-key check (#152):** every key strictly below `tick` must
-    /// already have been drained — a remaining lower key is an event
-    /// that can never fire (each drain removes only its own key). All
-    /// producers are drone-internal (flight commit, Converted
+    /// **Stale-key check (#152):** every key strictly before `tick`
+    /// (serial tick order, [`factory_types::tick_is_after`] — wrap-safe)
+    /// must already have been drained — a remaining earlier key is an
+    /// event that can never fire (each drain removes only its own key).
+    /// All producers are drone-internal (flight commit, Converted
     /// re-queue), so a stale entry means a past-stamped enqueue bug or
     /// a missed per-tick drain. Debug-asserted; drain ticks must be
-    /// visited in nondecreasing order.
+    /// visited in serially nondecreasing order.
     pub fn drain_scheduler_events_at(&mut self, tick: Ticks) -> Vec<SchedulerApplyEvent> {
         #[cfg(debug_assertions)]
         {
@@ -326,13 +327,16 @@ impl SegmentSpatialState {
             );
         }
         debug_assert!(
-            self.scheduler_apply_queue.range(..tick).next().is_none(),
-            "stale scheduler_apply_queue entry below drain tick {tick} (first stale: {:?}) — a \
+            !self
+                .scheduler_apply_queue
+                .keys()
+                .any(|k| factory_types::tick_is_after(tick, *k)),
+            "stale scheduler_apply_queue entry before drain tick {tick} (first stale: {:?}) — a \
              scheduler event was enqueued for a tick whose drain already ran and can never be \
              applied (past-stamped enqueue, or a missed per-tick drain).",
             self.scheduler_apply_queue
-                .range(..tick)
-                .next()
+                .iter()
+                .find(|(k, _)| factory_types::tick_is_after(tick, **k))
                 .map(|(k, v)| (*k, v.len()))
         );
         self.scheduler_apply_queue.remove(&tick).unwrap_or_default()

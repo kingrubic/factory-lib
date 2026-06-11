@@ -217,9 +217,10 @@ impl SegmentPortState {
     /// [`crate::world::Universe::drain_structural_log`] D3 pattern for
     /// per-segment channels.
     ///
-    /// **Stale-key check (#152):** every key strictly below `tick` must
-    /// already have been drained — a remaining lower key is an effect
-    /// that can never fire (each drain removes only its own key). With
+    /// **Stale-key check (#152):** every key strictly before `tick`
+    /// (serial tick order, [`factory_types::tick_is_after`] — wrap-safe)
+    /// must already have been drained — a remaining earlier key is an
+    /// effect that can never fire (each drain removes only its own key). With
     /// the drain at the wave head (GH #157), any addon's `pre_core`
     /// enqueue — same-tick included — lands before the drain regardless
     /// of slice order; the canonical producer of a stale entry is a
@@ -227,7 +228,7 @@ impl SegmentPortState {
     /// future-stamp `>= tick + 1` — see the factory-spatial
     /// `composition` module doc, "The in-wave apply contract").
     /// Debug-asserted; drain ticks must therefore be visited in
-    /// nondecreasing order.
+    /// serially nondecreasing order.
     pub fn drain_effects_at(&mut self, tick: Ticks) -> Vec<EnqueuedEffect> {
         #[cfg(debug_assertions)]
         {
@@ -243,15 +244,18 @@ impl SegmentPortState {
             );
         }
         debug_assert!(
-            self.effect_apply_queue.range(..tick).next().is_none(),
-            "stale effect_apply_queue entry below drain tick {tick} (first stale: {:?}) — an \
+            !self
+                .effect_apply_queue
+                .keys()
+                .any(|k| factory_types::tick_is_after(tick, *k)),
+            "stale effect_apply_queue entry before drain tick {tick} (first stale: {:?}) — an \
              effect was enqueued for a tick whose drain already ran and can never be applied. \
              Core drains this queue at the wave head (GH #157), after every addon's pre_core — \
              a post_core producer must future-stamp (>= current_tick + 1; see the \
              factory-spatial `composition` module doc, \"The in-wave apply contract\").",
             self.effect_apply_queue
-                .range(..tick)
-                .next()
+                .iter()
+                .find(|(k, _)| factory_types::tick_is_after(tick, **k))
                 .map(|(k, v)| (*k, v.len()))
         );
         self.effect_apply_queue.remove(&tick).unwrap_or_default()
