@@ -2031,10 +2031,11 @@ crate::utils::soa_macros::impl_tombstoned_arrays!(
 mod tests {
     use super::*;
 
-    /// Regression test for gh#98: registry-level `SlotLimitConfig` mutation
+    /// Regression pin: registry-level `SlotLimitConfig` mutation
     /// is observed by every live buffer on the next call, with zero
-    /// per-buffer refresh work. Before the fix, buffers cached the resolved
-    /// limit at allocation time and the config swap silently went stale.
+    /// per-buffer refresh work. If buffers cached the resolved
+    /// limit at allocation time, a config swap would silently go stale —
+    /// this test trips on that.
     #[test]
     fn registry_set_propagates_to_existing_item_buffers_without_refresh() {
         let mut registry = SlotLimitConfigRegistry::new();

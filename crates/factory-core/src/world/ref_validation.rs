@@ -65,12 +65,12 @@ pub(super) fn check_generation_parts<R: Copy>(
 /// and universe-level) so the only thing each call site has to provide is the
 /// container reference and the typed id.
 ///
-/// The container's generation is lowered to `u16` via `Into` (#135): the wire
+/// The container's generation is lowered to `u16` via `Into`: the wire
 /// `claimed_generation` is a `u16` and stays one. For the default `u16`
 /// containers this is the reflexive identity; for a typed column (e.g.
 /// `SegmentStationArrays::Generation = StationGeneration`) it is the
 /// `#[repr(transparent)]` no-op unwrap. The bound lives here, not on the trait,
-/// so #76's future "widen a sidecar to `u32`" stays open.
+/// so widening an individual sidecar to `u32` later stays possible.
 #[inline]
 pub(super) fn check_tombstoned_generation<C, R>(
     container: &C,
@@ -100,11 +100,10 @@ where
 // Currently only invoked by tests — the only `validate_*_ref`s that lean on
 // this helper (power_network / drone_network) don't have wire consumers
 // yet. The gate comes off when one does.
-// factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
-// `factory_spatial::SpatialSim::validate_drone_network_ref` (it owns
-// the moved `drone_networks` / `drone_network_generations`) calls this
-// cross-crate. Pure visibility promotion, zero behavior (diff-gate
-// audited). Re-exported from `factory_core::world` (see `world::mod`).
+// `pub` (not `pub(super)`) because
+// `factory_spatial::SpatialSim::validate_drone_network_ref` (which owns
+// `drone_networks` / `drone_network_generations`) calls this
+// cross-crate. Re-exported from `factory_core::world` (see `world::mod`).
 #[inline]
 pub fn check_dense_map_generation<K, V, R>(
     map: &DenseMap<K, V>,

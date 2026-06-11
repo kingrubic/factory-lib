@@ -232,7 +232,7 @@ pub enum PowerTopologyOp {
 
 /// World-scope wire-op family.
 ///
-/// Phase 0 reified the segment / world tier split into the type system;
+/// The segment / world tier split is reified in the type system;
 /// `WorldOp` is the world-tier outer envelope. Today it carries only
 /// `PowerTopology(PowerTopologyOp)` — every world-scoped op on the wire
 /// is a power-topology op. Future world-scoped categories
@@ -348,11 +348,11 @@ pub enum WorldMutationErrorKind {
     ApplyFailed { op_index: u32, reason: String },
     /// Client is not subscribed to the target world.
     WorldNotAssigned { world_id: WorldId },
-    /// Phase 2G — the client is in `AwaitingResync` and the server
-    /// rejects any ingress until a `ResyncComplete` resets the sync
-    /// state. The client-side gate (Phase 2H) blocks well-behaved
-    /// clients before the wire; this variant covers the
-    /// belt-and-suspenders path for clients that bypass the local
-    /// gate (race, misbehavior, third-party tooling).
+    /// The client is in `AwaitingResync` and the server rejects any
+    /// ingress until a `ResyncComplete` resets the sync state. The
+    /// client-side gate blocks well-behaved clients before the wire;
+    /// this variant covers the belt-and-suspenders path for clients
+    /// that bypass the local gate (race, misbehavior, third-party
+    /// tooling).
     AwaitingResync,
 }

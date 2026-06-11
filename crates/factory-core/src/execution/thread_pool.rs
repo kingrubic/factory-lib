@@ -77,7 +77,7 @@ pub trait SimulationPool: Send + Sync {
     /// to the caller after the barrier. Implementations must never leave
     /// a worker running past the return of this method, even on panic.
     ///
-    /// # Dispatch-exclusion contract (GH #157)
+    /// # Dispatch-exclusion contract
     ///
     /// An implementation must guarantee BOTH of the following, as hard
     /// runtime properties (not rustdoc-only caller discipline — a safe
@@ -149,7 +149,7 @@ struct State {
     /// Number of workers still to complete the current generation. When this
     /// reaches zero, the main thread is woken via `main_cv`.
     remaining: usize,
-    /// Full-lifecycle dispatch-exclusion marker (GH #157). Set under the
+    /// Full-lifecycle dispatch-exclusion marker. Set under the
     /// mutex at `run_per_worker` entry; cleared by an RAII
     /// re-acquire-on-drop guard at the very END of the dispatch —
     /// strictly after the barrier wait, the closure clear, AND the
@@ -264,7 +264,7 @@ impl SimulationPool for ThreadPool {
         //  5. Overlapping dispatch — the one way a second caller could
         //     overwrite `State::closure` while workers still reference the
         //     previous non-`'static` closure — is rejected unconditionally
-        //     at runtime via `State::dispatch_active` (GH #157): the marker
+        //     at runtime via `State::dispatch_active`: the marker
         //     spans the FULL dispatch lifecycle (set at entry, cleared by
         //     the RAII `DispatchActiveClear` after the barrier wait, the
         //     closure clear, and the panic-slot collection), and the
@@ -358,13 +358,12 @@ impl SimulationPool for ThreadPool {
         #[cfg(not(feature = "sanity-check"))]
         let _ = expected_gen;
 
-        // Propagate any captured panic — drain-ALL shape (GH #157). The
-        // pre-#157 collector resumed the FIRST populated slot and left
-        // the rest: a latent defect for any multi-worker-panic dispatch
-        // (stale payloads spuriously re-propagated by the NEXT
-        // dispatch), made load-bearing by the dispatch-exclusion
-        // rejection above (a recursive overlap makes EVERY worker
-        // panic). Destructor-panic-safe order:
+        // Propagate any captured panic — drain ALL slots, not just the
+        // first. Resuming only the FIRST populated slot would leave the
+        // rest behind as stale payloads, spuriously re-propagated by the
+        // NEXT dispatch — and multi-worker panics are reachable: the
+        // dispatch-exclusion rejection above makes EVERY worker panic on
+        // a recursive overlap. Destructor-panic-safe order:
         //
         //  1. `take()` EVERY slot into local storage first — the pool's
         //     slots are all cleared no matter what foreign destructors
@@ -397,8 +396,7 @@ impl SimulationPool for ThreadPool {
                     // mid-loop, unwind-drop the remaining `captured`
                     // entries and `lowest`, and abort on a double panic.
                     // A destructor that panics during containment
-                    // forfeits its payload's Drop: leak it deliberately
-                    // (codex 157-ii DIFF gate must-fix).
+                    // forfeits its payload's Drop: leak it deliberately.
                     std::mem::forget(nested);
                 }
             }
@@ -653,7 +651,7 @@ mod tests {
     }
 
     // =====================================================================
-    // GH #157 — dispatch-exclusion + panic-slot drain-all regressions.
+    // Dispatch-exclusion + panic-slot drain-all regressions.
     // Each asserts all three of: rejection, termination (no deadlock, the
     // in-flight dispatch completes), and subsequent pool REUSE.
     // =====================================================================
@@ -717,8 +715,9 @@ mod tests {
     /// Nested overlap: EVERY worker attempts a recursive dispatch. Each
     /// rejection panic is caught by that worker's `catch_unwind` and
     /// stored, populating ALL panic slots; the outer dispatcher
-    /// propagates the lowest-indexed one and must DRAIN the rest (the
-    /// pre-#157 collector left them stale, to be spuriously re-raised by
+    /// propagates the lowest-indexed one and must DRAIN the rest (a
+    /// collector that resumes only the first slot leaves the rest stale,
+    /// to be spuriously re-raised by
     /// the next dispatch) — pinned by TWO clean follow-up dispatches.
     #[test]
     fn nested_dispatch_from_every_worker_rejected_and_pool_reusable() {
@@ -784,7 +783,7 @@ mod tests {
         pool.run_per_worker(&|_i| {});
     }
 
-    /// Adversarial payload CHAIN (codex 157-ii DIFF gate must-fix): a
+    /// Adversarial payload CHAIN: a
     /// payload whose `Drop` panics with ANOTHER drop-panicking payload.
     /// The discarded-payload containment must not drop the nested
     /// payload it catches (that drop would panic again, escaping

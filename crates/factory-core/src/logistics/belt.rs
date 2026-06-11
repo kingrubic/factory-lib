@@ -4212,7 +4212,7 @@ mod tests {
     /// gap on subsequent ticks, eventually freeing enough back room for a
     /// pull. The override MUST NOT fire here — `needs_compaction()` is
     /// true, so the timed wake from `compute_next_wake` keeps the
-    /// compaction chain alive. Originally surfaced by the codex audit pass.
+    /// compaction chain alive.
     #[test]
     fn wake_keeps_compacting_when_back_room_sub_item_size_with_gap() {
         let config = StackSizeConfig::default();
@@ -4264,7 +4264,7 @@ mod tests {
     }
 }
 
-// BeltSleepArrays has been moved to belt_sleep.rs
+// BeltSleepArrays lives in belt_sleep.rs
 
 // =============================================================================
 // Belt Classification Tests

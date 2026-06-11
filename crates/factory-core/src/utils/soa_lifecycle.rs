@@ -117,7 +117,7 @@ impl WidthToUsize for u32 {
 /// Every container tracks a parallel `Vec<Self::Generation>` of generation
 /// counters alongside the alive bitmap (`Self::Generation` is `u16` by default;
 /// a `#[repr(transparent)]` newtype for the columns whose stamp escapes onto a
-/// carrier/wire — #135). The generation sidecar is consulted **only** at wire
+/// carrier/wire). The generation sidecar is consulted **only** at wire
 /// ingress via the `Universe::validate_*_ref` functions — internal `is_valid`
 /// calls are pure liveness bitmap checks.
 ///
@@ -148,7 +148,7 @@ pub trait TombstonedArrays {
     /// `Ord` is required because the free list is a min-first `BTreeSet`.
     type Width: Copy + Ord + std::fmt::Display + WidthToUsize;
 
-    /// The element type of the generation sidecar (#135).
+    /// The element type of the generation sidecar.
     ///
     /// Defaults to `u16` via `impl_tombstoned_arrays!` for every container
     /// whose generation never escapes onto a carrier/wire. Containers whose
@@ -158,7 +158,7 @@ pub trait TombstonedArrays {
     /// archive. `Copy` backs the `generation()` accessor's `.copied()`; that is
     /// the only bound the trait's own defaults need (concrete callers that
     /// compare carry their own `Eq`). No `Into<u16>` bound here — the wire
-    /// bridge in `check_tombstoned_generation` adds it per-call, leaving #76's
+    /// bridge in `check_tombstoned_generation` adds it per-call, leaving the
     /// future "widen a sidecar to `u32`" escape hatch open.
     type Generation: Copy + Eq;
 

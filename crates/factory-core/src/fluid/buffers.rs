@@ -6,18 +6,18 @@
 //!
 //! # Container split
 //!
-//! Post-#90, consumer and producer buffers live in two independent narrow-id
+//! Consumer and producer buffers live in two independent narrow-id
 //! tombstoned containers, [`FluidConsumerBufferArrays`] and
-//! [`FluidProducerBufferArrays`]. They are bundled behind [`FluidBuffers`]
-//! which preserves the historical `FluidBufferArrays` public API as a thin
-//! delegating wrapper, so call sites continue to use names like
+//! [`FluidProducerBufferArrays`]. They are bundled behind [`FluidBuffers`],
+//! a thin
+//! delegating wrapper, so call sites use names like
 //! `add_consumer` / `consumer_level` / `flush_consumers` / `add_producer`
 //! / `producer_level` / etc. unchanged.
 //!
 //! # Slot lifecycle invariants
 //!
-//! `FluidConsumerId` and `FluidProducerId` are narrow `u16` slot indices
-//! (post-#90); the per-slot `generations` sidecars (`FluidConsumerGeneration`
+//! `FluidConsumerId` and `FluidProducerId` are narrow `u16` slot indices;
+//! the per-slot `generations` sidecars (`FluidConsumerGeneration`
 //! / `FluidProducerGeneration`) live inside each
 //! container and are consulted only at wire ingress via
 //! `Universe::validate_fluid_consumer_ref` / `validate_fluid_producer_ref`.
@@ -2217,7 +2217,7 @@ mod tests {
     }
 
     // =========================================================================
-    // New tombstoned-arrays narrow-id tests (post-#90)
+    // Tombstoned-arrays narrow-id tests
     // =========================================================================
 
     #[test]

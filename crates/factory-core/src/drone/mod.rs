@@ -8,14 +8,14 @@
 //!
 //! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
 //! - `FlightArrays` - In-flight drone tracking and cargo management
-//!   (factory-spatial Step 5c-ii: moved to the `factory-spatial` crate)
+//!   (lives in the `factory-spatial` crate)
 //! - `DroneNetwork` - Network-scoped supply/demand matching
-//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
+//!   (in `factory-spatial`)
 //! - [`Messages`](factory_spatial_types::messages) - IPC message types for queue-based communication
 //! - `SupplierCache` - Network-level supplier capacity cache
-//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
+//!   (in `factory-spatial`)
 //! - `DroneQueues` - Double-buffered IPC between segments and networks
-//!   (factory-spatial Step 5c-ii: in `factory-spatial`)
+//!   (in `factory-spatial`)
 //!
 //! # Design
 //!
@@ -32,7 +32,7 @@
 //!
 //! ```text
 //! ┌─────────────────────────────────────────────────────────────────────────┐
-//! │                        Universe::run() Per Tick                         │
+//! │                       SpatialSim::tick() Per Tick                       │
 //! ├─────────────────────────────────────────────────────────────────────────┤
 //! │                                                                         │
 //! │  Phase 1: Network Processing (sequential, server-mode only)             │
@@ -69,7 +69,7 @@
 //!
 //! ## Queue Buffer Swapping
 //!
-//! `DroneQueues` (factory-spatial Step 5c-ii: in `factory-spatial`) double-buffers the
+//! `DroneQueues` (in `factory-spatial`) double-buffers the
 //! segment-to-network outgoing direction:
 //!
 //! - **Outgoing buffers**: Segments write to `outgoing_*` during Phase 2
@@ -89,30 +89,29 @@
 //! +
 //! [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)
 //! — and the universe-level
-//! `SpatialSim::queue_cancel` (factory-spatial Step 5c-ii)
-//! cancellation queue.
+//! `SpatialSim::queue_cancel` cancellation queue.
 //!
 //! ## Stale Data Tolerance
 //!
-//! The network's `SupplierCache` (factory-spatial Step 5c-ii: in
-//! `factory-spatial`) is intentionally stale (updated at sync barriers).
+//! The network's `SupplierCache` (in `factory-spatial`) is intentionally
+//! stale (updated at sync barriers).
 //! This enables parallel execution but means:
 //!
 //! - Scheduling decisions use cached capacities (up to one tick behind)
 //! - Multiple demands may target the same supplier in one tick
 //! - Dispatch failures are expected and handled via re-scheduling
 //!
-//! The `DroneNetwork::handle_dispatch_failures` method (factory-spatial
-//! Step 5c-ii: in `factory-spatial`)
+//! The `DroneNetwork::handle_dispatch_failures` method (in
+//! `factory-spatial`)
 //! moves failed demands back to pending for the next scheduling cycle.
 
-// factory-spatial Step 5c-ii (P-CRATE): `cache`, `flight`, `network`,
-// `queues`, `segment_spatial_state`, `transport`, `transport_cost`
-// moved to the `factory-spatial` crate (`git mv`). The generic
-// two-lane seam vocab (`effect`) + the belt-coupled core port
-// endpoint (`config`, `segment_state`, `station`) STAY here;
-// `factory_spatial::*` names them via `factory_core::drone::*`
-// (spatial→core, allowed). No `core → spatial` Cargo edge.
+// The scheduler-side modules (`cache`, `flight`, `network`, `queues`,
+// `segment_spatial_state`, `transport`, `transport_cost`) live in the
+// `factory-spatial` crate. The generic two-lane seam vocab (`effect`) +
+// the belt-coupled core port endpoint (`config`, `segment_state`,
+// `station`) live here; `factory_spatial::*` names them via
+// `factory_core::drone::*` (spatial→core, allowed). No `core → spatial`
+// Cargo edge.
 pub mod config;
 pub mod effect;
 pub mod segment_state;
@@ -137,8 +136,7 @@ pub enum DroneError {
     /// `dispatch_tick = T_decide + drone_apply_delay`). A player drone-count
     /// reduction inside that window must not invalidate the pending dispatch,
     /// otherwise the Q0 contract gate trips in debug and a release-build
-    /// phantom flight ships items without a drone (cause C2 of the
-    /// post-Phase-7 review).
+    /// phantom flight ships items without a drone.
     PendingDispatchesExceedCount {
         in_flight: u16,
         pending_dispatches: u16,
@@ -146,8 +144,7 @@ pub enum DroneError {
     },
     /// `Add` would overflow `u16`. The wire op is `DroneCountChange::Add(u16)`,
     /// so a malicious or buggy client can request a count above `u16::MAX -
-    /// current_total`. Caught before any mutation runs (cause C3 of the
-    /// post-Phase-7 review).
+    /// current_total`. Caught before any mutation runs.
     DroneCountOverflow { current_total: u16, requested: u16 },
     /// Station's segment belongs to a different world than the facade.
     CrossWorld {
@@ -207,10 +204,10 @@ impl std::error::Error for DroneError {}
 
 use factory_types::SegmentId;
 
-// Phase 7a-iii: `DroneModeConfig` moved to `factory-spatial-types` (it
-// is the conservation-invariant RHS — consumer-domain). Callers `use
-// factory_spatial_types::DroneModeConfig` explicitly; the
-// re-export from `factory_core::drone` was dropped to make the
+// `DroneModeConfig` lives in `factory-spatial-types` (it is the
+// conservation-invariant RHS — consumer-domain). Callers `use
+// factory_spatial_types::DroneModeConfig` explicitly; there is
+// intentionally no re-export from `factory_core::drone`, keeping the
 // substrate↔consumer boundary explicit at the import line.
 pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
 pub use effect::{
@@ -219,13 +216,13 @@ pub use effect::{
 };
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
-// factory-spatial Step 5c-ii: `CachedCapacity`/`SupplierCache`/
+// `CachedCapacity`/`SupplierCache`/
 // `DroneFlightState`/`FlightArrays`/`FlightCleanup*`/`FlightRequest`/
 // `ObservedFlightState`/`DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
 // `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/
 // `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
-// `TripCost` re-exported from `factory_spatial::*` now (the modules
-// moved there). Scheduler timing policy (demand-expiry horizon, the
+// `TripCost` are re-exported from `factory_spatial::*` (the modules
+// live there). Scheduler timing policy (demand-expiry horizon, the
 // pending-request deadline + slack, the `drone_apply_delay` clamp,
 // flight-leg bounds) lives in `factory_spatial::policy` — consumer
-// vocabulary with no core reader (GH #150 review).
+// vocabulary with no core reader.

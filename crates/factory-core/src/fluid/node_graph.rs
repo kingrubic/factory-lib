@@ -28,7 +28,7 @@ use crate::utils::node_graph::NetworkIdAllocator;
 /// are reused, so a build/destroy loop does not climb the `u16` counter.
 ///
 /// Also owns the bump on the per-slot generation sidecar
-/// (`Segment::fluid_network_generations`, see #76): a fresh slot starts at
+/// (`Segment::fluid_network_generations`): a fresh slot starts at
 /// generation `0`, and every reuse of a freed slot increments its sidecar
 /// entry (`wrapping_add(1)`). This is the single mint point for the fluid
 /// ABA defense.
@@ -215,7 +215,7 @@ crate::utils::node_graph::define_node_graph! {
     error_entity_not_found: EntityNotFound,
     error_entity_already_attached: EntityAlreadyAttached,
     // Opts the fluid graph into slot reuse + a generation sidecar: `FluidNodeId`
-    // is u16, so the monotonic counter could exhaust the 65 536-ID space (#149).
+    // is u16, so a monotonic counter could exhaust the 65 536-ID space.
     node_generation: FluidNodeGeneration,
 }
 
@@ -267,7 +267,7 @@ impl FluidNodeGraph {
             // break. `AddFluidNode` is infallible, so this degenerate
             // "65 536 concurrent fluid nodes in one segment" state fails loud.
             let raw = u16::try_from(self.next_node_id).expect(
-                "FluidNodeId space exhausted: >65536 concurrent fluid nodes in one segment (#149)",
+                "FluidNodeId space exhausted: >65536 concurrent fluid nodes in one segment",
             );
             let id = FluidNodeId(raw);
             self.next_node_id += 1;
@@ -317,7 +317,7 @@ impl FluidNodeGraph {
         let old_network = node.network;
 
         // Reclaim the slot for lowest-first reuse. The generation stays in
-        // `node_generations` so the next reuse can bump it (#149).
+        // `node_generations` so the next reuse can bump it.
         self.node_free_list.insert(node_id);
 
         // Remove from reverse index
@@ -609,7 +609,7 @@ mod tests {
         assert!(graph.nodes_in_network(result.old_network).is_empty());
     }
 
-    // === Node-ID reuse + generation sidecar (#149) ===
+    // === Node-ID reuse + generation sidecar ===
 
     #[test]
     fn fresh_slots_start_at_generation_zero() {
@@ -669,7 +669,7 @@ mod tests {
     #[test]
     fn no_reuse_keeps_monotonic_ids() {
         // Without any removal, ids climb monotonically and the high-water mark
-        // tracks the add count — identical to the pre-#149 monotonic behavior.
+        // tracks the add count — the free list never participates.
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         for expected in 0..5u16 {
@@ -684,7 +684,7 @@ mod tests {
     fn mint_panics_when_id_space_exhausted() {
         // Drive the high-water mark to the u16 ceiling with an empty free list,
         // so the next fresh mint's `u16::try_from` fails loud instead of
-        // wrapping to slot 0 and clobbering a live node (#149).
+        // wrapping to slot 0 and clobbering a live node.
         let mut graph = FluidNodeGraph::new();
         let mut nid = CounterAlloc(0);
         graph.next_node_id = u16::MAX as usize + 1; // 65_536 — all slots used

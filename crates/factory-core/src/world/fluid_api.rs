@@ -1641,7 +1641,7 @@ impl Universe {
     }
 
     /// Validates an external `FluidNetworkRef` against the server's
-    /// current per-slot generation sidecar (#76).
+    /// current per-slot generation sidecar.
     ///
     /// Returns `Ok(())` when the claimed generation matches the server's
     /// current value for the slot. Returns `StaleRefError::Mismatch` when
@@ -1675,7 +1675,7 @@ impl Universe {
     }
 
     /// Validates an external `FluidNodeRef` against the target segment's
-    /// current `FluidNodeGraph` generation sidecar (#149).
+    /// current `FluidNodeGraph` generation sidecar.
     ///
     /// `FluidNodeGraph` reuses freed `FluidNodeId` slots (lowest-first) and
     /// bumps a per-slot generation on reuse, so a stale ref to a reused slot
@@ -1708,7 +1708,7 @@ impl Universe {
     }
 
     /// Validates an external `FluidTankRef` against the server's current
-    /// per-slot generation sidecar inside `FluidTankArrays` (#82).
+    /// per-slot generation sidecar inside `FluidTankArrays`.
     ///
     /// See [`Self::validate_fluid_network_ref`] for the general shape and
     /// error semantics. Consumed by `validate_wire_ops` for the
@@ -1731,7 +1731,7 @@ impl Universe {
 
     /// Validates an external `PassiveFluidSourceRef` against the server's
     /// current per-slot generation sidecar inside
-    /// `PassiveFluidSourceArrays` (#82).
+    /// `PassiveFluidSourceArrays`.
     ///
     /// See [`Self::validate_fluid_network_ref`] for the general shape and
     /// error semantics. Consumed by `validate_wire_ops` for
@@ -1754,7 +1754,7 @@ impl Universe {
     }
 
     /// Validates a `FluidConsumerRef` against the per-slot generation
-    /// sidecar inside `FluidConsumerBufferArrays`. See #90.
+    /// sidecar inside `FluidConsumerBufferArrays`.
     //
     // Test-only consumer today — addressed via parent factory ref.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1780,7 +1780,7 @@ impl Universe {
     }
 
     /// Validates a `FluidProducerRef` against the per-slot generation
-    /// sidecar inside `FluidProducerBufferArrays`. See #90.
+    /// sidecar inside `FluidProducerBufferArrays`.
     //
     // Test-only consumer today — addressed via parent factory ref.
     #[cfg_attr(not(test), allow(dead_code))]
@@ -2828,7 +2828,7 @@ impl Universe {
 #[cfg(test)]
 mod sidecar_tests {
     //! Tests for the fluid network generation sidecar and
-    //! `Universe::validate_fluid_network_ref` (#76).
+    //! `Universe::validate_fluid_network_ref`.
 
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -2983,13 +2983,12 @@ mod sidecar_tests {
 #[cfg(test)]
 mod fluid_tank_sidecar_tests {
     //! Tests for the `FluidTankArrays` per-slot generation sidecar and
-    //! `Universe::validate_fluid_tank_ref` (#82). Mirrors the shape of
-    //! `factory_sidecar_tests` from #81. `FluidTankArrays` has no live
-    //! mutator API (capacity/node are set only at `add`) so the
-    //! `live_mutation_does_not_bump_sidecar` case from prior migrations
-    //! is not applicable and is omitted. `WakeableArrays` is not impl'd
-    //! here, so the `reused_slot_gets_fresh_wake_at_tick` case is also
-    //! omitted.
+    //! `Universe::validate_fluid_tank_ref`. Mirrors the shape of
+    //! `factory_sidecar_tests`. `FluidTankArrays` has no live
+    //! mutator API (capacity/node are set only at `add`) so a
+    //! `live_mutation_does_not_bump_sidecar` case is not applicable and
+    //! is omitted. `WakeableArrays` is not impl'd here, so a
+    //! `reused_slot_gets_fresh_wake_at_tick` case is also omitted.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -3110,7 +3109,7 @@ mod fluid_tank_sidecar_tests {
 mod fluid_node_sidecar_tests {
     //! Tests for `Universe::validate_fluid_node_ref`. `FluidNodeGraph` reuses
     //! freed `FluidNodeId` slots (lowest-first) with a per-slot generation
-    //! sidecar (#149): a stale claim to a reused slot is `Mismatch`, a missing
+    //! sidecar: a stale claim to a reused slot is `Mismatch`, a missing
     //! / freed-without-reuse / unknown-segment claim is `NotFound`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -3212,10 +3211,9 @@ mod fluid_node_sidecar_tests {
 #[cfg(test)]
 mod passive_fluid_source_sidecar_tests {
     //! Tests for the `PassiveFluidSourceArrays` per-slot generation
-    //! sidecar and `Universe::validate_passive_fluid_source_ref` (#82).
+    //! sidecar and `Universe::validate_passive_fluid_source_ref`.
     //! Mirrors `fluid_tank_sidecar_tests`. No live mutator API and no
-    //! `WakeableArrays` impl, so the corresponding cases from prior
-    //! migrations are omitted.
+    //! `WakeableArrays` impl, so the corresponding cases are omitted.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -3353,7 +3351,7 @@ mod passive_fluid_source_sidecar_tests {
 #[cfg(test)]
 mod fluid_consumer_sidecar_tests {
     //! Tests for the `FluidConsumerBufferArrays` per-slot generation
-    //! sidecar and `Universe::validate_fluid_consumer_ref` (#90).
+    //! sidecar and `Universe::validate_fluid_consumer_ref`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -3466,7 +3464,7 @@ mod fluid_consumer_sidecar_tests {
 #[cfg(test)]
 mod fluid_producer_sidecar_tests {
     //! Tests for the `FluidProducerBufferArrays` per-slot generation
-    //! sidecar and `Universe::validate_fluid_producer_ref` (#90). Mirrors
+    //! sidecar and `Universe::validate_fluid_producer_ref`. Mirrors
     //! `fluid_consumer_sidecar_tests`.
     use super::*;
     use crate::utils::builders::SegmentBuilder;

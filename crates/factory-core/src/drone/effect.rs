@@ -1,7 +1,6 @@
 //! Generic, agent-agnostic effect seam.
 //!
-//! Phase 7b (#105) completes the agent-vocab cleanup begun in Step 1
-//! of the factory-spatial extraction: this module now names ONLY
+//! This module names ONLY
 //! substrate concepts — `{port, node, item, energy, qty}` — and never
 //! an agent (drone, bot, hand). Agent-side mutations (the drone
 //! reservoir, scheduler wakes) live entirely in the consumer crate's
@@ -28,9 +27,8 @@
 //!   variants have no kind tag). Agent-side scheduler events use a
 //!   separate kind enum
 //!   (`factory_spatial::segment_spatial_state::SchedulerEventKindTag`).
-//! * [`PortObservable`] — Phase 7c (#106): the pure-core port-supply
-//!   observable projection, replacing the pre-7c mixed
-//!   `PortSupplyObservable`. Carries substrate-only fields
+//! * [`PortObservable`] — the pure-core port-supply
+//!   observable projection. Carries substrate-only fields
 //!   (`{port, station_present, available, push_enabled,
 //!   available_energy, became_non_full, became_non_empty}`). Consumed
 //!   by `AppliedPortWithdraw` for capacity rebroadcast (joined
@@ -40,35 +38,13 @@
 //! * [`AppliedPortWithdraw`] — the per-tick ephemeral log core appends,
 //!   one per applied [`CoreEffect::PortWithdraw`], in exact application
 //!   order, so the capacity rebroadcast can be reconstructed
-//!   byte-identically. Carries a [`PortObservable`] post-7c.
+//!   byte-identically. Carries a [`PortObservable`].
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
 //!
 //! The cancel-lane wire carriers (`CancelOp` / `CancelFlightRef`) live
 //! in `factory-spatial-types` next to their subset sibling
 //! `DemandExpired` — consumer vocabulary, never read by core (the
 //! cancel sweeps here take a bare correlation + kind mask).
-//!
-//! Phase 7b's `SAVE_VERSION 9 → 10` bump reflects the variant set
-//! changing (`StationDrone` deleted, `PortEnergyWithdraw` added; the
-//! `EffectKind` rename); the SPATIAL_PROTOCOL bump tracks the new
-//! spatial-side scheduler queue field. Phase 7c (#106) is byte-neutral
-//! — the observable split is in-memory only (no rkyv derive on
-//! `PortObservable` / `AppliedPortWithdraw`). Issue #118
-//! (`SAVE_VERSION 11 → 12`, `PROTOCOL_VERSION 30 → 31`) adds
-//! the substrate-level energy reservation (now the in-place
-//! `apply_port_energy_reserve`) and makes
-//! `PortEnergyWithdraw` infallible bookkeeping.
-//! Issue #119 (`SAVE_VERSION 13 → 14`, `PROTOCOL_VERSION 31 → 32`)
-//! adds the `station_generation` field to the three enqueued
-//! variants (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) to
-//! close the station-slot reuse ABA hazard deferred from #118: apply
-//! / cancel-release sites validate the stamp + the slot's `is_valid`
-//! bit before mutation, silently skipping on mismatch (the OLD
-//! occupant's reservation/buffer was zeroed at tombstone; the NEW
-//! occupant's must not be touched). Issue #123 wraps that field in the
-//! `StationGeneration` newtype (a `#[repr(transparent)]` u16) — no
-//! version bump, since rkyv archives the single-`u16` `#[repr(C)]`
-//! wrapper byte-identically to the bare `u16` it replaced.
 
 use factory_types::{CompactEnergy, ItemType, PortId, RequestId, SegmentId, StationGeneration};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -78,35 +54,29 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// `CoreCorrelationId` is shared by all of that flight's queued effects
 /// (substrate AND spatial-side scheduler events). The cancel lane
 /// sweeps a flight's queued events by correlation + per-domain
-/// kind-mask, which is byte-identical to the legacy
-/// `(network_id, flight_id)` + `DroneEventKind` filter (one flight ⇒
+/// kind-mask (one flight ⇒
 /// one request id; `RequestId` is monotonic per segment and never
 /// reused in a session).
 ///
-/// **Correlation namespace contract (post-Phase-7 review D4 / post-#118
-/// review #121 footgun-1):** `CoreCorrelationId` is a drone-`RequestId`
-/// namespace in production today. Pre-#121 footgun-1,
-/// the substrate `PortDeposit` arm called
-/// `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
-/// treating every `PortDeposit` as a drone-flight delivery — a
-/// silent footgun for any second composition addon emitting
-/// `PortDeposit` with a colliding correlation. **Post-#121 footgun-1**
-/// (option (c) chosen): the substrate `PortDeposit` arm (now in
-/// [`crate::world::Segment::apply_due_port_effects`], GH #157) no
-/// longer touches `pending_requests`. The demander-side cleanup
-/// relocated to a drone-private
+/// **Correlation namespace contract:** `CoreCorrelationId` is a
+/// drone-`RequestId` namespace in production today, but the substrate
+/// seam is namespace-agnostic by construction: the substrate
+/// `PortDeposit` arm
+/// ([`crate::world::Segment::apply_due_port_effects`]) never touches
+/// the drone's `pending_requests` ledger. The demander-side cleanup is
+/// a drone-private
 /// `factory_spatial::SchedulerEventKind::DeliveryCleanup { demander }`
 /// event on `SegmentSpatialState.scheduler_apply_queue` (the enum
 /// lives in `factory-spatial`; only the drone subsystem can enqueue
-/// this variant). The substrate seam is namespace-agnostic by
-/// construction: a future second consumer may emit `PortDeposit` with
+/// this variant). A
+/// second composition addon may therefore emit `PortDeposit` with
 /// any `correlation` value (including ones colliding with live drone
 /// requests) without disturbing the drone's pending ledger. Each
 /// consumer owns its own correlation lookup; the substrate `correlation`
 /// field carries the consumer-private id through the substrate seam
 /// for the consumer's own post-drain pass.
 ///
-/// See `docs/claude/closed-core-boundary.md` §5.2 for the full
+/// See `docs/claude/closed-core-boundary.md` §5 for the full
 /// extensibility analysis and the regression test
 /// `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
 pub type CoreCorrelationId = RequestId;
@@ -132,7 +102,7 @@ pub struct CorePort {
 /// [`EffectKind`] discriminant (the cancel-lane sweep masks), with
 /// [`EnqueuedEffect::kind`] derived from the variant, so a
 /// kind/payload mismatch and a queued reservation are both
-/// unrepresentable (GH #150 review). The reservation half of the seam
+/// unrepresentable. The reservation half of the seam
 /// vocabulary (`PortReserve` / `PortEnergyReserve`) is applied **in
 /// place** under the live segment lock —
 /// [`crate::drone::SegmentPortState::apply_port_reserve`] /
@@ -140,7 +110,7 @@ pub struct CorePort {
 /// never queued, so it has no variant here and (with no
 /// enqueue→apply window) no ABA stamp.
 ///
-/// **Station-slot ABA defense (#119).** The three enqueued variants
+/// **Station-slot ABA defense.** The three enqueued variants
 /// (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) each carry a
 /// `station_generation: StationGeneration` captured at enqueue time from the target
 /// station's [`crate::utils::TombstonedArrays::generation`] sidecar on
@@ -166,7 +136,7 @@ pub enum CoreEffect {
     ///
     /// `station_generation` is the supplier station's generation at
     /// enqueue time (PUSH=src, PULL=dst). Apply silently skips if the
-    /// supplier was tombstoned since enqueue (#119 station-slot ABA
+    /// supplier was tombstoned since enqueue (station-slot ABA
     /// defense).
     PortWithdraw {
         port: CorePort,
@@ -183,25 +153,25 @@ pub enum CoreEffect {
     /// `station_generation` is the demander station's generation at
     /// enqueue time (PUSH=dst, PULL=src). Apply silently skips if the
     /// demander was tombstoned since enqueue — no `add_items`, no wake
-    /// (#119 station-slot ABA defense).
+    /// (station-slot ABA defense).
     PortDeposit {
         port: CorePort,
         station_generation: StationGeneration,
         item: ItemType,
         qty: u16,
     },
-    /// Debit `qty` from the node's power buffer. **Post-#118: infallible
+    /// Debit `qty` from the node's power buffer. **Infallible
     /// bookkeeping** — precondition is a prior in-place
     /// [`crate::drone::SegmentPortState::apply_port_energy_reserve`]
     /// for ≥ `qty` on this node (applied at
     /// flight commit in `factory_spatial::SpatialSim::enqueue_outputs`
-    /// or the legacy `enqueue_flight_events`). Decrements both
+    /// or `enqueue_flight_events`). Decrements both
     /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
     /// No wake. Carried with [`EffectKind::EnergyWithdraw`].
     ///
     /// `station_generation` is the owner station's generation at enqueue
-    /// time (== `flight.src.local` on `flight.src.segment`). #119
-    /// resolution: apply / cancel-release sites validate the stamp
+    /// time (== `flight.src.local` on `flight.src.segment`).
+    /// Apply / cancel-release sites validate the stamp
     /// against the current station-slot generation before resolving
     /// `power_consumer_id` — a mismatch means the owner was tombstoned
     /// (and possibly the slot reused) between enqueue and apply, so the
@@ -225,25 +195,23 @@ pub enum CoreEffect {
 /// Substrate-effect kind tag for cancel-lane sweeps. Bijective with
 /// [`CoreEffect`]'s variants ([`EnqueuedEffect::kind`] is the derived
 /// witness); the in-place reservations (`apply_port_reserve` /
-/// `apply_port_energy_reserve`) have no tag — and, post-GH-#150
-/// review, no queued variant to tag. Agent-side kind tags (e.g. drone
+/// `apply_port_energy_reserve`) have no tag — and no queued variant
+/// to tag. Agent-side kind tags (e.g. drone
 /// Dispatch/Return) live on the consumer's scheduler queue, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
-    /// Tag for [`CoreEffect::PortEnergyWithdraw`] (was `Dispatch`
-    /// pre-#105; renamed to substrate vocab).
+    /// Tag for [`CoreEffect::PortEnergyWithdraw`].
     EnergyWithdraw,
-    /// Tag for [`CoreEffect::PortWithdraw`] (was `Pickup`).
+    /// Tag for [`CoreEffect::PortWithdraw`].
     Withdraw,
-    /// Tag for [`CoreEffect::PortDeposit`] (was `Delivery`).
+    /// Tag for [`CoreEffect::PortDeposit`].
     Deposit,
 }
 
-/// One queued effect: correlation + the effect. Replaces the
-/// legacy `(DroneEventKind, FlightInfo)` apply-queue entry — the inlined
-/// `FlightInfo` is gone. The cancel-lane sweep tag is derived from the
+/// One queued effect: correlation + the effect.
+/// The cancel-lane sweep tag is derived from the
 /// payload variant ([`Self::kind`]), not stored — a kind/payload
-/// mismatch is unrepresentable (GH #150 review).
+/// mismatch is unrepresentable.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct EnqueuedEffect {
     pub correlation: CoreCorrelationId,
@@ -263,7 +231,7 @@ impl EnqueuedEffect {
     }
 }
 
-/// The pure-core port observable projection (Phase 7c / #106): names
+/// The pure-core port observable projection: names
 /// only substrate concepts — `{port, station_present, available,
 /// push_enabled, available_energy, became_non_*}`. **No agent vocab**
 /// (no coordinates, no network_id, no drone counts) — those are
@@ -280,7 +248,7 @@ impl EnqueuedEffect {
 /// Used by:
 /// 1. [`AppliedPortWithdraw`] for the capacity-rebroadcast
 ///    reconstruction (joined consumer-side into `CapacityUpdate`).
-/// 2. The post-#106 wake channel (`crate::world::Segment.port_observables`)
+/// 2. The wake channel (`crate::world::Segment.port_observables`)
 ///    — every wake-source push site captures the post-mutation slot
 ///    state, and the spatial drain calls `wake()` per event.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -306,11 +274,10 @@ pub struct PortObservable {
 /// order. **Not serialized** — pure within-tick scratch, consumed the
 /// same tick by the capacity-rebroadcast reconstruction.
 ///
-/// Phase 7c (#106): the embedded observable is the pure-core
-/// [`PortObservable`] (was the mixed `PortSupplyObservable` pre-7c).
-/// The 4 spatial-domain fields the legacy mixed observable carried
+/// The embedded observable is the pure-core
+/// [`PortObservable`]; the spatial-domain fields
 /// (`coordinates`, `network_id`, `available_local_drones`,
-/// `available_global_drones`) are now joined consumer-side via
+/// `available_global_drones`) are joined consumer-side via
 /// `factory_spatial::observable_join::PortSupplyJoined`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct AppliedPortWithdraw {
@@ -321,12 +288,14 @@ pub struct AppliedPortWithdraw {
 
 /// Generic core→spatial port-lifecycle event.
 ///
-/// Defined as part of the Step-1 seam vocabulary; its producer/consumer
-/// (relocating the mutation-driven drone-network cleanup out of
-/// `apply_commit_side_effects`) is wired in **Step 4** — see the plan's
-/// `StructuralEventLog`. Unreferenced in Step 1 by design (a type-only
-/// addition cannot change behavior); kept `pub`/re-exported so it is not
-/// dead code.
+/// Produced by core's mutation pipeline onto the universe-level
+/// `structural_log` (today only `PortRemoved` is emitted — on station
+/// removal in `crate::world::mutation`); consumers drain it via
+/// `Universe::drain_structural_log` /
+/// `Universe::drain_structural_log_per_commit` (e.g. the drone
+/// scheduler prunes pending requests targeting a removed port).
+/// `PortAdded` / `PortConfigChanged` are reserved seam vocabulary with
+/// no current producer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum StructuralEvent {
     PortAdded(CorePort),

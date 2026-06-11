@@ -34,27 +34,22 @@ pub mod world;
 
 // Re-export factory-types for convenience
 pub use factory_types;
-// Re-export factory-spatial-types (the geometry leaf — factory-spatial
-// extraction Step 4b) so downstream `factory_core::factory_spatial_types::…`
-// paths keep resolving symmetrically with `factory_core::factory_types`.
+// Re-export factory-spatial-types (the geometry leaf) so downstream
+// `factory_core::factory_spatial_types::…` paths keep resolving
+// symmetrically with `factory_core::factory_types`.
 pub use factory_spatial_types;
 
 use crate::world::Universe;
 use factory_types::Ticks;
 
 /// Cadence at which `ServerTick` broadcasts a per-universe
-/// `SpatialSim::state_hash` (factory-spatial Step 5c-ii)
-/// for client-side desync detection.
+/// `SpatialSim::state_hash` for client-side desync detection.
 ///
 /// Clients compare their locally-computed `state_hash` to the broadcast; a
 /// mismatch triggers a client-initiated resync. 32 ticks = 1 second at 32
 /// TPS, which bounds detection latency without paying the full-snapshot
 /// hash cost on every tick. Tuning knob, not a protocol constant —
 /// changing it is backwards-compatible.
-///
-/// See gh #67 for the incremental (Merkle-style) hash optimisation that
-/// will eventually make per-tick hashing cheap enough to drop this
-/// cadence to 1.
 pub const CHECKSUM_INTERVAL_TICKS: Ticks = 32;
 
 /// Owns a `Universe`. The single point of `Universe` ownership for every deployment

@@ -1010,8 +1010,9 @@ mod tests {
         let world = universe.world(world_id).unwrap();
 
         // `[Add, Add, Connect(0, 1), Connect(0, 1)]` — second Connect is an
-        // in-batch duplicate. Used to fall through to apply-time as
-        // `ApplyFailed(AlreadyConnected)`; now rejected at ingress.
+        // in-batch duplicate. Must be rejected at ingress; if the
+        // structural projection misses it, it falls through to
+        // apply-time as `ApplyFailed(AlreadyConnected)`.
         let ops = vec![
             PowerTopologyOp::AddPowerNode,
             PowerTopologyOp::AddPowerNode,

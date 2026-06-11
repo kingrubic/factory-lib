@@ -15,9 +15,10 @@ use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_types::{StorageId, StorageRef};
 
 /// Test helper: queue + commit a single `storage_pull` and unwrap the
-/// `OpResult::StoragePull` slot. The dropped immediate
-/// `Universe::storage_pull` previously returned `Vec<MultiStack>`
-/// directly; migrating every callsite to manually build/commit a batch
+/// `OpResult::StoragePull` slot. There is no immediate
+/// `Universe::storage_pull` returning `Vec<MultiStack>` directly —
+/// pulls go through the queued mutation batch, and manually
+/// building/committing a batch at every callsite
 /// would be noisy, so this helper preserves call-site readability.
 fn pull_via_queue(
     universe: &mut Universe,

@@ -163,7 +163,7 @@ pub enum SegmentOp {
     /// Attach an existing passive fluid source to a node. Maps to
     /// `SegmentMutation::attach_passive_fluid_source`. `validate_wire_ops`
     /// validates the source generation; the node ref's generation is checked
-    /// via `Universe::validate_fluid_node_ref` (#149).
+    /// via `Universe::validate_fluid_node_ref`.
     AttachPassiveFluidSource {
         source: PassiveFluidSourceIdRef,
         node: FluidNodeIdRef,
@@ -175,7 +175,7 @@ pub enum SegmentOp {
     /// Connect a factory's fluid input port to a fluid node. Maps to
     /// `SegmentMutation::connect_fluid_input`. `validate_wire_ops`
     /// validates the factory generation; the node ref's generation is checked
-    /// via `Universe::validate_fluid_node_ref` (#149).
+    /// via `Universe::validate_fluid_node_ref`.
     ConnectFluidInput {
         factory: FactoryIdRef,
         port: u8,
@@ -238,8 +238,7 @@ pub enum SegmentOp {
     /// Set a storage's extraction mode (FIFO/LIFO). Maps to
     /// `SegmentMutationBatch::set_storage_mode`. Pure local field
     /// write; silently skipped if the storage is missing or
-    /// tombstoned at apply time (mirrors the dropped immediate
-    /// path's `Option<()>` return).
+    /// tombstoned at apply time.
     SetStorageMode {
         storage: StorageIdRef,
         mode: StorageMode,
@@ -990,7 +989,7 @@ fn validate_op_at_index(
 /// Validates the `node` arg on any op that takes a `FluidNodeIdRef::External`.
 /// `FluidNodeGraph` reuses freed slots with a generation sidecar, so the claim
 /// is checked against the live generation — `Mismatch` on a reused slot,
-/// `NotFound` on a missing one (see `validate_fluid_node_ref`, #149).
+/// `NotFound` on a missing one (see `validate_fluid_node_ref`).
 fn validate_fluid_node_id_ref(
     universe: &Universe,
     segment_id: SegmentId,
@@ -2071,7 +2070,7 @@ mod cascade_remap_tests {
     }
 
     // =========================================================================
-    // PR1: queued-config-op wire variants — round-trip + validation
+    // Queued-config-op wire variants — round-trip + validation
     //
     // Compile-time exhaustiveness for `apply_ops_to_batch`,
     // `validate_op_at_index`, `remap_pending_refs_in_op`, the resolver
@@ -2234,8 +2233,8 @@ mod cascade_remap_tests {
         .unwrap()
         .unwrap();
         let (storage_id, gen_) = added.added_storages[0].unwrap();
-        // Seed with 50 of ITEM_X via a separate queued push; PR4
-        // dropped the immediate Universe::storage_push_stacks shim.
+        // Seed with 50 of ITEM_X via a separate queued push (there is
+        // no immediate Universe::storage_push_stacks shim).
         {
             use crate::world::mutation::SegmentMutationBatch;
             let mut seed = SegmentMutationBatch::new();
@@ -2355,7 +2354,7 @@ mod cascade_remap_tests {
         }
     }
 
-    /// All 5 PR4 storage write op variants round-trip through
+    /// All 5 storage write op variants round-trip through
     /// `apply_ops_to_batch` to their queued builder methods, land
     /// in `CommitResult.op_results` with the right `OpResult`
     /// variant, and produce the right segment-state mutations.
@@ -2496,8 +2495,8 @@ mod cascade_remap_tests {
     }
 
     /// Stale `StorageIdRef::External` generation on each of the 5
-    /// PR4 storage write ops surfaces through `validate_op_at_index`
-    /// (proves the new variants are in the storage-ref validation
+    /// storage write ops surfaces through `validate_op_at_index`
+    /// (proves the variants are in the storage-ref validation
     /// arm). One representative per variant; full apply-time error
     /// matrix is covered by integration tests.
     #[test]
@@ -2583,8 +2582,8 @@ mod cascade_remap_tests {
         }
     }
 
-    /// PR5 — wire round-trip for `FactoryBufferPush` + `FactoryBufferPull`
-    /// emit `OpResult::FactoryBuffer{Push,Pull}` slots. Combined into one
+    /// Wire round-trip for `FactoryBufferPush` + `FactoryBufferPull`:
+    /// both emit `OpResult::FactoryBuffer{Push,Pull}` slots. Combined into one
     /// test (mirroring `wire_storage_write_ops_round_trip_emit_op_results`)
     /// because the two ops naturally compose: push items, then pull them
     /// back; both observe the post-push state in wire order within a
@@ -2691,9 +2690,9 @@ mod cascade_remap_tests {
         ));
     }
 
-    /// PR5 — stale `FactoryIdRef::External` generation on each of
+    /// Stale `FactoryIdRef::External` generation on each of
     /// `FactoryBufferPush` / `FactoryBufferPull` surfaces through
-    /// `validate_op_at_index` (proves the new variants are folded
+    /// `validate_op_at_index` (proves the variants are folded
     /// into the factory-ref validation arm).
     #[test]
     fn wire_factory_buffer_ops_stale_ref_validates() {

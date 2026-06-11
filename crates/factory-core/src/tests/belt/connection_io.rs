@@ -44,10 +44,10 @@ fn slot_distance(slots: u32) -> BeltDistance {
 // Drain invariant tests
 // =========================================================================
 
-/// Regression test: drain_to_output on an empty belt should not corrupt space invariants.
+/// Regression pin: drain_to_output on an empty belt must not corrupt space invariants.
 ///
-/// Previously, drain_to_output would modify empty_space_front and empty_space_back even
-/// when the belt was empty, causing front + back to exceed belt length.
+/// If drain_to_output modified empty_space_front and empty_space_back
+/// when the belt was empty, front + back would exceed belt length.
 #[test]
 fn empty_belt_drain_preserves_invariants() {
     let config = StackSizeConfig::default();
@@ -184,8 +184,8 @@ fn input_connection_matches_add_item_placement() {
 /// Tests that `append_stack_from_connection` correctly sets `empty_space_back = 0`
 /// when adding an item to an empty belt.
 ///
-/// Regression test: Previously, adding to an empty belt would leave `empty_space_back`
-/// at its initial value (equal to belt length), violating the belt invariant.
+/// Regression pin: if adding to an empty belt left `empty_space_back`
+/// at its initial value (equal to belt length), the belt invariant would break.
 #[test]
 fn append_to_empty_belt_sets_back_space_to_zero() {
     let config = StackSizeConfig::default();

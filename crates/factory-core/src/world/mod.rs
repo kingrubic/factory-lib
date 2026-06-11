@@ -20,11 +20,10 @@ pub mod validation;
 mod view;
 pub mod wire_ops;
 
-// factory-spatial Step 5c-ii (P-CRATE): `drone_coord` (the scheduler
-// IPC + `NetworkOutputs`/`CollectedPending`) and `spatial_snapshot`
-// (`SpatialSnapshot`/`SpatialUniverseContext`/`SpatialWorldBundle`/
-// `SaveBlob`) moved to the `factory-spatial` crate. Downstream names
-// them via `factory_spatial::*` (and `factory-spatial-protocol`
+// The drone/spatial scheduler surface (`NetworkOutputs`/`CollectedPending`,
+// `SpatialSnapshot`/`SpatialUniverseContext`/`SpatialWorldBundle`/
+// `SaveBlob`) lives in the `factory-spatial` crate. Downstream names
+// it via `factory_spatial::*` (and `factory-spatial-protocol`
 // re-exports the `Spatial*` carriers from there). No `core → spatial`
 // Cargo edge.
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
@@ -39,8 +38,7 @@ pub use mutation::{
     RecipeChangeInfo, RouterIdRef, RouterSpec, SegmentMutation, SegmentMutationBatch, StationIdRef,
     StationSpec, StorageIdRef, StorageSpec,
 };
-// factory-spatial Step 5c-ii: `ActiveFlight`/`FlightStatus` (the
-// render-only flight registry, tied to the moved cancel-lane) moved to
+// The render-only flight registry lives in
 // `factory_spatial::{ActiveFlight, FlightStatus}` with the `SpatialSim`
 // driver.
 pub use orchestrator::{
@@ -52,8 +50,7 @@ pub use power_wire_ops::{
     PowerIdKind, PowerNodeIdRef, PowerTopologyOp, WorldIdMappings, WorldMutationErrorKind, WorldOp,
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
-// `check_dense_map_generation` re-exported as a `pub` STAY-core seam
-// (factory-spatial Step 5c-ii) so the relocated
+// `check_dense_map_generation` is re-exported `pub` so
 // `factory_spatial::SpatialSim::validate_drone_network_ref` can call
 // it cross-crate.
 pub use ref_validation::{StaleRefError, check_dense_map_generation};

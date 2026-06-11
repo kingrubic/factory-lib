@@ -371,12 +371,11 @@ fn multi_segment_research_merges() {
 // Research Cap Tests
 // =========================================================================
 
-/// Phase 2E — single-player tests run universe.run() directly with no
-/// server pipeline. The inline `compute_research_blocked` in
-/// `run_phase2` is gone, so standalone callers must drive the bitmap
-/// update themselves (mirroring the per-tick auto-recompute the inline
-/// block used to perform). This helper syncs the bitmap then ticks
-/// once.
+/// Single-player tests tick the core directly with no server pipeline.
+/// The research-blocked bitmap recompute is the server pipeline's job
+/// (`UniverseOp::UpdateResearchBlocked`), so standalone callers must
+/// drive the bitmap update themselves. This helper syncs the bitmap
+/// then ticks once.
 fn tick_once_standalone(universe: &mut Universe) {
     universe.sync_research_blocked_bitmap();
     tick_core(universe);
@@ -489,10 +488,10 @@ fn research_cap_raise_resumes_production() {
         "Should have hit the cap, got {points_before}"
     );
 
-    // Raise cap. Phase 2D Approach A: the raise no longer auto-wakes
+    // Raise cap. The raise does not auto-wake
     // the previously-capped factories; standalone callers must wake
-    // explicitly. (Production server pipeline gets the wake via the
-    // Phase-2E UpdateResearchBlocked op.)
+    // explicitly. (The production server pipeline gets the wake via the
+    // `UniverseOp::UpdateResearchBlocked` op.)
     universe.set_research_cap(RESEARCH_RED, 100);
     universe.wake_research_factories(RESEARCH_RED);
 
@@ -550,10 +549,10 @@ fn drain_unblocks_capped_research() {
 
     assert!(universe.research_points(RESEARCH_RED) >= 10);
 
-    // Drain — should unblock the cap, but per Phase 2D Approach A the
-    // drain no longer auto-wakes the factory. Standalone callers must
+    // Drain — should unblock the cap, but the
+    // drain does not auto-wake the factory. Standalone callers must
     // wake explicitly. (In production, the server's universe-mutation
-    // lifecycle handles this via the Phase-2E UpdateResearchBlocked
+    // lifecycle handles this via the `UniverseOp::UpdateResearchBlocked`
     // op fired on the next tick.)
     let drained = universe.drain_research();
     assert!(drained.get(RESEARCH_RED).copied().unwrap_or(0) >= 10);
@@ -736,10 +735,10 @@ fn remove_cap_unblocks() {
 
     assert_eq!(universe.research_points(RESEARCH_RED), 0);
 
-    // Remove cap entirely. Phase 2D Approach A: cap removal no longer
-    // auto-wakes; the standalone caller wakes explicitly (production
-    // server pipeline gets the wake via the Phase-2E
-    // UpdateResearchBlocked op).
+    // Remove cap entirely. Cap removal does not
+    // auto-wake; the standalone caller wakes explicitly (the production
+    // server pipeline gets the wake via the
+    // `UniverseOp::UpdateResearchBlocked` op).
     universe.remove_research_cap(RESEARCH_RED);
     universe.wake_research_factories(RESEARCH_RED);
 

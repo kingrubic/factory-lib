@@ -5,10 +5,10 @@
 //!
 //! ## Slot lifecycle invariants
 //!
-//! `PowerConsumerId` is a narrow `u16` slot index (post-#82); the per-slot
+//! `PowerConsumerId` is a narrow `u16` slot index; the per-slot
 //! `generations: Vec<PowerConsumerGeneration>` sidecar lives inside this struct and is consulted
-//! only at wire ingress via `Universe::validate_power_consumer_ref` +
-//! `ValidatedPowerConsumerRef`. Internal `is_valid` checks are pure liveness.
+//! only at wire ingress via `Universe::validate_power_consumer_ref`.
+//! Internal `is_valid` checks are pure liveness.
 //!
 //! The hand-rolled `add_station_consumer` and the macro-emitted
 //! `remove`/`mark_removed` paths (via `remove_consumer`) are the only
@@ -222,8 +222,8 @@ impl StationPowerBuffers {
     /// In production the scheduler pre-check (`network.rs::determine_transport_mode`'s
     /// `avail_energy` arm) guarantees `true`; callers `debug_assert!` the return
     /// as a loud-fail tripwire for cache/substrate desync.
-    #[must_use = "silently dropping the bool re-introduces the pre-#118 overcommit \
-                  window: a failed reservation must abort the flight commit, not enqueue cargo \
+    #[must_use = "silently dropping the bool opens an energy-overcommit window: \
+                  a failed reservation must abort the flight commit, not enqueue cargo \
                   effects backed by a missing energy debit"]
     pub fn slot_reserve_energy(&mut self, id: PowerConsumerId, qty: CompactEnergy) -> bool {
         if !self.is_valid(id) {
@@ -277,8 +277,8 @@ impl StationPowerBuffers {
     /// both `energy_buffers[idx]` and `reserved_energy[idx]`.
     ///
     /// Stale-id calls (consumer tombstoned) silently no-op via `is_valid`.
-    /// Stale-but-reused calls (the deferred-#118 ABA hazard) are now blocked
-    /// at the apply seam by the #119 `station_generation` stamp on
+    /// Stale-but-reused calls (the station-slot ABA hazard) are blocked
+    /// at the apply seam by the `station_generation` stamp on
     /// `CoreEffect::PortEnergyWithdraw` —
     /// `crate::world::Segment::apply_due_port_effects`'s arm validates
     /// the owner station's liveness + generation BEFORE resolving
@@ -353,8 +353,8 @@ impl StationPowerBuffers {
         // Clear all data fields to defaults before tombstoning.
         self.energy_buffers[idx] = 0;
         // Zero the OLD reservation at tombstone so the slot-reuse path
-        // doesn't inherit stale `reserved_energy`. Defense-in-depth
-        // since #119: the substrate apply / cancel-release sites now
+        // doesn't inherit stale `reserved_energy`. Defense-in-depth:
+        // the substrate apply / cancel-release sites
         // gate on the OWNER station's generation stamp, so a reused-
         // slot stale-ref never reaches `consume_amount` /
         // `release_energy_reservation` in production. This zeroing
@@ -461,10 +461,10 @@ impl StationPowerBuffers {
     /// Invariants:
     /// - Column length drift (handled by [`Self::sanity_check_tombstone_invariants`]).
     /// - Live-row invariant: `reserved_energy[i] <= energy_buffers[i]` for every
-    ///   live row (issue #118). A violation indicates either a missing
+    ///   live row. A violation indicates either a missing
     ///   `slot_reserve_energy` precondition or a double-`consume_amount`. The
-    ///   pre-#119 station-slot ABA leak path (release builds debiting a
-    ///   reused consumer) is now closed at the substrate apply / cancel-
+    ///   station-slot ABA leak path (release builds debiting a
+    ///   reused consumer) is closed at the substrate apply / cancel-
     ///   release seams via the `station_generation` stamp on
     ///   `CoreEffect::PortEnergyWithdraw`; saturating arithmetic + this
     ///   invariant remain as defense-in-depth for any future direct-id caller.
@@ -664,7 +664,7 @@ mod tests {
         assert_eq!(buffers.buffer_level(id), 1000);
         assert_eq!(network.online_consumption(), 0);
 
-        // Consume some energy (simulates drone dispatch). Post-#118
+        // Consume some energy (simulates drone dispatch).
         // `consume_amount` is infallible bookkeeping — caller must
         // reserve first (mirroring the `enqueue_flight_events` /
         // `enqueue_outputs` flight-commit path).
@@ -743,7 +743,7 @@ mod tests {
         // Stale ID should not access data.
         assert_eq!(buffers.buffer_level(id), 0);
         assert_eq!(buffers.network_id(id), None);
-        // Post-#118: `consume_amount` is infallible and `is_valid`-guarded;
+        // `consume_amount` is infallible and `is_valid`-guarded;
         // a stale-id call is a no-op (no panic, no mutation).
         buffers.consume_amount(id, 1);
         assert_eq!(buffers.buffer_level(id), 0);
@@ -753,7 +753,7 @@ mod tests {
 
     #[test]
     fn reused_slot_is_reinitialised() {
-        // Post-#82: narrow ids mean an old id numerically equals the reused
+        // Narrow ids mean an old id numerically equals the reused
         // id and internal `is_valid` is pure liveness, so the old id will
         // transparently see the new slot. That is the intended shape —
         // wire-level ABA detection lives in `Universe::validate_power_consumer_ref`
@@ -826,7 +826,7 @@ mod tests {
     }
 
     // =========================================================================
-    // #118 — Substrate-level energy reservation tests
+    // Substrate-level energy reservation tests
     // =========================================================================
 
     #[test]
@@ -928,8 +928,8 @@ mod tests {
 
     #[test]
     fn remove_consumer_zeros_reserved_energy() {
-        // Defense-in-depth since #119 closed the substrate ABA path via
-        // the `station_generation` stamp on `CoreEffect::PortEnergyWithdraw`:
+        // Defense-in-depth behind the substrate ABA gate (the
+        // `station_generation` stamp on `CoreEffect::PortEnergyWithdraw`):
         // the tombstone path still zeros `reserved_energy[idx]` so the
         // row reuse via `add_station_consumer` doesn't inherit stale
         // outstanding reservations (the `reserved_energy <= energy_buffers`

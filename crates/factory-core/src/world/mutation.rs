@@ -107,7 +107,7 @@ const DEFAULT_OUTPUT_STACK_SIZE: u16 = 10;
 /// and the in-crate `pub(crate) fn from_position` constructor used by
 /// wire-IR remap and inline tests.
 ///
-/// Wire format is byte-identical to the prior `pub u16` shape: rkyv
+/// Wire format is identical to a bare `pub u16` field: rkyv
 /// archives the field by position regardless of visibility.
 macro_rules! pending_id {
     ($(#[$meta:meta])* $name:ident) => {
@@ -263,7 +263,7 @@ macro_rules! id_ref {
                 /// wire path this is checked against the server's per-slot
                 /// sidecar (lowered to `u16` at the `validate_*_ref` join via
                 /// `raw()`); local runtime paths ignore the field. Archives
-                /// byte-identically to a bare `u16` — no wire/save bump (#136).
+                /// byte-identically to a bare `u16`.
                 generation: $gen,
             },
             Pending($pending),
@@ -466,7 +466,7 @@ macro_rules! builder_ref {
             /// populated by `commit()`. See the `id_ref!`-generated
             /// `resolve` for slot semantics. Generic over the slot's
             /// generation type — factory/storage/station columns carry a
-            /// typed `*Generation` (#136); the rest stay `u16`.
+            /// typed `*Generation`; the rest stay `u16`.
             pub fn resolve<G>(&self, slots: &[Option<($id, G)>]) -> Option<$id> {
                 match self {
                     Self::Existing(id) => Some(*id),
@@ -1504,7 +1504,7 @@ pub struct CommitResult {
     /// `Some((id, gen))` for each successful add; `None` for failed adds.
     /// Pre-allocated to `pending_factory_count` at commit start. The
     /// generation is the typed `FactoryGeneration` captured at allocation;
-    /// `build_id_mappings` lowers it to `u16` at the wire boundary (#136).
+    /// `build_id_mappings` lowers it to `u16` at the wire boundary.
     pub added_factories: Vec<Option<(FactoryId, FactoryGeneration)>>,
     /// Per-position results for queued `AddStorage` ops. See
     /// [`Self::added_factories`] for the shape rationale.
@@ -1515,12 +1515,11 @@ pub struct CommitResult {
     pub added_belts: Vec<Option<(BeltId, u16)>>,
     /// Per-position results for queued `AddStation` ops. The generation is
     /// the typed `StationGeneration` captured at allocation; lowered to
-    /// `u16` at the wire boundary (#136).
+    /// `u16` at the wire boundary.
     pub added_stations: Vec<Option<(StationId, StationGeneration)>>,
     /// Per-position results for queued `AddFluidNode` ops. The second tuple
     /// element is the slot's generation (`FluidNodeGeneration` lowered to `u16`)
-    /// — `0` for a fresh slot, bumped for a reused (freed-then-readded) slot
-    /// (#149).
+    /// — `0` for a fresh slot, bumped for a reused (freed-then-readded) slot.
     pub added_fluid_nodes: Vec<Option<(FluidNodeId, u16)>>,
     /// Report of items lost during removal operations.
     pub item_loss: ItemLossReport,
@@ -1572,28 +1571,24 @@ pub struct CommitResult {
     pub removed_belts: Vec<BeltId>,
     /// Stations removed during this mutation (including cascade removals).
     pub removed_stations: Vec<StationId>,
-    /// Phase 7c (#106): post-7c commit-time wake channel — replaces
-    /// the pre-7c `stations_woken: Vec<StationId>`. PortObservables
+    /// Commit-time wake channel. PortObservables
     /// pushed by the per-op apply helpers (`apply_station_slot_add_items`,
     /// `apply_station_slot_remove_items`) during the inner commit pass.
-    /// One push per apply call, unconditional (matches the pre-7c
-    /// `stations_woken.push(station_id)` cardinality).
+    /// One push per apply call, unconditional.
     ///
     /// **Drain**: `factory_spatial::SpatialSim::commit_segment_batch_paired`
     /// drains this Vec after its add-mirror loop and applies
     /// `spatial.station_index.wake(obs.port.port.station)` per
-    /// observable — same wake_trace ambient-tick bucket the pre-7c
-    /// `stations_woken` drain used; wake_traj BYTE-IDENTICAL.
+    /// observable.
     ///
     /// **Bare-caller behavior**: bare `Universe::commit_segment_batch` /
     /// `SegmentMutation::commit_default` (test-only, spatial-less)
     /// callers receive the field and ignore it harmlessly — no
-    /// `is_awake` to lose (matches the pre-7c `stations_woken`
-    /// bare-caller contract; this is the load-bearing reason the
+    /// `is_awake` to lose. This is the load-bearing reason the
     /// commit-time channel rides `CommitResult` rather than
     /// `Segment.port_observables` — the latter would leak across
     /// bare-commit boundaries and trip the
-    /// `SpatialSim::pre_core` sanity-check).
+    /// `SpatialSim::pre_core` sanity-check.
     ///
     /// **Separate from `Segment.port_observables`**: this is the
     /// commit-time half; the tick-time half lives on
@@ -1602,7 +1597,7 @@ pub struct CommitResult {
     /// Same observable type, two different ownership/drain regimes.
     pub port_observables: Vec<PortObservable>,
     /// Generic [`StructuralEvent::PortRemoved`] events for stations
-    /// tombstoned by this mutation. The caller — post-7d this is
+    /// tombstoned by this mutation. The caller —
     /// `SpatialSim::commit_segment_batch_paired`'s tail drain via
     /// `Universe::drain_structural_log` — performs, per entry and in
     /// this order, the demander-side `pending_requests` clear then the
@@ -1615,15 +1610,10 @@ pub struct CommitResult {
     /// just-tombstoned slot). See `crates/factory-spatial/src/network.rs`'s
     /// `cleanup_for_removed_station` for the cleanup contract.
     ///
-    /// Phase 7d (#107) — carrier-clean: was `Vec<(StructuralEvent,
-    /// DroneNetworkId)>` (the dual-vocab carrier paired with the
-    /// transitional `NetworkIdResolver` that eagerly captured
-    /// `network_id` at apply time). The slot-reuse hazard between
-    /// between-tick commits made the eager-capture safety-net necessary
-    /// while the consume lived at tick-start; post-#107 the consume
-    /// moved per-commit (to the tail of `commit_segment_batch_paired`)
+    /// Carrier-clean: the events carry no `network_id` — the consume
+    /// runs per-commit (at the tail of `commit_segment_batch_paired`),
     /// so the spatial-side lookup happens before any subsequent commit
-    /// can reuse the slot — equivalent to the eager-capture safety.
+    /// can reuse the slot.
     pub structural_removals: Vec<StructuralEvent>,
     /// Fluid nodes removed during this mutation. Each entry pairs the removed
     /// node id with the full `FluidNodeRemovalResult` describing network
@@ -1999,10 +1989,10 @@ pub struct RouterSpec {
 /// Belt connections to station slots can reference the pending station
 /// via `BeltEndpointRef::pending_station_slot`.
 ///
-/// Phase 7a-iii (closed-core boundary): the drone-count slice
+/// The drone-count slice
 /// (`local_drones` / `global_drones`) lives here as top-level fields
-/// — `StationConfig` (substrate-only) no longer carries them. Same
-/// precedent as `coordinates` / `network_id` (relocated by Phase 7a-i):
+/// — `StationConfig` (substrate-only) does not carry them. Same
+/// precedent as `coordinates` / `network_id`:
 /// they ride on `StationSpec` so the wire `AddStation` op carries the
 /// data, but the storage column lives on
 /// `factory_spatial::SegmentStationSpatialIndex`. The paired commit API
@@ -2020,7 +2010,7 @@ pub struct StationSpec {
     /// `None` means the station has no power source (buffer won't charge).
     pub power_network_id: Option<PowerNetworkId>,
     /// Local drone configuration (same global position transport).
-    /// Phase 7a-iii: spatial-side storage; rides on `StationSpec` so the
+    /// Spatial-side storage; rides on `StationSpec` so the
     /// wire `AddStation` op carries the data.
     pub local_drones: DroneModeConfig,
     /// Global drone configuration (cross-position transport).
@@ -2028,30 +2018,26 @@ pub struct StationSpec {
 }
 
 impl StationSpec {
-    /// Sets the number of local drones (Local-mode convenience —
-    /// ex-`StationConfig::with_drones` moved here in Phase 7a-iii).
+    /// Sets the number of local drones (Local-mode convenience).
     pub fn with_drones(mut self, count: u16) -> Self {
         self.local_drones.drone_count = count;
         self
     }
 
-    /// Sets the local drone configuration (ex-`StationConfig::with_local_drones`
-    /// moved here in Phase 7a-iii).
+    /// Sets the local drone configuration.
     pub fn with_local_drones(mut self, config: DroneModeConfig) -> Self {
         self.local_drones = config;
         self
     }
 
-    /// Sets the global drone configuration (ex-`StationConfig::with_global_drones`
-    /// moved here in Phase 7a-iii).
+    /// Sets the global drone configuration.
     pub fn with_global_drones(mut self, config: DroneModeConfig) -> Self {
         self.global_drones = config;
         self
     }
 
     /// Returns the total number of drones (local + global) configured
-    /// for this station (ex-`StationConfig::total_drones` moved here in
-    /// Phase 7a-iii).
+    /// for this station.
     pub fn total_drones(&self) -> u16 {
         self.local_drones.drone_count + self.global_drones.drone_count
     }
@@ -2319,7 +2305,7 @@ pub(crate) enum PendingOperation {
     /// Set or merge a stack at a specific slot index in storage.
     /// Returns the displaced stack (different-type swap) or
     /// overflow stack (same-type merge past stack limit) via
-    /// `OpResult::StorageSetSlot`. PR4 — see PR3's `StoragePull`
+    /// `OpResult::StorageSetSlot`. See `StoragePull`
     /// for the queued + overlayed pattern.
     StorageSetSlot {
         storage: BuilderStorageRef,
@@ -2363,7 +2349,7 @@ pub(crate) enum PendingOperation {
     /// Push a stack into a factory's connection buffer. Wakes the
     /// factory; respects the buffer's item filter. Returns the count
     /// of items that did not fit via `OpResult::FactoryBufferPush`.
-    /// PR5 — see PR3's `StoragePull` for the queued + overlayed
+    /// See `StoragePull` for the queued + overlayed
     /// pattern.
     FactoryBufferPush {
         factory: BuilderFactoryRef,
@@ -2401,10 +2387,9 @@ pub(crate) enum PendingOperation {
 ///
 /// Public + rkyv-derivable so the wire
 /// `factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`
-/// variant can carry the same enum across the network. (Phase 7e Commit B
-/// — the variant relocated from `factory-core`'s `SegmentOp` to
-/// `factory-spatial-protocol`'s `SpatialSegmentOp` per closed-core
-/// boundary §3; this enum stays on `factory-core` because it's a
+/// variant can carry the same enum across the network. (The wire op
+/// itself lives on `factory-spatial-protocol`'s `SpatialSegmentOp`;
+/// this enum stays on `factory-core` because it's a
 /// generic payload shape, not a wire op.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum DroneCountChange {
@@ -2696,20 +2681,14 @@ impl<'a> SegmentMutation<'a> {
         registry: &SlotLimitConfigRegistry,
     ) -> Result<CommitResult, CommitFailures> {
         let SegmentMutation { segment, batch } = self;
-        // Phase 7a-i (closed-core boundary): a bare (spatial-less)
-        // commit must not carry station adds or removals — the
-        // spatial-owned `SegmentStationSpatialIndex` cannot mirror them.
-        // Phase 7d (#107): the remove-side reason transmuted —
-        // `NetworkIdResolver` retired, but
-        // `SpatialSim::consume_structural` (driven from
-        // `commit_segment_batch_paired`'s tail drain) still needs the
-        // spatial-side `station_index.network_id(sid)` lookup, which
-        // requires station_index entries to have been seeded. Both
-        // reasons are permanent. (Phase 7e Commit B (#108) deleted the
-        // third arm — `SetStationDroneCount` no longer lives in
-        // `PendingOperation`, so the assertion has nothing to forbid
-        // for it; the spatial wire op rides
-        // `factory_spatial_protocol::SpatialSegmentOp` instead.)
+        // A bare (spatial-less)
+        // commit must not carry station adds or removals: (1) the
+        // spatial-owned `SegmentStationSpatialIndex` cannot mirror the
+        // adds; (2) `SpatialSim::consume_structural` (driven from
+        // `commit_segment_batch_paired`'s tail drain) needs the
+        // spatial-side `station_index.network_id(sid)` lookup for the
+        // removals, which
+        // requires station_index entries to have been seeded.
         // Station-bearing commits go through
         // `factory_spatial::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
@@ -2741,15 +2720,12 @@ impl<'a> SegmentMutation<'a> {
     /// the canonical caller) and by `factory-core` inline tests that
     /// cannot construct a `SpatialSim`.
     ///
-    /// **The bare-commit assertion's reasons are STILL IN PLACE
-    /// post-#108**, just narrowed — Phase 7e Commit B deleted the
-    /// SetStationDroneCount arm (the wire op + builders + apply moved
-    /// to `factory-spatial-protocol`), leaving the two permanent
-    /// reasons: (1) column-mirror seeding for station adds
+    /// **The bare-commit assertion's reasons still apply to this
+    /// bypass** — (1) column-mirror seeding for station adds
     /// (`SegmentStationSpatialIndex::add` needs the spec data);
     /// (2) `station_index.network_id(sid)` lookup at
-    /// `SpatialSim::consume_structural` time for station removes
-    /// (supersedes the pre-#107 "resolver" reason). This bypass does
+    /// `SpatialSim::consume_structural` time for station removes.
+    /// This bypass does
     /// NOT seed or update spatial-side state — it relies on callers
     /// to either be `SpatialSim::commit_segment_batch_paired` (the
     /// canonical seeder) or be a spatial-less test (no spatial
@@ -2783,7 +2759,7 @@ impl<'a> SegmentMutation<'a> {
 }
 
 impl SegmentMutationBatch {
-    // === Phase 7a-i station-batch accessors (closed-core boundary) ===
+    // === Station-batch accessors (closed-core boundary) ===
     //
     // These walk `self.pending` immutably (without consuming the batch)
     // so `SpatialSim::commit_segment_batch_paired` can pre-extract the
@@ -2796,10 +2772,10 @@ impl SegmentMutationBatch {
     /// `(PendingStationId, (coordinates, network_id, local_drones, global_drones))`
     /// for each queued station add, in input (builder-call) order.
     ///
-    /// Phase 7a-iii: the tuple widened from `(coords, network_id)` to
-    /// also carry `local_drones` / `global_drones` (`DroneModeConfig`)
+    /// The tuple carries `local_drones` / `global_drones`
+    /// (`DroneModeConfig`) alongside `(coordinates, network_id)`
     /// so `SpatialSim::commit_segment_batch_paired`'s add-mirror loop
-    /// can seed the relocated reservoir + drone-count config columns
+    /// can seed the reservoir + drone-count config columns
     /// on `SegmentStationSpatialIndex`.
     pub fn station_specs_by_pending_id(
         &self,
@@ -2867,9 +2843,7 @@ impl SegmentMutationBatch {
     /// ownership of the queue), applies ops to `segment`, and returns the
     /// `CommitResult` plus per-op failures (empty on full success).
     ///
-    /// Phase 7d (#107) — the transitional `resolver: Option<&NetworkIdResolver>`
-    /// parameter dissolved with the carrier-clean `structural_log`.
-    /// The `apply_removal` station arm now emits a bare
+    /// The `apply_removal` station arm emits a bare
     /// `StructuralEvent::PortRemoved(CorePort)`; the spatial-side
     /// consumer joins `port → network_id` at consume time.
     pub(crate) fn commit_inner(
@@ -2909,14 +2883,14 @@ impl SegmentMutationBatch {
         // `op_results` parallels `self.pending`: every queued op gets a
         // slot at its apply-time op_index. Apply helpers for ops that
         // emit a sync return value (storage_pull, factory_buffer_*,
-        // station_slot_*_items, etc. — landing in PR3+) write
+        // station_slot_*_items, etc.) write
         // `Some(OpResult::*)` into their slot. Config-only ops leave
         // `None`; failed ops also leave `None` (consult `failures` to
         // disambiguate).
         result.op_results.resize_with(self.pending.len(), || None);
         let mut failures = Vec::new();
 
-        // Coarse decompile hook (closes #74): any queued mutation on a
+        // Coarse decompile hook: any queued mutation on a
         // compiled segment decompiles before applying. The compiled snapshot
         // captures the segment's topology and external-I/O attribution;
         // queued mutations (add/remove factory/belt/router/storage, recipe
@@ -3247,13 +3221,13 @@ impl SegmentMutationBatch {
                 ));
             }
         }
-        // Phase 7e Commit B (#108): the `station_drone_ops` bin is
-        // gone — `SetStationDroneCount` relocated to
+        // There is no `station_drone_ops` bin —
+        // `SetStationDroneCount` is a
         // `factory_spatial_protocol::SpatialSegmentOp`. The spatial
         // wire pipeline drives the apply directly via
         // `SpatialSim::apply_station_drone_count_change`; no
         // `PendingOperation` for it lands here.
-        // Storage item ops (pull + 5 write ops, PR3+PR4). Apply in
+        // Storage item ops (pull + 5 write ops). Apply in
         // **wire order** within the bin — categorize_operations
         // pushed them in op_index order, so the natural iteration
         // preserves wire ordering. Unlike kind-grouped loops above
@@ -3602,16 +3576,14 @@ impl SegmentMutationBatch {
             }
         }
         finalize_commit(segment, &routers_to_wake, &factories_to_wake, registry);
-        // Phase 7b (Commit A): completes the **sequence-order** contract
-        // documented in `docs/claude/closed-core-boundary.md` §7 — failures
+        // The **sequence-order** contract
+        // (`docs/claude/closed-core-boundary.md` §7): failures
         // are returned in send order (ascending `op_index` = the order
-        // operations were pushed to the batch). The Channel-A merge sort
-        // in `SpatialSim::commit_segment_batch_paired` (Phase 7a-iii) was
-        // the first commit to invoke this paradigm explicitly; before
-        // this sort, the bare path returned in `categorize_operations`'s
-        // bin-major order — a side effect that happened to align with
-        // send order for current tests but is not guaranteed across all
-        // cross-bin dependency chains. Applying the sort here makes
+        // operations were pushed to the batch). Without this sort the
+        // bare path would return in `categorize_operations`'s
+        // bin-major order — which can diverge from
+        // send order across
+        // cross-bin dependency chains. The sort here makes
         // EVERY commit path (paired AND bare) return sequence-ordered
         // failures uniformly: `CommitFailures::first_direct()` returns
         // the smallest-`op_index` Direct failure, and `Display` iteration
@@ -4391,11 +4363,10 @@ impl SegmentMutationBatch {
     }
 
     // =========================================================================
-    // Drone Queued Operations: relocated by Phase 7e Commit B (#108) to
-    // `factory-spatial-protocol`'s wire op + apply pipeline. The four
-    // legacy builders (`set_station_drone_count`, `add_station_drones`,
-    // `remove_station_drones`, `set_station_drone_count_change`) are
-    // deleted; callers issue the spatial wire op via
+    // Drone Queued Operations: none here — drone-count mutation is
+    // `factory-spatial-protocol`'s wire op + apply pipeline. There are
+    // no builders for it on this batch; callers issue the spatial wire
+    // op via
     // `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
     // (or, in production, route through the spatial mutation envelope).
     // =========================================================================
@@ -4584,10 +4555,9 @@ pub struct CommitFailures {
     /// order operations were pushed to the batch). The sort applies
     /// uniformly across all commit paths:
     /// - bare `commit` / `Universe::commit_segment_batch{,_paired_internal}`
-    ///   sort inside `commit_inner` immediately before return (Phase 7b
-    ///   Commit A);
+    ///   sort inside `commit_inner` immediately before return;
     /// - `SpatialSim::commit_segment_batch_paired` extends with
-    ///   spatial-side failures then sorts (Phase 7a-iii).
+    ///   spatial-side failures then sorts.
     ///
     /// `CommitFailures::first_direct()` therefore returns the
     /// smallest-`op_index` `Direct` failure (the first send-order
@@ -5247,10 +5217,10 @@ fn add_station_to_segment(
     spec: StationSpec,
     result: &mut CommitResult,
 ) {
-    // Phase 7a-i: `spec.coordinates` / `spec.network_id` are mirrored
+    // `spec.coordinates` / `spec.network_id` are mirrored
     // into the spatial-owned `SegmentStationSpatialIndex` by
-    // `SpatialSim::commit_segment_batch_paired`; core's `add_station` no
-    // longer takes them.
+    // `SpatialSim::commit_segment_batch_paired`; core's `add_station`
+    // does not take them.
     let station_ref = segment.add_station(spec.config, spec.power_network_id);
     let generation = segment
         .port_state
@@ -5277,8 +5247,8 @@ fn add_fluid_node_to_segment(
     // Stamp the slot's real generation onto the wire ref. Fresh slots are
     // `ZERO`; a reused (freed-then-readded) slot carries its bumped value, so a
     // client's later `FluidNodeIdRef::External { id, generation }` claim is
-    // validated against the live sidecar by `Universe::validate_fluid_node_ref`
-    // (#149).
+    // validated against the live sidecar by
+    // `Universe::validate_fluid_node_ref`.
     let generation = segment
         .fluid_node_graph()
         .node_generation(node_id)
@@ -6214,8 +6184,7 @@ fn rebuild_station_slot_filters(
 /// pull emptied a previously-full container, marks the storage dirty
 /// when something was actually pulled, and stores the resulting
 /// `Vec<MultiStack>` into `result.op_results[op_index]` as
-/// `Some(OpResult::StoragePull(...))`. Mirrors the dropped immediate
-/// `SegmentMutation::storage_pull` body — same wake-vs-dirty contract.
+/// `Some(OpResult::StoragePull(...))`.
 ///
 /// Always writes a result slot (empty vec when the pull yielded
 /// nothing) so consumers can distinguish "op applied with nothing to
@@ -6248,8 +6217,7 @@ fn apply_storage_pull(
 /// resolves the slot-limit config, calls `Storage::set_slot`,
 /// updates `became_*` flags + dirty mark, writes
 /// `OpResult::StorageSetSlot(displaced)` into
-/// `result.op_results[op_index]`. Mirrors the dropped immediate
-/// `SegmentMutation::storage_set_slot` body exactly.
+/// `result.op_results[op_index]`.
 fn apply_storage_set_slot(
     segment: &mut Segment,
     sid: StorageId,
@@ -6278,8 +6246,7 @@ fn apply_storage_set_slot(
 }
 
 /// Applies a queued [`PendingOperation::StorageTakeSlot`] op.
-/// Mirrors the dropped immediate `SegmentMutation::storage_take_slot`
-/// body. Writes `OpResult::StorageTakeSlot(taken)`.
+/// Writes `OpResult::StorageTakeSlot(taken)`.
 fn apply_storage_take_slot(
     segment: &mut Segment,
     sid: StorageId,
@@ -6301,8 +6268,7 @@ fn apply_storage_take_slot(
 }
 
 /// Applies a queued [`PendingOperation::StorageMoveStack`] op.
-/// Mirrors the dropped immediate `SegmentMutation::storage_move_stack`
-/// body. Writes `OpResult::StorageMoveStack(remaining_at_source)`.
+/// Writes `OpResult::StorageMoveStack(remaining_at_source)`.
 fn apply_storage_move_stack(
     segment: &mut Segment,
     sid: StorageId,
@@ -6327,8 +6293,7 @@ fn apply_storage_move_stack(
 }
 
 /// Applies a queued [`PendingOperation::StorageSplitStack`] op.
-/// Mirrors the dropped immediate `SegmentMutation::storage_split_stack`
-/// body. Writes `OpResult::StorageSplitStack(overflow)`.
+/// Writes `OpResult::StorageSplitStack(overflow)`.
 #[allow(clippy::too_many_arguments)]
 fn apply_storage_split_stack(
     segment: &mut Segment,
@@ -6351,8 +6316,7 @@ fn apply_storage_split_stack(
 }
 
 /// Applies a queued [`PendingOperation::StoragePushStacks`] op.
-/// Mirrors the dropped immediate `SegmentMutation::storage_push_stacks`
-/// body. Writes `OpResult::StoragePushStacks(leftover)`.
+/// Writes `OpResult::StoragePushStacks(leftover)`.
 fn apply_storage_push_stacks(
     segment: &mut Segment,
     sid: StorageId,
@@ -6381,8 +6345,7 @@ fn apply_storage_push_stacks(
 /// buffers are skipped — only item buffers are valid push targets),
 /// wakes the factory if any items were accepted, and writes
 /// `OpResult::FactoryBufferPush(leftover)` into
-/// `result.op_results[op_index]`. Mirrors the dropped immediate
-/// `SegmentMutation::factory_buffer_push` body exactly.
+/// `result.op_results[op_index]`.
 fn apply_factory_buffer_push(
     segment: &mut Segment,
     factory_id: FactoryId,
@@ -6413,7 +6376,7 @@ fn apply_factory_buffer_push(
     if leftover == stack.item_count {
         // No-op fast-path: nothing was accepted (count 0 or filter rejected
         // everything). Skip wake + dirty so the cache doesn't get a spurious
-        // resync on a state-preserving call. Mirrors the dropped immediate.
+        // resync on a state-preserving call.
         return;
     }
     let next_tick = segment.current_tick + 1;
@@ -6474,8 +6437,7 @@ fn apply_factory_buffer_pull(
 /// Applies a queued [`PendingOperation::StationSlotAddItems`] op:
 /// looks up the slot's current count, adds `quantity`, wakes the
 /// station, and writes `OpResult::StationSlotAddItems(new_count)` into
-/// `result.op_results[op_index]`. Mirrors the dropped immediate
-/// `SegmentMutation::station_slot_add_items` body.
+/// `result.op_results[op_index]`.
 fn apply_station_slot_add_items(
     segment: &mut Segment,
     station_id: StationId,
@@ -6494,9 +6456,8 @@ fn apply_station_slot_add_items(
     };
     arrays.add_items(station_id, slot, quantity);
     segment.mark_station_dirty(station_id);
-    // Phase 7c (#106): push a `PortObservable` onto
-    // `result.port_observables` instead of the pre-7c
-    // `result.stations_woken.push(station_id)`. Commit-time channel
+    // Push a `PortObservable` onto
+    // `result.port_observables`. Commit-time channel
     // — rides `CommitResult` (return value), bare callers ignore
     // harmlessly. The tick-time channel
     // (`Segment.port_observables`) is separate; commingling them
@@ -6510,9 +6471,8 @@ fn apply_station_slot_add_items(
     // `SpatialSim::commit_segment_batch_paired` drains this Vec
     // inside its spatial-guard block AFTER the add-mirror loop so
     // any same-batch Pending station's spatial slot exists before
-    // its wake fires. The wake fires in the same ambient
-    // `wake_trace::current_tick` bucket the pre-7c `stations_woken`
-    // drain used → wake_traj BYTE-IDENTICAL.
+    // its wake fires (within the ambient
+    // `wake_trace::current_tick` bucket).
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
@@ -6531,8 +6491,7 @@ fn apply_station_slot_add_items(
 /// looks up the slot's current count, removes `min(quantity, count)`,
 /// wakes the station, and writes
 /// `OpResult::StationSlotRemoveItems(removed)` into
-/// `result.op_results[op_index]`. Mirrors the dropped immediate
-/// `SegmentMutation::station_slot_remove_items` body.
+/// `result.op_results[op_index]`.
 fn apply_station_slot_remove_items(
     segment: &mut Segment,
     station_id: StationId,
@@ -6543,8 +6502,7 @@ fn apply_station_slot_remove_items(
 ) {
     let sl = slot.0 as usize;
     let arrays = segment.port_state.station_arrays_mut();
-    // Skip (no `OpResult`) if the station or slot is gone — byte-identical
-    // to the prior `station_slots` / `item_count` early returns.
+    // Skip (no `OpResult`) if the station or slot is gone.
     if arrays
         .station_slots(station_id)
         .and_then(|s| s.item_count(sl))
@@ -6552,17 +6510,17 @@ fn apply_station_slot_remove_items(
     {
         return;
     }
-    // #129: external removal must respect outgoing drone reservations.
+    // External removal must respect outgoing drone reservations.
     // `remove_unreserved_items` clamps against `available_to_supply`
     // (= item_count - reserved_outgoing) and removes WITHOUT clearing the
     // reservation, so a legal `StationSlotRemoveItems` can't drain cargo a
-    // drone has already committed to (which would recreate the
-    // over-delivery #129 closes). Drone pickup still uses `remove_items`
+    // drone has already committed to (which would over-deliver at
+    // pickup time). Drone pickup uses `remove_items`
     // (fulfil + clear) in `Segment::apply_due_port_effects`'s
     // `PortWithdraw` arm.
     let removed = arrays.remove_unreserved_items(station_id, slot, quantity);
     segment.mark_station_dirty(station_id);
-    // Phase 7c (#106): see `apply_station_slot_add_items` above.
+    // Commit-time observable: see `apply_station_slot_add_items` above.
     let observable = {
         let segment_id = segment.id();
         let port = &segment.port_state;
@@ -6701,10 +6659,9 @@ fn apply_belt_modification(
 
 /// Applies a removal operation. Infallible (skips invalid IDs).
 ///
-/// Phase 7d (#107): the transitional `resolver` parameter retired with
-/// the `NetworkIdResolver` type — the `RemovalOp::Station` arm now emits
-/// a carrier-clean `StructuralEvent::PortRemoved(CorePort)` without the
-/// `(event, network_id)` tuple. The spatial-side consumer
+/// The `RemovalOp::Station` arm emits
+/// a carrier-clean `StructuralEvent::PortRemoved(CorePort)` — no
+/// `network_id` is carried. The spatial-side consumer
 /// (`SpatialSim::consume_structural`) joins `port → network_id` from
 /// its own `SegmentStationSpatialIndex` at consume time.
 fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut CommitResult) {
@@ -7012,7 +6969,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Tombstone the slot. This bumps the per-slot generation sidecar
             // on the next `StorageArrays::add` into this slot, which is what
             // `Universe::validate_storage_ref` consults for wire-level stale-ref
-            // rejection. See #77. The bitmap arg lets `remove` set the
+            // rejection. The bitmap arg lets `remove` set the
             // client cache-pruning bit atomically with tombstoning.
             segment
                 .storages
@@ -7225,7 +7182,7 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // Emit a carrier-clean `StructuralEvent::PortRemoved` for
             // the removed station's port identity.
             // `SpatialSim::consume_structural` — driven from the tail
-            // of `SpatialSim::commit_segment_batch_paired` (Phase 7d) —
+            // of `SpatialSim::commit_segment_batch_paired` —
             // joins `port → network_id` from its own
             // `SegmentStationSpatialIndex` (the column-mirror's
             // `on_removed` is a no-op so the stale-but-correct value
@@ -7235,8 +7192,8 @@ fn apply_removal(segment: &mut Segment, removal_op: RemovalOp, result: &mut Comm
             // invariant. The per-commit drain (immediately after the
             // add-mirror in `commit_segment_batch_paired`) means the
             // lookup happens before any subsequent commit can reuse
-            // the slot — equivalent to today's pre-#107 eager-capture
-            // safety. `slot` is 0: the cleanup keys on station +
+            // the slot, so the join can't land on a reused slot's new
+            // occupant. `slot` is 0: the cleanup keys on station +
             // network only.
             let segment_id = segment.id();
             result
@@ -8411,9 +8368,6 @@ impl RecipeOp {
 /// removal-cascade dependency that requires kind grouping. Wire order
 /// matches caller intuition for player-driven inventory flows ("push
 /// then take" actually pushes then takes).
-///
-/// PR4 design decision: see `docs/claude/overlay.md`
-/// "API shape decisions resolved" #8.
 #[derive(Debug, Clone)]
 enum StorageItemOp {
     Pull {
@@ -8465,8 +8419,7 @@ impl StorageItemOp {
 /// One of the two factory connection-buffer item ops (push + pull).
 /// Carried in the consolidated `CategorizedOps::factory_buffer_item_ops`
 /// bin so push and pull apply in **wire order** within a single batch
-/// — same shape as `StorageItemOp` (PR4 design decision #8 in
-/// `docs/claude/overlay.md`). Wire order matches caller
+/// — same shape as `StorageItemOp`. Wire order matches caller
 /// intuition for player-driven inventory flows ("push then pull"
 /// observes the post-push state).
 #[derive(Debug, Clone)]
@@ -8496,8 +8449,8 @@ impl FactoryBufferItemOp {
 /// One of the two station-slot item-count ops (add + remove). Carried
 /// in the consolidated `CategorizedOps::station_slot_item_ops` bin so
 /// add and remove apply in **wire order** within a single batch — same
-/// shape as `StorageItemOp` and `FactoryBufferItemOp` (PR4 design
-/// decision #8 in `docs/claude/overlay.md`, generalized
+/// shape as `StorageItemOp` and `FactoryBufferItemOp` (the wire-order
+/// bin pattern, generalized
 /// to all "item-count" op families). Wire order matches caller
 /// intuition for player-driven inventory flows.
 #[derive(Debug, Clone)]
@@ -9259,7 +9212,7 @@ mod tests {
             mutation.commit_default().unwrap();
         }
 
-        // Post-#81: `is_valid` is pure liveness. The removed slot is no
+        // `is_valid` is pure liveness. The removed slot is no
         // longer alive; the sidecar records the pre-reuse generation.
         assert!(!segment.factory_arrays().is_valid(factory1));
         assert!(segment.factory_arrays().is_valid(factory2));
@@ -9287,7 +9240,7 @@ mod tests {
         );
         assert!(segment.factory_arrays().is_valid(factory3));
 
-        // Post-#81: `factory1` and `factory3` are equal as narrow ids —
+        // `factory1` and `factory3` are equal as narrow ids —
         // the slot is alive again, so internal `is_valid` returns true.
         // Wire-level ABA protection against reuse lives in
         // `Universe::validate_factory_ref` (checks the sidecar generation).
@@ -9861,18 +9814,17 @@ mod tests {
         );
     }
 
-    // `round_trip_item_flow_after_reconnection` relocated to
-    // `crates/factory-spatial/tests/mutation_round_trip.rs`
-    // (factory-spatial Step 5c-ii, Pass 3 §3.2): it drives
-    // `Universe::run` → `SpatialSim::tick`, which a factory-core
-    // in-`src` `#[cfg(test)]` module can't compile (the verified
-    // dev-dep cycle). The `empty_segment`/`TEST_CONFIG_ID` helpers it
-    // shared with the STAY tests are copied (not moved) into the
-    // relocated file; the rest of this `mod tests` is core/`Segment`
-    // and stays.
+    // `round_trip_item_flow_after_reconnection` lives in
+    // `crates/factory-spatial/tests/mutation_round_trip.rs`: it drives
+    // `SpatialSim::tick`, which a factory-core
+    // in-`src` `#[cfg(test)]` module can't reach (`factory-core`
+    // carries no `factory-spatial` edge, not even dev). That file
+    // duplicates the `empty_segment`/`TEST_CONFIG_ID` helpers it
+    // shares with this `mod tests`; everything here is core/`Segment`
+    // only.
 
     // =========================================================================
-    // Slot reconfiguration buffer-side propagation (gh#98 items 1, 2, 6)
+    // Slot reconfiguration buffer-side propagation
     // =========================================================================
 
     /// Helper: build a segment with one supply station for `item` and one
@@ -10277,7 +10229,8 @@ mod tests {
         );
     }
 
-    /// Egress half of the #149 wire chain: a reused fluid-node slot stamps its
+    /// Egress half of the fluid-node generation wire chain: a reused
+    /// fluid-node slot stamps its
     /// bumped generation into `CommitResult.added_fluid_nodes` (which becomes
     /// `SegmentIdMappings.fluid_nodes` on the wire), not a hardcoded `0`. The
     /// add/remove/add MUST span separate commits — within one batch the apply

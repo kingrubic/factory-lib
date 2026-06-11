@@ -62,23 +62,17 @@ pub struct StationSlotInfo {
 }
 
 /// The `factory-core`-owned half of [`StationInfo`] — every field
-/// except `coordinates` / `network_id` (relocated Phase 7a-i) and the
-/// 4 drone count fields (relocated Phase 7a-iii), which all live on
+/// except `coordinates` / `network_id` and the
+/// 4 drone count fields, which all live on
 /// `factory_spatial::SegmentStationSpatialIndex` (closed-core
 /// boundary).
 ///
 /// Built by [`crate::world::Segment::station_info_core_fields`];
 /// `factory_spatial::SpatialSim::station_info` joins it with the
 /// spatial-side `coordinates` / `network_id` / 4 drone counts to
-/// rebuild the full [`StationInfo`]. **Steady-state shape** post-#109
-/// — the original `#109` plan to add a separate `station_counts` wire
-/// projection was obsoleted by #104 (the cache-source split already
-/// joins counts from spatial side); the residual cache-freshness gap
-/// closed via the per-flight `mark_stations_dirty_batch` call in
-/// `SpatialSim::pre_core`. Renamed pieces from
-/// `StationInfo` proper are tracked in
-/// [`closed-core-boundary.md`](https://github.com/richkcho/factory-lib/blob/main/docs/claude/closed-core-boundary.md)
-/// §7.
+/// rebuild the full [`StationInfo`]. Cache freshness for the joined
+/// view is maintained by the per-flight `mark_stations_dirty_batch`
+/// calls in `factory_spatial::SpatialSim`.
 #[derive(Debug, Clone, Default)]
 pub struct StationInfoCoreFields {
     /// Station configuration.
@@ -111,16 +105,16 @@ pub struct StationInfoCoreFields {
 /// should borrow `&StationSlots` / `&mut StationSlots` once outside the
 /// loop and reuse it across all per-slot reads.
 ///
-/// # History: flat layout → per-station indirection (gh#92 followup)
+/// # Why per-station indirection (not a flat layout)
 ///
-/// Previously, all slot state lived in a single `SlotStateArrays` struct with
+/// A flat layout (a single `SlotStateArrays` struct with
 /// `station_base_offsets: Vec<usize>` plus flat parallel columns indexed by
-/// `base_offset + slot`. That flat layout was chosen for cache locality in
-/// demand/supply phase reads, but it made stable-id tombstone reuse
+/// `base_offset + slot`) would be more cache-local for
+/// demand/supply phase reads, but it makes stable-id tombstone reuse
 /// architecturally impossible: reusing a freed station slot with a different
-/// `slot_count` would have required memmove-sliding the tail of every flat
-/// column. The flat layout has been replaced with this per-station indirection
-/// so that `SegmentStationArrays` can support real tombstone+reuse via
+/// `slot_count` would require memmove-sliding the tail of every flat
+/// column. The per-station indirection lets
+/// `SegmentStationArrays` support real tombstone+reuse via
 /// `TombstonedArrays`. The extra pointer dereference per station is the
 /// accepted cost; if profiling shows pressure in phase-2 hot loops
 /// (`drain_input_buffers` / `fill_output_buffers`), the followup is to build
@@ -340,8 +334,8 @@ impl StationSlots {
     }
 
     /// Releases an outgoing reservation WITHOUT removing items — the
-    /// cancel-lane counterpart to [`Self::remove_items_with_reservation`]
-    /// (#129). When a drone flight is cancelled before its `Withdraw`
+    /// cancel-lane counterpart to [`Self::remove_items_with_reservation`].
+    /// When a drone flight is cancelled before its `Withdraw`
     /// fires, the reserved cargo stays in the slot and only the
     /// reservation is freed. Outgoing analog of
     /// [`Self::clear_incoming_reservation`]; `saturating_sub` matches the
@@ -349,12 +343,12 @@ impl StationSlots {
     ///
     /// Returns `true` if the release UNDERFLOWED — `reserved_outgoing <
     /// quantity`, i.e. releasing more than was reserved (a release-accounting
-    /// bug that would under-reserve the slot and risk re-opening the #129
-    /// over-delivery). The column is `saturating_sub`-clamped either way (no
+    /// bug that would under-reserve the slot and risk over-delivery
+    /// against unreserved stock). The column is `saturating_sub`-clamped either way (no
     /// corruption); the boolean is *surfaced rather than asserted in-place* so
     /// the cancel caller can `debug_assert!` it AFTER dropping the segment lock
-    /// — a panic under the lock would poison the `Mutex` (#122/MF2 no-poison;
-    /// post-#129 review). A nonexistent `slot_idx` is a silent no-op (`false`).
+    /// — a panic under the lock would poison the
+    /// `Mutex`. A nonexistent `slot_idx` is a silent no-op (`false`).
     #[inline]
     pub fn clear_outgoing_reservation(&mut self, slot_idx: usize, quantity: u16) -> bool {
         if let Some(slot) = self.reserved_outgoing.get_mut(slot_idx) {
@@ -452,7 +446,7 @@ impl StationSlots {
         Some((non_empty, non_full))
     }
 
-    /// Phase 7c (#106): non-destructive read of `became_non_empty` for
+    /// Non-destructive read of `became_non_empty` for
     /// a slot. Returns `false` if `slot_idx` is out of bounds. Used by
     /// [`crate::drone::SegmentPortState::snapshot_port_observable`] to
     /// fold transition bits into the pure-core [`crate::drone::PortObservable`]
@@ -467,7 +461,7 @@ impl StationSlots {
             .unwrap_or(false)
     }
 
-    /// Phase 7c (#106): non-destructive read of `became_non_full` for
+    /// Non-destructive read of `became_non_full` for
     /// a slot. See [`Self::became_non_empty_at`] for the contract.
     #[inline]
     pub fn became_non_full_at(&self, slot_idx: usize) -> bool {
@@ -705,10 +699,11 @@ pub trait StationSlotOps {
         }
     }
 
-    /// Releases an outgoing reservation without removing items (#129
+    /// Releases an outgoing reservation without removing items (the
     /// cancel-lane release of an unfired pickup). Returns `true` if the release
     /// UNDERFLOWED (see [`StationSlots::clear_outgoing_reservation`] — surfaced
-    /// for a post-lock `debug_assert!`, #122/MF2 no-poison); a missing
+    /// for a post-lock `debug_assert!`; a panic under the lock would
+    /// poison the `Mutex`); a missing
     /// station/slot is a silent no-op (`false`). Outgoing analog of
     /// [`slot_clear_incoming_reservation`](Self::slot_clear_incoming_reservation).
     #[inline]
@@ -737,12 +732,11 @@ pub trait StationSlotOps {
         }
     }
 
-    // NOTE: a `slot_remove_items` default method (raw removal that ALSO cleared
-    // `reserved_outgoing` via `remove_items_with_reservation`) was removed in
-    // the post-#129 review — it had zero callers and was a latent
-    // over-delivery footgun: an "external remove" wired to it would have
-    // drained cargo a drone flight committed to (exactly the hazard #129
-    // closes). Drone pickup fulfils-and-clears via
+    // NOTE: there is intentionally no `slot_remove_items` default method
+    // (a raw removal that ALSO clears `reserved_outgoing` via
+    // `remove_items_with_reservation`) — an "external remove" wired to
+    // such a method would drain cargo a drone flight committed to
+    // (over-delivery). Drone pickup fulfils-and-clears via
     // `SegmentStationArrays::remove_items` in
     // `Segment::apply_due_port_effects`'s `PortWithdraw` arm; external
     // removal clamps to available via
@@ -764,9 +758,9 @@ pub trait StationSlotOps {
 /// ## Slot lifecycle invariants
 ///
 /// `StationId` is a narrow `u16` slot index. The per-slot `generations:
-/// Vec<StationGeneration>` sidecar (born-typed since #135) is consulted only at
-/// wire ingress via `Universe::validate_station_ref` + `ValidatedStationRef`
-/// (lowered to `u16` there) and by `station_aba_ok` against drone-effect stamps.
+/// Vec<StationGeneration>` sidecar is consulted only at
+/// wire ingress via `Universe::validate_station_ref`
+/// and by `station_aba_ok` against drone-effect stamps.
 /// Internal `is_valid` checks are pure liveness.
 ///
 /// Stations participate in the standard `TombstonedArrays` lifecycle:
@@ -783,37 +777,33 @@ pub trait StationSlotOps {
 #[derive(Debug, Default, PartialEq, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
-    // Phase 7a-ii (closed-core boundary): the per-station `is_awake`
-    // and `wake_at_tick` SoA columns relocated to
-    // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
+    // The per-station `is_awake`
+    // and `wake_at_tick` SoA columns live on
+    // `factory_spatial::SegmentStationSpatialIndex` (closed-core
+    // boundary) — only the spatial
     // scheduler reads/writes them; core's deterministic tick never
-    // does. Core sites that previously fired
-    // `SegmentStationArrays::wake` push `PortObservable` events onto
-    // two **post-#106** wake channels: commit-time
+    // does. Core sites that would otherwise fire a station wake push
+    // `PortObservable` events onto
+    // two wake channels: commit-time
     // (`CommitResult::port_observables` for the per-op apply helpers
     // in `world/mutation.rs`) and tick-time
     // (`Segment::port_observables` for the per-tick
     // `wake_station_slot_neighbors` + `wake_station` sites);
     // `SpatialSim::commit_segment_batch_paired` / `post_core` drain
-    // them respectively. These replaced the pre-7c transitional
-    // `CommitResult.stations_woken` + `Segment.pending_station_wakes`
-    // (deleted by #106).
+    // them respectively.
     //
-    // Phase 7a-iii (closed-core boundary): the per-station drone
+    // The per-station drone
     // reservoir (4 `available_*` / `in_flight_*` columns) AND the
     // `StationConfig` drone-count slice (`local_drones` /
-    // `global_drones`, both `DroneModeConfig`) relocated to
+    // `global_drones`, both `DroneModeConfig`) also live on
     // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
     // scheduler reads/mutates the reservoir; core's deterministic tick
     // never does. The conservation invariant
-    // `available + in_flight == drone_count` moved with the data to
+    // `available + in_flight == drone_count` is enforced by
     // the spatial-side `sanity_check_against_is_alive`.
-    // Phase 7e Commit B (#108) retired the transitional
-    // `CommitResult.pending_drone_count_ops` channel + the
-    // `apply_station_drone_count_op` core helper + the `SegmentOp::SetStationDroneCount`
-    // wire op variant. The post-#108 spatial wire op
+    // Drone-count changes apply through the spatial wire op
     // (`factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`)
-    // applies directly via the pub
+    // directly via the pub
     // `SpatialSim::apply_station_drone_count_change` seam — no core
     // bridging.
     /// Per-station slot state. One `StationSlots` entry per slot (live or
@@ -821,9 +811,10 @@ pub struct SegmentStationArrays {
     slot_states: Vec<StationSlots>,
 
     // === WARM PATH (scheduling decisions) ===
-    // Phase 7a-i (closed-core boundary): the per-station `coordinates`
-    // and `network_ids` columns relocated to
-    // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
+    // The per-station `coordinates`
+    // and `network_ids` columns live on
+    // `factory_spatial::SegmentStationSpatialIndex` (closed-core
+    // boundary) — only the spatial
     // scheduler reads them; core's deterministic tick never does.
     /// Segment-local power consumer ID.
     power_consumer_ids: Vec<PowerConsumerId>,
@@ -838,7 +829,7 @@ pub struct SegmentStationArrays {
     /// Bitmap tracking live (non-tombstoned) slots.
     is_alive: PackedBitmap,
     /// Per-slot generation counters for stale ID detection (wire ABA defense),
-    /// born typed as `StationGeneration` (#135) — the only in-sim producer of
+    /// typed as `StationGeneration` — the only in-sim producer of
     /// the stamp `CoreEffect` / `SchedulerEventKind` carriers propagate.
     generations: Vec<StationGeneration>,
     /// Min-first set of reusable slot indices.
@@ -897,8 +888,8 @@ impl SegmentStationArrays {
     /// would falsely match a dead slot — `is_valid` rules that out; a reused slot
     /// bumps the generation so the stamp mismatches the new occupant.
     ///
-    /// Centralizes the predicate the spatial-side drone apply / cancel-release
-    /// seams duplicated (#124). See #119 / `docs/claude/closed-core-boundary.md`.
+    /// Centralizes the predicate shared by the spatial-side drone apply /
+    /// cancel-release seams. See `docs/claude/closed-core-boundary.md`.
     #[inline]
     pub fn station_aba_ok(&self, station: StationId, stamp: StationGeneration) -> bool {
         self.is_valid(station) && self.generation(station.idx()) == Some(stamp)
@@ -925,17 +916,17 @@ impl SegmentStationArrays {
             let local = StationId::new(reuse_idx);
             self.generations[idx] = self.generations[idx].bumped();
             self.is_alive.set(idx);
-            // Phase 7a-ii: `is_awake`/`wake_at_tick` reuse-branch
-            // overwrites moved to `SegmentStationSpatialIndex::add`
-            // (spatial-owned). `SpatialSim::commit_segment_batch_paired`
-            // calls them in lockstep with this `add`.
+            // The `is_awake`/`wake_at_tick` reuse-branch overwrites
+            // happen in `SegmentStationSpatialIndex::add`
+            // (spatial-owned); `SpatialSim::commit_segment_batch_paired`
+            // calls it in lockstep with this `add`.
             //
-            // Phase 7a-iii: reservoir reuse-branch overwrites
-            // (`available_*[idx] = drone_count`, `in_flight_*[idx] = 0`)
-            // moved to `SegmentStationSpatialIndex::add` — the
-            // spatial-side `add` reads `local_drones` / `global_drones`
+            // The same spatial-side `add` performs the reservoir
+            // reuse-branch overwrites
+            // (`available_*[idx] = drone_count`, `in_flight_*[idx] = 0`),
+            // reading `local_drones` / `global_drones`
             // from the `StationSpec` (via `commit_segment_batch_paired`'s
-            // `add_seeds` extraction) and inits the relocated columns.
+            // `add_seeds` extraction).
             self.slot_states[idx] = station_slots;
             self.power_consumer_ids[idx] = power_consumer_id;
             self.configs[idx] = config;
@@ -948,10 +939,9 @@ impl SegmentStationArrays {
             self.is_alive.resize(idx + 1);
             self.is_alive.set(idx);
             self.generations.push(StationGeneration::ZERO);
-            // Phase 7a-ii: `is_awake`/`wake_at_tick` tail-push moved
-            // to `SegmentStationSpatialIndex::add` (spatial-owned).
-            // Phase 7a-iii: reservoir tail-push moved to
-            // `SegmentStationSpatialIndex::add` (spatial-owned).
+            // The `is_awake`/`wake_at_tick` + reservoir tail-pushes
+            // happen in `SegmentStationSpatialIndex::add`
+            // (spatial-owned).
             self.slot_states.push(station_slots);
             self.power_consumer_ids.push(power_consumer_id);
             self.configs.push(config);
@@ -984,8 +974,8 @@ impl SegmentStationArrays {
             return false;
         }
         let idx = id.idx();
-        // Phase 7a-ii: `is_awake`/`wake_at_tick` clears moved with the
-        // columns to `factory_spatial::SegmentStationSpatialIndex`.
+        // The `is_awake`/`wake_at_tick` columns live on
+        // `factory_spatial::SegmentStationSpatialIndex`.
         // The spatial index leaves removed slots' wake state stale
         // (no-op removal); demand-gen's explicit `is_valid` skip
         // prevents reads on tombstoned slots, and slot reuse via
@@ -1009,7 +999,7 @@ impl SegmentStationArrays {
     /// Used for the sleep decision: stations with no actionable demand sleep immediately.
     /// Uses `available_to_receive` (which accounts for `reserved_incoming`) to avoid
     /// duplicate requests for slots with in-flight deliveries. The `StationSlots`
-    /// borrow is hoisted once outside the per-slot loop so the #92 per-station
+    /// borrow is hoisted once outside the per-slot loop so the per-station
     /// indirection is paid once per call, not once per slot.
     pub fn has_actionable_demand(&self, id: StationId) -> bool {
         let Some(config) = self.configs.get(id.idx()) else {
@@ -1060,16 +1050,16 @@ impl SegmentStationArrays {
         false
     }
 
-    // Phase 7a-i (closed-core boundary): `coordinates` / `set_coordinates`
-    // / `network_id` accessors removed with the relocated columns — read
+    // There are intentionally no `coordinates` / `set_coordinates` /
+    // `network_id` accessors here (closed-core boundary) — read
     // them via `factory_spatial::SegmentStationSpatialIndex` instead.
-    // Phase 7a-iii (closed-core boundary): the reservoir accessors
+    // Likewise the reservoir accessors
     // (`available_drones` / `available_drones_for_mode` /
     // `in_flight_drones_for_mode` / `has_any_drone`) and mutators
     // (`set_drone_count` / `dispatch_drone[_for_mode]` /
-    // `return_drone[_for_mode]`) moved with the relocated columns —
-    // read/mutate via `factory_spatial::SegmentStationSpatialIndex`
-    // instead. The reservoir is consumer-domain; only the spatial
+    // `return_drone[_for_mode]`) live on
+    // `factory_spatial::SegmentStationSpatialIndex`.
+    // The reservoir is consumer-domain; only the spatial
     // scheduler touches it.
 
     /// Returns the power consumer ID for a station.
@@ -1204,16 +1194,16 @@ impl SegmentStationArrays {
 
     /// Adds items to a station slot.
     ///
-    /// #129: sets the `became_non_empty` transition flag when the slot's
+    /// Sets the `became_non_empty` transition flag when the slot's
     /// **available-to-supply** count (`item_count - reserved_outgoing`) rises
     /// from `0` to positive — not raw `item_count`. That flag drives the
     /// downstream output-belt wake in `Segment::wake_station_slot_neighbors`,
     /// and a belt can only pull *unreserved* cargo (the supply that
     /// `fill_output_buffers_into` exposes). For an unreserved slot
-    /// (`reserved_outgoing == 0`) `available == item_count`, so this is
-    /// byte-identical to the prior raw-emptiness check; it diverges only for a
-    /// drone-supplier slot whose cargo is committed to a flight, closing the
-    /// ADD-side half of the belt-wake gap (the cancel-release half is
+    /// (`reserved_outgoing == 0`) `available == item_count`, so this matches
+    /// a raw-emptiness check; it diverges only for a
+    /// drone-supplier slot whose cargo is committed to a flight — this is the
+    /// ADD-side half of the belt-wake pairing (the cancel-release half is
     /// `SpatialSim::cancel` → `Segment::wake_supply_slot_output_belts`).
     pub fn add_items(&mut self, station_id: StationId, slot_id: StationSlotId, quantity: u16) {
         let sl = slot_id.idx();
@@ -1251,7 +1241,7 @@ impl SegmentStationArrays {
     }
 
     /// Removes up to `quantity` **unreserved** items for an external
-    /// (non-drone) mutation (#129). Clamps the removal against
+    /// (non-drone) mutation. Clamps the removal against
     /// `available_to_supply` (= `item_count - reserved_outgoing`) so cargo
     /// a drone has already committed to is never drained, and removes raw
     /// items WITHOUT clearing the outgoing reservation. Contrast
@@ -1291,14 +1281,13 @@ impl SegmentStationArrays {
         }
     }
 
-    // Phase 7a-ii (closed-core boundary): `awake_stations()` deleted
-    // (zero production callers; only `spatial::segment_spatial_state::
-    // generate_demand_requests` iterated stations, and it iterates via
-    // `0..station_arrays().len()` with an explicit `is_valid` skip +
-    // `spatial.station_index.is_awake(id)` check — no dependency on a
-    // core-side `awake_stations()` accessor). The ex-method read
-    // `is_awake`, which relocated to
-    // `factory_spatial::SegmentStationSpatialIndex`.
+    // There is intentionally no `awake_stations()` accessor here
+    // (closed-core boundary): `is_awake` lives on
+    // `factory_spatial::SegmentStationSpatialIndex`, and the one
+    // station-iterating consumer
+    // (`factory_spatial::segment_spatial_state::generate_demand_requests`)
+    // iterates via `0..station_arrays().len()` with an explicit
+    // `is_valid` skip + `spatial.station_index.is_awake(id)` check.
 
     /// Returns demand slots that need items (have space and are in demand mode).
     /// Skips unconfigured slots.
@@ -1416,7 +1405,7 @@ impl SegmentStationArrays {
     ///
     /// For each input buffer connected to this slot, pulls items up to remaining capacity.
     /// Sets the `became_non_empty` transition flag when available-to-supply
-    /// (`item_count - reserved_outgoing`) rises 0 → positive (#129).
+    /// (`item_count - reserved_outgoing`) rises 0 → positive.
     pub fn drain_input_buffers(
         &mut self,
         station_id: StationId,
@@ -1458,7 +1447,7 @@ impl SegmentStationArrays {
 
     /// Combined drain + fill for one station slot in a single `StationSlots`
     /// lookup. The segment-level per-slot execution loop calls this so the
-    /// #92 per-station indirection is paid once per slot instead of twice
+    /// per-station indirection is paid once per slot instead of twice
     /// (once for drain, once for fill).
     pub fn execute_slot_transfer(
         &mut self,
@@ -1504,14 +1493,14 @@ impl SegmentStationArrays {
                 let remainder = input_buf.dec_item_count(space);
                 let drained = space - remainder;
                 if drained > 0 {
-                    // #129: wake the output belt when AVAILABLE-to-supply
+                    // Wake the output belt when AVAILABLE-to-supply
                     // (`item_count - reserved_outgoing`) rises 0 → positive,
                     // not raw `item_count`. A belt only pulls unreserved cargo;
                     // for a drone-supplier slot whose items are committed to a
-                    // flight, raw `item_count` was already nonzero, so the prior
-                    // raw check missed the wake and stranded the freshly-drained
-                    // surplus. Unreserved slots (`reserved_outgoing == 0`) are
-                    // byte-identical (`available == item_count`).
+                    // flight, raw `item_count` is already nonzero — a raw-count
+                    // check would miss the wake and strand the freshly-drained
+                    // surplus. Unreserved slots (`reserved_outgoing == 0`)
+                    // behave identically (`available == item_count`).
                     let supply_was_empty = slots.available_to_supply_unchecked(sl) == 0;
                     slots.add_items_unchecked(sl, drained);
                     if supply_was_empty {
@@ -1533,11 +1522,11 @@ impl SegmentStationArrays {
     ) {
         let buffer_count = slots.output_buffer_ids(sl).len();
         for i in 0..buffer_count {
-            // #129: push only UNRESERVED items. `available_to_supply =
+            // Push only UNRESERVED items. `available_to_supply =
             // item_count - reserved_outgoing` — a belt must not drain cargo
-            // a drone flight has committed to (the over-delivery this
-            // closes). `reserved_outgoing == 0` (the common / no-flight
-            // case) ⇒ this is byte-identical to the raw `item_count`. The
+            // a drone flight has committed to (over-delivery).
+            // `reserved_outgoing == 0` (the common / no-flight
+            // case) ⇒ this equals the raw `item_count`. The
             // `was_full` / `became_non_full` checks below intentionally
             // stay on the RAW count (physical incoming-capacity wake).
             let current_count = slots.available_to_supply_unchecked(sl);
@@ -1568,18 +1557,15 @@ impl SegmentStationArrays {
 
     /// Validates parallel array consistency and slot-state sanity.
     ///
-    /// Phase 7a-ii: `is_awake` / `wake_at_tick` length checks moved
-    /// with the columns to
-    /// `factory_spatial::SegmentStationSpatialIndex::len()`.
-    /// Phase 7a-iii: the 4 reservoir-column length checks AND the
-    /// conservation invariant `available + in_flight == drone_count`
-    /// moved with the relocated state to the spatial-side
-    /// `SegmentStationSpatialIndex::sanity_check_against_is_alive`
-    /// (called from `SpatialSim::sanity_check` post-segment). What
-    /// stays here: substrate-only length parity (`power_consumer_ids` /
+    /// Substrate-only checks: length parity (`power_consumer_ids` /
     /// `configs` / `global_ids` / `slot_states`) + the per-slot
     /// slot_count parity + the inner `StationSlots::sanity_check`.
     /// The canonical length is `generations.len()` (matches `len()`).
+    /// The spatial-side columns (`is_awake` / `wake_at_tick` / the 4
+    /// reservoir columns) and the conservation invariant
+    /// `available + in_flight == drone_count` are checked by
+    /// `factory_spatial::SegmentStationSpatialIndex::sanity_check_against_is_alive`
+    /// (called from `SpatialSim::sanity_check` post-segment).
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
         let len = self.generations.len();
@@ -1795,8 +1781,8 @@ mod tests {
     use factory_types::{PowerConsumerId, SegmentId, SlotLimitConfigId};
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots.
-    /// Phase 7a-iii: the `local_drones` parameter dropped — drone-count config
-    /// moved to `factory_spatial::SegmentStationSpatialIndex`. Tests that need
+    /// No drone-count parameter — drone-count config
+    /// lives on `factory_spatial::SegmentStationSpatialIndex`. Tests that need
     /// drone-count semantics live alongside the spatial-side methods.
     fn simple_config(slot_count: usize) -> StationConfig {
         let slots: Vec<StationSlotConfig> = (0..slot_count)
@@ -1811,20 +1797,11 @@ mod tests {
 
     // ---- add() initializes all fields correctly ----
 
-    // Phase 7a-ii: `segment_station_add_initializes_wake_state` moved
-    // (with the underlying columns) to
-    // `crates/factory-spatial/src/segment_station_spatial_index.rs`
-    // `add_initializes_wake_state_to_awake_and_never_scheduled`.
-    //
-    // Phase 7a-iii: `segment_station_add_initializes_drones`,
-    // `segment_station_dispatch_*`, `segment_station_return_drone_*`,
-    // `segment_station_set_drone_count_*`, `segment_station_has_any_drone_*`
-    // all moved (with the reservoir columns + `dispatch_drone_for_mode` /
-    // `return_drone_for_mode` / `set_drone_count` / `has_any_drone`
-    // methods) to
+    // Wake-state and drone-reservoir initialization/dispatch/return/
+    // drone-count tests live with the columns they exercise in
     // `crates/factory-spatial/src/segment_station_spatial_index.rs`.
-    // What stays here: tests that exercise the substrate-only
-    // remaining state (slot_states / configs / power_consumer_ids).
+    // What lives here: tests that exercise the substrate-only
+    // state (slot_states / configs / power_consumer_ids).
 
     #[test]
     fn segment_station_add_initializes_slots() {

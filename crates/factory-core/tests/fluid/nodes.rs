@@ -1493,12 +1493,12 @@ fn factory_to_factory_cross_segment_rejected() {
 }
 
 // =========================================================================
-// Slot-reuse regression (gh #85)
+// Slot-reuse regression
 // =========================================================================
 //
-// Before #85 the fluid node graph bumped a monotonic `u16` counter on every
-// add/disconnect/remove path, so a build/destroy loop leaked fluid network
-// IDs even though the DenseMap slots were repeatedly freed. After #85 every
+// If the fluid node graph bumped a monotonic `u16` counter on every
+// add/disconnect/remove path, a build/destroy loop would leak fluid network
+// IDs even though the DenseMap slots are repeatedly freed. Instead, every
 // mint flows through `FluidNetAlloc`, which calls `DenseMap::allocate` —
 // freed slots are reused, and the maximum minted ID stays bounded by the
 // peak live-network count (not by the total number of allocations).

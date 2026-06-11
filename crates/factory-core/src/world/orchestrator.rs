@@ -3,12 +3,11 @@
 //! Contains the `Universe` struct that coordinates segments, power networks,
 //! and drone logistics into a coherent simulation tick.
 
-// factory-spatial Step 5c-ii (P-CRATE): the drone-network /
-// cancel-lane / scheduler-IPC / spatial-snapshot imports left with
-// their methods (relocated to `factory_spatial::SpatialSim`). Only the
-// generic two-lane seam vocab (`StructuralEvent`) STAYs referenced
-// here. Phase 7a-i: `Universe::station_coords` / `station_info` left
-// too — the joined accessors are on `factory_spatial::SpatialSim`.
+// The drone-network / cancel-lane / scheduler-IPC / spatial-snapshot
+// machinery lives on `factory_spatial::SpatialSim`; only the generic
+// two-lane seam vocab (`StructuralEvent`) is referenced here. There is
+// no `Universe::station_coords` / `station_info` — the joined
+// accessors are on `factory_spatial::SpatialSim`.
 use crate::drone::StructuralEvent;
 use crate::execution::{SimulationPool, ThreadPool};
 use crate::fluid::FactoryFluidBufferInfo;
@@ -35,14 +34,13 @@ use tracing::info_span;
 
 use super::segment::Segment;
 
-// factory-spatial Step 5c-ii (P-CRATE): the cancel-lane effect
-// helpers (`core_effect_for`, `cancel_sweep_kinds`) + the render-only
-// flight registry (`ActiveFlight`, `FlightStatus`) relocated VERBATIM
-// into `factory_spatial::sim` with the `SpatialSim` driver (they
-// belong with the moved cancel-lane / `active_flights` state).
-// Phase 7b (#105): the pre-#105 substrate-side `CoreEffect` Return
-// helper was deleted entirely (return is now a spatial-only event in
-// `factory_spatial::sim`, composed via `return_scheduler_event`); the
+// The cancel-lane effect helpers (`core_effect_for`,
+// `cancel_sweep_kinds`) + the render-only flight registry
+// (`ActiveFlight`, `FlightStatus`) live in `factory_spatial::sim` with
+// the `SpatialSim` driver (they belong with the cancel-lane /
+// `active_flights` state). There is no substrate-side `CoreEffect`
+// Return variant — return is a spatial-only event in
+// `factory_spatial::sim`, composed via `return_scheduler_event`; the
 // substrate seam carries no agent-vocab variants.
 
 /// Error for operations that address entities within segments.
@@ -180,11 +178,10 @@ pub struct World {
     /// Set by [`DenseMap::allocate_with`] at construction; immutable thereafter.
     pub(super) id: WorldId,
     /// Position of this world within the Universe coordinate space,
-    /// wrapped in [`WorldGeometry`] (factory-spatial extraction Step
-    /// 4b). Set at construction, immutable (Worlds can't move). The
-    /// public [`World::coords`] accessor still returns the bare
-    /// [`WorldCoords`]; `WorldSnapshot.coords` stays `WorldCoords`
-    /// (serialized form unchanged — see step4b-design).
+    /// wrapped in [`WorldGeometry`]. Set at construction, immutable
+    /// (Worlds can't move). The public [`World::coords`] accessor
+    /// returns the bare [`WorldCoords`]; `WorldSnapshot.coords` is
+    /// `WorldCoords` (the geometry wrapper is not serialized).
     pub(super) geometry: WorldGeometry,
     /// Segment map. **BTreeMap** (not HashMap) so iteration order is deterministic
     /// — required for lockstep multiplayer, since merge phases (drone messages,
@@ -314,9 +311,8 @@ impl World {
     /// *and* from `Segment`'s rkyv derives is excluded from the hash. Universe-level state (drone
     /// networks, research, registries, `current_tick`) is intentionally
     /// not covered here; callers that need a universe-wide checksum
-    /// should use `SpatialSim::state_hash` (factory-spatial Step
-    /// 5c-ii: the combined universe-wide checksum moved to the
-    /// `factory-spatial` driver).
+    /// should use `SpatialSim::state_hash` (the combined universe-wide
+    /// checksum lives on the `factory-spatial` driver).
     ///
     /// **Quiescence**: call between simulation phases — typically
     /// immediately before or after `SpatialSim::tick`. `PowerNetwork`
@@ -327,8 +323,7 @@ impl World {
     /// Intended for per-world lockstep desync detection and
     /// `factory_protocol::ServerTick::world_checksums`. *Canonical-but-slow*:
     /// allocates the full per-world + per-segment serialized buffer on
-    /// every call. The incremental cached-hash follow-up is tracked in
-    /// gh #67.
+    /// every call.
     ///
     /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
     pub fn state_hash(&self) -> u64 {
@@ -384,17 +379,15 @@ pub struct Universe {
 
     // Drone logistics
     //
-    // factory-spatial Step 5c-ii (P-CRATE): the drone/spatial runtime
-    // fields — `drone_networks`, `drone_network_generations`,
+    // The drone/spatial runtime state (`drone_networks`,
     // `network_config_ids`, `segment_spatial`,
-    // `transport_cost_registry`, `drone_apply_delay`,
-    // `pending_drone_demand_expirations`,
-    // `pending_demand_expired_applies`, `active_flights` — moved off
-    // `Universe` onto the external `factory_spatial::SpatialSim`
-    // driver. `factory-core` is now fully topology-agnostic; the
+    // `transport_cost_registry`, the cancel queues, the render-only
+    // `active_flights` registry) lives on the external
+    // `factory_spatial::SpatialSim` driver, not on `Universe`.
+    // `factory-core` is fully topology-agnostic; the
     // generic two-lane seam vocab (`structural_log` below,
     // `drone::effect::*`, `drone::segment_state::SegmentPortState`,
-    // `drone::station`, `drone::config`) STAYS. There is **no**
+    // `drone::station`, `drone::config`) is core-owned. There is **no**
     // `factory-core → factory-spatial` Cargo edge — `SpatialSim`
     // *calls* core's `pub` phase seams; core never calls into spatial.
     pub(super) current_tick: Ticks,
@@ -439,25 +432,19 @@ pub struct Universe {
     /// segment→thread affinity across ticks.
     pub(super) pool: Arc<dyn SimulationPool>,
 
-    /// Carrier-clean structural-event log (factory-spatial Step 5c-i-b
-    /// seam, Phase 7d carrier cleanup). Each `commit_segment_batch`
+    /// Carrier-clean structural-event log. Each `commit_segment_batch`
     /// hand-off (the single `apply_commit_side_effects` site) appends
     /// the commit's `CommitResult.structural_removals` here; the
     /// external `SpatialSim::commit_segment_batch_paired` drains +
     /// consumes the log **per-commit, at its tail** (after the
     /// add-mirror loop), so the spatial-side
     /// `station_index.network_id(sid)` lookup at consume time happens
-    /// before any subsequent commit can reuse the slot — equivalent to
-    /// the pre-#107 `NetworkIdResolver` eager-capture safety. Pre-7d
-    /// the log was `Vec<(StructuralEvent, DroneNetworkId)>` carrying
-    /// the eager-captured `network_id` and was drained per-tick in
-    /// the tick-start hook (now folded into `pre_core`); #107 moved the
-    /// join consumer-side and
-    /// the drain per-commit. Generic substrate seam vocab only — no
-    /// spatial type, no moving state — STAYS `factory-core`.
+    /// before any subsequent commit can reuse the slot. Generic
+    /// substrate seam vocab only — the events carry no spatial type
+    /// (consumers do their own joins at consume time).
     structural_log: Vec<StructuralEvent>,
-    /// Channel-ownership debug counter for `structural_log` drains
-    /// (post-Phase-7 review D3). Counts per-tick orchestrator-side
+    /// Channel-ownership debug counter for `structural_log` drains.
+    /// Counts per-tick orchestrator-side
     /// drains via [`Self::drain_structural_log`]; per-commit drains
     /// via [`Self::drain_structural_log_per_commit`] bypass it.
     /// Reset by [`Self::reset_per_tick_drain_counters`] at tick start.
@@ -531,10 +518,10 @@ impl Universe {
 
     /// Creates a new universe intended to be paired with a
     /// client-mirror `factory_spatial::SpatialSim::new_client_mirror`
-    /// (factory-spatial Step 5d: the client-mirror *mode* lives
+    /// (the client-mirror *mode* lives
     /// entirely on `SpatialSim` — the `Universe` itself is
     /// mode-agnostic, so this is functionally identical to
-    /// [`Self::new`] and retained only to document embedder intent).
+    /// [`Self::new`] and exists only to document embedder intent).
     /// `SpatialSim::tick` does not advance drone-network scheduler
     /// state in client-mirror mode; embedders are responsible for
     /// receiving authoritative per-tick drone outputs from a
@@ -560,9 +547,9 @@ impl Universe {
     }
 
     /// Creates a universe backed by a caller-supplied pool, intended to
-    /// be paired with a client-mirror `SpatialSim` (factory-spatial
-    /// Step 5d: functionally identical to [`Self::new_with_pool`] —
-    /// retained only to document embedder intent).
+    /// be paired with a client-mirror `SpatialSim` (functionally
+    /// identical to [`Self::new_with_pool`] —
+    /// exists only to document embedder intent).
     pub fn new_client_with_pool(pool: Arc<dyn SimulationPool>) -> Self {
         Self::new_with_pool(pool)
     }
@@ -589,7 +576,7 @@ impl Universe {
 
     /// Visits every segment exactly once, in parallel across the
     /// simulation workers, and returns after all visits complete — the
-    /// scoped parallel-visit seam for composition addons (GH #157).
+    /// scoped parallel-visit seam for composition addons.
     ///
     /// The work is scoped **per segment**, not per worker: `f` receives
     /// the segment it should care about, and core owns the
@@ -737,11 +724,11 @@ impl Universe {
         let segments: Vec<SegmentId> = world.segment_ids_cache.iter().copied().collect();
         for seg in &segments {
             self.segment_to_world.remove(seg);
-            // The lockstep scheduler-facing `segment_spatial` drop
-            // moved to `factory_spatial::SpatialSim::remove_world_cache`
-            // (factory-spatial Step 5c-ii — the paired API drops it
-            // from `SpatialSim.segment_spatial` after this core call,
-            // using the `RemovedWorldCache.segments` this returns).
+            // The scheduler-facing `segment_spatial` entries are not
+            // dropped here — the paired
+            // `factory_spatial::SpatialSim::remove_world_cache` drops
+            // them from `SpatialSim.segment_spatial` after this core
+            // call, using the `RemovedWorldCache.segments` this returns.
         }
         Some(RemovedWorldCache { world_id, segments })
     }
@@ -778,7 +765,7 @@ impl Universe {
 
     /// Adds a segment to the specified world with an auto-generated ID.
     ///
-    /// Phase 7a-i (closed-core boundary): pass a **station-empty**
+    /// Pass a **station-empty**
     /// `Segment` — stations carry spatial-owned state and must be added
     /// via `factory_spatial::SpatialSim::commit_segment_batch_paired`
     /// after attachment.
@@ -795,7 +782,7 @@ impl Universe {
 
     /// Inserts a segment with a specific ID into the specified world.
     ///
-    /// Phase 7a-i (closed-core boundary): pass a **station-empty**
+    /// Pass a **station-empty**
     /// `Segment` — see [`Self::add_segment`].
     pub fn insert_segment(
         &mut self,
@@ -819,7 +806,7 @@ impl Universe {
         id: SegmentId,
         mut segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        // Phase 7a-i (closed-core boundary): a segment must be inserted
+        // A segment must be inserted
         // station-empty. Stations carry spatial-owned state
         // (`coordinates` / `network_id` in
         // `factory_spatial::SegmentStationSpatialIndex`) that only
@@ -835,13 +822,8 @@ impl Universe {
             segment.port_state().station_arrays().len(),
             0,
             "insert a station-empty Segment — add stations via \
-             SpatialSim::commit_segment_batch_paired after attachment (Phase 7a-i)"
+             SpatialSim::commit_segment_batch_paired after attachment"
         );
-        // factory-spatial Step 5c-ii: the construction-time `SegmentId`
-        // capture (`segment.id()` pre-`set_id`) that seeded the
-        // drone-queues request-ID counter moved to the paired
-        // `factory_spatial::SpatialSim::{add_segment,insert_segment}`
-        // (it captures the same value before delegating here).
         // Ensure the segment's internal ID matches the map key
         segment.set_id(id);
 
@@ -913,17 +895,14 @@ impl Universe {
         // Update reverse index
         self.segment_to_world.insert(id, world_id);
 
-        // factory-spatial Step 5c-ii: the per-segment
-        // `SegmentSpatialState` create + the drone-queues request-ID
-        // counter seed relocated to the paired
+        // The per-segment `SegmentSpatialState` create + the
+        // drone-queues request-ID counter seed live on the paired
         // `factory_spatial::SpatialSim::{add_segment, insert_segment}`,
-        // which now seed with the registered `SegmentId` returned by
-        // (or passed to) this core insert (GH #116 — pre-fix this
-        // captured `segment.id()` pre-`set_id`, which was the
-        // `(0, 0)` placeholder for any `SegmentBuilder` caller and
-        // let multiple segments emit colliding `RequestId`s). The
-        // serialized `Segment` is drone-free (5a-i Blocker B) and the
-        // runtime spatial state lives on `SpatialSim` (5c-ii). No
+        // which seed with the registered `SegmentId` returned by
+        // (or passed to) this core insert — seeding from a pre-`set_id`
+        // placeholder id would let multiple segments emit colliding
+        // `RequestId`s. The serialized `Segment` is drone-free and the
+        // runtime spatial state lives on `SpatialSim`. No
         // `core → spatial` Cargo edge.
 
         // Register factories in power node graph (for later detach/query operations)
@@ -952,11 +931,9 @@ impl Universe {
 
     /// Returns a reference to the segment arc (without cloning).
     ///
-    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): the relocated
+    /// `pub` (not `pub(crate)`) because the
     /// `SpatialSim` cancel-lane / pre-drain / scheduler IPC reach
-    /// segments cross-crate through this accessor (clone-free, exact
-    /// verbatim bodies). Pure visibility promotion — zero behavior
-    /// change (the diff gate audits this).
+    /// segments cross-crate through this accessor (clone-free).
     pub fn segment_arc(&self, id: SegmentId) -> Option<&Arc<Mutex<Segment>>> {
         let world_id = self.segment_to_world.get(&id)?;
         self.worlds.get(*world_id)?.segments.get(&id)
@@ -1206,7 +1183,7 @@ impl Universe {
     }
 
     /// Validates an external `StorageRef` against the server's current
-    /// per-slot generation sidecar (#77).
+    /// per-slot generation sidecar.
     ///
     /// Returns `Ok(())` when the claimed generation matches the server's
     /// current value for the slot. Returns `StaleRefError::Mismatch` when
@@ -1231,7 +1208,7 @@ impl Universe {
     }
 
     /// Validates an external `ConnectionBufferRef` against the per-slot
-    /// generation sidecar in the segment's `ConnectionBufferArrays` (#78).
+    /// generation sidecar in the segment's `ConnectionBufferArrays`.
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
@@ -1259,7 +1236,7 @@ impl Universe {
     }
 
     /// Validates an external `RouterRef` against the per-slot generation
-    /// sidecar in the segment's `RouterArrays` (#79).
+    /// sidecar in the segment's `RouterArrays`.
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
@@ -1282,7 +1259,7 @@ impl Universe {
     }
 
     /// Validates an external `BeltRef` against the per-slot generation
-    /// sidecar in the segment's `BeltSleepArrays` (#80).
+    /// sidecar in the segment's `BeltSleepArrays`.
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
@@ -1305,7 +1282,7 @@ impl Universe {
     }
 
     /// Validates an external `FactoryRef` against the per-slot generation
-    /// sidecar in the segment's `FactoryArrays` (#81).
+    /// sidecar in the segment's `FactoryArrays`.
     ///
     /// Returns `NotFound` when the segment is missing, the slot is out of
     /// range, or the slot has been tombstoned (freed without reuse).
@@ -1328,8 +1305,8 @@ impl Universe {
     }
 
     /// Validates an external `PowerConsumerRef` against the server's
-    /// current per-slot generation sidecar inside `StationPowerBuffers`
-    /// (#82).
+    /// current per-slot generation sidecar inside
+    /// `StationPowerBuffers`.
     ///
     /// See [`Self::validate_factory_ref`] for the general shape and error
     /// semantics. Clients today address stations via `StationRef`, not via
@@ -1356,15 +1333,14 @@ impl Universe {
     }
 
     /// Validates an external `StationRef` against the server's current
-    /// per-slot generation sidecar inside `SegmentStationArrays` (#83
-    /// Part B).
+    /// per-slot generation sidecar inside `SegmentStationArrays`.
     ///
     /// Returns `Ok(())` on a live + matching-generation slot, `Err(StaleRefError::NotFound)`
     /// if the segment is gone or the slot is tombstoned, `Err(StaleRefError::Mismatch)`
     /// if the slot is alive but the generation has bumped since the
     /// caller captured it.
     ///
-    /// **Public cross-crate ABA primitive** (Phase 7e — promoted from
+    /// **Public cross-crate ABA primitive** (`pub` rather than
     /// `pub(super)` so `factory-spatial-protocol`'s
     /// `apply_wire_spatial_segment_batch` can validate `StationWireRef`s
     /// against the server's current per-slot generation sidecar without
@@ -1392,7 +1368,7 @@ impl Universe {
     }
 
     /// Validates an external `EnergyBufferId` against the per-slot
-    /// generation sidecar in `Universe.energy_buffer_arrays` (#83).
+    /// generation sidecar in `Universe.energy_buffer_arrays`.
     ///
     /// Returns `NotFound` when the slot is out of range or has been
     /// tombstoned (freed without reuse). Returns `Mismatch` when the
@@ -1508,8 +1484,7 @@ impl Universe {
     }
 
     /// Validates an external `PowerNetworkId` against the per-slot
-    /// generation sidecar in `Universe.power_network_generations` (#83
-    /// Part B).
+    /// generation sidecar in `Universe.power_network_generations`.
     ///
     /// Returns `NotFound` when the slot is out of range or has been
     /// freed (including absorbed merges, where the DenseMap entry is
@@ -1538,10 +1513,10 @@ impl Universe {
         )
     }
 
-    // factory-spatial Step 5c-ii: `validate_drone_network_ref` (it
-    // reads the moved `drone_networks` / `drone_network_generations`)
-    // relocated to `factory_spatial::SpatialSim::validate_drone_network_ref`.
-    // It calls the now-`pub` STAY-core seam
+    // `validate_drone_network_ref` lives on
+    // `factory_spatial::SpatialSim` (it reads the spatial-owned
+    // `drone_networks` / `drone_network_generations`) and calls the
+    // `pub` core helper
     // `factory_core::world::check_dense_map_generation` cross-crate.
 
     /// Returns the slot limit config ID for a storage.
@@ -1552,39 +1527,36 @@ impl Universe {
             .storage_slot_limit_config_id(storage.local)
     }
 
-    // The 5 storage write op shims (set_slot, take_slot, move_stack,
-    // split_stack, push_stacks) were removed in PR4 — callers route
-    // through `Universe::commit_segment_batch` with a
-    // `SegmentMutationBatch::storage_*(...)` builder. See PR4
-    // section in `docs/claude/overlay.md`.
+    // There are no storage write op shims (set_slot, take_slot,
+    // move_stack, split_stack, push_stacks) on `Universe` — callers
+    // route through `Universe::commit_segment_batch` with a
+    // `SegmentMutationBatch::storage_*(...)` builder. See
+    // `docs/claude/overlay.md`.
 
     // -------------------------------------------------------------------------
     // Drone Logistics
     // -------------------------------------------------------------------------
 
-    // factory-spatial Step 5c-ii (P-CRATE): the drone-network /
-    // active_flights / cancel-lane / consume_structural-consumer /
-    // transport-cost-config / `cascade_drone_state_for_removed_world`
-    // methods relocated VERBATIM onto the external
-    // `factory_spatial::SpatialSim` driver (they own the moved
-    // runtime state). `drain_structural_log` /
+    // The drone-network / active_flights / cancel-lane /
+    // consume_structural-consumer / transport-cost-config /
+    // `cascade_drone_state_for_removed_world` methods live on the
+    // external `factory_spatial::SpatialSim` driver (it owns the
+    // spatial runtime state). `drain_structural_log` /
     // `structural_log_is_empty` (the generic two-lane seam) +
     // `prepare_sync_bitmaps_all` / `run_closed_tick_core_{pre,wave}`
-    // / `advance_tick` STAY core as the `pub` phase seams the
+    // / `advance_tick` are the `pub` core phase seams the
     // driver calls. No `core -> spatial` Cargo edge.
 
-    /// Drains the carrier-clean structural-event log (factory-spatial
-    /// Step 5c-i-b seam, Phase 7d carrier cleanup). `pub` STAY-core
+    /// Drains the carrier-clean structural-event log. `pub` cross-crate
     /// seam: the external `SpatialSim::commit_segment_batch_paired`
     /// drains here **per-commit, at its tail** (after the add-mirror
     /// loop) and consumes the entries on its own (spatial-owned)
     /// `segment_spatial` / `drone_networks` (the `consume_structural`
     /// consumer lives in `factory_spatial::SpatialSim`; the producer
-    /// and this drain STAY core, substrate vocab only — Phase 7d
-    /// retired the dual-vocab `(StructuralEvent, DroneNetworkId)`
-    /// tuple). Substrate vocab only (`StructuralEvent`).
+    /// and this drain are core-owned). Substrate vocab only
+    /// (`StructuralEvent`).
     ///
-    /// **Channel-ownership contract (post-Phase-7 review D3):** at
+    /// **Channel-ownership contract:** at
     /// most one tick-time caller may drain this log per orchestrator
     /// tick. Per-commit drains inside
     /// `SpatialSim::commit_segment_batch_paired` do not count toward
@@ -1595,8 +1567,8 @@ impl Universe {
     /// [`Self::reset_per_tick_drain_counters`], which the orchestrator
     /// calls immediately after `wake_trace::set_current_tick`.
     ///
-    /// **Post-#128 (addon seam 4→2 collapse):** the `factory_spatial`
-    /// `Addon` hooks now take `&Universe`, so no composition addon can
+    /// The `factory_spatial`
+    /// `Addon` hooks take `&Universe`, so no composition addon can
     /// drain this `&mut self` channel in-hook (compile-time enforced).
     /// In production the drone addon drains the structural log per-commit
     /// (the `_per_commit` bypass variant); this counted tick-time variant
@@ -1616,7 +1588,7 @@ impl Universe {
                 prev == 0,
                 "Universe::structural_log drained {} times this orchestrator tick — \
                  channel-ownership contract violated. At most one tick-time caller may \
-                 drain `structural_log` per tick (post-#128 the Addon hooks are \
+                 drain `structural_log` per tick (the Addon hooks are \
                  `&Universe`, so this is a direct `&mut Universe` caller; see \
                  CompositionDriver / Addon docs in factory-spatial).",
                 prev + 1
@@ -1637,7 +1609,7 @@ impl Universe {
     }
 
     /// Reset per-tick drain counters that back the channel-ownership
-    /// debug-asserts (post-Phase-7 review D3). Called by
+    /// debug-asserts. Called by
     /// `CompositionDriver::run` at tick start. No-op outside debug
     /// builds. The counter is interior-mutable (`AtomicU8` with
     /// `Relaxed` ordering — single-threaded by construction inside
@@ -1652,8 +1624,8 @@ impl Universe {
         }
     }
 
-    /// Reset the per-segment channel-ownership debug counters
-    /// (post-#118 review #121 footgun-2). Iterates every segment and
+    /// Reset the per-segment channel-ownership debug counters.
+    /// Iterates every segment and
     /// resets the two `Segment`-resident counters
     /// (`Segment::take_port_observables` +
     /// `SegmentPortState::drain_effects_at`). Called by
@@ -1685,22 +1657,21 @@ impl Universe {
 
     /// `true` when the generic structural-event log is empty.
     ///
-    /// `pub` STAY-core seam (factory-spatial Step 5c-i-b/5c-ii): the
-    /// relocated `SpatialSim` capture guards
+    /// `pub` cross-crate seam: the
+    /// `SpatialSim` capture guards
     /// (`spatial_snapshot` / `spatial_universe_context` /
     /// `segment_spatial_touching_world` / the `segment_spatial(id)`
     /// raw-accessor `debug_assert!`) assert the **core half** of the
     /// "no `SpatialSim::tick` pending mid-capture" invariant through
     /// this accessor (`SpatialSim` can't reach the private
-    /// `structural_log`). Pure read, zero behavior — byte-neutral
-    /// (the diff gate audits this).
+    /// `structural_log`).
     pub fn structural_log_is_empty(&self) -> bool {
         self.structural_log.is_empty()
     }
 
-    // Phase 7a-i (closed-core boundary): `Universe::station_coords` /
-    // `Universe::station_info` are deleted — `coordinates` / `network_id`
-    // relocated to `factory_spatial::SegmentStationSpatialIndex`, and
+    // There is no `Universe::station_coords` /
+    // `Universe::station_info` — `coordinates` / `network_id` live on
+    // `factory_spatial::SegmentStationSpatialIndex`, and
     // `factory-core` cannot reach `factory-spatial`. The joined
     // accessors live on `factory_spatial::SpatialSim::{station_coords,
     // station_info}`, which compose `Segment::station_info_core_fields`
@@ -1726,8 +1697,8 @@ impl Universe {
             .station_energy_level(station.local)
     }
 
-    // Phase 7a-iii (closed-core boundary): `Universe::station_drone_counts`
-    // deleted with the reservoir relocation. The joined accessor lives on
+    // There is no `Universe::station_drone_counts` — the drone
+    // reservoir is spatial-owned. The joined accessor lives on
     // `factory_spatial::SpatialSim::station_drone_counts` (joins the live
     // `(available, in_flight)` from the spatial-owned `SegmentStationSpatialIndex`).
 
@@ -1738,13 +1709,10 @@ impl Universe {
 
     /// Returns the monotonic segment-id allocation cursor.
     ///
-    /// factory-spatial Step 5c-ii (Pass 3, §3.2): a `pub` read-only
-    /// accessor for the relocated `universe_context_tests` round-trip
-    /// assertion (which pre-move compared the `pub(super) next_segment`
-    /// field directly via `use super::*;`; relocating to a
-    /// `factory-spatial` integration test loses that path). Byte-neutral
-    /// — a §3.3-class visibility-only seam exposing the existing cursor;
-    /// no behavior change.
+    /// `pub` read-only accessor: the `pub(super)` field itself is not
+    /// reachable from outside the crate, and `factory-spatial`'s
+    /// `universe_context` integration test asserts the round-trip on
+    /// it cross-crate.
     pub fn next_segment(&self) -> usize {
         self.next_segment
     }
@@ -1757,12 +1725,12 @@ impl Universe {
     ///
     /// Returns the accumulated points per research type since the last drain.
     ///
-    /// **Phase 2D — Approach A wake decoupling**: this method no longer
-    /// wakes research-producing factories when a drain unblocks
+    /// **Wake decoupling**: this method does not
+    /// wake research-producing factories when a drain unblocks
     /// previously-capped types. Callers that need a wake (direct test
     /// invocations, upper-layer game rules with no server pipeline)
     /// must call [`Self::wake_research_factories`] explicitly. The
-    /// server-driven flow handles the wake via Phase 2E's
+    /// server-driven flow handles the wake via the
     /// `UniverseOp::UpdateResearchBlocked`
     /// apply path on the tick after the drain.
     pub fn drain_research(&mut self) -> DenseMap<ResearchTypeId, u64> {
@@ -1790,12 +1758,12 @@ impl Universe {
     /// producing that type are output-blocked until the cap is raised or
     /// accumulated research is drained.
     ///
-    /// **Phase 2D — Approach A wake decoupling**: this method no longer
-    /// wakes factories when the cap transitions from blocked to
+    /// **Wake decoupling**: this method does not
+    /// wake factories when the cap transitions from blocked to
     /// unblocked. Callers that need a wake (direct test invocations,
     /// upper-layer game rules with no server pipeline) must call
     /// [`Self::wake_research_factories`] explicitly. The server-driven
-    /// flow handles the wake via Phase 2E's
+    /// flow handles the wake via the
     /// `UniverseOp::UpdateResearchBlocked`
     /// apply path on the tick after the cap change, after the pure-
     /// function `proposed_research_blocked_bitmap` detection picks up
@@ -1806,8 +1774,8 @@ impl Universe {
 
     /// Removes a cap for a research type.
     ///
-    /// **Phase 2D — Approach A wake decoupling**: this method no longer
-    /// wakes factories when the cap removal unblocks a previously-
+    /// **Wake decoupling**: this method does not
+    /// wake factories when the cap removal unblocks a previously-
     /// capped type. See [`Self::set_research_cap`] for the contract.
     pub fn remove_research_cap(&mut self, rt: ResearchTypeId) {
         self.research_caps.remove(rt);
@@ -1832,21 +1800,21 @@ impl Universe {
         }
     }
 
-    /// Returns the authoritative research-blocked bitmap. Phase 2E:
-    /// this field is mutated *only* through
+    /// Returns the authoritative research-blocked bitmap. This field
+    /// is mutated *only* through
     /// [`Self::replace_research_blocked_bitmap`] (driven by the
-    /// `UniverseOp::UpdateResearchBlocked` apply path); the inline
-    /// recompute in `run_phase2` has been removed.
+    /// `UniverseOp::UpdateResearchBlocked` apply path); the tick loop
+    /// never recomputes it.
     pub fn research_blocked_bitmap(&self) -> &PackedBitmap {
         &self.research_blocked_bitmap
     }
 
     /// Standalone convenience: replaces the authoritative
     /// research-blocked bitmap with the freshly-computed
-    /// [`Self::proposed_research_blocked_bitmap`] value. Phase 2E
-    /// removed the per-tick inline recompute in `run_phase2`, so
+    /// [`Self::proposed_research_blocked_bitmap`] value. The tick loop
+    /// never recomputes the bitmap, so
     /// standalone callers (test fixtures, single-player embedders
-    /// running `Universe::run` without a server pipeline) must drive
+    /// running the sim without a server pipeline) must drive
     /// the bitmap update themselves after mutating
     /// caps / accumulator.
     ///
@@ -1856,9 +1824,9 @@ impl Universe {
     /// client-mirror embedders must **not** call this — they receive
     /// bitmap updates from the server via
     /// `UniverseOp::UpdateResearchBlocked`; computing the bitmap
-    /// locally would diverge from server-side state. (factory-spatial
-    /// Step 5d removed the `Universe::is_client_mirror` flag and its
-    /// runtime assert; the client-mirror mode now lives on
+    /// locally would diverge from server-side state. (There is no
+    /// `Universe`-level client-mirror flag or runtime assert — the
+    /// client-mirror mode lives on
     /// `SpatialSim`, and clients structurally never reach this method
     /// — there is no client call path.)
     pub fn sync_research_blocked_bitmap(&mut self) {
@@ -1866,35 +1834,33 @@ impl Universe {
         let _ = self.replace_research_blocked_bitmap(proposed);
     }
 
-    /// Phase 2E — swap in a freshly-computed research-blocked bitmap
-    /// and return the previous value. Called from
+    /// Swaps in a freshly-computed research-blocked bitmap
+    /// and returns the previous value. Called from
     /// `factory_protocol::mutation::apply_universe_op` on the
     /// `UpdateResearchBlocked` arm; callers iterate the old vs new
     /// pair to drive wake-on-unblock transitions.
     ///
     /// Universe-tier mutation only — direct callers should not exist
-    /// outside the apply path; the inline `run_phase2` recompute that
-    /// used to mutate this field is gone in 2E.
+    /// outside the apply path.
     pub fn replace_research_blocked_bitmap(&mut self, bitmap: PackedBitmap) -> PackedBitmap {
         std::mem::replace(&mut self.research_blocked_bitmap, bitmap)
     }
 
-    /// Phase 2D — pure-function reader: returns the
+    /// Pure-function reader: returns the
     /// research-blocked bitmap *that would be set* if the bitmap were
     /// recomputed right now from the current caps + accumulator. Used
-    /// by Phase 2E's server-side detection to decide whether to
+    /// by the server-side detection to decide whether to
     /// schedule a `UniverseOp::UpdateResearchBlocked` op (lives in
     /// `factory-protocol`, named here without a link because
-    /// factory-core can't depend on factory-protocol), and by Phase
-    /// 2E's apply-time revalidation to check whether the bundled
-    /// bitmap still matches the current proposed value (codex C6 /
-    /// F4 — drop stale ops).
+    /// factory-core can't depend on factory-protocol), and by the
+    /// apply-time revalidation to check whether the bundled
+    /// bitmap still matches the current proposed value (stale ops are
+    /// dropped).
     ///
     /// Does not mutate the universe and does not touch the
     /// authoritative private `research_blocked_bitmap` field — that
     /// field is only mutated via the `UpdateResearchBlocked` apply
-    /// path post-2E. The inline recompute in `run_phase2` survives
-    /// for now (removed in 2E).
+    /// path.
     pub fn proposed_research_blocked_bitmap(&self) -> PackedBitmap {
         let mut bitmap = PackedBitmap::new(256);
         for (rt, &cap) in &self.research_caps {
@@ -1908,12 +1874,12 @@ impl Universe {
     /// Wakes all factories across all segments that produce a specific
     /// research type.
     ///
-    /// **Phase 2D — Approach A wake decoupling**: the cap setters and
-    /// [`Self::drain_research`] no longer call this internally. Callers
+    /// **Wake decoupling**: the cap setters and
+    /// [`Self::drain_research`] do not call this internally. Callers
     /// invoke it explicitly when they need to bring previously-blocked
     /// factories back into the active queue (e.g. after a cap raise on
     /// a standalone universe with no server pipeline; or, on the
-    /// server, from Phase 2E's `UpdateResearchBlocked` apply path
+    /// server, from the `UpdateResearchBlocked` apply path
     /// after the proposed-bitmap diff fires).
     pub fn wake_research_factories(&mut self, rt: ResearchTypeId) {
         let _span = info_span!("wake_research_factories").entered();
@@ -2012,7 +1978,7 @@ impl Universe {
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
     ///
-    /// Phase 7a-i (closed-core boundary): this bare entry is for
+    /// This bare entry is for
     /// spatial-less callers and `debug_assert`s (under `sanity-check`)
     /// that the batch carries no station adds or removals — station
     /// lifecycle must mirror into the spatial-owned
@@ -2040,11 +2006,9 @@ impl Universe {
     /// spatial-side `SegmentStationSpatialIndex` mirrors station
     /// lifecycle.
     ///
-    /// Phase 7d (#107) replaced the transitional
-    /// `commit_segment_batch_with_network_id_resolver` with this entry
-    /// when `structural_log` became carrier-clean
-    /// (`Vec<StructuralEvent>`) — the `NetworkIdResolver` retired and
-    /// the join moved spatial-side, drained per-commit at the tail of
+    /// The `structural_log` this fills is carrier-clean
+    /// (`Vec<StructuralEvent>`) — the spatial-side join happens at
+    /// consume time, drained per-commit at the tail of
     /// `SpatialSim::commit_segment_batch_paired`.
     ///
     /// Returns [`None`] if `segment` isn't in the universe.
@@ -2237,20 +2201,15 @@ impl Universe {
 
         // Drone-network cleanup for stations the segment-mutation
         // tombstoned, driven by the generic `StructuralEvent` seam.
-        // Phase 7d (#107): the carrier-clean `structural_log` is
+        // The carrier-clean `structural_log` is
         // appended here and drained per-commit by
         // `factory_spatial::SpatialSim::commit_segment_batch_paired`
         // at its tail (after the add-mirror loop), where the
         // spatial-side `station_index` is freshly mirrored so the
-        // `port → network_id` join hits the just-added value. Pre-7d
-        // the consume ran tick-start (`pre_core`) and the
-        // log carried `(StructuralEvent, DroneNetworkId)` with the
-        // `network_id` eagerly captured by `NetworkIdResolver`; the
-        // slot-reuse hazard between between-tick commits made eager
-        // capture necessary while the consume lived at tick-start.
-        // Post-#107 the per-commit drain happens before any
-        // subsequent commit can reuse the slot — equivalent safety,
-        // carrier-clean substrate vocabulary. See
+        // `port → network_id` join hits the just-added value. The
+        // per-commit drain happens before any subsequent commit can
+        // reuse the slot, so the consumer-side join can't land on a
+        // reused slot's new occupant. See
         // `factory_spatial::SpatialSim::consume_structural` and
         // `crates/factory-spatial/src/network.rs`'s
         // `cleanup_for_removed_station` for the contract.
@@ -2312,7 +2271,7 @@ impl Universe {
     /// *before* this core removal. Removing a drone-participating segment
     /// through this bare core path leaks that state and lets the scheduler
     /// match the now-absent supplier (a `Deposit` with no matching `Withdraw`
-    /// = item creation, GH #133): the station list is gone by the time
+    /// = item creation): the station list is gone by the time
     /// `SpatialSim`'s tick-start `reconcile_segment_spatial` runs, so the
     /// cleanup can no longer collect it (the bare path is only entry-reconciled,
     /// never drone-cleaned).
@@ -2366,11 +2325,11 @@ impl Universe {
             w.segment_ids_cache.remove(&segment);
         }
         self.segment_to_world.remove(&segment);
-        // The lockstep scheduler-facing `segment_spatial` drop moved to
-        // `factory_spatial::SpatialSim::remove_segment` (factory-spatial
-        // Step 5c-ii — the paired API drops it from
+        // The scheduler-facing `segment_spatial` entry is not dropped
+        // here — the paired `factory_spatial::SpatialSim::remove_segment`
+        // drops it from
         // `SpatialSim.segment_spatial` then delegates here, preserving
-        // this method's `bool` return).
+        // this method's `bool` return.
 
         true
     }
@@ -2381,16 +2340,11 @@ impl Universe {
 
     /// Prepares per-tick sync bitmaps on all segments (clear + resize).
     ///
-    /// `pub` STAY-core seam (factory-spatial Step 5c-ii): extracted
-    /// **verbatim** from the deleted `Universe::run`'s pre-power
-    /// `for arc in self.all_segment_arcs() { … prepare_sync_bitmaps() }`
-    /// loop (a pure delegate, like `run_closed_tick_core_{pre,wave}`).
-    /// The external `factory_spatial::SpatialSim::tick` driver calls
-    /// this at the exact prior position — before
-    /// `collect_pending_from_segments` / the power phase, which sets
-    /// `satisfaction_changed` bits. Byte-neutral extraction; zero
-    /// behavior change (the diff gate audits this). `all_segment_arcs`
-    /// stays `pub(super)` (only this seam uses it now).
+    /// `pub` cross-crate phase seam: the external
+    /// `factory_spatial::SpatialSim::tick` driver calls this before
+    /// `SpatialSim::collect_pending_from_segments` / the power phase,
+    /// which sets `satisfaction_changed` bits. `all_segment_arcs`
+    /// stays `pub(super)` (only this seam uses it).
     pub fn prepare_sync_bitmaps_all(&mut self) {
         // Prepare per-tick sync bitmaps on all segments (clear + resize).
         // Must happen before the power phase, which sets satisfaction_changed bits.
@@ -2401,22 +2355,19 @@ impl Universe {
         }
     }
 
-    // collect_pending_from_segments, run_drone_networks_with_pending are in drone_coord.rs
+    // collect_pending_from_segments / run_drone_networks_with_pending
+    // are scheduler-side (`factory_spatial::SpatialSim`).
 
     /// Runs the **drone-free, `NetworkOutputs`-free** front half of the
-    /// closed deterministic core tick (factory-spatial Step 5c-i-b):
+    /// closed deterministic core tick:
     /// PHASE 1 power generation/satisfaction + PHASE 1a fill active
-    /// power buffers, per world. `pub` STAY-core seam — in 5c-ii the
-    /// external `SpatialSim` driver calls this; it cannot name the
-    /// moving `SegmentSpatialState` / `NetworkOutputs` / cancel-lane,
-    /// so the five drone touchpoints that used to interleave here are
-    /// extracted into explicit driver-orchestrated phases
-    /// (`SpatialSim::tick` post-5c-ii) at the **exact** prior
-    /// interleave (`step5c-design`
-    /// §3.3/§3.5). Body byte-verbatim from the former `run_closed_tick`
-    /// PHASE 1/1a; `current_tick` is bound from `self.current_tick`
-    /// (constant until tick-end [`Self::advance_tick`] — identical
-    /// value, byte-neutral).
+    /// power buffers, per world. `pub` cross-crate phase seam — the
+    /// external `SpatialSim` driver calls this; core cannot name
+    /// `SegmentSpatialState` / `NetworkOutputs` / the cancel-lane,
+    /// so the drone phases are driver-orchestrated around the core
+    /// seams (`SpatialSim::tick`). `current_tick` is bound from
+    /// `self.current_tick`
+    /// (constant until tick-end [`Self::advance_tick`]).
     pub fn run_closed_tick_core_pre(&mut self) {
         let _span = info_span!("closed_tick_core_pre").entered();
 
@@ -2463,15 +2414,14 @@ impl Universe {
     }
 
     /// Runs the **drone-free, `NetworkOutputs`-free** back half of the
-    /// closed deterministic core tick (factory-spatial Step 5c-i-b):
+    /// closed deterministic core tick:
     /// the `&self` parallel segment wave + research-counter merge. `pub`
-    /// STAY-core seam (see [`Self::run_closed_tick_core_pre`]). Body
-    /// byte-verbatim from the former `run_closed_tick` parallel-dispatch
-    /// and merge-research blocks; `current_tick` / `world_count` are
-    /// rebound from `self` (constant during the tick — identical
-    /// values, byte-neutral). The drone pre-drain (driver-extracted)
-    /// runs strictly before this; the drone post-gen and cleanup-merge
-    /// strictly after — the exact prior `run_closed_tick` interleave.
+    /// cross-crate phase seam (see [`Self::run_closed_tick_core_pre`]).
+    /// `current_tick` / `world_count` are
+    /// bound from `self` (constant during the tick). The driver runs
+    /// the drone pre-drain
+    /// strictly before this; the drone post-gen and cleanup-merge
+    /// strictly after.
     ///
     /// Execution model:
     /// - Segments are bin-partitioned by `worker_bin_for_segment`
@@ -2509,14 +2459,6 @@ impl Universe {
         // hypothetical second composition addon mutating the bitmap
         // during its `pre_core` would still produce a fresh
         // mirror here.
-        //
-        // Pre-Phase 5 this walk shared a segment-loop with the
-        // drone-effect drain inside the legacy `run_closed_tick`
-        // pre-phase; it lived in the spatial addon's drone-effect drain
-        // (the ex-`apply_due_effects` hook, folded into `pre_core` at
-        // #128) between the spatial extraction and now
-        // for byte-identity, then relocated here so the closed core
-        // owns its own per-segment state synchronization.
         {
             let _span = info_span!("broadcast_research_blocked").entered();
             for segment_arc in self.all_segment_arcs() {
@@ -2554,10 +2496,10 @@ impl Universe {
             segment_bins[Self::worker_bin_for_segment(id, worker_count)].push((world, arc));
         }
 
-        // Drone scheduling is no longer interleaved here — it ran
-        // sequentially in `run()` before this closed tick. Every worker
-        // now runs only its own segment bin (the segment pass is the
-        // sole remaining parallelism).
+        // Drone scheduling is not interleaved here — it is
+        // driver-orchestrated outside this closed wave. Every worker
+        // runs only its own segment bin (the segment pass is the
+        // sole parallelism in this method).
 
         // Build per-world index-addressed ref tables pointing directly into
         // each world's `power_networks`. Factories look networks up by
@@ -2660,7 +2602,7 @@ impl Universe {
 
     /// Prepares and runs a single segment.
     ///
-    /// Applies this tick's due substrate effects (GH #157 — core owns
+    /// Applies this tick's due substrate effects (core owns
     /// the per-segment `effect_apply_queue` drain at the wave head),
     /// caches per-network satisfaction and `power_delivered` from the
     /// shared `&PowerNetwork` refs (no orchestrator-side `Vec<u64>`
@@ -2676,7 +2618,7 @@ impl Universe {
         stack_size_config: &StackSizeConfig,
         slot_limit_registry: &SlotLimitConfigRegistry,
     ) {
-        // GH #157 wave-head apply: drain + apply the substrate effects
+        // Wave-head apply: drain + apply the substrate effects
         // due this tick (PortWithdraw / PortDeposit / PortEnergyWithdraw)
         // before any power caching or the run — see
         // `Segment::apply_due_port_effects` for the per-arm contract.
@@ -2721,7 +2663,7 @@ impl Universe {
             self.structural_log.is_empty(),
             "Universe::snapshot called mid-tick — mutation apply populated \
              the structural log but it has not been drained + consumed \
-             (factory-spatial Step 5c-i-b/5c-ii + #107: a \
+             (a \
              station-removal commit appends to `structural_log` and \
              `SpatialSim::commit_segment_batch_paired` drains it per-commit \
              via `consume_structural`, which populates the spatial-side \
@@ -2732,7 +2674,7 @@ impl Universe {
              guard checks the `structural_log` half only — the spatial-side \
              drone-cleanup buffer half is asserted by the paired \
              `SpatialSim::spatial_snapshot` (it can't see core's private \
-             `structural_log`; this can't see the moved spatial buffer). \
+             `structural_log`; this can't see the spatial buffer). \
              Snapshots are only valid between ticks; call `SpatialSim::tick` \
              before snapshotting."
         );
@@ -2768,9 +2710,7 @@ impl Universe {
     /// Builds a [`UniverseContext`] capturing the universe-tier
     /// non-spatial fields. The drone/spatial half ships alongside it as
     /// a `SpatialUniverseContext`
-    /// via `SpatialSim::spatial_universe_context` (factory-spatial Step
-    /// 5a-ii; the spatial carriers + producer moved to the
-    /// `factory-spatial` crate in 5c-ii).
+    /// via `SpatialSim::spatial_universe_context`.
     ///
     /// `research_accumulator` is intentionally not carried — see the
     /// type-level rustdoc on [`UniverseContext`] for the eventually-
@@ -2782,8 +2722,8 @@ impl Universe {
             self.structural_log.is_empty(),
             "Universe::universe_context_snapshot called mid-tick — mutation \
              apply populated the structural log but `SpatialSim::tick` has \
-             not yet drained + consumed it (factory-spatial Step \
-             5c-i-b/5c-ii — see `Universe::snapshot`'s guard for the full \
+             not yet drained + consumed it \
+             (see `Universe::snapshot`'s guard for the full \
              rationale; this core guard checks the `structural_log` half \
              only, the spatial drone-cleanup buffer half is asserted by the \
              paired `SpatialSim::spatial_universe_context`). Snapshots are \
@@ -2808,13 +2748,13 @@ impl Universe {
         }
     }
 
-    /// REPLACE-semantics apply for a [`UniverseContext`] (Phase 2A, codex
-    /// F10). Overwrites every universe-tier field — including the coords
+    /// REPLACE-semantics apply for a [`UniverseContext`].
+    /// Overwrites every universe-tier field — including the coords
     /// of every world named in `ctx.worlds`, which differs from
     /// [`Self::ensure_world`] (which preserves existing coords). Worlds
     /// present locally but absent from `ctx.worlds` are *not* removed:
-    /// world removal is a Phase 3 deliverable (see
-    /// `.tmp/server-impl/phase-2-impl-notes.md` §"Out of scope").
+    /// world removal rides the explicit `UniverseOp::RemoveWorld` path
+    /// ([`Self::remove_world_cache`]), never this apply.
     ///
     /// Re-applying the same context is idempotent: the resulting state
     /// matches what was applied, byte-for-byte.
@@ -2823,16 +2763,17 @@ impl Universe {
     /// type-level rustdoc on [`UniverseContext`].
     ///
     /// Per-world simulation state (segments, power networks) is *not*
-    /// here; apply it via the per-world bundle path in Phase 2I.
+    /// here; apply it via the per-world bundle path
+    /// ([`Self::apply_world_snapshot`]).
     ///
     /// The drone/spatial half (`transport_cost_registry`,
     /// `drone_networks`, `drone_apply_delay`,
     /// `pending_demand_expired_applies`, `active_flights`) ships
     /// alongside this context as a
     /// `SpatialUniverseContext`
-    /// and is applied via `SpatialSim::apply_spatial_universe_context`
-    /// (factory-spatial Step 5a-ii). The two appliers touch disjoint
-    /// `Universe` fields, so apply order between them is immaterial.
+    /// and is applied via `SpatialSim::apply_spatial_universe_context`.
+    /// The two appliers touch disjoint
+    /// state, so apply order between them is immaterial.
     ///
     /// [`UniverseContext`]: super::snapshot::UniverseContext
     pub fn apply_universe_context(&mut self, ctx: super::snapshot::UniverseContext) {
@@ -2846,7 +2787,7 @@ impl Universe {
         // Worlds: REPLACE coords for each world in ctx; create a new
         // World with empty per-world state if it's missing locally. The
         // segments + power-tier state arrive separately via
-        // `WorldSnapshotBundle` (Phase 2I); leaving them empty here is
+        // `WorldSnapshotBundle`; leaving them empty here is
         // intentional.
         for (world_id, coords) in ctx.worlds {
             if let Some(world) = self.worlds.get_mut(world_id) {
@@ -2861,42 +2802,43 @@ impl Universe {
         // world disappeared. With REPLACE semantics on coords (not
         // world removal) this is currently a no-op — worlds are never
         // dropped here — but the cleanup keeps the contract honest if
-        // a future Phase-3 deletion lands.
+        // context-driven world removal ever lands.
         self.segment_to_world
             .retain(|_, world_id| self.worlds.contains_key(*world_id));
     }
 
     /// Public setter for [`Self::current_tick`]. Used by the client
-    /// `ResyncComplete` apply path (Phase 2J, codex C1) to
+    /// `ResyncComplete` apply path to
     /// unconditionally advance the universe cursor to `T_snap` once
     /// the per-world bundles have landed; before then, the wire path
     /// goes through [`Self::apply_universe_context`] (which sets
     /// `current_tick` to `ctx.current_tick`) and per-tick
-    /// `Universe::run` calls. Server-side simulation **must not** use
-    /// this — `Universe::run` is the only legitimate advancer of the
-    /// tick cursor.
+    /// advances. Server-side simulation **must not** use
+    /// this — [`Self::advance_tick`] (driven by
+    /// `CompositionDriver::run`) is the only legitimate advancer of
+    /// the tick cursor.
     pub fn set_current_tick(&mut self, tick: Ticks) {
         self.current_tick = tick;
     }
 
     /// Returns the reverse-index map `SegmentId → owning WorldId`.
-    /// Used by Phase 2I's per-world bundle builder to find every
+    /// Used by the per-world bundle builder to find every
     /// segment routed to a given world.
     pub fn segment_to_world(&self) -> &BTreeMap<SegmentId, WorldId> {
         &self.segment_to_world
     }
 
-    /// Phase 2I — extracts the per-world snapshot slice for
+    /// Extracts the per-world snapshot slice for
     /// `world_id`. Returns `None` if the world doesn't exist.
     /// Mirrors [`Self::universe_context_snapshot`] for the per-world
     /// payload — the segments and `active_flights` filter are the
-    /// caller's job (Phase 2I's `build_world_snapshot_bundle` in
+    /// caller's job (`build_world_snapshot_bundle` in
     /// `factory-server`).
     pub fn world_snapshot(&self, world_id: WorldId) -> Option<super::snapshot::WorldSnapshot> {
         Some(self.worlds.get(world_id)?.snapshot())
     }
 
-    /// Phase 2I REPLACE-style applier for one world's per-world
+    /// REPLACE-style applier for one world's per-world
     /// snapshot slice. Mirrors the per-world fan-out in
     /// [`Self::from_snapshot`] but addresses a single `world_id`:
     /// drops every segment currently routed to this world, swaps in
@@ -2907,11 +2849,12 @@ impl Universe {
     /// `world_id` must already exist on the universe (the matching
     /// [`Self::apply_universe_context`] call is the prerequisite — the
     /// universe-context apply mints the world bucket; this apply
-    /// fills it). Panics if the world is absent: a Phase-2J resync
+    /// fills it). Returns `ApplyWorldSnapshotError::WorldNotFound` if
+    /// the world is absent: a resync
     /// stream is expected to deliver the universe-context payload
     /// *before* any per-world bundle.
     ///
-    /// **Spatial half (factory-spatial Step 5a-ii)**: the per-world
+    /// **Spatial half**: the per-world
     /// `active_flights` projection and the per-segment
     /// `SegmentSpatialState` install ride a sibling
     /// `SpatialWorldBundle`
@@ -2927,7 +2870,7 @@ impl Universe {
     /// `pending_world_mutations`, and `handle_id_mappings`. Those are
     /// SimState concerns and the client applies them to its own
     /// bookkeeping; this method consumes only the Universe-side
-    /// slice. Phase 2J wires the SimState side.
+    /// slice.
     pub fn apply_world_snapshot(
         &mut self,
         world_id: WorldId,
@@ -2947,9 +2890,9 @@ impl Universe {
         // Drop the segment_to_world index entries for the segments
         // currently routed to this world. Iterate-then-drain to avoid
         // a simultaneous read+write on `worlds` / `segment_to_world`.
-        // (The lockstep `segment_spatial` drop moved to
-        // `apply_spatial_world_bundle` in 5a-ii — disjoint
-        // universe-owned map, so final state is order-independent.)
+        // (The scheduler-facing `segment_spatial` drop happens in
+        // `SpatialSim::apply_spatial_world_bundle` — a disjoint
+        // spatial-owned map, so final state is order-independent.)
         let existing_segments: Vec<SegmentId> = self
             .worlds
             .get(world_id)
@@ -3018,9 +2961,9 @@ impl Universe {
 
     /// Reconstructs a server-mode `Universe` from a deserialized
     /// snapshot. Used for save/load and listen-host single-shared-universe
-    /// boot; client-side full-universe rehydrate was decommissioned in
-    /// Phase 2L (resync now ships `UniverseContext` + per-world
-    /// `WorldSnapshotBundle`s via the Phase-2J stream).
+    /// boot; there is no client-side full-universe rehydrate
+    /// (resync ships `UniverseContext` + per-world
+    /// `WorldSnapshotBundle`s).
     ///
     /// Wraps segments in `Arc<Mutex<_>>`, networks in `Arc<RwLock<_>>` /
     /// `Arc<Mutex<_>>`, and calls `rebuild_derived_state()` on each segment
@@ -3086,9 +3029,9 @@ impl Universe {
             world.segment_ids_cache.insert(id);
         }
 
-        // factory-spatial Step 5a-ii/5c-ii: the drone/spatial state
-        // left `UniverseSnapshot` for the sibling `SpatialSnapshot`,
-        // and the runtime fields left `Universe` for the external
+        // The drone/spatial state lives in the sibling
+        // `SpatialSnapshot`,
+        // and the runtime fields live on the external
         // `factory_spatial::SpatialSim` driver. The paired
         // `SpatialSim::from_save_bytes` reconstructs `(Universe,
         // SpatialSim)` together: it calls this `from_snapshot` then
@@ -3137,8 +3080,8 @@ fn grow_generations_to_fit(gens: &mut Vec<u16>, idx: usize) {
 #[cfg(test)]
 mod storage_sidecar_tests {
     //! Tests for the `StorageArrays` per-slot generation sidecar and
-    //! `Universe::validate_storage_ref` (#77). Mirrors the shape of
-    //! `fluid_api::sidecar_tests` from the #76 prototype.
+    //! `Universe::validate_storage_ref`. Mirrors the shape of
+    //! `fluid_api::sidecar_tests`.
 
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -3270,7 +3213,7 @@ mod storage_sidecar_tests {
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
-        // Exercises the #77 save-format bump: `Segment.storages` is now a
+        // `Segment.storages` is a
         // `StorageArrays` with per-slot generations in its archived shape.
         // A slot that has been freed and reused must come back from the
         // round trip with generation 1, not 0.
@@ -3300,8 +3243,8 @@ mod storage_sidecar_tests {
 #[cfg(test)]
 mod connection_buffer_sidecar_tests {
     //! Tests for the `ConnectionBufferArrays` per-slot generation sidecar
-    //! and `Universe::validate_connection_buffer_ref` (#78). Mirrors the
-    //! shape of `storage_sidecar_tests` from the #77 migration.
+    //! and `Universe::validate_connection_buffer_ref`. Mirrors the
+    //! shape of `storage_sidecar_tests`.
 
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -3433,9 +3376,9 @@ mod connection_buffer_sidecar_tests {
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
-        // Exercises the #78 save-format bump: `ConnectionBufferId` is now
-        // a narrow `u16`, so `BufferRef::Buffer` payloads inside the
-        // archived segment shrink. A slot that has been freed and reused
+        // `ConnectionBufferId` is
+        // a narrow `u16` in `BufferRef::Buffer` payloads of the
+        // archived segment shape. A slot that has been freed and reused
         // must come back from the round trip with generation 1.
         let (universe, seg_id) = make_world_with_segment();
         let r0 = alloc_buffer(&universe, seg_id);
@@ -3469,8 +3412,8 @@ mod connection_buffer_sidecar_tests {
 #[cfg(test)]
 mod router_sidecar_tests {
     //! Tests for the `RouterArrays` per-slot generation sidecar and
-    //! `Universe::validate_router_ref` (#79). Mirrors the shape of
-    //! `connection_buffer_sidecar_tests` from #78.
+    //! `Universe::validate_router_ref`. Mirrors the shape of
+    //! `connection_buffer_sidecar_tests`.
 
     use super::*;
     use crate::utils::builders::SegmentBuilder;
@@ -3595,9 +3538,9 @@ mod router_sidecar_tests {
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
-        // Exercises the #79 save-format bump: `RouterId` is now a narrow
-        // `u16`, so `GraphNode::Router` and `ConnectionTarget::Router`
-        // payloads inside the archived segment shrink. A slot that has
+        // `RouterId` is a narrow
+        // `u16` in `GraphNode::Router` / `ConnectionTarget::Router`
+        // payloads of the archived segment shape. A slot that has
         // been freed and reused must come back with generation 1.
         let (universe, seg_id) = make_world_with_segment();
         let r0 = alloc_router(&universe, seg_id);
@@ -3628,8 +3571,8 @@ mod router_sidecar_tests {
 #[cfg(test)]
 mod belt_sidecar_tests {
     //! Tests for the `BeltSleepArrays` per-slot generation sidecar and
-    //! `Universe::validate_belt_ref` (#80). Mirrors the shape of
-    //! `router_sidecar_tests` from #79. Additional coverage for the
+    //! `Universe::validate_belt_ref`. Mirrors the shape of
+    //! `router_sidecar_tests`. Additional coverage for the
     //! atomicity-with-`wake_at_tick` invariant: a reused slot must not
     //! inherit the prior occupant's wake schedule.
     use super::*;
@@ -3807,9 +3750,9 @@ mod belt_sidecar_tests {
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
-        // Exercises the #80 save-format bump: `BeltId` is now a narrow
-        // `u16`, so `ExecutionStep::Belt`, `GraphEdge.belt`, and other
-        // `BeltId`-bearing payloads shrink. A slot that has been freed
+        // `BeltId` is a narrow
+        // `u16` in `ExecutionStep::Belt`, `GraphEdge.belt`, and other
+        // `BeltId`-bearing archived payloads. A slot that has been freed
         // and reused must come back with generation 1.
         let (universe, seg_id) = make_world_with_segment();
         let r0 = alloc_belt(&universe, seg_id);
@@ -3840,9 +3783,9 @@ mod belt_sidecar_tests {
 #[cfg(test)]
 mod factory_sidecar_tests {
     //! Tests for the `FactoryArrays` per-slot generation sidecar and
-    //! `Universe::validate_factory_ref` (#81). Mirrors the shape of
-    //! `belt_sidecar_tests` from #80. Adds the "live mutation does not
-    //! bump the sidecar" assertion called out in the issue body, plus
+    //! `Universe::validate_factory_ref`. Mirrors the shape of
+    //! `belt_sidecar_tests`. Adds the "live mutation does not
+    //! bump the sidecar" assertion, plus
     //! the atomicity-with-`wake_at_tick` invariant for reused slots.
     use super::*;
     use crate::logistics::SlotLimitConfigRegistry;
@@ -3936,7 +3879,7 @@ mod factory_sidecar_tests {
 
     #[test]
     fn live_mutation_does_not_bump_sidecar() {
-        // Per umbrella #72 and #76's bump policy, the sidecar is a pure
+        // Per the sidecar bump policy, the sidecar is a pure
         // ABA detector — it tracks slot identity, not entity state.
         // Structural changes to a live factory (recipe change, pause,
         // resume, power-state updates) must not bump the sidecar;
@@ -4071,9 +4014,9 @@ mod factory_sidecar_tests {
 
     #[test]
     fn rkyv_roundtrip_preserves_sidecar_for_reused_slot() {
-        // Exercises the #81 save-format bump: `FactoryId` is now a
-        // narrow `u16`, so `ExecutionStep::Node(GraphNode::Factory(_))`
-        // and every `FactoryId`-bearing payload shrink. A slot that has
+        // `FactoryId` is a
+        // narrow `u16` in `ExecutionStep::Node(GraphNode::Factory(_))`
+        // and every `FactoryId`-bearing archived payload. A slot that has
         // been freed and reused must come back with generation 1.
         let (universe, seg_id, cfg) = make_world_with_segment();
         let r0 = alloc_factory(&universe, seg_id, cfg);
@@ -4104,7 +4047,7 @@ mod factory_sidecar_tests {
 #[cfg(test)]
 mod power_consumer_sidecar_tests {
     //! Tests for the `StationPowerBuffers` per-slot generation sidecar
-    //! and `Universe::validate_power_consumer_ref` (#82). `PowerConsumerId`
+    //! and `Universe::validate_power_consumer_ref`. `PowerConsumerId`
     //! is a segment-local buffer-slot handle for stations; clients
     //! don't hold `PowerConsumerRef` directly today, so this module
     //! exercises the container via the segment API rather than a
@@ -4186,7 +4129,7 @@ mod power_consumer_sidecar_tests {
 
     #[test]
     fn live_mutation_does_not_bump_sidecar() {
-        // Per umbrella #72's bump policy, the sidecar is a pure ABA
+        // Per the sidecar bump policy, the sidecar is a pure ABA
         // detector — it tracks slot identity, not entity state.
         // Mutating a live consumer's data columns (add_energy /
         // consume_amount) must not bump the sidecar; bumps happen only
@@ -4200,7 +4143,7 @@ mod power_consumer_sidecar_tests {
             let mut seg = seg_arc.lock().unwrap();
             let buffers = seg.power_buffers_mut();
             buffers.add_energy(r.local, 500);
-            // Post-#118: `consume_amount` is infallible bookkeeping —
+            // `consume_amount` is infallible bookkeeping —
             // reserve first.
             assert!(buffers.slot_reserve_energy(r.local, 200));
             buffers.consume_amount(r.local, 200);
@@ -4456,11 +4399,11 @@ mod station_sidecar_tests {
 
     #[test]
     fn compact_tail_drops_trailing_tombstones() {
-        // Previously unreachable: `SegmentStationArrays` used
-        // `compact = unsupported`, which panicked. After the stations
-        // refactor, `compact_tail` walks every parallel column (including
-        // the per-station `Vec<StationSlots>`) and drops trailing dead
-        // slots.
+        // `compact_tail` must walk every parallel column of
+        // `SegmentStationArrays` (including the per-station
+        // `Vec<StationSlots>`) and drop trailing dead slots — a column
+        // skipped by the walk would desync the arrays and trip this
+        // test.
         let (universe, seg_id) = make_world_with_segment();
         let r0 = alloc_station(&universe, seg_id);
         let r1 = alloc_station(&universe, seg_id);
@@ -4510,13 +4453,14 @@ mod station_sidecar_tests {
 
 #[cfg(test)]
 mod world_network_sidecar_tests {
-    //! Tests for the `PowerNetworkId` and `DroneNetworkId` generation
-    //! sidecars on `Universe` (#83 Part B). Both migrated from monotonic
-    //! counters to `DenseMap::allocate` + sidecar bump via
-    //! `PowerNetAlloc` / `DroneNetAlloc`. The power network path
-    //! additionally exercises the merge-releases-absorbed-slot flow —
-    //! before #83 Part B, absorbed networks leaked in `power_networks`
-    //! as dead memory.
+    //! Tests for the `PowerNetworkId` generation sidecar on the
+    //! per-world power-network store (`DenseMap::allocate` + sidecar
+    //! bump via `PowerNetAlloc`). The `DroneNetworkId` sibling is
+    //! spatial-owned and tested in
+    //! `factory-spatial/tests/drone_network_sidecar.rs`. The power
+    //! network path additionally exercises the
+    //! merge-releases-absorbed-slot flow — skipping the release would
+    //! leak absorbed networks in `power_networks` as dead memory.
     use super::*;
     use crate::utils::builders::SegmentBuilder;
     use crate::world::ref_validation::StaleRefError;
@@ -4923,7 +4867,7 @@ mod world_network_sidecar_tests {
 mod world_power_sidecar_tests {
     //! Tests for the per-slot generation sidecars on the five universe-level
     //! power tombstoned SoA containers and their
-    //! `Universe::validate_*_ref` helpers (#83). These containers live on
+    //! `Universe::validate_*_ref` helpers. These containers live on
     //! `Universe` directly (not on a segment), so validation does not need
     //! a segment lookup. Mirrors the shape of prior sidecar test
     //! modules; the bump-on-reuse + Validated ref flow is covered for

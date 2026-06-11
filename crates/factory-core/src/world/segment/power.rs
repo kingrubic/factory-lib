@@ -39,7 +39,7 @@ impl Segment {
     /// Index corresponds to `PowerNetworkId.0`. Callers must construct
     /// `networks` so that gaps (network-id slots without a real network) are
     /// filled with `PowerNetwork::placeholder_full_satisfaction()` to preserve
-    /// the legacy `POWER_SCALE` default for orphaned consumer factories.
+    /// the `POWER_SCALE` default for orphaned consumer factories.
     pub fn cache_network_state_from_refs(
         &mut self,
         networks: &[&PowerNetwork],

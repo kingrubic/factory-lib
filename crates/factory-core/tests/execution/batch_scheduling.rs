@@ -640,8 +640,9 @@ fn test_batch_locations_are_valid() {
 
 /// Circular storage configuration (A→B→C→A) must not crash during topology recomputation.
 ///
-/// Regression test: `build_order_to_batch_mapping` previously only handled `BatchStep::Scalar`
-/// inside SCC blocks, leaving non-Scalar batch steps (Storage, BeltBatch, etc.) unmapped.
+/// Regression pin: `build_order_to_batch_mapping` must map every `BatchStep` variant
+/// inside SCC blocks — handling only `BatchStep::Scalar` leaves non-Scalar batch
+/// steps (Storage, BeltBatch, etc.) unmapped.
 #[test]
 fn circular_storage_belt_cycle() {
     use factory_core::utils::builders::{EdgeSpec, Endpoint, SegmentBuilder};

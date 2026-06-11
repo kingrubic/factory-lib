@@ -1,6 +1,6 @@
 //! SoA-style tombstoned container for segment-local `Storage` entities.
 //!
-//! `StorageArrays` is the post-#77 home for `Segment.storages`. It wraps a
+//! `StorageArrays` is the home of `Segment.storages`. It wraps a
 //! `Vec<Storage>` with the standard tombstone/generation lifecycle fields
 //! emitted by `impl_tombstoned_arrays!` so that freed slots can be reused
 //! without shuffling indices (no swap-remove) and wire-level stale-ref
@@ -21,7 +21,7 @@
 //! `Storage` carries an owned `Vec<Option<Stack>>` slot buffer plus a
 //! handful of small counters. Splitting those fields across parallel Vecs
 //! would not improve cache density — the hot path is the nested slot buffer
-//! itself, not the header. Issue #77 explicitly allows a single-Vec SoA
+//! itself, not the header. A single-Vec SoA is fine
 //! when splitting is not worth it; the lifecycle machinery is identical.
 
 use crate::logistics::storage::Storage;
@@ -247,7 +247,7 @@ mod tests {
         let b = arr.add(mk());
         // Narrow id equality: the reused slot has the same bit pattern as
         // the old one, and `is_valid` cannot tell them apart — that's what
-        // `ValidatedStorageRef` + the generation sidecar are for.
+        // `Universe::validate_storage_ref` + the generation sidecar are for.
         assert!(arr.is_valid(b));
         assert_eq!(a, b);
     }
@@ -309,7 +309,7 @@ mod tests {
 
     #[test]
     fn remove_drops_slot_heap() {
-        // Regression for gh#92: tombstoned slots must release their
+        // Regression pin: tombstoned slots must release their
         // `Vec<Option<Stack>>` backing buffer so dead slots don't bloat
         // `UniverseSnapshot` or retain heap across the container's lifetime.
         let mut arr = StorageArrays::new();

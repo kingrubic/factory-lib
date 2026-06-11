@@ -15,9 +15,10 @@ use factory_types::{StorageId, StorageRef};
 /// that the processor doesn't lose items — every item produced by the source is
 /// either in transit, buffered, being processed, or in storage.
 ///
-/// Previously, `consume_start_batch` ran unconditionally after `emit_outputs_batch`,
-/// meaning a factory could consume inputs even when it couldn't emit. The consumed
-/// inputs would then be silently dropped on the next `emit_outputs` call.
+/// If `consume_start_batch` ran unconditionally after `emit_outputs_batch`,
+/// a factory could consume inputs even when it couldn't emit, and the consumed
+/// inputs would be silently dropped on the next `emit_outputs` call — this
+/// test pins against that.
 #[test]
 fn factory_does_not_consume_when_output_blocked() {
     let (mut universe, world, power_node, _network) = setup_powered_world(10_000);
@@ -84,8 +85,8 @@ fn factory_does_not_consume_when_output_blocked() {
 /// Verifies that a factory emits its completed outputs even when it cannot
 /// start a new cycle due to missing inputs.
 ///
-/// This tests the key behavioral improvement of the streaming pipeline:
-/// previously, such factories were classified as IOBlocked and held their
+/// This pins the key streaming-pipeline behavior: without it, such
+/// factories would be classified as IOBlocked and hold their
 /// finished products hostage.
 #[test]
 fn factory_emits_outputs_even_without_inputs_for_next_cycle() {

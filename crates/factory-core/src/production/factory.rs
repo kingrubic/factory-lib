@@ -822,10 +822,10 @@ pub enum FactoryStatus {
 ///
 /// ## Slot lifecycle invariants
 ///
-/// `FactoryId` is a narrow `u16` slot index (post-#81); the per-slot
+/// `FactoryId` is a narrow `u16` slot index; the per-slot
 /// `generations: Vec<FactoryGeneration>` sidecar lives inside this struct and is consulted
-/// only at wire ingress via `Universe::validate_factory_ref` +
-/// `ValidatedFactoryRef`. Internal `is_valid` checks are pure liveness
+/// only at wire ingress via `Universe::validate_factory_ref`.
+/// Internal `is_valid` checks are pure liveness
 /// (`is_alive.get(idx)`).
 ///
 /// The `add`, `remove`, and `tombstone` methods are the only sanctioned

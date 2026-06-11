@@ -4,14 +4,14 @@
 //! generator CRUD, network merge/split reconciliation, and satisfaction
 //! queries.
 //!
-//! ## Universe-level tombstoned SoA slot lifecycle invariants (#83)
+//! ## Universe-level tombstoned SoA slot lifecycle invariants
 //!
 //! `EnergyBufferId`, `PassiveConsumerId`, `PassiveGeneratorId`,
 //! `CyclicGeneratorId`, and `ActivePowerBufferId` are narrow `u32` slot
-//! indices (post-#83). Each of the five SoA containers carries a per-slot
+//! indices. Each of the five SoA containers carries a per-slot
 //! `generations` sidecar (a distinct `*Generation` newtype per container)
 //! that is consulted only at wire ingress
-//! via `Universe::validate_*_ref` + the corresponding `Validated*Ref` newtype.
+//! via the corresponding `Universe::validate_*_ref` method.
 //! Internal `is_valid` checks are pure liveness (`is_alive` bitmap).
 //!
 //! The `add` and `remove` methods are the only sanctioned slot-lifecycle
@@ -1704,8 +1704,8 @@ impl World {
         }
 
         // Release the absorbed network slot so it reenters the DenseMap
-        // free list. Before #83 Part B this was left behind as dead
-        // memory in `power_networks` — a per-merge leak. Now the next
+        // free list — skipping this would leak the slot as dead memory
+        // in `power_networks` on every merge. The next
         // `PowerNetAlloc::allocate` reuses this slot and bumps the
         // generation sidecar on the reused index.
         self.power_networks.remove(old_network);
@@ -2541,8 +2541,9 @@ impl World {
     /// Uses the same fractional accumulator pattern as `StationPowerBuffers`.
     /// Reports charging demand online/offline on the power network.
     ///
-    /// Called once per tick during Phase 1c, after satisfaction is computed
-    /// but before segment execution.
+    /// Called once per tick during PHASE 1a of the core tick (see
+    /// `Universe::run_closed_tick_core_pre`), after satisfaction is
+    /// computed but before segment execution.
     pub(super) fn fill_active_power_buffers(&mut self) {
         use crate::power::POWER_SCALE;
         const DIVISOR: u64 = POWER_SCALE;

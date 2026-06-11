@@ -1,7 +1,7 @@
 //! Shared test utilities for integration tests.
 //!
 //! This module provides common helpers used across integration test files.
-//! Factory and belt helpers have been moved to `factory_core::utils`.
+//! Factory and belt helpers live in `factory_core::utils`.
 
 #![allow(dead_code)]
 #![allow(unused_imports)]
@@ -47,17 +47,16 @@ use factory_types::{
 ///
 /// **The per-tick drain-counter resets** (`reset_per_tick_drain_counters`
 /// and `reset_per_tick_segment_drain_counters`) are likewise a driver
-/// duty mirrored from `CompositionDriver::run`. GH #157 made them
+/// duty mirrored from `CompositionDriver::run`, and they are
 /// load-bearing for ANY repeated-tick driver: core's wave-head apply
 /// (`Segment::apply_due_port_effects`) drains `effect_apply_queue`
-/// every tick, so the #121 channel-ownership counter increments every
+/// every tick, so the channel-ownership counter increments every
 /// tick and must be reset at tick start (debug-only; no-op in release).
 ///
-/// (The per-segment `set_research_blocked` mirror refresh that this
-/// helper used to perform inline is now handled inside
-/// `Universe::run_closed_tick_core_wave` itself — the closed core
-/// owns its own per-segment state synchronization — so the helper no
-/// longer needs to walk segments.)
+/// (No per-segment `set_research_blocked` mirror refresh is needed
+/// here — `Universe::run_closed_tick_core_wave` handles it itself; the
+/// closed core owns its own per-segment state synchronization, so the
+/// helper does not walk segments.)
 ///
 /// This is byte-equivalent to the `SpatialSim::tick` path for
 /// drone-free / station-free worlds. Tests that add stations or

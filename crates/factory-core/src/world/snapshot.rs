@@ -13,8 +13,8 @@
 //!    Useful when the caller only needs round-tripping within the process
 //!    (e.g. `state_hash`, client sync, test fixtures).
 //! 2. **Versioned save blob** via `SpatialSim::to_save_bytes` /
-//!    `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the
-//!    combined core⊕spatial save blob moved to the `factory-spatial`
+//!    `SpatialSim::from_save_bytes` (the combined core⊕spatial save
+//!    blob lives on the `factory-spatial`
 //!    driver) — wraps the snapshot in a header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
@@ -97,7 +97,7 @@ pub struct WorldSnapshot {
 
     /// Per-slot generation sidecar for `PowerNetworkId`. Grows in
     /// lockstep with `power_networks` and is consulted only at wire
-    /// ingress via `Universe::validate_power_network_ref` (#83 Part B).
+    /// ingress via `Universe::validate_power_network_ref`.
     pub power_network_generations: Vec<u16>,
 
     /// Power node graph (topology + entity attachments).
@@ -167,22 +167,17 @@ pub struct UniverseSnapshot {
 
     /// ID generation counter.
     pub next_segment: usize,
-    // factory-spatial Step 5a-ii: the drone/spatial serialized surface
-    // (`drone_networks`, `drone_network_generations`,
-    // `transport_cost_registry`, `drone_apply_delay`,
-    // `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
-    // sibling) regrouped out of this monolithic carrier into the
-    // sibling [`SpatialSnapshot`](super::spatial_snapshot::SpatialSnapshot),
-    // paired in the save blob + combined `state_hash` via
-    // `SaveBlob`. Pure regrouping —
-    // same field types/values/order, only grouped into a second rkyv
-    // struct (PROTOCOL 25→26 + SAVE 4→5); simulation behavior
-    // byte-identical (wake_traj unchanged).
+    // The drone/spatial serialized surface (`drone_networks`,
+    // `drone_network_generations`, `transport_cost_registry`,
+    // `drone_apply_delay`, `pending_demand_expired_applies`,
+    // `segment_spatial`) lives in the sibling
+    // `factory_spatial::SpatialSnapshot`, paired with this snapshot in
+    // the save blob + combined `state_hash` via `SaveBlob`.
 }
 
-/// Universe-tier boot/replace payload (Phase 2).
+/// Universe-tier boot/replace payload.
 ///
-/// Shipped at welcome (Phase 2B) and on full resync (Phase 2J); covers
+/// Shipped at welcome and on full resync; covers
 /// every piece of state that is universe-scoped rather than per-world.
 /// Idempotent under [`Universe::apply_universe_context`] — re-applying
 /// the same context produces no observable change.
@@ -194,25 +189,22 @@ pub struct UniverseSnapshot {
 /// channel.
 ///
 /// Per-world simulation state (segments, power networks) rides
-/// [`WorldSnapshotBundle`](super::orchestrator::Universe) in Phase 2I;
+/// [`WorldSnapshotBundle`](super::orchestrator::Universe);
 /// this payload only contains world *metadata*
 /// (`worlds: Vec<(WorldId, WorldCoords)>`) so a resync client can mint
 /// placeholder worlds before per-world bundles arrive.
 ///
-/// # Phase 2A scope
+/// # Scope
 ///
-/// Type + extractor + REPLACE applier only. The `assigned_worlds` and
-/// `active_flights_projection` fields are caller-supplied: per-recipient
-/// filtering happens at the server boundary in Phase 2B's
-/// `build_universe_context_snapshot`. The bare
-/// [`Universe::universe_context_snapshot`] extractor leaves
-/// `assigned_worlds` empty and includes every entry from
-/// `Universe::active_flights` in `active_flights_projection`. The
-/// universe-mutation lifecycle fields described in
-/// `.tmp/server-impl/phase-2-impl-notes.md`
-/// (`pending_universe_mutations`, `universe_handle_id_mappings`) land
-/// in Phase 2C alongside the [`UniverseMutationScheduled`] type — they
-/// are *not* present in this version of the struct.
+/// Type + extractor ([`Universe::universe_context_snapshot`]) + REPLACE
+/// applier only. Per-recipient state (the recipient's world-subscription
+/// set, the flight projection) rides the spatial-side
+/// `SpatialUniverseContext` sibling, stamped per client at the server
+/// boundary (`factory-server`'s
+/// `build_spatial_universe_context_snapshot`). The universe-mutation
+/// lifecycle (`UniverseMutationScheduled`, the server's
+/// `pending_universe_mutations` queue) is protocol/server state and is
+/// *not* carried here.
 ///
 /// # Crate location
 ///
@@ -223,7 +215,6 @@ pub struct UniverseSnapshot {
 /// `factory-protocol` re-exports it so wire-format consumers can keep
 /// using `factory_protocol::UniverseContext`.
 ///
-/// [`UniverseMutationScheduled`]: Self
 /// [`Universe::apply_universe_context`]: super::orchestrator::Universe::apply_universe_context
 /// [`Universe::universe_context_snapshot`]: super::orchestrator::Universe::universe_context_snapshot
 #[derive(Clone, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -239,33 +230,27 @@ pub struct UniverseContext {
     /// Per-research-type caps. Empty entries mean "no cap configured".
     pub research_caps: DenseMap<ResearchTypeId, u64>,
     /// Blocked-research bitmap mirrored from `Universe`. Maintained
-    /// authoritatively on the server (Phase 2E moves the compute out
-    /// of `run_phase2` and routes it through the universe-mutation
-    /// lifecycle); clients trust the wire value.
+    /// authoritatively on the server via the universe-mutation
+    /// lifecycle; clients trust the wire value.
     pub research_blocked_bitmap: PackedBitmap,
 
     /// World metadata — `(WorldId, WorldCoords)` pairs in insertion
     /// order. Per-world simulation state is *not* here; it rides the
-    /// per-world `WorldSnapshotBundle` payload (Phase 2I).
+    /// per-world `WorldSnapshotBundle` payload.
     pub worlds: Vec<(WorldId, WorldCoords)>,
 
     /// Universe-wide segment-ID allocator cursor. Restored so that
     /// post-resync segment creation continues without ID collision
     /// against entries the client may not have observed yet.
     pub next_segment: usize,
-    // factory-spatial Step 5a-ii: the drone/spatial resync surface
-    // (`last_drone_apply_tick`, `transport_cost_registry`,
-    // `drone_networks`, `drone_network_generations`,
-    // `drone_apply_delay`, `pending_demand_expired_applies`,
-    // `active_flights_projection`, and `assigned_worlds` — the
-    // per-recipient filter key for the projection) regrouped out of
-    // this monolithic carrier into the sibling
-    // [`SpatialUniverseContext`](super::spatial_snapshot::SpatialUniverseContext),
-    // shipped alongside this `UniverseContext` at welcome/full-resync.
-    // Pure regrouping — same field types/values/order, only grouped
-    // into a second rkyv struct + a second wire envelope (PROTOCOL
-    // 25→26); simulation behavior byte-identical (wake_traj
-    // unchanged).
+    // The drone/spatial resync surface (`last_drone_apply_tick`,
+    // `transport_cost_registry`, `drone_networks`,
+    // `drone_network_generations`, `drone_apply_delay`,
+    // `pending_demand_expired_applies`, `active_flights_projection`,
+    // and `assigned_worlds` — the per-recipient filter key for the
+    // projection) lives in the sibling
+    // `factory_spatial::SpatialUniverseContext`, shipped alongside
+    // this `UniverseContext` at welcome/full-resync.
 }
 
 impl fmt::Debug for UniverseContext {
@@ -577,9 +562,8 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 pub const SAVE_VERSION: u32 = 20;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
-/// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the
-/// combined core⊕spatial save blob lives on the `factory-spatial`
-/// driver; this error type stays core).
+/// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
+/// lives on the `factory-spatial` driver; this error type stays core).
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an

@@ -341,10 +341,10 @@ pub struct RouterClassificationResult {
 /// Bespoke tombstoned SoA: per-tick iteration over narrow `u16` `RouterId`
 /// keys with a `PackedBitmap` liveness bitmap and parallel `Vec` columns.
 ///
-/// `RouterId` is a narrow `u16` slot index (post-#79); the per-slot
+/// `RouterId` is a narrow `u16` slot index; the per-slot
 /// `generations: Vec<RouterGeneration>` sidecar lives inside this struct and is
 /// consulted only at wire ingress via
-/// `Universe::validate_router_ref` + `ValidatedRouterRef`. Internal
+/// `Universe::validate_router_ref`. Internal
 /// `is_valid` checks are pure liveness.
 ///
 /// The `remove`, `tombstone`, and `allocate` methods are the only

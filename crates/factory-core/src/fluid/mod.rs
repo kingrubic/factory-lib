@@ -179,7 +179,7 @@ mod tests {
 
     #[test]
     fn slow_rate_returns_nonzero() {
-        // 1 mB / 2000 ticks: previously truncated to 0
+        // 1 mB / 2000 ticks: integer division would truncate to 0; ceil keeps it nonzero.
         assert_eq!(fluid_rate_per_tick(1, 2000), 1);
     }
 

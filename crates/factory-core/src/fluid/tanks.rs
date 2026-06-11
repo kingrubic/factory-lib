@@ -6,10 +6,10 @@
 //!
 //! ## Slot lifecycle invariants
 //!
-//! `FluidTankId` is a narrow `u16` slot index (post-#82); the per-slot
+//! `FluidTankId` is a narrow `u16` slot index; the per-slot
 //! `generations: Vec<FluidTankGeneration>` sidecar lives inside this struct and is consulted
-//! only at wire ingress via `Universe::validate_fluid_tank_ref` +
-//! `ValidatedFluidTankRef`. Internal `is_valid` checks are pure liveness.
+//! only at wire ingress via `Universe::validate_fluid_tank_ref`.
+//! Internal `is_valid` checks are pure liveness.
 //!
 //! The hand-rolled `add` and the macro-emitted `remove`/`tombstone` are the
 //! only sanctioned slot-lifecycle mutators. All other methods treat slot state
@@ -225,7 +225,7 @@ mod tests {
         assert_eq!(tanks.capacity(tank), None);
         assert_eq!(tanks.node(tank), None);
 
-        // Post-#82: narrow ids mean the freed id and the reused id
+        // Narrow ids mean the freed id and the reused id
         // compare equal, and internal `is_valid` is pure liveness. So
         // the stale id transparently reads the reused slot's data.
         // Wire-level ABA detection lives in

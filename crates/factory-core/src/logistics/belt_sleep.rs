@@ -26,9 +26,9 @@ use std::collections::BTreeSet;
 ///
 /// ## Slot lifecycle invariants
 ///
-/// `BeltId` is a narrow `u16` slot index (post-#80); the per-slot
+/// `BeltId` is a narrow `u16` slot index; the per-slot
 /// `generations: Vec<BeltGeneration>` sidecar lives inside this struct and is consulted
-/// only at wire ingress via `Universe::validate_belt_ref` + `ValidatedBeltRef`.
+/// only at wire ingress via `Universe::validate_belt_ref`.
 /// Internal `is_valid` checks are pure liveness.
 ///
 /// The `add` and `remove` methods are the only sanctioned slot-lifecycle

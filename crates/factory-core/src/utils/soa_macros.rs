@@ -9,10 +9,10 @@
 /// The target type must have these fields:
 /// - `is_alive: PackedBitmap`
 /// - `generations: Vec<G>` where `G` is the optional `generation = G` argument
-///   (default `u16`). #135 makes the element type parametric so a column whose
+///   (default `u16`). The element type is parametric so a column whose
 ///   stamp escapes onto a carrier/wire can be a `#[repr(transparent)]` newtype
-///   over `u16` (e.g. `StationGeneration`) — born typed at 0 runtime cost. The
-///   #76 drift-threshold precondition still locks the on-wire generation
+///   over `u16` (e.g. `StationGeneration`) — typed at 0 runtime cost. The
+///   drift-threshold precondition still locks the on-wire generation
 ///   *width* at `u16` for every container.
 /// - `dead_count: usize`
 /// - `free_list: BTreeSet<$Width>` (min-first, so `compact_tail` can
@@ -39,14 +39,14 @@
 ///     RouterArrays, RouterId, narrow, u16,
 ///     columns = [flat(port_lists), wake_at_tick]
 /// );
-/// // Opt a column into a typed generation newtype (#135):
+/// // Opt a column into a typed generation newtype:
 /// impl_tombstoned_arrays!(
 ///     SegmentStationArrays, StationId, narrow, u16,
 ///     generation = StationGeneration, columns = [slot_states, configs]
 /// );
 /// ```
 macro_rules! impl_tombstoned_arrays {
-    // Explicit generation newtype (#135). This arm MUST precede the default
+    // Explicit generation newtype. This arm MUST precede the default
     // arm: the default arm's greedy `$($col:tt)*` would otherwise swallow
     // `generation = …, columns = […]` as column tokens and mis-parse.
     ($Type:ty, $IdType:ty, narrow, $Width:ty, generation = $Gen:ty, columns = [$($col:tt)*]) => {

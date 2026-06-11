@@ -21,10 +21,10 @@ const CYCLE_TICKS: u16 = 5;
 /// Test helper: queue + commit a single `factory_buffer_push`. Returns
 /// `Some(leftover)` from `OpResult::FactoryBufferPush`, or `None` if
 /// the op was silently skipped (invalid factory id / out-of-range port
-/// / stack-typed buffer). Mirrors the dropped immediate
-/// `Universe::factory_buffer_push`'s `Result<u16, SegmentEntityError>`
-/// return — tests that previously asserted `.is_err()` now assert
-/// `.is_none()`.
+/// / stack-typed buffer). There is no immediate
+/// `Universe::factory_buffer_push` with a `Result<u16, SegmentEntityError>`
+/// return — the queued op reports failure by skipping, so error-path
+/// tests assert `.is_none()` rather than `.is_err()`.
 fn factory_buffer_push_via_queue(
     universe: &mut Universe,
     factory: FactoryRef,

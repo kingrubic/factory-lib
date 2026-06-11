@@ -1903,7 +1903,7 @@ fn test_factory_create_remove_create_reuses_slots() {
         result.factory(pending).unwrap()
     };
 
-    // Same slot index; the sidecar has been bumped on reuse (post-#81).
+    // Same slot index; the sidecar has been bumped on reuse.
     assert_eq!(
         factory_id_2.idx(),
         factory_id_1.idx(),
@@ -1926,7 +1926,7 @@ fn test_factory_create_remove_create_reuses_slots() {
         "array should not grow when reusing slots"
     );
 
-    // Post-#81: factory_id_1 and factory_id_2 are equal as narrow ids.
+    // factory_id_1 and factory_id_2 are equal as narrow ids.
     // Internal `is_valid` is pure liveness, so the reused slot is valid.
     // Wire-level ABA protection against reuse lives in
     // `Universe::validate_factory_ref`, which consults the sidecar.
@@ -2000,9 +2000,9 @@ fn test_router_create_remove_create_reuses_slots() {
         "array should not grow when reusing slots"
     );
 
-    // Post-#79: `RouterId` is a narrow `u16` slot index and `is_valid`
+    // `RouterId` is a narrow `u16` slot index and `is_valid`
     // is pure liveness — the reused slot returns true for both handles.
-    // ABA protection moves to `Universe::validate_router_ref` via the
+    // ABA protection lives in `Universe::validate_router_ref` via the
     // sidecar generation, exercised by `router_sidecar_tests`.
     assert!(segment.router_arrays().is_valid(router_id_2));
 }
@@ -2663,13 +2663,13 @@ fn test_connect_fluid_port_rejects_out_of_range_usize_index() {
 }
 
 // =============================================================================
-// Post-Phase-3b sweep — fluid-node wire-ingress validation
+// Fluid-node wire-ingress validation
 // =============================================================================
 
 /// Wire-ingress validation for fluid-node refs: a removed node's id
 /// claimed on a subsequent wire op must surface `WireStaleRefDetail::NotFound`
 /// with `WireRefKind::FluidNode`. `FluidNodeGraph` reuses freed slots with a
-/// generation sidecar (#149); this test covers the freed-**without**-reuse
+/// generation sidecar; this test covers the freed-**without**-reuse
 /// case (`NotFound`). The reused-slot case (`Mismatch`) is covered by
 /// `fluid_node_sidecar_tests` in `world::fluid_api`. One test per op family
 /// that carries a `FluidNodeIdRef::External` arg (RemoveFluidNode covers the
@@ -2764,14 +2764,13 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 }
 
 // =============================================================================
-// Post-Phase-3b sweep — batch ordering + best-effort DepFailed cascade
+// Batch ordering + best-effort DepFailed cascade
 // =============================================================================
 
 /// Same-batch "port move": queue `disconnect_fluid_input(f, 0);
-/// connect_fluid_input(f, 0, new_node);` in one atomic commit. The new
-/// ordering (disconnects before connects) lets this succeed; previously
-/// the batch would abort with `AlreadyAttached` because the connect ran
-/// first.
+/// connect_fluid_input(f, 0, new_node);` in one atomic commit. The batch
+/// ordering (disconnects before connects) lets this succeed; if connects
+/// ran first, the batch would abort with `AlreadyAttached`.
 #[test]
 fn test_same_batch_fluid_port_move_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;

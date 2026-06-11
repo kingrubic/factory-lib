@@ -1,4 +1,4 @@
-//! GH #157 (follow-up reshape) — `Universe::for_each_segment_parallel`.
+//! `Universe::for_each_segment_parallel` contract pins.
 //!
 //! The parallel-visit seam scopes work **per segment** and owns the
 //! segment→worker partition (the same one as the wave), so consumers

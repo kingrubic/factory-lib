@@ -24,15 +24,15 @@
 //!
 //! Mutation methods distinguish two failure modes:
 //! - **`CrossWorld { segment | handle_world, facade_world }`** — segment /
-//!   node lives in a *different* world. The new variant on each error enum
-//!   (`PowerNodeError::EntityCrossWorld`, `EnergyBufferError::CrossWorld`,
+//!   node lives in a *different* world. The dedicated variant on each error
+//!   enum (`PowerNodeError::EntityCrossWorld`, `EnergyBufferError::CrossWorld`,
 //!   `FluidNodeError::CrossWorld`, `FluidNetworkError::CrossWorld`,
 //!   `PassiveFluidSourceError::CrossWorld`, `SegmentEntityError::CrossWorld`)
 //!   makes the cause distinguishable from a genuine "doesn't exist" miss.
-//! - **`*NotFound` (legacy)** — segment / handle is unknown to *any* world
+//! - **`*NotFound`** — segment / handle is unknown to *any* world
 //!   (dangling ref, pre-`add_segment` bootstrap path, test fixture).
-//!   Preserved as the existing variants so callers that intentionally
-//!   pre-allocate handles before adding segments keep working.
+//!   Callers that intentionally pre-allocate handles before adding
+//!   segments rely on these variants.
 //!
 //! `attach_to_power_node` / `detach_from_power` follow the same split via
 //! `PowerNodeError::EntityCrossWorld` for the entity-side; the node-side
@@ -279,13 +279,11 @@ impl<'a> WorldRef<'a> {
         self.universe.storage_slot_limit_config_id(storage)
     }
 
-    // Phase 7a-i (closed-core boundary): `WorldRef::station_info` /
-    // `WorldRef::station_coords` deleted with `Universe::station_info` /
-    // `Universe::station_coords` — `coordinates` / `network_id`
-    // relocated to `factory_spatial::SegmentStationSpatialIndex`.
-    // `factory-client` exposes `ClientWorldRef::{station_info,
-    // station_coords}` siblings that join the spatial-side fields from
-    // the client's local `SpatialSim`.
+    // There is no `WorldRef::station_info` / `WorldRef::station_coords`:
+    // `coordinates` / `network_id` are spatial-side state on
+    // `factory_spatial::SegmentStationSpatialIndex`, and the joined
+    // accessors live on `factory_spatial::SpatialSim::{station_info,
+    // station_coords}`.
 
     pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
         if !self.contains_segment(station.segment) {
@@ -294,11 +292,9 @@ impl<'a> WorldRef<'a> {
         self.universe.station_energy_level(station)
     }
 
-    // Phase 7a-iii (closed-core boundary): `WorldRef::station_drone_counts`
-    // deleted with `Universe::station_drone_counts`. The joined accessor
-    // lives on `factory_spatial::SpatialSim::station_drone_counts`;
-    // `factory-client` exposes `ClientWorldRef::station_drone_counts` that
-    // joins from the client's local `SpatialSim` mirror.
+    // There is no `WorldRef::station_drone_counts`: drone counts are
+    // spatial-side state, and the joined accessor lives on
+    // `factory_spatial::SpatialSim::station_drone_counts`.
 
     // -------------------------------------------------------------------------
     // Power reads. Networks/nodes live per-world; `PowerNetworkRef` /
@@ -625,7 +621,7 @@ impl<'a> WorldMut<'a> {
 
     // Helpers that pick the right "this segment isn't usable from this
     // facade" error variant: `CrossWorld` if the segment lives in a
-    // *different* world, otherwise the legacy `*NotFound` variant for
+    // *different* world, otherwise the `*NotFound` variant for
     // dangling / unknown segments. Callers should invoke these only after
     // `!self.contains_segment(seg)` has returned true.
 
@@ -701,7 +697,7 @@ impl<'a> WorldMut<'a> {
     /// Closed-core primitive: on a spatial sim, prefer the paired removal API
     /// (`SpatialSim::remove_segment` / `factory-client`'s
     /// `ClientWorldMut::remove_segment`) so the drone network is cleaned before
-    /// the core removal — see [`Universe::remove_segment`] (GH #133).
+    /// the core removal — see [`Universe::remove_segment`].
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         if !self.contains_segment(segment) {
             return false;
@@ -1223,8 +1219,8 @@ impl<'a> WorldMut<'a> {
     // Storage mutations.
     // -------------------------------------------------------------------------
 
-    // The 5 storage write op shims (set_slot, take_slot, move_stack,
-    // split_stack, push_stacks) were removed in PR4 — callers route
+    // There are no storage write op shims (set_slot, take_slot,
+    // move_stack, split_stack, push_stacks) here — callers route
     // through `WorldMut::commit_segment_batch` with a
     // `SegmentMutationBatch::storage_*(...)` builder.
 }

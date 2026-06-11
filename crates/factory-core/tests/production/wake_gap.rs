@@ -32,7 +32,7 @@ fn storage_items(universe: &Universe, segment_id: SegmentId, storage_idx: u16) -
 
 /// Source factory → long belt → storage.
 ///
-/// The belt is long enough that its back never fills up, so the legacy
+/// The belt is long enough that its back never fills up, so the
 /// `space_newly_at_back` transition never fires. The factory must still
 /// resume production after output buffers drain via the per-buffer wake
 /// threshold mechanism.

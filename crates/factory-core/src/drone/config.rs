@@ -2,12 +2,12 @@
 //!
 //! Station configuration (`StationConfig`, `StationSlotConfig`) defines
 //! per-station structure. The drone-count slice (`DroneModeConfig`)
-//! relocated to `factory-spatial-types` by Phase 7a-iii of the
-//! closed-core boundary (consumer-domain — only the spatial scheduler
+//! lives in `factory-spatial-types` (closed-core
+//! boundary: consumer-domain — only the spatial scheduler
 //! reads `drone_count` for the conservation invariant). Per-network
 //! transport cost configuration (`TransportCostConfig`,
 //! `TransportCostConfigRegistry`) lives in the `factory-spatial`
-//! crate's `transport_cost` module (factory-spatial Step 5c-ii).
+//! crate's `transport_cost` module.
 
 use factory_types::{CompactEnergy, CompactPower, ItemType, SlotLimitConfigId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -203,16 +203,17 @@ impl StationSlotConfig {
 // Station Configuration
 // =============================================================================
 
-// `DroneModeConfig` relocated to `factory-spatial-types` by Phase 7a-iii
-// of the closed-core boundary (it is the conservation-invariant RHS;
+// `DroneModeConfig` lives in `factory-spatial-types` (closed-core
+// boundary: it is the conservation-invariant RHS;
 // consumer-domain). Callers `use factory_spatial_types::DroneModeConfig`.
 
 /// Immutable configuration for a logistics station — substrate-only.
 ///
-/// Phase 7a-iii (closed-core boundary): the drone-count slice
-/// (`local_drones` / `global_drones`, both `DroneModeConfig`) moved to
-/// `factory-spatial`'s `SegmentStationSpatialIndex`. `StationConfig`
-/// retains only the substrate fields that core's per-tick simulation
+/// The drone-count slice
+/// (`local_drones` / `global_drones`, both `DroneModeConfig`) lives on
+/// `factory-spatial`'s `SegmentStationSpatialIndex` (closed-core
+/// boundary). `StationConfig`
+/// carries only the substrate fields that core's per-tick simulation
 /// reads (slots — port logic; energy buffer / charge rate — power
 /// tick; slot-limit config id — port logic).
 ///
@@ -243,12 +244,12 @@ impl StationConfig {
         }
     }
 
-    // Phase 7a-iii (closed-core boundary): `with_drones` /
+    // There are intentionally no `with_drones` /
     // `with_local_drones` / `with_global_drones` / `total_drones`
-    // deleted with the drone-count slice. Set them via
+    // builders here (closed-core boundary). Set drone counts via
     // `StationSpec::with_drones` / `with_local_drones` /
     // `with_global_drones` instead — the wire-spec carries the
-    // (now-spatial-side) drone-count fields directly.
+    // spatial-side drone-count fields directly.
 
     /// Sets the energy buffer capacity.
     pub fn with_energy_buffer_capacity(mut self, capacity: CompactEnergy) -> Self {

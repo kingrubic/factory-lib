@@ -950,13 +950,13 @@ fn compiled_vs_interpreted_balanced_chain_equivalence() {
 }
 
 // =============================================================================
-// Post-shore-up correctness tests:
-//   * source-input drain (A1)
-//   * brownout decompile (A2 / #59)
-//   * mutation-driven decompile (A3 / #74)
-//   * exit-output blocked pre-check (B1)
-//   * mixed external+internal I/O rejection (B1a)
-//   * multi-storage attribution (B1b)
+// Compiled-mode correctness tests:
+//   * source-input drain
+//   * brownout decompile
+//   * mutation-driven decompile
+//   * exit-output blocked pre-check
+//   * mixed external+internal I/O rejection
+//   * multi-storage attribution
 //   * net-inventory conservation across compile/decompile
 // =============================================================================
 
@@ -965,10 +965,7 @@ const FOO: ItemType = 11;
 const BAR: ItemType = 12;
 
 /// Bundle of universe + power node + slot-limit registry used by every test
-/// in this module. Centralising it removes the 15-line copy-paste at the top
-/// of each test and the awkward `let __w = world;` rebind (which only existed
-/// because of an old borrow-checker workaround that's no longer necessary —
-/// `WorldId` is `Copy`).
+/// in this module, so each test doesn't repeat the 15-line setup at the top.
 struct TestSetup {
     universe: Universe,
     world: factory_types::WorldId,
@@ -1032,8 +1029,9 @@ fn tick_n(segment: &mut factory_core::world::Segment, setup: &TestSetup, n: usiz
     }
 }
 
-/// Brownout (satisfaction below 100% but above 0) must trigger decompile.
-/// Closes #59: previously, partial satisfaction silently advanced at full speed.
+/// Brownout (satisfaction below 100% but above 0) must trigger decompile —
+/// a compiled segment that stays compiled under partial satisfaction would
+/// silently advance at full speed.
 #[test]
 fn decompile_on_brownout() {
     let mut s = make_test_setup();
@@ -1179,7 +1177,7 @@ fn storage_take_items_of_type_returns_false_when_short() {
 }
 
 /// Any non-empty mutation on a compiled segment must auto-decompile before
-/// the change is applied (closes #74), and the post-decompile segment must
+/// the change is applied, and the post-decompile segment must
 /// stay tickable: factories must continue to advance phases / complete
 /// cycles, and the new entity from the mutation must be present.
 #[test]
@@ -1222,7 +1220,7 @@ fn mutation_decompiles_compiled_segment() {
     let tick_pre_mutation = segment.current_tick();
 
     // Apply a mutation: add a fresh standalone storage. This must auto-
-    // decompile (#74) before the storage is added.
+    // decompile before the storage is added.
     {
         let mut mutation = segment.begin_mutation();
         let _new_storage = mutation.add_storage(StorageSpec::new(100, s.cfg));

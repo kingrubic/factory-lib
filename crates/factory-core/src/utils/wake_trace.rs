@@ -1,6 +1,6 @@
 //! Write-only, deterministic wake-event recorder for the determinism parity
-//! harness (the `factory-spatial` extraction; see
-//! `docs/claude/` plan). Gated behind the `wake-trace` Cargo feature.
+//! harness (`crates/factory-spatial/tests/parity/`). Gated behind the
+//! `wake-trace` Cargo feature.
 //!
 //! ## The byte-identical-behavior invariant
 //!
@@ -9,9 +9,8 @@
 //! enabling `wake-trace` cannot change any simulation behavior. That is
 //! precisely the property that makes a recorded `wake_traj` a valid
 //! byte-identical-*behavior* oracle: a missed, extra, or mistimed wake (the
-//! silent-stall class of bug — see memory `feedback-wake-correctness-test-
-//! emphasis`) changes the recorded event multiset even when a checkpoint
-//! `state_hash` would mask it.
+//! silent-stall class of bug) changes the recorded event multiset even when
+//! a checkpoint `state_hash` would mask it.
 //!
 //! When the feature is off, every public fn is an `#[inline]` empty body and
 //! the global recorder does not exist (same no-op shape as
@@ -30,14 +29,11 @@ pub enum WakeKind {
     /// `BeltSleepArrays::wake` (belts, incl. station-slot belt neighbours).
     Belt = 2,
     /// `factory_spatial::SegmentStationSpatialIndex::wake` — immediate
-    /// station wake (no target tick). Pre-Phase 7a-ii: was
-    /// `SegmentStationArrays::wake` in `factory-core`; the wake state
-    /// moved with the columns to the spatial-owned index but the
-    /// discriminant stays `3` (golden-pinned, NEVER renumber).
+    /// station wake (no target tick). Discriminant `3` is golden-pinned —
+    /// NEVER renumber.
     Station = 3,
     /// `factory_spatial::SegmentStationSpatialIndex::schedule_wake` —
-    /// timed station wake (pre-Phase 7a-ii: `SegmentStationArrays::schedule_wake`;
-    /// discriminant `4` is golden-pinned).
+    /// timed station wake (discriminant `4` is golden-pinned).
     StationScheduled = 4,
 }
 
@@ -51,7 +47,7 @@ mod imp {
     struct WakeTraceState {
         /// Ambient tick of the wake context, set once per orchestrator tick
         /// by `factory_spatial::composition::CompositionDriver::run` (see the
-        /// public `set_current_tick` doc below; `Universe::run` is deleted) and
+        /// public `set_current_tick` doc below) and
         /// by the harness around between-tick mutation batches. Immediate
         /// station wakes take no tick argument, so this supplies their event
         /// tick.
@@ -147,15 +143,13 @@ use crate::Ticks;
 
 /// Sets the ambient tick for subsequent immediate station wakes.
 ///
-/// **Caller contract (post-Phase-7 review D5):** the sole production
+/// **Caller contract:** the sole production
 /// caller is `factory_spatial::composition::CompositionDriver::run`
 /// (the multi-addon orchestrator), which calls this once per
 /// orchestrator tick immediately after entering the `world_tick`
-/// span — BEFORE any addon hook. Pre-D5 the call lived inside
-/// `SpatialSim::pre_core_structural` (now folded into `Addon::pre_core`);
-/// the
-/// hoist eliminates the ambient-state ownership ambiguity that a
-/// second addon would have introduced (a second addon calling this
+/// span — BEFORE any addon hook. Keeping the call out of addon hooks
+/// avoids ambient-state ownership ambiguity between addons (an addon
+/// calling this
 /// mid-tick would corrupt the byte-identity bucket the parity oracle
 /// asserts). The parity-test harness also sets it explicitly at
 /// scenario boundaries (`crates/factory-spatial/tests/parity/`) for
@@ -165,11 +159,10 @@ use crate::Ticks;
 /// being **sorted before hashing** is what makes
 /// `record_immediate` relocations within the same tick / same
 /// `commit_segment_batch_paired` wake_traj-byte-identical (the
-/// load-bearing claim for Phase 7c's
+/// load-bearing claim for the
 /// `crate::world::Segment.port_observables` tick-time wake channel
-/// and [`crate::world::mutation::CommitResult::port_observables`]
-/// commit-time wake channel — the post-7c replacements for the pre-7c
-/// `pending_station_wakes` / `stations_woken` channels).
+/// and the [`crate::world::mutation::CommitResult::port_observables`]
+/// commit-time wake channel).
 ///
 /// **Do not call this from a `factory_spatial::composition::Addon`
 /// hook.** The orchestrator owns the call. Calling it mid-tick from an

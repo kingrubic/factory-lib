@@ -49,7 +49,7 @@ macro_rules! define_node_graph {
         // naming the per-slot generation newtype. Present only for fluid
         // (`FluidNodeId` is u16 — exhaustion is reachable). Power omits it and
         // keeps the monotonic `next_node_id` with byte-identical struct/archive
-        // (`PowerNodeId` is u32 — exhaustion is effectively impossible). #149.
+        // (`PowerNodeId` is u32 — exhaustion is effectively impossible).
         $( node_generation: $GenTy:ty, )?
     ) => {
         use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -97,8 +97,7 @@ macro_rules! define_node_graph {
         ///
         /// Uses `BTreeMap`/`BTreeSet` (not hash-based containers) so that the
         /// archived form is bytewise deterministic across independently-built
-        /// instances — required by `SpatialSim::state_hash`
-        /// (factory-spatial Step 5c-ii; gh #67).
+        /// instances — required by `SpatialSim::state_hash`.
         #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
         pub struct $GraphName {
             /// Storage for all nodes.
@@ -115,7 +114,7 @@ macro_rules! define_node_graph {
             $(
                 /// Freed node-ID slots available for deterministic lowest-first
                 /// reuse (`pop_first`). Emitted only for graphs with a
-                /// generation sidecar (#149). A slot's generation persists in
+                /// generation sidecar. A slot's generation persists in
                 /// `node_generations` while it sits here, so reuse bumps it.
                 node_free_list: BTreeSet<$NodeId>,
                 /// Per-slot generation sidecar, parallel to the node-ID space
@@ -503,7 +502,7 @@ macro_rules! define_node_graph {
                     // slot below the high-water mark is either live (`nodes`) or
                     // free (`node_free_list`), never both, never neither. This
                     // is what proves "no leak / bounded by peak concurrency"
-                    // (#149) — a missing free-list entry would orphan a
+                    // — a missing free-list entry would orphan a
                     // reclaimable id and let `next_node_id` climb unbounded.
                     debug_assert_eq!(
                         self.node_generations.len(),
