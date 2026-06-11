@@ -64,7 +64,7 @@ fn add_power_network(
 /// supplier station has `push_enabled=true` and is pre-staged with
 /// `initial_items` so it can dispatch immediately when a demander appears.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -163,7 +163,7 @@ fn build_push_supplier_segment(
     seg_id
 }
 
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -509,9 +509,9 @@ fn build_universe_with_pending_drone_cleanup() -> (Universe, SpatialSim, WorldId
 /// serialized), so the API hard-fails instead of allowing the silent
 /// data loss.
 ///
-/// factory-spatial Step 5c-ii: the `pending_drone_demand_expirations`
-/// drone-cleanup buffer + its mid-tick-capture guard moved off
-/// `Universe` onto `SpatialSim`. `Universe::snapshot()` now guards only
+/// The `pending_drone_demand_expirations`
+/// drone-cleanup buffer + its mid-tick-capture guard live on
+/// `SpatialSim`. `Universe::snapshot()` guards only
 /// the `structural_log` half (empty after a cascade-only path, so it
 /// would not fire here); the drone-cleanup-buffer half this test
 /// exercises is asserted by the paired `SpatialSim::spatial_snapshot`.

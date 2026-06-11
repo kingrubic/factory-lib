@@ -34,7 +34,7 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
 }
 
 fn snapshot_roundtrip(universe: &Universe, spatial: &SpatialSim) -> (Universe, SpatialSim) {
-    // factory-spatial Step 5a-ii: `Universe::from_snapshot` produces a
+    // `Universe::from_snapshot` produces a
     // DRONE-FREE universe (the drone/spatial half rides the sibling
     // `SpatialSnapshot`). Capture it before consuming and re-apply
     // after rehydrate so drone state survives the round-trip — the
@@ -74,7 +74,7 @@ fn create_segment_power_network(
 
 /// Builds a source segment with a supplier drone station.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -171,7 +171,7 @@ fn build_supplier_segment(
     seg_id
 }
 
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the
+/// Attaches via [`SpatialSim::add_segment`] + adds the
 /// stations through [`SpatialSim::commit_segment_batch_paired`]; returns
 /// the assigned [`SegmentId`].
 fn build_demander_segment(

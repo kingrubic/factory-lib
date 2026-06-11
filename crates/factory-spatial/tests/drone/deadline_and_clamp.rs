@@ -1,6 +1,6 @@
-//! GH #156 pre-pipeline hardening: the flight-aware pending-request
-//! deadline (message-loss sweep stays silent for legitimately long
-//! flights) and the shared `drone_apply_delay` ingress clamp.
+//! The flight-aware pending-request deadline (message-loss sweep
+//! stays silent for legitimately long flights) and the shared
+//! `drone_apply_delay` ingress clamp.
 
 use crate::common::{
     add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
@@ -145,8 +145,9 @@ fn delivery_cleanup_extends_pending_deadline() {
 /// `submitted_at + DEMAND_REQUEST_TIMEOUT` (static travel 300 >
 /// 256) must NOT trip the message-loss sweep's `debug_assert!` —
 /// the flight-commit deadline extension keeps the entry alive until
-/// `DeliveryCleanup` clears it. Pre-#156 this scenario panicked any
-/// debug build at ~256 ticks after demand submission.
+/// `DeliveryCleanup` clears it. If that extension is lost, this
+/// scenario panics any debug build at ~256 ticks after demand
+/// submission — that's the pin.
 #[test]
 fn long_flight_outlives_base_timeout_without_sweep_panic() {
     let mut universe = Universe::new_sequential();

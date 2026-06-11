@@ -1,20 +1,17 @@
 //! Segment-local **scheduler-facing** per-segment state and the
 //! cross-struct drone free fns.
 //!
-//! Carved verbatim out of `factory_core::drone::segment_state` in the
-//! factory-spatial extraction (Step 5c-i-a): [`SegmentSpatialState`]
+//! [`SegmentSpatialState`]
 //! (drone IPC queues + the pending-request reservation ledger) plus the
 //! disjoint-`&mut` `port`/`spatial` free fns ([`apply_scheduler_event`],
 //! `generate_demand_requests`, `process_station_demand_requests`,
 //! `maybe_broadcast_capacity_updates`, `broadcast_station_capacity`).
-//! The substrate effect apply is **core-owned** (GH #157):
+//! The substrate effect apply is **core-owned**:
 //! `factory_core::world::Segment::apply_due_port_effects` drains and
 //! applies the `effect_apply_queue` at the wave head.
-//! The belt-coupled [`SegmentPortState`] core port endpoint stays in
+//! The belt-coupled [`SegmentPortState`] core port endpoint lives in
 //! `factory_core::drone::segment_state`; the free fns reach it through
-//! that module. This is a pure module relocation — no statement,
-//! ordering, or arithmetic change (rkyv layout is
-//! module-path-independent).
+//! that module.
 
 use std::collections::BTreeMap;
 
@@ -40,13 +37,12 @@ use factory_spatial_types::{CapacityUpdate, DemandRequest};
 
 // =============================================================================
 // SchedulerApplyEvent — spatial-side agent-domain queue entries
-// (Phase 7b: the agent-vocab side of the seam split out of CoreEffect)
+// (the agent-vocab counterpart of core's substrate CoreEffect queue)
 // =============================================================================
 
 /// Spatial-internal scheduler events drained at the same tick as the
 /// substrate's `effect_apply_queue`. Carries the drone-domain
-/// mutations that previously rode `CoreEffect::StationDrone` (deleted
-/// in Phase 7b / #105): the dispatch-tick reservoir decrement and the
+/// mutations: the dispatch-tick reservoir decrement and the
 /// return-tick reservoir increment + scheduler wake.
 ///
 /// Stays entirely spatial — `factory-core` never sees these. The
@@ -64,32 +60,30 @@ pub struct SchedulerApplyEvent {
     pub kind: SchedulerEventKind,
 }
 
-/// Spatial-side agent-domain event kind. Replaces the deleted
-/// `CoreEffect::StationDrone { dir: StationDroneDir, .. }` substrate
-/// variant (Phase 7b / #105): the per-agent mutations move out of the
-/// substrate seam entirely into this consumer-owned queue.
+/// Spatial-side agent-domain event kind. The per-agent mutations live
+/// in this consumer-owned queue, entirely outside the substrate seam.
 ///
-/// **Station-slot ABA defense (C1 follow-up to #119).** `Dispatch` and
+/// **Station-slot ABA defense.** `Dispatch` and
 /// `Return` carry a `station_generation: StationGeneration` captured at flight
 /// commit from the owner station's `SegmentStationArrays.generations[idx]`.
 /// `apply_scheduler_event` validates `is_valid(owner) && generation ==
 /// stamp` before any reservoir mutation / wake; mismatch silently
 /// skips. Mirrors the substrate defense on `CoreEffect::{PortWithdraw,
-/// PortDeposit, PortEnergyWithdraw}` from #119. `DeliveryCleanup` is
+/// PortDeposit, PortEnergyWithdraw}`. `DeliveryCleanup` is
 /// NOT stamped — the `SpatialSim::consume_structural` retain on
 /// station removal clears the demander's `pending_requests` before any
-/// queued `DeliveryCleanup` can fire (per #119 §2.2), so the
+/// queued `DeliveryCleanup` can fire, so the
 /// `pending_requests.remove(correlation)` lookup returns `None` and
 /// the cleanup short-circuits on ABA.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum SchedulerEventKind {
-    /// Dispatch-tick reservoir decrement (ex `StationDrone Out`'s
-    /// `dispatch_drone_for_mode` half). The energy debit moved to the
+    /// Dispatch-tick reservoir decrement
+    /// (`dispatch_drone_for_mode`). The energy debit rides the
     /// substrate `CoreEffect::PortEnergyWithdraw`; this event handles
     /// only the agent-side reservoir bookkeeping. No wake.
     ///
     /// `station_generation` is the owner station's generation at
-    /// flight commit (C1 follow-up to #119 station-slot ABA defense).
+    /// flight commit (station-slot ABA defense).
     /// Apply silently skips if the owner was tombstoned/reused since
     /// the event was enqueued.
     Dispatch {
@@ -97,12 +91,12 @@ pub enum SchedulerEventKind {
         station_generation: StationGeneration,
         mode: TransportMode,
     },
-    /// Return-tick reservoir increment + owner wake (ex
-    /// `StationDrone In`). No substrate effect at return-tick (a bare
-    /// drone return moves nothing in the graph — codex C3-validated).
+    /// Return-tick reservoir increment + owner wake
+    /// (`return_drone_for_mode`). No substrate effect at return-tick
+    /// (a bare drone return moves nothing in the item/energy graph).
     ///
     /// `station_generation` is the owner station's generation at
-    /// flight commit (C1 follow-up to #119). Apply silently skips on
+    /// flight commit. Apply silently skips on
     /// ABA — no reservoir increment, no wake. For Converted
     /// re-queue, the original generation is preserved by reusing the
     /// swept Return event verbatim (`SpatialSim::cancel` step 5) —
@@ -113,14 +107,13 @@ pub enum SchedulerEventKind {
         station_generation: StationGeneration,
         mode: TransportMode,
     },
-    /// Delivery-tick demander-side cleanup (post-#118 review #121
-    /// footgun-1). Carries the demander's [`PortId`] (== the substrate
+    /// Delivery-tick demander-side cleanup.
+    /// Carries the demander's [`PortId`] (== the substrate
     /// `PortDeposit`'s port at the same `(segment, tick, correlation)`).
     /// `apply_scheduler_event`'s arm removes the matching
     /// `pending_requests` entry and clears the demander slot's
-    /// `reserved_incoming`. Replaces the pre-#121 inline
-    /// `spatial.pending_requests.remove(&ee.correlation)` block inside
-    /// the substrate `PortDeposit` arm — that block was a
+    /// `reserved_incoming`. The cleanup is deliberately NOT inlined
+    /// in the substrate `PortDeposit` arm — that would be a
     /// drone-namespace lookup at a substrate-named seam (a footgun for
     /// a hypothetical second composition addon that emits
     /// `PortDeposit` with a colliding correlation). Routing the
@@ -130,7 +123,7 @@ pub enum SchedulerEventKind {
     /// drone subsystem can enqueue this variant).
     ///
     /// Unstamped: the `consume_structural` retain on station removal
-    /// (#119 §2.2) clears the demander's `pending_requests` entry
+    /// clears the demander's `pending_requests` entry
     /// before any queued `DeliveryCleanup` can fire, so the lookup
     /// returns `None` and the cleanup short-circuits on ABA.
     DeliveryCleanup { demander: PortId },
@@ -167,8 +160,7 @@ use factory_types::PortId;
 // =============================================================================
 
 /// Segment-local **scheduler-facing** state: drone IPC queues + the
-/// pending-request reservation ledger. Relocates to `factory-spatial`
-/// in Step 4c-ii.
+/// pending-request reservation ledger.
 ///
 /// `PartialEq` is manual (below) instead of derived so the debug-only
 /// `scheduler_events_drain_count` field doesn't poison snapshot
@@ -192,24 +184,24 @@ pub struct SegmentSpatialState {
     /// `flight_arrays`, which are also serialized and reference the same
     /// [`RequestId`]s.
     pending_requests: BTreeMap<RequestId, PendingRequest>,
-    /// Per-station spatial column-mirror — `coordinates` / `network_ids`
-    /// relocated out of `factory-core`'s `SegmentStationArrays` by the
-    /// closed-core boundary (Phase 7a-i). Column-mirror only:
+    /// Per-station spatial column-mirror (`coordinates` /
+    /// `network_ids` / wake state / drone reservoir). Column-mirror
+    /// only:
     /// `factory-core` owns the `StationId` lifecycle; this index is
     /// written in lockstep by
     /// [`crate::SpatialSim::commit_segment_batch_paired`]. Lockstep
     /// invariant: `station_index.len() == port_state.station_arrays().len()`.
     station_index: SegmentStationSpatialIndex,
-    /// Spatial-side per-tick scheduler apply queue (Phase 7b / #105).
-    /// Carries the drone-domain mutations that previously rode
-    /// `CoreEffect::StationDrone` — dispatch-tick reservoir decrement
+    /// Spatial-side per-tick scheduler apply queue.
+    /// Carries the drone-domain mutations
+    /// — dispatch-tick reservoir decrement
     /// and return-tick reservoir increment + scheduler wake. The
     /// substrate queue (`SegmentPortState::effect_apply_queue`) names
     /// exactly the three queueable effects `{PortWithdraw, PortDeposit,
     /// PortEnergyWithdraw}`. Drained each tick by `SpatialSim::pre_core`'s
     /// pre-phase drain — BEFORE the substrate effects, which core
-    /// applies later at the wave head (GH #157,
-    /// `Segment::apply_due_port_effects`; the spatial-before-substrate
+    /// applies later at the wave head
+    /// (`Segment::apply_due_port_effects`; the spatial-before-substrate
     /// order is state-equivalent — disjoint saturating fields, see the
     /// factory-composition module doc). Cancel-lane sweeps it
     /// in parallel to the substrate sweep via
@@ -217,20 +209,19 @@ pub struct SegmentSpatialState {
     ///
     /// **BTreeMap** for deterministic per-tick iteration (same
     /// rationale as `pending_requests`). rkyv'd so save/load preserves
-    /// pending dispatches/returns across snapshots, contributing to
-    /// the `SPATIAL_PROTOCOL_VERSION 5 → 6` bump.
+    /// pending dispatches/returns across snapshots.
     scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>,
     /// Channel-ownership debug counter for
-    /// [`Self::drain_scheduler_events_at`] (post-#118 review #121
-    /// footgun-2). Counts per-tick drains; reset by
+    /// [`Self::drain_scheduler_events_at`].
+    /// Counts per-tick drains; reset by
     /// [`Self::reset_per_tick_drain_counters`] (driver-invoked from
     /// `SpatialSim::pre_core` at tick start). A second tick-time call
     /// fires `debug_assert!` pointing at the channel-ownership contract:
     /// each core→addon channel has **exactly one** consuming addon per
     /// orchestrator tick (see [`crate::composition::Addon`]); a second
     /// drainer silently gets an empty Vec without this guard. Mirrors
-    /// the [`factory_core::world::Universe::drain_structural_log`] D3
-    /// pattern for the addon's per-segment side.
+    /// the [`factory_core::world::Universe::drain_structural_log`]
+    /// drain-once guard for the addon's per-segment side.
     /// `#[cfg(debug_assertions)]` — zero release cost.
     /// `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
     /// (transient runtime invariant).
@@ -249,7 +240,7 @@ impl PartialEq for SegmentSpatialState {
     fn eq(&self, other: &Self) -> bool {
         // `scheduler_events_drain_count` is intentionally skipped —
         // it's a debug-only transient channel-ownership counter
-        // (post-#118 review #121 footgun-2) that's reset per tick by
+        // that's reset per tick by
         // `SpatialSim::pre_core`. Snapshot round-trip equality must
         // not depend on its value (rkyv `Skip` deserializes it to 0
         // regardless of the source's runtime value).
@@ -274,8 +265,8 @@ impl SegmentSpatialState {
     }
 
     // =========================================================================
-    // SchedulerApplyEvent queue (Phase 7b — the spatial side of the
-    // post-7b split substrate / spatial effect queues)
+    // SchedulerApplyEvent queue (the spatial side of the split
+    // substrate / spatial effect queues)
     // =========================================================================
 
     /// Enqueues a spatial-side scheduler event at `tick`. Called by
@@ -295,17 +286,17 @@ impl SegmentSpatialState {
     /// pre-phase drain in
     /// parallel to the substrate drain.
     ///
-    /// **Channel-ownership contract (post-#118 review #121 footgun-2):**
+    /// **Channel-ownership contract:**
     /// at most one orchestrator-side caller (composition addon) may
     /// drain this channel per orchestrator tick. The drain counter is
     /// debug-asserted: a second tick-time call fires `debug_assert!`.
     /// Reset per tick by [`Self::reset_per_tick_drain_counters`] (driver-
     /// invoked from [`crate::SpatialSim::reset_segment_spatial_drain_counters`]
     /// inside `SpatialSim::pre_core`). Mirrors the
-    /// [`factory_core::world::Universe::drain_structural_log`] D3
-    /// pattern for the addon's per-segment side.
+    /// [`factory_core::world::Universe::drain_structural_log`]
+    /// drain-once guard for the addon's per-segment side.
     ///
-    /// **Stale-key check (#152):** every key strictly before `tick`
+    /// **Stale-key check:** every key strictly before `tick`
     /// (serial tick order, [`factory_types::tick_is_after`] — wrap-safe)
     /// must already have been drained — a remaining earlier key is an
     /// event that can never fire (each drain removes only its own key).
@@ -344,7 +335,7 @@ impl SegmentSpatialState {
 
     /// Reset the per-tick drain counter that backs
     /// [`Self::drain_scheduler_events_at`]'s channel-ownership debug-
-    /// assert (post-#118 review #121 footgun-2). Invoked per-segment
+    /// assert. Invoked per-segment
     /// by `SpatialSim::pre_core` at tick start (via
     /// [`crate::SpatialSim::reset_segment_spatial_drain_counters`]).
     /// No-op outside debug builds.
@@ -362,12 +353,12 @@ impl SegmentSpatialState {
     /// loop in the same per-segment iteration that sweeps the substrate
     /// side.
     ///
-    /// C1 follow-up to #119: returns swept entries (was `()` pre-C1) so
+    /// The swept entries are returned so
     /// `SpatialSim::cancel`'s `Converted` re-queue can reuse the
     /// original swept Return event's `station_generation` stamp
     /// verbatim — re-reading the generation at cancel-apply time would
     /// stamp NEW's gen if the owner had already been
-    /// removed-and-readded by then, defeating the gate.
+    /// removed-and-readded by then, defeating the ABA gate.
     #[must_use = "the swept entries carry original station_generation stamps that the \
                   Converted re-queue must preserve; ignore the return only if no \
                   re-queue is needed for this disposition"]
@@ -412,14 +403,14 @@ impl SegmentSpatialState {
     /// pending_dispatches` — without this floor, a `Remove`/`Set` in
     /// the window can validly drop `available` to 0 (since the player
     /// only sees `available + in_flight` as the floor), and the later
-    /// `Dispatch` event will trip the Q0 contract gate
-    /// (`segment_spatial_state.rs:468`) or, in release, ship a phantom
-    /// flight with no drone departed (cause C2 of the post-Phase-7
-    /// review).
+    /// `Dispatch` event will trip the dispatch-time contract gate in
+    /// [`apply_scheduler_event`] or, in release, ship a phantom
+    /// flight with no drone departed.
     ///
     /// O(N) in queue size. Two callers: the player-paced
-    /// `apply_station_drone_count_change` ingress, and the GH #156
-    /// enqueue-time availability gate — once per unique
+    /// `apply_station_drone_count_change` ingress, and the
+    /// enqueue-time availability gate in `SpatialSim::enqueue_outputs`
+    /// — once per unique
     /// `(owner station, mode)` per server tick, so this scan IS on the
     /// per-tick path; revisit the linear walk if queue depth grows.
     /// Production servers see ~10s of pending dispatches per segment
@@ -467,7 +458,7 @@ impl SegmentSpatialState {
         &mut self.pending_requests
     }
 
-    /// GH #156: at flight commit, a `DeliveryCleanup` enqueue extends
+    /// At flight commit, a `DeliveryCleanup` enqueue extends
     /// the demander's pending-request deadline to the delivery tick +
     /// [`DEMAND_REQUEST_SLACK`] (never shortened — `tick_later`), so a
     /// legitimately long flight outlives the base
@@ -489,7 +480,7 @@ impl SegmentSpatialState {
     /// Read access to the per-station spatial column-mirror
     /// (`coordinates` / `network_id`). **Public** so `factory-client`'s
     /// station cache-sync (`SyncFromSegmentAndSpatial`) can join these
-    /// onto core's `StationInfo` fields cross-crate (Phase 7a-i).
+    /// onto core's `StationInfo` fields cross-crate.
     pub fn station_index(&self) -> &SegmentStationSpatialIndex {
         &self.station_index
     }
@@ -508,16 +499,15 @@ impl SegmentSpatialState {
 
     /// Reconstructs the per-pickup capacity rebroadcast from the
     /// per-tick applied log and pushes it to the outgoing capacity
-    /// queue — byte-identical to the legacy in-`process_drone_event`
-    /// synchronous `broadcast_slot_capacity`: one `CapacityUpdate` per
+    /// queue: one `CapacityUpdate` per
     /// applied `PortWithdraw`, **in application (drain) order**, with
-    /// the exact same field values (observables captured post-withdraw)
-    /// and the exact same push order. GH #157: consumes the wave's
+    /// field values from observables captured post-withdraw.
+    /// Consumes the wave's
     /// applied log (`Segment::take_applied_port_withdraws`) at the
     /// HEAD of `SpatialSim::post_core`'s per-segment loop — before
     /// demand-gen and the periodic capacity broadcast within each
     /// segment; `tick` is the pre-increment universe tick N (the tick
-    /// the withdraws applied at). The #113 join still sees
+    /// the withdraws applied at). The join sees
     /// post-Dispatch reservoir values (the scheduler-event drain ran
     /// in `pre_core`). Runs for the
     /// server **and** client mirrors (it is part of the apply path,
@@ -525,16 +515,14 @@ impl SegmentSpatialState {
     pub fn rebuild_pickup_broadcasts(&mut self, log: &[AppliedPortWithdraw], tick: Ticks) {
         for entry in log {
             if !entry.observable.station_present {
-                // == legacy `broadcast_slot_capacity` `config None` early return.
+                // Station absent at capture time — nothing to rebroadcast.
                 continue;
             }
-            // Phase 7c (#106): join the pure-core observable with
+            // Join the pure-core observable with
             // this segment's per-station spatial index to recover the
             // 4 spatial-domain fields (`coordinates`, `network_id`,
-            // `available_local/global_drones`) that pre-7c rode the
-            // mixed `PortSupplyObservable`. One O(1) `station_index`
-            // lookup per pickup — same per-pickup cost as the pre-7c
-            // pre-extracted-spatial-fields pattern.
+            // `available_local/global_drones`). One O(1) `station_index`
+            // lookup per pickup.
             let joined =
                 PortSupplyJoined::from_observable_and_index(entry.observable, &self.station_index);
             let update = CapacityUpdate {
@@ -559,24 +547,17 @@ impl SegmentSpatialState {
 }
 
 // =============================================================================
-// Cross-struct operations (disjoint `&mut` borrows; statement order is
-// verbatim from the legacy `SegmentDroneState` methods — only the field
-// owner prefix changes: `self.station_arrays`/`self.effect_apply_queue`
-// → `port.*`; `self.drone_queues`/`self.pending_requests` → `spatial.*`;
-// `self.apply_port_reserve` → `port.apply_port_reserve`;
-// `self.snapshot_supply_observable` → `port.snapshot_supply_observable`;
-// `self.collect_demand_slots_with_min_batch` →
-// `port.collect_demand_slots_with_min_batch`;
-// `self.process_station_demand_requests(..)` →
-// `process_station_demand_requests(port, spatial, ..)`;
-// `self.broadcast_station_capacity(..)` →
-// `broadcast_station_capacity(port, spatial, ..)`).
+// Cross-struct operations: free fns taking disjoint `&mut` borrows of
+// the core-owned port endpoint (`port: &mut SegmentPortState`) and the
+// spatial-owned state (`spatial: &mut SegmentSpatialState`), so the
+// substrate and scheduler halves can be mutated together without a
+// shared owner struct.
 // =============================================================================
 
 /// Applies a single spatial-side [`SchedulerApplyEvent`] against this
-/// segment's spatial state — the agent-domain side of the
-/// post-Phase-7b split (the substrate side is core-owned as of
-/// GH #157: `Segment::apply_due_port_effects` at the wave head).
+/// segment's spatial state — the agent-domain half of the
+/// substrate/scheduler split (the substrate half is core-owned:
+/// `Segment::apply_due_port_effects` at the wave head).
 /// Called by `SpatialSim::pre_core`'s per-segment drain, after the
 /// cancel sweeps and **before** the wave applies the same tick's
 /// substrate effects. The spatial-before-substrate order is
@@ -588,20 +569,18 @@ impl SegmentSpatialState {
 ///
 /// Per-kind effect:
 /// * `Dispatch { owner, station_generation, mode }` —
-///   `dispatch_drone_for_mode` (reservoir decrement). **No wake**
-///   (matches the deleted `StationDrone Out` arm's behavior). C1
-///   gate: silently skip if `!is_valid(owner) || generation != stamp`
+///   `dispatch_drone_for_mode` (reservoir decrement). **No wake**.
+///   ABA gate: silently skip if `!is_valid(owner) || generation != stamp`
 ///   (the owner was tombstoned/reused between enqueue and apply; NEW
 ///   must not have its reservoir decremented).
 /// * `Return { owner, station_generation, mode }` —
-///   `return_drone_for_mode` (reservoir increment) + `wake(owner.station)`
-///   (matches the deleted `StationDrone In` arm). C1 gate: silently
+///   `return_drone_for_mode` (reservoir increment) + `wake(owner.station)`.
+///   ABA gate: silently
 ///   skip on ABA — no reservoir increment, no wake.
-/// * `DeliveryCleanup { demander }` — **post-#121 footgun-1**:
+/// * `DeliveryCleanup { demander }` —
 ///   `pending_requests.remove(&event.correlation)` + (if Some)
-///   `slot_clear_incoming_reservation` on the demander slot. Replaces
-///   the pre-#121 inline cleanup inside the substrate `PortDeposit`
-///   arm; drone-private (the enum variant lives in
+///   `slot_clear_incoming_reservation` on the demander slot.
+///   Drone-private (the enum variant lives in
 ///   `factory-spatial`). No wake — the paired substrate `PortDeposit`
 ///   wakes the deposit-target station already (same `(segment, tick)`;
 ///   the deposit applies at the wave head, after this cleanup — the
@@ -632,11 +611,11 @@ pub fn apply_scheduler_event(
             station_generation,
             mode,
         } => {
-            // C1 follow-up to #119: station-slot ABA defense on the
+            // Station-slot ABA defense on the
             // spatial seam. Skip silently if the owner was tombstoned
             // or reused between enqueue and apply. Mirrors the
-            // substrate apply gate from #119 (now in
-            // `Segment::apply_due_port_effects`). Without
+            // substrate apply gate in
+            // `Segment::apply_due_port_effects`. Without
             // this, `dispatch_drone_for_mode(NEW_owner, mode)` would
             // decrement NEW's reservoir for a flight that targeted OLD.
             // Both `is_valid` AND generation are required — generation
@@ -648,7 +627,7 @@ pub fn apply_scheduler_event(
             {
                 return;
             }
-            // Contract gate (GH #113): the scheduler must not commit a
+            // Contract gate: the scheduler must not commit a
             // match against a supplier with no available drone. A
             // `false` here means a phantom flight — the corresponding
             // `PortWithdraw` + `PortEnergyWithdraw` substrate effects
@@ -658,7 +637,7 @@ pub fn apply_scheduler_event(
             // `debug_assert!` (not `assert!`) — fires under
             // `sanity-check` / `--all-features` (where the test matrix
             // runs) but costs nothing in release. Permanent regression
-            // gate regardless of #113's WONTFIX/FIX outcome.
+            // gate.
             let ok = spatial
                 .station_index
                 .dispatch_drone_for_mode(owner.station, mode);
@@ -668,7 +647,7 @@ pub fn apply_scheduler_event(
                  station {:?} mode {:?} at tick {} — contract violation \
                  (the scheduler shouldn't have committed this match). \
                  Possible causes: (a) PRE-Dispatch CapacityUpdate broadcast \
-                 over-counted available_drones (GH #113); (b) a mutation \
+                 over-counted available_drones; (b) a mutation \
                  invalidated the dispatch but failed to enqueue cancellation. \
                  Investigate by tracing back the originating FlightInfo's \
                  schedule-time supplier state.",
@@ -680,7 +659,7 @@ pub fn apply_scheduler_event(
             station_generation,
             mode,
         } => {
-            // C1 follow-up to #119: same ABA defense as Dispatch.
+            // Same ABA defense as Dispatch.
             // Skip silently if owner was tombstoned/reused — no
             // reservoir increment, no wake on NEW. For Converted
             // re-queue (`SpatialSim::cancel` step 5), the original
@@ -699,23 +678,22 @@ pub fn apply_scheduler_event(
             spatial.station_index.wake(owner.station);
         }
         SchedulerEventKind::DeliveryCleanup { demander } => {
-            // Post-#121 footgun-1: drone-private cleanup for a
+            // Drone-private cleanup for a
             // successfully-delivered flight. The paired substrate
-            // `PortDeposit` applies at the wave head (GH #157,
-            // `Segment::apply_due_port_effects`) AFTER this pre_core
+            // `PortDeposit` applies at the wave head
+            // (`Segment::apply_due_port_effects`) AFTER this pre_core
             // cleanup — the two touch disjoint saturating fields
             // (`reserved_incoming` vs `item_count`), so the order is
             // state-equivalent. This arm owns the demander-side
             // reservation cleanup; the substrate `PortDeposit` arm
-            // deliberately leaves `pending_requests` untouched
-            // (#121 footgun-1).
+            // deliberately leaves `pending_requests` untouched.
             //
             // The `demander` payload duplicates the authoritative
             // `(station_id, slot_id)` stored on the `PendingRequest`
             // entry — the debug_assert below loud-fails if the two
             // disagree, catching a mis-enqueued `DeliveryCleanup`
-            // before it can debit the wrong slot in release builds
-            // (per codex round-2 must-fix). Production clears use the
+            // before it can debit the wrong slot in release builds.
+            // Production clears use the
             // pending entry's fields (authoritative), not `demander`.
             //
             // Cancel-lane interaction: the same `pending_requests`
@@ -778,14 +756,14 @@ pub fn generate_demand_requests(
     // applied at `op.apply_at_tick` — it fires at
     // `NETWORK_DEMAND_EXPIRY_TICKS`, well before the base deadline,
     // and a committed flight EXTENDS the entry's deadline to its
-    // demander-delivery tick + `DEMAND_REQUEST_SLACK` (GH #156). If we
+    // demander-delivery tick + `DEMAND_REQUEST_SLACK`. If we
     // land here it means the network either never received the
     // original `DemandRequest` or the cancel/`DeliveryCleanup` was
     // dropped on the way back — genuine pipeline-message-loss bugs
     // worth surfacing in debug builds. Production cleanup still runs
     // so the station can recover.
     //
-    // Phase 7a-ii: pre-hoist disjoint `&mut` borrows of
+    // Pre-hoist disjoint `&mut` borrows of
     // `port.station_arrays` and `spatial.station_index` so the
     // `spatial.pending_requests.retain(...)` closure can mutate both
     // without conflicting with the outer `&mut spatial.pending_requests`
@@ -809,7 +787,7 @@ pub fn generate_demand_requests(
                 pr.slot_id,
                 pr.reserved_quantity,
             );
-            // Phase 7a-ii: wake the demander on the spatial-owned index.
+            // Wake the demander on the spatial-owned index.
             station_index.wake(pr.station_id);
             false
         } else {
@@ -820,13 +798,10 @@ pub fn generate_demand_requests(
     for station_idx in 0..port.station_arrays.len() {
         let station_id = StationId::new(station_idx as u16);
 
-        // Phase 7a-ii: explicit liveness skip BEFORE reading
+        // Explicit liveness skip BEFORE reading
         // `is_awake` / `wake_at_tick` — stale spatial wake state on a
         // tombstoned slot is never read (lets
-        // `SegmentStationSpatialIndex` removal stay a no-op). Behavior-
-        // identical to the prior implicit skip (dead slot had
-        // `wake_at_tick == TICK_NEVER` so no timed wake; `is_awake ==
-        // false` so the loop body continued anyway).
+        // `SegmentStationSpatialIndex` removal stay a no-op).
         if !port.station_arrays.is_valid(station_id) {
             continue;
         }
@@ -851,8 +826,8 @@ pub fn generate_demand_requests(
             continue;
         }
 
-        // Phase 7a-i: `network_id` relocated out of `SegmentStationArrays`
-        // to the spatial-owned `station_index` column-mirror.
+        // `network_id` lives on the spatial-owned `station_index`
+        // column-mirror.
         let network_id = spatial.station_index.network_id(station_id);
         let max_drone_capacity = network_config_ids
             .get(network_id)
@@ -893,11 +868,9 @@ fn process_station_demand_requests(
     power_buffers: &StationPowerBuffers,
     max_drone_capacity: u16,
 ) -> bool {
-    // Phase 7a-i: `network_id` / `coordinates` relocated out of
-    // `SegmentStationArrays` to the spatial-owned `station_index`
-    // column-mirror; `power_consumer_id` stays core (substrate).
-    // Phase 7a-iii: drone reservoir reads also relocated to the
-    // spatial-owned `station_index`.
+    // `network_id` / `coordinates` and the drone-reservoir reads come
+    // from the spatial-owned `station_index` column-mirror;
+    // `power_consumer_id` stays core (substrate).
     let network_id = spatial.station_index.network_id(station_id);
     let demander_coords = spatial.station_index.coordinates(station_id);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
@@ -910,7 +883,7 @@ fn process_station_demand_requests(
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
-    // Post-#118: scheduler-facing reads use post-reservation
+    // Scheduler-facing reads use post-reservation
     // `available_energy`, not raw `buffer_level`. This ensures the
     // demander's per-pass budget reflects what's actually schedulable
     // (raw buffer minus outstanding `reserved_energy`).
@@ -977,12 +950,11 @@ fn process_station_demand_requests(
             // actually lands. If the station has vanished mid-iteration,
             // abort without leaking a capacity-less pending request.
             //
-            // Step 1: routed through the generic `PortReserve`
-            // primitive ([`SegmentPortState::apply_port_reserve`]),
+            // Routed through the generic `PortReserve`
+            // primitive (`SegmentPortState::apply_port_reserve`),
             // applied **in place at this exact point** (post-parallel
-            // demand-gen) — byte-identical to the legacy
-            // `slot_reserve_incoming` (NOT deferred; that is
-            // Step 2's explicit-phase work).
+            // demand-gen) — synchronous, NOT deferred to the effect
+            // queue.
             if !port.apply_port_reserve(
                 CorePort {
                     segment,
@@ -1054,7 +1026,7 @@ pub fn maybe_broadcast_capacity_updates(
 /// Broadcasts capacity for a single station's supply slots.
 ///
 /// The per-station `StationSlots` borrow is hoisted once before the
-/// per-slot loop so the #92 per-station indirection is paid once per
+/// per-slot loop so the per-station indirection is paid once per
 /// call instead of once per slot.
 fn broadcast_station_capacity(
     port: &mut SegmentPortState,
@@ -1074,9 +1046,8 @@ fn broadcast_station_capacity(
         return;
     }
 
-    // Phase 7a-i: `coordinates` / `network_id` relocated out of
-    // `SegmentStationArrays` to the spatial-owned `station_index`.
-    // Phase 7a-iii: drone reservoir reads also relocated.
+    // `coordinates` / `network_id` and the drone-reservoir reads come
+    // from the spatial-owned `station_index`.
     let coordinates = spatial.station_index.coordinates(station_id);
     let network_id = spatial.station_index.network_id(station_id);
 
@@ -1086,7 +1057,7 @@ fn broadcast_station_capacity(
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
-    // Post-#118: capacity broadcast advertises post-reservation
+    // The capacity broadcast advertises post-reservation
     // available energy so demanders don't overcommit against
     // already-reserved supplier energy.
     let available_energy = power_buffers.available_energy(consumer_id);
@@ -1160,11 +1131,11 @@ mod tests {
             config.energy_charge_rate,
             StationId::new(0),
         );
-        // Phase 7a-i: core's `add_station` no longer takes coordinates /
+        // Core's `add_station` takes no coordinates /
         // network_id; the spatial `station_index` mirrors them so the
         // demand-gen reads (`network_id` / `coordinates`) resolve.
-        // Phase 7a-iii: drone-count config also rides on the spatial
-        // index (`local_drones` / `global_drones` columns) instead of
+        // Drone-count config also rides on the spatial
+        // index (`local_drones` / `global_drones` columns), not
         // `StationConfig`.
         let station_id = port.add_station(segment_id(), config, consumer_id);
         spatial.station_index.add(

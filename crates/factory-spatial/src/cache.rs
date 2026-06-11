@@ -353,8 +353,8 @@ impl SupplierCache {
     ///
     /// Used by `fulfill_demand` (PUSH path) at schedule time so a
     /// supplier with one drone can match at most one demand per
-    /// scheduling pass — preventing the over-scheduling race that
-    /// the pre-1.6 `DispatchFailure` recovery path used to clean up.
+    /// scheduling pass — over-scheduling is prevented up front rather
+    /// than recovered from via `DispatchFailure` after the fact.
     pub fn decrement_drone_availability(&mut self, supplier: StationRef, mode: TransportMode) {
         for ((_, sup, _), capacity) in self.entries.iter_mut() {
             if *sup == supplier {

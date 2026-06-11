@@ -1,15 +1,15 @@
-//! factory-spatial Step 6a-ii — the composition orchestrator proof.
+//! The composition orchestrator proof.
 //!
 //! Executable evidence that `factory_spatial::composition::{Addon,
 //! CompositionDriver}` is a *functional, modular, externally-extensible*
-//! architecture (the resolved Step-6 problem statement). A second,
+//! architecture. A second,
 //! **test-only** `Addon` (`ProbeAddon`) is composed under one
 //! `CompositionDriver` alongside the production drone addon
 //! (`SpatialSim`) and the contract is asserted:
 //!
 //! 1. **Phase order + single trailing advance** — every addon's two
-//!    hooks fire in `pre_core → post_core` order (the addon seam was
-//!    collapsed 4 hooks → 2 at #128), `core.current_tick()` is constant
+//!    hooks (`pre_core`, `post_core`) fire in that order,
+//!    `core.current_tick()` is constant
 //!    within a driver tick and increments by exactly 1 across ticks (⇒
 //!    exactly one trailing `advance_tick`, after all addons).
 //! 2. **Addon isolation + `take_outputs` recovery** — the proven 1s:2d
@@ -30,8 +30,8 @@
 //! drone scenario, so the byte-identical `state_hash` trajectory is a
 //! real proof). The production proof that an `Addon` can *drive* core
 //! through the public seams / mutation API is `SpatialSim` itself — it
-//! *is* an `Addon` doing exactly that, byte-identically, under the full
-//! gate (Step 6a-i). This test is **additive**: it drives the generic
+//! *is* an `Addon` doing exactly that. This test is **additive**: it
+//! drives the generic
 //! `CompositionDriver` API, never the parity-pinned `SpatialSim::tick`
 //! goldens.
 
@@ -262,7 +262,7 @@ fn composition_addon_isolation_and_take_outputs_recovery() {
     );
     // Full structural equality — every field of every per-tick
     // `NetworkOutputs` (the wire payload), not a length projection
-    // (GH #150 review: equal lengths could mask differing payloads
+    // (equal lengths could mask differing payloads
     // that equal state hashes don't constrain).
     assert_eq!(
         out_a, out_b,
@@ -341,7 +341,7 @@ fn composition_negative_control_probe_only_advances_core() {
     }
 }
 
-/// GH #156 — the scheduler worker is joined inside `post_core` (the
+/// The scheduler worker is joined inside `post_core` (the
 /// pipeline barrier), so when `CompositionDriver::run` returns the
 /// addon is quiescent: the between-tick capture surfaces
 /// (`state_hash` / `spatial_snapshot` / save) see the COMPLETE
@@ -365,7 +365,7 @@ fn composition_worker_joined_and_state_quiescent_after_run() {
             "post_core's barrier must join the worker before run() returns"
         );
         // `last_outputs` is non-projected scratch: draining it must not
-        // move the hash (MF2 — excluded from spatial_snapshot by
+        // move the hash (excluded from spatial_snapshot by
         // construction).
         let h0 = spatial.state_hash(&universe);
         let _ = spatial.take_outputs();
@@ -392,10 +392,10 @@ fn composition_worker_joined_and_state_quiescent_after_run() {
 
 /// Test-only [`Addon`] that pushes one `EnqueuedEffect` to a known
 /// `(segment, tick)` during `pre_core`, tagged by `marker`. Closes the
-/// `closed-core-boundary.md` §5 chain from "hooks fire in addon slice
+/// chain from "hooks fire in addon slice
 /// order" to "the per-segment apply queue ends up in addon-slice push
-/// order" — the property that obviated the `AddonIndex` discriminator
-/// proposed by the (wontfix) sibling issue #110.
+/// order" — the property that makes a per-addon queue discriminator
+/// unnecessary (see `docs/claude/closed-core-boundary.md`).
 struct EnqueuingAddon {
     segment: SegmentId,
     marker: u32,
@@ -421,7 +421,7 @@ impl Addon for EnqueuingAddon {
                             slot: StationSlotId(0),
                         },
                     },
-                    // #119: stamp value doesn't matter for this test
+                    // Stamp value doesn't matter for this test
                     // (qty=0; the apply skip on station=NONE / gen mismatch
                     // produces the same observable as the gated apply).
                     // The test fingerprints the queue via `correlation`,
@@ -437,8 +437,8 @@ impl Addon for EnqueuingAddon {
 }
 
 fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec<u32> {
-    // GH #157: core's wave drained the current tick's key during the
-    // driver run, incrementing the per-segment #121 drain counter.
+    // Core's wave drained the current tick's key during the
+    // driver run, incrementing the per-segment drain counter.
     // This helper models a BETWEEN-TICK embedder drain of a far-future
     // key — reset the counters first (exactly what the next driver
     // tick would do); the counter guards TICK-TIME double drains.
@@ -464,10 +464,9 @@ fn drain_markers_at(universe: &Universe, segment: SegmentId, tick: Ticks) -> Vec
 /// slice flips**, ruling out any incidental same-order coincidence. This
 /// is the executable teeth behind
 /// [`closed-core-boundary.md`](../../../docs/claude/closed-core-boundary.md)
-/// §5's "cross-consumer determinism falls out of the orchestrator's
-/// fixed Addon order + `Vec::push`, no queue-level discriminator
-/// needed" — the property that obviated the (wontfix) issue #110
-/// `AddonIndex` proposal.
+/// §5's "orchestrator's fixed Addon order + `Vec::push`, no queue-level
+/// discriminator needed" — the property that makes a per-addon queue
+/// discriminator unnecessary.
 ///
 /// The test runs **without** [`SpatialSim`] in the slice so nothing
 /// drains the queue at `current_tick`; the pushes land at a far-future
@@ -528,20 +527,17 @@ fn composition_push_order_matches_addon_slice_order() {
 }
 
 // =============================================================================
-// D3 post-Phase-7 review — `structural_log` channel-ownership runtime
-// enforcement.
+// `structural_log` channel-ownership runtime enforcement.
 // =============================================================================
 //
 // The tick-level `Universe::drain_structural_log` channel is
-// debug-asserted to a single drain per orchestrator tick. Pre-#128 the
-// four-hook trait gave `reconcile` a `&mut Universe`, so the contract
-// guarded a composition addon draining the channel in its hook.
-// **Post-#128 the two hooks take `&Universe`, so no addon CAN drain the
-// tick-level channel in-hook — it is compile-time enforced** (an
+// debug-asserted to a single drain per orchestrator tick.
+// **The two `Addon` hooks take `&Universe`, so no addon CAN drain the
+// tick-level channel in-hook — that is compile-time enforced** (an
 // `&Universe` hook cannot call the `&mut self` drain). Production drains
 // it per-commit inside `SpatialSim::commit_segment_batch_paired` (via
 // the `_per_commit` bypass variant, which does not touch the counter).
-// The runtime debug-assert therefore now guards a DIRECT `&mut Universe`
+// The runtime debug-assert therefore guards a DIRECT `&mut Universe`
 // caller (e.g. an embedder) that drains the tick-level channel more than
 // once between the orchestrator's per-tick
 // `reset_per_tick_drain_counters` — so this regression drives the
@@ -570,8 +566,8 @@ fn solitary_structural_drain_is_allowed() {
 #[should_panic(expected = "channel-ownership contract violated")]
 fn two_structural_drains_in_one_tick_trip_assert() {
     // Two tick-time drains of `structural_log` between resets MUST trip
-    // the D3 channel-ownership debug-assert. Post-#128 the `Addon` hooks
-    // are `&Universe`, so this can no longer arise from composing two
+    // the channel-ownership debug-assert. The `Addon` hooks
+    // are `&Universe`, so this cannot arise from composing two
     // draining addons — it models a direct `&mut Universe` caller
     // (embedder) draining the tick-level channel twice in one tick.
     let mut universe = Universe::new_sequential();
@@ -582,20 +578,19 @@ fn two_structural_drains_in_one_tick_trip_assert() {
 }
 
 // =============================================================================
-// Post-#118 review #121 footgun-2 — per-segment channel-ownership
-// runtime enforcement.
+// Per-segment channel-ownership runtime enforcement.
 // =============================================================================
 //
-// Same shape as the D3 tests above, but for the four per-segment
-// drain channels:
-//   * `SegmentPortState::drain_effects_at` — **core-owned** as of
-//     GH #157: the sole tick-time drainer is the wave-head
+// Same shape as the structural-log tests above, but for the four
+// per-segment drain channels:
+//   * `SegmentPortState::drain_effects_at` — **core-owned**:
+//     the sole tick-time drainer is the wave-head
 //     `Segment::apply_due_port_effects`; ANY addon tick-time drain is
 //     the second call and trips the assert (see
 //     `addon_draining_effects_trips_assert_core_owns_channel`).
 //   * `Segment::take_port_observables` — addon-drained (`post_core`).
 //   * `Segment::take_applied_port_withdraws` — addon-drained
-//     (`post_core`, GH #157).
+//     (`post_core`).
 //   * `SegmentSpatialState::drain_scheduler_events_at` — addon-drained
 //     (`pre_core`).
 //
@@ -607,7 +602,7 @@ fn two_structural_drains_in_one_tick_trip_assert() {
 // `CompositionDriver::run` + `SpatialSim::pre_core` respectively).
 
 /// Test-only addon that drains `port.drain_effects_at(current_tick)`
-/// on every segment from its `pre_core` hook. GH #157: core owns this
+/// on every segment from its `pre_core` hook. Core owns this
 /// channel (the wave-head apply is the sole legal drainer), so even a
 /// SINGLE instance of this addon trips the per-segment debug-assert —
 /// at the wave drain, which finds the counter already incremented.
@@ -637,7 +632,7 @@ impl Addon for PortObservablesDrainingAddon {
 }
 
 /// Test-only addon that drains `take_applied_port_withdraws` on every
-/// segment from its `post_core` hook (the GH #157 observation channel
+/// segment from its `post_core` hook (the observation channel
 /// `SpatialSim::post_core` consumes in production).
 struct AppliedWithdrawsDrainingAddon;
 impl Addon for AppliedWithdrawsDrainingAddon {
@@ -656,7 +651,7 @@ fn solitary_per_segment_drains_reset_between_ticks() {
     // the per-tick reset (driven from `CompositionDriver::run` /
     // `SpatialSim::pre_core`) must clear the per-segment counters so
     // the second tick's drain stays under the contract. (No
-    // `EffectsDrainingAddon` here — GH #157 made core the effect-queue
+    // `EffectsDrainingAddon` here — core is the effect-queue
     // drainer, so any tick-time addon drain on that channel trips.)
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
@@ -685,7 +680,7 @@ fn solitary_per_segment_drains_reset_between_ticks() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "channel-ownership contract violated")]
 fn addon_draining_effects_trips_assert_core_owns_channel() {
-    // GH #157: core owns the effect-queue drain (the wave-head
+    // Core owns the effect-queue drain (the wave-head
     // `Segment::apply_due_port_effects`). A SINGLE addon draining the
     // channel tick-time makes the wave drain the second call — the
     // per-segment channel-ownership debug-assert trips inside the
@@ -703,10 +698,9 @@ fn addon_draining_effects_trips_assert_core_owns_channel() {
 #[cfg(debug_assertions)]
 #[should_panic(expected = "channel-ownership contract violated")]
 fn two_addons_both_draining_applied_withdraws_trips_assert() {
-    // Two tick-time draining addons on the GH #157 applied-withdraw
+    // Two tick-time draining addons on the applied-withdraw
     // observation channel: the second drain in the same orchestrator
-    // tick MUST trip the per-segment channel-ownership debug-assert
-    // (#121 pattern).
+    // tick MUST trip the per-segment channel-ownership debug-assert.
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
     let _ = universe
@@ -726,8 +720,7 @@ fn two_addons_both_draining_applied_withdraws_trips_assert() {
 fn two_addons_both_draining_port_observables_trips_assert() {
     // Two tick-time draining addons on the same channel: the second
     // drain in the same orchestrator tick MUST trip the per-segment
-    // channel-ownership debug-assert (post-#118 review #121
-    // footgun-2).
+    // channel-ownership debug-assert.
     let mut universe = Universe::new_sequential();
     let world = universe.add_world(WorldCoords::default());
     let _ = universe
@@ -742,29 +735,31 @@ fn two_addons_both_draining_port_observables_trips_assert() {
 }
 
 // =============================================================================
-// Post-#118 review #121 footgun-1 — substrate `PortDeposit` namespace
+// Substrate `PortDeposit` namespace
 // isolation: a second composition addon's colliding-correlation
 // `PortDeposit` MUST NOT touch the drone's `pending_requests`.
 // =============================================================================
 //
-// Pre-fix `apply_core_effect`'s `PortDeposit` arm did
+// The hazard: if the `PortDeposit` apply did
 // `spatial.pending_requests.remove(&ee.correlation)` unconditionally,
-// which silently corrupted the drone's reservation ledger if a second
-// addon emitted a `PortDeposit` with a colliding correlation. The fix
-// relocates the cleanup to a drone-private `SchedulerEventKind::DeliveryCleanup`
-// event on `scheduler_apply_queue` (drone enum, drone-owned queue).
+// a second addon emitting a `PortDeposit` with a colliding correlation
+// would silently corrupt the drone's reservation ledger. Instead the
+// cleanup is a drone-private `SchedulerEventKind::DeliveryCleanup`
+// event on `scheduler_apply_queue` (drone enum, drone-owned queue) —
+// the substrate seam is namespace-agnostic.
 //
 // This regression test composes the production `SpatialSim` with a
 // test-only addon that DELIBERATELY enqueues a substrate `PortDeposit`
 // with a correlation matching a live drone `pending_requests` entry,
-// then asserts the drone's pending is INTACT post-fix.
+// then asserts the drone's pending is INTACT.
 
 /// Test-only addon that enqueues a single substrate `PortDeposit` on
 /// `target_port` at `target_tick`, with the supplied `correlation` and
 /// `qty`. `target_port` is set to the demander's real `(station, slot)`
-/// captured from the live `pending_requests` entry. The #121 tests use
+/// captured from the live `pending_requests` entry. The namespace
+/// tests use
 /// `qty: 0` (`add_items` no-op — only the `pending_requests` side
-/// effect matters); the GH #157 dissolution test uses `qty > 0` to
+/// effect matters); the dissolution test uses `qty > 0` to
 /// observe the application itself.
 struct CollidingDepositAddon {
     target_port: CorePort,
@@ -784,7 +779,7 @@ impl Addon for CollidingDepositAddon {
             .expect("segment exists");
         let mut seg = seg_arc.lock().expect("segment lock poisoned");
         let port = seg.port_state_mut();
-        // #119: read the current generation under the held lock so the
+        // Read the current generation under the held lock so the
         // stamp matches the slot we're enqueuing against. The test
         // exercises a colliding-correlation `PortDeposit` against a
         // live station — gen-stamping with the live value means apply
@@ -861,20 +856,19 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
     // Compose [CollidingDepositAddon, SpatialSim]. The addon enqueues
     // its colliding `PortDeposit` at the tick about to be processed
     // (== universe's current_tick), targeting the demander's real
-    // `(station, slot)` captured from the live pending. Pre-fix the
-    // cleanup keyed on `cp.port.station/slot` (the deposit's port), so
-    // SAME-port collisions still corrupted `pending_requests` via the
-    // destructive `.remove`. Post-fix the substrate seam is
-    // namespace-agnostic ⇒ the cleanup doesn't run at all.
+    // `(station, slot)` captured from the live pending — so even a
+    // port-keyed cleanup would collide. The substrate seam is
+    // namespace-agnostic ⇒ no drone cleanup runs on this deposit.
     //
-    // GH #157: slice order no longer affects when the deposit applies —
+    // Slice order does not affect when the deposit applies —
     // core drains the effect queue at the wave head, after every
     // addon's `pre_core`, so a same-tick enqueue from EITHER slice
-    // position is applied this tick (the dissolution is pinned by
+    // position is applied this tick (pinned by
     // `same_tick_deposit_applies_in_both_slice_orders` below). The
     // deposit is applied via the wave-head
-    // `Segment::apply_due_port_effects` — the path whose pre-#121
-    // inline `pending_requests.remove` this test guards.
+    // `Segment::apply_due_port_effects` — the path a destructive
+    // inline `pending_requests.remove` would corrupt; this test guards
+    // against its reintroduction.
     let next_tick = universe.current_tick();
     let mut collider = CollidingDepositAddon {
         target_port: CorePort {
@@ -898,7 +892,7 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
         ],
     );
 
-    // Post-fix: the substrate `PortDeposit` arm no longer touches
+    // The substrate `PortDeposit` arm does not touch
     // `pending_requests`. The drone-private `DeliveryCleanup` events
     // ride `scheduler_apply_queue` (which `CollidingDepositAddon`
     // never writes to). So the victim's pending MUST be intact.
@@ -913,10 +907,10 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
     assert_eq!(
         pending_after,
         Some(pending_before),
-        "post-#121 footgun-1: a colliding substrate `PortDeposit` from a \
+        "a colliding substrate `PortDeposit` from a \
          non-drone composition addon MUST NOT remove the drone's pending_requests \
-         entry. Pre-fix the inline `pending_requests.remove(&ee.correlation)` \
-         inside `apply_core_effect`'s `PortDeposit` arm destroyed it silently.",
+         entry (an inline `pending_requests.remove(&ee.correlation)` in the \
+         `PortDeposit` apply arm would destroy it silently)",
     );
 }
 
@@ -925,7 +919,7 @@ fn substrate_port_deposit_does_not_touch_drone_pending_requests() {
 #[should_panic(expected = "channel-ownership contract violated")]
 fn double_drain_scheduler_events_trips_assert() {
     // Direct double-drain of the addon-resident scheduler-event
-    // channel (post-#118 review #121 footgun-2). The reset happens
+    // channel. The reset happens
     // inside `SpatialSim::pre_core` (the drone addon owns this
     // channel) — since `SpatialSim` is excluded here, no reset
     // happens, and a second drain trips the per-segment debug-assert.
@@ -949,31 +943,32 @@ fn double_drain_scheduler_events_trips_assert() {
 }
 
 // =============================================================================
-// #152 — stale-key debug-asserts on the tick-keyed apply queues.
+// Stale-key debug-asserts on the tick-keyed apply queues.
 // =============================================================================
 //
 // The tick-keyed drains remove exactly their own key (`BTreeMap::remove`),
 // so an entry whose drain tick has already passed can never fire — it
 // would sit in the (serialized) queue forever, identically on both
 // lockstep peers, invisible to every other assert (the channel-ownership
-// counters catch DOUBLE drains, not MISSED entries). The #152 stale-key
+// counters catch DOUBLE drains, not MISSED entries). The stale-key
 // debug-asserts turn that silent permanent leak into a deterministic
-// panic on the next drain. GH #157 moved the substrate drain to the
-// wave head, which DISSOLVED the historical hazard (a same-tick
-// producer ordered after the draining addon — every `pre_core`
-// enqueue now precedes the drain regardless of slice order; see
-// `same_tick_enqueue_after_spatial_sim_is_applied`); the remaining
-// canonical producer is a same-tick **`post_core`** enqueue (the wave
+// panic on the next drain. Because the substrate drain sits at the
+// wave head, a same-tick `pre_core`
+// enqueue precedes the drain regardless of slice order (see
+// `same_tick_enqueue_after_spatial_sim_leaves_no_stale_key`); the
+// canonical stale-key producer is a same-tick **`post_core`** enqueue
+// (the wave
 // drain for that tick has already run — `post_core` producers must
 // future-stamp). Future-stamped producers stay order-independent
 // (negative control below).
 
-/// GH #157 dissolution pin (slice-order half): the pre-#157 hazard
-/// body — a same-tick producer ordered AFTER `SpatialSim` — now runs
+/// Slice-order half: a same-tick producer ordered AFTER `SpatialSim`
+/// runs
 /// CLEAN. The push lands before the wave-head drain regardless of
 /// slice order, the effect is applied (ABA-skipped here: the marker
 /// targets `StationId::NONE`), and no stale key remains to trip the
-/// next tick's drain. Pre-#157 this exact body tripped the
+/// next tick's drain. If the drain ran in an addon hook instead of
+/// the wave head, this exact body would trip the
 /// "stale effect_apply_queue entry" assert on the next drain.
 #[test]
 fn same_tick_enqueue_after_spatial_sim_leaves_no_stale_key() {
@@ -984,12 +979,10 @@ fn same_tick_enqueue_after_spatial_sim_leaves_no_stale_key() {
         .add_segment(&mut universe, world, SegmentBuilder::new().build())
         .expect("add segment");
 
-    // Each driver tick, `late` (slice-last, AFTER the historical
-    // drainer) pushes at the CURRENT tick during its pre_core; the
+    // Each driver tick, `late` (slice-last, after `SpatialSim`)
+    // pushes at the CURRENT tick during its pre_core; the
     // wave-head drain at that tick picks it up the same tick — clean
-    // on every iteration, no stale key, no panic. (Pre-#157 the first
-    // push landed after SpatialSim's pre_core drain and the second
-    // tick's drain panicked on the leaked key.)
+    // on every iteration, no stale key, no panic.
     for _ in 0..2 {
         let mut late = EnqueuingAddon {
             segment: segment_id,
@@ -1004,7 +997,7 @@ fn same_tick_enqueue_after_spatial_sim_leaves_no_stale_key() {
 }
 
 /// Test-only addon that pushes one qty-0 `PortDeposit` at the CURRENT
-/// tick from its `post_core` hook — the post-#157 stale-key producer
+/// tick from its `post_core` hook — the canonical stale-key producer
 /// (the wave drain for this tick has already run; `post_core`
 /// producers must future-stamp).
 struct PostCoreSameTickEnqueuingAddon {
@@ -1045,7 +1038,7 @@ impl Addon for PostCoreSameTickEnqueuingAddon {
 /// A same-tick `post_core` enqueue lands AFTER the wave drain for that
 /// tick — the next tick's wave drain sees the stale key and panics
 /// (debug builds). This is the in-wave apply contract's "post_core
-/// producers must future-stamp" rule, runtime-backstopped per #152.
+/// producers must future-stamp" rule, runtime-backstopped.
 #[test]
 #[cfg(debug_assertions)]
 #[should_panic(expected = "stale effect_apply_queue entry before drain tick")]
@@ -1094,9 +1087,9 @@ fn future_stamped_enqueue_after_drainer_is_order_independent() {
 
     // Future-stamped (current + 1) qty-0 deposit, fresh non-colliding
     // correlation, ordered AFTER the drainer. (`CollidingDepositAddon`
-    // doubles as a generic one-shot substrate producer here; the
-    // correlation-collision aspect of its #121 home is irrelevant —
-    // post-#121 the substrate seam is namespace-agnostic.)
+    // doubles as a generic one-shot substrate producer here; its
+    // correlation-collision aspect is irrelevant —
+    // the substrate seam is namespace-agnostic.)
     let mut producer = CollidingDepositAddon {
         target_port: CorePort {
             segment: demander_seg,
@@ -1127,8 +1120,8 @@ fn future_stamped_enqueue_after_drainer_is_order_independent() {
 }
 
 // =============================================================================
-// GH #157 — same-tick producer-ordering dissolution + the multi-addon
-// phase-visibility contract (codex round-1 MF1).
+// Same-tick producer-ordering independence + the multi-addon
+// phase-visibility contract.
 // =============================================================================
 
 /// Reads `(station, slot)` item_count on the target segment.
@@ -1149,12 +1142,13 @@ fn slot_item_count(
         .unwrap_or(0)
 }
 
-/// GH #157 dissolution pin (application half): a same-tick qty>0
+/// Application half: a same-tick qty>0
 /// `PortDeposit` from an addon is APPLIED this tick in BOTH slice
 /// orders relative to `SpatialSim` — core's wave-head drain runs after
-/// every addon's `pre_core`, so slice order no longer decides whether
-/// a same-tick effect lands. (Pre-#157, the producer-after-drainer
-/// order silently leaked the entry and panicked the next tick.)
+/// every addon's `pre_core`, so slice order does not decide whether
+/// a same-tick effect lands. (If an addon hook owned the drain, the
+/// producer-after-drainer order would silently leak the entry and
+/// panic the next tick.)
 /// Asserted against a producer-free control universe over the same
 /// tick to isolate the producer's +3 from any scenario-driven drone
 /// delivery on the same station.
@@ -1226,7 +1220,7 @@ fn same_tick_deposit_applies_in_both_slice_orders() {
             control_count + 3,
             "the same-tick deposit must be applied this tick \
              (producer_first={producer_first}) — slice order is irrelevant under the \
-             GH #157 wave-head drain"
+             wave-head drain"
         );
         // No stale key leaked: the next tick's wave drain is clean.
         spatial.tick(&mut universe);
@@ -1254,13 +1248,13 @@ impl Addon for SlotObservingAddon {
     }
 }
 
-/// GH #157 phase-visibility contract (codex round-1 MF1): **no**
+/// Phase-visibility contract: **no**
 /// addon's `pre_core` observes same-tick applied substrate effects —
 /// they become visible from the wave onward, uniformly, regardless of
-/// the observer's slice position relative to `SpatialSim`. Pre-#157 an
-/// addon ordered AFTER `SpatialSim` saw the applied effects in its own
-/// `pre_core` (the drone addon's pre_core drain had already run);
-/// post-#157 both orders see {pre_core: stale, post_core: applied}.
+/// the observer's slice position relative to `SpatialSim`: both orders
+/// see {pre_core: stale, post_core: applied}. (If the drone addon's
+/// `pre_core` owned the drain, an addon ordered AFTER `SpatialSim`
+/// would see the applied effects in its own `pre_core`.)
 #[test]
 fn no_pre_core_observes_same_tick_substrate_effects() {
     for observer_first in [true, false] {

@@ -1,30 +1,21 @@
-//! Phase 2A — `UniverseContext` extraction / apply round trip.
+//! `UniverseContext` extraction / apply round trip.
 //!
 //! Universe-tier state lifts cleanly off the server-mode `Universe`,
 //! ships through rkyv, and reapplies onto a fresh client-mode
 //! `Universe` with no observable difference. World per-segment /
 //! power state is *not* covered here — that's the per-world bundle's
-//! job (Phase 2I).
+//! (`WorldSnapshotBundle`) job.
 //!
-//! factory-spatial Step 5c-ii (Pass 3, §3.2): relocated verbatim from
-//! `factory-core`'s in-`src` `orchestrator.rs::universe_context_tests`.
-//! It is *genuinely spatial* (drives `SpatialSim::{
-//! spatial_universe_context, apply_spatial_universe_context,
-//! upsert_active_flight, add_drone_network, set_drone_apply_delay,
-//! drone_network_count, active_flights, network_config_count}`), so a
-//! factory-core in-`src` `#[cfg(test)]` module can't compile it (the
-//! verified dev-dep cycle). As a `factory-spatial` integration test a
-//! single `factory_core` instance is in play ⇒ the type-split does
-//! not arise. The assertions are **verbatim `9dde7f1`** (post the
-//! Step-5a-ii `Spatial*` split — the drone/spatial universe-tier
-//! fields moved off `UniverseContext` onto `SpatialUniverseContext`);
-//! only the round-trip *vehicle* (the moved-to-`SpatialSim` API + the
-//! `Universe` `pub` accessors replacing the pre-move `use super::*;`
-//! private-field reads — `current_tick()`, `next_segment()`,
-//! `research_caps()`, `world_count()`, `worlds_iter()`,
-//! `research_blocked_bitmap()`, and `SpatialSim::network_config_count()`
-//! for the ex-`Universe.network_config_ids.len()` compare) and the
-//! crate paths changed.
+//! These live as `factory-spatial` integration tests rather than a
+//! factory-core in-`src` `#[cfg(test)]` module because they drive
+//! `SpatialSim::{spatial_universe_context,
+//! apply_spatial_universe_context, upsert_active_flight,
+//! add_drone_network, set_drone_apply_delay, drone_network_count,
+//! active_flights, network_config_count}` — `factory-core` carries no
+//! `factory-spatial` edge (closed-core boundary), so factory-core
+//! tests cannot name `SpatialSim`. The drone/spatial universe-tier
+//! fields live on `SpatialUniverseContext`, the sibling of core's
+//! `UniverseContext`.
 
 use factory_core::world::{Universe, UniverseContext};
 use factory_spatial::{SpatialSim, SpatialUniverseContext};
@@ -88,22 +79,22 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
 
 /// Server universe → context → fresh client universe; assert
 /// universe-tier fields match. Per-world simulation state is
-/// intentionally not covered (Phase 2I).
+/// intentionally not covered (that's `WorldSnapshotBundle`'s job).
 #[test]
 fn universe_context_round_trip() {
     let (server, s_server) = seeded_server_universe();
     let ctx = server.universe_context_snapshot();
-    // factory-spatial Step 5a-ii: the drone/spatial universe-tier
-    // fields (`drone_apply_delay`, `drone_networks`,
-    // `network_config_ids`/`active_flights` projection) moved off
-    // `UniverseContext` onto the sibling `SpatialUniverseContext`.
+    // The drone/spatial universe-tier fields (`drone_apply_delay`,
+    // `drone_networks`, `network_config_ids`/`active_flights`
+    // projection) live on the sibling `SpatialUniverseContext`,
+    // not `UniverseContext`.
     // Round-trip + apply BOTH halves so the drone assertions below
     // still exercise genuine wire survival (the two appliers touch
     // disjoint fields; order between them is immaterial).
     let spatial = s_server.spatial_universe_context(&server);
 
-    // rkyv round-trip the payload — this is what'll happen over
-    // the wire in Phase 2B.
+    // rkyv round-trip the payload — the wire shape the server's
+    // resync path ships.
     let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&ctx).unwrap();
     let rt: UniverseContext =
         rkyv::from_bytes::<UniverseContext, rkyv::rancor::Error>(&bytes).unwrap();
@@ -165,7 +156,7 @@ fn universe_context_round_trip() {
 }
 
 /// Re-applying the same context produces no observable change in
-/// universe-tier fields (idempotence — codex F10).
+/// universe-tier fields (idempotence).
 #[test]
 fn universe_context_idempotent_double_apply() {
     let (server, _s_server) = seeded_server_universe();
@@ -175,8 +166,8 @@ fn universe_context_idempotent_double_apply() {
     // The spatial half is intentionally never applied here (this
     // case exercises core `apply_universe_context` idempotence);
     // the mirror stays empty across both applies, so the drone
-    // count / flight count assertions remain the byte-identical
-    // empty-vs-empty idempotence check they were pre-5c-ii.
+    // count / flight count assertions are an empty-vs-empty
+    // idempotence check.
     let s_client = SpatialSim::new_client_mirror();
     client.apply_universe_context(ctx.clone());
     let tick_after_first = client.current_tick();
@@ -221,9 +212,9 @@ fn universe_context_apply_replaces_world_coords() {
 
 /// Worlds present in the context but missing locally are minted
 /// with empty per-world state. The per-world simulation slice
-/// (segments, power networks) arrives later via
-/// `WorldSnapshotBundle` in Phase 2I; the placeholder world is
-/// just the metadata bucket.
+/// (segments, power networks) arrives separately via
+/// `WorldSnapshotBundle`; the placeholder world is just the
+/// metadata bucket.
 #[test]
 fn universe_context_apply_creates_missing_world() {
     let (server, _s_server) = seeded_server_universe();
@@ -243,8 +234,8 @@ fn universe_context_apply_creates_missing_world() {
 }
 
 /// `set_current_tick` advances the universe cursor unconditionally.
-/// Used by the client `ResyncComplete` apply path (Phase 2J) once
-/// the per-world bundles have landed.
+/// Used by the client `ResyncComplete` apply path once the
+/// per-world bundles have landed.
 #[test]
 fn set_current_tick_advances_cursor() {
     let mut client = Universe::new_client();
@@ -254,10 +245,8 @@ fn set_current_tick_advances_cursor() {
 }
 
 /// The bare spatial extractor leaves `assigned_worlds` empty —
-/// that field is filled per-recipient by Phase 2B's server-side
-/// wrapper (`build_spatial_universe_context_snapshot`).
-/// factory-spatial Step 5a-ii relocated it onto
-/// `SpatialUniverseContext`.
+/// that field is filled per-recipient by the server-side wrapper
+/// (`factory-server`'s `build_spatial_universe_context_snapshot`).
 #[test]
 fn bare_extractor_leaves_assigned_worlds_empty() {
     let (server, s_server) = seeded_server_universe();
@@ -265,10 +254,9 @@ fn bare_extractor_leaves_assigned_worlds_empty() {
     assert!(spatial.assigned_worlds.is_empty());
 }
 
-/// `last_drone_apply_tick` is stamped equal to `current_tick` at
-/// extraction time (now on `SpatialUniverseContext`, 5a-ii). The
-/// receiving client uses it to reject older buffered drone outputs
-/// as replays.
+/// `last_drone_apply_tick` (on `SpatialUniverseContext`) is stamped
+/// equal to `current_tick` at extraction time. The receiving client
+/// uses it to reject older buffered drone outputs as replays.
 #[test]
 fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
     let (server, s_server) = seeded_server_universe();
@@ -276,11 +264,11 @@ fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
     assert_eq!(spatial.last_drone_apply_tick, server.current_tick());
 }
 
-/// `drone_apply_delay` floors at 1 on apply, mirroring the floor
-/// in `Universe::set_drone_apply_delay` and the rehydrate path in
-/// `apply_spatial_snapshot`. factory-spatial Step 5a-ii relocated
-/// the field + the `.max(1)` floor onto
-/// `apply_spatial_universe_context`.
+/// `drone_apply_delay` floors at 1 on apply
+/// (`policy::clamp_drone_apply_delay` in
+/// `apply_spatial_universe_context`) — the same clamp
+/// `SpatialSim::set_drone_apply_delay` and the rehydrate path in
+/// `apply_spatial_snapshot` use.
 #[test]
 fn apply_universe_context_floors_drone_apply_delay() {
     let (server, s_server) = seeded_server_universe();

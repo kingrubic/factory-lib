@@ -1,4 +1,4 @@
-//! Universe-level `state_hash` determinism regression tests for gh #68.
+//! Universe-level `state_hash` determinism regression tests.
 //!
 //! These tests cover the orchestrator's drone-merge phase
 //! (`drone_coord::collect_pending_from_segments`, `SupplierCache::find_supplier*`,
@@ -39,16 +39,18 @@ const FLUID_TPC: u16 = 10;
 const FLUID_FACTORY_POWER: Power = 100;
 
 // =========================================================================
-// Drone — multi-segment + drone-merge phase determinism (gh #68)
+// Drone — multi-segment + drone-merge phase determinism
 // =========================================================================
 
 /// Builds a 1-supplier:2-demander Universe on a single drone network.
 ///
-/// Topology mirrors `tests/world/complex_integration.rs:54-251` but adds a
-/// second demander on the same network — the same shape that previously
-/// triggered the `drone/mod.rs` timeout panic before the network-side
-/// `expire_old_demands` path landed. Three independent power networks
-/// ensure orchestrator Phase 1 iterates more than one `PowerNetwork` and
+/// Topology mirrors `tests/world/complex_integration.rs` but adds a
+/// second demander on the same network — the shape that stresses the
+/// network-side `expire_old_demands` path (a demand that can never
+/// match must expire instead of panicking a timeout assert).
+/// Three independent power networks
+/// ensure the orchestrator's power phase iterates more than one
+/// `PowerNetwork` and
 /// serializes them deterministically into the snapshot.
 fn build_drone_universe(thread_count: usize) -> (Universe, SpatialSim) {
     let mut universe = if thread_count == 1 {
@@ -168,7 +170,7 @@ fn world_state_hash_drone_determinism_parallel() {
 }
 
 // =========================================================================
-// GH #157 — post_core worker-broadcast equivalence (workers 1 vs 4)
+// post_core worker-broadcast equivalence (workers 1 vs 4)
 // =========================================================================
 
 /// Runs the drone scenario at `thread_count` and returns the per-tick
@@ -189,9 +191,10 @@ fn drone_trajectories(thread_count: usize) -> (Vec<u64>, Vec<u64>) {
     (state_traj, wake_traj)
 }
 
-/// GH #157 parallelized the addon's `post_core` (the per-segment
+/// The addon's `post_core` (the per-segment
 /// post-gen loop + the capacity-scatter half of
-/// `sync_capacity_and_swap`) over the simulation workers. The state AND
+/// `sync_capacity_and_swap`) runs parallelized over the simulation
+/// workers. The state AND
 /// wake trajectories must be worker-count-INVARIANT: workers 1 vs 4,
 /// cross-compared every tick. (The `*_determinism_*` siblings above
 /// only compare same-config runs — they would miss a deterministic-but-
@@ -219,7 +222,7 @@ fn drone_parallel_trajectory_matches_sequential() {
     }
 }
 
-/// GH #157: duplicate SAME-key `CapacityUpdate`s within one gather
+/// Duplicate SAME-key `CapacityUpdate`s within one gather
 /// batch resolve by position (`SupplierCache::apply_updates`
 /// REPLACE-per-key — last wins), and the resolution is worker-count
 /// invariant: the gather stays sequential in `all_segments_with_ids()`
@@ -303,7 +306,7 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
     );
 }
 
-/// Reproduces the gh #68 panic shape: 1 supplier seeded with finite items,
+/// Repro shape: 1 supplier seeded with finite items,
 /// 2 demanders pulling from it. Once the supplier slot drains, demander B's
 /// request can never match; the network-side `expire_old_demands` path
 /// must release the segment-side reservation cleanly so the simulation
@@ -338,15 +341,15 @@ fn world_state_hash_detects_drone_mutation() {
     );
 }
 
-/// Catches the original `expire_old_demands` regression where the
-/// orchestrator never advanced `DroneNetwork::current_tick`, leaving age
-/// arithmetic to compare `request.tick > 0` against a frozen `0` and
+/// Pins `DroneNetwork::current_tick` advancement: if the
+/// orchestrator never advanced it, age
+/// arithmetic would compare `request.tick > 0` against a frozen `0` and
 /// either keep demands forever (`request.tick == 0`) or expire them
 /// instantly (`request.tick > 0`). Both bug directions are observable as
 /// a stuck `DroneNetwork::current_tick`.
 ///
 /// The network's tick is set to the pipeline's ENQUEUE tick — under
-/// the GH #156 pipeline that is `spawn_tick + 1`, the tick the
+/// the one-tick-deep scheduler pipeline that is `spawn_tick + 1`, the tick the
 /// worker's outputs will be enqueued at (see
 /// `run_drone_networks_with_pending`'s split-clock doc). A job handed
 /// off during tick N runs with `enqueue_tick` N+1, and the trailing

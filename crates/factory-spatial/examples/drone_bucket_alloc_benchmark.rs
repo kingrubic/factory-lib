@@ -1,22 +1,22 @@
-//! #126 substrate-bucket allocation microbenchmark.
+//! Substrate-bucket allocation microbenchmark.
 //!
-//! Confirms the allocation reduction claimed by **#126** — the per-segment
-//! substrate bucket in `SpatialSim::enqueue_outputs`
-//! switching its value type from `(Ticks, EffectKind, FlightInfo)`
-//! (a full `FlightInfo` copied by value, 3 copies/flight since #119
-//! codex Amendment 3) to `(Ticks, EffectKind, usize)` (a `usize` index
-//! into `outputs.flights`).
+//! Quantifies the allocation saving of the per-segment substrate
+//! bucket in `SpatialSim::enqueue_outputs` carrying
+//! `(Ticks, EffectKind, usize)` (a `usize` index into
+//! `outputs.flights` — the production layout) instead of
+//! `(Ticks, EffectKind, FlightInfo)` (a full `FlightInfo` copied by
+//! value, 3 copies/flight).
 //!
-//! This is a true *micro*benchmark: it isolates only the data structure
-//! #126 changed. It reconstructs the bucket the same way
+//! This is a true *micro*benchmark: it isolates only the bucket data
+//! structure. It reconstructs the bucket the same way
 //! `SpatialSim::collect_flight_events` does — three pushes per flight
 //! (`EnergyWithdraw` + `Withdraw` on the supplier segment, `Deposit` on
 //! the demander segment) keyed by target segment — and builds it BOTH
 //! ways at a representative scale, under a counting global allocator, so
 //! the per-tick transient-allocation delta is measured directly rather
 //! than estimated. The downstream `core_effect_for` construction (which
-//! happens later inside the per-segment lock) is identical before and
-//! after #126, so it is intentionally excluded from the comparison.
+//! happens later inside the per-segment lock) is identical for both
+//! layouts, so it is intentionally excluded from the comparison.
 //!
 //! ## Usage
 //!
@@ -24,8 +24,8 @@
 //! cargo run --release --example drone_bucket_alloc_benchmark -- --flights 1000 --segments 16
 //! ```
 //!
-//! Default scale (`--flights 1000`) matches the K=1000 flights/tick figure
-//! the issue cites (~336 KB/tick by-value vs the index bucket).
+//! Default scale (`--flights 1000`) is the K=1000 flights/tick reference
+//! load (~336 KB/tick by-value vs the index bucket).
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::collections::BTreeMap;
@@ -153,7 +153,8 @@ fn make_flights(k: usize, segments: usize) -> Vec<FlightInfo> {
 // The two bucket builders (faithful to collect_flight_events' 3 pushes)
 // =============================================================================
 
-/// Pre-#126 bucket: `FlightInfo` carried by value (3 copies/flight).
+/// By-value bucket: `FlightInfo` carried by value (3 copies/flight).
+/// The rejected layout, kept here only as the comparison baseline.
 fn build_by_value(
     flights: &[FlightInfo],
 ) -> BTreeMap<SegmentId, Vec<(Ticks, EffectKind, FlightInfo)>> {
@@ -179,7 +180,8 @@ fn build_by_value(
     buckets
 }
 
-/// Post-#126 bucket: `usize` index into the caller's `flights` slice.
+/// By-index bucket: `usize` index into the caller's `flights` slice
+/// (the production layout in `SpatialSim::enqueue_outputs`).
 fn build_by_index(flights: &[FlightInfo]) -> BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>> {
     let mut buckets: BTreeMap<SegmentId, Vec<(Ticks, EffectKind, usize)>> = BTreeMap::new();
     for (idx, flight) in flights.iter().enumerate() {
@@ -260,15 +262,15 @@ fn main() {
     let new_entry = std::mem::size_of::<(Ticks, EffectKind, usize)>();
     let flight_size = std::mem::size_of::<FlightInfo>();
 
-    println!("=== #126 substrate-bucket allocation microbenchmark ===");
+    println!("=== substrate-bucket allocation microbenchmark ===");
     println!(
         "scale: {} flights/tick across {} segments, {} reps\n",
         cfg.flights, cfg.segments, cfg.reps
     );
     println!("--- static sizes (size_of) ---");
     println!("  FlightInfo                              : {flight_size:>4} B");
-    println!("  bucket entry by value (Ticks,Kind,Flight): {old_entry:>4} B   [pre-#126]");
-    println!("  bucket entry by index (Ticks,Kind,usize) : {new_entry:>4} B   [post-#126]");
+    println!("  bucket entry by value (Ticks,Kind,Flight): {old_entry:>4} B   [rejected baseline]");
+    println!("  bucket entry by index (Ticks,Kind,usize) : {new_entry:>4} B   [production layout]");
     println!(
         "  per-entry shrink                        : {} B ({:.1}x smaller)\n",
         old_entry - new_entry,
@@ -346,7 +348,7 @@ fn main() {
     );
     println!("  build time (best)  : {old_time:.1} us by-value -> {new_time:.1} us by-index");
 
-    // Per-tick projection at the issue's cited K=1000 scale.
+    // Per-tick projection at the K=1000 reference scale.
     if cfg.flights != 1000 {
         let scale = 1000.0 / cfg.flights as f64;
         println!(
@@ -356,12 +358,13 @@ fn main() {
         );
     }
 
-    // Self-check: #126 must shrink the bucket. Fail loudly otherwise.
+    // Self-check: the by-index layout must shrink the bucket. Fail
+    // loudly otherwise.
     assert!(
         new_m.footprint < old_m.footprint,
-        "#126 regression: by-index bucket ({} B) is not smaller than by-value ({} B)",
+        "regression: by-index bucket ({} B) is not smaller than by-value ({} B)",
         new_m.footprint,
         old_m.footprint
     );
-    println!("\nCONFIRMED: #126 by-index bucket is meaningfully smaller.");
+    println!("\nCONFIRMED: by-index bucket is meaningfully smaller.");
 }

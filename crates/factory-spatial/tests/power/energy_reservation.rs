@@ -1,4 +1,4 @@
-//! Integration tests for #118 — substrate-level energy reservation.
+//! Integration tests for substrate-level energy reservation.
 //!
 //! Exercises the reserve/consume/release flow end-to-end against the
 //! production ingress paths (`SpatialSim::enqueue_flight_events` and
@@ -19,9 +19,9 @@ use super::super::common::{self, supplier_buffer_pair};
 const ITEM_A: ItemType = 1;
 
 /// Delegates to the shared [`common::setup_two_segment_pair`] with the
-/// supplier drone count this suite uses (8). See issue #125.
+/// supplier drone count this suite uses (8).
 ///
-/// #129: a flight now requires the supplier to have available cargo to
+/// A flight requires the supplier to have available cargo to
 /// commit (else it is dropped at the outgoing reserve, which would also
 /// roll back the energy reserve). Seed the supply slot with 100 items so
 /// these energy-focused flights commit; the incidental outgoing
@@ -42,7 +42,7 @@ fn setup_supplier_demander(
 }
 
 /// Delegates to the shared 7-arg [`common::synthetic_flight`] with this
-/// suite's fixed `delivery_offset = 2` and `quantity = 1`. See issue #125.
+/// suite's fixed `delivery_offset = 2` and `quantity = 1`.
 fn synthetic_flight(
     supplier_seg: SegmentId,
     demander_seg: SegmentId,
@@ -348,7 +348,7 @@ fn pull_flight_against_unpowered_owner_is_dropped() {
 /// Server-batched ingress: `enqueue_outputs` should reserve energy
 /// for every committed flight inside the supplier-segment lock, then
 /// enqueue substrate effects. Verifies the two-pass design in the
-/// batched path (#118 review fix 1a corroborated path).
+/// batched path.
 #[test]
 fn enqueue_outputs_reserves_in_batched_path() {
     use factory_spatial::drone_coord::NetworkOutputs;

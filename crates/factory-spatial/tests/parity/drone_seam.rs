@@ -1,10 +1,9 @@
 //! Drone-seam parity scenarios.
 //!
-//! These exercise exactly the code paths Steps 1–5 rewrite (the drone
-//! apply path: Dispatch/Pickup/Delivery/Return, demand-gen, capacity
-//! rebroadcast, reservation clear, and the `apply_demand_expired`
-//! disposition matrix) so any byte-identical-behavior divergence is caught
-//! at the tick it happens.
+//! These exercise the drone apply path (Dispatch/Pickup/Delivery/Return,
+//! demand-gen, capacity rebroadcast, reservation clear, and the
+//! `apply_demand_expired` disposition matrix) so any
+//! byte-identical-behavior divergence is caught at the tick it happens.
 
 use super::super::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment,
@@ -162,9 +161,8 @@ fn build_supplier_demander_universe() -> (Universe, SpatialSim) {
 /// Removes the supplier station while a flight is mid-Outbound, driving the
 /// mutation-driven network cleanup (`apply_commit_side_effects` →
 /// `cleanup_drone_network_for_removed_station`, an `OwnerKilled*`
-/// disposition + reservation release + cascade). This is the exact
-/// cancellation/cleanup path Step 1 decomposes and Step 4 relocates;
-/// `wake_traj` here pins the demander/owner wake behavior on cleanup.
+/// disposition + reservation release + cascade). `wake_traj` here
+/// pins the demander/owner wake behavior on cleanup.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
@@ -251,11 +249,11 @@ fn build_cross_world_push_universe() -> (Universe, SpatialSim, factory_types::Wo
 /// `apply_demand_expired` later resolves into a swept Pickup/Delivery/
 /// Return + a re-queued `Return` on the **surviving** supplier segment.
 ///
-/// This pins, on the pre-Step-1 oracle, (a) the cross-world cleanup
-/// ordering, (b) the `Converted` re-queue tick, and (c) the supplier
-/// owner's `Return` wake when the re-queued event finally fires —
-/// the exact behavior Step 1 decomposes (`apply_demand_expired` →
-/// `CancelOp` with `reenqueue`) and Step 4 relocates. The Step-0
+/// This pins (a) the cross-world cleanup ordering, (b) the
+/// `Converted` re-queue tick, and (c) the supplier owner's `Return`
+/// wake when the re-queued event finally fires
+/// (`apply_demand_expired` → `SpatialSim::cancel`, whose `Converted`
+/// arm re-queues a `Return` scheduler event). The
 /// `disposition_apply_matrix` scenario cannot cover this (no segments,
 /// `active_flights` not hashed, no real cascade).
 #[cfg_attr(
@@ -321,8 +319,9 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
 }
 
 /// Pins `apply_demand_expired` across all four `FlightDisposition` arms
-/// (the function Step 1 decomposes into the cancel lane). No segments, so
-/// this isolates the registry/status/sweep behavior into `state_traj`.
+/// (the synchronous-ingress composer feeding the cancel lane). No
+/// segments, so this isolates the registry/status/sweep behavior into
+/// `state_traj`.
 #[cfg_attr(
     not(feature = "wake-trace"),
     ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"

@@ -1,25 +1,12 @@
 //! Item-flow round-trip after a dangling-belt reconnection.
 //!
-//! factory-spatial Step 5c-ii (Pass 3, section 3.2): relocated
-//! **verbatim** from factory-core's in-`src`
-//! `mutation.rs::tests::round_trip_item_flow_after_reconnection` (+
-//! the two local helpers it uses, `empty_segment` and
-//! `TEST_CONFIG_ID`, copied verbatim — the rest of `mutation.rs`'s
-//! `#[cfg(test)] mod tests` is core/`Segment` and STAYS in
-//! factory-core). The test drives `Universe::run` (now
-//! `SpatialSim::tick`), so a factory-core in-`src` `#[cfg(test)]`
-//! module can't compile it (the verified dev-dep cycle). As a
-//! `factory-spatial` integration test a single `factory_core`
-//! instance is in play, so the dev-dep type-split does not arise.
-//! The assertions/values are **byte-exact `9dde7f1`**; the ONLY
-//! changes are: the crate `use` paths (`crate::` becomes
-//! `factory_core::`; the ex-`use super::*;` mutation prelude reduced
-//! to the items this one test/helpers actually use), and the
-//! `universe.run()` loop becoming `spatial.tick(&mut universe)` (one
-//! persistent `SpatialSim::new()` paired with the `Universe` — for a
-//! NON-drone test an empty server `SpatialSim` ticked alongside is
-//! byte-identical to the pre-move single-`Universe` `run()`; every
-//! other `universe.*` call STAYS core, byte-faithful to `9dde7f1`).
+//! Ticks the world via `SpatialSim::tick(&mut universe)` — one
+//! persistent `SpatialSim::new()` paired with the `Universe`; for a
+//! NON-drone test like this one the empty server `SpatialSim` ticked
+//! alongside adds no observable behavior over the bare core tick. It
+//! lives here (not a factory-core in-`src` test) because
+//! `factory-core` carries no `factory-spatial` edge and its tests
+//! cannot name `SpatialSim`.
 
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
@@ -110,15 +97,13 @@ fn round_trip_item_flow_after_reconnection() {
         )
     };
 
-    // factory-spatial Step 5c-ii: `universe.add_segment` → the paired
-    // `spatial.add_segment` (which delegates to `Universe::add_segment`
-    // then seeds the segment's `SegmentSpatialState`). The seed is
-    // mandatory before any `spatial.tick(&mut universe)` — `tick`
-    // iterates `core.all_segments_with_ids()` and `expect`s a
-    // `segment_spatial` entry per segment. Behavior/values are
-    // byte-identical to `9dde7f1`'s `universe.add_segment` +
-    // `universe.run()` (the moved-seam parity oracle proved this);
-    // this NON-drone segment never touches the seeded counter.
+    // Use the paired `spatial.add_segment` (which delegates to
+    // `Universe::add_segment` then seeds the segment's
+    // `SegmentSpatialState`). The seed is mandatory before any
+    // `spatial.tick(&mut universe)` — `tick` iterates
+    // `core.all_segments_with_ids()` and `expect`s a
+    // `segment_spatial` entry per segment. This NON-drone segment
+    // never touches the seeded counter.
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
 
     // Run for a bit - items should be produced but not flow to storage (dangling)

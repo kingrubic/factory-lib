@@ -25,9 +25,9 @@ pub struct CollectedPending {
 
 impl CollectedPending {
     /// `true` iff this tick's collect drained nothing. Used by the
-    /// GH #156 hand-off to skip a no-op scheduler job on network-free
-    /// servers (byte-identical: an all-empty result normalizes to
-    /// `pending_outputs = None` at the barrier anyway).
+    /// scheduler-worker hand-off to skip a no-op scheduler job on
+    /// network-free servers (byte-identical: an all-empty result
+    /// normalizes to `pending_outputs = None` at the barrier anyway).
     pub fn is_empty(&self) -> bool {
         // Destructure so adding a field forces this check to be
         // revisited.
@@ -50,8 +50,8 @@ impl CollectedPending {
 /// the per-tick drone outputs for per-client wire fan-out (see
 /// `docs/claude/drone-subsystem.md` §5). Every field is a scheduler
 /// per-target-segment OUTPUT — the scheduler's inputs (the collected
-/// segment messages) are consumed by the pass and not echoed
-/// (GH #150 review). In client-mirror drivers
+/// segment messages) are consumed by the pass and not echoed.
+/// In client-mirror drivers
 /// (`SpatialSim::is_client_mirror`) the
 /// scheduler does not run and every segment-targeted output Vec
 /// returns empty; the segment-side pre-phase still drains incoming
@@ -65,23 +65,22 @@ impl CollectedPending {
 /// wire-emit phase ships them alongside the scheduler-produced
 /// expirations.
 ///
-/// rkyv-derived (GH #156, scheduler pipeline): the
+/// rkyv-derived because the pipelined scheduler's
 /// decided-but-not-yet-enqueued outputs persist across a save as
 /// `SpatialSnapshot.pending_scheduler_outputs` (every field is a wire
 /// type that already derives `Archive`).
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct NetworkOutputs {
     /// Self-contained cancel ops from networks to route to originating
-    /// segments (factory-spatial Step 5b — was
-    /// `DemandExpiredBatch`). Sourced from both the scheduler's
+    /// segments. Sourced from both the scheduler's
     /// age-based `expire_old_demands` and from mutation-driven cleanup
     /// (e.g. station removal — see
     /// [`crate::network::DroneNetwork::cleanup_for_removed_station`]).
     pub demand_expirations: CancelBatch,
     /// Broadcast-per-flight payloads — the single source of truth for
-    /// per-flight side-effects post-Phase-1.6E. The server enqueues
+    /// per-flight side-effects. The server enqueues
     /// per-segment events from each entry locally via
-    /// `Universe::enqueue_flight_events`; clients receive the same
+    /// `SpatialSim::enqueue_flight_events`; clients receive the same
     /// payload on the wire and apply through the same entry-point.
     pub flights: Vec<FlightInfo>,
 }
@@ -89,7 +88,7 @@ pub struct NetworkOutputs {
 impl NetworkOutputs {
     /// `true` iff every field is empty — equal to `Self::default()`.
     ///
-    /// GH #156: the pipeline barrier normalizes an all-empty decided
+    /// The pipeline barrier normalizes an all-empty decided
     /// result to `pending_outputs = None` (the enqueue side does
     /// `take().unwrap_or_default()`, so `None` ≡ empty by
     /// construction). This keeps the serialized

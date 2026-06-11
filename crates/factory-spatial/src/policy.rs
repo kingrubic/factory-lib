@@ -9,7 +9,7 @@
 //! releases, and every flight-derived deadline must stay inside the
 //! serial-comparison half-range of [`factory_types::tick_is_after`].
 //! Consumer-side policy, deliberately OUTSIDE `factory-core` — the
-//! closed core names no scheduler timing (GH #150 review).
+//! closed core names no scheduler timing.
 
 use factory_types::Ticks;
 
@@ -37,7 +37,7 @@ pub const NETWORK_DEMAND_EXPIRY_TICKS: Ticks = 100;
 /// with a committed flight has its deadline EXTENDED at flight commit
 /// to the flight's demander-delivery tick plus
 /// [`DEMAND_REQUEST_SLACK`], so legitimately long flights never trip
-/// the sweep — the sweep stays a pure message-loss detector (GH #156).
+/// the sweep — the sweep stays a pure message-loss detector.
 ///
 /// Invariant: `DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS +
 /// MAX_DRONE_APPLY_DELAY + 2` — a cancel stamped `tick +

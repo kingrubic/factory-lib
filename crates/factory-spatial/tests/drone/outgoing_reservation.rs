@@ -1,14 +1,14 @@
-//! Integration tests for #129 — outgoing-cargo reservation
-//! (`StationSlots.reserved_outgoing`), the item-side analog of #118's
-//! energy reservation.
+//! Integration tests for outgoing-cargo reservation
+//! (`StationSlots.reserved_outgoing`), the item-side analog of the
+//! substrate-level energy reservation (`reserved_energy`).
 //!
 //! Exercises reserve-at-commit (both ingress paths), the happy-path clear
-//! at `Withdraw`, cancel-lane release, the MF1 stale-cache over-commit
-//! skip + energy rollback, the MF2 external-removal guard, and the
+//! at `Withdraw`, cancel-lane release, the stale-cache over-commit
+//! skip + energy rollback, the external-removal guard, and the
 //! partial-subscription (absent supplier segment) distinction.
 //!
-//! The belt-contended end-to-end case (the actual over-delivery the issue
-//! closes, + the MF4 cancel-resumes-belt wake) lives in
+//! The belt-contended end-to-end case (the over-delivery race itself,
+//! plus the cancel-resumes-belt wake) lives in
 //! `belt_station_integration.rs`; the cancel-release ABA case lives in
 //! `station_slot_aba.rs`.
 
@@ -247,7 +247,7 @@ fn enqueue_outputs_reserves_in_batched_path() {
     assert_eq!(supplier_item_pair(&universe, supplier_seg, 0), (70, 0));
 }
 
-/// MF1: a stale supplier cache can commit a flight against availability a
+/// A stale supplier cache can commit a flight against availability a
 /// belt has since drained. The checked reserve must SKIP such a flight
 /// (no Withdraw/Deposit) and ROLL BACK the energy reserve, so neither
 /// item duplication nor an orphaned energy reservation results. Modeled
@@ -292,7 +292,7 @@ fn stale_cache_overcommit_skips_and_rolls_back_energy() {
     assert_eq!(demander_item_count(&universe, demander_seg, 0), 0);
 }
 
-/// MF2: an external `StationSlotRemoveItems` must respect a live outgoing
+/// An external `StationSlotRemoveItems` must respect a live outgoing
 /// reservation — it can remove at most `available_to_supply` and must NOT
 /// clear `reserved_outgoing` (else committed drone cargo is drained,
 /// recreating over-delivery).
@@ -329,7 +329,7 @@ fn external_remove_respects_reservation() {
     assert_eq!(demander_item_count(&universe, demander_seg, 0), 30);
 }
 
-/// Round-3 final MF: a peer that does NOT hold the supplier segment (a
+/// A peer that does NOT hold the supplier segment (a
 /// partially-subscribed client) must NOT reserve or reject on its account
 /// — it applies only its local projection. Modeled with a PULL flight
 /// whose owner/demander (`src`) is present but whose supplier (`dst`) is

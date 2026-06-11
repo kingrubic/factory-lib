@@ -1,11 +1,11 @@
-//! Integration tests for #119 + C1 follow-up — station-slot reuse ABA defense.
+//! Integration tests for the station-slot reuse ABA defense.
 //!
 //! Exercises the reachable apply / cancel-release ABA scenarios:
-//! * **Substrate side (#119)**: `T1` (energy cancel-release), `T2`/`T3`/`T4`
+//! * **Substrate side**: `T1` (energy cancel-release), `T2`/`T3`/`T4`
 //!   (energy/item-deposit/item-withdraw apply) against the wave-head
-//!   apply (`factory_core::world::Segment::apply_due_port_effects`,
-//!   GH #157) and [`factory_spatial::SpatialSim::cancel`].
-//! * **Spatial side (C1 follow-up)**: `TS1` (Dispatch apply) + `TS2` (Return
+//!   apply (`factory_core::world::Segment::apply_due_port_effects`)
+//!   and [`factory_spatial::SpatialSim::cancel`].
+//! * **Spatial side**: `TS1` (Dispatch apply) + `TS2` (Return
 //!   apply) against [`factory_spatial::segment_spatial_state::apply_scheduler_event`].
 //! * **Baseline `T6`**: non-ABA happy path — gen-stamp gate is transparent.
 //!
@@ -13,11 +13,10 @@
 //! station_idx)` slot between flight commit and the deferred apply, then
 //! asserts that the NEW occupant's row was not corrupted. Pre-load NEW
 //! with observable state (seeded reservation, items, or drone count) so
-//! the wrong-row mutation is visible in non-sanity release builds (per
-//! codex DIFF-GO amendments for #119 T1 and #C1 TS1/TS2).
+//! the wrong-row mutation is visible in non-sanity release builds.
 //!
-//! Reachability per the design's §7.3 timing-aware matrix: every queued
-//! substrate / spatial effect can fire BEFORE the matching cancel sweep
+//! Reachability: every queued substrate / spatial effect can fire BEFORE
+//! the matching cancel sweep
 //! when `dispatch_tick` / `dst_arrival_tick` lies between `T_removal` and
 //! `T_removal + drone_apply_delay`. The cancel-mask coverage matrix
 //! does NOT prove apply-side unreachability.
@@ -28,7 +27,7 @@
 //! NO automated T5 — the negative control is a procedural check by the
 //! reviewer / committer. The revert sites:
 //!  - `Segment::apply_due_port_effects`'s three queued arms in
-//!    `factory-core/src/world/segment.rs` (covers T1-T4; GH #157).
+//!    `factory-core/src/world/segment.rs` (covers T1-T4).
 //!  - `apply_scheduler_event`'s `Dispatch` + `Return` arms in
 //!    `segment_spatial_state.rs` (covers TS1-TS2).
 //!  - `SpatialSim::cancel`'s swept-Vec loop in `sim.rs` (covers T1).
@@ -122,8 +121,8 @@ fn station_item_count(universe: &Universe, seg_id: SegmentId, station_id: Statio
         .unwrap_or(0)
 }
 
-/// #129: seed a supply slot so a synthetic flight can commit. A flight on
-/// an item-less supplier is now dropped at the outgoing reserve (the item
+/// Seed a supply slot so a synthetic flight can commit. A flight on
+/// an item-less supplier is dropped at the outgoing reserve (the item
 /// analog of the energy reserve), so the ABA tests must give the supplier
 /// cargo or the flight never enqueues its substrate/spatial effects (the
 /// ABA scenario would then be vacuous).
@@ -136,7 +135,7 @@ fn seed_supply(universe: &mut Universe, seg: SegmentId, items: u16) {
     );
 }
 
-/// Returns slot-0 `reserved_outgoing` for a station (#129 T7).
+/// Returns slot-0 `reserved_outgoing` for a station (used by T7).
 fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id: StationId) -> u16 {
     let seg_arc = universe.segment(seg_id).unwrap();
     let seg = seg_arc.lock().unwrap();
@@ -148,7 +147,7 @@ fn station_reserved_outgoing(universe: &Universe, seg_id: SegmentId, station_id:
 }
 
 /// Returns the NEW owner's drone reservoir state on the given segment.
-/// Used by TS1/TS2 (C1 follow-up to #119) to verify that ABA-skipped
+/// Used by TS1/TS2 to verify that ABA-skipped
 /// Dispatch/Return events leave NEW's reservoir untouched.
 fn station_drone_state(
     spatial: &SpatialSim,
@@ -165,7 +164,7 @@ fn station_drone_state(
 }
 
 // =============================================================================
-// T1 — Energy cancel-release ABA (the canonical #118 deferred hazard)
+// T1 — Energy cancel-release ABA
 // =============================================================================
 
 /// T1: Cancel-release on a re-keyed owner station MUST NOT release
@@ -186,11 +185,11 @@ fn station_drone_state(
 ///           release-loop runs.
 ///   ASSERT: NEW owner's reserved_energy == 300 (UNCHANGED).
 ///
-/// **Codex DIFF-GO amendment**: the seeded 300 J reservation makes the
+/// The seeded 300 J reservation makes the
 /// wrong-row mutation observable in non-sanity builds too — without the
 /// seed, `release_energy_reservation(NEW, 400)` saturates from 0 to 0
 /// and the post-check passes regardless of the gen-check. With the seed,
-/// the pre-fix saturating-sub would drop NEW from 300 → 0 (clamped),
+/// an ungated saturating-sub would drop NEW from 300 → 0 (clamped),
 /// distinguishing the bug from the gen-check skip in any build mode.
 #[test]
 fn t1_energy_cancel_release_skipped_on_aba() {
@@ -199,7 +198,7 @@ fn t1_energy_cancel_release_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed OLD supplier so flight_A commits (else dropped at the
+    // Seed OLD supplier so flight_A commits (else dropped at the
     // outgoing reserve, taking the energy reserve with it → vacuous).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -233,7 +232,7 @@ fn t1_energy_cancel_release_skipped_on_aba() {
 
     // Seed NEW with energy + a real reservation of 300 J against a
     // second synthetic flight. This makes the wrong-row cancel-release
-    // visible in non-sanity builds: a pre-fix saturating-sub of 400 J
+    // visible in non-sanity builds: an ungated saturating-sub of 400 J
     // would drop NEW's reservation from 300 → 0 (clamped). With the
     // gen-check, NEW's reservation stays at 300.
     {
@@ -241,7 +240,7 @@ fn t1_energy_cancel_release_skipped_on_aba() {
         let mut seg = seg_arc.lock().unwrap();
         seg.power_buffers_mut().add_energy(new_cid, 5000);
     }
-    // #129: seed NEW supplier so flight_B commits its energy reservation
+    // Seed NEW supplier so flight_B commits its energy reservation
     // (its outgoing reserve would otherwise fail on the empty NEW slot and
     // roll back the 300 J — the reservation T1 needs as the observable).
     seed_supply(&mut universe, supplier_seg, 50);
@@ -287,15 +286,15 @@ fn t1_energy_cancel_release_skipped_on_aba() {
 
     // Post-cancel: NEW owner's reservation row must be untouched
     // (still 5000 J buffer, 300 J reserved → 4700 J available).
-    // Pre-fix wrong-row debit would have saturating-subbed NEW's
-    // reservation by 400 J, leaving it at 0 (clamped), and made
+    // An ungated wrong-row debit would saturating-sub NEW's
+    // reservation by 400 J, leaving it at 0 (clamped), and make
     // available equal to buffer (5000).
     let (post_buffer, post_avail) = supplier_buffer_pair(&universe, supplier_seg, new_cid);
     assert_eq!(
         (post_buffer, post_avail),
         (5000, 4700),
         "NEW owner reservation untouched after cancel-release with gen-check \
-         (pre-fix would drop reservation from 300 → 0 via saturating-sub)",
+         (an ungated release would drop reservation from 300 → 0 via saturating-sub)",
     );
 }
 
@@ -320,7 +319,7 @@ fn t2_energy_apply_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed the supplier so the flight commits (else dropped at the
+    // Seed the supplier so the flight commits (else dropped at the
     // outgoing reserve → the ABA scenario would be vacuous).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -388,7 +387,7 @@ fn t3_item_deposit_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed the (un-replaced) supplier so the flight commits and its
+    // Seed the (un-replaced) supplier so the flight commits and its
     // PortDeposit is enqueued (else dropped → vacuous ABA).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -439,7 +438,7 @@ fn t4_item_withdraw_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed OLD supplier so the flight commits and its PortWithdraw is
+    // Seed OLD supplier so the flight commits and its PortWithdraw is
     // enqueued (the OLD-stamped Withdraw is what must ABA-skip NEW below).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -490,7 +489,7 @@ fn t4_item_withdraw_skipped_on_aba() {
 // =============================================================================
 
 /// T6: Without ABA, the gen-stamp gate MUST be transparent — every queued
-/// substrate effect applies / cancels exactly as pre-#119.
+/// substrate effect applies / cancels exactly as if no gate existed.
 ///
 /// Tick a synthetic Push flight through dispatch_tick, then assert the
 /// supplier was debited (PortWithdraw + PortEnergyWithdraw fired) and the
@@ -537,7 +536,7 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
 }
 
 // =============================================================================
-// TS1 — Spatial Dispatch ABA (C1 follow-up to #119)
+// TS1 — Spatial Dispatch ABA
 // =============================================================================
 
 /// TS1: Spatial `SchedulerEventKind::Dispatch` apply on a re-keyed owner
@@ -552,9 +551,9 @@ fn t6_no_aba_baseline_substrate_fires_normally() {
 ///   t=T0+2  tick → Dispatch event fires BEFORE any cancel (none queued).
 ///   ASSERT: NEW owner's available_drones unchanged from initial (8).
 ///
-/// Pre-fix the gen-check, the unprotected `dispatch_drone_for_mode(NEW_id, mode)`
+/// Without the gen-check, the unprotected `dispatch_drone_for_mode(NEW_id, mode)`
 /// would decrement NEW's available_drones from 8 → 7 — clearly observable
-/// in non-sanity builds (codex DESIGN-GO amendment 4).
+/// in non-sanity builds.
 #[test]
 fn ts1_spatial_dispatch_skipped_on_aba() {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
@@ -562,7 +561,7 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed OLD supplier so the flight commits and enqueues its
+    // Seed OLD supplier so the flight commits and enqueues its
     // Dispatch event (else dropped at the outgoing reserve → vacuous ABA).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -604,12 +603,12 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
         (post_available, post_in_flight),
         (8, 0),
         "NEW owner reservoir untouched after Dispatch skipped on ABA \
-         (pre-fix would decrement available from 8 → 7)",
+         (an ungated apply would decrement available from 8 → 7)",
     );
 }
 
 // =============================================================================
-// TS2 — Spatial Return ABA (C1 follow-up to #119)
+// TS2 — Spatial Return ABA
 // =============================================================================
 
 /// TS2: Spatial `SchedulerEventKind::Return` apply on a re-keyed owner
@@ -626,12 +625,12 @@ fn ts1_spatial_dispatch_skipped_on_aba() {
 ///   t=T0  remove + add owner station (same slot).
 ///         → NEW owner has fresh drone reservoir (8 drones).
 ///   t=T0+9  tick → Return event fires BEFORE any cancel.
-///   ASSERT: NEW owner's available_drones unchanged (would have incremented
-///           from 8 → 9 pre-fix).
+///   ASSERT: NEW owner's available_drones unchanged (an ungated apply
+///           would have incremented from 8 → 9).
 ///
 /// Distinguishing the gen-check skip from the apply: NEW owner starts at
-/// available=8. Pre-fix Return would return_drone_for_mode(NEW, mode) →
-/// available=9. Post-fix gen-check skips → available stays at 8.
+/// available=8. An ungated Return would return_drone_for_mode(NEW, mode) →
+/// available=9. The gen-check skips → available stays at 8.
 /// Observable in release builds (non-sanity).
 #[test]
 fn ts2_spatial_return_skipped_on_aba() {
@@ -640,7 +639,7 @@ fn ts2_spatial_return_skipped_on_aba() {
     let cfg = factory_types::SlotLimitConfigId(0);
     let drone_net = DroneNetworkId(0);
 
-    // #129: seed OLD supplier so the flight commits and enqueues its
+    // Seed OLD supplier so the flight commits and enqueues its
     // Return event (else dropped at the outgoing reserve → vacuous ABA).
     seed_supply(&mut universe, supplier_seg, 100);
 
@@ -680,22 +679,22 @@ fn ts2_spatial_return_skipped_on_aba() {
         (post_available, post_in_flight),
         (8, 0),
         "NEW owner reservoir untouched after Dispatch + Return both skipped on ABA \
-         (pre-fix Return would increment available from 8 → 9)",
+         (an ungated Return would increment available from 8 → 9)",
     );
 }
 
 // =============================================================================
-// M1–M4 — #127 + codex MF2 validate-then-act pre-pass: malformed-FlightInfo
+// M1–M4 — validate-then-act pre-pass: malformed-FlightInfo
 // rejection. A flight referencing a dead (tombstoned-in-bounds) or OOB
 // station at commit MUST be rejected WHOLESALE — no energy reservation,
 // no substrate/spatial enqueue, no `active_flights` upsert, no stamp — by
-// BOTH ingress paths (`enqueue_flight_events` legacy/client + `enqueue_outputs`
-// batched/server), before `reserve_flight_energy` runs (so no orphaned
-// reservation, codex MF2). One case per `target_station_for` target
+// BOTH ingress paths (`enqueue_flight_events` per-flight/client +
+// `enqueue_outputs` batched/server), before `reserve_flight_energy` runs
+// (so no orphaned reservation). One case per `target_station_for` target
 // (owner/energy, supplier `Withdraw`, demander `Deposit`), covering both
-// the tombstoned and OOB flavors. The tombstoned cases are the #127
-// crux: the removed `.expect(generation())` was bounds-only and returned
-// `Some` for a tombstoned-in-bounds slot, so it would NOT have rejected;
+// the tombstoned and OOB flavors. The tombstoned cases are the
+// crux: a bounds-only check (`generation()` returns `Some` for a
+// tombstoned-in-bounds slot) would NOT reject them;
 // `is_valid` (bounds AND alive) does.
 // =============================================================================
 
@@ -706,7 +705,7 @@ fn ts2_spatial_return_skipped_on_aba() {
 /// - debug — the `debug_assert!(false)` tripwire fires (panics loudly so a
 ///   real scheduler/wire bug surfaces in dev).
 /// - release — graceful rejection (no panic); the fail-soft production
-///   contract (#127). This is the "no panic in release" assertion.
+///   contract. This is the "no panic in release" assertion.
 ///
 /// The panic hook is suppressed across the call so the intentional debug
 /// panic doesn't spam test output; it is restored immediately after. The
@@ -721,19 +720,19 @@ fn assert_ingress_rejects(label: &str, f: impl FnOnce()) {
     if cfg!(debug_assertions) {
         assert!(
             res.is_err(),
-            "{label}: #127 pre-pass debug_assert should fire on a malformed flight in debug builds",
+            "{label}: pre-pass debug_assert should fire on a malformed flight in debug builds",
         );
     } else {
         assert!(
             res.is_ok(),
-            "{label}: #127 pre-pass must reject a malformed flight gracefully \
+            "{label}: pre-pass must reject a malformed flight gracefully \
              (no panic) in release builds",
         );
     }
 }
 
 /// Re-locks both segments to assert neither `Mutex` was poisoned by the
-/// pre-pass `debug_assert!`. Codex DIFF-GO must-fix: `flight_substrate_targets_valid`
+/// pre-pass `debug_assert!`. `flight_substrate_targets_valid`
 /// must DROP its segment guard before the assert fires; if a regression
 /// reintroduced an assert-while-locked, the segment lock would poison and
 /// these `.lock().unwrap()`s would panic — so each M-test below proves the
@@ -795,7 +794,7 @@ fn m1_reject_oob_owner_both_paths() {
 /// M2 — invalid SUPPLIER (`Withdraw` target), owner ALIVE. A PULL flight
 /// routes its `Withdraw` to `dst`; with `dst` OOB and `src` (owner) live,
 /// the pre-pass must still reject the WHOLE flight WITHOUT reserving
-/// energy against the live owner (codex MF2: no orphaned reservation).
+/// energy against the live owner (no orphaned reservation).
 #[test]
 fn m2_reject_oob_supplier_pull_no_orphan() {
     let (universe, mut spatial, supplier_seg, demander_seg, cid) = setup_two_segment_pair(2000, 8);
@@ -835,8 +834,8 @@ fn m2_reject_oob_supplier_pull_no_orphan() {
 }
 
 /// M3 — invalid DEMANDER (`Deposit` target) via TOMBSTONE, owner ALIVE.
-/// The #127 crux: the demander slot is removed (tombstoned, still
-/// in-bounds), so the old bounds-only `generation()` lookup would return
+/// The tombstone crux: the demander slot is removed (tombstoned, still
+/// in-bounds), so a bounds-only `generation()` lookup would return
 /// `Some` and NOT reject — `is_valid` (bounds AND alive) does. The live
 /// owner's energy must be untouched (no orphaned reservation).
 #[test]
@@ -915,9 +914,9 @@ fn m4_reject_oob_demander_push_no_orphan() {
 }
 
 // =============================================================================
-// C1 (#122) — the keystone lockstep proof: post-mutation ingest reserves +
+// C1 — the keystone lockstep proof: post-mutation ingest reserves +
 // stamps the NEW occupant identically on the server (`enqueue_outputs`) and
-// the post-C1 client (`enqueue_flight_events`).
+// the client (`enqueue_flight_events`).
 // =============================================================================
 
 const ABA_ENERGY: u32 = 2000;
@@ -927,13 +926,14 @@ const ABA_ITEMS: u16 = 100;
 
 /// Builds a peer (`Universe` + `SpatialSim`) with supplier X (slot 0) +
 /// demander, performs the same-tick `[remove X, add@slotX]` slot reuse
-/// (two paired commits, #119 lesson), and re-seeds the NEW occupant with
-/// energy + items so a flight whose `src.local == X` can reserve and
-/// withdraw against it. Returns the pair, segment ids, and NEW's
-/// `PowerConsumerId`. The post-mutation state mirrors what `tick_sim_inner`
-/// observes when it ingests AFTER the four mutation-apply families (the C1
-/// reorder) — and what the server observes in `enqueue_outputs` after
-/// `execute_tick_impl`.
+/// (two paired commits — the mutation pipeline runs ADDS before REMOVES
+/// within a single batch, so forcing slot reuse needs two), and re-seeds
+/// the NEW occupant with energy + items so a flight whose
+/// `src.local == X` can reserve and withdraw against it. Returns the
+/// pair, segment ids, and NEW's `PowerConsumerId`. The post-mutation
+/// state mirrors what `tick_sim_inner` observes when it ingests AFTER
+/// the four mutation-apply families — and what the server observes in
+/// `enqueue_outputs` after `execute_tick_impl`.
 fn build_reused_supplier_peer() -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
     let (mut universe, mut spatial, supplier_seg, demander_seg, _old_cid) =
         setup_two_segment_pair(ABA_ENERGY, 8);
@@ -980,22 +980,24 @@ fn peer_snapshot(
     )
 }
 
-/// C1 (#122) keystone: on a same-tick `[remove X, add@slotX]` slot reuse +
+/// C1 keystone: on a same-tick `[remove X, add@slotX]` slot reuse +
 /// a flight whose owner is `src.local == X`, the server reserves energy +
 /// stamps station generations POST-mutation (in `enqueue_outputs`, after
-/// `execute_tick_impl` applies the batch) and — AFTER C1 — the client does
-/// too (its ingest moved from pre-mutation `handle_spatial_tick` to
-/// post-mutation `tick_sim_inner`). Both must reserve against the NEW
+/// `execute_tick_impl` applies the batch) and the client does
+/// too (its ingest sits in post-mutation `tick_sim_inner`, not the
+/// pre-mutation `handle_spatial_tick` wire handler). Both must reserve
+/// against the NEW
 /// occupant and stamp NEW's generation, so `reserved_energy[NEW]` (which is
 /// in the state hash) and every later effect apply are byte-identical
 /// across peers.
 ///
 /// Models the two peers as identically-built pairs and drives each through
-/// the exact post-C1 order (apply the `[remove, add]` pair → ingest the
+/// the same order (apply the `[remove, add]` pair → ingest the
 /// flight → tick). The server peer ingests via the batched `enqueue_outputs`;
-/// the client peer via the legacy/wire `enqueue_flight_events`. The two
+/// the client peer via the per-flight wire-path `enqueue_flight_events`.
+/// The two
 /// ingress paths must produce identical reservations + stamps (that
-/// equivalence is the #122 invariant); parity is asserted at the
+/// equivalence is the lockstep invariant); parity is asserted at the
 /// reservation, at dispatch (Withdraw + EnergyWithdraw + spatial Dispatch),
 /// at delivery (Deposit), and at return (spatial Return) — covering all five
 /// generation-stamped effects via their apply behavior.
@@ -1020,8 +1022,9 @@ fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
     );
     cs.enqueue_flight_events(&cu, &c_flight);
 
-    // (1) reserved_energy[NEW] parity — the state-hashed field that desynced
-    //     pre-C1. Both reserved ABA_RESERVE against NEW.
+    // (1) reserved_energy[NEW] parity — the state-hashed field that
+    //     desyncs under pre-mutation ingest. Both reserved ABA_RESERVE
+    //     against NEW.
     let s0 = supplier_buffer_pair(&su, s_sup, s_new);
     let c0 = supplier_buffer_pair(&cu, c_sup, c_new);
     assert_eq!(
@@ -1031,7 +1034,7 @@ fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
     );
     assert_eq!(
         c0, s0,
-        "post-C1 client reserves identically against NEW — #122 reserved_energy parity",
+        "client reserves identically against NEW — reserved_energy parity",
     );
 
     // (2) At dispatch_tick: PortEnergyWithdraw (energy debit), PortWithdraw
@@ -1058,7 +1061,7 @@ fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
     );
     assert_eq!(
         c1, s1,
-        "post-C1 client: dispatch-tick apply byte-identical to server (#122)",
+        "client: dispatch-tick apply byte-identical to server",
     );
 
     // (3) At return_tick: PortDeposit (demander +qty) fired at delivery and
@@ -1084,21 +1087,22 @@ fn c1_post_mutation_ingest_reserves_new_on_both_paths() {
     );
     assert_eq!(
         c2, s2,
-        "post-C1 client: full round-trip apply byte-identical to server (#122)",
+        "client: full round-trip apply byte-identical to server",
     );
 }
 
-/// C1 (#122) divergence demonstration — the bug the fix removes. Ingesting
-/// the flight BEFORE the same-tick `[remove X, add@slotX]` mutation (the
-/// pre-C1 client order: `apply_drone_outputs` ran in `handle_spatial_tick`,
-/// before `tick_sim_inner` applied the paired tick's mutations) reserves
+/// C1 divergence demonstration — why ingest must be post-mutation.
+/// Ingesting the flight BEFORE the same-tick `[remove X, add@slotX]`
+/// mutation (a client that ran `apply_drone_outputs` in its wire
+/// handler, before applying the paired tick's mutations) reserves
 /// energy against OLD. The remove then zeroes OLD's `reserved_energy`
 /// (`StationPowerBuffers::remove_consumer`) and the add installs a fresh
 /// NEW with `reserved_energy == 0`. The flight's effects are stamped with
 /// OLD's generation, so they ABA-skip the NEW occupant at apply. NEW is
 /// therefore never reserved and never debited — diverging from the server's
 /// post-mutation NEW reservation (see the parity test above). This is
-/// exactly the `reserved_energy` desync #122 fixes.
+/// exactly the `reserved_energy` lockstep desync the post-mutation
+/// ingest ordering prevents.
 #[test]
 fn c1_pre_mutation_ingest_diverges_reserving_old() {
     let (mut universe, mut spatial, sup, dem, _old_cid) = setup_two_segment_pair(ABA_ENERGY, 8);
@@ -1108,7 +1112,8 @@ fn c1_pre_mutation_ingest_diverges_reserving_old() {
     let dispatch_tick = universe.current_tick() + 5;
     let flight = synthetic_flight(sup, dem, dispatch_tick, 2, ABA_RESERVE, ABA_QTY, 1);
 
-    // PRE-mutation ingest (the pre-C1 bug): reserve against the OLD owner.
+    // PRE-mutation ingest (the divergent order under test): reserve
+    // against the OLD owner.
     spatial.enqueue_flight_events(&universe, &flight);
 
     // Same-tick slot reuse rotates the owner. OLD's reservation is zeroed
@@ -1130,14 +1135,15 @@ fn c1_pre_mutation_ingest_diverges_reserving_old() {
         seg.power_buffers_mut().add_energy(new_cid, ABA_ENERGY);
     }
 
-    // NEW has NO reservation — the pre-C1 reservation landed on OLD (now
-    // zeroed). This is the divergence from the server's NEW reservation
-    // (ABA_ENERGY - ABA_RESERVE available) proven in the parity test.
+    // NEW has NO reservation — the pre-mutation reservation landed on OLD
+    // (now zeroed). This is the divergence from the server's NEW
+    // reservation (ABA_ENERGY - ABA_RESERVE available) proven in the
+    // parity test.
     assert_eq!(
         supplier_buffer_pair(&universe, sup, new_cid),
         (ABA_ENERGY, ABA_ENERGY),
-        "pre-C1: NEW owner has NO reservation (the reserve hit OLD) — diverges from \
-         the server's post-mutation NEW reservation (this IS #122)",
+        "pre-mutation ingest: NEW owner has NO reservation (the reserve hit OLD) — \
+         diverges from the server's post-mutation NEW reservation",
     );
 
     // Ticking through the flight: OLD-stamped effects ABA-skip NEW, so NEW
@@ -1148,25 +1154,26 @@ fn c1_pre_mutation_ingest_diverges_reserving_old() {
     assert_eq!(
         supplier_buffer_pair(&universe, sup, new_cid),
         (ABA_ENERGY, ABA_ENERGY),
-        "pre-C1: NEW energy never debited — OLD-stamped PortEnergyWithdraw ABA-skips NEW",
+        "pre-mutation ingest: NEW energy never debited — OLD-stamped PortEnergyWithdraw \
+         ABA-skips NEW",
     );
 }
 
 // =============================================================================
-// T7 — Item outgoing cancel-release ABA (#129)
+// T7 — Item outgoing cancel-release ABA
 // =============================================================================
 
 /// T7: Cancel-release of an unfired `PortWithdraw` on a re-keyed SUPPLIER
 /// station MUST NOT clear the NEW occupant's `reserved_outgoing` row — the
 /// item-side analog of T1 (energy), exercising the `station_aba_ok` gate on
-/// the #129 `slot_clear_outgoing_reservation` arm of `SpatialSim::cancel`.
+/// the `slot_clear_outgoing_reservation` arm of `SpatialSim::cancel`.
 ///
 /// Sequence (mirrors T1):
 ///   - enqueue flight_A (qty=30) → reserves 30 on OLD supplier slot 0.
 ///   - remove + re-add the supplier at slot 0 (two paired commits) → OLD's
 ///     slot reset (reserved_outgoing zeroed); NEW gets a bumped generation.
 ///   - seed NEW with 50 items + a 20-item reservation (flight_B) so a
-///     wrong-row release is observable in ANY build (a pre-fix
+///     wrong-row release is observable in ANY build (an ungated
 ///     saturating-sub of 30 would drop NEW's 20 → 0).
 ///   - queue_cancel(flight_A, OwnerKilledOutbound) before flight_A dispatch.
 ///   - ASSERT: NEW supplier's reserved_outgoing == 20 (UNCHANGED) — the
@@ -1263,8 +1270,8 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
     }
 
     // The OLD-stamped PortWithdraw was swept, but its release ABA-skips
-    // NEW: reserved_outgoing stays 20 (a pre-fix wrong-row clear of 30 would
-    // saturating-sub NEW's 20 → 0, observable in any build mode).
+    // NEW: reserved_outgoing stays 20 (an ungated wrong-row clear of 30
+    // would saturating-sub NEW's 20 → 0, observable in any build mode).
     assert_eq!(
         station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
         20,

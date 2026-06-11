@@ -114,7 +114,7 @@ fn create_segment_power_network(
 
 /// Builds a producer segment with a supplier drone station: SourceA + SourceB → Processor → Storage + Supplier.
 ///
-/// Phase 7a-i (closed-core boundary): attaches the segment through
+/// Attaches the segment through
 /// [`SpatialSim::add_segment`] and adds the supplier station via
 /// [`SpatialSim::commit_segment_batch_paired`]; returns the assigned
 /// [`SegmentId`].
@@ -318,7 +318,7 @@ fn build_producer_segment_with_supplier(
 
 /// Builds a demander segment with drone stations for receiving items.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the
+/// Attaches via [`SpatialSim::add_segment`] + adds the
 /// stations through [`SpatialSim::commit_segment_batch_paired`]; returns
 /// the assigned [`SegmentId`].
 fn build_demander_segment(
@@ -599,7 +599,7 @@ fn multi_segment_production_chain() {
 
 /// Builds a simple supplier-only segment (no production) with push-enabled station.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -658,7 +658,7 @@ fn build_push_supplier_segment(
 
 /// Builds a demander segment with configurable drone count.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the
+/// Attaches via [`SpatialSim::add_segment`] + adds the
 /// stations through [`SpatialSim::commit_segment_batch_paired`]; returns
 /// the assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -712,7 +712,7 @@ fn build_demander_segment_with_drones(
 
 /// Builds a demander segment with configurable slot capacity.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -784,8 +784,7 @@ fn get_station_slot_items(
 
 /// Helper to get available drones from a station.
 ///
-/// Phase 7a-iii: the reservoir relocated to `factory-spatial`; this
-/// reads via `SpatialSim::with_segment_spatial` and the spatial
+/// Reads via `SpatialSim::with_segment_spatial` and the spatial
 /// `station_index` accessor. `universe` is retained as a tag so the
 /// helper signature still names the core — but no fields on it are
 /// read (the spatial side owns the reservoir).
@@ -865,13 +864,14 @@ fn pull_mode_multi_segment_transfer() {
     );
 }
 
-/// Issue #133 regression: wholesale segment removal must clean the drone
+/// Regression pin: wholesale segment removal must clean the drone
 /// network for the removed segment's stations, exactly like the per-station
 /// removal seam (`consume_structural` → `cleanup_for_removed_station`).
 ///
-/// Pre-fix, `SpatialSim::remove_segment` dropped the segment's core + spatial
+/// The hazard: if `SpatialSim::remove_segment` dropped the segment's core +
+/// spatial
 /// state but left the network's `supplier_cache` / pending demands / in-flight
-/// trips intact. On the authoritative server the scheduler then keeps matching
+/// trips intact, on the authoritative server the scheduler would keep matching
 /// the now-absent supplier and dispatches a doomed flight whose `Withdraw` (on
 /// the absent supplier segment) is skipped while the `Deposit` (on the
 /// surviving demander) still fires — creating items with no matching withdraw
@@ -948,7 +948,8 @@ fn remove_segment_cleans_drone_network_no_item_creation() {
         "supplier still stocked at removal, so its cache entry advertises supply",
     );
 
-    // Wholesale-remove the supplier's segment mid-flight. Pre-#133 this left
+    // Wholesale-remove the supplier's segment mid-flight. Without the
+    // network cleanup this would leave
     // the supplier in the network's `supplier_cache` and the in-flight pull's
     // queued `Deposit` intact.
     assert!(spatial.remove_segment(&mut universe, supplier_seg));
@@ -2117,7 +2118,7 @@ use factory_types::TransportMode;
 
 /// Helper to build a supplier segment with global drone capability.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -2175,7 +2176,7 @@ fn build_global_supplier_segment(
 
 /// Helper to build a demander segment with global drone capability.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -2872,7 +2873,7 @@ fn global_drone_returns_to_global_pool() {
 
 /// Helper to build a push-enabled supplier with global drones.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -2931,7 +2932,7 @@ fn build_global_push_supplier_segment(
 
 /// Helper to build a demander with NO drones (relies on PUSH).
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -3261,24 +3262,26 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 }
 
 // ============================================================================
-// GH #113 regression: PRE-Dispatch CapacityUpdate cross-pass leak
+// Regression pin: PRE-Dispatch CapacityUpdate cross-pass leak
 // ============================================================================
 
-/// GH #113 regression: a PUSH supplier broadcasting `available_*_drones`
-/// at `rebuild_pickup_broadcasts` time used to bake in the PRE-Dispatch
-/// reservoir value (the same-tick `apply_scheduler_event::Dispatch`
-/// decrement ran AFTER the broadcast). `SupplierCache::apply_updates`
-/// REPLACE-per-key semantics then propagated the over-count into the
+/// Regression pin: if a PUSH supplier broadcast `available_*_drones`
+/// at `rebuild_pickup_broadcasts` time BEFORE the same-tick
+/// `apply_scheduler_event::Dispatch` reservoir decrement, the
+/// broadcast would bake in the PRE-Dispatch value.
+/// `SupplierCache::apply_updates`
+/// REPLACE-per-key semantics would then propagate the over-count into
+/// the
 /// next scheduling pass, where `schedule_push_trips` could match `N+1`
 /// demands against an `N`-drone supplier. The (N+1)-th `Dispatch`
-/// event silently no-op'd via `dispatch_drone_for_mode → false` (return
+/// event would silently no-op via `dispatch_drone_for_mode → false`
+/// (return
 /// value unchecked at the call site) while the corresponding
 /// `PortWithdraw` + `PortEnergyWithdraw` substrate effects already
 /// drained items + energy ⇒ phantom flight whose later `Return`
 /// increments the reservoir for a drone that never left.
 ///
-/// The fix is the inverse statement-order in `pre_core`'s drain
-/// (ex-`apply_due_effects`):
+/// The guarded statement-order in `pre_core`'s drain:
 /// `apply_scheduler_event` runs FIRST, then `rebuild_pickup_broadcasts`
 /// — so the broadcast's joined drone-counter values are POST-Dispatch
 /// (accurate), the cache cannot over-count, and the scheduler cannot
@@ -3302,9 +3305,9 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 /// `available_local_drones=2` over-count (vs the real reservoir of 0
 /// after the 2 dispatches). The 3rd demander's still-pending
 /// `DemandRequest` is then matched against the poisoned cache, the
-/// (N+1)-th `Dispatch` fires with reservoir=0, and the Q0 contract
-/// assert (`apply_scheduler_event(Dispatch)`,
-/// `segment_spatial_state.rs:468`) trips.
+/// (N+1)-th `Dispatch` fires with reservoir=0, and the Dispatch
+/// contract `debug_assert` (`apply_scheduler_event(Dispatch)`,
+/// `segment_spatial_state.rs`) trips.
 ///
 /// Test runs for 30 ticks — well past the first
 /// `CAPACITY_BROADCAST_INTERVAL = 10` (`queues.rs:22`) so the
@@ -3312,17 +3315,17 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 /// least one cycle to poison the cache, but short of any cancellation
 /// or expiry that would mask the race.
 ///
-/// Failure mode pre-fix: panic at
+/// Failure mode (broadcast-before-Dispatch ordering): panic at
 /// `segment_spatial_state.rs:apply_scheduler_event(Dispatch)` —
 /// "Scheduled Dispatch fired with no available drone for station ...
-/// at tick N — contract violation ... GH #113".
-/// Pass mode post-fix: the Q0 assert never fires; the setup-sanity
+/// at tick N — contract violation".
+/// Pass mode: the assert never fires; the setup-sanity
 /// gate (supplier dispatched at least once) confirms the PUSH path
 /// engaged. Conservation against demanders is NOT a viable check
 /// here because the 70-tick round trip means deliveries don't complete
 /// within the 30-tick window.
 ///
-/// GH #157: runs at BOTH worker counts (sequential + 4 workers) — the
+/// Runs at BOTH worker counts (sequential + 4 workers) — the
 /// post-Dispatch join input (`rebuild_pickup_broadcasts` consuming the
 /// wave's applied log against the `pre_core`-drained reservoir) must
 /// hold under the parallelized `post_core` broadcast too.
@@ -3445,7 +3448,7 @@ fn dispatch_contract_gate_no_phantom_flight_push() {
     run_dispatch_contract_gate_no_phantom_flight_push(1);
 }
 
-/// GH #157 multi-worker matrix entry: same #113 regression under the
+/// Multi-worker matrix entry: the same regression pin under the
 /// parallelized `post_core` broadcasts.
 #[test]
 fn dispatch_contract_gate_no_phantom_flight_push_parallel4() {

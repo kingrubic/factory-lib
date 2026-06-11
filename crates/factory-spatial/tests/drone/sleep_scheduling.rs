@@ -110,11 +110,8 @@ fn station_slot_reserved_incoming(
         .unwrap_or(0)
 }
 
-/// Helper to count pending requests for a segment.
-///
-/// factory-spatial Step 5c-ii (Pass 3, §3.3): `segment_spatial(id)`
-/// moved off `Universe` onto `SpatialSim`; the helper now takes
-/// `&SpatialSim` (byte-neutral — same `pending_requests().len()`).
+/// Helper to count pending requests for a segment (via
+/// `SpatialSim::segment_spatial`).
 fn pending_request_count(spatial: &SpatialSim, segment_id: factory_types::SegmentId) -> usize {
     spatial
         .segment_spatial(segment_id)
@@ -125,8 +122,8 @@ fn pending_request_count(spatial: &SpatialSim, segment_id: factory_types::Segmen
         .len()
 }
 
-/// Helper to check if a station is awake. Phase 7a-ii: reads from the
-/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
+/// Helper to check if a station is awake. Reads from the
+/// spatial-owned `SegmentStationSpatialIndex`.
 fn station_is_awake(
     spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
@@ -141,8 +138,8 @@ fn station_is_awake(
         .is_awake(StationId::new(station_idx))
 }
 
-/// Helper to read station wake_at_tick. Phase 7a-ii: reads from the
-/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
+/// Helper to read station wake_at_tick. Reads from the
+/// spatial-owned `SegmentStationSpatialIndex`.
 fn station_wake_at_tick(
     spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
@@ -593,12 +590,13 @@ fn items_never_exceed_capacity_stress() {
 /// keeps generating fresh requests — without leaking or tripping the 200-tick
 /// safety-net `debug_assert`.
 ///
-/// GH #133: removing the supplier's segment now cleans the drone network for
+/// Removing the supplier's segment cleans the drone network for
 /// that segment's stations, so the scheduler can no longer match the absent
-/// supplier. The demander therefore receives NOTHING. (Pre-#133 the stale
-/// `supplier_cache` let the scheduler keep dispatching doomed deliveries that
+/// supplier. The demander therefore receives NOTHING. (A stale
+/// `supplier_cache` would let the scheduler keep dispatching doomed
+/// deliveries that
 /// "satisfied" the demand — a `Deposit` with no matching `Withdraw`, i.e. item
-/// creation; that masked the leak this test guards against.)
+/// creation; that would mask the leak this test guards against.)
 #[test]
 fn stale_reservation_timeout_cleanup() {
     let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
@@ -680,12 +678,12 @@ fn stale_reservation_timeout_cleanup() {
         "a demand request should be outstanding when the supplier is removed"
     );
 
-    // Remove the supply segment to prevent delivery. GH #133: this now also
+    // Remove the supply segment to prevent delivery. This also
     // cleans the drone network for the removed segment's stations (supplier
     // cache + in-flight trips), so the scheduler can no longer match the
-    // now-absent supplier. The demander therefore receives NOTHING — pre-fix
-    // it was "satisfied" by stale-cache doomed deliveries (a `Deposit` with no
-    // matching `Withdraw` = item creation), which is exactly the bug #133 fixes.
+    // now-absent supplier. The demander therefore receives NOTHING — without
+    // the network cleanup it would be "satisfied" by stale-cache doomed
+    // deliveries (a `Deposit` with no matching `Withdraw` = item creation).
     spatial.remove_segment(&mut universe, seg_a_id);
 
     // Run well past the network demand-expiry window — and past the 200-tick

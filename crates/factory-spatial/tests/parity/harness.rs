@@ -46,12 +46,9 @@ impl Trajectory {
 /// each `spatial.tick(&mut universe)` (for mid-run mutations), and
 /// captures `(state_traj, wake_traj)`.
 ///
-/// factory-spatial Step 5c-ii: `Universe::run`/`state_hash` moved to
-/// `SpatialSim::tick`/`SpatialSim::state_hash`. The paired `SpatialSim`
-/// is supplied by the caller (one per scenario, persistent across the
-/// scenario's ticks) so drone state survives between ticks exactly as
-/// the pre-move single-`Universe` oracle did — a pure call-path
-/// retarget, byte-identical behavior.
+/// The paired `SpatialSim` is supplied by the caller (one per
+/// scenario, persistent across the scenario's ticks) so drone state
+/// survives between ticks.
 ///
 /// The wake recorder is process-global (wakes fire on pool worker threads),
 /// so `reset()` is called first and the scenario must run to completion
@@ -135,12 +132,13 @@ fn parse(text: &str) -> Golden {
 /// golden when `PARITY_RECORD=1` / the file is absent.
 ///
 /// * `wake_traj` mismatch ⇒ hard failure: a byte-identical-**behavior**
-///   divergence (missed/extra/mistimed wake). This is NEVER a valid
-///   re-baseline through Step 5 — it means the refactor changed behavior.
+///   divergence (missed/extra/mistimed wake). It means the change under
+///   test altered behavior — never re-baseline without explicit
+///   motivation.
 /// * `state_traj` mismatch ⇒ failure pinned to the first divergent tick.
 ///   Re-baseline (re-run with `PARITY_RECORD=1`) is allowed ONLY when the
-///   step *intentionally* changed the rkyv/snapshot layout, and that intent
-///   must be stated in the step's commit message.
+///   change *intentionally* altered the rkyv/snapshot layout, and that
+///   intent must be stated in the commit message.
 pub fn assert_or_record(name: &str, traj: &Trajectory) {
     let path = golden_path(name);
     let record = std::env::var("PARITY_RECORD").is_ok() || !path.exists();

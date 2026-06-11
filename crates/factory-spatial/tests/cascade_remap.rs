@@ -1,37 +1,26 @@
 //! Station-slot wire-op round-trip + stale-ref tests that require a
-//! drone network (the spatial-only slice of the ex-`wire_ops.rs::
-//! cascade_remap_tests`).
+//! drone network (the spatial-only slice of the cascade-remap
+//! coverage).
 //!
-//! factory-spatial Step 5c-ii (Pass 3, section 3.2 -- DEVIATION, see
-//! report): the task listed the WHOLE `wire_ops.rs::
-//! cascade_remap_tests` for relocation, but ~40 of its cases
+//! The bulk of the cascade-remap cases live in-`src` at
+//! `factory-core/src/world/wire_ops.rs::cascade_remap_tests`: they
 //! fabricate pending IDs via the deliberately-sealed `pub(crate)`
 //! `PendingBeltId::from_position(..)` / `.position()` macro API
-//! (`mutation.rs:123/131` -- its doc explicitly forbids external
-//! construction). Relocating those would force a `pub` promotion
-//! that widens a genuinely-sealed invariant (a STOP-report
-//! condition). Those ~40 cases are PURE-CORE (no `SpatialSim`, no
-//! tick -- `universe.add_segment` + wire-op remap), so they STAY
-//! in-`src` `wire_ops.rs` verbatim `9dde7f1` (section 3.1-style; no
-//! dev-dep cycle since zero `factory_spatial::`). ONLY the two
-//! genuinely-spatial cases below (which call
-//! `universe.add_drone_network()` -> `SpatialSim`, and do NOT touch
-//! `from_position`) relocate here. Bodies/assertions are byte-exact
-//! `9dde7f1`; the ONLY changes are: the crate `use` paths (`crate::`
-//! -> `factory_core::`; the ex-`use super::*;` wire_ops prelude
-//! spelled out via the public `factory_core::world` re-exports), and
-//! `universe.add_drone_network()` -> `spatial.add_drone_network()`
-//! (a paired `SpatialSim::new()` built in each test; every other
-//! `universe.*` call STAYS core, byte-faithful to `9dde7f1`).
+//! (`mutation.rs` — its doc explicitly forbids external
+//! construction), so moving them out of the crate would force a
+//! `pub` promotion that widens a genuinely-sealed invariant. Only
+//! the two genuinely-spatial cases below (which need
+//! `spatial.add_drone_network()` and do NOT touch `from_position`)
+//! live here.
 
 mod cascade_remap_drone_tests {
     use factory_core::world::mutation::SegmentMutationBatch;
     use factory_core::world::{SegmentOp, WireRefKind, WireValidationError, apply_ops_to_batch};
     use factory_spatial::SpatialSim;
 
-    /// PR6 — wire round-trip for `StationSlotAddItems` +
+    /// Wire round-trip for `StationSlotAddItems` +
     /// `StationSlotRemoveItems` emit `OpResult::StationSlot{Add,Remove}Items`
-    /// slots. Combined into one test (mirroring PR5's
+    /// slots. Combined into one test (mirroring
     /// `wire_factory_buffer_ops_round_trip_emit_op_results`) because the
     /// two ops naturally compose: add items, then remove them; both
     /// observe the post-add state in wire order within a single batch.
@@ -142,9 +131,9 @@ mod cascade_remap_drone_tests {
         }
     }
 
-    /// PR6 — stale `StationIdRef::External` generation on
+    /// Stale `StationIdRef::External` generation on
     /// `StationSlotAddItems` / `StationSlotRemoveItems` surfaces through
-    /// `validate_op_at_index` (proves the new variants are folded into
+    /// `validate_op_at_index` (proves the variants are folded into
     /// the station-ref validation arm).
     #[test]
     fn wire_station_slot_item_ops_stale_ref_validates() {

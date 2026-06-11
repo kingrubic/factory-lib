@@ -24,7 +24,7 @@ fn roundtrip_snapshot(snapshot: UniverseSnapshot) -> UniverseSnapshot {
 
 /// Helper: snapshot → serialize → deserialize → from_snapshot.
 ///
-/// factory-spatial Step 5a-ii: `Universe::from_snapshot` produces a
+/// `Universe::from_snapshot` produces a
 /// DRONE-FREE universe (the drone/spatial half rides the sibling
 /// `SpatialSnapshot`). Capture it before consuming and re-apply after
 /// rehydrate so the post-round-trip universe stays bit-for-bit in
@@ -521,7 +521,7 @@ fn fluid_network_roundtrip() {
     );
 }
 
-/// Per-slot generation sidecar (`Segment::fluid_network_generations`, #76)
+/// Per-slot generation sidecar (`Segment::fluid_network_generations`)
 /// survives a full save/load round trip with exact values, including for
 /// slots that are currently free but have non-zero history.
 #[test]
@@ -1111,7 +1111,7 @@ fn belt_sleep_wake_roundtrip() {
 }
 
 // =========================================================================
-// Strong round-trip: per-Segment equality (issue #70)
+// Strong round-trip: per-Segment equality
 // =========================================================================
 
 /// Assert that two worlds are equivalent on every observable axis that affects
@@ -1291,10 +1291,11 @@ fn build_rich_drone_world() -> (Universe, SpatialSim) {
 #[test]
 fn strong_roundtrip_drone_state() {
     // Ensures the save/load round-trip covers drone-network and station
-    // state that was previously lost (pending_requests was Skip'd, and
-    // SupplierCache.entries was Skip'd). Segment::eq compares DroneQueues
-    // and SegmentDroneState in full, so any regression in their
-    // serialization surfaces here.
+    // state that is easy to lose silently (a serialization Skip on
+    // fields like `pending_requests` or `SupplierCache.entries` would
+    // do it). `Segment::eq` compares the per-segment port state in
+    // full, and the 200-tick lockstep run after restore surfaces any
+    // divergence in the spatial half.
     let (universe, spatial) = build_rich_drone_world();
     let (restored, restored_spatial) = snapshot_roundtrip(&universe, &spatial);
     assert_worlds_eq(&universe, &restored, "in-memory drone round-trip");
@@ -1315,7 +1316,7 @@ fn strong_roundtrip_drone_state() {
 }
 
 // =========================================================================
-// to_save_bytes / from_save_bytes round-trip (issue #70)
+// to_save_bytes / from_save_bytes round-trip
 // =========================================================================
 
 #[test]
@@ -1410,7 +1411,7 @@ fn save_bytes_rejects_truncated_gzip() {
 // Multi-World Snapshot
 // =========================================================================
 //
-// gh #93: snapshot/save-load works across N worlds. Each world has its own
+// Snapshot/save-load works across N worlds. Each world has its own
 // power graph; the universe-scoped reverse index `segment_to_world` is the
 // only thing that ties segments back to their world.
 
@@ -1499,7 +1500,7 @@ fn snapshot_round_trips_multi_world() {
     assert_eq!(restored.storage_item_count(store_b).unwrap(), items_b);
 }
 
-/// Per-world `state_hash` determinism (gh #67, gh #93): two
+/// Per-world `state_hash` determinism: two
 /// identically-constructed 2-world universes — one sequential, one
 /// parallel — must produce byte-identical per-world hashes at every
 /// tick. Also asserts that the two worlds within a universe hash to
@@ -1587,7 +1588,7 @@ fn world_state_hash_per_world_determinism() {
     );
 }
 
-/// Coverage check (gh #93 review): `World::state_hash` must observe
+/// Coverage check: `World::state_hash` must observe
 /// segment-local state, not just the per-world power topology. Builds
 /// two worlds whose power state is byte-identical (same generator
 /// power, same consumer count and draw, same node-graph shape) but

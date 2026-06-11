@@ -1,21 +1,12 @@
-//! Tests for the `DroneNetworkId` generation sidecar (#83 Part B).
+//! Tests for the `DroneNetworkId` generation sidecar.
 //!
-//! factory-spatial Step 5c-ii (Pass 3, §3.2): the `DroneNetworkId`
-//! half of `factory-core`'s in-`src` `orchestrator.rs::
-//! world_network_sidecar_tests` is *genuinely spatial* — it drives
-//! `SpatialSim::{add_drone_network, validate_drone_network_ref,
+//! Drives `SpatialSim::{add_drone_network, validate_drone_network_ref,
 //! drone_network_generations}` and the combined save (the
-//! `drone_network_generations` sidecar moved off `Universe` onto
-//! `SpatialSim` in 5a-i). A factory-core in-`src` `#[cfg(test)]`
-//! module can't drive `SpatialSim` (the verified dev-dep cycle), so
-//! it relocates here as a `factory-spatial` integration test (single
-//! `factory_core` instance ⇒ the dev-dep type-split does not arise).
-//! Bodies/assertions are **verbatim `9dde7f1`**; only the round-trip
-//! *vehicle* (`Universe::{to_save_bytes,from_save_bytes,
-//! validate_drone_network_ref}` + the `drone_network_generations`
-//! field → the paired `SpatialSim` API) and the crate paths changed.
-//! The PowerNetworkId half stays core-only in
-//! `factory-core/src/world/orchestrator.rs` (§3.1).
+//! `drone_network_generations` sidecar lives on `SpatialSim`, not
+//! `Universe`), so this is a `factory-spatial` integration test —
+//! `factory-core` carries no `factory-spatial` edge and its tests
+//! cannot name `SpatialSim`. The `PowerNetworkId` sidecar's tests are
+//! core-only, in `factory-core/src/world/orchestrator.rs`.
 
 use factory_core::world::{StaleRefError, Universe};
 use factory_spatial::SpatialSim;

@@ -1,20 +1,20 @@
-//! Phase 1.6D — focused integration tests for the new
-//! [`FlightInfo`] apply-queue + [`Universe::active_flights`] surface
-//! introduced by the Phase 1.6 (Path B) drone-wire consolidation.
+//! Focused integration tests for the
+//! [`FlightInfo`] apply-queue + [`SpatialSim::active_flights`]
+//! registry surface.
 //!
-//! These tests gate the wire break in Phase 1.6E. They exercise:
+//! They exercise:
 //!
 //! * the active-flights registry's upsert / lookup / status-mutation
 //!   API and its tick-based auto-cleanup;
-//! * [`Universe::apply_demand_expired`] across each
-//!   [`FlightDisposition`] arm, asserting the disposition matrix in
-//!   `docs/claude/drone-subsystem.md` §"Phase 1.6 (Path B)" is wired
+//! * [`SpatialSim::apply_demand_expired`] across each
+//!   [`FlightDisposition`] arm, asserting the disposition matrix
+//!   (see `docs/claude/drone-subsystem.md`) is wired
 //!   up faithfully (status mutates, Converted re-queues `Return` at
 //!   `new_return_tick`, idempotent when the receiver has already
 //!   cleaned up locally);
-//! * round-trip from sync_drone_queues into the per-segment apply
-//!   queue (covered by the existing `inter_segment` suite which now
-//!   runs end-to-end against the new path);
+//! * round-trip from the flight-commit ingress into the per-segment
+//!   apply queue (covered by the existing `inter_segment` suite which
+//!   runs end-to-end against this path);
 //!
 //! Anything that needs full station / power / drone-network plumbing
 //! lives in `inter_segment.rs`; the assertions here stay at the
@@ -60,7 +60,7 @@ fn sample_flight(flight_id: FlightId, src_seg: SegmentId, dst_seg: SegmentId) ->
 }
 
 /// Compose the self-contained [`CancelOp`] a server would emit /
-/// queue for `flight` (factory-spatial Step 5b). The flight ref
+/// queue for `flight`. The flight ref
 /// mirrors the production emission composer
 /// (`DroneNetwork::cleanup_for_removed_station`) / the synchronous
 /// `apply_demand_expired` path: `src` = the owner endpoint, exactly
@@ -380,7 +380,7 @@ fn snapshot_preserves_pending_demand_expired_applies() {
         42,
     ));
 
-    // factory-spatial Step 5a-ii: `from_snapshot` produces a
+    // `from_snapshot` produces a
     // DRONE-FREE universe (empty `pending_demand_expired_applies`).
     // The queued expiration rides the sibling `SpatialSnapshot`;
     // capture + re-apply it so the pending cancellation genuinely
@@ -401,12 +401,12 @@ fn snapshot_preserves_pending_demand_expired_applies() {
     rehydrated_spatial.apply_due_demand_expirations(&rehydrated, 43);
 }
 
-/// Snapshot/resync regression — `drone_apply_delay` is operator-configurable
-/// and previously reverted to the listen-host default (1) on rehydrate.
-/// Multi-client deployments that set it to absorb network latency lost the
-/// config silently across save/load. factory-spatial Step 5a-ii: now
-/// persisted in the sibling `SpatialSnapshot` (it moved off
-/// `UniverseSnapshot` with the rest of the drone/spatial state).
+/// Snapshot/resync regression — `drone_apply_delay` is
+/// operator-configurable; if it were not persisted it would revert to
+/// the listen-host default (1) on rehydrate, and multi-client
+/// deployments that set it to absorb network latency would lose the
+/// config silently across save/load. It is persisted in the sibling
+/// `SpatialSnapshot`.
 #[test]
 fn snapshot_preserves_drone_apply_delay() {
     let mut universe = Universe::new_sequential();

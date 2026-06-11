@@ -91,10 +91,9 @@ pub const DRONE_HELPER_ENERGY_PER_TICK: u64 = 100;
 /// demander exists. Intended for save/load round-trip tests that need
 /// in-flight drone state to survive snapshotting.
 ///
-/// Phase 7a-i (closed-core boundary): the segment is attached through
-/// [`SpatialSim::add_segment`] and the station is added via
-/// [`SpatialSim::commit_segment_batch_paired`] — the helper returns the
-/// assigned [`SegmentId`].
+/// The segment is attached through [`SpatialSim::add_segment`] and the
+/// station is added via [`SpatialSim::commit_segment_batch_paired`] —
+/// the helper returns the assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
 pub fn build_drone_supplier_segment(
     spatial: &mut SpatialSim,
@@ -194,7 +193,7 @@ pub fn build_drone_supplier_segment(
 /// `item_type`, with a backing storage to absorb deliveries. Pairs with
 /// [`build_drone_supplier_segment`].
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -254,7 +253,7 @@ pub fn build_drone_demander_segment(
 ///
 /// Pairs with [`build_drone_zero_drone_demander_segment`].
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -359,7 +358,7 @@ pub fn build_drone_push_supplier_segment(
 /// owner (deterministic PUSH direction). Mirror of the demander in
 /// `tests/drone/world_removal_cascade.rs`.
 ///
-/// Phase 7a-i: attaches via [`SpatialSim::add_segment`] + adds the station
+/// Attaches via [`SpatialSim::add_segment`] + adds the station
 /// through [`SpatialSim::commit_segment_batch_paired`]; returns the
 /// assigned [`SegmentId`].
 #[allow(clippy::too_many_arguments)]
@@ -411,7 +410,7 @@ pub fn build_drone_zero_drone_demander_segment(
 }
 
 // =============================================================================
-// Two-segment supplier/demander pair + synthetic flight (issue #125).
+// Two-segment supplier/demander pair + synthetic flight.
 //
 // Canonical home for the drone ABA / energy-reservation fixtures shared by
 // `tests/drone/station_slot_aba.rs` (which calls these directly) and
@@ -570,24 +569,20 @@ pub fn supplier_buffer_pair(
 }
 
 // =============================================================================
-// Station Slot Item Helpers (queued migration of dropped immediates)
+// Station Slot Item Helpers
 // =============================================================================
 //
-// factory-spatial Step 5e (P-TESTMOVE): DUPLICATED VERBATIM from
-// `factory-core/tests/common/mod.rs` for the relocated drone integration
-// tests (`tests/drone/**`). These two helpers are SHARED — they are also
-// used by surviving factory-core tests (`tests/world/orchestrator.rs`,
-// `tests/world/complex_integration.rs`), so the factory-core originals
-// STAY; per the 5c-ii test-helper-duplication precedent the helper is
-// copied (not moved) into this second test crate. Bodies are byte-verbatim
-// `027845b`; only the crate-internal `use` paths route through the
-// cross-crate `factory_core::` form already established above.
+// Duplicates of the same-named helpers in
+// `factory-core/tests/common/mod.rs`: those are still used by
+// factory-core's own tests (`tests/world/orchestrator.rs`,
+// `tests/world/complex_integration.rs`), and test crates can't share
+// helper modules across crates, so this crate keeps its own copy for
+// the drone integration tests (`tests/drone/**`).
 
 /// Test helper: queue + commit a single `station_slot_add_items`.
 /// Returns `Some(new_count)` from `OpResult::StationSlotAddItems`, or
 /// `None` if the op was silently skipped (invalid station / out-of-range
-/// slot). Mirrors the dropped immediate
-/// `Universe::station_slot_add_items`'s `Option<u16>` return.
+/// slot).
 pub fn station_slot_add_items_via_queue(
     universe: &mut Universe,
     station: StationRef,
@@ -609,8 +604,7 @@ pub fn station_slot_add_items_via_queue(
 
 /// Test helper: queue + commit a single `station_slot_remove_items`.
 /// Returns `Some(removed)` from `OpResult::StationSlotRemoveItems`, or
-/// `None` if the op was silently skipped. Mirrors the dropped immediate
-/// `Universe::station_slot_remove_items`'s `Option<u16>` return.
+/// `None` if the op was silently skipped.
 pub fn station_slot_remove_items_via_queue(
     universe: &mut Universe,
     station: StationRef,

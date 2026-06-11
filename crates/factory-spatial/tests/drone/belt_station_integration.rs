@@ -92,8 +92,8 @@ fn station_slot_items(
         .unwrap_or(0)
 }
 
-/// Helper to check if a station is awake. Phase 7a-ii: reads from the
-/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
+/// Helper to check if a station is awake. Reads from the
+/// spatial-owned `SegmentStationSpatialIndex`.
 fn station_is_awake(
     spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
@@ -108,8 +108,8 @@ fn station_is_awake(
         .is_awake(StationId::new(station_idx))
 }
 
-/// Helper to read station wake_at_tick. Phase 7a-ii: reads from the
-/// spatial-owned `SegmentStationSpatialIndex` (relocated from core).
+/// Helper to read station wake_at_tick. Reads from the
+/// spatial-owned `SegmentStationSpatialIndex`.
 fn station_wake_at_tick(
     spatial: &factory_spatial::SpatialSim,
     segment_id: factory_types::SegmentId,
@@ -882,14 +882,14 @@ fn belt_respects_reserved_incoming_during_drone_flight() {
 }
 
 // =========================================================================
-// Test 7b: GH #157 order-flip pin — delivery onto a boundary-blocked,
+// Test 7b: within-tick order pin — delivery onto a boundary-blocked,
 // genuinely sleeping feeder belt
 // =========================================================================
 
-/// GH #157 moved the substrate `PortDeposit` to the wave head while the
-/// spatial `DeliveryCleanup` (the `reserved_incoming` clear) stays in
-/// `pre_core` — flipping the within-tick order from deposit-then-cleanup
-/// to cleanup-then-deposit. The two touch disjoint saturating fields, so
+/// The substrate `PortDeposit` applies at the wave head while the
+/// spatial `DeliveryCleanup` (the `reserved_incoming` clear) runs in
+/// `pre_core` — so the within-tick order is cleanup-then-deposit, not
+/// deposit-then-cleanup. The two touch disjoint saturating fields, so
 /// the belt's `run()` must observe the same composed {items deposited,
 /// reservation cleared} state either way. This pin requires at least one
 /// delivery to land while the feeder belt is **boundary-blocked**
@@ -1092,10 +1092,10 @@ fn concurrent_drone_deliveries_respect_capacity() {
 }
 
 // =========================================================================
-// #129: belt respects reserved_outgoing on a SUPPLY slot (over-delivery)
+// Belt respects reserved_outgoing on a SUPPLY slot (over-delivery)
 // =========================================================================
 
-/// Reads a station slot's `reserved_outgoing` via segment lock (#129).
+/// Reads a station slot's `reserved_outgoing` via segment lock.
 fn station_slot_reserved_outgoing(
     universe: &Universe,
     segment_id: SegmentId,
@@ -1116,7 +1116,7 @@ fn station_slot_reserved_outgoing(
 /// Builds a SUPPLY station (slot 0) on a fresh segment with an OUTPUT belt
 /// draining slot 0 → storage 0, pre-seeded with `items` and `energy` J.
 /// `local_drones = 0` so the scheduler never dispatches a competing flight
-/// (the #129 contended tests inject synthetic flights via
+/// (the contended tests below inject synthetic flights via
 /// `enqueue_flight_events`). Energy is bumped directly to bypass charging.
 fn build_supply_with_output_belt(
     universe: &mut Universe,
@@ -1231,12 +1231,13 @@ fn build_demander(
     seg_id
 }
 
-/// THE #129 bug: a belt draining a drone-supply slot must not race the
-/// drone's `Withdraw`. A flight reserves 30 of the supplier's 50; the belt
+/// A belt draining a drone-supply slot must not race the drone's
+/// `Withdraw`. A flight reserves 30 of the supplier's 50; the belt
 /// may drain only the 20 UNRESERVED items, the drone withdraws exactly its
 /// 30, and the demander receives exactly 30 — conservation holds (total
-/// out = 50, no duplication). Pre-fix, the belt would drain all 50 while
-/// the `Deposit` still delivered 30 → over-delivery.
+/// out = 50, no duplication). If the belt ignored `reserved_outgoing`
+/// it would drain all 50 while the `Deposit` still delivered 30 →
+/// over-delivery (item duplication).
 #[test]
 fn belt_respects_reserved_outgoing_during_drone_flight() {
     let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();
@@ -1301,13 +1302,13 @@ fn belt_respects_reserved_outgoing_during_drone_flight() {
     );
 }
 
-/// MF4: cancelling a flight before pickup releases the reservation and must
+/// Cancelling a flight before pickup releases the reservation and must
 /// RESUME a sleeping output belt. The supply slot is fully reserved
 /// (`available_to_supply = 0`), so the belt drains nothing and goes to
 /// sleep; the cancel raises available 0 → positive WITHOUT a raw item_count
 /// transition, so only the explicit `wake_supply_slot_output_belts` wake
-/// gets the freed cargo flowing. Without MF4 the belt stays asleep and the
-/// storage stays empty.
+/// gets the freed cargo flowing. Without that wake the belt stays asleep
+/// and the storage stays empty.
 #[test]
 fn cancel_before_pickup_resumes_blocked_output_belt() {
     let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();
@@ -1334,7 +1335,7 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
         "fully-reserved slot: the belt drained nothing"
     );
 
-    // Cancel before pickup → release → MF4 must wake the blocked belt.
+    // Cancel before pickup → release → must wake the blocked belt.
     let cancel_tick = universe.current_tick() + 1;
     spatial.queue_cancel(CancelOp {
         correlation: flight.request_id,
@@ -1365,21 +1366,22 @@ fn cancel_before_pickup_resumes_blocked_output_belt() {
             .storage_item_count(StorageRef::new(seg_a, StorageId::new(0)))
             .unwrap(),
         20,
-        "released cargo flowed to storage — the output belt resumed (MF4 wake)"
+        "released cargo flowed to storage — the output belt resumed (cancel-release wake)"
     );
     assert_eq!(station_slot_items(&universe, seg_a, 0, 0), 0);
 }
 
-/// F1 (post-#129 review): the ADD side of the same belt-wake gap MF4 closed
-/// for cancel-release. A supply slot fully reserved (`available_to_supply = 0`)
+/// The ADD side of the same belt-wake gap the cancel-release test above
+/// pins. A supply slot fully reserved (`available_to_supply = 0`)
 /// blocks its output belt, which sleeps. ADDING items (here the external
 /// `StationSlotAddItems` mutation — the input-belt `drain_input_buffers_into`
-/// path shares the identical `add_items` fix) raises available 0 → positive
+/// path shares the identical `add_items` wake) raises available 0 → positive
 /// WITHOUT a raw `item_count` transition, so the wake must key off the
-/// AVAILABLE transition, not raw emptiness. Pre-fix `became_non_empty` keyed
+/// AVAILABLE transition, not raw emptiness. If `became_non_empty` keyed
 /// off raw `item_count` (already nonzero under the reservation), the output
-/// belt was never woken, and the freshly-added surplus stranded. With the fix
-/// the belt resumes and the surplus flows to storage.
+/// belt would never wake and the freshly-added surplus would strand; with
+/// the available-keyed wake the belt resumes and the surplus flows to
+/// storage.
 #[test]
 fn add_to_fully_reserved_supply_slot_resumes_blocked_output_belt() {
     let (mut universe, mut spatial, world, _pn_a, pnet_a, cfg) = setup_world();

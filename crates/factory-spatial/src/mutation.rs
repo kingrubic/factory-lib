@@ -1,30 +1,27 @@
-//! Spatial-tier mutation wire envelope (Phase 7e — #108; relocated
-//! from `factory-spatial-protocol` by Phase 7e-followup — #115).
+//! Spatial-tier mutation wire envelope.
 //!
 //! Mirrors `factory_protocol::mutation`'s shape for the spatial wire
 //! family: player-issued mutations that touch spatial-owned state.
 //! The first (and currently only) spatial wire op is
-//! [`SpatialSegmentOp::SetStationDroneCount`], relocated from
-//! `factory_protocol::SegmentOp` per closed-core-boundary §3.
+//! [`SpatialSegmentOp::SetStationDroneCount`] — drone-count config is
+//! spatial-owned state per `docs/claude/closed-core-boundary.md` §3.
 //!
-//! ## Home (Phase 7e-followup — #115)
+//! ## Home
 //!
 //! Lives in `factory-spatial` (the implementation crate) and is
 //! re-exported from `factory_spatial_protocol::mutation` for the wire-
-//! surface consumers. The relocation was driven by the deferred
-//! server/client integration: [`crate::SpatialWorldBundle`]'s new
+//! surface consumers: [`crate::SpatialWorldBundle`]'s
 //! `pending_spatial_segment_mutations` field references
-//! [`SpatialSegmentMutationScheduled`]; keeping the wire-envelope types
-//! here avoids a `factory-spatial → factory-spatial-protocol` cycle
-//! (the existing direction is the reverse). Public API surface
-//! unchanged for consumers — they still see
+//! [`SpatialSegmentMutationScheduled`], and keeping the wire-envelope
+//! types here avoids a `factory-spatial → factory-spatial-protocol`
+//! cycle (the existing direction is the reverse). Consumers see
 //! `factory_spatial_protocol::mutation::*` via re-export.
 //!
 //! ## Scope vs `factory_protocol::mutation`
 //!
 //! Narrower:
 //! - **External-only refs** ([`StationWireRef`]). No `Pending` /
-//!   cross-batch ref variant — Phase 7e dropped that support (a
+//!   cross-batch ref variant (a
 //!   player who needs to set drone counts at AddStation time uses
 //!   `StationSpec.local_drones` / `global_drones` directly; no
 //!   cross-batch reference plumbing required).
@@ -64,8 +61,7 @@ use crate::SpatialSim;
 /// Spatial-tier player mutation wire op family. **External-only refs**
 /// — no Pending / cross-batch ref variant.
 ///
-/// First (and only) variant is [`Self::SetStationDroneCount`], the
-/// Phase-7e relocation target from `factory_protocol::SegmentOp`. Future
+/// First (and only) variant is [`Self::SetStationDroneCount`]. Future
 /// spatial wire ops (e.g. if construction drones gain a player
 /// command flow) would join this enum.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
@@ -87,8 +83,7 @@ pub enum SpatialSegmentOp {
 /// External-only validated station reference for spatial wire ops.
 /// Mirrors `factory_core::world::wire_ops::StationIdRef::External`
 /// (the only variant the spatial wire pipeline accepts); the in-batch
-/// / cross-batch Pending variants don't exist here — Phase 7e dropped
-/// cross-batch ref support for the relocated wire op (rationale:
+/// / cross-batch Pending variants don't exist here (rationale:
 /// `StationSpec` already carries initial drone counts via
 /// `local_drones` / `global_drones`, so the AddStation + same-batch
 /// SetStationDroneCount cross-batch pattern is workaround-able with
@@ -160,7 +155,7 @@ pub struct SpatialSegmentMutationScheduled {
 /// A spatial mutation that has been applied by the server at the
 /// current tick.
 ///
-/// Phase 7e-followup (#115): rides a new field on
+/// Rides on
 /// `factory_spatial_protocol::SpatialTick` alongside `drone_outputs` —
 /// the spatial-wire sibling of
 /// `factory_protocol::ServerTick.segment_mutations_applied`. Carries
@@ -192,7 +187,7 @@ pub struct AppliedSpatialSegmentMutation {
 /// Per-op apply failure carried in
 /// [`AppliedSpatialSegmentMutation::operation_failures`]. Mirrors
 /// `factory_protocol::mutation::OperationFailureInfo`'s shape; kept
-/// duplicated (Phase 7e — string-based `reason` doesn't benefit from
+/// duplicated (string-based `reason` doesn't benefit from
 /// a shared definition; the spatial-side wrapper formats `DroneError`
 /// differently from factory-protocol's `MutationError` formatting).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
@@ -227,7 +222,7 @@ pub enum SpatialMutationRejectionReason {
     Unauthorized,
     /// `apply_at_tick = current_tick + delay` overflowed `Ticks`.
     DelayOverflow,
-    /// Phase 7e-followup (#115): client is in `AwaitingResync` and the
+    /// Client is in `AwaitingResync` and the
     /// schedule must be rejected (mirrors
     /// `factory_protocol::mutation::SegmentMutationErrorKind::AwaitingResync`).
     /// Server-side belt-and-suspenders gate; the client-side
@@ -235,9 +230,9 @@ pub enum SpatialMutationRejectionReason {
     /// it reaches the wire.
     AwaitingResync,
     // Note: there is no `CrossWorldSegment` variant. The
-    // segment-family rejection enum carries it because
-    // `SegmentMutationRequest` historically grew a `world_id` field
-    // that could mismatch the segment's actual owner; the spatial
+    // segment-family schedule paths carry one because they take an
+    // explicit `world_id` alongside the segment, which can mismatch
+    // the segment's actual owner; the spatial
     // request shape (`SpatialSegmentMutationRequest`) carries only
     // `segment_id`, so the owning world is derived via
     // `world_for_segment` — a mismatch can't happen. If a future
@@ -279,9 +274,9 @@ pub struct AppliedSpatialSegmentOutcome {
 // =============================================================================
 
 /// Single source of truth for the spatial-wire-mutation apply
-/// pipeline. Called by both server (`apply_pending_spatial_mutations_impl`
-/// — post-#108 Commit B) and client (`apply_scheduled_spatial_mutations_impl`
-/// — post-#108 Commit B) so they apply byte-identical effective ops to
+/// pipeline. Called by both server (`apply_pending_spatial_mutations_impl`)
+/// and client (`apply_scheduled_spatial_mutations_impl`)
+/// so they apply byte-identical effective ops to
 /// byte-identical spatial state — load-bearing for lockstep determinism.
 /// Mirrors [`factory_protocol::mutation::apply_wire_segment_batch`]
 /// shape, narrower scope (External-only refs, no cascade, no
@@ -304,7 +299,7 @@ pub struct AppliedSpatialSegmentOutcome {
 /// `SpatialSegmentOp`) walks operations in wire input order and pushes
 /// failures in that order, no cross-bin merge to sort. (`factory-protocol`'s
 /// `apply_wire_segment_batch` also returns its own per-op failure
-/// list in op_index order via the Phase-7b sort inside `commit_inner`;
+/// list in op_index order via the sort inside `commit_inner`;
 /// the larger envelope it builds — `AppliedSegmentMutation.operation_failures`
 /// — concatenates additional failure sources beyond the
 /// `commit_inner` failures without a final cross-source sort, which
@@ -350,7 +345,7 @@ pub fn apply_wire_spatial_segment_batch(
                 // Apply via the pub SpatialSim seam (encapsulates the
                 // private spatial mutators + cross-crate cache-dirty
                 // mark). The seam internally re-validates `is_valid`
-                // as defense in depth (R2-S1 fold).
+                // as defense in depth.
                 if let Err(e) = spatial.apply_station_drone_count_change(
                     universe, segment_id, station.id, *mode, *change,
                 ) {

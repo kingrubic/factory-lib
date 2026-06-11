@@ -27,14 +27,13 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// Slot-reusing allocator backing `DroneNetworkId` with `DenseMap::allocate`
-/// (post-#83 Part B).
+/// Slot-reusing allocator backing `DroneNetworkId` with `DenseMap::allocate`.
 ///
 /// Mirrors `PowerNetAlloc` / `FluidNetAlloc`. No `remove_drone_network`
 /// API exists today, so the free list stays empty in practice — the
 /// scaffolding is here for symmetry and for when a future remove path
-/// lands. Also owns the bump on `Universe::drone_network_generations`
-/// (umbrella #72).
+/// lands. Also owns the bump on the `drone_network_generations`
+/// sidecar (`SpatialSim.drone_network_generations`).
 ///
 /// Callers pass the constructed `DroneNetwork` (with a placeholder id);
 /// the allocator takes ownership, asks `DenseMap::allocate` for a slot,
@@ -81,8 +80,7 @@ impl<'a> DroneNetAlloc<'a> {
     }
 }
 
-/// Batch of cancel-lane ops (factory-spatial Step 5b — was
-/// `DemandExpiredBatch = Vec<DemandExpired>`). Each [`CancelOp`] is
+/// Batch of cancel-lane ops. Each [`CancelOp`] is
 /// self-contained (carries its own `demander_segment` + the
 /// emission-composed flight ref); the wire-emit phase fans these out
 /// to both endpoint worlds via the per-flight broadcast filter (see
@@ -107,7 +105,7 @@ pub type FlightInfoBatch = Vec<FlightInfo>;
 /// Transport costs are determined by a [`TransportCostConfig`] referenced by
 /// `transport_cost_config_id` from the Universe's `TransportCostConfigRegistry`.
 ///
-/// **Ownership contract (GH #156, the scheduler pipeline).** During a
+/// **Ownership contract (the scheduler pipeline).** During a
 /// driver tick the persistent scheduler worker owns this state from the
 /// `pre_core` hand-off to the `post_core` barrier; an
 /// `Arc<Mutex<DroneNetwork>>` escaped via
@@ -155,11 +153,12 @@ impl DroneNetwork {
         }
     }
 
-    // `flight_arrays` / `flight_arrays_mut` accessors removed in Phase
-    // 1.5G. The scheduler-internal `FlightArrays` is now reachable
+    // There are deliberately NO `flight_arrays` / `flight_arrays_mut`
+    // accessors. The scheduler-internal `FlightArrays` is reachable
     // only through `&mut self.flight_arrays` inside `DroneNetwork`'s
-    // own impls — no external read paths. Maintains the §7 opacity
-    // contract: client-mode universes carry the SoA in their
+    // own impls — no external read paths. Maintains the client-side
+    // opacity contract (`docs/claude/drone-subsystem.md` §7):
+    // client mirrors carry the SoA in their
     // snapshot for resync continuity, but reading it would surface
     // post-snapshot scheduler drift.
 
@@ -201,7 +200,7 @@ impl DroneNetwork {
         self.transport_cost_config_id = id;
     }
 
-    // `supplier_cache` accessor removed in Phase 1.5G alongside
+    // No `supplier_cache` accessor either, for the same reason as
     // `flight_arrays` (see comment above). The cache stays internal
     // to scheduler paths inside this impl block; downstream code has
     // no read access.
@@ -245,15 +244,15 @@ impl DroneNetwork {
     ///   `FlightArrays::cleanup_for_removed_station`.
     /// * `supplier_cache` entries where the supplier matches.
     ///
-    /// Returns a self-contained [`CancelOp`] entry per affected flight
-    /// (factory-spatial Step 5b). Each entry carries its own
+    /// Returns a self-contained [`CancelOp`] entry per affected flight.
+    /// Each entry carries its own
     /// `demander_segment` + the emission-composed flight ref and is
     /// broadcast per-flight at the wire-emit phase: clients whose
     /// `assigned_worlds` covers either endpoint world receive a copy
-    /// and apply through `Universe::queue_cancel`.
+    /// and apply through `SpatialSim::queue_cancel`.
     ///
-    /// Disposition matrix (per `docs/claude/drone-subsystem.md` §"Phase
-    /// 1.6 (Path B)"):
+    /// Disposition matrix (per `docs/claude/drone-subsystem.md`
+    /// §"Cancellation"):
     ///
     /// | Case | Emitted disposition |
     /// |---|---|
@@ -319,10 +318,10 @@ impl DroneNetwork {
                 disposition,
                 apply_at_tick: apply_tick,
                 // Self-contained: composed where the FlightArrays row
-                // is live (factory-spatial Step 5b). Every cleanup
+                // is live. Every cleanup
                 // entry IS a flight ⇒ always `Some`.
                 flight: Some(entry.flight),
-                // GH #156: this composer cannot see the driver's
+                // This composer cannot see the driver's
                 // `pending_outputs`; the flag is stamped at the single
                 // SpatialSim buffering funnel
                 // (`cleanup_drone_network_for_removed_station`).
@@ -395,7 +394,7 @@ impl DroneNetwork {
         let mut expired = CancelBatch::new();
         let current = self.current_tick;
         let net = self.id;
-        // Phase 1.6: apply_at_tick is the universe tick at which the
+        // `apply_at_tick` is the universe tick at which the
         // server-local apply queue (and the equivalent client-side
         // ingest) should fire the cancellation. Offset by
         // drone_apply_delay so the queue drain lands on a future
@@ -414,7 +413,7 @@ impl DroneNetwork {
                     // AgedOut never had a flight; cancel() step 2
                     // returns before the sweep needs it.
                     flight: None,
-                    // GH #156: an age-based expiry sweeps
+                    // An age-based expiry sweeps
                     // `pending_demands` only — its request was never
                     // scheduled, so it can never target a
                     // decided-but-unenqueued flight in
@@ -468,9 +467,8 @@ impl DroneNetwork {
     /// and `available_energy` carry counts (not flags). We track a
     /// per-demander running balance across the pass so the same
     /// demander can't be matched against more drones / more energy
-    /// than it physically has. This replaces the legacy
-    /// `DispatchFailure` recovery path which used to clean up
-    /// over-scheduling after the fact.
+    /// than it physically has — over-scheduling is prevented up front
+    /// rather than recovered from via `DispatchFailure` after the fact.
     fn schedule_pull_trips(
         &mut self,
         cost_config: &TransportCostConfig,
@@ -753,7 +751,7 @@ impl DroneNetwork {
 
         supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
 
-        // Phase 1.6 reservation: for PUSH the supplier provides the
+        // Reservation: for PUSH the supplier provides the
         // drone and energy. Decrement the cache so subsequent matches
         // in this pass — and the next pre-broadcast pass — can't
         // over-commit the same supplier. For PULL the demander
@@ -801,7 +799,7 @@ impl DroneNetwork {
         }
     }
 
-    /// GH #156 (scheduler pipeline): retires the network-side state of
+    /// Retires the network-side state of
     /// a flight the enqueue bundle pre-pass REJECTED (suppression /
     /// validity / availability / reservation failure): removes its
     /// `pending_dispatches` entry and frees its flight row. Called by
@@ -851,7 +849,7 @@ impl DroneNetwork {
     /// Advances the in-flight drone state machine, processing
     /// outbound arrivals (Outbound → Returning transition) and
     /// return arrivals (slot reclamation). Drives no message
-    /// emission post-Phase-1.6E: per-segment side-effects are
+    /// emission: per-segment side-effects are
     /// applied at every tick from the apply queue populated when
     /// the flight's `FlightInfo` was scheduled.
     ///

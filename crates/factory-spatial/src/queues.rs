@@ -5,8 +5,8 @@
 //! - Networks read from `pending_*` during network phase
 //! - At sync barrier: swap all buffers with `std::mem::swap`
 //!
-//! Post-Phase-1.6E: the legacy per-kind incoming queues (Pickup /
-//! Cargo / Return / Dispatch) are gone — flight events are applied
+//! Only the segment → network direction lives here; there are no
+//! per-kind incoming queues — flight events are applied
 //! through [`factory_core::drone::SegmentPortState`]'s tick-keyed apply
 //! queue populated from [`factory_spatial_types::FlightInfo`]
 //! broadcasts. Cancellations apply through the
@@ -38,7 +38,7 @@ pub struct PendingRequest {
     /// `tick_later`), so a committed long flight outlives the base
     /// timeout without tripping the sweep. Both lockstep peers extend
     /// at the same enqueue tick from the same wire-carried delivery
-    /// tick (GH #156).
+    /// tick.
     pub deadline: Ticks,
     /// The slot this request is for.
     pub slot_id: StationSlotId,
@@ -139,9 +139,9 @@ impl DroneQueues {
 
     /// Returns the seeded `(segment_index, segment_generation)` pair as
     /// a `SegmentId`. Used by `SpatialSim`'s sanity-check assertions to
-    /// verify the seed matches the segment's registered id (GH #116 —
+    /// verify the seed matches the segment's registered id —
     /// a mismatched seed lets multiple segments emit colliding
-    /// `RequestId`s that silently drop at the network BTreeMap).
+    /// `RequestId`s that silently drop at the network BTreeMap.
     pub fn seed_segment_id(&self) -> SegmentId {
         SegmentId::new(self.segment_index, self.segment_generation)
     }

@@ -431,13 +431,11 @@ fn station_slot_remove_items_clamps_to_available() {
 }
 
 // =========================================================================
-// Drone Management — Phase 7e Commit B (#108): the
-// `batch.{add,remove,set}_station_drone_count*` builders were retired
-// with the wire-op relocation to factory-spatial-protocol. These tests
-// now exercise the post-#108 spatial-side apply API directly
+// Drone Management — these tests exercise the spatial-side apply API
+// directly
 // (`SpatialSim::apply_station_drone_count_change`, the same pub seam
-// that the new `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
-// delegates into). Direct-seam tests preserve the semantics coverage
+// that `factory_spatial::mutation::apply_wire_spatial_segment_batch`
+// delegates into). Direct-seam tests cover the semantics
 // (success/failure/composition/tombstone) without depending on the
 // wire envelope.
 // =========================================================================
@@ -559,9 +557,8 @@ fn remove_station_drones_returns_err_when_exceeding_available() {
 #[test]
 fn drone_count_changes_compose_within_one_batch() {
     // Two sequential apply calls compose: add(3) then remove(1) on
-    // a starting total of 2 → final total 4. Same composition semantics
-    // as the pre-#108 batched form; the per-call apply re-reads
-    // available+in_flight each time.
+    // a starting total of 2 → final total 4; the per-call apply
+    // re-reads available+in_flight each time.
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -608,9 +605,9 @@ fn drone_count_changes_compose_within_one_batch() {
 #[test]
 fn drone_count_change_on_failed_pending_station_cascades() {
     // A drone-count change targeting a tombstoned station must
-    // silent-skip (the R2-S1 internal `is_valid` guard in
-    // `apply_station_drone_count_change` mirrors the pre-#108
-    // `is_valid`-gated silent-skip at `mutation.rs:3296-3301`).
+    // silent-skip (the internal `is_valid` guard in
+    // `apply_station_drone_count_change` — the same `is_valid`-gated
+    // silent-skip convention core's mutation pipeline uses).
     let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
     let segment = build_source_segment(&universe, world, power_node, cfg);
     let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
@@ -976,7 +973,7 @@ fn manual_add_items_wakes_downstream_belt() {
 }
 
 // =========================================================================
-// Slot reconfiguration (gh#98 items 1, 2, 6)
+// Slot reconfiguration
 // =========================================================================
 
 #[test]

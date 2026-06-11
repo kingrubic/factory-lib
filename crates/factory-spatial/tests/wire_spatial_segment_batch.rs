@@ -1,18 +1,10 @@
-//! Direct tests of `factory_spatial::mutation::apply_wire_spatial_segment_batch`
-//! (Phase 7e Commit A — the additive infrastructure pre-switch;
-//! relocated from `factory-spatial-protocol/tests/` to
-//! `factory-spatial/tests/` by Phase 7e-followup — #115).
+//! Direct tests of `factory_spatial::mutation::apply_wire_spatial_segment_batch`.
 //!
-//! These tests exercise the new spatial wire apply pipeline in
+//! These tests exercise the spatial wire apply pipeline in
 //! isolation — no server / client integration, no scheduled-queue
-//! plumbing (that landed in Phase 7e-followup #115 alongside the
-//! relocation of the wire-envelope `mutation` module).
-//! The pre-#108 in-process tests at
-//! `crates/factory-spatial/tests/drone/station_mutation.rs` were
-//! migrated by Phase 7e Commit B to use the pub
-//! `SpatialSim::apply_station_drone_count_change` seam directly (the
-//! legacy `batch.add_station_drones(...)` builders were retired with
-//! the wire-op relocation).
+//! plumbing. The in-process tests at
+//! `crates/factory-spatial/tests/drone/station_mutation.rs` cover the
+//! pub `SpatialSim::apply_station_drone_count_change` seam directly.
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::utils::TombstonedArrays;
@@ -84,7 +76,7 @@ fn supply_station_spec() -> StationSpec {
 
 /// Reads the per-station generation sidecar at the core side. The
 /// first add yields generation 0, but reading it here makes the test
-/// robust if a fixture changes (codex r1 N2 fold — don't hard-code 0).
+/// robust if a fixture changes (don't hard-code 0).
 fn station_generation(universe: &Universe, segment: SegmentId, sid: StationId) -> u16 {
     universe
         .segment_arc(segment)
@@ -160,9 +152,9 @@ fn apply_wire_spatial_set_station_drone_count_success() {
     assert_eq!(available, 5);
     assert_eq!(total, 5);
 
-    // Cache-dirty assertion (Phase 7e §(a) — cross-cutting cache infra
-    // is the kept surface; successful apply MUST mark the station dirty
-    // so `factory_client::services::sync_entities` refreshes the cache).
+    // Cache-dirty assertion: successful apply MUST mark the station
+    // dirty so `factory_client::services::sync_entities` refreshes
+    // the cache.
     // Gated on `client-cache-tracking` because the bitmap mutators are
     // feature-gated no-ops without it (sanity-check + testing imply
     // the feature; the bare `cargo test` workflow doesn't).

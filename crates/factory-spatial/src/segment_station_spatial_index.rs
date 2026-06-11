@@ -1,39 +1,36 @@
-//! Per-station spatial column-mirror (closed-core boundary, Phases 7a-i / 7a-ii / 7a-iii).
+//! Per-station spatial column-mirror.
 //!
 //! [`SegmentStationSpatialIndex`] is the **spatial-owned per-station
 //! index** — the closed-core boundary's full per-station
-//! consumer-domain projection. After 7a-iii it holds 10 SoA columns:
+//! consumer-domain projection. It holds 10 SoA columns:
 //!
 //! * `coordinates` (drone distance matching), `network_ids`
 //!   (drone-network membership) — **mirrored** from core's
 //!   `SegmentStationArrays::add`; written in lockstep by
-//!   [`crate::SpatialSim::commit_segment_batch_paired`] (Phase 7a-i).
+//!   [`crate::SpatialSim::commit_segment_batch_paired`].
 //! * `is_awake`, `wake_at_tick` (logistics-scheduling wake state) —
-//!   **spatial-owned-mutable** (Phase 7a-ii); written by demand-gen
+//!   **spatial-owned-mutable**; written by demand-gen
 //!   (`segment_spatial_state::generate_demand_requests`), by per-segment
-//!   effect application, and by the post-#106 wake channels:
+//!   effect application, and by the two wake channels:
 //!   commit-time (`CommitResult.port_observables`) drained in
 //!   `commit_segment_batch_paired`; tick-time
 //!   (`Segment.port_observables`) drained in `post_core` (the drone
 //!   addon's after-core hook). Each drained
 //!   observable's `port.port.station` is wake()d on the spatial-owned
-//!   `is_awake` (1:1 retitling of the pre-7c StationId channels —
-//!   `CommitResult.stations_woken` + `Segment.pending_station_wakes`
-//!   — with the StationId now riding a `PortObservable` carrier).
+//!   `is_awake`.
 //! * `available_local_drones` / `in_flight_local_drones` /
 //!   `available_global_drones` / `in_flight_global_drones` (drone
-//!   reservoir) — **spatial-owned-mutable** (Phase 7a-iii); post-Phase-7b
-//!   written by `apply_scheduler_event` (dispatch / return — the
-//!   relocated agent-domain half of the deleted `CoreEffect::StationDrone`)
-//!   + `commit_segment_batch_paired`'s Channel-A drain (`set_drone_count`).
+//!   reservoir) — **spatial-owned-mutable**;
+//!   written by `apply_scheduler_event` (dispatch / return)
+//!   and by `set_drone_count` (via
+//!   [`crate::SpatialSim::apply_station_drone_count_change`]).
 //! * `local_drones_config` / `global_drones_config` (per-mode
-//!   drone-count config rows) — **spatial-owned-mutable** (Phase
-//!   7a-iii); written by `add` (init from `StationSpec.{local|global}_drones`)
+//!   drone-count config rows) — **spatial-owned-mutable**;
+//!   written by `add` (init from `StationSpec.{local|global}_drones`)
 //!   and by `set_drone_count` (config-mirror so the conservation
 //!   invariant holds). The conservation invariant
-//!   `available + in_flight == drone_count` is now a spatial-side
-//!   `sanity_check_against_is_alive` assertion (relocated from core's
-//!   `SegmentStationArrays::sanity_check`).
+//!   `available + in_flight == drone_count` is the spatial-side
+//!   `sanity_check_against_is_alive` assertion.
 //!
 //! All 10 columns fail the closed-core litmus by part 1 — only the
 //! spatial scheduler reads them; `factory-core`'s deterministic tick
@@ -61,59 +58,50 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// Spatial-owned per-station index — see the module docs.
 ///
 /// Ten columns:
-/// * `coordinates` / `network_ids` — mirrored from core (Phase 7a-i).
-/// * `is_awake` / `wake_at_tick` — spatial-owned-mutable (Phase 7a-ii).
+/// * `coordinates` / `network_ids` — mirrored from core.
+/// * `is_awake` / `wake_at_tick` — spatial-owned-mutable.
 /// * `available_local_drones` / `in_flight_local_drones` /
 ///   `available_global_drones` / `in_flight_global_drones` — drone
-///   reservoir; spatial-owned-mutable (Phase 7a-iii).
+///   reservoir; spatial-owned-mutable.
 /// * `local_drones_config` / `global_drones_config` — per-mode
-///   drone-count config; spatial-owned-mutable (Phase 7a-iii); the
+///   drone-count config; spatial-owned-mutable; the
 ///   conservation invariant's RHS.
 ///
 /// Lockstep invariant: `len() == port_state.station_arrays().len()`.
 /// Core's `SegmentStationArrays` is the authoritative `StationId`
 /// lifecycle owner; this index follows core's add order through
 /// [`crate::SpatialSim::commit_segment_batch_paired`]'s mirror loop
-/// (and the §7.4 lazy `reconcile_segment_spatial` safety-net).
+/// (and the lazy `reconcile_segment_spatial` safety-net —
+/// `docs/claude/spatial-boundary.md` §7.4).
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SegmentStationSpatialIndex {
     /// 2D coordinates for drone distance matching. Parallel-indexed by
-    /// `StationId` (ex `SegmentStationArrays.coordinates`, relocated
-    /// Phase 7a-i).
+    /// `StationId`.
     coordinates: Vec<GlobalPosition>,
-    /// Drone-network membership. Parallel-indexed by `StationId`
-    /// (ex `SegmentStationArrays.network_ids`, relocated Phase 7a-i).
+    /// Drone-network membership. Parallel-indexed by `StationId`.
     network_ids: Vec<DroneNetworkId>,
-    /// Is this station awake (has pending work)? Spatial-owned-mutable
-    /// (ex `SegmentStationArrays.is_awake`, relocated Phase 7a-ii).
+    /// Is this station awake (has pending work)? Spatial-owned-mutable.
     is_awake: Vec<bool>,
     /// Scheduled wake tick (`TICK_NEVER` = none scheduled).
-    /// Spatial-owned-mutable (ex `SegmentStationArrays.wake_at_tick`,
-    /// relocated Phase 7a-ii).
+    /// Spatial-owned-mutable.
     wake_at_tick: Vec<Ticks>,
     /// Number of local drones currently available at this station.
-    /// Spatial-owned-mutable (ex `SegmentStationArrays.available_local_drones`,
-    /// relocated Phase 7a-iii).
+    /// Spatial-owned-mutable.
     available_local_drones: Vec<u16>,
     /// Number of local drones currently in flight from this station.
-    /// Spatial-owned-mutable (ex `SegmentStationArrays.in_flight_local_drones`,
-    /// relocated Phase 7a-iii).
+    /// Spatial-owned-mutable.
     in_flight_local_drones: Vec<u16>,
     /// Number of global drones currently available at this station.
-    /// Spatial-owned-mutable (ex `SegmentStationArrays.available_global_drones`,
-    /// relocated Phase 7a-iii).
+    /// Spatial-owned-mutable.
     available_global_drones: Vec<u16>,
     /// Number of global drones currently in flight from this station.
-    /// Spatial-owned-mutable (ex `SegmentStationArrays.in_flight_global_drones`,
-    /// relocated Phase 7a-iii).
+    /// Spatial-owned-mutable.
     in_flight_global_drones: Vec<u16>,
     /// Local drone-count config (the conservation invariant's RHS for
-    /// the Local mode). Mirrored by `set_drone_count`; relocated from
-    /// `StationConfig.local_drones` (Phase 7a-iii).
+    /// the Local mode). Mirrored by `set_drone_count`.
     local_drones_config: Vec<DroneModeConfig>,
     /// Global drone-count config (the conservation invariant's RHS for
-    /// the Global mode). Mirrored by `set_drone_count`; relocated from
-    /// `StationConfig.global_drones` (Phase 7a-iii).
+    /// the Global mode). Mirrored by `set_drone_count`.
     global_drones_config: Vec<DroneModeConfig>,
 }
 
@@ -124,8 +112,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Coordinates of a station. Returns `GlobalPosition::default()` for
-    /// an out-of-range id — matches the ex-`SegmentStationArrays::
-    /// coordinates` `unwrap_or_default` contract. Callers gate liveness
+    /// an out-of-range id. Callers gate liveness
     /// via core's `is_valid` before relying on the value.
     #[inline]
     pub fn coordinates(&self, id: StationId) -> GlobalPosition {
@@ -133,16 +120,14 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Drone-network membership of a station. Returns
-    /// `DroneNetworkId::default()` for an out-of-range id — matches the
-    /// ex-`SegmentStationArrays::network_id` contract.
+    /// `DroneNetworkId::default()` for an out-of-range id.
     #[inline]
     pub fn network_id(&self, id: StationId) -> DroneNetworkId {
         self.network_ids.get(id.idx()).copied().unwrap_or_default()
     }
 
     /// Is this station awake? Returns `false` for an out-of-range id
-    /// (the ex-`SegmentStationArrays::is_awake` contract: an
-    /// out-of-range or tombstoned slot is reported asleep).
+    /// (an out-of-range or tombstoned slot is reported asleep).
     ///
     /// Public so `factory-spatial/tests/` integration helpers
     /// (`belt_station_integration.rs::station_is_awake` /
@@ -153,8 +138,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Scheduled wake tick of a station. Returns `TICK_NEVER` for an
-    /// out-of-range id (the ex-`SegmentStationArrays::wake_at_tick`
-    /// contract).
+    /// out-of-range id.
     ///
     /// Public so `factory-spatial/tests/` integration helpers
     /// (`belt_station_integration.rs::station_wake_at_tick` /
@@ -169,18 +153,14 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Wakes a station and clears any pending timed wake (redundant
-    /// once awake). Verbatim relocation of the ex-`SegmentStationArrays::
-    /// wake` body — same `is_awake = true; wake_at_tick = TICK_NEVER`
-    /// pair, same `wake_trace::record_immediate(WakeKind::Station, idx)`
+    /// once awake): the `is_awake = true; wake_at_tick = TICK_NEVER`
+    /// pair, plus a `wake_trace::record_immediate(WakeKind::Station, idx)`
     /// emission (the `wake-trace` feature forwards through factory-
-    /// spatial → factory-core; the discriminants stay
-    /// `WakeKind::Station = 3` / `StationScheduled = 4`, golden-pinned).
+    /// spatial → factory-core; the discriminants
+    /// `WakeKind::Station = 3` / `StationScheduled = 4` are golden-pinned).
     ///
-    /// No `tracking` parameter — every old spatial-side caller already
-    /// passed `None`, and every core-side caller now marks the cache
-    /// dirty explicitly at its push site (the two transitional channels
-    /// route through `mark_station_dirty + push`; `wake_station_slot_
-    /// neighbors`'s mark is covered by `execute_station_slot:1751`).
+    /// No cache-dirty tracking here — callers that need the client
+    /// cache marked dirty do so explicitly at their push site.
     #[inline]
     pub(crate) fn wake(&mut self, id: StationId) {
         let idx = id.idx();
@@ -200,8 +180,7 @@ impl SegmentStationSpatialIndex {
         );
     }
 
-    /// Puts a station to sleep. Verbatim relocation of the
-    /// ex-`SegmentStationArrays::sleep` body.
+    /// Puts a station to sleep. Leaves any scheduled wake tick intact.
     #[inline]
     pub(crate) fn sleep(&mut self, id: StationId) {
         if let Some(slot) = self.is_awake.get_mut(id.idx()) {
@@ -210,11 +189,10 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Schedules a timed wake for a station. Uses min-wins semantics:
-    /// keeps the earlier of the existing and new wake tick. Verbatim
-    /// relocation of the ex-`SegmentStationArrays::schedule_wake` body
-    /// — same `tick < *slot` condition, same `wake_trace::record`
-    /// emission inside the condition (so the trace only fires when the
-    /// scheduled tick actually lowers).
+    /// keeps the earlier of the existing and new wake tick
+    /// (`tick < *slot`). The `wake_trace::record`
+    /// emission sits inside the condition, so the trace only fires
+    /// when the scheduled tick actually lowers.
     #[inline]
     pub(crate) fn schedule_wake(&mut self, id: StationId, tick: Ticks) {
         if let Some(slot) = self.wake_at_tick.get_mut(id.idx())
@@ -233,9 +211,8 @@ impl SegmentStationSpatialIndex {
     /// `local_drones` / `global_drones` config and initializes
     /// `is_awake = true` / `wake_at_tick = TICK_NEVER` / reservoir
     /// (`available_* = drone_count`, `in_flight_* = 0`) at the
-    /// `StationId` core's `SegmentStationArrays::add` just returned —
-    /// matching core's `add` ex-init pre-7a-iii (`station.rs:831-838`
-    /// reuse branch / `:849-856` tail branch). Tail-pushes when
+    /// `StationId` core's `SegmentStationArrays::add` just returned.
+    /// Tail-pushes when
     /// `idx == len()`; overwrites in place when `idx < len()`
     /// (core reused a freed slot via `free_list.pop_first()` — slot
     /// reuse yields fresh wake + reservoir state).
@@ -287,8 +264,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Returns the number of available local drones (Local-mode
-    /// convenience reader; ex `SegmentStationArrays::available_drones`,
-    /// relocated Phase 7a-iii).
+    /// convenience reader).
     #[inline]
     pub fn available_drones(&self, id: StationId) -> u16 {
         self.available_local_drones
@@ -298,8 +274,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Returns the number of available drones for a specific transport
-    /// mode (ex `SegmentStationArrays::available_drones_for_mode`,
-    /// relocated Phase 7a-iii).
+    /// mode.
     #[inline]
     pub fn available_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
         let (available, _) = self.drone_arrays_for_mode(mode);
@@ -307,8 +282,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Returns the number of in-flight drones for a specific transport
-    /// mode (ex `SegmentStationArrays::in_flight_drones_for_mode`,
-    /// relocated Phase 7a-iii).
+    /// mode.
     #[inline]
     pub fn in_flight_drones_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
         let (_, in_flight) = self.drone_arrays_for_mode(mode);
@@ -316,7 +290,7 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Returns the per-mode drone-count config total (the conservation
-    /// invariant's RHS for this `(id, mode)`). New Phase 7a-iii.
+    /// invariant's RHS for this `(id, mode)`).
     #[inline]
     pub fn drone_count_for_mode(&self, id: StationId, mode: TransportMode) -> u16 {
         let cfg = match mode {
@@ -326,8 +300,7 @@ impl SegmentStationSpatialIndex {
         cfg.map(|c| c.drone_count).unwrap_or(0)
     }
 
-    /// Returns whether any drone is available (local or global). Ex
-    /// `SegmentStationArrays::has_any_drone`, relocated Phase 7a-iii.
+    /// Returns whether any drone is available (local or global).
     #[inline]
     pub fn has_any_drone(&self, id: StationId) -> bool {
         self.available_drones_for_mode(id, TransportMode::Local) > 0
@@ -336,11 +309,9 @@ impl SegmentStationSpatialIndex {
 
     /// Dispatches a drone for a specific transport mode (decrements
     /// available, increments in-flight). Returns true if successful.
-    /// Ex `SegmentStationArrays::dispatch_drone_for_mode`, relocated
-    /// Phase 7a-iii. Spatial-side caller (post-Phase-7b):
+    /// Sole caller:
     /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
-    /// `SchedulerEventKind::Dispatch` arm (the relocated agent-domain
-    /// half of the deleted `CoreEffect::StationDrone Out`).
+    /// `SchedulerEventKind::Dispatch` arm.
     pub(crate) fn dispatch_drone_for_mode(&mut self, id: StationId, mode: TransportMode) -> bool {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
@@ -356,12 +327,9 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Returns a drone for a specific transport mode (increments
-    /// available, decrements in-flight). Ex
-    /// `SegmentStationArrays::return_drone_for_mode`, relocated Phase
-    /// 7a-iii. Spatial-side caller (post-Phase-7b):
+    /// available, decrements in-flight). Sole caller:
     /// [`crate::segment_spatial_state::apply_scheduler_event`]'s
-    /// `SchedulerEventKind::Return` arm (the relocated agent-domain
-    /// half of the deleted `CoreEffect::StationDrone In`).
+    /// `SchedulerEventKind::Return` arm.
     pub(crate) fn return_drone_for_mode(&mut self, id: StationId, mode: TransportMode) {
         let idx = id.idx();
         let (available, in_flight) = self.drone_arrays_for_mode_mut(mode);
@@ -385,13 +353,10 @@ impl SegmentStationSpatialIndex {
     ///
     /// Returns `DroneError::InFlightDronesExceedCount` if `new_count`
     /// is less than the number of in-flight drones (cannot recall
-    /// drones mid-flight). Ex `SegmentStationArrays::set_drone_count`,
-    /// relocated Phase 7a-iii. Spatial-side callers:
-    /// (1) [`crate::SpatialSim::commit_segment_batch_paired`]'s
-    /// Channel-A drain (retired by #108 Commit B); (2) Phase 7e
-    /// Commit A's [`crate::SpatialSim::apply_station_drone_count_change`]
-    /// pub seam (the post-#108 cross-crate callable path used by
-    /// `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`).
+    /// drones mid-flight). Sole caller:
+    /// [`crate::SpatialSim::apply_station_drone_count_change`] —
+    /// the pub seam used by
+    /// [`crate::mutation::apply_wire_spatial_segment_batch`].
     pub(crate) fn set_drone_count(
         &mut self,
         id: StationId,
@@ -472,9 +437,8 @@ impl SegmentStationSpatialIndex {
     }
 
     /// Conservation invariant: `available + in_flight == drone_count`
-    /// for every live slot, both modes. Relocated wholesale from
-    /// `SegmentStationArrays::sanity_check` (the moving fields are now
-    /// all spatial-owned). `is_alive` is core-owned; pass it in so the
+    /// for every live slot, both modes.
+    /// `is_alive` is core-owned; pass it in so the
     /// liveness gate stays authoritative.
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check_against_is_alive(&self, is_alive: &PackedBitmap) {
@@ -507,9 +471,8 @@ impl SegmentStationSpatialIndex {
 
 #[cfg(test)]
 mod tests {
-    //! Wake-state unit tests — relocated from
-    //! `factory-core/src/drone/station.rs` `#[cfg(test)]` in Phase 7a-ii
-    //! (the wake methods moved with the columns).
+    //! Wake-state unit tests for the spatial-owned
+    //! `is_awake` / `wake_at_tick` columns.
 
     use super::*;
 
@@ -533,8 +496,6 @@ mod tests {
 
     #[test]
     fn add_initializes_wake_state_to_awake_and_never_scheduled() {
-        // Verbatim assertion from the ex-`segment_station_init_state`
-        // wake-state slice (`station.rs:1904-1905`).
         let idx = populated(1);
         assert!(idx.is_awake(sid(0)));
         assert_eq!(idx.wake_at_tick(sid(0)), TICK_NEVER);
@@ -542,8 +503,6 @@ mod tests {
 
     #[test]
     fn wake_sleep_toggle_is_idempotent() {
-        // Relocated from `station.rs::segment_station_wake_sleep_toggle`
-        // (`:1966-1993`). Verbatim toggle sequence.
         let mut idx = populated(1);
         // Starts awake (per add)
         assert!(idx.is_awake(sid(0)));
@@ -567,11 +526,8 @@ mod tests {
 
     #[test]
     fn schedule_wake_uses_min_wins_semantics() {
-        // Relocated from `station.rs::segment_station_schedule_wake`
-        // (`:2028-2052`). The ex-test exercised
-        // `clear_scheduled_wake`; that method had no production caller
-        // and was dropped with the relocation (no replacement needed —
-        // `wake()` already clears via `wake_at_tick = TICK_NEVER`).
+        // There is no `clear_scheduled_wake` method — `wake()` is the
+        // only way to clear, via `wake_at_tick = TICK_NEVER`.
         let mut idx = populated(1);
         assert_eq!(idx.wake_at_tick(sid(0)), TICK_NEVER);
 
@@ -586,8 +542,7 @@ mod tests {
         idx.schedule_wake(sid(0), 200);
         assert_eq!(idx.wake_at_tick(sid(0)), 42);
 
-        // `wake()` clears the scheduled tick (matching the old
-        // `SegmentStationArrays::wake` body that set
+        // `wake()` clears the scheduled tick (sets
         // `wake_at_tick = TICK_NEVER`).
         idx.wake(sid(0));
         assert_eq!(idx.wake_at_tick(sid(0)), TICK_NEVER);

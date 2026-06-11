@@ -129,7 +129,8 @@ pub struct FlightCleanupEntry {
     /// already been delivered and this field is informational only.
     pub demander_segment: SegmentId,
     /// Network the cancelled flight belonged to. Carried so the
-    /// `DemandExpired` payload can name its source network.
+    /// [`CancelOp`](factory_spatial_types::CancelOp) payload can name
+    /// its source network.
     pub network_id: DroneNetworkId,
     /// New `arrival_tick` set by the cleanup pass when the flight is
     /// converted to Returning (i.e. `disposition ==
@@ -141,12 +142,12 @@ pub struct FlightCleanupEntry {
     pub new_return_tick: Ticks,
     /// Disposition: how the flight was resolved by the cleanup pass.
     pub disposition: FlightCleanupDisposition,
-    /// Self-contained flight identity for the cancel lane
-    /// (factory-spatial Step 5b). Composed here, where the
+    /// Self-contained flight identity for the cancel lane.
+    /// Composed here, where the
     /// authoritative `FlightArrays` row is live, so it equals what the
     /// render-only `active_flights[(net,fid)].flight` held —
     /// `FlightInfo.{src.segment, dst.segment, src.local,
-    /// transport_mode}` — and `Universe::cancel` need not read that
+    /// transport_mode}` — and `SpatialSim::cancel` need not read that
     /// registry. Every cleanup entry *is* a flight ⇒ unconditional.
     pub flight: CancelFlightRef,
 }
@@ -388,7 +389,7 @@ impl FlightArrays {
     }
 
     /// Internal: compose the self-contained [`CancelFlightRef`] for an
-    /// index (factory-spatial Step 5b). `src` = the owner endpoint
+    /// index. `src` = the owner endpoint
     /// (`owner_station_at` — `FlightInfo.src`); `dst` = the non-owner
     /// endpoint (`FlightInfo.dst`). This is byte-identical to what the
     /// render-only `active_flights[(net,fid)].flight` `FlightInfo`

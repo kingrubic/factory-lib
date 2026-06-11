@@ -2,10 +2,9 @@
 //!
 //! Per-network cost parameters (`TransportCostConfig`,
 //! `TransportCostConfigRegistry`) controlling drone speed and energy
-//! costs, plus the `TripCost` result type. Carved verbatim out of
-//! `factory_core::drone::config` in the factory-spatial extraction
-//! (Step 5c-i-a); station structure stays in
-//! `factory_core::drone::config`.
+//! costs, plus the `TripCost` result type. Station structure lives in
+//! `factory_core::drone::config`; the trip-cost side is
+//! consumer-domain and lives here.
 
 use crate::transport::TransportDistance;
 use factory_types::{CompactEnergy, Ticks, TransportCostConfigId, TransportMode};
@@ -92,7 +91,7 @@ impl TransportCostConfig {
         } else {
             0
         };
-        // GH #156: leg-horizon clamp — keeps every flight-derived
+        // Leg-horizon clamp — keeps every flight-derived
         // deadline inside the serial-comparison half-range (see
         // `MAX_FLIGHT_LEG_TICKS`). Saturating add also absorbs
         // static+distance u32 overflow.
@@ -116,7 +115,7 @@ impl TransportCostConfig {
         } else {
             0
         };
-        // GH #156: leg-horizon clamp (see `local_cost` / the
+        // Leg-horizon clamp (see `local_cost` / the
         // `MAX_FLIGHT_LEG_TICKS` doc).
         let travel_ticks = self
             .global_static_ticks

@@ -1,29 +1,28 @@
-//! Regression coverage for GH #116 — `DroneQueues` seed must equal
-//! the registered `SegmentId`, so per-segment `RequestId` namespaces
-//! are distinct.
+//! Regression coverage: `DroneQueues` seed must equal the registered
+//! `SegmentId`, so per-segment `RequestId` namespaces are distinct.
 //!
-//! Pre-fix, [`SpatialSim::add_segment`] / `insert_segment` /
-//! `seed_segment_spatial` seeded
-//! `DroneQueues.segment_index/segment_generation` with `segment.id()`
-//! captured *before* `core.add_segment` called `set_id`. For any
+//! The hazard these tests pin: if [`SpatialSim::add_segment`] /
+//! `insert_segment` / `seed_segment_spatial` seeded
+//! `DroneQueues.segment_index/segment_generation` from `segment.id()`
+//! captured *before* `core.add_segment` calls `set_id`, then for any
 //! caller building via [`SegmentBuilder::build_for_world`] (which
-//! goes through `Segment::new()`), that pre-`set_id` id is always
-//! `SegmentId::new(0, 0)`. Multiple segments therefore shared the
-//! seed, and their first emitted `RequestId`s collided as
+//! goes through `Segment::new()`) that pre-`set_id` id is always
+//! `SegmentId::new(0, 0)`. Multiple segments would share the seed,
+//! and their first emitted `RequestId`s would collide as
 //! `(0, 0, 0)`, `(0, 0, 1)`, … The network's
 //! `pending_demands: BTreeMap<RequestId, DemandRequest>` (and the
 //! parallel `pending_dispatches`) silently overwrite duplicates on
 //! `.insert()`, dropping the losing segments' demand requests. Those
-//! orphan `PendingRequest`s sat in each segment's `pending_requests`
+//! orphan `PendingRequest`s sit in each segment's `pending_requests`
 //! map until the safety-net at `DEMAND_REQUEST_TIMEOUT = 200` ticks
-//! tripped.
+//! trips.
 //!
-//! The two tests below pin the fix:
+//! The two tests below pin the invariant:
 //! 1. `seed_matches_registered_segment_id` — direct invariant check
 //!    on two `SegmentBuilder`-built segments.
-//! 2. `multi_segment_supply_demand_does_not_trip_safety_net` —
-//!    end-to-end: two segments share a drone network, one supplies
-//!    one demands, the sim runs well past `DEMAND_REQUEST_TIMEOUT`,
+//! 2. `multi_demander_supply_demand_does_not_trip_safety_net` —
+//!    end-to-end: three segments share a drone network, one supplies
+//!    two demand, the sim runs well past `DEMAND_REQUEST_TIMEOUT`,
 //!    and no debug_assert fires.
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
@@ -50,8 +49,9 @@ const CHARGE_RATE: u32 = 1_000;
 /// Direct invariant check: two segments built via `SegmentBuilder`
 /// must end up with distinct `DroneQueues` seeds matching their
 /// registered `SegmentId`s (not the `(0, 0)` placeholder
-/// `Segment::new()` defaults to). Without the GH #116 fix both seeds
-/// were `SegmentId::new(0, 0)`.
+/// `Segment::new()` defaults to). If the seed were captured before
+/// registration assigns the real id, both seeds would be
+/// `SegmentId::new(0, 0)`.
 #[test]
 fn seed_matches_registered_segment_id() {
     let mut universe = Universe::new();
@@ -82,34 +82,35 @@ fn seed_matches_registered_segment_id() {
 
     assert_eq!(
         seed0, seg0_id,
-        "seg0's DroneQueues seed must equal its registered id (GH #116)"
+        "seg0's DroneQueues seed must equal its registered id"
     );
     assert_eq!(
         seed1, seg1_id,
-        "seg1's DroneQueues seed must equal its registered id (GH #116)"
+        "seg1's DroneQueues seed must equal its registered id"
     );
 }
 
 /// End-to-end: a three-segment universe (one supplier + **two
 /// demanders**) built via `SegmentBuilder` runs past
 /// `DEMAND_REQUEST_TIMEOUT = 200` without tripping the safety-net
-/// debug_assert at `segment_spatial_state.rs:536`.
+/// debug_assert in `generate_demand_requests`' retain closure
+/// (`segment_spatial_state.rs`).
 ///
 /// Two demanders is the minimal shape that exercises the
-/// duplicate-`RequestId` collision: pre-fix both demanders would
-/// seed `(0, 0)` and emit their first `DemandRequest` as
+/// duplicate-`RequestId` collision: placeholder-seeded demanders
+/// would both seed `(0, 0)` and emit their first `DemandRequest` as
 /// `RequestId { 0, 0, 0 }`. The network's `pending_demands.insert(...)`
-/// at `network.rs:350` is a plain BTreeMap upsert with no collision
+/// (`network.rs`) is a plain BTreeMap upsert with no collision
 /// check, so the second insert overwrites the first — the loser's
 /// demand is silently dropped, its `PendingRequest` is never matched
 /// or cancelled via `DemandExpired`, and at tick 201 the safety-net
 /// in `generate_demand_requests`' retain closure trips.
 ///
-/// Under the GH #116 fix each segment seeds with its registered id
-/// (`(0, 0)`, `(1, 0)`, `(2, 0)` respectively), so the two demanders
-/// emit `RequestId { 1, 0, 0 }` and `{ 2, 0, 0 }` — distinct keys, no
-/// collision, no orphans, no trip. Both demanders' DroneQueues seeds
-/// are also asserted at end of run.
+/// With registration-time seeding each segment seeds with its
+/// registered id (`(0, 0)`, `(1, 0)`, `(2, 0)` respectively), so the
+/// two demanders emit `RequestId { 1, 0, 0 }` and `{ 2, 0, 0 }` —
+/// distinct keys, no collision, no orphans, no trip. Both demanders'
+/// DroneQueues seeds are also asserted at end of run.
 #[test]
 fn multi_demander_supply_demand_does_not_trip_safety_net() {
     let mut universe = Universe::new();

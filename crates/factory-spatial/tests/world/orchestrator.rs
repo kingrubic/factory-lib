@@ -1086,11 +1086,6 @@ fn segment_local_capacity_broadcasting() {
 }
 
 // =========================================================================
-// Buffer filter tests (removed: set_buffer_filters and
-// set_factory_buffer_filters APIs were removed from Universe)
-// =========================================================================
-
-// =========================================================================
 // Multi-world tests
 //
 // These cover the runtime that multi-world `Universe::run()` enables:
@@ -1137,10 +1132,11 @@ fn factory_output_count(universe: &Universe, segment_id: SegmentId) -> u16 {
     guard.connection_buffers().buffered_item_count(buf)
 }
 
-/// Step 1 regression: segments minted via `add_segment` get
-/// universe-unique IDs, even when added to different worlds. Pre-fix, two
-/// worlds' first calls both minted `SegmentId(0, 0)`, silently corrupting
-/// `segment_to_world`.
+/// Segments minted via `add_segment` get
+/// universe-unique IDs, even when added to different worlds. If the
+/// counter were per-world, two
+/// worlds' first calls would both mint `SegmentId(0, 0)`, silently
+/// corrupting `segment_to_world`.
 #[test]
 fn segment_ids_are_universe_unique_across_worlds() {
     let mut universe = Universe::new_sequential();
@@ -1166,7 +1162,7 @@ fn segment_ids_are_universe_unique_across_worlds() {
     assert_eq!(universe.world_for_segment(seg_b), Some(world_b));
 }
 
-/// Phase 5 contract: a freshly-constructed `Universe` has no worlds.
+/// A freshly-constructed `Universe` has no worlds.
 /// Callers materialize them explicitly via [`Universe::add_world`]; there
 /// is no implicit default.
 #[test]
@@ -1351,16 +1347,14 @@ fn cross_world_power_connect_errors() {
 }
 
 // =========================================================================
-// Phase 1.5 — Client-mirror universe (drone scheduler off)
+// Client-mirror universe (drone scheduler off)
 // =========================================================================
 
-/// Phase 1.5F — `client_universe_run_is_no_op_for_drone_networks`.
-///
 /// A `SpatialSim` built via `SpatialSim::new_client_mirror()` is in
 /// client-mirror mode, which gates the drone-network scheduler off in
-/// `SpatialSim::tick` (factory-spatial Step 5d: the client-mirror mode
+/// `SpatialSim::tick` (the client-mirror mode
 /// lives entirely on `SpatialSim`; `Universe` is mode-agnostic, so
-/// `Universe::new_client()` is now functionally identical to
+/// `Universe::new_client()` is functionally identical to
 /// `Universe::new()`). The segment-side pre-phase, parallel ticks, and
 /// post-phase work all run normally — only the scheduler step is
 /// skipped — so the returned `NetworkOutputs` carries empty
@@ -1514,19 +1508,18 @@ fn setup_supplier_demander() -> (
     (universe, spatial, segment, supplier_ref, demander_ref)
 }
 
-/// C3 regression — supplier-removal mid-flight must release the
-/// demander's reservation via the `DemandExpired` channel so the
+/// Supplier-removal mid-flight must release the
+/// demander's reservation via the cancel lane so the
 /// safety-net `debug_assert!(false)` in
 /// `generate_demand_requests`'s `DEMAND_REQUEST_TIMEOUT` sweep
 /// never trips.
 ///
-/// Pre-fix: the cleanup emitted a `RequestCancelled` envelope (or
-/// nothing at the segment side); the demander's `pending_requests`
-/// stayed live until the 200-tick safety-net hit, panicking under
-/// `--features sanity-check`.
+/// If the cleanup failed to release the segment-side reservation, the
+/// demander's `pending_requests` entry would stay live until the
+/// 200-tick safety-net hit, panicking under `--features sanity-check`.
 ///
-/// Post-fix: cleanup emits a `DemandExpired` carrying the demander's
-/// segment. `sync_drone_queues` enqueues it into
+/// The cleanup composes a cancel carrying the demander's
+/// segment; it is queued into
 /// `pending_demand_expired_applies` keyed by `apply_at_tick`, and
 /// `apply_due_demand_expirations` clears the reservation before the
 /// safety-net threshold.
@@ -1665,12 +1658,12 @@ fn supplier_removal_drone_return_decrements_owner_in_flight() {
     assert_eq!(
         in_flight_after, 0,
         "owner's in_flight count must decrement when the converted Returning flight arrives \
-         (pre-fix: a RequestCancelled set dropped the DroneReturn, leaking this counter)",
+         (a cleanup that drops the Return event would leak this counter)",
     );
 }
 
 // =========================================================================
-// Universe::remove_world_cache (Phase 3A primitive)
+// Universe::remove_world_cache
 // =========================================================================
 
 #[test]

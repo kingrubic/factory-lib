@@ -1,6 +1,6 @@
-//! GH #157 — core-owned in-wave substrate effect apply.
+//! Core-owned in-wave substrate effect apply.
 //!
-//! Pins the ownership inversion's load-bearing behavior:
+//! Pins the load-bearing behavior of core owning the substrate drain:
 //! * the wave-head apply (`Segment::apply_due_port_effects`, the first
 //!   statement of `Universe::prepare_and_run_segment`) makes this
 //!   tick's effects observable to the same segment's same-tick `run()`
@@ -11,7 +11,7 @@
 //! * the cancel lane: a `CancelOp` due at exactly tick N fully applies
 //!   (sweeps + releases) before the spatial drain at N and before the
 //!   wave drains tick-N substrate effects; past-stamped ops trip the
-//!   #152 stale-key assert; a same-tick `Converted` re-queue
+//!   stale-key assert; a same-tick `Converted` re-queue
 //!   (`new_return_tick == N`) applies this tick via the preserved
 //!   cancels→spatial-drain adjacency;
 //! * the substrate↔spatial order flip (spatial `DeliveryCleanup` in
@@ -19,7 +19,7 @@
 //!   state-equivalent at the belt: a genuinely sleeping upstream belt
 //!   with a full input buffer cannot overshoot a demand slot's
 //!   capacity on the delivery tick;
-//! * the relocated deposit wake (core `wake_station` →
+//! * the deposit wake path (core `wake_station` →
 //!   `port_observables` → `post_core` `station_index.wake`) still
 //!   clears a pending timed wake and lands the station awake before
 //!   demand-gen.
@@ -316,7 +316,7 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
     assert_eq!(items, 45, "only the gen-valid withdraw (qty 5) applied");
 }
 
-/// The applied-withdraw channel is single-drain per tick (#121 pattern):
+/// The applied-withdraw channel is single-drain per tick:
 /// a second tick-time `take_applied_port_withdraws` trips the
 /// channel-ownership debug-assert.
 #[test]
@@ -359,12 +359,12 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
     assert_eq!(
         station_slot_reserved_outgoing(&universe, supplier_seg, 0),
         5,
-        "flight commit reserved the outgoing cargo (#129)"
+        "flight commit reserved the outgoing cargo"
     );
     let (_, available_after_reserve) = supplier_buffer_pair(&universe, supplier_seg, cid);
     assert_eq!(
         available_after_reserve, 1600,
-        "flight commit reserved 400 J of energy (#118)"
+        "flight commit reserved 400 J of energy"
     );
 
     // Process t0 (nothing due), then queue the cancel due exactly at
@@ -415,7 +415,7 @@ fn exact_tick_cancel_sweeps_both_queues_before_apply() {
 }
 
 /// A past-stamped wire-ingest cancel (`apply_at_tick < N`) is a defect
-/// class, not a service class: the #152 stale-key assert trips at the
+/// class, not a service class: the stale-key assert trips at the
 /// next cancel drain in debug builds.
 #[test]
 #[cfg(debug_assertions)]
@@ -449,7 +449,7 @@ fn past_stamped_cancel_trips_stale_key_assert() {
 /// apply tick) applies the re-queued Return THIS tick: cancels run
 /// before the spatial drain in the same `pre_core` hook (the preserved
 /// adjacency), so the verbatim-re-queued Return event is drained and
-/// the reservoir incremented at N — not at N+1, and no #152 stale-key
+/// the reservoir incremented at N — not at N+1, and no stale-key
 /// trip.
 #[test]
 fn same_tick_converted_requeue_applies_this_tick() {
@@ -510,14 +510,13 @@ fn same_tick_converted_requeue_applies_this_tick() {
 }
 
 // =========================================================================
-// 5. Deposit-wake relocation: same-tick visibility to demand-gen
+// 5. Deposit wake: same-tick visibility to demand-gen
 // (the sibling pin — DeliveryCleanup-in-pre_core vs wave-head deposit
 // ordering — lives in belt_station_integration.rs Test 7b)
 // =========================================================================
 
-/// The deposit wake now rides core's `wake_station` -> `port_observables`
-/// -> the addon's `post_core` `station_index.wake` (instead of the
-/// pre-#157 direct in-`pre_core` `station_index.wake`). The pin: the
+/// The deposit wake rides core's `wake_station` -> `port_observables`
+/// -> the addon's `post_core` `station_index.wake`. The pin: the
 /// wake must land on the spatial `is_awake` BEFORE demand-gen reads it
 /// in the SAME tick's `post_core`. Observable: a station sleeping on a
 /// sub-threshold timed retry (`wake_at_tick = S + RETRY`) that receives
@@ -526,8 +525,7 @@ fn same_tick_converted_requeue_applies_this_tick() {
 /// (the wake cleared the old retry, demand-gen re-evaluated the still
 /// sub-threshold space and re-slept with a fresh retry). If the wake
 /// landed after demand-gen (or next tick), `wake_at_tick` would still
-/// hold the old stamp. This end-state is identical to the pre-#157
-/// in-`pre_core` wake's; wake-COUNT preservation across the relocation
+/// hold the old stamp. Wake-COUNT preservation on this path
 /// is the parity oracle's job (wake_traj byte-identical on the goldens).
 #[test]
 fn deposit_wake_reaches_same_tick_demand_gen() {
@@ -634,12 +632,12 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
 }
 
 // =========================================================================
-// 6. #152 stale-key serial-order semantics across the u32 tick wrap
+// 6. Stale-key serial-order semantics across the u32 tick wrap
 // =========================================================================
 
 /// A future-stamped entry whose key wrapped past `u32::MAX` is serially
-/// AFTER the drain tick — the stale-key assert must NOT fire (the
-/// pre-#150-review linear `range(..tick)` mis-flagged exactly this),
+/// AFTER the drain tick — the stale-key assert must NOT fire (a naive
+/// linear `range(..tick)` staleness check would mis-flag exactly this),
 /// and the entry drains normally at its own (wrapped) tick.
 #[test]
 fn future_stamped_effect_across_tick_wrap_is_not_stale() {

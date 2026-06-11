@@ -120,8 +120,8 @@ fn build_complex_segment(
 /// brownout to full) so factories do not fully stall — these tests call
 /// `segment.run()` directly without the Universe-level power-change wake
 /// plumbing, so a 0% segment can stay sleeping indefinitely. The brownout
-/// path itself (satisfaction < POWER_SCALE) is what determinism could
-/// previously break under, and is what the variable pattern targets.
+/// path itself (satisfaction < POWER_SCALE) is the hazard class these
+/// tests target, exercised via the variable pattern.
 fn satisfaction_pattern(tick: u32) -> u64 {
     const PATTERN: [u64; 8] = [
         1024, 768, 512, 256, // ramp down
@@ -410,7 +410,7 @@ fn segment_determinism_router_distribution() {
 }
 
 // =========================================================================
-// Universe-level state_hash Determinism Tests (gh #67)
+// Universe-level state_hash Determinism Tests
 // =========================================================================
 
 /// Builds a `Universe` populated with a complex segment driven by the shared
@@ -469,7 +469,7 @@ fn run_state_hash_determinism(thread_count: usize) {
     }
 }
 
-/// State-hash determinism (gh #67): two `Universe`s constructed
+/// State-hash determinism: two `Universe`s constructed
 /// identically and ticked in lockstep must produce the same
 /// `state_hash()` every tick.
 #[test]

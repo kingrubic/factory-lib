@@ -1,10 +1,10 @@
-//! GH #156 — the one-tick-deep scheduler pipeline.
+//! The one-tick-deep scheduler pipeline.
 //!
-//! Covers the design's R5.4/R6.3/R7.2 test set at the `SpatialSim`
-//! level: pipeline bootstrap depth + the stamp invariant, mid-pipeline
-//! save/load resume, enqueue-time rejection (the availability gate)
-//! composing an AgedOut-class rejection cancel + immediate network-row
-//! retirement (the reject-then-remove MF1 sequence), duplicate-cancel
+//! Covers, at the `SpatialSim` level: pipeline bootstrap depth + the
+//! stamp invariant, mid-pipeline save/load resume, enqueue-time
+//! rejection (the availability gate) composing an AgedOut-class
+//! rejection cancel + immediate network-row retirement (the
+//! reject-then-remove sequence), duplicate-cancel
 //! idempotence, mirror demander release at the stamped tick (a
 //! mini-lockstep loop feeding the server's wire outputs to a client
 //! mirror), and PUSH/PULL pending-deadline parity across both
@@ -153,8 +153,7 @@ fn pending_reserved_total(spatial: &SpatialSim, segment: SegmentId) -> u16 {
 }
 
 /// The demander slot-0 `reserved_incoming` (same shape as the
-/// belt_station_integration.rs / wave_apply.rs read helpers — #125
-/// consolidation candidate).
+/// belt_station_integration.rs / wave_apply.rs read helpers).
 fn station_slot_reserved_incoming(
     universe: &Universe,
     segment_id: SegmentId,
@@ -243,7 +242,7 @@ fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
 
     let (enqueue_tick, outputs) = run_until_first_flight(&mut universe, &mut spatial, 30);
     let flight = outputs.flights[0];
-    // Derived, not hardcoded (GH #150 review): the first demand-gen
+    // Derived, not hardcoded: the first demand-gen
     // pass re-sleeps on a CAPACITY_BROADCAST_INTERVAL retry, so the
     // DemandRequest issues at post_core of tick `INTERVAL + 1`, is
     // collected at tick `INTERVAL + 2`'s pre_core, decided on the
@@ -336,7 +335,7 @@ fn save_load_mid_pipeline_resumes_identically() {
 // network-row retirement (reject-then-remove)
 // =========================================================================
 
-/// The R2.1/R5.1 sequence: a drone-count reduction lands in the
+/// A drone-count reduction lands in the
 /// decide→enqueue window (invisible to the C2 mutation floor — the
 /// decided flight is server-only `pending_outputs` data). The enqueue
 /// availability gate must reject the flight, ship NO flight on the
@@ -344,7 +343,7 @@ fn save_load_mid_pipeline_resumes_identically() {
 /// releases the demander at its stamped tick — and retire the
 /// network-side rows immediately, so a LATER owner-station removal
 /// walks no phantom row and emits no second cancel for the same
-/// correlation (the reject-then-remove MF1 hazard).
+/// correlation (the reject-then-remove hazard).
 #[test]
 fn availability_rejection_composes_cancel_and_survives_owner_removal() {
     // Probe run: find the first-flight enqueue tick T.
@@ -469,8 +468,8 @@ fn duplicate_aged_out_cancel_is_idempotent() {
 
     // The demand reservation is visible on the demander slot and
     // matches the ledger — the release observations below are
-    // non-vacuous (GH #150 review: the ledger-removal assert alone
-    // could not see a reservation-release regression).
+    // non-vacuous (the ledger-removal assert alone could not see a
+    // reservation-release regression).
     let reserved_before = station_slot_reserved_incoming(&universe, demander_seg, 0);
     assert!(
         reserved_before > 0,
@@ -644,7 +643,7 @@ fn seed_pending(
     base_deadline
 }
 
-/// R7.2/R8.1: both flight-commit ingress paths (server batched
+/// Both flight-commit ingress paths (server batched
 /// `enqueue_outputs`, client per-flight `enqueue_flight_events`) extend
 /// the demander's pending deadline to the DeliveryCleanup tick +
 /// `DEMAND_REQUEST_SLACK` — `dst_arrival_tick` for PUSH, `return_tick`
@@ -742,7 +741,7 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
 }
 
 // =========================================================================
-// Pre-enqueue removal (design R6.3): the suppression pair — a removal
+// Pre-enqueue removal: the suppression pair — a removal
 // landing in the decide→enqueue window flags its cleanup cancel and
 // the enqueue pre-pass drops the paired pending-decided flight.
 // =========================================================================
@@ -751,8 +750,9 @@ fn deadline_parity_push_uses_arrival_pull_uses_return() {
 /// its decided flight sits in `pending_outputs`. The cleanup kills the
 /// flight row (freed), composes an `OwnerKilledOutbound` cancel, and
 /// the funnel flags it `target_never_enqueued` (the correlation is in
-/// `pending_outputs`). The enqueue tick suppresses the flight (no #127
-/// loud-fail on the dead owner, no reservation, nothing on the wire),
+/// `pending_outputs`). The enqueue tick suppresses the flight (no
+/// malformed-flight loud-fail on the dead owner, no reservation,
+/// nothing on the wire),
 /// composes NO rejection cancel (one cancel per correlation — the
 /// flagged cleanup cancel owns the demander release), and the
 /// row-retirement is an idempotent no-op on the already-freed row.
@@ -823,7 +823,7 @@ fn owner_removal_in_decide_window_suppresses_decided_flight() {
 }
 
 /// Active CONVERTED row + the gated missing-Return assert + the
-/// flagged-cancel save round-trip (MF2): the DEMANDER (non-owner
+/// flagged-cancel save round-trip: the DEMANDER (non-owner
 /// endpoint) is removed in the decide→enqueue window — the cleanup
 /// CONVERTS the still-active row (drone "returns home") and flags the
 /// `Converted` cancel. The enqueue tick suppresses the flight and
@@ -908,7 +908,7 @@ fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip
 }
 
 // =========================================================================
-// Rejection-cancel classes beyond availability (design R5.4)
+// Rejection-cancel classes beyond availability
 // =========================================================================
 
 /// Outgoing-cargo reservation failure (the EXPECTED quiet belt-race
@@ -976,7 +976,7 @@ fn outgoing_cargo_rejection_composes_flagged_cancel() {
     }
 }
 
-/// Natural same-tick multi-`AgedOut` (design R6.3): two demands from
+/// Natural same-tick multi-`AgedOut`: two demands from
 /// two demander segments, with ZERO drones anywhere, age out of the
 /// network on the SAME tick (`NETWORK_DEMAND_EXPIRY_TICKS`) — the
 /// batch must carry BOTH distinct cancels (unflagged: their requests
@@ -1039,7 +1039,7 @@ fn natural_same_tick_multi_aged_out_distinct_cancels() {
 }
 
 // =========================================================================
-// Worker panic propagation (GH #150 review hardening)
+// Worker panic propagation
 // =========================================================================
 
 /// A scheduler-worker panic resurfaces on the driver thread at the
