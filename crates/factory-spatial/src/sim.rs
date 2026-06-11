@@ -2962,6 +2962,19 @@ impl SpatialSim {
                         continue;
                     }
                     if !Self::reserve_flight_energy(&mut seg, flight) {
+                        // GH #156 window caveat: under the pipeline a
+                        // between-tick mutation sits between the
+                        // worker's pre-check (decide tick) and this
+                        // reserve (enqueue tick). Today no mutation
+                        // class reduces a station's available_energy
+                        // in that window (removals are suppressed,
+                        // drone-count cuts hit the availability gate,
+                        // belt drain has the #129 outgoing reserve) —
+                        // if one is added (power-network surgery,
+                        // config change), it must extend the pre-pass
+                        // gates or this tripwire becomes a legitimate
+                        // race: downgrade it to the quiet reject the
+                        // release path already takes (lockstep-safe).
                         debug_assert!(
                             false,
                             "scheduler pre-check should have ensured available_energy >= \

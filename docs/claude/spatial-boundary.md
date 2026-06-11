@@ -209,7 +209,16 @@ Load-bearing facts:
   `post_core`-tail "barrier" (`recv_scheduler_outputs`) is a channel
   recv, NOT a thread join. It is NOT a `SimulationPool` worker: the
   pool is broadcast-barrier (the wave needs every worker), so the
-  scheduler cannot squat on one. Client mirrors never spawn it.
+  scheduler cannot squat on one. Client mirrors never spawn it;
+  network-free servers with nothing collected skip the hand-off
+  entirely and never spawn it either (GH #150 review).
+- **Thread budget**: while the wave runs, the pool's N broadcast
+  workers AND the scheduler worker are all runnable — a pool sized to
+  physical cores oversubscribes by one during the memory-bound wave.
+  Drone-heavy servers that pin the pool to core count should consider
+  `cores − 1` pool workers; compare the `world_tick` / `sync_phase`
+  tracing spans before and after (unmeasured guidance, GH #150
+  review).
 - **Every enqueue/drain/reserve phase position is unchanged** — the
   fallible flight-commit energy reserve stays pre-wave (lockstep
   symmetry with the client wire-ingest); only the scheduler's *input*
