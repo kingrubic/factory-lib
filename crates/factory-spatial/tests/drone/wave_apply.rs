@@ -632,3 +632,57 @@ fn deposit_wake_reaches_same_tick_demand_gen() {
          was never observed)"
     );
 }
+
+// =========================================================================
+// 6. #152 stale-key serial-order semantics across the u32 tick wrap
+// =========================================================================
+
+/// A future-stamped entry whose key wrapped past `u32::MAX` is serially
+/// AFTER the drain tick — the stale-key assert must NOT fire (the
+/// pre-#150-review linear `range(..tick)` mis-flagged exactly this),
+/// and the entry drains normally at its own (wrapped) tick.
+#[test]
+fn future_stamped_effect_across_tick_wrap_is_not_stale() {
+    let (universe, _spatial, supplier_seg, _demander_seg, _cid) = setup_two_segment_pair(2000, 2);
+    let near_max: u32 = u32::MAX - 10;
+    let wrapped: u32 = near_max.wrapping_add(16); // == 5, serially AFTER near_max
+    let live_gen = live_generation(&universe, supplier_seg, 0);
+
+    let seg_arc = universe.segment(supplier_seg).unwrap();
+    let mut seg = seg_arc.lock().unwrap();
+    seg.port_state_mut()
+        .enqueue_effect(wrapped, withdraw_effect(supplier_seg, 0, live_gen, 5, 1));
+
+    // Drain at near_max: the wrapped key is serially in the FUTURE —
+    // no stale panic, nothing applied.
+    seg.reset_per_tick_drain_counters();
+    seg.apply_due_port_effects(near_max);
+    // Drain at the wrapped tick: the entry applies; no stale residue.
+    seg.reset_per_tick_drain_counters();
+    seg.apply_due_port_effects(wrapped);
+    let applied = seg.take_applied_port_withdraws();
+    assert_eq!(
+        applied.len(),
+        1,
+        "the wrapped-future entry applies at its own (post-wrap) tick"
+    );
+}
+
+/// A pre-wrap key left behind IS detected as stale by a post-wrap
+/// drain (serial distance < 2^31) — linear ordering would silently
+/// miss it (the stale key is numerically LARGER than the drain tick).
+#[test]
+#[cfg(debug_assertions)]
+#[should_panic(expected = "stale effect_apply_queue entry before drain tick")]
+fn pre_wrap_stale_key_detected_by_post_wrap_drain() {
+    let (universe, _spatial, supplier_seg, _demander_seg, _cid) = setup_two_segment_pair(2000, 2);
+    let near_max: u32 = u32::MAX - 10;
+    let live_gen = live_generation(&universe, supplier_seg, 0);
+
+    let seg_arc = universe.segment(supplier_seg).unwrap();
+    let mut seg = seg_arc.lock().unwrap();
+    seg.port_state_mut()
+        .enqueue_effect(near_max, withdraw_effect(supplier_seg, 0, live_gen, 5, 1));
+    seg.reset_per_tick_drain_counters();
+    seg.apply_due_port_effects(5); // post-wrap drain; near_max is serially BEFORE 5
+}

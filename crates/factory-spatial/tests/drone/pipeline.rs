@@ -1037,3 +1037,53 @@ fn natural_same_tick_multi_aged_out_distinct_cancels() {
         );
     }
 }
+
+// =========================================================================
+// Worker panic propagation (GH #150 review hardening)
+// =========================================================================
+
+/// A scheduler-worker panic resurfaces on the driver thread at the
+/// post_core barrier with the WORKER'S OWN payload (join +
+/// resume_unwind in `propagate_scheduler_worker_panic`), not a generic
+/// channel-disconnect message. Forced by poisoning a `DroneNetwork`
+/// mutex before the first hand-off.
+#[test]
+fn worker_panic_resurfaces_on_driver_with_its_own_payload() {
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
+    let _world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    spatial.add_drone_network();
+
+    // Poison the network mutex: a scoped thread locks it and panics.
+    {
+        let arc = std::sync::Arc::clone(
+            spatial
+                .drone_networks_iter()
+                .next()
+                .expect("network just added")
+                .1,
+        );
+        let _ = std::thread::spawn(move || {
+            let _guard = arc.lock().unwrap();
+            panic!("test-poison the network mutex");
+        })
+        .join();
+    }
+
+    // First tick: the hand-off succeeds (networks non-empty), the
+    // worker hits the poisoned lock and dies; the post_core barrier
+    // joins the thread and re-raises its payload on this thread.
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        spatial.tick(&mut universe);
+    }));
+    let payload = result.expect_err("the worker panic must propagate out of tick()");
+    let msg = payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
+        .unwrap_or_default();
+    assert!(
+        msg.contains("lock poisoned"),
+        "the driver-side panic must carry the worker's own message, got: {msg}"
+    );
+}

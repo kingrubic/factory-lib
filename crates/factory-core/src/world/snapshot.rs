@@ -568,10 +568,12 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `SPATIAL_PROTOCOL_VERSION` unchanged (core-resident queue).
 /// - `20`: GH #150 review — `NetworkOutputs` drops the three
 ///   `pending_*` echo fields (scheduler inputs echoed into outputs;
-///   zero readers). Rides the save via
-///   `SpatialSnapshot.pending_scheduler_outputs`.
-///   `SPATIAL_PROTOCOL_VERSION 15 → 16` bumps in parallel;
-///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+///   zero readers). SAVE-only: `NetworkOutputs` rides exclusively
+///   `SpatialSnapshot.pending_scheduler_outputs`, and `SpatialSnapshot`
+///   appears in no wire message (the resync carriers are
+///   `SpatialUniverseContext` / `SpatialWorldBundle`, which don't
+///   carry it) — `SPATIAL_PROTOCOL_VERSION` and
+///   `factory_protocol::PROTOCOL_VERSION` both unchanged.
 pub const SAVE_VERSION: u32 = 20;
 
 /// Error returned by `SpatialSim::to_save_bytes` /

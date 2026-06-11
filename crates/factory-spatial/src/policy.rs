@@ -1,15 +1,15 @@
-//\! Drone-scheduler timing policy: the demand-expiry horizon, the
-//\! pending-request message-loss deadline (+ flight-commit slack), the
-//\! `drone_apply_delay` clamp, the flight-leg horizon bound, and the
-//\! sub-threshold demand retry interval.
-//\!
-//\! One module because the values form a single invariant cluster (the
-//\! const-asserts below tie them together): a cancel stamped
-//\! `tick + delay` must apply before the deadline of the request it
-//\! releases, and every flight-derived deadline must stay inside the
-//\! serial-comparison half-range of [`factory_types::tick_is_after`].
-//\! Consumer-side policy, deliberately OUTSIDE `factory-core` — the
-//\! closed core names no scheduler timing (GH #150 review).
+//! Drone-scheduler timing policy: the demand-expiry horizon, the
+//! pending-request message-loss deadline (+ flight-commit slack), the
+//! `drone_apply_delay` clamp, the flight-leg horizon bound, and the
+//! sub-threshold demand retry interval.
+//!
+//! One module because the values form a single invariant cluster (the
+//! const-asserts below tie them together): a cancel stamped
+//! `tick + delay` must apply before the deadline of the request it
+//! releases, and every flight-derived deadline must stay inside the
+//! serial-comparison half-range of [`factory_types::tick_is_after`].
+//! Consumer-side policy, deliberately OUTSIDE `factory-core` — the
+//! closed core names no scheduler timing (GH #150 review).
 
 use factory_types::Ticks;
 

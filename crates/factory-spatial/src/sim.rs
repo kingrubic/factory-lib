@@ -600,7 +600,7 @@ impl SpatialSim {
     }
 
     /// Takes this driver tick's drone [`NetworkOutputs`] (flight
-    /// events, cancels, and the `pending_*` echo). The public
+    /// events + cancels). The public
     /// output-recovery path for embedders that compose `SpatialSim`
     /// with their own [`Addon`](crate::composition::Addon) under
     /// [`CompositionDriver::run`](crate::composition::CompositionDriver::run)
@@ -2261,6 +2261,15 @@ impl SpatialSim {
     ///
     /// [`DemandExpired`]: factory_spatial_types::DemandExpired
     pub fn cascade_drone_state_for_removed_world(&mut self, core: &Universe, world_id: WorldId) {
+        // Between-tick ingress: with a scheduler job in flight the
+        // worker owns DroneNetwork state — see the panic-poisoning
+        // contract on [`Self::tick`] (GH #150 review).
+        assert!(
+            !self.scheduler_job_in_flight,
+            "cascade_drone_state_for_removed_world with a scheduler job in flight — a panic \
+             escaped tick() and the pipeline is poisoned; drop the SpatialSim instead of \
+             continuing (see SpatialSim::tick's panic contract)"
+        );
         if !core.worlds().any(|w| w == world_id) {
             return;
         }
@@ -2494,6 +2503,10 @@ impl SpatialSim {
             // scheduler's inputs are not echoed into `outputs`
             // (GH #150 review: the ex-`pending_*` echo fields had zero
             // readers and were dead weight on every save).
+            // O(networks × messages): each network rescans all three
+            // collected vectors. One-time binning by `network_id` is
+            // the scaling fix if network count grows — a deferred
+            // scaling item (GH #150 review), not closed as equivalent.
             let network_capacity: Vec<_> = collected
                 .capacity
                 .iter()
@@ -3966,6 +3979,17 @@ impl SpatialSim {
         segment: SegmentId,
         batch: SegmentMutationBatch,
     ) -> Option<Result<CommitResult, CommitFailures>> {
+        // Between-tick ingress: the removal path's consume_structural
+        // locks DroneNetwork state the GH #156 worker owns while a job
+        // is in flight — fail fast at the FIRST post-panic touchpoint
+        // instead of racing the worker (see the panic-poisoning
+        // contract on `Self::tick`; GH #150 review).
+        assert!(
+            !self.scheduler_job_in_flight,
+            "commit_segment_batch_paired with a scheduler job in flight — a panic escaped \
+             tick() and the pipeline is poisoned; drop the SpatialSim instead of continuing \
+             (see SpatialSim::tick's panic contract)"
+        );
         // 0. `commit_segment_batch_paired` runs BETWEEN ticks (player
         //    ops / wire apply) — before the tick-start
         //    `reconcile_segment_spatial`. A segment added via a bare
@@ -4539,6 +4563,15 @@ impl SpatialSim {
     /// `Universe::remove_segment`'s return-value semantics (`true` if
     /// the segment existed).
     pub fn remove_segment(&mut self, core: &mut Universe, segment: SegmentId) -> bool {
+        // Between-tick ingress: the cleanup below locks DroneNetwork
+        // state the GH #156 worker owns while a job is in flight (see
+        // the panic-poisoning contract on [`Self::tick`]).
+        assert!(
+            !self.scheduler_job_in_flight,
+            "remove_segment with a scheduler job in flight — a panic escaped tick() and the \
+             pipeline is poisoned; drop the SpatialSim instead of continuing (see \
+             SpatialSim::tick's panic contract)"
+        );
         // GH #133: clean the drone network for this segment's stations BEFORE
         // dropping the spatial entry and the core segment (the collection reads
         // both), matching the per-station removal seam. Otherwise the network's
@@ -4618,6 +4651,21 @@ impl SpatialSim {
     /// (`is_client_mirror == true`) skip the scheduler entirely — the
     /// collected segment messages are drained and dropped (no worker,
     /// no echo) — and return [`NetworkOutputs::default()`].
+    ///
+    /// # Panic poisoning (GH #150 review)
+    ///
+    /// A panic that escapes this method (or `CompositionDriver::run`)
+    /// between the `pre_core` scheduler hand-off and the `post_core`
+    /// barrier leaves the worker computing against `DroneNetwork`
+    /// state it owns. The pipeline is then POISONED: do not continue
+    /// using this `SpatialSim` — drop it (its `Drop` joins the
+    /// worker). Every between-tick ingress that touches network state
+    /// (`commit_segment_batch_paired`, `remove_segment`,
+    /// `cascade_drone_state_for_removed_world`, `spatial_snapshot` /
+    /// `spatial_universe_context`, the next tick's hand-off)
+    /// unconditionally asserts no job is in flight, so an embedder
+    /// that catches the panic and continues fails fast at the first
+    /// touchpoint instead of racing the worker.
     pub fn tick(&mut self, core: &mut Universe) -> NetworkOutputs {
         // The `&mut [self as &mut dyn Addon]` reborrow ends when `run`
         // returns, so the post-`run` `take_outputs()` is a fresh
