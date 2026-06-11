@@ -1,7 +1,7 @@
 //! Tests for drone dispatch bug fixes: reserved_incoming tracking,
 //! min_batch timed retry, and sleep scheduling correctness.
 
-use factory_core::drone::{DEMAND_REQUEST_TIMEOUT, StationConfig, StationSlotConfig};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
@@ -9,6 +9,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, ConnectionTarget, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_spatial::SpatialSim;
+use factory_spatial::policy::DEMAND_REQUEST_TIMEOUT;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerNetworkRef, PowerNodeRef, SlotLimitConfigId,

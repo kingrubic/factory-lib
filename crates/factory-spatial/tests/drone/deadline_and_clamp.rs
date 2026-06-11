@@ -5,10 +5,12 @@
 use crate::common::{
     add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
-use factory_core::drone::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_APPLY_DELAY};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_spatial::SpatialSim;
+use factory_spatial::policy::{
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_APPLY_DELAY,
+};
 use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_spatial::transport_cost::TransportCostConfig;
 use factory_spatial_types::{GlobalPosition, WorldCoords};

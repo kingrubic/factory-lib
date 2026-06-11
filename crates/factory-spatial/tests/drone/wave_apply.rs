@@ -24,7 +24,7 @@
 //!   clears a pending timed wake and lands the station awake before
 //!   demand-gen.
 
-use factory_core::drone::effect::{CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind};
+use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind};
 use factory_core::drone::{EnqueuedEffect, StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
@@ -34,6 +34,7 @@ use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
 use factory_spatial::SpatialSim;
+use factory_spatial_types::{CancelFlightRef, CancelOp};
 use factory_spatial_types::{DroneModeConfig, FlightDisposition, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotLimitConfigId, StationGeneration,
@@ -532,7 +533,7 @@ fn same_tick_converted_requeue_applies_this_tick() {
 /// is the parity oracle's job (wake_traj byte-identical on the goldens).
 #[test]
 fn deposit_wake_reaches_same_tick_demand_gen() {
-    use factory_core::drone::SUB_THRESHOLD_DEMAND_RETRY_TICKS;
+    use factory_spatial::policy::SUB_THRESHOLD_DEMAND_RETRY_TICKS;
 
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();

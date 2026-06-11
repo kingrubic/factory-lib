@@ -26,15 +26,15 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 use crate::observable_join::PortSupplyJoined;
+use crate::policy::{
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
+};
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
 use factory_core::drone::effect::{AppliedPortWithdraw, CoreCorrelationId, CorePort};
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
-use factory_core::drone::{
-    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
-};
 use factory_core::utils::TombstonedArrays;
 use factory_spatial_types::{CapacityUpdate, DemandRequest};
 

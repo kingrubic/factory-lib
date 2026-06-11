@@ -34,7 +34,7 @@ pub struct PendingRequest {
     /// [`factory_types::tick_is_after`]). Initialized to
     /// `submitted_at + DEMAND_REQUEST_TIMEOUT`; EXTENDED at flight
     /// commit to the flight's demander-delivery tick +
-    /// `factory_core::drone::DEMAND_REQUEST_SLACK` (never shortened —
+    /// `crate::policy::DEMAND_REQUEST_SLACK` (never shortened —
     /// `tick_later`), so a committed long flight outlives the base
     /// timeout without tripping the sweep. Both lockstep peers extend
     /// at the same enqueue tick from the same wire-carried delivery

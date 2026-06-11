@@ -21,10 +21,10 @@
 //! universe level so a regression in the registry surface fails a
 //! small, fast test.
 
-use factory_core::drone::{CancelFlightRef, CancelOp};
 use factory_core::world::Universe;
 use factory_spatial::{FlightStatus, SpatialSim};
 use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{CancelFlightRef, CancelOp};
 use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_types::{
     DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,

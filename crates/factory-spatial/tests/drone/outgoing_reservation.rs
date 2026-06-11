@@ -12,11 +12,11 @@
 //! `belt_station_integration.rs`; the cancel-release ABA case lives in
 //! `station_slot_aba.rs`.
 
-use factory_core::drone::effect::{CancelFlightRef, CancelOp};
 use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_spatial::SpatialSim;
 use factory_spatial::drone_coord::NetworkOutputs;
+use factory_spatial_types::{CancelFlightRef, CancelOp};
 use factory_spatial_types::{FlightDirection, FlightDisposition, FlightInfo, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,

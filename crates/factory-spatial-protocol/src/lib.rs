@@ -30,8 +30,8 @@
 // API parity — consumers still see `factory_spatial_protocol::mutation::*`.
 pub use factory_spatial::mutation;
 
-pub use factory_core::drone::{CancelFlightRef, CancelOp};
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
+pub use factory_spatial_types::{CancelFlightRef, CancelOp};
 pub use factory_spatial_types::{DemandExpired, FlightInfo};
 
 use factory_spatial::mutation::AppliedSpatialSegmentMutation;

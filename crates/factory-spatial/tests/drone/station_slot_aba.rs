@@ -265,14 +265,14 @@ fn t1_energy_cancel_release_skipped_on_aba() {
 
     // Queue a cancel for flight_A BEFORE its dispatch_tick.
     let cancel_apply_tick = current + 1;
-    spatial.queue_cancel(factory_core::drone::effect::CancelOp {
+    spatial.queue_cancel(factory_spatial_types::CancelOp {
         correlation: flight_a.request_id,
         network_id: flight_a.network_id,
         flight_id: flight_a.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_core::drone::effect::CancelFlightRef {
+        flight: Some(factory_spatial_types::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),
@@ -1243,14 +1243,14 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
 
     // Cancel flight_A BEFORE its dispatch_tick.
     let cancel_apply_tick = current + 1;
-    spatial.queue_cancel(factory_core::drone::effect::CancelOp {
+    spatial.queue_cancel(factory_spatial_types::CancelOp {
         correlation: flight_a.request_id,
         network_id: flight_a.network_id,
         flight_id: flight_a.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_core::drone::effect::CancelFlightRef {
+        flight: Some(factory_spatial_types::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),

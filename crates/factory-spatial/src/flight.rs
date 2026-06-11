@@ -8,7 +8,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use factory_core::drone::effect::CancelFlightRef;
+use factory_spatial_types::CancelFlightRef;
 use factory_spatial_types::FlightDirection;
 
 // =============================================================================

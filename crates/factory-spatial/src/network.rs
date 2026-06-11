@@ -15,9 +15,9 @@ use crate::cache::SupplierCache;
 use crate::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
 use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
-use factory_core::drone::effect::CancelOp;
 use factory_core::power::node_graph::bump_generation_on_allocate;
 use factory_core::utils::DenseMap;
+use factory_spatial_types::CancelOp;
 use factory_spatial_types::{
     CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
 };

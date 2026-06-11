@@ -40,9 +40,12 @@
 //!   one per applied [`CoreEffect::PortWithdraw`], in exact application
 //!   order, so the capacity rebroadcast can be reconstructed
 //!   byte-identically. Carries a [`PortObservable`] post-7c.
-//! * [`CancelOp`] — the cancel-lane translation target of a
-//!   [`factory_spatial_types::DemandExpired`].
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
+//!
+//! The cancel-lane wire carriers (`CancelOp` / `CancelFlightRef`) live
+//! in `factory-spatial-types` next to their subset sibling
+//! `DemandExpired` — consumer vocabulary, never read by core (the
+//! cancel sweeps here take a bare correlation + kind mask).
 //!
 //! Phase 7b's `SAVE_VERSION 9 → 10` bump reflects the variant set
 //! changing (`StationDrone` deleted, `PortEnergyWithdraw` added; the
@@ -66,13 +69,8 @@
 //! version bump, since rkyv archives the single-`u16` `#[repr(C)]`
 //! wrapper byte-identically to the bare `u16` it replaced.
 
-use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, ItemType, PortId, RequestId, SegmentId,
-    StationGeneration, StationId, Ticks, TransportMode,
-};
+use factory_types::{CompactEnergy, ItemType, PortId, RequestId, SegmentId, StationGeneration};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
-
-use factory_spatial_types::FlightDisposition;
 
 /// Opaque-to-core correlation id. Equals `FlightInfo.request_id`: a
 /// flight is created from exactly one `DemandRequest`, so one
@@ -312,76 +310,6 @@ pub struct AppliedPortWithdraw {
     pub port: CorePort,
     pub item: ItemType,
     pub observable: PortObservable,
-}
-
-/// Cancel-lane op — **self-contained** as of factory-spatial Step 5b
-/// (P-α). A strict superset of [`factory_spatial_types::DemandExpired`]
-/// (the same six fields) plus the emission-composed [`CancelFlightRef`],
-/// so `SpatialSim::cancel` (factory-spatial Step 5c-ii) no longer reads the render-only
-/// `active_flights` registry: the sweep-segment set (step 3) and the
-/// `Converted` Return owner triple (step 5) are derived entirely from
-/// [`Self::flight`], which the server composes at emission from the
-/// authoritative `FlightArrays` row (and which now rides the post-5a
-/// spatial wire/save carriers, making the cancel sweep lockstep-safe at
-/// every `drone_apply_delay` — the round-4 resolution). `rkyv`-derived
-/// because the `pending_demand_expired_applies` queue + the
-/// `Spatial*`/`SpatialTick`/`DroneSegmentOutputs` carriers hold it.
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct CancelOp {
-    /// `== DemandExpired.request_id` (one flight ⇐ one request id).
-    pub correlation: CoreCorrelationId,
-    pub network_id: DroneNetworkId,
-    pub flight_id: FlightId,
-    pub demander_segment: SegmentId,
-    pub disposition: FlightDisposition,
-    /// Queue key + `DemandExpired.apply_at_tick`.
-    pub apply_at_tick: Ticks,
-    /// `None` ⇒ `AgedOut` (no flight; `cancel()` step 2 returns before
-    /// step 3). For kill/convert this is always `Some` — composed at
-    /// emission from the live `FlightArrays` row (server scheduler /
-    /// cleanup) or, on the synchronous-test ingress, from the
-    /// just-upserted `active_flights` entry. Value-identical to what
-    /// the deleted `active_flights[(net,fid)].flight` lookup yielded.
-    pub flight: Option<CancelFlightRef>,
-    /// GH #156 (scheduler pipeline): `true` iff this cancel targets a
-    /// flight that was **never enqueued** on either peer — the target
-    /// sat in the server's decided-but-not-yet-enqueued
-    /// `pending_outputs` when the cancel was composed (a between-tick
-    /// removal cleanup), or the cancel IS the enqueue-time rejection
-    /// for a flight the bundle pre-pass dropped (suppression /
-    /// validity / availability / reservation failure). Drives two
-    /// consumers:
-    /// 1. the enqueue pre-pass **suppression** — a same-batch flight
-    ///    whose correlation matches a flagged cancel is dropped before
-    ///    any reservation;
-    /// 2. the `Converted` missing-Return `debug_assert` in
-    ///    `SpatialSim::cancel` is gated on `!target_never_enqueued`
-    ///    (nothing was enqueued, so an empty sweep is the expected
-    ///    case, not a missing-Return bug).
-    ///
-    /// Composition sites default to `false`; the flag is stamped at
-    /// the single SpatialSim buffering funnel
-    /// (`cleanup_drone_network_for_removed_station`) via a
-    /// `pending_outputs` membership check, and set directly on
-    /// enqueue-time rejection cancels.
-    pub target_never_enqueued: bool,
-}
-
-/// The exact — and only — flight identity `SpatialSim::cancel`
-/// (factory-spatial Step 5c-ii) needs
-/// once it stops reading `active_flights`: the sweep endpoints (step 3:
-/// `src_segment`/`dst_segment`) and the `Converted` Return owner triple
-/// (step 5 / `core_effect_for(Return,…)`: `src_segment`, `src_station`,
-/// `transport_mode`). Composed where the authoritative flight row is
-/// live, so it equals `FlightInfo.{src.segment, dst.segment, src.local,
-/// transport_mode}` (the `src == owner` rule —
-/// `FlightArrays::owner_station_at`).
-#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct CancelFlightRef {
-    pub src_segment: SegmentId,
-    pub dst_segment: SegmentId,
-    pub src_station: StationId,
-    pub transport_mode: TransportMode,
 }
 
 /// Generic core→spatial port-lifecycle event.

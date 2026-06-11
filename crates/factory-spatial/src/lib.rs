@@ -24,6 +24,7 @@ pub mod flight;
 pub mod mutation;
 pub mod network;
 pub mod observable_join;
+pub mod policy;
 pub mod queues;
 pub mod segment_spatial_state;
 pub mod segment_station_spatial_index;
@@ -51,6 +52,10 @@ pub use flight::{
 };
 pub use network::DroneNetwork;
 pub use observable_join::PortSupplyJoined;
+pub use policy::{
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_APPLY_DELAY, MAX_FLIGHT_LEG_TICKS,
+    NETWORK_DEMAND_EXPIRY_TICKS, SUB_THRESHOLD_DEMAND_RETRY_TICKS, clamp_drone_apply_delay,
+};
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;
 pub use segment_station_spatial_index::SegmentStationSpatialIndex;

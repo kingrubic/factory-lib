@@ -99,7 +99,7 @@ impl TransportCostConfig {
         let travel_ticks = self
             .local_static_ticks
             .saturating_add(distance_ticks)
-            .min(factory_core::drone::MAX_FLIGHT_LEG_TICKS);
+            .min(crate::policy::MAX_FLIGHT_LEG_TICKS);
 
         TripCost::new(energy_cost, travel_ticks)
     }
@@ -121,7 +121,7 @@ impl TransportCostConfig {
         let travel_ticks = self
             .global_static_ticks
             .saturating_add(distance_ticks)
-            .min(factory_core::drone::MAX_FLIGHT_LEG_TICKS);
+            .min(crate::policy::MAX_FLIGHT_LEG_TICKS);
 
         TripCost::new(energy_cost, travel_ticks)
     }

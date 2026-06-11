@@ -1572,7 +1572,7 @@ fn supplier_removal_releases_demander_reservation_no_panic() {
 
     // Run well past DEMAND_REQUEST_TIMEOUT (256 ticks) to confirm
     // the safety-net `debug_assert!(false)` doesn't trip.
-    for _ in 0..(factory_core::drone::DEMAND_REQUEST_TIMEOUT as usize + 64) {
+    for _ in 0..(factory_spatial::policy::DEMAND_REQUEST_TIMEOUT as usize + 64) {
         let _ = spatial.tick(&mut universe);
     }
 

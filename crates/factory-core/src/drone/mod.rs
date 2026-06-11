@@ -205,7 +205,7 @@ impl std::fmt::Display for DroneError {
 
 impl std::error::Error for DroneError {}
 
-use factory_types::{SegmentId, Ticks};
+use factory_types::SegmentId;
 
 // Phase 7a-iii: `DroneModeConfig` moved to `factory-spatial-types` (it
 // is the conservation-invariant RHS — consumer-domain). Callers `use
@@ -214,8 +214,8 @@ use factory_types::{SegmentId, Ticks};
 // substrate↔consumer boundary explicit at the import line.
 pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
 pub use effect::{
-    AppliedPortWithdraw, CancelFlightRef, CancelOp, CoreCorrelationId, CoreEffect, CorePort,
-    EffectKind, EnqueuedEffect, PortObservable, StructuralEvent,
+    AppliedPortWithdraw, CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
+    PortObservable, StructuralEvent,
 };
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
@@ -225,93 +225,7 @@ pub use station::SegmentStationArrays;
 // `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/
 // `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
 // `TripCost` re-exported from `factory_spatial::*` now (the modules
-// moved there). The three network/segment timing constants below STAY
-// (`DEMAND_REQUEST_TIMEOUT` is referenced by STAY-core drone tests;
-// `factory-spatial` `use`s all three from `factory_core::drone`).
-
-/// Network-side expiry for un-schedulable `pending_demands`. After this many
-/// ticks without being matched to a supplier, the network drops the demand
-/// and emits a `DemandExpired` notification back to the originating segment.
-///
-/// Sized to ~10 × `factory_spatial::CAPACITY_BROADCAST_INTERVAL` (10
-/// ticks), so the network sees ~10 capacity-broadcast cycles from every
-/// supplier before declaring a demand un-matchable.
-///
-/// Strictly less than [`DEMAND_REQUEST_TIMEOUT`]: the segment-side sweep is
-/// the safety net for true pipeline message loss, while this network-driven
-/// path handles the common "no supplier with capacity" case.
-pub const NETWORK_DEMAND_EXPIRY_TICKS: Ticks = 100;
-
-/// Base timeout for pending demand requests with no committed flight:
-/// the per-entry deadline starts at `submitted_at +
-/// DEMAND_REQUEST_TIMEOUT`, and the segment-side sweep clears the
-/// reservation (surfacing message loss in debug builds) once the
-/// deadline passes.
-///
-/// Under normal operation [`NETWORK_DEMAND_EXPIRY_TICKS`] fires earlier and
-/// the network → segment cancel path clears the reservation. A request
-/// with a committed flight has its deadline EXTENDED at flight commit
-/// to the flight's demander-delivery tick plus
-/// [`DEMAND_REQUEST_SLACK`], so legitimately long flights never trip
-/// the sweep — the sweep stays a pure message-loss detector (GH #156).
-///
-/// Invariant: `DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS +
-/// MAX_DRONE_APPLY_DELAY + 2` — a cancel stamped `tick +
-/// drone_apply_delay` always applies before the base deadline of the
-/// request it releases (const-asserted below).
-pub const DEMAND_REQUEST_TIMEOUT: Ticks = 256;
-
-/// Upper bound for `drone_apply_delay`, tied to
-/// [`NETWORK_DEMAND_EXPIRY_TICKS`] (a wire-propagation budget beyond
-/// the demand-expiry horizon would let cancels outlive the requests
-/// they release). Every `drone_apply_delay` ingress clamps to
-/// `1..=MAX_DRONE_APPLY_DELAY`.
-pub const MAX_DRONE_APPLY_DELAY: Ticks = NETWORK_DEMAND_EXPIRY_TICKS;
-
-/// Slack added to a flight's demander-delivery tick when extending the
-/// pending request's deadline at flight commit. Covers the worst-case
-/// cleanup-cancel latency: a removal at any pre-delivery tick applies
-/// its cancel at `removal + delay ≤ delivery + MAX_DRONE_APPLY_DELAY`,
-/// strictly inside the slack.
-pub const DEMAND_REQUEST_SLACK: Ticks = MAX_DRONE_APPLY_DELAY + 4;
-
-const _: () = assert!(
-    DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS + MAX_DRONE_APPLY_DELAY + 2,
-    "cancels stamped tick+delay must apply before the base pending-request deadline"
-);
-
-/// Normalizes a wire/save/API-supplied `drone_apply_delay` to the
-/// valid `1..=`[`MAX_DRONE_APPLY_DELAY`] range. The single shared
-/// clamp for EVERY ingress (setter, snapshot restore, universe-context
-/// restore) — a 0-tick budget would strand events at the tick the
-/// scheduler ran; an over-max budget would let cancels outlive the
-/// requests they release.
-#[inline]
-pub fn clamp_drone_apply_delay(ticks: Ticks) -> Ticks {
-    ticks.clamp(1, MAX_DRONE_APPLY_DELAY)
-}
-
-/// Upper bound on a single flight leg's travel ticks, enforced at the
-/// trip-cost computation site (`TransportCostConfig::{local,global}_cost`
-/// clamp their computed `travel_ticks` to this). Keeps every
-/// deadline horizon derived from flight ticks inside the `2^31`
-/// half-range that [`factory_types::tick_is_after`]'s serial
-/// comparison requires: worst case `delay + 2·leg + slack` stays
-/// below `2^31` (const-asserted below). ~1 year of travel @ 32 TPS —
-/// unreachable by any sane config; clamping at the computation site
-/// (rather than mutating configs at ingress) leaves all real trips
-/// byte-identical and covers save/context-restored configs
-/// automatically.
-pub const MAX_FLIGHT_LEG_TICKS: Ticks = (1 << 30) - 256;
-
-const _: () = assert!(
-    2 * (MAX_FLIGHT_LEG_TICKS as u64)
-        + (MAX_DRONE_APPLY_DELAY as u64)
-        + (DEMAND_REQUEST_SLACK as u64)
-        + 2
-        < (1 << 31),
-    "flight-derived deadline horizons must stay inside the serial-comparison half-range"
-);
-
-/// Ticks between timed retries for sub-threshold demand (space > 0 but < min_batch).
-pub const SUB_THRESHOLD_DEMAND_RETRY_TICKS: Ticks = 16;
+// moved there). Scheduler timing policy (demand-expiry horizon, the
+// pending-request deadline + slack, the `drone_apply_delay` clamp,
+// flight-leg bounds) lives in `factory_spatial::policy` — consumer
+// vocabulary with no core reader (GH #150 review).

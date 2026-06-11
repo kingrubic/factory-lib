@@ -1,6 +1,5 @@
 //! Integration tests for station sleep/wake behavior and belt↔drone end-to-end pipelines.
 
-use factory_core::drone::effect::{CancelFlightRef, CancelOp};
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
@@ -9,6 +8,7 @@ use factory_core::world::mutation::{
 };
 use factory_core::world::{StorageSpec, Universe};
 use factory_spatial::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig};
+use factory_spatial_types::{CancelFlightRef, CancelOp};
 use factory_spatial_types::{
     DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };

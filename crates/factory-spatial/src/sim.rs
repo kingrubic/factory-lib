@@ -19,9 +19,7 @@ use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
 use factory_core::drone::effect::StructuralEvent;
-use factory_core::drone::effect::{
-    CancelFlightRef, CancelOp, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
-};
+use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
 use factory_core::drone::station::StationSlotOps;
 use factory_core::drone::{DroneError, StationInfo};
 use factory_core::utils::TombstonedArrays;
@@ -29,6 +27,7 @@ use factory_core::world::{
     CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
+use factory_spatial_types::{CancelFlightRef, CancelOp};
 use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
@@ -2345,7 +2344,7 @@ impl SpatialSim {
 
     /// Sets the wire-propagation budget for drone flight events.
     /// Clamped to `1..=MAX_DRONE_APPLY_DELAY` via the shared
-    /// [`factory_core::drone::clamp_drone_apply_delay`] (GH #156 —
+    /// [`crate::policy::clamp_drone_apply_delay`] (GH #156 —
     /// values above the demand-expiry horizon would let cancels
     /// outlive the requests they release; a 0-tick budget would
     /// strand events at the same tick the scheduler ran).
@@ -2356,7 +2355,7 @@ impl SpatialSim {
     /// silent (cancellations land in the no-rescind window from the
     /// next scheduling pass forward without operator notice).
     pub fn set_drone_apply_delay(&mut self, ticks: Ticks) {
-        self.drone_apply_delay = factory_core::drone::clamp_drone_apply_delay(ticks);
+        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(ticks);
         // Re-validate every existing TransportCostConfig against the
         // new delay; cloning the registry view keeps the borrow
         // checker happy across the helper call.
@@ -2549,7 +2548,7 @@ impl SpatialSim {
             outputs
                 .demand_expirations
                 .extend(network.expire_old_demands(
-                    factory_core::drone::NETWORK_DEMAND_EXPIRY_TICKS,
+                    crate::policy::NETWORK_DEMAND_EXPIRY_TICKS,
                     drone_apply_delay,
                 ));
 
@@ -3589,8 +3588,7 @@ impl SpatialSim {
         // Shared `1..=MAX_DRONE_APPLY_DELAY` clamp at every ingress
         // (matches `Self::apply_spatial_snapshot` and
         // `Self::set_drone_apply_delay` — GH #156).
-        self.drone_apply_delay =
-            factory_core::drone::clamp_drone_apply_delay(spatial.drone_apply_delay);
+        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(spatial.drone_apply_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
         // `pending_drone_demand_expirations` is a single-tick transient
         // and is never carried on `SpatialUniverseContext`. The local
@@ -3729,8 +3727,7 @@ impl SpatialSim {
         self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;
         self.transport_cost_registry = spatial.transport_cost_registry;
-        self.drone_apply_delay =
-            factory_core::drone::clamp_drone_apply_delay(spatial.drone_apply_delay);
+        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(spatial.drone_apply_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
         // GH #156: resume the one-tick-deep pipeline exactly where the
         // saved server stopped — the restored outputs are enqueued by

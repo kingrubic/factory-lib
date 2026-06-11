@@ -11,14 +11,13 @@
 //! flight-commit ingress paths (server batched `enqueue_outputs` vs
 //! client per-flight `enqueue_flight_events`).
 
-use factory_core::drone::{
-    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, StationConfig, StationSlotConfig,
-};
+use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_core::world::{DroneCountChange, StationSpec, Universe};
 use factory_spatial::drone_coord::NetworkOutputs;
+use factory_spatial::policy::{DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT};
 use factory_spatial::{PendingRequest, SpatialSim};
 use factory_spatial_types::{
     DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition, WorldCoords,
@@ -423,7 +422,7 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     let correlation = correlations[0];
 
     let apply_at = universe.current_tick() + 2;
-    let cancel = factory_core::drone::effect::CancelOp {
+    let cancel = factory_spatial_types::CancelOp {
         correlation,
         network_id: DroneNetworkId(0),
         flight_id: FlightId::NONE,
@@ -917,8 +916,8 @@ fn natural_same_tick_multi_aged_out_distinct_cancels() {
         0,
     );
 
-    let horizon = factory_core::drone::NETWORK_DEMAND_EXPIRY_TICKS + 30;
-    let mut expiry_batch: Option<(u32, Vec<factory_core::drone::CancelOp>)> = None;
+    let horizon = factory_spatial::policy::NETWORK_DEMAND_EXPIRY_TICKS + 30;
+    let mut expiry_batch: Option<(u32, Vec<factory_spatial_types::CancelOp>)> = None;
     for _ in 0..horizon {
         let tick = universe.current_tick();
         let outputs = spatial.tick(&mut universe);
