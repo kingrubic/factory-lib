@@ -163,7 +163,7 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                // factory-spatial Step 5a-ii: drone outputs ride the
+                // Drone outputs ride the
                 // paired `SendSpatialTick` (emitted by the server
                 // immediately before its `SendTick`); deliver it the
                 // same way so drone behavior still reaches the client.
@@ -180,10 +180,10 @@ impl TestHarness {
                     scheduled,
                 } => {
                     // Only deliver to recipients in the broadcast filter
-                    // — the post-PR-C wire shape pre-filters per-client
+                    // — the wire shape pre-filters per-client
                     // by world ownership; embedders honor the list
-                    // verbatim (the `recipients` slice is the §6.2
-                    // consistency invariant in action).
+                    // verbatim (the `recipients` slice is the
+                    // per-world fan-out consistency invariant in action).
                     for (handle, client) in &mut self.clients {
                         if !recipients.contains(handle) {
                             continue;
@@ -202,7 +202,7 @@ impl TestHarness {
                         all_client_outputs.push((*handle, co));
                     }
                 }
-                // Phase 2J resync stream variants.
+                // Resync stream variants.
                 ServerOutput::SendUniverseContext { client, context } => {
                     if let Some((handle, c)) = self.clients.iter_mut().find(|(h, _)| h == client) {
                         let co = c.process(ClientInput::ReceiveUniverseContext {
@@ -510,7 +510,7 @@ fn join_client_via_snapshot(
     _segment_id: SegmentId,
 ) -> NetworkedClient {
     let mut outputs = register_client(server, client_handle, &[factory_types::WorldId(0)]);
-    // Snapshot ship is on-demand post-PR-E. Trigger it explicitly so
+    // Snapshot ship is on-demand. Trigger it explicitly so
     // this helper still hands the client a fully-rehydrated universe.
     outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: client_handle,
@@ -521,9 +521,8 @@ fn join_client_via_snapshot(
     // The resync put the client into AwaitingResync. Ack the
     // current tick so subsequent test expectations of a Healthy
     // client (e.g. `client_request_resync_emits_snapshot` itself)
-    // start from the same state the legacy AssignClient flow used
-    // to leave us in (welcome + snapshot delivered eagerly = no
-    // AwaitingResync intermediate).
+    // start from a fully-delivered state (welcome + snapshot
+    // delivered = no AwaitingResync intermediate).
     let current = server.current_tick();
     let _ = server.process(ServerInput::ClientTickAck {
         client: client_handle,
@@ -548,7 +547,7 @@ fn join_client_via_snapshot(
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            // Phase 2J resync stream: context + per-world bundles +
+            // Resync stream: context + per-world bundles +
             // terminator. The client's process() applies each in
             // sequence; ResyncComplete drains any buffered inputs.
             ServerOutput::SendUniverseContext { context, .. } => {
@@ -593,16 +592,12 @@ fn join_client_via_snapshot(
 
 #[test]
 fn partial_subscriber_state_hash_matches_on_subscribed_world() {
-    // Phase 2K (codex F1, the Phase-2 exit criterion) — a client
+    // A client
     // subscribed to a strict subset of the universe's worlds must
     // stay in lockstep with the server's slice of THAT subset. The
     // per-world state_hash is the determinism oracle; this test
     // exercises the steady-state path (no mutation traffic) to
     // pin the resync stream's per-world correctness.
-    //
-    // The richer variant in the impl notes (research-bitmap flips
-    // driven by unsubscribed worlds' production) is out of scope
-    // for this PR but planned as a Phase-3 follow-up.
     let mut universe = Universe::new();
     let world_a = universe.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
     let world_b = universe.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
@@ -1035,7 +1030,7 @@ fn snapshot_rehydrates_subscribed_world() {
     let mut client = NetworkedClient::new();
     assert_eq!(client.state(), factory_client::ClientState::AwaitingWelcome);
 
-    // Connect + subscribe + on-demand resync. Post-PR-E the welcome
+    // Connect + subscribe + on-demand resync. The welcome
     // is empty and the snapshot is shipped only in response to
     // ClientRequestResync.
     let mut outputs = register_client(&mut server, ClientHandle(1), &[factory_types::WorldId(0)]);
@@ -1063,7 +1058,7 @@ fn snapshot_rehydrates_subscribed_world() {
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            // Phase 2J resync stream variants.
+            // Resync stream variants.
             ServerOutput::SendUniverseContext { context, .. } => {
                 client.process(ClientInput::ReceiveUniverseContext {
                     context: context.clone(),
@@ -1162,7 +1157,7 @@ fn multiple_segments_snapshot_sync() {
     // Late-join client with both segments
     let handle = ClientHandle(1);
     let mut outputs = register_client(&mut server, handle, &[factory_types::WorldId(0)]);
-    // Snapshot is on-demand post-PR-E.
+    // Snapshot is on-demand.
     outputs.extend(server.process(ServerInput::ClientRequestResync {
         client: handle,
         at_tick: 0,
@@ -1191,7 +1186,7 @@ fn multiple_segments_snapshot_sync() {
             ServerOutput::SendWorldSubscribed { ack, .. } => {
                 client.process(ClientInput::ReceiveWorldSubscribed(ack.clone()));
             }
-            // Phase 2J resync stream variants.
+            // Resync stream variants.
             ServerOutput::SendUniverseContext { context, .. } => {
                 client.process(ClientInput::ReceiveUniverseContext {
                     context: context.clone(),
@@ -1367,7 +1362,7 @@ fn dispatch_to_client_no_ack(
                     world_checksums: world_checksums.clone(),
                 });
             }
-            // factory-spatial Step 5a-ii: paired drone/spatial sibling.
+            // Paired drone/spatial sibling.
             ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
                 client.process(ClientInput::ReceiveSpatialTick {
                     spatial: spatial.clone(),
@@ -1378,7 +1373,7 @@ fn dispatch_to_client_no_ack(
                     scheduled.clone(),
                 ));
             }
-            // Phase 2J resync stream variants.
+            // Resync stream variants.
             ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseContext {
                     context: context.clone(),
@@ -1449,7 +1444,7 @@ fn dispatch_to_client(
                     }
                 }
             }
-            // factory-spatial Step 5a-ii: paired drone/spatial sibling.
+            // Paired drone/spatial sibling.
             // Emitted by the server immediately before the `SendTick`;
             // deliver it the same way so drone outputs reach the
             // client. (`ReceiveSpatialTick` produces no `ClientOutput`,
@@ -1472,7 +1467,7 @@ fn dispatch_to_client(
                     rejection.clone(),
                 ));
             }
-            // Phase 2J resync stream variants.
+            // Resync stream variants.
             ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
                 client.process(ClientInput::ReceiveUniverseContext {
                     context: context.clone(),
@@ -1545,7 +1540,7 @@ fn healthy_client_stays_healthy() {
 // process the snapshot before the same drift check fires.
 // -----------------------------------------------------------------------------
 
-/// Submitting a `ClientRequestResync` triggers the Phase-2J resync stream
+/// Submitting a `ClientRequestResync` triggers the resync stream
 /// (`SendUniverseContext` + `SendWorldSnapshot` + `ResyncComplete`) for that
 /// client and transitions it to `AwaitingResync`.
 #[test]
@@ -1567,7 +1562,7 @@ fn client_request_resync_emits_snapshot() {
         world_subset: None,
     });
 
-    // Phase 2J: resync stream emits SendUniverseContext +
+    // The resync stream emits SendUniverseContext +
     // SendWorldSnapshot per world + ResyncComplete (terminator).
     let saw_context = outputs.iter().any(|o| {
         matches!(
@@ -1609,8 +1604,8 @@ fn duplicate_resync_request_while_awaiting_is_rate_limited() {
         local_checksum: Some(0),
         world_subset: None,
     });
-    // Phase 2J: SendUniverseContext is the universe-tier head of the
-    // resync stream (replaces the legacy SendUniverseSnapshot).
+    // SendUniverseContext is the universe-tier head of the
+    // resync stream.
     assert!(first.iter().any(|o| matches!(
         o,
         ServerOutput::SendUniverseContext { client: c, .. } if *c == handle
@@ -3248,10 +3243,9 @@ mod overlay_pr3 {
         );
     }
 
-    /// Phase 3B: a full resync stream (`SendUniverseContext` +
+    /// A full resync stream (`SendUniverseContext` +
     /// `SendWorldSnapshot` + `ResyncComplete`) clears in-flight
-    /// overlay predictions. Restores the property that the Phase 2L
-    /// `ReceiveUniverseSnapshot` deletion took away; the new
+    /// overlay predictions. The
     /// mechanism is `handle_universe_context_inner` (wholesale
     /// clear) + `apply_world_snapshot_bundle_immediate_inner`
     /// (segment-scoped clear). Either of those paths runs in this
@@ -4219,8 +4213,8 @@ mod overlay_pr5 {
     /// `(predicted = Some(FactoryBufferPush(_)), auth_slot = None)`
     /// and takes the warn+drop arm — no `PendingResultMismatch`,
     /// no `PendingOpFailedAtApply`, overlay queue empty post-tick.
-    /// Locks down PR6's downgrade of the prior `debug_assert!` on
-    /// this case (review-handoff Gap 1).
+    /// Locks down the warn+drop (rather than `debug_assert!`)
+    /// handling of this case.
     #[test]
     fn factory_buffer_push_against_resized_away_port_warn_drops_no_per_op_event() {
         let mut h = build_harness_with_factory(1);
@@ -4493,8 +4487,8 @@ mod overlay_pr6 {
             .unwrap()
             .attach_passive_generator(pg, power_node)
             .unwrap();
-        // factory-spatial Step 5c-ii: drone networks moved off
-        // `Universe` to the server's paired `SpatialSim`. `add_station`
+        // Drone networks live on
+        // the server's paired `SpatialSim`, not `Universe`. `add_station`
         // below only *stores* `network_id` (a deferred u32 ref; the
         // `DroneNetwork` object need not exist yet), so the station
         // embeds the deterministic first-network id `DroneNetworkId(0)`;
@@ -4504,7 +4498,7 @@ mod overlay_pr6 {
         let drone_net = DroneNetworkId(0);
         let cfg = universe.add_slot_limit_config(SlotLimitConfig::new(SLOT_CAP));
 
-        // Phase 7a-i (closed-core boundary): build the segment
+        // Build the segment
         // station-empty and install it AFTER the server is
         // constructed, through the server's owned `SpatialSim` — both
         // so the bare-commit station guard is satisfied and so the
@@ -4563,7 +4557,7 @@ mod overlay_pr6 {
                     .unwrap()
                     .attach_passive_generator(pg, pn)
                     .unwrap();
-                // factory-spatial Step 5c-ii: deterministic
+                // Deterministic
                 // first-network id; the network is added to the
                 // client's owned `SpatialSim` below (same id/config,
                 // scheduler resolves by id — and the client mirror's
@@ -4582,10 +4576,10 @@ mod overlay_pr6 {
                 )
                 .storage(SLOT_CAP as u32, cfg)
                 .build_for_world(client.universe(), WORLD);
-            // Phase 7a-i (closed-core boundary): the client's
+            // The client's
             // `ClientWorldMut::insert_segment` installs into core only;
             // seed the paired `SegmentSpatialState` with the registered
-            // id (GH #116) so the client's `commit_segment_batch` —
+            // id so the client's `commit_segment_batch` —
             // which routes through `SpatialSim::commit_segment_batch_paired`
             // — mirrors the station into the client's spatial
             // `station_index`, keeping it lockstep-equal to the server.
@@ -4626,7 +4620,7 @@ mod overlay_pr6 {
         }
     }
 
-    /// Phase 7a-i (closed-core boundary): a station-bearing batch must
+    /// A station-bearing batch must
     /// be committed through `SpatialSim::commit_segment_batch_paired`
     /// so the spatial-side `station_index` mirrors `coordinates` /
     /// `network_id` — a bare `Universe::commit_segment_batch` panics
@@ -4994,11 +4988,10 @@ mod overlay_pr6 {
     /// `sim_state.requests.request_to_handle` is populated
     /// independently — `mutations().cancel(request_id)` returns Ok
     /// with the `SendCancelScheduledMutation` envelope. Verifies the
-    /// cancel pipeline doesn't panic on an empty overlay state
-    /// (review-handoff Gap 2).
+    /// cancel pipeline doesn't panic on an empty overlay state.
     #[test]
     fn cancel_unpredictable_only_batch_succeeds_with_empty_overlay() {
-        // Phase 2F: cancel requires `cancel_at_tick < apply_at_tick`.
+        // Cancel requires `cancel_at_tick < apply_at_tick`.
         // Floor of 2 schedules at apply_at_tick = current+2, leaving
         // a 1-tick window for the cancel broadcast. Floor is
         // construction-only.
@@ -5206,13 +5199,13 @@ mod overlay_pr6 {
 }
 
 // =============================================================================
-// Subscribe protocol + broadcast filtering tests (PR-C / Phase 1 §6.1, §6.2)
+// Subscribe protocol + broadcast filtering tests
 // =============================================================================
 //
-// These tests exercise the post-PR-C wire surface directly via
+// These tests exercise the wire surface directly via
 // `DedicatedServer::process` / `force_tick` rather than going through the
-// `TestHarness` (which pre-assigns every client to every world via
-// `AssignClient`). The subscribe protocol path needs to start from an
+// `TestHarness` (which pre-subscribes every client to every world via
+// `register_client`). The subscribe protocol path needs to start from an
 // unsubscribed client to prove the messages do their job.
 
 #[cfg(test)]
@@ -5249,17 +5242,12 @@ mod subscribe_protocol_tests {
         (universe, world, seg_id)
     }
 
-    // Phase 1 close-out 0A: the partial-world subscription guard rejects
-    // a subscribe that leaves the client owning a strict subset of the
-    // universe's worlds. Subscribe-protocol tests stay on single-world
-    // universes so the guard is a no-op for the happy path; the guard
-    // itself is exercised by `partial_world_subscribe_rejected_with_phase_1_5_guard`.
     #[test]
     fn subscribe_world_round_trip_acks() {
         let (universe, world, _seg_id) = build_single_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
-        // Bare AssignClient (no worlds) so the client exists but observes nothing.
+        // Bare connect (no worlds) so the client exists but observes nothing.
         let _ = server.process(ServerInput::ClientConnected { client });
 
         let outputs = server.process(ServerInput::ClientSubscribeWorld {
@@ -5317,8 +5305,7 @@ mod subscribe_protocol_tests {
     #[test]
     fn unsubscribe_world_acks_and_drops_subscription() {
         // Single-world universe: registering with `&[world]` puts the
-        // client at full coverage, so the Phase 1 close-out 0A guard is a
-        // no-op for the protocol path.
+        // client at full coverage.
         let (universe, world, _seg_id) = build_single_world_universe();
         let mut server = DedicatedServer::new(universe);
         let client = ClientHandle(1);
@@ -5339,7 +5326,7 @@ mod subscribe_protocol_tests {
         assert!(acked, "expected SendWorldUnsubscribed, got {:?}", outputs);
     }
 
-    /// Phase 1 close-out 0F (D4): on unsubscribe the originator's
+    /// On unsubscribe the originator's
     /// still-pending mutations targeting the unsubscribed world are
     /// auto-cancelled, so the originator-success / originator-failure
     /// observability contract stays symmetric.
@@ -5442,10 +5429,10 @@ mod subscribe_protocol_tests {
     }
 
     // -----------------------------------------------------------------------------
-    // Phase 3D/3E — `UniverseOp::RemoveWorld` end-to-end with a real client
+    // `UniverseOp::RemoveWorld` end-to-end with a real client
     // -----------------------------------------------------------------------------
 
-    /// Phase 3D + 3E (with Phase-3 hardening): a server-driven
+    /// A server-driven
     /// `UniverseOp::RemoveWorld` reaches the client through the
     /// universe-mutation lifecycle. The client receives the schedule
     /// broadcast first (queueing the op), then on `ReceiveTick` the
@@ -5460,11 +5447,11 @@ mod subscribe_protocol_tests {
     /// hits the idempotent `None` branch (true no-op now).
     ///
     /// This test exercises the **apply path** (the regression-prone
-    /// case the Phase-3 review surfaced). It captures the
+    /// case). It captures the
     /// `BroadcastUniverseMutationScheduled` outputs returned from
-    /// `schedule_server_universe_mutation` and dispatches them — the
-    /// earlier version of this test discarded them, so the op was
-    /// never queued and the test "passed" via the
+    /// `schedule_server_universe_mutation` and dispatches them — a
+    /// version that discards them never queues the op, and the test
+    /// "passes" vacuously via the
     /// `WorldUnsubscribed`-driven Some-branch fallback (which doesn't
     /// fire in the real flow).
     #[test]
@@ -5487,8 +5474,8 @@ mod subscribe_protocol_tests {
             initial_tick: 0,
         });
         // Ship a UniverseContext snapshot from the server so the client
-        // mirrors the universe + assigned_worlds. factory-spatial Step
-        // 5a-ii: `assigned_worlds` moved onto the sibling
+        // mirrors the universe + assigned_worlds. `assigned_worlds`
+        // lives on the sibling
         // `SpatialUniverseContext`; feed both halves (spatial paired
         // with the core context — disjoint appliers).
         let ctx = server.universe().universe_context_snapshot();
@@ -5505,8 +5492,8 @@ mod subscribe_protocol_tests {
         // Server schedules RemoveWorld(B). Capture the schedule outputs
         // and dispatch them so the client's
         // `scheduled_universe_mutations` queue gets the op for its own
-        // `apply_at_tick = current + 1` drain. Discarding these (the
-        // bug the Phase-3 review surfaced) skips the apply path
+        // `apply_at_tick = current + 1` drain. Discarding these
+        // skips the apply path
         // entirely.
         let (_handle, sched_outs) = server
             .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
@@ -5544,7 +5531,7 @@ mod subscribe_protocol_tests {
         let mut saw_world_unsubscribed_remove = false;
         for out in &server_outs {
             match out {
-                // factory-spatial Step 5a-ii: paired drone/spatial
+                // Paired drone/spatial
                 // sibling (no drone payload in this test; deliver for
                 // wire-shape fidelity — emitted before `SendTick`).
                 ServerOutput::SendSpatialTick { client: c, spatial } if *c == client_handle => {
@@ -5626,12 +5613,12 @@ mod subscribe_protocol_tests {
         assert!(client.universe().world(world_b).is_none());
     }
 
-    /// Phase 3C sibling: user-initiated unsubscribe (`reason:
+    /// User-initiated unsubscribe (`reason:
     /// UserRequested`) still routes through
     /// `handle_world_unsubscribed_inner`'s Some-branch (the world is
     /// locally present at handler time because no preceding apply
-    /// has removed it). Confirms the Phase-3-hardening idempotency
-    /// rework didn't regress the existing user-initiated path.
+    /// has removed it). Confirms the unsubscribe-handler idempotency
+    /// doesn't break the user-initiated path.
     #[test]
     fn user_initiated_unsubscribe_still_scrubs_via_some_branch() {
         let (universe, world_a, world_b, _seg_a_id, _seg_b_id) = build_two_world_universe();
@@ -5644,7 +5631,7 @@ mod subscribe_protocol_tests {
             assigned_worlds: vec![],
             initial_tick: 0,
         });
-        // factory-spatial Step 5a-ii: `assigned_worlds` moved onto the
+        // `assigned_worlds` lives on the
         // sibling `SpatialUniverseContext`; feed both halves.
         let ctx = server.universe().universe_context_snapshot();
         let mut spatial = server.spatial().spatial_universe_context(server.universe());
@@ -5804,7 +5791,7 @@ mod world_removal_cascade_wire_routing {
     }
 
     /// Add a PUSH-enabled supplier station + pre-staged items via the
-    /// Phase-7a-i station-aware paired commit
+    /// station-aware paired commit
     /// (`SpatialSim::commit_segment_batch_paired` — a bare
     /// `Universe::commit_segment_batch` of a station-bearing batch
     /// panics under `sanity-check`; the paired path also mirrors the
@@ -5886,7 +5873,7 @@ mod world_removal_cascade_wire_routing {
     /// Builds a two-world drone universe and wraps it in a constructed
     /// [`DedicatedServer`].
     ///
-    /// Phase 7a-i (closed-core boundary): stations must be committed
+    /// Stations must be committed
     /// through `SpatialSim::commit_segment_batch_paired` on the *same*
     /// `SpatialSim` the scheduler ticks — and the supplier/demander sit
     /// at distinct coordinates, so the spatial `station_index` seed is
@@ -5926,7 +5913,7 @@ mod world_removal_cascade_wire_routing {
         );
 
         let mut server = DedicatedServer::new(universe);
-        // factory-spatial Step 5c-ii: the drone network rides the
+        // The drone network rides the
         // server's owned (fresh) `SpatialSim` — first allocate ⇒
         // deterministic `DroneNetworkId(0)`, the id the stations embed.
         let drone_network = server.spatial_mut().add_drone_network();
@@ -6007,7 +5994,7 @@ mod world_removal_cascade_wire_routing {
     /// A-only client's `SendTick` would not contain it.
     #[test]
     fn cross_world_push_removal_routes_converted_to_supplier_only_client() {
-        // Phase 7a-i (closed-core boundary): the helper now returns a
+        // The helper returns a
         // constructed `DedicatedServer` — segments + stations are
         // installed through its owned `SpatialSim` (the drone scheduler
         // needs the spatial-side `station_index` correctly seeded for
@@ -6031,10 +6018,9 @@ mod world_removal_cascade_wire_routing {
         // Capture SendSpatialTick outputs across as many ticks as
         // needed to include the post-apply tick — the cleanup signal
         // rides the spatial sibling of the ServerTick produced on the
-        // apply tick (factory-spatial Step 5a-ii: `drone_outputs`
-        // moved off `ServerTick`/`SendTick` onto `SpatialTick`/
-        // `SendSpatialTick`; the buffer drain still happens at
-        // end-of-run before fan-out).
+        // apply tick (`drone_outputs` ride `SpatialTick`/
+        // `SendSpatialTick`, not `ServerTick`/`SendTick`; the buffer
+        // drain still happens at end-of-run before fan-out).
         let mut found_converted = false;
         for _ in 0..3 {
             let outs = server.force_tick();
@@ -6080,10 +6066,10 @@ mod world_removal_cascade_wire_routing {
 }
 
 // =============================================================================
-// Phase 3F — Multi-world state-hash continuity
+// Multi-world state-hash continuity
 // =============================================================================
 //
-// Verifies the Phase 3 invariant: a partial-subscription client whose
+// Verifies that a partial-subscription client whose
 // local `Universe` contains only its subscribed worlds keeps each
 // world's `state_hash` in lockstep with the server's, even while
 // mutation traffic flows across non-subscribed worlds.
@@ -6149,7 +6135,7 @@ mod multi_world_state_hash_tests {
                         world_checksums: world_checksums.clone(),
                     });
                 }
-                // factory-spatial Step 5a-ii: paired drone/spatial
+                // Paired drone/spatial
                 // sibling — deliver it so per-world state-hash
                 // continuity (which folds in drone state) still holds.
                 ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
@@ -6219,12 +6205,12 @@ mod multi_world_state_hash_tests {
         }
     }
 
-    /// Phase 3F: a client subscribed to only world A keeps its
+    /// A client subscribed to only world A keeps its
     /// per-world `state_hash` in lockstep with the server's for A,
     /// while mutation traffic + universe-tier ops fire across all
     /// three worlds. Sibling of `partial_subscriber_state_hash_matches_on_subscribed_world`
     /// (steady-state) — this variant adds mutation traffic to
-    /// validate the Phase 3 invariant under realistic load.
+    /// validate the invariant under realistic load.
     ///
     /// Asserts hash continuity at every `CHECKSUM_INTERVAL_TICKS`
     /// boundary and that the client's universe never contains any
@@ -6376,7 +6362,8 @@ mod broadcast_filter_tests {
     /// Two clients, each subscribed to their own disjoint world.
     /// Mutations submitted by client A on world A's segment must NOT
     /// land in client B's broadcast list (and vice-versa) — every
-    /// fan-out point honors the §6.2 filter consistently.
+    /// fan-out point honors the per-world subscription filter
+    /// consistently.
     #[test]
     fn two_clients_disjoint_worlds_dont_see_each_others_mutations() {
         let mut universe = Universe::new();
@@ -6527,18 +6514,18 @@ mod broadcast_filter_tests {
         );
     }
 
-    /// Post-#118 review regression (#120): D6-symmetric explicit-cancel
+    /// Regression pin: explicit-cancel
     /// routing. If a Segment-family entry's target segment was
     /// tombstoned between schedule and the explicit `cancel_scheduled`
-    /// call, the pre-fix path called
+    /// call, a recipient lookup via
     /// `recipients_for_segment(universe, self, entry.wire.segment_id)`
-    /// which resolved via `Universe::world_for_segment(...)` —
+    /// would resolve via `Universe::world_for_segment(...)` —
     /// returning `None` for tombstoned segments and yielding an empty
     /// recipient list. Clients holding the scheduled handle would
     /// never see the terminal `Cancelled` broadcast.
     ///
-    /// Post-fix: `entry.owning_world` (captured at schedule time per
-    /// the D6 apply-failure fix) routes the cancel via
+    /// `entry.owning_world` (captured at schedule time)
+    /// routes the cancel via
     /// `recipients_for_world(...)`, which is segment-tombstoning-
     /// invariant. Mirrors the apply-failure path inside
     /// `apply_pending_mutations_impl`.
@@ -6598,8 +6585,8 @@ mod broadcast_filter_tests {
             .expect("expected BroadcastCancelled for the handle");
         assert!(
             recipients.contains(&client_a),
-            "post-#120: world_a subscriber MUST receive the cancel even when the segment is \
-             tombstoned — pre-fix the recipient list was empty, leaving the originator with \
+            "world_a subscriber MUST receive the cancel even when the segment is \
+             tombstoned — an empty recipient list leaves the originator with \
              a phantom scheduled entry. Got {:?}",
             recipients
         );
@@ -6612,10 +6599,10 @@ mod broadcast_filter_tests {
 }
 
 // =============================================================================
-// Boot-path tests (PR-E / Phase 1 §6.1 — final boot flow)
+// Boot-path tests
 // =============================================================================
 //
-// After PR-E removes `AssignClient`, the boot flow is:
+// The boot flow is:
 // 1. `ClientConnected` registers the client with empty subscriptions
 //    and emits a `SendWelcome` with empty `assigned_worlds`.
 // 2. `ClientSubscribeWorld` populates the client's subscription set
@@ -6665,10 +6652,9 @@ mod boot_migration_tests {
         });
         let welcome = welcome.expect("ClientConnected must emit SendWelcome");
         assert!(welcome.assigned_worlds.is_empty());
-        // Phase 2J: ClientConnected emits SendUniverseContext (boot-tier
+        // ClientConnected emits SendUniverseContext (boot-tier
         // payload) but never a `SendWorldSnapshot` (per-world bundles ride
-        // the resync stream). The legacy SendUniverseSnapshot was
-        // removed in Phase 2L.
+        // the resync stream).
         let world_snapshot_emitted = outputs
             .iter()
             .any(|o| matches!(o, ServerOutput::SendWorldSnapshot { .. }));
@@ -6702,7 +6688,7 @@ mod boot_migration_tests {
             }),
             _ => None,
         });
-        let welcome = welcome.expect("empty AssignClient must still emit SendWelcome");
+        let welcome = welcome.expect("empty ClientConnected must still emit SendWelcome");
         assert!(welcome.assigned_worlds.is_empty());
 
         let mut client = NetworkedClient::new();
@@ -6742,7 +6728,7 @@ mod boot_migration_tests {
         let ack = ack.expect("subscribe must succeed for an existing world");
 
         // Client receives ack — `assigned_worlds` populates AND auto-emits
-        // a RequestResync (Phase 1 close-out 0E / D1 fix). Without the
+        // a RequestResync. Without the
         // resync, subsequent SendTicks would carry the world's mutations
         // before the client has authoritative segment state.
         let ack_outputs = client.process(ClientInput::ReceiveWorldSubscribed(ack));

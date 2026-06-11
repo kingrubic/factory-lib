@@ -132,7 +132,7 @@ pub enum LocalClientRequest {
     /// Request a world-scoped power-topology mutation. Routed through
     /// `ServerView::process(ServerInput::ClientPowerTopology)`.
     PowerTopology(WorldMutationRequest),
-    /// Phase 7e-followup (#115): request a spatial-segment mutation
+    /// Request a spatial-segment mutation
     /// (e.g. `SetStationDroneCount`). Routed through
     /// `ServerView::process(ServerInput::ClientSpatialMutation)` — the
     /// same pipeline a networked client's
@@ -204,7 +204,7 @@ pub enum LocalClientEvent {
     },
     /// The server applied a power-topology request at this tick.
     WorldMutationApplied(Box<AppliedWorldMutation>),
-    /// Phase 7e-followup (#115): the server accepted a previously-
+    /// The server accepted a previously-
     /// submitted [`LocalClientRequest::SpatialMutation`] and scheduled
     /// it for `apply_at_tick`. Mirrors
     /// [`Self::SegmentMutationAccepted`] for the spatial wire family.
@@ -213,14 +213,14 @@ pub enum LocalClientEvent {
         apply_at_tick: Ticks,
         handle: ScheduledMutationHandle,
     },
-    /// Phase 7e-followup (#115): the server rejected a previously-
+    /// The server rejected a previously-
     /// submitted [`LocalClientRequest::SpatialMutation`]. Mirrors
     /// [`Self::SegmentMutationRejected`] for the spatial wire family.
     SpatialMutationRejected {
         request_id: u64,
         error: factory_spatial::mutation::SpatialMutationRejectionReason,
     },
-    /// Phase 7e-followup (#115): the server applied a spatial-segment
+    /// The server applied a spatial-segment
     /// mutation at this tick. Carries the full
     /// [`factory_spatial::mutation::AppliedSpatialSegmentMutation`]
     /// (request_id + handle + segment_id + operations + per-op
@@ -311,8 +311,8 @@ impl ListenHost {
         client.set_client_id(factory_protocol::ClientId(LISTEN_HOST_LOCAL_CLIENT.0));
         // Subscribe the local client to every world the standalone
         // constructor auto-allocated (today: only `WorldId(0)`). Boots
-        // the per-world subscription set so segment-add via the §6.2
-        // broadcast filter picks the local client up. Worlds added
+        // the per-world subscription set so segment-add via the
+        // per-world broadcast filter picks the local client up. Worlds added
         // *after* construction still flow through `add_segment` /
         // `insert_segment`, which extend the subscription via
         // `append_client_world`. Loopback observers (the local client)
@@ -404,22 +404,21 @@ impl ListenHost {
         self.client.universe()
     }
 
-    /// Returns a reference to the paired spatial/drone driver
-    /// (factory-spatial Step 5c-ii). Delegates to the owned
+    /// Returns a reference to the paired spatial/drone driver.
+    /// Delegates to the owned
     /// `NetworkedClient` (the shared single-process universe is
     /// server-authoritative — `SpatialSim::new()` runs the scheduler).
-    /// Byte-neutral.
     pub fn spatial(&self) -> &factory_spatial::SpatialSim {
         self.client.spatial()
     }
 
-    /// Mutable view of the paired spatial/drone driver. Byte-neutral.
+    /// Mutable view of the paired spatial/drone driver.
     pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
         self.client.spatial_mut()
     }
 
     /// Disjoint `(&Universe, &mut SpatialSim)` split (the standard
-    /// disjoint-field-borrow accessor; byte-neutral, 5c-ii).
+    /// disjoint-field-borrow accessor).
     pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut factory_spatial::SpatialSim) {
         self.client.universe_and_spatial_mut()
     }
@@ -446,7 +445,7 @@ impl ListenHost {
     /// sidecar. Cannot coexist with [`client_view`](Self::client_view) because
     /// both take `&mut self`.
     pub fn server_view(&mut self) -> ServerView<'_> {
-        // factory-spatial Step 5c-ii: `ServerView` now also bundles the
+        // `ServerView` also bundles the
         // paired `&mut SpatialSim`. The `Universe` and the `SpatialSim`
         // both live in `self.client`, so a single `client.host_mut()`
         // + `&mut self.client.spatial` would be a double mutable
@@ -607,14 +606,14 @@ impl ListenHost {
     /// — call [`Self::sync_render_caches`] afterwards to push the
     /// segment-level dirty bitmap state into the render caches.
     pub fn tick_sim(&mut self, inputs: Vec<LocalClientRequest>) -> Vec<LocalClientEvent> {
-        // factory-spatial Step 5c-ii: the authoritative tick needs
+        // The authoritative tick needs
         // `&mut Universe` AND the paired `&mut SpatialSim`, both owned
         // by `self.client`. `split_mut` yields disjoint `&mut` borrows
         // of all four client pieces, so `host` + `spatial` can be
         // handed to `tick_sim_inner` together (the listen-host's
         // `SpatialSim` is the client's — server-mode via
         // `NetworkedClient::new_standalone`, scheduler runs,
-        // server-authoritative; STOP#3c).
+        // server-authoritative).
         let (host, _sim_state, _services, spatial) = self.client.split_mut();
         tick_sim_inner(host, &mut self.server, spatial, inputs)
     }
@@ -624,7 +623,7 @@ impl ListenHost {
     /// SimState + &mut ClientServices` — disjoint from Phase 1's
     /// `&mut Universe + &mut SimState + &mut ServerSubsystem`.
     pub fn sync_render_caches(&mut self) {
-        // factory-spatial Phase 7a-i: render-cache sync now joins the
+        // Render-cache sync joins the
         // paired `SpatialSim` for station `coordinates` / `network_id`.
         let (host, sim_state, services, spatial) = self.client.split_mut();
         factory_client::sync_render_caches_inner(host, sim_state, services, spatial);
@@ -734,14 +733,14 @@ impl ListenHost {
         world_id: WorldId,
         segment: Segment,
     ) -> Result<SegmentId, AddSegmentError> {
-        // factory-spatial Step 5c-ii §7.4: `ClientWorldMut` does
+        // `ClientWorldMut` does
         // core-insert + client-cache reg but can't reach `SpatialSim`,
         // so the owner restores the lockstep here by seeding the
-        // paired `SpatialSim.segment_spatial` with the registered id
-        // (GH #116 — pre-fix this captured the pre-`set_id`
-        // construction id, which was the `(0, 0)` placeholder for any
-        // `Segment::new()` / `SegmentBuilder` caller and let multiple
-        // segments emit colliding `RequestId`s).
+        // paired `SpatialSim.segment_spatial` with the registered id.
+        // It must be the post-registration id: the pre-`set_id`
+        // construction id is the `(0, 0)` placeholder for any
+        // `Segment::new()` / `SegmentBuilder` caller, and seeding with
+        // it would let multiple segments emit colliding `RequestId`s.
         let id = self.world_mut_unchecked(world_id).add_segment(segment)?;
         self.client.spatial_mut().seed_segment_spatial(id);
         self.server
@@ -758,9 +757,9 @@ impl ListenHost {
         id: SegmentId,
         segment: Segment,
     ) -> Result<(), AddSegmentError> {
-        // factory-spatial Step 5c-ii §7.4: see `add_segment` — pair the
+        // See `add_segment` — pair the
         // SpatialSim seed in lockstep with the core insert, using the
-        // registered `id` (GH #116).
+        // registered `id`.
         self.world_mut_unchecked(world_id)
             .insert_segment(id, segment)?;
         self.client.spatial_mut().seed_segment_spatial(id);
@@ -783,7 +782,7 @@ impl ListenHost {
             .world_mut_unchecked(world_id)
             .remove_segment(segment_id);
         if removed {
-            // factory-spatial Step 5c-ii §7.4: drop the paired
+            // Drop the paired
             // `SegmentSpatialState` in lockstep with the core remove.
             self.client.spatial_mut().drop_segment_spatial(segment_id);
         }
@@ -1326,14 +1325,14 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // server, so the welcome / snapshot / universe-context /
             // per-server TickCompleted signals have no analog on the local
             // client side. `SendUniverseContext` in particular would be a
-            // destructive replace if applied via the wire path (Phase 2A's
+            // destructive replace if applied via the wire path (its
             // REPLACE semantics overwrite world coords and clear drone
             // networks before re-installing) — the shared universe is
             // already correct, so silence is mandatory, not optional.
             // Non-local-client `SendTick` / `RejectMutation` are outputs
             // addressed to other registered clients (e.g. synthetic test
             // handles) and are not observable at the local client boundary.
-            // Phase 7e-followup (#115): surface SpatialTick's
+            // Surface SpatialTick's
             // `spatial_segment_mutations_applied` for the local client
             // (mirrors the `SendTick.segment_mutations_applied` drain
             // above). The shared-memory rationale that keeps
@@ -1355,19 +1354,17 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseContext { .. }
-            // factory-spatial Step 5a-ii: the spatial-tier paired
-            // envelopes are boundary-invisible for the same reason the
-            // `SendTick.drone_outputs` field was `_`-ignored pre-split
-            // and `SendUniverseContext` is a no-op here — the
+            // The spatial-tier paired
+            // envelopes are boundary-invisible for the same reason
+            // `SendUniverseContext` is a no-op here — the
             // listen-host runs server + client against ONE shared
             // `Universe`, so the scheduler already populated the shared
             // drone state; re-applying the wire copy would double-apply
             // (drone outputs) or destructively REPLACE (context /
             // bundle). Silence is mandatory, not optional. The
-            // exhaustive match forces this explicit decision (codex
-            // round-1 (f) — explicit listen-host coverage).
+            // exhaustive match forces this explicit decision.
             //
-            // Note Phase 7e-followup (#115): the `SendSpatialTick` arm
+            // Note: the `SendSpatialTick` arm
             // above splits off the `spatial_segment_mutations_applied`
             // surface for the local client. The remaining `SendSpatialTick`
             // pattern below catches NON-local-client recipients
@@ -1375,7 +1372,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::SendSpatialTick { .. }
             | ServerOutput::SendSpatialUniverseContext { .. }
             | ServerOutput::SendSpatialWorldSnapshot { .. }
-            // Phase 2J: per-world snapshot + resync terminator are
+            // Per-world snapshot + resync terminator are
             // wire-only payloads. Same rationale as
             // `SendUniverseContext` — the shared universe is already
             // correct, so the listen-host's local client never gets a
@@ -1390,7 +1387,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::SendWorldSubscribed { .. }
             | ServerOutput::SendSubscribeRejected { .. }
             | ServerOutput::SendWorldUnsubscribed { .. }
-            // Phase 2C: universe-tier mutations are server-origin only —
+            // Universe-tier mutations are server-origin only —
             // the local-client side has no submitter to ack and no separate
             // wire mirror to apply against (shared universe). Schedule and
             // apply have already taken effect in shared memory by the time

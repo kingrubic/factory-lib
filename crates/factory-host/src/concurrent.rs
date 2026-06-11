@@ -44,7 +44,7 @@ pub struct SimSlot {
     pub(crate) host: SimHost,
     pub(crate) server: ServerSubsystem,
     pub(crate) sim_state: SimState,
-    /// factory-spatial Step 5c-ii: the listen-host's paired
+    /// The listen-host's paired
     /// spatial/drone driver (the client's `SpatialSim` — server-mode,
     /// scheduler runs, server-authoritative). Held under the same sim
     /// `Mutex` as `host`/`server`/`sim_state`.
@@ -199,13 +199,13 @@ impl<'a> SimGuard<'a> {
     pub fn universe(&self) -> &Universe {
         self.inner.host.universe()
     }
-    /// Paired spatial/drone driver (factory-spatial Step 5c-ii);
-    /// byte-neutral `SimSlot` field accessor parallel to
+    /// Paired spatial/drone driver;
+    /// `SimSlot` field accessor parallel to
     /// [`Self::universe`].
     pub fn spatial(&self) -> &factory_spatial::SpatialSim {
         &self.inner.spatial
     }
-    /// Mutable paired spatial/drone driver. Byte-neutral.
+    /// Mutable paired spatial/drone driver.
     pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
         &mut self.inner.spatial
     }

@@ -81,11 +81,11 @@ pub struct RequestKey {
 
 /// Display domain a prediction touches. The per-domain index lets the
 /// resolver enumerate prior overlay entries against the same view
-/// without walking the full queue. PR5 adds `FactoryItemBuffer`
-/// (per-port — two ops on the same factory but different ports touch
-/// disjoint state and don't compose). PR6 adds `StationSlot` (per
+/// without walking the full queue. `FactoryItemBuffer` is keyed
+/// per-port — two ops on the same factory but different ports touch
+/// disjoint state and don't compose. `StationSlot` is keyed per
 /// `(station, slot)` — slots on the same station hold disjoint
-/// item-count state).
+/// item-count state.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DomainKey {
     Storage(StorageId),
@@ -421,7 +421,7 @@ impl OverlayService {
 }
 
 // =============================================================================
-// Value resolvers — temp Storage strategy (PR4)
+// Value resolvers — temp Storage strategy
 //
 // `predict_one_storage_op` is the single entry point. It:
 //   1. Constructs a temp `Storage` from the cached `ObservedStorageState`
@@ -585,7 +585,7 @@ pub fn predict_storage_push_stacks(
 // Factory connection-buffer item ops (push + pull)
 // =============================================================================
 //
-// PR5 — value-resolver follows the same pattern as PR4's storage ops:
+// Value-resolver follows the same pattern as the storage ops above:
 // build a temp `InputItemBuffer` from the cached `BufferSlotInfo`
 // (`InputItemBuffer::from_observed_buffer_state`), replay any prior
 // overlay entries against the same `(factory, port)` domain, then run
@@ -690,7 +690,7 @@ pub(crate) fn buffer_slot_info_for(
 // Station-slot item ops (add + remove)
 // =============================================================================
 //
-// PR6 — value-resolver follows the simplest variant of the overlay
+// Value-resolver follows the simplest variant of the overlay
 // pattern. The arithmetic is trivial:
 //
 // - add_items: `new_count = count + quantity` (sim path is unchecked
@@ -700,15 +700,14 @@ pub(crate) fn buffer_slot_info_for(
 // `StationCacheEntry::slots()` exposes both `item_count` and
 // `capacity` directly via `StationSlotInfo`, so a `from_observed_*`
 // constructor would be ceremony — we duplicate the two-line
-// arithmetic per "API shape decisions resolved" #5 (Option B in
-// `docs/claude/overlay.md`'s PR6 start state).
+// arithmetic (see `docs/claude/overlay.md`).
 
 /// Walks priors that touch the same `(station, slot)` domain and
 /// computes the predicted item count after replaying them, starting
 /// from `cached_count`. Each prior either adds its quantity (Add) or
 /// subtracts what was actually removed (Remove).
 ///
-/// #129: a Remove prior subtracts `min(qty, available)` where
+/// A Remove prior subtracts `min(qty, available)` where
 /// `available = running_count - cached_reserved_outgoing`, mirroring the
 /// authoritative `apply_station_slot_remove_items` clamp against
 /// `available_to_supply` (a supply slot's items committed to a drone
@@ -746,7 +745,7 @@ fn replayed_station_slot_count(
 /// Predict `station_slot_add_items` against the cached slot count plus
 /// priors. Returns the new item count after the add. Mirrors the sim
 /// path's unchecked `count + quantity` (no capacity clamp at apply
-/// time). #129: `cached_reserved_outgoing` is threaded only so the prior
+/// time). `cached_reserved_outgoing` is threaded only so the prior
 /// replay clamps Remove priors against available; the add itself is
 /// unaffected by outgoing reservations.
 pub fn predict_station_slot_add_items(
@@ -760,9 +759,9 @@ pub fn predict_station_slot_add_items(
 }
 
 /// Predict `station_slot_remove_items` against the cached slot count
-/// plus priors. Returns the count actually removed. #129: clamps against
+/// plus priors. Returns the count actually removed. Clamps against
 /// `available = running_count - cached_reserved_outgoing`, mirroring the
-/// sim path's new `quantity.min(available_to_supply)` — so a predicted
+/// sim path's `quantity.min(available_to_supply)` — so a predicted
 /// removal on a supply slot with committed drone cargo matches the
 /// authoritative result (otherwise `PendingResultMismatch` fires on
 /// reconciliation).

@@ -99,10 +99,10 @@ fn storage_ref_from_other_world_returns_none() {
 fn station_ref_from_other_world_returns_none() {
     let (client, _world_a, world_b, seg_a, _seg_b) = two_world_client();
     let st_a = StationRef::new(seg_a, StationId::new(0));
-    // Phase 7a-i (closed-core boundary): `WorldRef::station_info` /
-    // `station_coords` were deleted (`coordinates`/`network_id`
-    // relocated to `factory_spatial`). `station_energy_level` is the
-    // surviving per-world station accessor — it still carries the
+    // `WorldRef` has no `station_info` /
+    // `station_coords` (`coordinates`/`network_id`
+    // live in `factory_spatial`). `station_energy_level` is the
+    // per-world station accessor — it carries the
     // cross-world `contains_segment` guard, so a `StationRef` into
     // world A's segment resolves to `None` through world B's facade,
     // exactly like the sibling factory/router/storage tests above.
@@ -427,10 +427,10 @@ fn client_world_ref_caches_reject_cross_world_segment() {
 
 #[test]
 fn factory_buffer_port_count_rejects_cross_world() {
-    // D2: factory_buffer_port_count's cached fast path used to return
+    // Regression pin: if factory_buffer_port_count's cached fast path returns
     // Some(...) for any segment with a populated buffer cache, ignoring the
-    // facade's world. The fix early-returns on a cross-world segment so both
-    // fast and slow paths agree.
+    // facade's world, this trips. The early return on a cross-world segment
+    // keeps fast and slow paths agreeing.
     let (mut client, world_a, world_b, seg_a, _seg_b, factory_a) =
         two_world_client_with_factory_in_a();
 
@@ -535,10 +535,10 @@ fn observation_facade_rejects_cross_world_segment() {
 // =============================================================================
 // 3e. APB detach cache resync regression.
 //
-// `ClientWorldMut::detach_active_power_buffer` previously skipped the cache
+// `ClientWorldMut::detach_active_power_buffer` must run the same cache
 // resync that `drain_active_power_buffer` and `remove_active_power_buffer`
-// both did. The cache would keep extrapolating `charge += fill_rate * dt`
-// from the pre-detach baseline, even though the buffer was offline.
+// do. Without it the cache keeps extrapolating `charge += fill_rate * dt`
+// from the pre-detach baseline, even though the buffer is offline.
 // =============================================================================
 
 #[test]
@@ -1003,9 +1003,9 @@ fn two_world_client_with_apb_each() -> (
 
 #[test]
 fn apb_observation_cross_world_leak_closed() {
-    // Pre-Phase-5: the APB cache was a single universe-wide map, and
-    // `sync_active_power_buffers` scanned every world looking for each
-    // observed id — so observing an id through world B's facade would
+    // The APB cache is partitioned per-world. A universe-wide map (with
+    // `sync_active_power_buffers` scanning every world looking for each
+    // observed id) would let an id observed through world B's facade
     // pick up whichever world claimed it first. With per-world partitioning,
     // observing an id unknown to world B yields no cache entry at all.
     //
@@ -1510,7 +1510,7 @@ fn fluid_tanks_on_same_network_share_cache() {
 
 #[test]
 fn unobserve_one_sibling_keeps_other_updating() {
-    // Regression for the adversarial-review sibling-unobserve bug: removing
+    // Regression pin for the sibling-unobserve bug: removing
     // one of two tanks on the same network must not prune the network cache
     // entry while the other tank is still observed.
     let (mut client, world, _seg, t_a, t_b) = single_world_shared_network_with_tanks();
@@ -1548,8 +1548,8 @@ fn unobserve_one_sibling_keeps_other_updating() {
 fn fluid_network_pool_interpolates_fill() {
     // Passive-fill network: pool rises at passive_production / FLUID_SCALE
     // mB per tick. Interpolation at sync_tick + 0.5 must show the correct
-    // mid-tick level. This is the regression guard for the adversarial-review
-    // "fill case frozen" blocker — using only pool_net_drain_rate freezes here.
+    // mid-tick level. This is the regression guard for the
+    // "fill case frozen" bug — using only pool_net_drain_rate freezes here.
     use factory_client::RenderTick;
 
     let (mut client, world, _seg, t_a, _t_b) = single_world_shared_network_with_tanks();
@@ -1603,7 +1603,7 @@ fn clear_observation_drops_fluid_tanks() {
 }
 
 // =============================================================================
-// Adversarial-review regression tests.
+// Slot-reuse / stale-cache regression tests.
 // =============================================================================
 
 /// Regression: removing an observed belt must drop it from belt_observations

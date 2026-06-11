@@ -49,14 +49,14 @@ pub struct ClientRequestBookkeeping {
     /// Power-topology requests scheduled for future application, keyed by
     /// `apply_at_tick`.
     pub scheduled_power_topology: BTreeMap<Ticks, Vec<WorldMutationScheduled>>,
-    /// Phase 2C: universe-tier mutations scheduled for future application,
+    /// Universe-tier mutations scheduled for future application,
     /// keyed by `apply_at_tick`. Server-origin only — the only insert site
     /// is [`crate::handle_universe_mutation_scheduled_inner`]. Drained at
     /// the matching apply tick by
     /// [`crate::mutation_pump::apply_scheduled_universe_mutations_impl`].
     pub scheduled_universe_mutations:
         BTreeMap<Ticks, Vec<factory_protocol::mutation::UniverseMutationScheduled>>,
-    /// Phase 7e-followup (#115): spatial-segment mutations scheduled
+    /// Spatial-segment mutations scheduled
     /// for future application, keyed by `apply_at_tick`. Parallel to
     /// [`Self::scheduled_mutations`] for the spatial wire family
     /// (`factory_spatial::mutation::SpatialSegmentOp`). Populated on
@@ -108,7 +108,8 @@ pub struct ClientRequestBookkeeping {
 ///
 /// `predictions` is non-empty only for `request_segment` submissions:
 /// `predictions[i]` is `Some` when the overlay can predict op `i`
-/// locally (PR3: `SegmentOp::StoragePull`; PR4-PR6 fill in more), and
+/// locally (storage item ops, factory connection-buffer push/pull,
+/// station-slot add/remove), and
 /// `None` for ops without a prediction layer (`SegmentOp::AddFactory`,
 /// `SegmentOp::SetFactoryRecipe`, etc.). For non-segment submissions
 /// (`request_power_topology`) the field is an empty vec.
@@ -161,7 +162,7 @@ pub enum CancelError {
     /// after one transport RTT or drop the cancel if the user's intent
     /// no longer applies.
     NotYetScheduled { request_id: u64 },
-    /// Phase 2F — the cancel arrived too late for a tick-aligned
+    /// The cancel arrived too late for a tick-aligned
     /// fan-out. Computed locally as `local_current_tick + 1 >=
     /// scheduled_apply_at_tick`; the server applies the same check
     /// (with its own `current_tick + effective_floor()`) and silently
@@ -172,7 +173,7 @@ pub enum CancelError {
         request_id: u64,
         apply_at_tick: factory_types::Ticks,
     },
-    /// Phase 2H — the client is in AwaitingResync. The local gate
+    /// The client is in AwaitingResync. The local gate
     /// rejects player-initiated cancels before they hit the wire.
     AwaitingResync { request_id: u64 },
 }
@@ -214,10 +215,10 @@ pub enum WorldMutationError {
         /// would have added.
         attempted: usize,
     },
-    /// Phase 2H — the client is in AwaitingResync. The local gate
+    /// The client is in AwaitingResync. The local gate
     /// rejects player input before it hits the wire so the UI can
     /// grey out controls during the resync window. The server's
-    /// matching gate (Phase 2G) covers the path for clients that
+    /// matching gate covers the path for clients that
     /// bypass this check.
     AwaitingResync,
 }
@@ -236,7 +237,7 @@ pub struct WorldMutator<'a> {
     overlay: &'a mut OverlayService,
     pending_constructions: &'a mut PendingConstructions,
     cache_view: OverlayCacheView<'a>,
-    /// Phase 2H — snapshot of `SimState.awaiting_resync` at WorldMutator
+    /// Snapshot of `SimState.awaiting_resync` at WorldMutator
     /// construction. The top-of-method gates check this flag and reject
     /// player input before the wire pipeline runs. The constructor
     /// snapshots the value to avoid re-borrowing `SimState` past the
@@ -277,8 +278,8 @@ impl<'a> WorldMutator<'a> {
     /// [`WorldMutationError::CrossWorldSegment`] without hitting the wire.
     ///
     /// Walks `operations` in order: for each op the render-overlay can
-    /// predict (PR3: `SegmentOp::StoragePull`; PR4-PR6 fill in
-    /// more), the value resolver runs against the cached state plus
+    /// predict (storage item ops, factory connection-buffer push/pull,
+    /// station-slot add/remove), the value resolver runs against the cached state plus
     /// any earlier in-batch predictions plus any earlier-batch
     /// pending overlay entries, producing an
     /// [`OpPrediction`](crate::overlay::OpPrediction) returned in
@@ -301,9 +302,9 @@ impl<'a> WorldMutator<'a> {
         segment: SegmentId,
         operations: Vec<SegmentOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
-        // Phase 2H — local gate. Reject player input before it hits
+        // Local gate. Reject player input before it hits
         // the wire so the UI can grey out controls during the resync
-        // window. Server-side (Phase 2G) covers the bypass path.
+        // window. The server-side gate covers the bypass path.
         if self.awaiting_resync {
             return Err(WorldMutationError::AwaitingResync);
         }
@@ -677,7 +678,7 @@ impl<'a> WorldMutator<'a> {
                 let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                // #129: thread `reserved_outgoing` so the prior replay
+                // Thread `reserved_outgoing` so the prior replay
                 // clamps Remove priors against available (mirrors the sim).
                 let (count, reserved_outgoing) = self
                     .cache_view
@@ -708,8 +709,8 @@ impl<'a> WorldMutator<'a> {
                 let station_id = resolve_station_id(station)?;
                 let domain = DomainKey::StationSlot(station_id, *slot);
                 let priors = collect_priors(self.overlay, staged_pending, domain);
-                // #129: thread `reserved_outgoing` so the predicted removal
-                // clamps against available (mirrors the sim's new clamp).
+                // Thread `reserved_outgoing` so the predicted removal
+                // clamps against available (mirrors the sim's clamp).
                 let (count, reserved_outgoing) = self
                     .cache_view
                     .observed_station(segment, station_id)
@@ -744,7 +745,7 @@ impl<'a> WorldMutator<'a> {
         &mut self,
         ops: Vec<PowerTopologyOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
-        // Phase 2H — local gate. See request_segment for rationale.
+        // Local gate. See request_segment for rationale.
         if self.awaiting_resync {
             return Err(WorldMutationError::AwaitingResync);
         }
@@ -784,8 +785,8 @@ impl<'a> WorldMutator<'a> {
         })
     }
 
-    /// Phase 7e-followup (#115): submit a spatial-segment mutation
-    /// request (the post-#108 wire surface for
+    /// Submit a spatial-segment mutation
+    /// request (the wire surface for
     /// [`factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`]).
     ///
     /// Mirrors [`Self::request_segment`] for the spatial wire family
@@ -835,7 +836,7 @@ impl<'a> WorldMutator<'a> {
             outputs: vec![ClientOutput::SendSpatialSegmentMutationRequest(request)],
             // No overlay predictions for spatial wire ops — the
             // post-apply cache refresh flows through the
-            // `mark_stations_dirty_batch` cross-crate seam (#115 §(i)).
+            // `mark_stations_dirty_batch` cross-crate seam.
             predictions: Vec::new(),
         })
     }
@@ -866,12 +867,12 @@ impl<'a> WorldMutator<'a> {
     ///   awaiting the `SegmentMutationScheduled` broadcast that carries the
     ///   handle.
     pub fn cancel(&mut self, request_id: u64) -> Result<Vec<ClientOutput>, CancelError> {
-        // Phase 2H — local gate. See request_segment for rationale.
+        // Local gate. See request_segment for rationale.
         if self.awaiting_resync {
             return Err(CancelError::AwaitingResync { request_id });
         }
         if let Some(&handle) = self.requests.request_to_handle.get(&request_id) {
-            // Phase 2F — conservative local pre-check. Walk the
+            // Conservative local pre-check. Walk the
             // scheduled queues for this handle; if the apply tick is
             // already too close (`current_tick + 1 >= apply_at_tick`),
             // the server's matching check will reject too — surface
@@ -925,7 +926,7 @@ impl<'a> WorldMutator<'a> {
             .sum()
     }
 
-    /// Phase 7e-followup (#115): spatial-segment mutations scheduled
+    /// Spatial-segment mutations scheduled
     /// but not yet applied. Parallel to [`Self::scheduled_segment_count`]
     /// for the spatial wire family.
     pub fn scheduled_spatial_count(&self) -> usize {
@@ -937,7 +938,7 @@ impl<'a> WorldMutator<'a> {
     }
 }
 
-/// Phase 2F — locate the `apply_at_tick` for a [`ScheduledMutationHandle`]
+/// Locate the `apply_at_tick` for a [`ScheduledMutationHandle`]
 /// across all three scheduled-mutation queues. O(n) over pending
 /// entries; pending counts are bounded by the effective-floor window
 /// so the walk stays cheap.

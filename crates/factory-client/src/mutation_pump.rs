@@ -224,7 +224,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
     }
 }
 
-/// Phase 7e-followup (#115): drain spatial-segment mutations scheduled
+/// Drain spatial-segment mutations scheduled
 /// to apply at the next tick boundary. Sibling to
 /// [`apply_scheduled_mutations_impl`] for the spatial wire family
 /// (`factory_spatial::mutation::SpatialSegmentOp`).
@@ -343,11 +343,11 @@ pub(crate) fn apply_scheduled_power_topology_impl(
         );
         // No batch push: power-topology effects propagate through the
         // segment-level dirty bitmap (sync_satisfaction_changed during
-        // next tick's power phase) — see step 3 of the cleanup plan.
+        // next tick's power phase).
     }
 }
 
-/// Phase 2D — drain universe-tier mutations scheduled to apply at the
+/// Drain universe-tier mutations scheduled to apply at the
 /// next tick boundary. Sibling to [`apply_scheduled_mutations_impl`]
 /// and [`apply_scheduled_power_topology_impl`] for the universe wire
 /// family.
@@ -362,7 +362,7 @@ pub(crate) fn apply_scheduled_power_topology_impl(
 /// — one shared body keeps server-side and client-side applies
 /// bit-identical.
 ///
-/// Phase-3 hardening: when `UniverseOp::RemoveWorld` applies, the
+/// When `UniverseOp::RemoveWorld` applies, the
 /// returned [`UniverseOpOutcome::world_removed`] carries the
 /// [`RemovedWorldCache`] for the dropped world. This caller invokes
 /// `on_world_removed_inner` against `sim_state` / `services` to scrub

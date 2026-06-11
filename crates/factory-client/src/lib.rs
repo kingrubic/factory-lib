@@ -130,7 +130,7 @@ pub use world_mutations::{CancelError, SubmissionAck, WorldMutationError, WorldM
 
 /// Errors produced by [`NetworkedClient::subscribe_world`] /
 /// [`NetworkedClient::unsubscribe_world`] before the wire request is
-/// emitted (Phase 2H). The server-side gate (Phase 2G) covers the
+/// emitted. The server-side gate covers the
 /// bypass path with the same shape; this type is the local-API
 /// surface so the embedder can grey out subscription controls.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -225,7 +225,7 @@ pub enum ClientInput {
     },
     /// Received tick data from server.
     ///
-    /// factory-spatial Step 5a-ii: the per-tick drone outputs moved to
+    /// The per-tick drone outputs ride
     /// the paired [`Self::ReceiveSpatialTick`], which the server emits
     /// **immediately before** this `ReceiveTick` (same `tick`) so the
     /// client ingests them (via `apply_drone_outputs`) before this
@@ -249,14 +249,14 @@ pub enum ClientInput {
         world_checksums: Arc<[(WorldId, u64)]>,
     },
     /// Per-tick spatial (drone) envelope, paired with
-    /// [`Self::ReceiveTick`] (factory-spatial Step 5a-ii). The server
+    /// [`Self::ReceiveTick`]. The server
     /// emits it **immediately before** the paired `ReceiveTick` for the
     /// same `tick`; the client applies `spatial.drone_outputs` (enqueue
     /// flight events / queue demand-expired applies) on receipt, before
-    /// the paired `ReceiveTick` advances the sim — preserving the
-    /// pre-5a-ii "drone outputs applied before `core.run()`" ordering.
+    /// the paired `ReceiveTick` advances the sim — the
+    /// "drone outputs applied before `core.run()`" ordering.
     /// Replay rejection runs at the bundle level via `SpatialTick::tick`
-    /// (the same single cursor `ReceiveTick.tick` carried pre-split).
+    /// (a single cursor; `ReceiveTick.tick` is not consulted).
     ReceiveSpatialTick { spatial: SpatialTick },
     /// Received a mutation scheduled broadcast from server.
     ReceiveSegmentMutationScheduled(SegmentMutationScheduled),
@@ -266,7 +266,7 @@ pub enum ClientInput {
     ReceiveWorldMutationScheduled(WorldMutationScheduled),
     /// Received a power-topology rejection from server (for our request).
     ReceiveWorldMutationRejected(WorldMutationRejected),
-    /// Phase 7e-followup (#115): received a spatial-segment mutation
+    /// Received a spatial-segment mutation
     /// scheduled broadcast from server. Parallel to
     /// [`Self::ReceiveSegmentMutationScheduled`] for the spatial wire
     /// family. Client queues the entry into `scheduled_spatial` keyed
@@ -276,7 +276,7 @@ pub enum ClientInput {
     ReceiveSpatialSegmentMutationScheduled(
         factory_spatial::mutation::SpatialSegmentMutationScheduled,
     ),
-    /// Phase 7e-followup (#115): received a spatial-segment mutation
+    /// Received a spatial-segment mutation
     /// rejection from server (for our request). Parallel to
     /// [`Self::ReceiveSegmentMutationRejected`] for the spatial wire
     /// family. Carries the schedule-time rejection reason
@@ -284,14 +284,14 @@ pub enum ClientInput {
     /// surface in `SpatialTick.spatial_segment_mutations_applied`
     /// instead.
     ReceiveSpatialMutationRejected(factory_spatial::mutation::SpatialSegmentMutationRejected),
-    /// Phase 2C: server-origin universe-tier mutation scheduled for a
+    /// Server-origin universe-tier mutation scheduled for a
     /// future tick. Universally broadcast — every connected client
     /// queues the entry by its `apply_at_tick` and applies
     /// deterministically when the local sim reaches that tick. No
     /// originator field is carried on the wire; universe ops are
     /// server-origin only.
     ReceiveUniverseMutationScheduled(factory_protocol::mutation::UniverseMutationScheduled),
-    /// Phase 2C: server-applied universe-tier mutation at the named
+    /// Server-applied universe-tier mutation at the named
     /// tick. Carries id mappings the local apply path uses to mirror
     /// the server's mintings (today empty — neither `SetResearchCap`
     /// nor `UpdateResearchBlocked` mints IDs).
@@ -302,25 +302,25 @@ pub enum ClientInput {
     /// request map. Surfaces to the game layer as
     /// [`ClientOutput::Cancelled`] for animation teardown.
     ReceiveCancelled(Cancelled),
-    /// Universe-tier boot/replace payload (Phase 2B). Arrives once
-    /// immediately after [`Self::ReceiveWelcome`] and (Phase 2J on)
+    /// Universe-tier boot/replace payload. Arrives once
+    /// immediately after [`Self::ReceiveWelcome`] and
     /// at the start of every full-resync stream. Applied via
     /// [`Universe::apply_universe_context`] (REPLACE semantics) so the
     /// client universe-tier state lockstep with the server in one shot.
     ReceiveUniverseContext { context: Box<UniverseContext> },
     /// Universe-tier drone/spatial boot/replace payload, paired with
-    /// [`Self::ReceiveUniverseContext`] (factory-spatial Step 5a-ii).
+    /// [`Self::ReceiveUniverseContext`].
     /// The server emits it **immediately before** the paired
     /// `ReceiveUniverseContext` at welcome / full-resync; applied via
     /// [`SpatialSim::apply_spatial_universe_context`] (the two appliers
     /// touch disjoint state, so order is immaterial). The
     /// client also reads `spatial.assigned_worlds` /
-    /// `spatial.last_drone_apply_tick` off this half (the codex-C9
+    /// `spatial.last_drone_apply_tick` off this half (the
     /// authoritative subscription stamp).
     ReceiveSpatialUniverseContext {
         spatial: Box<SpatialUniverseContext>,
     },
-    /// Phase 2J — per-world snapshot bundle. Arrives one per
+    /// Per-world snapshot bundle. Arrives one per
     /// subscribed world during a resync stream (after
     /// `SendUniverseContext` on full resync, by itself on
     /// subscribe-driven resync). Applied via
@@ -333,7 +333,7 @@ pub enum ClientInput {
         bundle: Box<factory_protocol::WorldSnapshotBundle>,
     },
     /// Per-world drone/spatial resync payload, paired with
-    /// [`Self::ReceiveWorldSnapshot`] (factory-spatial Step 5a-ii). The
+    /// [`Self::ReceiveWorldSnapshot`]. The
     /// server emits it **immediately before** the paired
     /// `ReceiveWorldSnapshot` for the same world; the client stashes it
     /// (keyed by `world_id`) and the paired `ReceiveWorldSnapshot`
@@ -342,7 +342,7 @@ pub enum ClientInput {
     /// the `existing_segments` the core `apply_world_snapshot`
     /// returns).
     ReceiveSpatialWorldSnapshot { spatial: Box<SpatialWorldBundle> },
-    /// Phase 2J — resync stream terminator. Drains the buffered-inputs
+    /// Resync stream terminator. Drains the buffered-inputs
     /// queue (catch-up), resets `sim_state.assigned_worlds` from the
     /// bundled authoritative subscription set, and clears
     /// `awaiting_resync`. `kind` branches the drain filter (full vs
@@ -416,19 +416,19 @@ pub enum ClientOutput {
     },
     /// A power-topology request was applied at this tick (includes id mappings).
     WorldMutationApplied(Box<AppliedWorldMutation>),
-    /// Phase 7e-followup (#115): send a spatial-segment mutation
+    /// Send a spatial-segment mutation
     /// request to the server. Mirrors
     /// [`Self::SendSegmentMutationRequest`] for the spatial wire
     /// family.
     SendSpatialSegmentMutationRequest(factory_spatial::mutation::SpatialSegmentMutationRequest),
-    /// Phase 7e-followup (#115): a spatial-segment mutation we
+    /// A spatial-segment mutation we
     /// requested was accepted and scheduled by the server. Mirrors
     /// [`Self::SegmentMutationAccepted`].
     SpatialMutationAccepted {
         request_id: u64,
         apply_at_tick: Ticks,
     },
-    /// Phase 7e-followup (#115): a spatial-segment mutation we
+    /// A spatial-segment mutation we
     /// requested was rejected by the server (schedule-time only —
     /// per-op apply-time failures surface on
     /// `SpatialTick.spatial_segment_mutations_applied`).
@@ -436,7 +436,7 @@ pub enum ClientOutput {
         request_id: u64,
         error: factory_spatial::mutation::SpatialMutationRejectionReason,
     },
-    /// Phase 7e-followup (#115): a spatial-segment mutation was
+    /// A spatial-segment mutation was
     /// applied at this tick. Carries the per-op failures (which may
     /// be empty if all ops applied cleanly).
     SpatialMutationApplied(Box<factory_spatial::mutation::AppliedSpatialSegmentMutation>),
@@ -462,7 +462,7 @@ pub enum ClientOutput {
     /// further `RequestResync` outputs fire until the snapshot arrives
     /// and clears the in-flight flag.
     ///
-    /// **Phase 2J: `world_subset`** discriminates the resync flavor.
+    /// **`world_subset`** discriminates the resync flavor.
     /// `None` requests a full resync (server emits SendUniverseContext +
     /// per-world bundles); `Some(ws)` is subscribe-driven (server emits
     /// per-world bundles for `ws` only, no SendUniverseContext).
@@ -581,7 +581,7 @@ pub struct SimState {
     /// sequences would only catch object-reuse server bugs that are
     /// obvious in review. See `docs/claude/drone-subsystem.md` §6.
     pub(crate) last_drone_apply_tick: Ticks,
-    /// Phase 2F — cancellations queued by their `cancel_at_tick`.
+    /// Cancellations queued by their `cancel_at_tick`.
     /// Receipt of [`Cancelled`] queues an entry here; the per-tick
     /// drain (mutation pump) removes the matching handle from the
     /// scheduled queues at the queued tick. Synchronizes cancellation
@@ -589,7 +589,7 @@ pub struct SimState {
     /// drops the entry at the same simulation tick.
     pub(crate) pending_cancellations:
         std::collections::BTreeMap<Ticks, Vec<(ScheduledMutationHandle, CancellationReason)>>,
-    /// Phase 2F — transient handoff slot between the sim phase
+    /// Transient handoff slot between the sim phase
     /// ([`tick_sim_inner`]) and the post-sync phase
     /// ([`handle_tick_post_sync_phase_inner`]). The sim phase drains
     /// the queue and accumulates drained `(handle, reason)` pairs
@@ -597,7 +597,7 @@ pub struct SimState {
     /// teardown and emits one [`ClientOutput::Cancelled`] per entry,
     /// then clears the slot. Always empty between ticks.
     pub(crate) drained_cancellations_this_tick: Vec<(ScheduledMutationHandle, CancellationReason)>,
-    /// Phase 7f / #109 — SF1 transient handoff slot for the per-world
+    /// Transient handoff slot for the per-world
     /// SPATIAL checksums received on `SpatialTick.spatial_world_checksums`
     /// (the spatial sibling of `ServerTick.world_checksums`). The paired
     /// `ReceiveSpatialTick` handler ([`NetworkedClient::handle_spatial_tick`]
@@ -611,7 +611,7 @@ pub struct SimState {
     /// SpatialTick→ReceiveTick window (which is always within a single
     /// process step since the server emits the pair back-to-back).
     pub(crate) pending_spatial_world_checksums: Arc<[(WorldId, u64)]>,
-    /// Phase 2J — wire-input buffer for state-mutating ClientInputs
+    /// Wire-input buffer for state-mutating ClientInputs
     /// arriving while `awaiting_resync == true`. Resync-bundle inputs
     /// (`ReceiveUniverseContext`, `ReceiveWorldSnapshot`,
     /// `ReceiveResyncComplete`) and pure-rejection inputs apply
@@ -619,7 +619,7 @@ pub struct SimState {
     /// `ReceiveResyncComplete` in FIFO order. Pre-snapshot ServerTicks
     /// (`tick <= T_snap`) are discarded during drain.
     pub(crate) buffered_inputs: std::collections::VecDeque<ClientInput>,
-    /// Phase 2O — bundles whose `at_tick` is ahead of
+    /// Bundles whose `at_tick` is ahead of
     /// `universe.current_tick()` at receive time. Applied when the
     /// universe cursor reaches the named tick (in
     /// [`NetworkedClient::handle_tick`] after the sim phase
@@ -629,7 +629,7 @@ pub struct SimState {
     /// `apply_universe_context` advanced the cursor to the bundle's
     /// `at_tick` first.
     ///
-    /// factory-spatial Step 5a-ii: each entry is now the
+    /// Each entry is the
     /// `(WorldSnapshotBundle, SpatialWorldBundle)` **pair** — the two
     /// halves defer and apply together (core then spatial, since
     /// `apply_spatial_world_bundle` consumes the `existing_segments`
@@ -641,7 +641,7 @@ pub struct SimState {
             factory_spatial_protocol::SpatialWorldBundle,
         )>,
     >,
-    /// factory-spatial Step 5a-ii: the per-world `SpatialWorldBundle`
+    /// The per-world `SpatialWorldBundle`
     /// half, stashed on `ReceiveSpatialWorldSnapshot` (which the
     /// server emits **immediately before** the paired
     /// `ReceiveWorldSnapshot`) and popped by the paired
@@ -653,26 +653,27 @@ pub struct SimState {
     /// resync streams.
     pub(crate) pending_spatial_world_bundles:
         std::collections::BTreeMap<WorldId, factory_spatial_protocol::SpatialWorldBundle>,
-    /// #122 (C1) — deferred drone/spatial ingest stash. The paired
+    /// Deferred drone/spatial ingest stash. The paired
     /// `ReceiveSpatialTick` handler ([`apply_drone_outputs`]) performs
     /// the bundle-level replay guard + cursor advance and, on pass,
     /// stashes the validated `(server_tick, DroneSegmentOutputs)` here
     /// instead of ingesting immediately. [`tick_sim_inner`] consumes it
     /// (`take`) **after** the four mutation-apply families and before
-    /// `spatial.tick`, so the flight-commit energy reservation + #119
+    /// `spatial.tick`, so the flight-commit energy reservation + the
+    /// station-generation
     /// ABA stamps read **post-mutation** universe state — symmetric with
     /// the server's `enqueue_outputs` (which runs after
-    /// `execute_tick_impl`'s mutation apply). Pre-C1 the client ingested
-    /// **pre-mutation**, so a same-tick `[remove X, add@slotX]` slot
-    /// reuse + a same-tick flight with `src.local == X` made the client
+    /// `execute_tick_impl`'s mutation apply). An inline pre-mutation
+    /// ingest would let a same-tick `[remove X, add@slotX]` slot
+    /// reuse + a same-tick flight with `src.local == X` make the client
     /// reserve/stamp OLD while the server reserved/stamped NEW →
     /// `reserved_energy` (state-hashed) desync.
     ///
     /// `current_tick` is unchanged between the stash site and the consume
     /// site (no `advance_tick` between), so the past-tick guard, enqueue
-    /// ticks, and same-tick drain semantics are identical to the pre-C1
-    /// inline ingest — only the *state* the ingest reads flips
-    /// pre→post mutation (the fix). Always `None` between the consume and
+    /// ticks, and same-tick drain semantics match an
+    /// inline ingest — only the *state* the ingest reads is
+    /// post-mutation. Always `None` between the consume and
     /// the next `ReceiveSpatialTick`; cleared on full resync /
     /// context-install (the stash references pre-resync state — see
     /// [`handle_universe_context_inner`] /
@@ -700,7 +701,7 @@ pub struct NetworkedClient {
     host: factory_core::SimHost,
     sim_state: SimState,
     services: ClientServices,
-    /// factory-spatial Step 5c-ii: the paired spatial/drone driver.
+    /// The paired spatial/drone driver.
     /// `SimHost{universe}` stays in `factory-core` (the forbidden
     /// core→spatial edge), so the client owns this sibling and threads
     /// it alongside `host`. The mode tracks the paired `Universe`'s
@@ -722,7 +723,7 @@ pub struct NetworkedClient {
 pub struct ClientView<'a> {
     universe: &'a mut Universe,
     services: &'a mut ClientServices,
-    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// The paired spatial driver, threaded
     /// alongside `universe` so [`Self::commit_segment_batch`] routes
     /// through [`SpatialSim::commit_segment_batch_paired`].
     spatial: &'a mut SpatialSim,
@@ -908,7 +909,7 @@ impl NetworkedClient {
     /// Touches [`ClientServices`] only conditionally — when a
     /// `UniverseOp::RemoveWorld` applies, the universe-mutation pump
     /// runs `on_world_removed_inner` to scrub the removed world's
-    /// services entries in lockstep with the apply (Phase-3 hardening).
+    /// services entries in lockstep with the apply.
     /// Render-cache sync still rides on
     /// [`Self::sync_render_caches`] afterwards to push segment-level
     /// dirty bitmap state into the render caches — the universe-op
@@ -1075,16 +1076,14 @@ impl NetworkedClient {
         self.host.universe()
     }
 
-    /// Returns a reference to the paired spatial/drone driver
-    /// (factory-spatial Step 5c-ii). Parallel to [`Self::universe`];
-    /// byte-neutral field accessor. Combined determinism hash is
+    /// Returns a reference to the paired spatial/drone driver.
+    /// Parallel to [`Self::universe`]. Combined determinism hash is
     /// `self.spatial().state_hash(self.universe())`.
     pub fn spatial(&self) -> &SpatialSim {
         &self.spatial
     }
 
-    /// Mutable view of the paired spatial/drone driver. Byte-neutral
-    /// field accessor (5c-ii).
+    /// Mutable view of the paired spatial/drone driver.
     pub fn spatial_mut(&mut self) -> &mut SpatialSim {
         &mut self.spatial
     }
@@ -1093,12 +1092,12 @@ impl NetworkedClient {
     /// needing both at once (e.g.
     /// [`SpatialSim::apply_spatial_world_bundle`]). `host` and
     /// `spatial` are distinct fields ⇒ borrow-safe (the standard
-    /// disjoint-field-borrow accessor). Byte-neutral.
+    /// disjoint-field-borrow accessor).
     pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut SpatialSim) {
         (self.host.universe(), &mut self.spatial)
     }
 
-    /// Phase 7e-followup (#115) test-only accessor: returns the
+    /// Test-only accessor: returns the
     /// per-subsystem request bookkeeping (pending requests, scheduled
     /// queues for every wire family, request_to_handle map). Exposed
     /// for integration tests that need to inspect post-apply state
@@ -1220,7 +1219,7 @@ impl NetworkedClient {
 
     /// Processes an input event and returns output events.
     pub fn process(&mut self, input: ClientInput) -> Vec<ClientOutput> {
-        // Phase 2J: while AwaitingResync, state-mutating ClientInputs
+        // While AwaitingResync, state-mutating ClientInputs
         // are buffered for FIFO drain on `ReceiveResyncComplete`.
         // Resync-bundle inputs and pure-rejection inputs bypass and
         // apply immediately. See `is_bufferable_during_resync`.
@@ -1288,7 +1287,7 @@ impl NetworkedClient {
                 ack,
             ),
             ClientInput::ReceiveSpatialWorldSnapshot { spatial } => {
-                // factory-spatial Step 5a-ii: stash the spatial half;
+                // Stash the spatial half;
                 // the paired `ReceiveWorldSnapshot` (the very next
                 // world bundle, server emits spatial-then-core) pops
                 // it and runs the defer-or-apply decision on the pair.
@@ -1329,7 +1328,7 @@ impl NetworkedClient {
         assigned_worlds: Vec<WorldId>,
         kind: factory_protocol::ResyncKind,
     ) -> Vec<ClientOutput> {
-        // Phase 2J + 2O — drain the buffered inputs in receipt order.
+        // Drain the buffered inputs in receipt order.
         // The resync stream ahead of this terminator has already
         // applied universe-tier state (full only) and per-world
         // state (full: applied immediately; subscribe-driven:
@@ -1356,7 +1355,7 @@ impl NetworkedClient {
         //
         // Bookkeeping common to both flavors: reset
         // `last_drone_apply_tick`, snap `assigned_worlds` to the
-        // wire value (codex C9), clear `awaiting_resync` so recursive
+        // wire value, clear `awaiting_resync` so recursive
         // `process()` calls don't re-buffer.
         match kind {
             factory_protocol::ResyncKind::Full => {
@@ -1368,7 +1367,7 @@ impl NetworkedClient {
                 // server-side snapshot pass).
                 self.host.universe_mut().set_current_tick(at_tick);
                 self.sim_state.last_drone_apply_tick = at_tick;
-                // #122 (C1) MF3: drop any stashed drone bundle — it
+                // Drop any stashed drone bundle — it
                 // references pre-resync segment state and the cursor
                 // reseed above doesn't clear it. A post-resync
                 // `ReceiveTick` would otherwise ingest a pre-resync
@@ -1588,10 +1587,10 @@ impl NetworkedClient {
         )
     }
 
-    /// factory-spatial Step 5a-ii — applies the drone/spatial
+    /// Applies the drone/spatial
     /// universe-tier sibling and mirrors the two client-only fields
-    /// (`assigned_worlds`, `last_drone_apply_tick`) that moved off
-    /// `UniverseContext` onto `SpatialUniverseContext`.
+    /// (`assigned_worlds`, `last_drone_apply_tick`) that live on
+    /// `SpatialUniverseContext`.
     fn handle_spatial_universe_context(
         &mut self,
         spatial: SpatialUniverseContext,
@@ -1604,17 +1603,17 @@ impl NetworkedClient {
         )
     }
 
-    /// factory-spatial Step 5a-ii — receives the per-tick drone/spatial
+    /// Receives the per-tick drone/spatial
     /// sibling. The server emits `ReceiveSpatialTick` **immediately
     /// before** the paired `ReceiveTick` (same `tick`).
     ///
-    /// #122 (C1): this performs only the bundle-level replay guard +
+    /// This performs only the bundle-level replay guard +
     /// cursor advance and **stashes** the validated bundle on
     /// `sim_state.pending_drone_ingest`; the actual ingest (enqueue
     /// flight events / queue cancellations) is deferred to the paired
     /// `ReceiveTick`'s [`tick_sim_inner`], which runs it **after** the
     /// tick's mutation-apply families so the flight-commit energy
-    /// reservation + #119 ABA stamps read post-mutation state —
+    /// reservation + the station-generation ABA stamps read post-mutation state —
     /// symmetric with the server's `enqueue_outputs`. Mirrors
     /// `handle_tick`'s `ClientState::Running` guard so a bundle is
     /// stashed iff a paired sim tick would run (and therefore consume
@@ -1623,17 +1622,17 @@ impl NetworkedClient {
         if !matches!(self.sim_state.state, ClientState::Running) {
             return vec![];
         }
-        // #122 (C1): guard + cursor + stash only. The ingest is deferred
+        // Guard + cursor + stash only. The ingest is deferred
         // to the paired `ReceiveTick`'s `tick_sim_inner` (post-mutation).
         apply_drone_outputs(&mut self.sim_state, spatial.tick, spatial.drone_outputs);
-        // Phase 7f / #109 — SF1: stash the per-world SPATIAL checksums
+        // Stash the per-world SPATIAL checksums
         // for the post-sync desync-detection loop to fold in alongside
         // the core `world_checksums` plumbed through `handle_tick` from
         // `ReceiveTick`. Always-stash (even empty Arc on off-cadence
         // ticks) so a previous tick's value doesn't leak forward.
         self.sim_state.pending_spatial_world_checksums =
             Arc::clone(&spatial.spatial_world_checksums);
-        // Phase 7e-followup (#115): surface the server's authoritative
+        // Surface the server's authoritative
         // spatial-segment apply results. The client's local
         // `apply_scheduled_spatial_mutations_impl` (in `tick_sim`)
         // already applied the same operations to the same state via
@@ -1662,9 +1661,9 @@ impl NetworkedClient {
     /// [`ClientInput::ReceiveWorldSubscribed`] /
     /// [`ClientInput::ReceiveSubscribeRejected`].
     ///
-    /// Phase 2H — returns [`SubscribeError::AwaitingResync`] if the
+    /// Returns [`SubscribeError::AwaitingResync`] if the
     /// client is currently in `AwaitingResync`. The server-side gate
-    /// (Phase 2G) covers the bypass path with the same rejection.
+    /// covers the bypass path with the same rejection.
     pub fn subscribe_world(
         &mut self,
         world_id: WorldId,
@@ -1684,7 +1683,7 @@ impl NetworkedClient {
     /// the [`ClientRequestId`] for correlation with the eventual
     /// [`ClientInput::ReceiveWorldUnsubscribed`].
     ///
-    /// Phase 2H — returns [`SubscribeError::AwaitingResync`] while the
+    /// Returns [`SubscribeError::AwaitingResync`] while the
     /// client is in AwaitingResync; the resync bundle reconciles
     /// `assigned_worlds` authoritatively so submitting mid-resync
     /// would race the install.
@@ -1716,12 +1715,12 @@ impl NetworkedClient {
             return vec![];
         }
 
-        // factory-spatial Step 5a-ii: the drone outputs for this tick
+        // The drone outputs for this tick
         // were already ingested by the paired `ReceiveSpatialTick`
         // (emitted immediately before this `ReceiveTick`); the sim
         // phase just advances the universe over the already-queued
-        // events. `ReceiveTick.tick` is no longer read by the client —
-        // the replay-rejection cursor moved to `SpatialTick.tick`
+        // events. `ReceiveTick.tick` is not read by the client —
+        // the replay-rejection cursor is `SpatialTick.tick`
         // (same value), consumed by `apply_drone_outputs`.
         let mut outputs = handle_tick_sim_phase_inner(
             &mut self.host,
@@ -1729,7 +1728,7 @@ impl NetworkedClient {
             &mut self.services,
             &mut self.spatial,
         );
-        // Phase 2O: subscribe-driven resync defers a bundle until its
+        // Subscribe-driven resync defers a bundle until its
         // `at_tick` matches the universe cursor. Drain after every
         // sim-phase advance so deferred bundles install on the same
         // tick they would have on the server.
@@ -1844,7 +1843,7 @@ pub fn tick_sim_inner(
         return vec![];
     }
 
-    // Phase 2F — drain cancellations whose `cancel_at_tick` matches
+    // Drain cancellations whose `cancel_at_tick` matches
     // the upcoming apply tick. Removes the matching handle from
     // every scheduled queue *before* the mutation drains run so
     // cancelled entries never apply. The drained (handle, reason)
@@ -1854,10 +1853,10 @@ pub fn tick_sim_inner(
     sim_state.drained_cancellations_this_tick =
         drain_pending_cancellations_sim_inner(sim_state, apply_tick);
 
-    // Phase 2D — universe-tier ops apply first so segment / world
+    // Universe-tier ops apply first so segment / world
     // apply and `Universe::run` observe the post-universe state.
     // Mirrors the server's ordering in `execute_tick_impl`.
-    // Phase 3 hardening: services threaded through so a
+    // Services are threaded through so a
     // `UniverseOp::RemoveWorld` apply can scrub its own client-side
     // bookkeeping in the same call (overlay / pending constructions /
     // per-segment caches).
@@ -1875,7 +1874,7 @@ pub fn tick_sim_inner(
         &mut sim_state.requests.handle_mapping_apply_ticks,
         &mut sim_state.requests.request_to_handle,
     );
-    // Phase 7e-followup (#115): spatial-segment ops apply in the same
+    // Spatial-segment ops apply in the same
     // pre-tick slot. Order mirrors the server's `execute_tick_impl`
     // exactly: Universe → Segment → SpatialSegment → PowerTopology
     // (load-bearing for lockstep determinism — both sides must drain
@@ -1896,17 +1895,17 @@ pub fn tick_sim_inner(
         &mut sim_state.requests.request_to_handle,
     );
 
-    // #122 (C1): ingest the stashed drone/spatial bundle NOW — after the
+    // Ingest the stashed drone/spatial bundle NOW — after the
     // four mutation-apply families above and before `spatial.tick`. This
-    // is the keystone reorder: the flight-commit energy reservation +
-    // #119 station-generation ABA stamps inside `enqueue_flight_events`
+    // ordering is the keystone: the flight-commit energy reservation +
+    // station-generation ABA stamps inside `enqueue_flight_events`
     // read post-mutation universe state, symmetric with the server's
     // `enqueue_outputs` (which runs after `execute_tick_impl`'s mutation
     // apply). `current_tick` is unchanged from the `ReceiveSpatialTick`
     // stash site (no `advance_tick` runs between), so the past-tick
-    // guard / enqueue ticks / same-tick drain semantics are identical to
-    // the pre-C1 inline ingest — only the *state* the ingest reads flips
-    // pre→post mutation (the fix). Always `None` for server-mode
+    // guard / enqueue ticks / same-tick drain semantics match an
+    // inline ingest — only the *state* the ingest reads is
+    // post-mutation. Always `None` for server-mode
     // (listen-host) sims, which never stash — `drone_outputs` are not
     // re-ingested there (single authoritative `SpatialSim`).
     if let Some((server_tick, outputs)) = sim_state.pending_drone_ingest.take() {
@@ -1928,15 +1927,12 @@ pub fn tick_sim_inner(
 /// phase's borrows so the concurrent wrapper can hold the sim mutex
 /// here and re-borrow for the post-sync phase without contention.
 ///
-/// factory-spatial Step 5a-ii: the per-tick drone outputs were
+/// The per-tick drone outputs were
 /// ingested by the paired `ReceiveSpatialTick` (emitted by the server
 /// **immediately before** the paired `ReceiveTick`) via
 /// [`apply_drone_outputs`] — universe-queue ingest only, no sim
 /// advance. This phase just advances the universe over the
-/// already-queued events. Splitting the ingest off `ReceiveTick` into
-/// the prior `ReceiveSpatialTick` is byte-identical: the universe
-/// state when `tick_sim_inner` runs is the same as when
-/// `apply_drone_outputs`-then-`tick_sim_inner` ran inline pre-5a-ii.
+/// already-queued events.
 #[doc(hidden)]
 pub fn handle_tick_sim_phase_inner(
     host: &mut factory_core::SimHost,
@@ -1949,7 +1945,7 @@ pub fn handle_tick_sim_phase_inner(
 
 /// Bundle-level replay-rejection + cursor advance for a paired
 /// `ReceiveSpatialTick`, **stashing** the validated bundle for a
-/// post-mutation ingest rather than ingesting it inline (#122, C1).
+/// post-mutation ingest rather than ingesting it inline.
 ///
 /// Drops the entire `outputs` bundle if `server_tick <=
 /// sim_state.last_drone_apply_tick` (the bundle has already been
@@ -1960,10 +1956,10 @@ pub fn handle_tick_sim_phase_inner(
 /// runs in [`ingest_drone_outputs`], invoked from [`tick_sim_inner`]
 /// **after** the tick's four mutation-apply families.
 ///
-/// #122 (C1) — the guard + cursor are the byte-identical replay
-/// semantics that **stay** on `ReceiveSpatialTick`; only the *ingest*
-/// defers. Pre-C1 this function ingested inline (pre-mutation), which
-/// desynced the flight-commit energy reservation / #119 station-slot
+/// The guard + cursor replay
+/// semantics **stay** on `ReceiveSpatialTick`; only the *ingest*
+/// defers. An inline (pre-mutation) ingest would
+/// desync the flight-commit energy reservation / station-slot
 /// ABA stamps against the server's post-mutation `enqueue_outputs`.
 /// See [`SimState::pending_drone_ingest`] for the full rationale.
 fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: DroneSegmentOutputs) {
@@ -1975,7 +1971,7 @@ fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: Dr
         return;
     }
     sim_state.last_drone_apply_tick = server_tick;
-    // #122 (C1): stash for post-mutation ingest in `tick_sim_inner`. In
+    // Stash for post-mutation ingest in `tick_sim_inner`. In
     // the paired protocol the server emits `SendSpatialTick` immediately
     // before `SendTick`, so a non-empty stash is always consumed by the
     // very next `ReceiveTick`; a second `ReceiveSpatialTick` arriving
@@ -1996,25 +1992,25 @@ fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: Dr
 
 /// Routes a stashed drone/spatial bundle into the per-segment apply
 /// queues + per-cancellation queue — the deferred half of
-/// [`apply_drone_outputs`] (#122, C1).
+/// [`apply_drone_outputs`].
 ///
 /// Routes each [`FlightInfo`] through [`SpatialSim::enqueue_flight_events`]
 /// and each self-contained `CancelOp` through [`SpatialSim::queue_cancel`]
 /// — the same entry-points the server uses locally, so server and client
-/// apply on the same `dispatch_tick` / `apply_at_tick` (factory-spatial
-/// Step 5b: the op carries its own emission-composed flight ref, so the
-/// client's `SpatialSim::cancel` sweep is byte-identical to the server's
+/// apply on the same `dispatch_tick` / `apply_at_tick` (the op
+/// carries its own emission-composed flight ref, so the
+/// client's `SpatialSim::cancel` sweep matches the server's
 /// at every `drone_apply_delay` — no cross-bundle `active_flights`
 /// compose).
 ///
 /// **Called post-mutation** ([`tick_sim_inner`], after the four
 /// mutation-apply families, before `spatial.tick`) so the flight-commit
-/// energy reservation + #119 station-generation stamps read the same
-/// post-mutation universe state the server's `enqueue_outputs` reads —
-/// the #122 fix. `current_tick` is identical to the pre-C1 inline-ingest
-/// site (no `advance_tick` runs between `ReceiveSpatialTick` and this
+/// energy reservation + station-generation stamps read the same
+/// post-mutation universe state the server's `enqueue_outputs` reads.
+/// `current_tick` is identical to the `ReceiveSpatialTick` stash
+/// site (no `advance_tick` runs between it and this
 /// point), so the past-tick guard, enqueue ticks, and same-tick drain
-/// semantics are unchanged.
+/// semantics match an inline ingest.
 ///
 /// `enqueue_flight_events` takes `&Universe` (it mutates touched segments
 /// through their interior `Arc<Mutex<Segment>>`, not the `Universe`
@@ -2037,9 +2033,8 @@ fn ingest_drone_outputs(
     }
 
     // Route self-contained `CancelOp`s through the universe-level apply
-    // queue the server uses, matched on `cancel.apply_at_tick`
-    // (factory-spatial Step 5b — was `DemandExpired` /
-    // `queue_demand_expired_apply`). Both sides apply on the same tick
+    // queue the server uses, matched on `cancel.apply_at_tick`.
+    // Both sides apply on the same tick
     // from the same self-contained op — lockstep determinism for
     // cancellations at every `drone_apply_delay`.
     for cancel in outputs.demand_expirations {
@@ -2057,12 +2052,11 @@ fn ingest_drone_outputs(
 /// The borrow shape is intentional: a future reordering can't introduce
 /// universe writes here without changing the signature.
 #[doc(hidden)]
-// factory-spatial Step 5c-ii: 7→8 args — the paired `spatial:
+// 8 args — the paired `spatial:
 // &SpatialSim` is threaded alongside `host`/`sim_state` per the
-// core ⊕ SpatialSim embedder composition (the design-mandated split;
-// `SimHost` cannot hold `SpatialSim` — the forbidden core→spatial
-// edge). Bundling into a params struct would be a non-mechanical
-// refactor outside 5c-ii's byte-identical scope; the arg-count lint is
+// core ⊕ SpatialSim embedder composition
+// (`SimHost` cannot hold `SpatialSim` — the forbidden core→spatial
+// edge). The arg-count lint is
 // a style heuristic, not correctness.
 #[allow(clippy::too_many_arguments)]
 pub fn handle_tick_post_sync_phase_inner(
@@ -2073,14 +2067,14 @@ pub fn handle_tick_post_sync_phase_inner(
     segment_mutations_applied: Arc<[AppliedSegmentMutation]>,
     world_mutations_applied: Arc<[AppliedWorldMutation]>,
     world_checksums: Arc<[(WorldId, u64)]>,
-    // factory-spatial Step 5c-ii: the combined `state_hash` moved to
+    // The combined `state_hash` lives on
     // `SpatialSim` (`SaveBlob{ universe, spatial }`). Shared `&` —
     // this phase only reads, matching the `host: &SimHost` borrow.
     spatial: &SpatialSim,
 ) -> Vec<ClientOutput> {
     let mut outputs: Vec<ClientOutput> = Vec::new();
 
-    // Phase 2F — emit cancellations the sim phase drained from the
+    // Emit cancellations the sim phase drained from the
     // pending_cancellations queue. Overlay / pending-construction
     // teardown runs here (under services-write); one
     // `ClientOutput::Cancelled` event fires per drained handle.
@@ -2134,7 +2128,7 @@ pub fn handle_tick_post_sync_phase_inner(
         let at_tick = host.universe().current_tick();
         let local_checksum = Some(spatial.state_hash(host.universe()));
         sim_state.awaiting_resync = true;
-        // Phase 2J: id-mapping drift is a full-resync signal — the
+        // Id-mapping drift is a full-resync signal — the
         // mismatch could span any subscribed world.
         outputs.push(ClientOutput::RequestResync {
             at_tick,
@@ -2202,15 +2196,15 @@ pub fn handle_tick_post_sync_phase_inner(
     // arrives and clears the flag, so a persistent mismatch can't spam
     // the server.
     //
-    // Phase 7f / #109 — SF1: also fold in the per-world SPATIAL
+    // Also fold in the per-world SPATIAL
     // checksums stashed by the paired `ReceiveSpatialTick` handler
     // (always-`take` to clear the stash even when empty so a previous
     // tick's value doesn't leak forward). Mismatch on either core or
     // spatial half triggers the same single-`RequestResync` flow.
-    // Spatial mismatch is the load-bearing addition: pre-SF1, the
-    // closed-core boundary's `World::state_hash` was core-only, so
+    // The spatial half is load-bearing:
+    // `World::state_hash` is core-only, so
     // drone-count divergence on the spatial side would silently
-    // escape the checksum loop.
+    // escape a core-only checksum loop.
     let spatial_checksums = std::mem::replace(
         &mut sim_state.pending_spatial_world_checksums,
         Arc::from(Vec::new()),
@@ -2221,12 +2215,12 @@ pub fn handle_tick_post_sync_phase_inner(
         for &(world_id, server_core_hash) in world_checksums.iter() {
             let local_core_hash = host.universe().world_state_hash(world_id);
             let core_mismatch = local_core_hash != Some(server_core_hash);
-            // Phase 7f / #109 — SF1: spatial half of the per-world
+            // Spatial half of the per-world
             // checksum. The server's `spatial_world_hashes` keys ==
-            // `world_hashes` keys (factory-server::lib.rs SF1 emit),
+            // `world_hashes` keys (see the factory-server emit),
             // so every server-checksummed world should have a paired
-            // spatial entry on cadenced ticks. If absent (e.g., a
-            // pre-SF1 server sending only the core half), treat as a
+            // spatial entry on cadenced ticks. If absent (a
+            // server sending only the core half), treat as a
             // server-side omission rather than a mismatch — the core
             // comparison still catches structural divergence.
             let spatial_mismatch = match spatial_checksum_map.get(&world_id).copied() {
@@ -2262,7 +2256,7 @@ pub fn handle_tick_post_sync_phase_inner(
                     );
                 }
                 sim_state.awaiting_resync = true;
-                // Phase 2J: checksum mismatch is a full-resync signal.
+                // Checksum mismatch is a full-resync signal.
                 // `local_checksum` reports the core-side local hash
                 // (the existing wire contract); the spatial half is
                 // included in the warn log above.
@@ -2528,11 +2522,11 @@ pub fn handle_welcome_inner(
     }
     sim_state.assigned_worlds = assigned_worlds;
     sim_state.state = ClientState::Running;
-    // #122 (C1) MF3 (defensive): a fresh session must not consume a drone
+    // Defensive: a fresh session must not consume a drone
     // bundle stashed under a prior one. `handle_disconnected_inner`
     // already clears it on teardown; this covers any path that reaches
-    // `Running` with a stale stash. (Codex DIFF-GO must-fix — session
-    // boundary, complements the resync clears.)
+    // `Running` with a stale stash (session
+    // boundary — complements the resync clears).
     sim_state.pending_drone_ingest = None;
 
     info!(
@@ -2543,28 +2537,27 @@ pub fn handle_welcome_inner(
     vec![ClientOutput::Ready]
 }
 
-/// Free-fn body for [`ClientInput::ReceiveUniverseContext`] (Phase 2B).
+/// Free-fn body for [`ClientInput::ReceiveUniverseContext`].
 ///
 /// Applies the universe-tier payload via REPLACE semantics on the local
 /// universe, then mirrors the two client-side fields the type carries
 /// but doesn't apply itself:
 ///
 /// - `sim_state.assigned_worlds` is overwritten with
-///   `context.assigned_worlds` (codex C9). This is the sole subscription
-///   delivery channel post-Phase-1.55 — `ServerWelcome.assigned_worlds`
+///   `context.assigned_worlds`. This is the sole subscription
+///   delivery channel — `ServerWelcome.assigned_worlds`
 ///   stays empty in perpetuity (see the server-side comment in
 ///   `handle_client_connected_impl` for the rationale).
 /// - `sim_state.last_drone_apply_tick` is set to
 ///   `context.last_drone_apply_tick` so any subsequent buffered
 ///   `ServerTick` whose `tick <= last_drone_apply_tick` is dropped as a
-///   replay (mirrors the cursor advance that `ReceiveUniverseSnapshot`
-///   does today at `lib.rs:2217`).
+///   replay.
 ///
 /// Does *not* flip `awaiting_resync`. At welcome time the flag is
-/// already `false`; Phase 2J wires the resync-driven version of this
-/// pathway separately.
+/// already `false`; the resync-driven version of this
+/// pathway is wired separately.
 #[doc(hidden)]
-/// Phase 2J classifier: returns `true` for state-mutating
+/// Classifier: returns `true` for state-mutating
 /// [`ClientInput`] variants that must be buffered while
 /// `awaiting_resync` is set. Resync-bundle inputs
 /// ([`ClientInput::ReceiveUniverseContext`], `ReceiveWorldSnapshot`,
@@ -2598,7 +2591,7 @@ pub(crate) fn is_stale_buffered_input(
     match kind {
         factory_protocol::ResyncKind::Full => match input {
             ClientInput::ReceiveTick { tick, .. } => *tick <= at_tick,
-            // factory-spatial Step 5a-ii: paired with `ReceiveTick`
+            // Paired with `ReceiveTick`
             // (same `tick`) — drop the spatial half on the same
             // staleness predicate so a dropped core tick's drone
             // ingest is dropped too (also covered defensively by
@@ -2626,7 +2619,7 @@ pub(crate) fn is_stale_buffered_input(
 pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
     match input {
         // Apply immediately — resync-bundle stream. The spatial
-        // siblings (factory-spatial Step 5a-ii) ride the same stream:
+        // siblings ride the same stream:
         // `ReceiveSpatialUniverseContext` applies immediately like its
         // core pair; `ReceiveSpatialWorldSnapshot` applies immediately
         // too (it only stashes the spatial half for the paired core
@@ -2651,8 +2644,8 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
 
         // Buffer everything else — these mutate state that the
         // resync stream is rewriting. `ReceiveSpatialTick` buffers
-        // alongside its paired `ReceiveTick` (factory-spatial Step
-        // 5a-ii) so the spatial-then-core arrival order is preserved
+        // alongside its paired `ReceiveTick`
+        // so the spatial-then-core arrival order is preserved
         // through the FIFO drain.
         ClientInput::ReceiveTick { .. }
         | ClientInput::ReceiveSpatialTick { .. }
@@ -2667,7 +2660,7 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
     }
 }
 
-/// Phase 2J — applies a per-world bundle to the universe AND to the
+/// Applies a per-world bundle to the universe AND to the
 /// client SimState. Universe-side: [`Universe::apply_world_snapshot`]
 /// REPLACE-installs the world's per-world state. SimState-side:
 /// rehydrates pending scheduled mutations (segment + world) and
@@ -2679,7 +2672,7 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
 /// state — without this the renderer reads stale entries for
 /// SegmentIds reused by the new segments.
 ///
-/// **Deferred apply (Phase 2O)**: if `bundle.at_tick >
+/// **Deferred apply**: if `bundle.at_tick >
 /// universe.current_tick()` (subscribe-driven resync, where the
 /// universe cursor is still behind the snapshot tick because we
 /// didn't `set_current_tick` on the resync stream), the bundle is
@@ -2693,7 +2686,7 @@ pub fn handle_world_snapshot_bundle_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
-    // factory-spatial Step 5c-ii: threaded for the moved
+    // Threaded for the
     // `apply_spatial_world_bundle`/`queue_cancel` reached via
     // `apply_world_snapshot_bundle_immediate_inner`. Named `spatial_sim`
     // (not `spatial`) — the popped `SpatialWorldBundle` local binds
@@ -2701,7 +2694,7 @@ pub fn handle_world_snapshot_bundle_inner(
     spatial_sim: &mut SpatialSim,
     bundle: factory_protocol::WorldSnapshotBundle,
 ) -> Vec<ClientOutput> {
-    // factory-spatial Step 5a-ii: pop the paired `SpatialWorldBundle`
+    // Pop the paired `SpatialWorldBundle`
     // the server emitted immediately before this core bundle (stashed
     // by the `ReceiveSpatialWorldSnapshot` handler). This (core) input
     // is the trigger that runs the defer-or-apply decision on the
@@ -2752,31 +2745,30 @@ pub fn handle_world_snapshot_bundle_inner(
     )
 }
 
-/// Phase 2J — applies a `(WorldSnapshotBundle, SpatialWorldBundle)`
+/// Applies a `(WorldSnapshotBundle, SpatialWorldBundle)`
 /// pair whose `at_tick` matches `universe.current_tick()`. Split out
 /// from [`handle_world_snapshot_bundle_inner`] so the deferred-apply
 /// path in [`apply_deferred_world_bundles_inner`] can reuse the same
 /// body without re-checking the `at_tick > current` branch.
 ///
-/// factory-spatial Step 5a-ii: applies the core half via
-/// [`Universe::apply_world_snapshot`] (which now returns the
+/// Applies the core half via
+/// [`Universe::apply_world_snapshot`] (which returns the
 /// `existing_segments` it dropped), then the spatial half via
 /// [`Universe::apply_spatial_world_bundle`] (core-then-spatial — the
 /// spatial applier reads the post-apply `segment_to_world` + the
 /// returned `existing_segments` for the flight-evict set). The
 /// `pending_demand_expired_applies_touching_world` queue path stays
-/// here (sourced from the spatial half), byte-identical to the
-/// pre-5a-ii monolithic-bundle path.
+/// here (sourced from the spatial half).
 #[doc(hidden)]
 pub fn apply_world_snapshot_bundle_immediate_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
-    // factory-spatial Step 5c-ii: the moved `apply_spatial_world_bundle`
-    // / `queue_cancel` now live on `SpatialSim`. Named `spatial_sim`
-    // (not `spatial`) because the existing `spatial: SpatialWorldBundle`
+    // `apply_spatial_world_bundle`
+    // / `queue_cancel` live on `SpatialSim`. Named `spatial_sim`
+    // (not `spatial`) because the `spatial: SpatialWorldBundle`
     // param (the wire bundle whose fields this body reads) already
-    // binds `spatial` (pure naming, zero logic change).
+    // binds `spatial`.
     spatial_sim: &mut SpatialSim,
     bundle: factory_protocol::WorldSnapshotBundle,
     spatial: SpatialWorldBundle,
@@ -2807,7 +2799,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     for tick in empty_world_ticks {
         sim_state.requests.scheduled_power_topology.remove(&tick);
     }
-    // Phase 7e-followup (#115): spatial-segment sibling. Mirror the
+    // Spatial-segment sibling. Mirror the
     // segment-family scan above (filter by `world_for_segment`). The
     // bundle's `pending_spatial_segment_mutations` is the
     // authoritative post-resync set; clear local entries for this
@@ -2847,7 +2839,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         services.remove_segment(*seg_id);
     }
 
-    // Phase 3B: drop overlay + pending-construction entries whose
+    // Drop overlay + pending-construction entries whose
     // target segment lives in this world. The REPLACE invalidates
     // every prediction we made against the pre-snapshot state of W;
     // entries for other still-live worlds stay intact. Combine
@@ -2870,7 +2862,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     // checksum-mismatch loop will trigger a fresh full resync.
     let pending_demand_expired_applies_touching_world =
         spatial.pending_demand_expired_applies_touching_world;
-    // factory-spatial Step 5a-ii: core half first (returns the
+    // Core half first (returns the
     // `existing_segments` it dropped), then the spatial half consumes
     // that set for the flight-evict membership + installs
     // `segment_spatial` / upserts `active_flights`.
@@ -2894,8 +2886,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial.segment_spatial_touching_world,
     );
     // Merge the bundle's filtered self-contained CancelOp queue into
-    // the client's universe (factory-spatial Step 5b — was
-    // DemandExpired / queue_demand_expired_apply). Each op's
+    // the client's universe. Each op's
     // apply_at_tick is preserved; the per-tick
     // `apply_due_demand_expirations` pass picks them up when the
     // universe reaches the named tick.
@@ -2922,8 +2913,8 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
             .or_default()
             .push(r);
     }
-    // Phase 7e-followup (#115): install the spatial-segment sibling.
-    // Source is `spatial.pending_spatial_segment_mutations`, the new
+    // Install the spatial-segment sibling.
+    // Source is `spatial.pending_spatial_segment_mutations`, the
     // `SpatialWorldBundle` field populated server-side by
     // `build_spatial_world_bundle`.
     for s in spatial.pending_spatial_segment_mutations {
@@ -2945,7 +2936,7 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
     vec![]
 }
 
-/// Phase 2O — drains every deferred bundle whose `at_tick` matches
+/// Drains every deferred bundle whose `at_tick` matches
 /// `universe.current_tick()` and applies it. Called after the sim
 /// phase advances the universe via `handle_tick_sim_phase_inner` so
 /// catch-up drains of subscribe-driven resyncs install the new
@@ -2960,7 +2951,7 @@ pub fn apply_deferred_world_bundles_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
-    // factory-spatial Step 5c-ii: threaded for the moved
+    // Threaded for the
     // `apply_spatial_world_bundle`/`queue_cancel` reached via
     // `apply_world_snapshot_bundle_immediate_inner`. Named `spatial_sim`
     // (not `spatial`) — the deferred-pair loop binds `spatial`
@@ -2972,7 +2963,7 @@ pub fn apply_deferred_world_bundles_inner(
         return vec![];
     };
     let mut outputs: Vec<ClientOutput> = Vec::new();
-    // factory-spatial Step 5a-ii: each deferred entry is the
+    // Each deferred entry is the
     // `(core, spatial)` pair stashed together in
     // `handle_world_snapshot_bundle_inner`; apply both halves
     // (core-then-spatial inside `apply_world_snapshot_bundle_immediate_inner`).
@@ -2996,31 +2987,29 @@ pub fn handle_universe_context_inner(
     services: &mut crate::services::ClientServices,
     context: UniverseContext,
 ) -> Vec<ClientOutput> {
-    // factory-spatial Step 5a-ii: `assigned_worlds` /
-    // `last_drone_apply_tick` moved off `UniverseContext` onto
-    // `SpatialUniverseContext`; the paired
+    // `assigned_worlds` /
+    // `last_drone_apply_tick` live on
+    // `SpatialUniverseContext`, not `UniverseContext`; the paired
     // `handle_spatial_universe_context_inner` (the server emits
     // `SendSpatialUniverseContext` immediately before
     // `SendUniverseContext`, so it ran first) already stamped
     // `sim_state.assigned_worlds` / `last_drone_apply_tick`. This
     // applier just consumes the core context.
     universe.apply_universe_context(context);
-    // #122 (C1) MF3: drop any stashed drone bundle — the context apply
+    // Drop any stashed drone bundle — the context apply
     // rebuilt the universe from scratch, so a pre-resync bundle must not
     // ingest into it (same rationale as the overlay/pending clear below
     // and the `ReceiveResyncComplete` Full branch). Covers both the bare
     // and concurrent `ReceiveUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
-    // Phase 3B: wholesale-clear overlay + pending constructions on a
+    // Wholesale-clear overlay + pending constructions on a
     // full-resync context apply. The applier rebuilt the universe's
     // world set from scratch; every in-flight prediction was made
     // against the pre-apply state and is now stale. Per-world bundle
     // applies that follow re-establish each subscribed world's data,
     // but entries for worlds that were dropped from `assigned_worlds`
     // (or whose segments don't appear in any incoming bundle) would
-    // otherwise persist as dangling references. Matches the legacy
-    // `ReceiveUniverseSnapshot` semantics (pre-Phase-2L) which did a
-    // wholesale `ClientServices::new()` reset.
+    // otherwise persist as dangling references.
     let (overlay, pending_constructions) = services.split_overlay_and_pending_mut();
     overlay.clear();
     pending_constructions.clear();
@@ -3032,28 +3021,27 @@ pub fn handle_universe_context_inner(
     vec![]
 }
 
-/// factory-spatial Step 5a-ii — free-fn body for
+/// Free-fn body for
 /// [`ClientInput::ReceiveSpatialUniverseContext`]. Applies the
 /// drone/spatial universe-tier sibling via
 /// [`SpatialSim::apply_spatial_universe_context`] and mirrors the two
 /// client-only fields (`assigned_worlds`, `last_drone_apply_tick`)
-/// that moved off `UniverseContext`. The server emits the spatial
+/// that live on the spatial half. The server emits the spatial
 /// half immediately before the core half, so this runs first; the
 /// two appliers touch disjoint `Universe` fields (order immaterial).
 /// Takes no `services` handle — the overlay/pending wholesale-clear
 /// stays with the core `handle_universe_context_inner`.
 #[doc(hidden)]
 pub fn handle_spatial_universe_context_inner(
-    // factory-spatial Step 5c-ii: `apply_spatial_universe_context`
-    // moved to `SpatialSim`, and it was the only `universe.*` use in
-    // this body, so the `universe` param is now unused — bound as
+    // `apply_spatial_universe_context`
+    // lives on `SpatialSim` and is the only would-be `universe.*` use
+    // in this body, so the `universe` param is unused — bound as
     // `_universe` to keep the signature/arg-order stable for the
-    // listen-host / concurrent wrappers without a dead-code warning
-    // (binding-name only; not a signature change; zero logic change).
+    // listen-host / concurrent wrappers without a dead-code warning.
     _universe: &mut Universe,
     sim_state: &mut SimState,
     // Named `spatial_sim` (not `spatial`) because the wire context
-    // param already binds `spatial` (pure naming, zero logic change).
+    // param already binds `spatial`.
     spatial_sim: &mut SpatialSim,
     mut spatial: SpatialUniverseContext,
 ) -> Vec<ClientOutput> {
@@ -3065,7 +3053,7 @@ pub fn handle_spatial_universe_context_inner(
     spatial_sim.apply_spatial_universe_context(spatial);
     sim_state.assigned_worlds = assigned;
     sim_state.last_drone_apply_tick = last_drone_apply_tick;
-    // #122 (C1) MF3: drop any stashed drone bundle alongside the cursor
+    // Drop any stashed drone bundle alongside the cursor
     // reseed — it references pre-resync state. Covers both the bare and
     // concurrent `ReceiveSpatialUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
@@ -3086,8 +3074,7 @@ pub fn handle_spatial_universe_context_inner(
 /// authoritative state for that world (the local `ensure_world` here
 /// stamps a placeholder), and broadcasts would apply against missing
 /// data. The standard `awaiting_resync` rate-limit gate suppresses
-/// further `RequestResync` outputs until the snapshot lands. Closes
-/// review finding D1.
+/// further `RequestResync` outputs until the snapshot lands.
 #[doc(hidden)]
 pub fn handle_world_subscribed_inner(
     universe: &mut Universe,
@@ -3106,7 +3093,7 @@ pub fn handle_world_subscribed_inner(
     );
     if newly_subscribed && !sim_state.awaiting_resync {
         sim_state.awaiting_resync = true;
-        // Phase 2J: subscribe-driven resync. Server sees
+        // Subscribe-driven resync. Server sees
         // `world_subset = Some(vec![ack.world_id])`, skips
         // `SendUniverseContext`, and ships only this world's bundle
         // before terminating with `ResyncComplete`.
@@ -3138,8 +3125,8 @@ pub fn handle_subscribe_rejected_inner(
     }]
 }
 
-/// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`]. Phase
-/// 3C: drops the world from the local universe entirely via
+/// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`].
+/// Drops the world from the local universe entirely via
 /// [`Universe::remove_world_cache`] and runs [`on_world_removed_inner`]
 /// to scrub every client-side bookkeeping slice (scheduled mutations,
 /// handle mappings, overlay, pending constructions, services caches,
@@ -3147,7 +3134,7 @@ pub fn handle_subscribe_rejected_inner(
 /// the per-world snapshot path.
 ///
 /// Idempotent: an `Unsubscribed` ack for a world that's already gone
-/// locally is a true no-op. This covers the Phase-3-hardening flow
+/// locally is a true no-op. This covers the flow
 /// where `UniverseOp::RemoveWorld` already applied the cleanup during
 /// the same-tick `ReceiveTick` (via
 /// `apply_scheduled_universe_mutations_impl` →
@@ -3163,8 +3150,8 @@ pub fn handle_world_unsubscribed_inner(
     let outputs = match universe.remove_world_cache(ack.world_id) {
         Some(removed) => on_world_removed_inner(sim_state, services, removed),
         None => {
-            // Idempotent: the apply path already ran `on_world_removed_inner`
-            // (Phase-3 hardening), or the client was never subscribed to
+            // Idempotent: the apply path already ran `on_world_removed_inner`,
+            // or the client was never subscribed to
             // this world. Nothing to scrub.
             vec![]
         }
@@ -3176,11 +3163,11 @@ pub fn handle_world_unsubscribed_inner(
     outputs
 }
 
-/// Phase 3C: client-side bookkeeping cleanup for a world that just
+/// Client-side bookkeeping cleanup for a world that just
 /// left the local universe. Shared between user-initiated unsubscribe
 /// (via [`handle_world_unsubscribed_inner`]) and server-driven world
-/// destruction (the `UniverseOp::RemoveWorld` apply path; landing in
-/// Phase 3E). Caller is responsible for calling
+/// destruction (the `UniverseOp::RemoveWorld` apply
+/// path). Caller is responsible for calling
 /// [`Universe::remove_world_cache`] first and passing the returned
 /// `RemovedWorldCache` here.
 ///
@@ -3240,7 +3227,7 @@ pub fn on_world_removed_inner(
     }
 
     // 3b. scheduled_spatial — segment-keyed, filter via the removed
-    // segments set (Phase 7e-followup #115).
+    // segments set.
     let mut empty_spatial_ticks: Vec<Ticks> = Vec::new();
     for (tick, entries) in sim_state.requests.scheduled_spatial.iter_mut() {
         entries.retain(|m| !removed_segments.contains(&m.segment_id));
@@ -3394,7 +3381,7 @@ pub fn handle_segment_mutation_rejected_inner(
     // practice given the bookkeeping above, but cheap to be
     // defensive). The existing `SegmentMutationRejected` ClientOutput
     // covers UI signaling for the whole request; per-op overlay
-    // teardown is silent here. PR4+ may want per-op signals if a
+    // teardown is silent here. A future pass may want per-op signals if a
     // rejection mid-batch leaves some ops applied and some not — out
     // of scope today since the wire schedule-time reject takes the
     // whole batch.
@@ -3463,7 +3450,7 @@ pub fn handle_world_mutation_scheduled_inner(
     }
 }
 
-/// Phase 2C — free-fn body for
+/// Free-fn body for
 /// [`ClientInput::ReceiveUniverseMutationScheduled`].
 ///
 /// Queues the entry by `apply_at_tick` so the client's mutation pump
@@ -3495,7 +3482,7 @@ pub fn handle_universe_mutation_scheduled_inner(
     vec![]
 }
 
-/// Phase 2C — free-fn body for
+/// Free-fn body for
 /// [`ClientInput::ReceiveUniverseMutationApplied`].
 ///
 /// Today's applied broadcast carries only the handle + `apply_at_tick`
@@ -3540,7 +3527,7 @@ pub fn handle_world_mutation_rejected_inner(
     }
 }
 
-/// Phase 7e-followup (#115): free-fn body of
+/// Free-fn body of
 /// [`NetworkedClient::handle_spatial_segment_mutation_scheduled`].
 /// Sim-only — touches `sim_state.requests` only.
 ///
@@ -3548,7 +3535,7 @@ pub fn handle_world_mutation_rejected_inner(
 /// wire family but with two simplifications:
 /// 1. No overlay rebind — spatial wire ops (SetStationDroneCount) are
 ///    not overlay-predicted; the cache-refresh on local apply uses the
-///    `mark_stations_dirty_batch` cross-crate seam (see #115 §(i)).
+///    `mark_stations_dirty_batch` cross-crate seam.
 /// 2. No pending-construction rebind — spatial wire ops are not
 ///    construction-related.
 #[doc(hidden)]
@@ -3597,7 +3584,7 @@ pub fn handle_spatial_segment_mutation_scheduled_inner(
     }
 }
 
-/// Phase 7e-followup (#115): free-fn body of
+/// Free-fn body of
 /// [`NetworkedClient::handle_spatial_mutation_rejected`].
 /// Sim-only — touches `sim_state.requests` only.
 ///
@@ -3630,7 +3617,7 @@ pub fn handle_spatial_mutation_rejected_inner(
 
 /// Free-fn body of [`NetworkedClient::handle_cancelled`].
 ///
-/// **Phase 2F: queue, don't apply.** The cancel takes effect at the
+/// **Queue, don't apply.** The cancel takes effect at the
 /// server-stamped [`Cancelled::cancel_at_tick`] on every participant's
 /// local clock; this handler does not touch the scheduled queues,
 /// overlay, or pending-construction registry — those drain later via
@@ -3653,7 +3640,7 @@ pub fn handle_cancelled_inner(
     vec![]
 }
 
-/// Phase 2F — drain cancellations whose `cancel_at_tick` matches the
+/// Drain cancellations whose `cancel_at_tick` matches the
 /// upcoming apply tick (= `current_tick + 1`). Removes the matching
 /// handle from every scheduled queue (segment, power-topology,
 /// universe-tier, spatial-segment); returns the drained (handle,
@@ -3664,10 +3651,9 @@ pub fn handle_cancelled_inner(
 /// through an apply pass must have a matching scan block here, or
 /// `BroadcastCancelled` for that family silently falls through to the
 /// unknown-handle arm and the local apply runs against state the
-/// server already dropped (a permanent lockstep desync). Phase
-/// 7e-followup #115 added `scheduled_spatial` and missed updating
-/// this function — the resulting bug was caught by the post-Phase-7
-/// review.
+/// server already dropped (a permanent lockstep desync). This has
+/// bitten before — `scheduled_spatial` was added without updating
+/// this function, exactly that desync.
 ///
 /// Runs as the *first* step of the sim phase so cancelled entries are
 /// gone before the mutation drains. Mirrors the server-side semantic
@@ -3760,7 +3746,7 @@ pub fn drain_pending_cancellations_sim_inner(
             continue;
         }
 
-        // Phase 2C: scan universe-tier queue.
+        // Scan universe-tier queue.
         let universe_tick = sim_state
             .requests
             .scheduled_universe_mutations
@@ -3785,12 +3771,12 @@ pub fn drain_pending_cancellations_sim_inner(
             continue;
         }
 
-        // Phase 7e-followup #115: scan spatial-segment queue. The
-        // pre-fix gap let a `BroadcastCancelled` for a
-        // `SpatialSegmentOp::SetStationDroneCount` fall through to
+        // Scan spatial-segment queue. Without
+        // this block a `BroadcastCancelled` for a
+        // `SpatialSegmentOp::SetStationDroneCount` falls through to
         // the unknown-handle arm below, leaving the entry in
         // `scheduled_spatial` to apply at `apply_at_tick` on the
-        // client while the server had already dropped it — silent
+        // client while the server has already dropped it — silent
         // server/client desync.
         let spatial_tick =
             sim_state
@@ -3831,7 +3817,7 @@ pub fn drain_pending_cancellations_sim_inner(
     drained
 }
 
-/// Phase 2F — post-sync teardown of the cancellations drained from the
+/// Post-sync teardown of the cancellations drained from the
 /// sim phase. Runs overlay / pending-construction teardown for each
 /// drained handle and produces [`ClientOutput::Cancelled`] events.
 /// Split from the sim-phase drain so the brief services-write window
@@ -3869,13 +3855,13 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.requests.request_to_handle.clear();
     sim_state.requests.handle_mappings.clear();
     sim_state.requests.handle_mapping_apply_ticks.clear();
-    // #122 (C1) MF3: drop any stashed drone bundle — it is per-session
+    // Drop any stashed drone bundle — it is per-session
     // state referencing the disconnecting session's universe. A disconnect
     // can land between a `ReceiveSpatialTick` (stash) and its paired
     // `ReceiveTick` (consume); without this, the stale bundle would be
     // consumed against the next session's state after reconnect, or leak
-    // forever if the client never runs again. (Codex DIFF-GO must-fix:
-    // the resync clears alone miss the disconnect/welcome session
+    // forever if the client never runs again. (The resync clears alone
+    // miss the disconnect/welcome session
     // boundary; `handle_welcome_inner` also clears defensively.)
     sim_state.pending_drone_ingest = None;
     vec![]

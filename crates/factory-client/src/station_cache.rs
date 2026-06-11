@@ -91,12 +91,12 @@ impl StationCacheEntry {
 impl SyncFromSegmentAndSpatial for StationCacheEntry {
     type Id = StationId;
 
-    /// Phase 7a-i (closed-core boundary): rebuilds the cached
+    /// Rebuilds the cached
     /// [`StationInfo`] by joining core's `station_info_core_fields`
     /// (config / energy / slots) with the spatial-owned `coordinates` /
     /// `network_id` from the segment's `station_index`.
-    /// Phase 7a-iii (closed-core boundary): the 4 drone count fields
-    /// also join spatial-side — they relocated with the reservoir to
+    /// The 4 drone count fields
+    /// also join spatial-side — they live with the reservoir on
     /// `SegmentStationSpatialIndex`. Returns `false` (prune) if the
     /// station is gone from the segment.
     fn sync_from_segment_and_spatial(

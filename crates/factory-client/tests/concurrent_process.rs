@@ -242,7 +242,7 @@ fn process_receive_tick_emits_mutation_applied() {
 
 #[test]
 fn process_receive_universe_context_resets_state() {
-    // Phase 2L: legacy ReceiveUniverseSnapshot is gone. The new
+    // The
     // resync stream sends ReceiveUniverseContext first; both bare
     // and wrapped clients apply identically.
     let bare_initial = build_running_client();

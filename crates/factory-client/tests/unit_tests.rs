@@ -85,9 +85,9 @@ fn receive_welcome_transitions_to_running() {
 
 #[test]
 fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
-    // Phase 2B: ReceiveUniverseContext applies the universe-tier payload
+    // ReceiveUniverseContext applies the universe-tier payload
     // and OVERWRITES sim_state.assigned_worlds with ctx.assigned_worlds
-    // (codex C9 — the universe-context path is the sole subscription-
+    // (the universe-context path is the sole subscription-
     // delivery channel). Mirrors the server-side welcome flow: server
     // emits SendUniverseContext with the authoritative subscription set;
     // client's local mirror snaps to match.
@@ -107,8 +107,8 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     let server_world = server.add_world(factory_spatial_types::WorldCoords::new(7, 0, 0));
     server.set_research_cap(factory_types::ResearchTypeId(1), 99);
 
-    // factory-spatial Step 5a-ii: `assigned_worlds` moved off
-    // `UniverseContext` onto the sibling `SpatialUniverseContext`.
+    // `assigned_worlds` lives on
+    // the sibling `SpatialUniverseContext`, not `UniverseContext`.
     // Build both halves and feed them in the server's emission order
     // (spatial paired immediately with the core context — the two
     // appliers touch disjoint fields). Stamping `assigned_worlds` on
@@ -130,8 +130,8 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     });
     assert!(outputs.is_empty(), "context apply produces no ClientOutput");
 
-    // assigned_worlds overwritten (codex C9 — UniverseContext is the
-    // sole subscription-delivery channel post-Phase-1.55).
+    // assigned_worlds overwritten (UniverseContext is the
+    // sole subscription-delivery channel).
     assert_eq!(
         client.assigned_worlds(),
         &[server_world],
@@ -1414,9 +1414,9 @@ fn setup_networked_client() -> (NetworkedClient, SegmentId) {
 
 #[test]
 fn resync_complete_terminator_clears_awaiting_resync() {
-    // Phase 2K (codex F4) — `ReceiveResyncComplete` is the terminator
+    // `ReceiveResyncComplete` is the terminator
     // that flips `awaiting_resync` back to false. After it lands, the
-    // 2H player-input gate no longer rejects.
+    // local player-input gate no longer rejects.
     use factory_client::WorldMutationError;
     use factory_client::factory_core::world::Universe;
 
@@ -1489,7 +1489,7 @@ fn resync_complete_terminator_clears_awaiting_resync() {
 
 #[test]
 fn awaiting_resync_rejects_player_mutation_client_side() {
-    // Phase 2H — the local gate blocks `request_segment` while the
+    // The local gate blocks `request_segment` while the
     // client is in `AwaitingResync`. Use the existing D1-era
     // auto-resync-on-fresh-subscribe path to flip the flag, then
     // assert the gate fires.
@@ -1824,7 +1824,7 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
         1
     );
 
-    // Phase 2F — Cancelled now defers to `cancel_at_tick`. Receipt
+    // Cancelled defers to `cancel_at_tick`. Receipt
     // queues; the per-tick drain (sim phase + post-sync) removes the
     // entry and emits ClientOutput::Cancelled at the queued tick.
     let cancel_at_tick = client.current_tick() + 1;
@@ -1872,7 +1872,7 @@ fn mutation_cancelled_removes_scheduled_entry_and_emits_output() {
 fn mutation_cancelled_for_unknown_handle_drops_silently() {
     let (mut client, _segment_id) = setup_networked_client();
 
-    // Phase 2F — Explicit cancels (ServerRequested / ClientRequested)
+    // Explicit cancels (ServerRequested / ClientRequested)
     // for an unknown handle drop silently: receipt queues; drain at
     // cancel_at_tick finds no handle; nothing surfaces. Verify both
     // receipt-empty and drain-empty.
@@ -1913,7 +1913,7 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
     // unknown to the scheduled queue, but the signal is still useful
     // as a desync/debug breadcrumb — so the event surfaces to the game
     // layer regardless of whether the queue still carries the handle.
-    // Phase 2F — receipt queues; drain at cancel_at_tick fires the
+    // Receipt queues; drain at cancel_at_tick fires the
     // ApplyFailed event even when the handle was already drained
     // locally.
     let cancel_at_tick = client.current_tick() + 1;
@@ -2509,7 +2509,7 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
         },
     ));
 
-    // Phase 2F — receipt queues; drain at cancel_at_tick removes
+    // Receipt queues; drain at cancel_at_tick removes
     // both the scheduled entry and the pending-construction
     // registration.
     let cancel_at_tick = client.current_tick() + 1;
@@ -2531,14 +2531,11 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
     );
 }
 
-// Phase 2L removed `ClientInput::ReceiveUniverseSnapshot`. The legacy
-// `pending_constructions_repopulate_from_snapshot_for_originator` test
-// exercised that path's auto-rehydration of the pending-construction
-// registry. The new Phase-2J resync path
-// (`handle_world_snapshot_bundle_inner`) does not currently
-// repopulate the registry from bundle pending mutations — restoring
-// that behavior is tracked as a Phase-3 follow-up if the visual
-// preview gap during resync proves disruptive.
+// Note: the resync path
+// (`handle_world_snapshot_bundle_inner`) does not
+// repopulate the pending-construction registry from bundle pending
+// mutations, so there is no repopulate-from-resync test — in-flight
+// construction previews are absent across a resync.
 
 /// `bundle_replay_dropped_by_tick_cursor` — exercises bundle-level
 /// tick replay rejection.
@@ -2575,8 +2572,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
     let coords = GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0));
     let station_cfg = StationConfig::new(vec![StationSlotConfig::demand(ITEM_X, 100)], cfg);
 
-    // Phase 7a-i (closed-core boundary): a station-bearing bare
-    // `commit_default` now panics. Build the segment empty, attach it
+    // A station-bearing bare
+    // `commit_default` panics. Build the segment empty, attach it
     // through the client (which seeds the paired `SegmentSpatialState`),
     // then add the station via the client's paired
     // `commit_segment_batch` (routes through
@@ -2637,9 +2634,9 @@ fn bundle_replay_dropped_by_tick_cursor() {
 
     // First delivery: tick=2, cursor was 0 → applies. Sample the
     // post-apply state for the after-replay equality check below.
-    // factory-spatial Step 5a-ii: drone outputs ride the paired
+    // Drone outputs ride the paired
     // `ReceiveSpatialTick` (emitted immediately before the core
-    // `ReceiveTick`); the replay-rejection cursor moved to
+    // `ReceiveTick`); the replay-rejection cursor is
     // `SpatialTick.tick` (same value as `ReceiveTick.tick`).
     let _ = client.process(ClientInput::ReceiveSpatialTick {
         spatial: SpatialTick::new_drone_only(2, bundle()),
@@ -2727,7 +2724,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     );
 }
 
-/// #122 (C1) wire-path keystone — the client's deferred drone-ingest runs
+/// Wire-path keystone — the client's deferred drone-ingest runs
 /// POST-mutation through the *real* `NetworkedClient` plumbing.
 ///
 /// The spatial-side invariant test
@@ -2738,7 +2735,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// entry points directly; it never drives the client wire path
 /// `ReceiveSpatialTick` → stash → `ReceiveTick` → `tick_sim_inner` →
 /// `ingest_drone_outputs`. So a misplaced stash consumption (e.g. ingesting
-/// *before* the mutation-apply families — the pre-#122 order — or never
+/// *before* the mutation-apply families, or never
 /// consuming the stash) would still pass it. This test closes that gap: it
 /// drives a real `NetworkedClient` (NOT `ListenHost`, which is the single-
 /// authoritative path and never re-ingests drone outputs) through the wire.
@@ -2754,7 +2751,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 ///      (`local_drones = 8`). They land as two *separate* entries in
 ///      `scheduled_mutations[1]`, so `apply_scheduled_mutations_impl` replays
 ///      them as two separate `apply_wire_segment_batch` calls — the remove
-///      frees slot 0, the add's freelist pop reuses it (#119 lesson: a single
+///      frees slot 0, the add's freelist pop reuses it (a single
 ///      batch applies ADDS before REMOVES and would tail-append, NOT reuse).
 ///   3. `ReceiveSpatialTick { SpatialTick::new_drone_only(1, bundle) }` —
 ///      a synthetic Push flight whose `src.local == X` (owner == slot 0) with
@@ -2772,15 +2769,15 @@ fn bundle_replay_dropped_by_tick_cursor() {
 ///      `available 8 → 7` and `in_flight 0 → 1`.
 ///
 /// **The teeth.** After dispatch we assert NEW's reservoir is `available == 7`,
-/// `in_flight == 1`. Post-#122 the ingest runs AFTER the remove/add, so the
+/// `in_flight == 1`. The deferred ingest runs AFTER the remove/add, so the
 /// `Dispatch` event is stamped with the live NEW occupant's generation and
-/// fires → reservoir decrements. Pre-#122 the ingest ran in
-/// `handle_spatial_tick` BEFORE the paired `ReceiveTick`'s mutation apply, so
-/// it would stamp the events with OLD's generation; the #119 ABA gate in
-/// `apply_scheduler_event` would then find `stamp (OLD) != NEW.generation` and
-/// SKIP the `Dispatch`, leaving NEW's reservoir untouched at `available == 8`,
-/// `in_flight == 0` — and this assertion would FAIL. (The same `reserved_energy`
-/// desync the issue names is proven on the server/spatial side by the test
+/// fires → reservoir decrements. If the ingest regresses to running in
+/// `handle_spatial_tick` BEFORE the paired `ReceiveTick`'s mutation apply, it
+/// stamps the events with OLD's generation; the station-generation ABA gate in
+/// `apply_scheduler_event` then finds `stamp (OLD) != NEW.generation` and
+/// SKIPs the `Dispatch`, leaving NEW's reservoir untouched at `available == 8`,
+/// `in_flight == 0` — and this assertion FAILS. (The matching `reserved_energy`
+/// desync is proven on the server/spatial side by the test
 /// cited above and by `c1_pre_mutation_ingest_diverges_reserving_old`; here the
 /// drone reservoir is the wire-path-observable witness of the *same* post-vs-
 /// pre-mutation stamp, because a freshly wire-added station has zero buffered
@@ -2848,7 +2845,7 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     }
 
     // Demander segment with a live station at slot 0 (so the Push flight's
-    // `Deposit` target validates in the #127 pre-pass).
+    // `Deposit` target validates in the ingress pre-pass).
     let demander_seg = SegmentBuilder::new().build_for_world(client.universe(), world_id);
     let demander_seg = client
         .world_mut(world_id)
@@ -3030,20 +3027,20 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     }
 
     // --- The teeth: NEW's reservoir was decremented by the Dispatch event --
-    // Post-#122 the deferred ingest stamped Dispatch with NEW's (post-mutation)
+    // The deferred ingest stamped Dispatch with NEW's (post-mutation)
     // generation, so it fired against NEW: available 8 → 7, in_flight 0 → 1.
-    // Pre-#122 the ingest stamped OLD's generation; the #119 ABA gate in
+    // A pre-mutation ingest stamps OLD's generation; the ABA gate in
     // `apply_scheduler_event` skips it (stamp != NEW.generation), leaving NEW
     // untouched at (8, 0).
     let post_dispatch = station_reservoir(&client, supplier_seg, StationId::new(0));
     assert_eq!(
         post_dispatch,
         (DRONES - 1, 1),
-        "POST-#122: the client's deferred ingest stamped the flight's Dispatch with the \
-         NEW occupant's generation, so dispatch decremented NEW's reservoir \
-         (available 8 → 7, in_flight 0 → 1). Pre-#122 the ingest ran before the \
-         mutation apply and stamped OLD's generation; the #119 ABA gate would skip the \
-         Dispatch and NEW would stay at (8, 0) — the desync #122 fixes.",
+        "the client's deferred ingest stamps the flight's Dispatch with the \
+         NEW occupant's generation, so dispatch decrements NEW's reservoir \
+         (available 8 → 7, in_flight 0 → 1). A pre-mutation ingest stamps OLD's \
+         generation; the ABA gate would skip the \
+         Dispatch and NEW would stay at (8, 0) — a silent lockstep desync.",
     );
 }
 
@@ -3069,7 +3066,7 @@ fn station_reservoir(
 
 #[test]
 fn receive_world_unsubscribed_drops_world_from_local_universe() {
-    // Phase 3C: `WorldUnsubscribed` now drops the world from the
+    // `WorldUnsubscribed` drops the world from the
     // client's local `Universe` (was previously a metadata-only
     // update of `assigned_worlds`). Sibling-world data is left
     // untouched. The mechanism is `Universe::remove_world_cache` +
@@ -3084,8 +3081,8 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
 
     // Build a context from a 2-world server universe and ship it
     // through ReceiveUniverseContext so the client has both worlds
-    // locally. factory-spatial Step 5a-ii: `assigned_worlds` moved
-    // onto the sibling `SpatialUniverseContext`; feed both halves.
+    // locally. `assigned_worlds` rides
+    // the sibling `SpatialUniverseContext`; feed both halves.
     let mut server = Universe::new_sequential();
     let world_a = server.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
     let world_b = server.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
@@ -3136,7 +3133,7 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
 
 #[test]
 fn receive_world_unsubscribed_is_idempotent_for_unknown_world() {
-    // Phase 3C: an Unsubscribed ack for a world the client never
+    // An Unsubscribed ack for a world the client never
     // tracked must be a quiet no-op. Covers the re-subscribe race
     // and the (impossible-but-defensive) double-unsubscribe case.
     let mut client = NetworkedClient::new();

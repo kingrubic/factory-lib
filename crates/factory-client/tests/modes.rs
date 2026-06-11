@@ -3389,7 +3389,7 @@ fn factory_slot_reuse_buffer_correctness() {
         "old item type should be rejected by new factory"
     );
 
-    // Post-#81: `FactoryId` is narrow, so `factory_a == factory_b` when
+    // `FactoryId` is narrow, so `factory_a == factory_b` when
     // the slot was reused. Internal operations treat the stale ref as a
     // live ref for the new occupant, so the push itself succeeds — but
     // the new factory's filter still rejects the old item type, which
@@ -3758,7 +3758,7 @@ fn manual_phases_match_convenience_tick() {
 }
 
 // =========================================================================
-// Step 6 cache widening — Station observation cache
+// Station observation cache
 // =========================================================================
 
 /// Round-trip: create a segment with a station, observe it, run a tick,
@@ -4334,7 +4334,7 @@ fn station_cache_clear_observation_drops_stations() {
 }
 
 // =========================================================================
-// Step 6 cache widening — Router observation cache
+// Router observation cache
 // =========================================================================
 
 /// Round-trip: create a segment with a router, observe it, run a tick,
@@ -4564,7 +4564,7 @@ fn router_cache_set_observation_populates_via_declarative_api() {
 }
 
 // =========================================================================
-// Step 6 cache widening — Storage observation cache
+// Storage observation cache
 // =========================================================================
 
 /// Round-trip: create a segment with a storage, observe it, run a tick,
@@ -5299,31 +5299,34 @@ fn factory_cache_buffer_push_visible_same_frame() {
 }
 
 // =========================================================================
-// Phase 7f / #109 — MF1 regression: drone-count cache freshness on
+// Drone-count cache freshness on
 // per-flight Dispatch / Return scheduler events.
 // =========================================================================
 
-/// Phase 7f / #109 — MF1 regression: the observed station's
+/// Regression pin: the observed station's
 /// drone-count cache entry reflects per-flight Dispatch and Return
 /// applied during `SpatialSim::pre_core`.
 ///
-/// Pre-MF1, `apply_scheduler_event(Dispatch|Return)` mutated the
+/// `apply_scheduler_event(Dispatch|Return)` mutates the
 /// spatial-side `SegmentStationSpatialIndex::{available,in_flight}_*_drones`
 /// (joined into `StationCacheEntry` via `SyncFromSegmentAndSpatial`) but
-/// did NOT mark the station cache dirty. The dirty-driven
-/// `sync_dirty_from_segment_and_spatial` would leave the cached counts
-/// stale until some unrelated mutation dirtied the segment. Renderers
-/// would show pre-dispatch values for `available_local_drones` /
-/// `in_flight_local_drones` until the next slot mutation, etc.
+/// does not itself mark the station cache dirty; without a dirty mark,
+/// the dirty-driven
+/// `sync_dirty_from_segment_and_spatial` leaves the cached counts
+/// stale until some unrelated mutation dirties the segment — renderers
+/// show pre-dispatch values for `available_local_drones` /
+/// `in_flight_local_drones` until the next slot mutation.
 ///
-/// MF1 collects the owner station IDs from drained scheduler events
+/// `pre_core` therefore collects the owner station IDs from drained
+/// scheduler events
 /// and calls `segment.mark_stations_dirty_batch(&affected_stations)`
-/// after the drain (`crates/factory-spatial/src/sim.rs` `pre_core`).
+/// after the drain (`crates/factory-spatial/src/sim.rs`).
 /// This test exercises a synthetic flight injected via
 /// `SpatialSim::enqueue_flight_events`, ticks past both `dispatch_tick`
 /// and `return_tick`, and asserts the observed cache entry reports the
 /// expected count both at the post-Dispatch decrement and at the
-/// post-Return increment. Without MF1, the post-Dispatch assertion fails.
+/// post-Return increment. Without the dirty-mark, the post-Dispatch
+/// assertion fails.
 #[test]
 fn drone_count_cache_refresh_after_dispatch_and_return() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
@@ -5338,7 +5341,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     let world = WorldId(0);
 
     // One drone-owning station per segment, in two segments so a flight
-    // can fly between them. The MF1 fix targets `apply_scheduler_event`'s
+    // can fly between them. The dirty-mark targets `apply_scheduler_event`'s
     // owner-side reservoir mutation; only the SOURCE segment's station
     // sees count changes per flight.
     let supplier_seg = SegmentBuilder::new().build_for_world(host.universe(), world);
@@ -5357,7 +5360,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     // a follow-up slot mutation is unnecessary — we inject the flight
     // directly via `enqueue_flight_events`, bypassing the scheduler's
     // demand-match path; the source station's count contract is the
-    // sole target of MF1).
+    // sole target here).
     {
         let mut batch = SegmentMutationBatch::new();
         batch.add_station(StationSpec {
@@ -5422,7 +5425,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     // Dispatch on `dispatch_tick` + Return on `return_tick` onto the
     // SOURCE segment's spatial scheduler queue (the segment that owns
     // the supplier station). `pre_core` drains them at the
-    // matching tick — this is the exact path MF1 covers.
+    // matching tick — this is the exact path under test.
     let current = host.universe().current_tick();
     let dispatch_tick = current + 1;
     let return_tick = current + 5;
@@ -5452,8 +5455,9 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 
     // Tick to `dispatch_tick` so `pre_core` drains the
     // Dispatch event. Post-Dispatch, the cache MUST reflect
-    // `available -= 1` AND `in_flight += 1`. Pre-MF1 this fails —
-    // the spatial state changed but the cache stayed stale.
+    // `available -= 1` AND `in_flight += 1`. Without the dirty-mark
+    // this fails —
+    // the spatial state changes but the cache stays stale.
     while host.universe().current_tick() < dispatch_tick {
         host.tick(vec![]);
     }
@@ -5470,17 +5474,19 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     assert_eq!(
         post_dispatch.available_local_drones(),
         INITIAL_DRONES - 1,
-        "MF1: post-Dispatch supplier cache must show decremented `available_local_drones` \
-         (Pre-MF1 the spatial state decrements but the cache stays stale at {INITIAL_DRONES})",
+        "post-Dispatch supplier cache must show decremented `available_local_drones` \
+         (without the dirty-mark the spatial state decrements but the cache stays \
+         stale at {INITIAL_DRONES})",
     );
     assert_eq!(
         post_dispatch.in_flight_local_drones(),
         1,
-        "MF1: post-Dispatch supplier cache must show incremented `in_flight_local_drones`",
+        "post-Dispatch supplier cache must show incremented `in_flight_local_drones`",
     );
 
     // Tick past `return_tick` so the Return event fires. Post-Return,
-    // counts return to baseline. Pre-MF1, the cache would STILL show
+    // counts return to baseline. Without the dirty-mark, the cache
+    // would STILL show
     // the (stale) post-Dispatch values, NOT the freshly-restored
     // baseline.
     while host.universe().current_tick() < return_tick {
@@ -5495,42 +5501,43 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
     assert_eq!(
         post_return.available_local_drones(),
         INITIAL_DRONES,
-        "MF1: post-Return supplier cache must show restored `available_local_drones` baseline",
+        "post-Return supplier cache must show restored `available_local_drones` baseline",
     );
     assert_eq!(
         post_return.in_flight_local_drones(),
         0,
-        "MF1: post-Return supplier cache must show `in_flight_local_drones == 0`",
+        "post-Return supplier cache must show `in_flight_local_drones == 0`",
     );
 }
 
 // =========================================================================
-// Post-Phase-7 review **C4-symmetric** regression: demander station
+// Demander station
 // cache freshness on a cross-segment Push delivery's PortDeposit.
 // =========================================================================
 
-/// Post-Phase-7 review **C4-symmetric** regression: the observed
+/// Regression pin: the observed
 /// DEMANDER station's cache reflects per-flight `PortDeposit` items
-/// applied by the wave-head substrate apply (GH #157,
-/// `Segment::apply_due_port_effects`).
+/// applied by the wave-head substrate apply
+/// (`Segment::apply_due_port_effects`).
 ///
-/// C4 (commit `40ad1063`) fixed the cancel path: adding
-/// `mark_stations_dirty_batch` after `slot_clear_incoming_reservation`
-/// in `cancel()`. The codex round-2 adversarial review found C4 did
+/// The cancel path marks stations dirty
+/// (`mark_stations_dirty_batch` after `slot_clear_incoming_reservation`
+/// in `cancel()`), but that alone does
 /// NOT cover the steady-state delivery path: the substrate
 /// `PortDeposit` arm
 /// mutates `item_count` (and `reserved_incoming` when a pending
-/// request exists), but the per-flight Phase 7f / #109 MF1
-/// `mark_stations_dirty_batch` block at `crates/factory-spatial/src/sim.rs`
-/// only collected OWNER stations from `SchedulerEventKind::{Dispatch,
+/// request exists), while the per-flight owner-station
+/// `mark_stations_dirty_batch` block in `crates/factory-spatial/src/sim.rs`
+/// only collects OWNER stations from `SchedulerEventKind::{Dispatch,
 /// Return}`. For a `Push` flight, the demander is on `dst.segment`
 /// (different from the owner = `src.segment` = supplier); for a `Pull`
 /// flight, the supplier is on `dst.segment` (different from the owner
 /// = `src.segment` = demander). So cross-segment substrate
-/// `PortWithdraw` / `PortDeposit` left the affected station's cache
+/// `PortWithdraw` / `PortDeposit` would leave the affected station's
+/// cache
 /// stale until some unrelated mutation dirtied the segment.
 ///
-/// Fix: `pre_core`'s drain now also collects the local station from
+/// `pre_core`'s drain therefore also collects the local station from
 /// every drained `PortWithdraw` / `PortDeposit` substrate effect and
 /// merges them into the `affected_stations` set before
 /// `mark_stations_dirty_batch`. This test injects a Push flight into
@@ -5556,8 +5563,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     // (target of `PortDeposit`). The flight crosses segments, so the
     // per-flight scheduler Dispatch/Return marks (which only mark the
     // owner=supplier=src station on src.segment) do NOT mark the
-    // demander on dst.segment — that's exactly the gap C4-symmetric
-    // closes.
+    // demander on dst.segment — that's exactly the gap the
+    // substrate-effect dirty-mark closes.
     let supplier_seg = SegmentBuilder::new().build_for_world(host.universe(), world);
     let supplier_seg_id = SegmentId::new(0, 0);
     host.insert_segment(world, supplier_seg_id, supplier_seg)
@@ -5570,7 +5577,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     let drone_net = host.client_mut().add_drone_network();
     const DEPOSIT_QTY: u16 = 7;
 
-    // Supplier station (drones + supply slot). #129: the supply slot must
+    // Supplier station (drones + supply slot). The supply slot must
     // actually hold the cargo, or the injected flight's outgoing reserve
     // fails at commit and the flight is dropped (the item analog of the
     // energy reserve) — so seed it well above DEPOSIT_QTY.
@@ -5671,7 +5678,7 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     }
     // One more tick so the post-deposit sync_render_caches phase
     // observes the freshly-marked dirty bit. (Same shape as the
-    // Phase 7f / #109 MF1 regression test above.)
+    // drone-count cache-freshness regression test above.)
     host.tick(vec![]);
 
     let post_deposit = host
@@ -5682,30 +5689,31 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
     assert_eq!(
         post_deposit.slots()[0].item_count,
         DEPOSIT_QTY,
-        "C4-symmetric: post-PortDeposit demander cache must show item_count={DEPOSIT_QTY} \
-         (pre-fix the substrate Deposit decrements/mutates the slot but no dirty bit \
-         fires for the demander on cross-segment Push, so the cache stays stale at 0)",
+        "post-PortDeposit demander cache must show item_count={DEPOSIT_QTY} \
+         (without the substrate-effect dirty-mark the Deposit mutates the slot but no \
+         dirty bit fires for the demander on cross-segment Push, so the cache stays \
+         stale at 0)",
     );
 }
 
 // =========================================================================
-// Phase 7f / #109 — SF1 regression: per-world SPATIAL checksum
-// covers drone counts (lockstep coverage gap closed).
+// Per-world SPATIAL checksum
+// covers drone counts (lockstep coverage).
 // =========================================================================
 
-/// Phase 7f / #109 — SF1 regression: `SpatialSim::world_state_hash`
+/// Regression pin: `SpatialSim::world_state_hash`
 /// returns deterministic per-world hashes that change when spatial-
 /// owned per-station drone counts change (the load-bearing addition
-/// over the core-only `World::state_hash` that production used pre-SF1).
+/// over the core-only `World::state_hash`).
 ///
-/// Pre-SF1, production per-world checksums (`ServerTick.world_checksums`)
-/// were computed via `Universe::world_state_hash` → `World::state_hash`,
-/// which hashes core-only state. Spatial-owned `SegmentStationSpatialIndex`
+/// Core-only per-world checksums (`ServerTick.world_checksums`,
+/// computed via `Universe::world_state_hash` → `World::state_hash`)
+/// hash core-only state. Spatial-owned `SegmentStationSpatialIndex`
 /// counts could diverge between server and client without ever showing
-/// up in the per-world checksum loop.
+/// up in that checksum loop.
 ///
-/// SF1 adds `SpatialSim::world_state_hash` (a per-world variant of
-/// `SpatialSim::state_hash`) emitted on the same `CHECKSUM_INTERVAL_TICKS`
+/// `SpatialSim::world_state_hash` (a per-world variant of
+/// `SpatialSim::state_hash`) is emitted on the same `CHECKSUM_INTERVAL_TICKS`
 /// cadence via `SpatialTick.spatial_world_checksums`. This test
 /// validates two properties:
 ///
@@ -5714,8 +5722,8 @@ fn demander_cache_refresh_after_cross_segment_push_deposit() {
 ///    (lockstep determinism — server and client computing identical
 ///    hashes from identical inputs).
 /// 2. Mutating drone counts on one side WITHOUT mirroring the change
-///    makes the hashes DIVERGE (so divergence is detected — the SF1
-///    coverage gap closes).
+///    makes the hashes DIVERGE (so divergence is detected — the
+///    coverage gap stays closed).
 ///
 /// Together these properties are what make the per-world checksum
 /// loop a meaningful desync detector for spatial state.
@@ -5761,11 +5769,11 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
     let hash_b = host_b.spatial().world_state_hash(host_b.universe(), world);
     assert_eq!(
         hash_a, hash_b,
-        "SF1: two identically-built spatial sims must compute equal world_state_hash"
+        "two identically-built spatial sims must compute equal world_state_hash"
     );
     assert!(
         hash_a.is_some(),
-        "SF1: world that exists must hash to Some(_), not None"
+        "world that exists must hash to Some(_), not None"
     );
 
     // Missing-world contract — non-existent world is None (mirrors
@@ -5776,7 +5784,7 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
         .world_state_hash(host_a.universe(), missing_world);
     assert_eq!(
         hash_missing, None,
-        "SF1: non-existent world must hash to None (mirrors Universe::world_state_hash)"
+        "non-existent world must hash to None (mirrors Universe::world_state_hash)"
     );
 
     // Property 2 — diverge host_b's spatial-side drone counts WITHOUT
@@ -5803,14 +5811,11 @@ fn spatial_world_state_hash_detects_drone_count_divergence() {
     }
     let hash_a_post = host_a.spatial().world_state_hash(host_a.universe(), world);
     let hash_b_post = host_b.spatial().world_state_hash(host_b.universe(), world);
-    assert_eq!(
-        hash_a_post, hash_a,
-        "SF1: untouched host's hash must not change"
-    );
+    assert_eq!(hash_a_post, hash_a, "untouched host's hash must not change");
     assert_ne!(
         hash_a_post, hash_b_post,
-        "SF1: drone-count divergence must change the per-world spatial hash. \
-         Pre-SF1 this divergence would silently escape the per-world checksum loop \
+        "drone-count divergence must change the per-world spatial hash. \
+         Without the spatial half it would silently escape the per-world checksum loop \
          (core-only `World::state_hash` doesn't cover spatial-owned state)."
     );
 }

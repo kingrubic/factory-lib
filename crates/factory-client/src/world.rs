@@ -208,12 +208,12 @@ pub struct ClientWorldMut<'a> {
     core: WorldMut<'a>,
     services: &'a mut ClientServices,
     requests: &'a mut ClientRequestBookkeeping,
-    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// The paired spatial driver, threaded
     /// alongside `core` so [`Self::commit_segment_batch`] can route
     /// through [`factory_spatial::SpatialSim::commit_segment_batch_paired`]
     /// (the canonical station-aware commit).
     spatial: &'a mut factory_spatial::SpatialSim,
-    /// Phase 2H — snapshot of `SimState.awaiting_resync` at the
+    /// Snapshot of `SimState.awaiting_resync` at the
     /// `world_mut()` entry point. Forwarded to [`WorldMutator`] so
     /// player-input gates can fire without a fresh `SimState`
     /// reborrow.
@@ -311,7 +311,7 @@ impl<'a> ClientWorldMut<'a> {
     pub fn remove_segment(&mut self, segment: SegmentId) -> bool {
         self.assert_not_resyncing("remove_segment");
         // World-scoped, exactly like `WorldMut::remove_segment`: a segment that
-        // isn't in this world is a no-op returning `false`. Gate the GH #133
+        // isn't in this world is a no-op returning `false`. Gate the drone-state
         // cleanup on the same membership check so it only ever touches a segment
         // we actually remove — `self.core.universe()` spans every world, so an
         // unguarded cleanup would scrub the drone state of a same-id-resolving
@@ -319,11 +319,11 @@ impl<'a> ClientWorldMut<'a> {
         if !self.core.contains_segment(segment) {
             return false;
         }
-        // GH #133: clean the paired drone network for this segment's stations
+        // Clean the paired drone network for this segment's stations
         // BEFORE the core remove (the cleanup reads core station arrays + the
         // spatial `station_index`), matching the per-station removal seam. The
         // helper self-gates on server-authoritative sims, so this is a no-op on
-        // a client mirror (byte-identical) but closes the wholesale-removal
+        // a client mirror but closes the wholesale-removal
         // leak on an authoritative sim — the listen-host (which funnels through
         // here) and a standalone authoritative client. `core` and `spatial` are
         // disjoint fields, so the borrows do not conflict.
@@ -619,8 +619,8 @@ impl<'a> ClientWorldMut<'a> {
     // Storage mutations.
     // -------------------------------------------------------------------------
 
-    // The 5 storage write op shims (set_slot, take_slot, move_stack,
-    // split_stack, push_stacks) were removed in PR4 — callers route
+    // There are deliberately no storage write op shims (set_slot,
+    // take_slot, move_stack, split_stack, push_stacks) — callers route
     // through `request_segment` (overlay-tracked, with predictions)
     // or `commit_segment_batch` (in-process, owned batch).
 }
@@ -906,7 +906,7 @@ impl<'a> ObservationRef<'a> {
 pub struct ObservationMut<'a> {
     services: &'a mut ClientServices,
     universe: &'a mut Universe,
-    /// factory-spatial Phase 7a-i: the paired spatial driver, threaded
+    /// The paired spatial driver, threaded
     /// alongside `universe` so station-observation syncs can join the
     /// spatial-owned `coordinates` / `network_id`.
     spatial: &'a factory_spatial::SpatialSim,

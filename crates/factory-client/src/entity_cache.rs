@@ -91,9 +91,9 @@ pub trait SyncFromSegment {
 }
 
 /// Sibling of [`SyncFromSegment`] for cache entries that also need
-/// spatial-owned per-station state (Phase 7a-i, closed-core boundary).
+/// spatial-owned per-station state.
 /// Currently only `StationCacheEntry` — its cached `StationInfo`
-/// carries `coordinates` / `network_id`, which relocated to
+/// carries `coordinates` / `network_id`, which live on
 /// `factory_spatial::SegmentStationSpatialIndex`.
 ///
 /// Migrate other entries here when they need spatial state; do **not**
@@ -413,8 +413,8 @@ where
     Id: EntityId,
     Entry: Default + SyncFromSegmentAndSpatial<Id = Id>,
 {
-    /// Spatial-aware sibling of [`EntityCache::sync_from_segment`]
-    /// (Phase 7a-i): joins `segment` with the segment's
+    /// Spatial-aware sibling of [`EntityCache::sync_from_segment`]:
+    /// joins `segment` with the segment's
     /// `SegmentSpatialState` for every observed id. Prune-on-`false`
     /// contract identical to `sync_from_segment`.
     pub fn sync_from_segment_and_spatial(
@@ -443,8 +443,8 @@ where
         }
     }
 
-    /// Spatial-aware sibling of [`EntityCache::sync_dirty_from_segment`]
-    /// (Phase 7a-i). Drains the dirty set; same prune-on-`false`
+    /// Spatial-aware sibling of [`EntityCache::sync_dirty_from_segment`].
+    /// Drains the dirty set; same prune-on-`false`
     /// contract.
     pub fn sync_dirty_from_segment_and_spatial(
         &mut self,

@@ -1,7 +1,7 @@
-//! Integration tests for Phase 7e-followup (#115): server/client
+//! Integration tests for server/client
 //! wire-envelope integration for `SpatialSegmentOp::SetStationDroneCount`.
 //!
-//! Covers the lifecycle scenarios from the design's §(l):
+//! Covers the lifecycle scenarios:
 //! - End-to-end wire flow: request → schedule → broadcast → apply → cache.
 //! - Cancel pre-apply via `ClientCancelScheduledMutation`.
 //! - Disconnect auto-cancel via `cancel_client_handles`.
@@ -276,17 +276,17 @@ fn cancel_pre_apply_removes_pending_entry() {
     );
 }
 
-/// Post-#118 review regression (#120): D6-symmetric explicit-cancel
+/// Regression pin: explicit-cancel
 /// routing for the spatial-segment family. If the target segment was
-/// tombstoned between schedule and the explicit cancel, the pre-fix
-/// path called `recipients_for_segment(universe, self, segment_id)`
-/// which resolved via `Universe::world_for_segment(...)` — returning
+/// tombstoned between schedule and the explicit cancel, a recipient
+/// lookup via `recipients_for_segment(universe, self, segment_id)`
+/// would resolve through `Universe::world_for_segment(...)` — returning
 /// `None` for tombstoned segments and yielding an empty recipient
 /// list. Clients holding the scheduled handle would never see the
 /// terminal `Cancelled` broadcast.
 ///
-/// Post-fix: `entry.owning_world` (captured at schedule time per the
-/// original D6 spatial-side fix on `ScheduledSpatialMutation`) routes
+/// `entry.owning_world` (captured at schedule time on
+/// `ScheduledSpatialMutation`) routes
 /// the cancel via `recipients_for_world(...)`, which is segment-
 /// tombstoning-invariant. Mirrors the apply-failure path tested by
 /// `apply_time_segment_missing_broadcasts_cancelled`.
@@ -346,8 +346,8 @@ fn explicit_cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
         .expect("expected BroadcastCancelled for the handle");
     assert!(
         recipients.contains(&client_handle),
-        "post-#120: subscriber MUST receive the cancel even when the segment is tombstoned — \
-         pre-fix the recipient list was empty, leaving the originator with a phantom \
+        "subscriber MUST receive the cancel even when the segment is tombstoned — \
+         an empty recipient list leaves the originator with a phantom \
          scheduled entry. Got {:?}",
         recipients
     );
@@ -481,12 +481,12 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
     }
 
     let tick_outputs = s.server.force_tick();
-    // D6 post-Phase-7 review: the BroadcastCancelled MUST reach the
-    // world's subscribers, NOT an empty list. Pre-fix
-    // `recipients_for_segment(...)` resolved via
+    // The BroadcastCancelled MUST reach the
+    // world's subscribers, NOT an empty list. A
+    // `recipients_for_segment(...)` lookup would resolve via
     // `Universe::world_for_segment(segment_id)` — but the segment was
-    // just tombstoned, so the lookup yielded `None` and the recipient
-    // list was empty. Post-D6 the owning_world is captured at schedule
+    // just tombstoned, so the lookup would yield `None` and the recipient
+    // list would be empty. The owning_world is captured at schedule
     // time and `recipients_for_world(owning_world)` routes correctly.
     let cancelled = tick_outputs
         .iter()
@@ -507,8 +507,8 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
         .expect("missing segment at apply time → BroadcastCancelled(ApplyFailed)");
     assert!(
         cancelled.0.contains(&client_handle),
-        "post-D6: BroadcastCancelled(ApplyFailed) for a tombstoned segment MUST route to the \
-         world's subscribers — pre-fix the recipient list was empty, leaving the originator \
+        "BroadcastCancelled(ApplyFailed) for a tombstoned segment MUST route to the \
+         world's subscribers — an empty recipient list leaves the originator \
          (and every other client) with a phantom scheduled entry."
     );
 }
@@ -577,8 +577,9 @@ fn awaiting_resync_schedule_rejected() {
 // phase adds drones, end state has both mutations visible.
 //
 // Note: the SpatialSegment wire-op family deliberately has no
-// `Pending` ref variant (Phase 7e dropped cross-batch ref support; see
-// `crates/factory-spatial/src/mutation.rs:88-95`), so the canonical
+// `Pending` ref variant (no cross-batch ref support; see the
+// `StationWireRef` rustdoc in `crates/factory-spatial/src/mutation.rs`),
+// so the canonical
 // "AddStation then SetStationDroneCount in the same batch" scenario is
 // impossible — `StationSpec.local_drones`/`global_drones` carry the
 // initial count on AddStation directly. This test instead exercises
@@ -799,7 +800,7 @@ fn build_spatial_world_bundle_includes_pending_mutations() {
 }
 
 // =============================================================================
-// 10. Codex DIFF SF2 — reject is NOT delivered to non-originating clients
+// 10. Reject is NOT delivered to non-originating clients
 // =============================================================================
 
 /// Two clients in the same world. Client A submits a request that
@@ -860,7 +861,7 @@ fn reject_not_delivered_to_non_originating_client() {
 }
 
 // =============================================================================
-// 11. Codex DIFF SF3 — SpatialTick.spatial_segment_mutations_applied
+// 11. SpatialTick.spatial_segment_mutations_applied
 // is filtered per-client by `assigned_worlds`
 // =============================================================================
 
@@ -927,7 +928,7 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
 }
 
 // =============================================================================
-// 12. Codex DIFF SF4 — client rehydrates `scheduled_spatial` from
+// 12. Client rehydrates `scheduled_spatial` from
 // `SpatialWorldBundle.pending_spatial_segment_mutations` on resync
 // =============================================================================
 
@@ -935,7 +936,7 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
 /// SpatialWorldBundle and exercise the client-side apply path
 /// (`apply_world_snapshot_bundle_immediate_inner`) that drains the new
 /// `pending_spatial_segment_mutations` field into `scheduled_spatial`.
-/// Verifies the post-rehydration entry has the same handle +
+/// Verifies the rehydrated entry has the same handle +
 /// apply_at_tick as the server's pending entry.
 #[test]
 fn client_resync_rehydrates_scheduled_spatial() {
@@ -1033,7 +1034,7 @@ fn client_resync_rehydrates_scheduled_spatial() {
 }
 
 // =============================================================================
-// 13. Codex DIFF SF1 — direct client-side test of
+// 13. Direct client-side test of
 // `apply_scheduled_spatial_mutations_impl`
 // =============================================================================
 //
@@ -1051,7 +1052,7 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
 
     let s = setup(1);
 
-    // Build the resync bundle pair just like SF4 above.
+    // Build the resync bundle pair just like the rehydration test above.
     let spatial_bundle = factory_server::build_spatial_world_bundle(
         s.server.universe(),
         s.server.sidecar(),
@@ -1149,19 +1150,19 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
 }
 
 // =============================================================================
-// 14. Post-Phase-7 review C1 regression — client-side cancel drain MUST
+// 14. Regression pin — client-side cancel drain MUST
 // remove the spatial entry from `scheduled_spatial`.
 // =============================================================================
 //
-// The Phase 7e-followup (#115) integration added `scheduled_spatial` as
-// a fourth client-side mutation queue but missed updating
-// `drain_pending_cancellations_sim_inner`. A `BroadcastCancelled` for a
-// `SpatialSegmentOp::SetStationDroneCount` therefore fell through to the
+// `scheduled_spatial` is
+// a fourth client-side mutation queue; if
+// `drain_pending_cancellations_sim_inner` loses its scheduled_spatial
+// scan block, a `BroadcastCancelled` for a
+// `SpatialSegmentOp::SetStationDroneCount` falls through to the
 // unknown-handle arm, leaving the entry in `scheduled_spatial` to apply
-// at `apply_at_tick` on the client while the server had already dropped
-// it — silent server/client lockstep desync. This regression test
-// fails without the four-line scheduled_spatial scan block added in
-// `drain_pending_cancellations_sim_inner`.
+// at `apply_at_tick` on the client while the server has already dropped
+// it — silent server/client lockstep desync. This test trips on that
+// regression.
 
 #[test]
 fn client_cancelled_drains_scheduled_spatial_before_apply() {

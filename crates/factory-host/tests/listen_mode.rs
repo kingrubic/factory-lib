@@ -257,7 +257,7 @@ fn listen_mode_cancel_scheduled_prevents_apply() {
 
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
-    // Phase 2F: cancel_at_tick = current_tick + effective_floor() must
+    // cancel_at_tick = current_tick + effective_floor() must
     // be strictly less than apply_at_tick. With effective_floor = 3,
     // schedule with delay 5 so the apply tick (= 5) lands strictly
     // after the cancel tick (= 3). delay = floor would land
@@ -901,7 +901,7 @@ fn power_topology_attach_syncs_observed_factory_cache() {
     );
 }
 
-/// Phase 7e-followup (#115): listen-host round-trip for the new
+/// Listen-host round-trip for the
 /// spatial-segment wire family. Submits a
 /// `LocalClientRequest::SpatialMutation` (SetStationDroneCount Add(3))
 /// after wire-flow-adding a station, advances ticks so the server

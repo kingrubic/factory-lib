@@ -1248,7 +1248,7 @@ impl ClientServices {
         // Render-overlay prediction reads `factory_buffer_state_caches`
         // — eager population must match the other factory-shaped
         // caches so a freshly-observed factory has buffer state ready
-        // for the overlay's resolvers (PR5+).
+        // for the overlay's resolvers.
         if let Some(cache) = factory_buffer_state_caches.get_mut(&segment_id) {
             cache.sync_from_segment(&segment, slot_limit_registry, tick);
         }
@@ -1934,7 +1934,7 @@ impl<'a> OverlayCacheView<'a> {
 
     /// Returns the cached [`FactoryBufferStateCacheEntry`] for
     /// `(segment, factory)`, or `None` if the factory isn't observed.
-    /// PR5 — used by `predict_factory_buffer_push` /
+    /// Used by `predict_factory_buffer_push` /
     /// `predict_factory_buffer_pull` overlay resolvers to look up the
     /// cached per-port `BufferSlotInfo`.
     pub(crate) fn observed_factory_buffer(
@@ -1947,7 +1947,7 @@ impl<'a> OverlayCacheView<'a> {
     }
 
     /// Returns the cached [`StationCacheEntry`] for `(segment, station)`,
-    /// or `None` if the station isn't observed. PR6 — used by
+    /// or `None` if the station isn't observed. Used by
     /// `predict_station_slot_add_items` / `predict_station_slot_remove_items`
     /// to look up the cached per-slot item count.
     pub(crate) fn observed_station(

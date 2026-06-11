@@ -8,7 +8,7 @@ use factory_protocol::SubscribeWorld;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_types::{ClientRequestId, SegmentId, WorldId};
 
-/// Test sugar: post-PR-E, registering a client + subscribing it to
+/// Test sugar: registering a client + subscribing it to
 /// worlds is two ServerInput inputs (`ClientConnected` then one
 /// `ClientSubscribeWorld` per world). This helper bundles them so
 /// existing tests don't have to scatter boilerplate.
