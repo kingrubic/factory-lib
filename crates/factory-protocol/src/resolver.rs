@@ -45,7 +45,7 @@ use crate::mutation::{SegmentIdMappings, SegmentMutationErrorKind};
 /// `None` covers every non-resolvable case — unknown handle,
 /// still-`Scheduled`, `Failed`. The resolver then inspects the returned
 /// [`AppliedMappings`] variant to enforce the same-segment / same-scope
-/// contract (§6.3) and surfaces per-op
+/// contract (server-roadmap.md §6.3) and surfaces per-op
 /// [`SegmentMutationErrorKind::UnresolvedHandle`] / `CrossSegmentRef` /
 /// `CrossScopeRef` failures accordingly.
 pub trait HandleMappingLookup {
@@ -426,8 +426,8 @@ macro_rules! rewrite_ref {
                 ) {
                     Ok((id, generation)) => {
                         // The `SegmentIdMappings` mirror keeps generations at
-                        // wire-width `u16` (#76); rehydrate the typed claim the
-                        // `External` variant now carries (#136).
+                        // wire-width `u16`; rehydrate the typed claim the
+                        // `External` variant carries.
                         *$r = $wire_ty::External {
                             id,
                             generation: <$gen_ty>::from_raw(generation),
@@ -1008,10 +1008,10 @@ mod tests {
         }
     }
 
-    /// Resolver half of the #149 wire chain: a cross-batch `FluidNodeIdRef`
-    /// resolves to `External { id, generation }` carrying the slot's REAL
-    /// generation from `SegmentIdMappings.fluid_nodes` (bumped on slot reuse),
-    /// not a hardcoded `0`.
+    /// Pins generation propagation through the resolver: a cross-batch
+    /// `FluidNodeIdRef` resolves to `External { id, generation }` carrying the
+    /// slot's REAL generation from `SegmentIdMappings.fluid_nodes` (bumped on
+    /// slot reuse), not a hardcoded `0`.
     #[test]
     fn fluid_node_cross_batch_ref_propagates_generation() {
         use factory_core::world::FluidNodeIdRef;

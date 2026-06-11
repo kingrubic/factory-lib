@@ -35,7 +35,7 @@ macro_rules! world_ops {
 /// disconnect it, and any still-live cross-batch ref the client is
 /// holding in its handle-mappings mirror is stale by definition.
 ///
-/// # u16 generation sidecar precondition (#76)
+/// # u16 generation sidecar precondition
 ///
 /// The per-entity generation sidecars used for wire-ABA validation are
 /// `u16`. ABA correctness requires that no client's view can be stale
@@ -87,9 +87,9 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// `factory_protocol` for uniform naming.
 pub use factory_core::world::UniverseContext;
 
-/// Phase 2I — per-world snapshot payload. Shipped per subscribed world
-/// during full resync (Phase 2J) and subscribe-driven resync flows.
-/// Discriminator on `ServerOutput::ResyncComplete` /
+/// Resync-flavor discriminator. Per-world snapshot payloads ship per
+/// subscribed world during full resync and subscribe-driven resync
+/// flows. Discriminator on `ServerOutput::ResyncComplete` /
 /// `ClientInput::ReceiveResyncComplete` (both live in
 /// `factory-server` and `factory-client` respectively, downstream of
 /// this crate) for the two resync flavors:
@@ -124,9 +124,8 @@ pub enum ResyncKind {
 /// `pending_world_mutations`, and `handle_id_mappings` fields — those
 /// decompose into the client's `ClientRequestBookkeeping`. The
 /// per-world drone/spatial half ships alongside this bundle as a
-/// `factory_spatial_protocol::SpatialWorldBundle` (factory-spatial
-/// Step 5a-ii); the Phase-2J wire-receive path applies both in
-/// `handle_world_snapshot_inner`.
+/// `factory_spatial_protocol::SpatialWorldBundle`; the client
+/// wire-receive path applies both in `handle_world_snapshot_inner`.
 ///
 /// **REPLACE semantics on apply**: every previously-installed segment
 /// for the bundle's `world_id` is dropped, the power half is
@@ -138,9 +137,9 @@ pub struct WorldSnapshotBundle {
     pub world_id: WorldId,
     pub world: factory_core::world::WorldSnapshot,
     pub segments: Vec<(SegmentId, factory_core::world::segment::Segment)>,
-    /// Universe tick the bundle was extracted at. Phase-2J uses this
-    /// to discard buffered `ServerTick`s with `tick <= at_tick`
-    /// (already covered by the snapshot).
+    /// Universe tick the bundle was extracted at. The client resync
+    /// path uses this to discard buffered `ServerTick`s with
+    /// `tick <= at_tick` (already covered by the snapshot).
     pub at_tick: Ticks,
     /// Mutations scheduled for this world but not yet applied. Client
     /// rehydrates its segment-scheduled queue from this list.
@@ -153,16 +152,6 @@ pub struct WorldSnapshotBundle {
     /// Client restores these into its local `handle_mappings` mirror
     /// so the resolver can resolve those refs at apply time.
     pub handle_id_mappings: Vec<(ScheduledMutationHandle, AppliedMappings)>,
-    // factory-spatial Step 5a-ii: the per-world drone/spatial resync
-    // surface (`active_flights_touching_world`,
-    // `pending_demand_expired_applies_touching_world`, and the 5a-i
-    // `segment_spatial_touching_world` sibling) regrouped out of this
-    // monolithic bundle into the sibling
-    // `factory_spatial_protocol::SpatialWorldBundle`, shipped alongside
-    // this `WorldSnapshotBundle` per subscribed world. Pure regrouping
-    // — same field types/values/order, only grouped into a second
-    // rkyv struct + a second wire envelope (PROTOCOL 25→26);
-    // simulation behavior byte-identical (wake_traj unchanged).
 }
 
 impl std::fmt::Debug for WorldSnapshotBundle {
@@ -192,10 +181,10 @@ impl std::fmt::Debug for WorldSnapshotBundle {
 // =============================================================================
 
 /// Per-handle terminal mapping payload, tagged with the wire family that
-/// allocated the handle. The B3 cross-batch resolver reads
-/// `Segment.segment_id` directly to enforce same-segment refs (§6.3);
-/// `World` and `Universe` arms exist so universe-tier ops can land later
-/// without further wire breaks.
+/// allocated the handle. The cross-batch resolver reads
+/// `Segment.segment_id` directly to enforce same-segment refs
+/// (`docs/claude/server-roadmap.md` §6.3); `World` and `Universe` arms
+/// exist so universe-tier ops can land later without further wire breaks.
 ///
 /// `World.mappings` is empty today (world-tier `PowerTopologyOp` carries
 /// only `PendingInBatch` refs, never `PendingInScheduled`). The arm is
@@ -203,9 +192,10 @@ impl std::fmt::Debug for WorldSnapshotBundle {
 /// without a second wire break.
 ///
 /// `Universe.mappings` is empty today (no universe-scoped wire ops
-/// exist). Reserved for §6.4.
+/// exist). Reserved for the universe-tier mutation family
+/// (`docs/claude/server-roadmap.md` §6.4).
 ///
-/// `SpatialSegment` (Phase 7e-followup — #115) is the terminal marker for
+/// `SpatialSegment` is the terminal marker for
 /// the spatial-wire family (`factory_spatial::mutation::SpatialSegmentOp`).
 /// Empty-payload by construction: `SpatialSegmentOp` has no `Add*`
 /// variants ⇒ no pending→real id remapping ⇒ no resolver lookup. The
@@ -225,7 +215,7 @@ pub enum AppliedMappings {
         mappings: WorldIdMappings,
     },
     Universe,
-    /// Phase 7e-followup (#115): spatial-segment family terminal marker.
+    /// Spatial-segment family terminal marker.
     /// See enum-level docstring for the empty-payload rationale.
     SpatialSegment {
         segment_id: SegmentId,
@@ -243,10 +233,9 @@ pub enum AppliedMappings {
 /// - Periodic universe-state checksum for desync detection.
 ///
 /// The per-tick drone outputs (broadcast-per-flight `FlightInfo` +
-/// `DemandExpired`) shed into the sibling
-/// `factory_spatial_protocol::SpatialTick` envelope in factory-spatial
-/// Step 5a-ii (the wire/save split); the embedder ships it alongside
-/// this `ServerTick`, paired by `tick`.
+/// cancel ops) ride the sibling
+/// `factory_spatial_protocol::SpatialTick` envelope; the embedder
+/// ships it alongside this `ServerTick`, paired by `tick`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick. Equals the paired
@@ -279,16 +268,9 @@ pub struct ServerTick {
     pub world_checksums: Vec<(WorldId, u64)>,
 }
 
-// factory-spatial Step 5a-ii: `DroneSegmentOutputs` moved verbatim to
-// the sibling `factory-spatial-protocol` crate
-// (`factory_spatial_protocol::DroneSegmentOutputs`) — `ServerTick`
-// shed its `drone_outputs` into the paired
-// `factory_spatial_protocol::SpatialTick` envelope. The rkyv byte
-// shape of the moved type is unchanged; only the owning crate moved.
-
 /// Welcome message sent after successful connection.
 ///
-/// Carries the current server tick. Per Phase 2B, `assigned_worlds`
+/// Carries the current server tick. `assigned_worlds`
 /// ships empty in perpetuity — the client drives subscription explicitly
 /// via `SubscribeWorld`, and the resync stream (`SendUniverseContext` +
 /// per-world `SendWorldSnapshot` + `ResyncComplete`) delivers state on
@@ -323,7 +305,7 @@ pub enum SubscribeRejectionReason {
     /// explicit rejection rather than a silent drop so the embedder /
     /// upstream client can observe the contract.
     UnknownClient,
-    /// Phase 2G — the client is in `AwaitingResync` and the server
+    /// The client is in `AwaitingResync` and the server
     /// rejects any ingress until a `ResyncComplete` resets the sync
     /// state. Clients should retry after the resync clears.
     AwaitingResync,
@@ -555,9 +537,7 @@ pub const PROTOCOL_VERSION: u32 = 34;
 // `SERVER_ORIGIN_PREFIX` all live in `factory-types` (the leaf
 // primitives crate) so both `factory-protocol` and
 // `factory-spatial-protocol` can name them without either depending on
-// the other. `ClientId` + `ScheduledMutationOrigin` were lifted by
-// Phase 7e (#108) of the closed-core boundary; the others predated.
-// Re-exported here so existing `factory_protocol::{ClientId,
+// the other. Re-exported here so existing `factory_protocol::{ClientId,
 // ScheduledMutationOrigin, ...}` import paths keep working.
 pub use factory_types::{
     ClientId, SERVER_ORIGIN_PREFIX, ScheduledMutationHandle, ScheduledMutationOrigin,
@@ -608,13 +588,13 @@ pub struct CancelScheduledMutation {
 
 /// Broadcast notification that a scheduled mutation was cancelled before
 /// its `apply_at_tick`. Receivers search their segment, power-topology,
-/// and universe-tier (Phase 2C) scheduled queues by handle and drop the
+/// and universe-tier scheduled queues by handle and drop the
 /// matching entry.
 ///
 /// Unified across families (segment + power-topology + universe-tier)
 /// because handles are unique across all three.
 ///
-/// **Phase 2F: tick-aligned cancellation.** Clients queue the cancel by
+/// **Tick-aligned cancellation.** Clients queue the cancel by
 /// [`Self::cancel_at_tick`] and apply it at that tick on their local
 /// clock, *not* on receipt. Synchronizes cancellation visuals across
 /// clients with different RTTs: every participant tears down the entry
@@ -629,10 +609,10 @@ pub struct Cancelled {
     pub handle: ScheduledMutationHandle,
     pub reason: CancellationReason,
     /// Tick at which clients apply this cancellation. Always
-    /// strictly less than the scheduled entry's `apply_at_tick` (codex
-    /// F11 / Decision 5 — the server validates and rejects with
+    /// strictly less than the scheduled entry's `apply_at_tick` —
+    /// the server validates and rejects with
     /// [`CancelError::TooLate`](../factory_server/enum.CancelError.html)
-    /// when the math doesn't hold).
+    /// when the math doesn't hold.
     pub cancel_at_tick: Ticks,
 }
 
@@ -656,11 +636,6 @@ mod tests {
 
         assert_eq!(archived.tick, 100);
     }
-
-    // factory-spatial Step 5a-ii: `drone_segment_outputs_rkyv_roundtrip`
-    // moved to `factory-spatial-protocol` alongside the moved
-    // `DroneSegmentOutputs` type (which `ServerTick` shed into
-    // `factory_spatial_protocol::SpatialTick`).
 
     #[test]
     fn mutation_cancelled_roundtrip() {

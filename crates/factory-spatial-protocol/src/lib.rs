@@ -1,33 +1,32 @@
-//! Spatial-tier network protocol messages for factory-lib
-//! (factory-spatial Step 5a-ii).
+//! Spatial-tier network protocol messages for factory-lib.
 //!
-//! Sibling of `factory-protocol`: both crates re-export `factory-core`
-//! types and add their own wire envelopes; **neither depends on the
+//! Sibling of `factory-protocol`: both crates re-export
+//! inherent-method-bearing types from lower crates and add their own
+//! wire envelopes; **neither depends on the
 //! other**. `factory-protocol` carries the topology/power/mutation
 //! wire surface; `factory-spatial-protocol` carries the drone/spatial
-//! wire + resync surface that left the core/protocol carriers in
-//! 5a-ii.
+//! wire + resync surface.
 //!
 //! The embedder composes both envelopes side-by-side, paired by `tick`
 //! / `world_id` (the server emits the spatial half **before** its core
 //! counterpart so the client ingests drone outputs before the paired
 //! core tick advances the sim — `docs/claude/drone-subsystem.md` §5a
 //! apply-ordering contract; the spatial layer is never injected into
-//! `core.run()`).
+//! the core run loop).
 //!
-//! The `Spatial*` re-exports are inherent-method-bearing `factory-core`
-//! types (same rationale as `factory-protocol`'s `UniverseContext`
-//! re-export: a `factory-core → factory-spatial-protocol` dependency
-//! would cycle). In factory-spatial Step 5c the three
-//! `pub use factory_core::world::Spatial*` lines re-point to
-//! `factory_spatial::*`; the wire byte-shape is path-independent.
+//! The `Spatial*` re-exports are inherent-method-bearing
+//! `factory-spatial` types (same rationale as `factory-protocol`'s
+//! `UniverseContext` re-export: a
+//! `factory-spatial → factory-spatial-protocol` dependency would
+//! cycle, so the types live in `factory-spatial` and are re-exported
+//! here; the wire byte-shape is crate-path-independent).
 
-// Phase 7e-followup (#115): the wire-envelope `mutation` module
-// relocated to `factory-spatial` so [`SpatialWorldBundle`]'s new
+// The wire-envelope `mutation` module lives in `factory-spatial` so
+// [`SpatialWorldBundle`]'s
 // `pending_spatial_segment_mutations` field can reference
 // `SpatialSegmentMutationScheduled` without cycling
 // `factory-spatial → factory-spatial-protocol`. Re-exported here for
-// API parity — consumers still see `factory_spatial_protocol::mutation::*`.
+// API parity — consumers see `factory_spatial_protocol::mutation::*`.
 pub use factory_spatial::mutation;
 
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
@@ -45,28 +44,20 @@ use std::sync::Arc;
 /// `flight.src.world` or `flight.dst.world`).
 ///
 /// Server-local segments source per-segment effects from `flights` via
-/// `Universe::enqueue_flight_events`; clients consume through the same
+/// `SpatialSim::enqueue_flight_events`; clients consume through the same
 /// entry-point in `apply_drone_outputs`. Cancellations apply through
-/// `Universe::queue_cancel` at `cancel.apply_at_tick`, stamped by the
+/// `SpatialSim::queue_cancel` at `cancel.apply_at_tick`, stamped by the
 /// server at emit time with `T_decide + drone_apply_delay`.
 ///
 /// Replay rejection runs at the bundle level via [`SpatialTick::tick`].
-///
-/// Created in factory-spatial Step 5a-ii (the wire/save split, moved
-/// verbatim from `factory_protocol::DroneSegmentOutputs`). In Step 5b
-/// (P-α) `demand_expirations` became `Vec<CancelOp>` (was
-/// `Vec<DemandExpired>`): the self-contained cancel rides the wire so
-/// the client's `Universe::cancel` sweep is lockstep-safe at every
-/// `drone_apply_delay` (SPATIAL_PROTOCOL_VERSION 1→2).
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
 pub struct DroneSegmentOutputs {
     /// One entry per scheduled flight; delivered to every client
     /// whose `assigned_worlds` covers either `flight.src.world` or
     /// `flight.dst.world`. Server-local segments source per-segment
-    /// effects from this list via `Universe::enqueue_flight_events`.
+    /// effects from this list via `SpatialSim::enqueue_flight_events`.
     pub flights: Vec<FlightInfo>,
-    /// Self-contained cancellation / conversion / age-out ops
-    /// (factory-spatial Step 5b — was `Vec<DemandExpired>`). Sourced
+    /// Self-contained cancellation / conversion / age-out ops. Sourced
     /// from the scheduler's `expire_old_demands` (AgedOut, `flight:
     /// None`) and from mutation-driven cleanup
     /// (`DroneNetwork::cleanup_for_removed_station` —
@@ -76,39 +67,38 @@ pub struct DroneSegmentOutputs {
     /// covers either endpoint world (resolved GC-independently from the
     /// op's own `flight` ref), with AgedOut entries falling back to
     /// `demander_segment.world`. Clients dedupe by `(network_id,
-    /// flight_id, disposition)` and apply via `Universe::queue_cancel`
-    /// — `Universe::cancel` reads only the op, never `active_flights`,
+    /// flight_id, disposition)` and apply via `SpatialSim::queue_cancel`
+    /// — `SpatialSim::cancel` reads only the op, never `active_flights`,
     /// so server and client sweep identically at every
     /// `drone_apply_delay`.
     pub demand_expirations: Vec<CancelOp>,
 }
 
-/// Per-tick spatial envelope (factory-spatial Step 5a-ii) — the
+/// Per-tick spatial envelope — the
 /// drone/spatial half of the per-tick wire, shipped alongside
-/// `factory_protocol::ServerTick` (which shed `drone_outputs` into
-/// this type). The server emits it **before** the paired `ServerTick`
+/// `factory_protocol::ServerTick`. The server emits it **before** the
+/// paired `ServerTick`
 /// so the client ingests `drone_outputs` (enqueue flight events /
 /// queue demand-expired applies) before the paired core
-/// `ReceiveTick` advances the sim — preserving the pre-5a-ii
-/// "drone outputs applied before `core.run()`" contract.
+/// `ReceiveTick` advances the sim — drone outputs apply before the
+/// core tick runs.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct SpatialTick {
     /// Simulation tick this spatial payload pairs with. Equals the
     /// paired `ServerTick::tick`. Doubles as the replay-rejection
     /// cursor for [`Self::drone_outputs`] — the client drops the
-    /// bundle if `tick <= last_drone_apply_tick` (the same single
-    /// cursor that gated `ServerTick.tick` pre-5a-ii; with reliable
+    /// bundle if `tick <= last_drone_apply_tick` (with reliable
     /// in-order transport and one `SpatialTick` per simulation tick
     /// this is sufficient replay protection).
     pub tick: Ticks,
     /// Per-tick drone outputs filtered to the client's
     /// `assigned_worlds`. See [`DroneSegmentOutputs`].
     pub drone_outputs: DroneSegmentOutputs,
-    // Phase 7e-followup (#115): test convenience — most tests only
+    // Test convenience: most tests only
     // care about `tick` + `drone_outputs`. See
-    // [`SpatialTick::new_drone_only`] for the back-compat constructor
-    // that defaults the new field to an empty `Arc<[_]>`.
-    /// Phase 7e-followup (#115): spatial-segment mutations applied this
+    // [`SpatialTick::new_drone_only`] for the constructor
+    // that defaults the remaining fields to empty `Arc<[_]>`s.
+    /// Spatial-segment mutations applied this
     /// tick. The server's authoritative result; clients use it to
     /// verify their local apply (lockstep determinism) and to ack
     /// originating requests. Filtered server-side per client by
@@ -120,20 +110,20 @@ pub struct SpatialTick {
     /// bucket is shared across every subscriber of that world without
     /// re-cloning the inner `AppliedSpatialSegmentMutation` payloads.
     pub spatial_segment_mutations_applied: Arc<[AppliedSpatialSegmentMutation]>,
-    /// Phase 7f / #109 — SF1: per-world spatial-side checksums, the
+    /// Per-world spatial-side checksums, the
     /// spatial sibling of `factory_protocol::ServerTick.world_checksums`.
     /// Hashed via [`factory_spatial::SpatialSim::world_state_hash`]
     /// (one rkyv serialize of the canonical per-world repr → xxh3).
     /// Non-empty only on `CHECKSUM_INTERVAL_TICKS`-cadenced ticks,
     /// **paired with `ServerTick.world_checksums` on the same
     /// simulation tick** (the server emits `SpatialTick` immediately
-    /// before the matching `ServerTick` per the existing pre-#109
+    /// before the matching `ServerTick` per the spatial-before-core
     /// emit-order contract). Filtered server-side per client by
     /// `assigned_worlds` (same per-world filter shape as
     /// `world_checksums`). Empty `Arc<[_]>` on off-cadence ticks.
     ///
-    /// Closes the per-world desync-detection coverage gap that the
-    /// closed-core boundary left open: `Universe::world_state_hash`
+    /// Without this field there is a per-world desync-detection
+    /// coverage gap: `Universe::world_state_hash`
     /// (→ `World::state_hash`) hashes core-only state, so spatial-
     /// owned per-station drone counts would silently escape the
     /// checksum loop. The client compares this field against its
@@ -145,16 +135,14 @@ pub struct SpatialTick {
 }
 
 impl SpatialTick {
-    /// Phase 7e-followup (#115) test convenience: build a
+    /// Test convenience: build a
     /// `SpatialTick` with no spatial-segment mutations applied
     /// **and no per-world spatial checksums** (both empty `Arc<[_]>`).
     /// Use for tests that only exercise the drone-outputs path;
     /// production / wire-end-to-end paths construct the struct
     /// directly so the `spatial_segment_mutations_applied` /
     /// `spatial_world_checksums` fields are explicit at the call
-    /// site. Phase 7f / #109 — SF1 extended this constructor to also
-    /// default the new `spatial_world_checksums` field; existing
-    /// test callers stay unchanged.
+    /// site.
     pub fn new_drone_only(tick: Ticks, drone_outputs: DroneSegmentOutputs) -> Self {
         Self {
             tick,
@@ -382,11 +370,10 @@ pub const SPATIAL_PROTOCOL_VERSION: u32 = 15;
 mod tests {
     use super::*;
 
-    /// Wire round-trip for the `DroneSegmentOutputs` bundle (moved
-    /// verbatim from `factory-protocol` in 5a-ii). Validates that the
+    /// Wire round-trip for the `DroneSegmentOutputs` bundle.
+    /// Validates that the
     /// FlightInfo payload survives rkyv serialize/deserialize
-    /// byte-for-byte. Catches schema regressions on the post-Phase-1.6E
-    /// wire shape.
+    /// byte-for-byte. Catches schema regressions on the wire shape.
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
         use factory_spatial_types::GlobalPosition;
@@ -445,9 +432,9 @@ mod tests {
         assert!(archived.spatial_world_checksums.is_empty());
     }
 
-    /// Phase 7f / #109 — SF1: round-trip with a non-empty
+    /// Round-trip with a non-empty
     /// `spatial_world_checksums` payload. Catches schema regressions
-    /// on the new wire field shape (`(WorldId, u64)` tuples on the
+    /// on the wire field shape (`(WorldId, u64)` tuples on the
     /// `Arc<[_]>` carrier). Native-side deserialize verifies the full
     /// tuple values survive byte-for-byte.
     #[test]

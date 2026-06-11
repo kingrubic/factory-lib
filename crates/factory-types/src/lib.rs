@@ -24,7 +24,7 @@ use serde::{Deserialize, Serialize};
 /// small integer usable as a direct index into a [`Vec`]-backed container.
 /// "Dense" here means the expected allocation pattern packs live values
 /// contiguously near index 0 — not that ids are monotonic. Slots are
-/// reused via `DenseMap::allocate`'s min-first free list (see #71 in
+/// reused via `DenseMap::allocate`'s min-first free list (in
 /// factory-core), and `DenseMap::compact_tail` relies on that packing to
 /// reclaim trailing memory. Ids are therefore *not* monotonic; a freed id
 /// can be reissued to a new value.
@@ -45,7 +45,7 @@ use serde::{Deserialize, Serialize};
 /// `DenseId` carries no generation — slot reuse means a freed id and a
 /// later-allocated id can share the same bit pattern. Callers that need
 /// ABA detection must pair the id with a per-slot generation sidecar (see
-/// `factory-core::world::ref_validation` and umbrella #72) or use a
+/// `factory-core::world::ref_validation`) or use a
 /// generational SoA container.
 pub trait DenseId: Copy {
     fn to_index(self) -> usize;
@@ -162,12 +162,12 @@ macro_rules! define_ref_type {
     };
 }
 
-/// Defines a generation-counter newtype (#135) — a `#[repr(transparent)]`
+/// Defines a generation-counter newtype — a `#[repr(transparent)]`
 /// wrapper over `u16` for an ABA-defense generation sidecar.
 ///
 /// Most sidecars are the `generations` column of a `TombstonedArrays` SoA
 /// container, but the pattern also serves the `BTreeMap`-graph parallel `Vec`
-/// sidecar `FluidNodeGeneration` (#149). Distinct per container so the type
+/// sidecar `FluidNodeGeneration`. Distinct per container so the type
 /// system blocks cross-wiring one sidecar's generation into another, at
 /// **0 runtime cost** (byte-identical archive; lowered back to `u16` at wire
 /// ingress via the generated `From<Self> for u16`, which
@@ -175,7 +175,7 @@ macro_rules! define_ref_type {
 /// `Into<u16>` bound).
 ///
 /// Unlike [`define_simple_id!`] a generation is a wrapping counter — no `NONE`
-/// sentinel, no `DenseId` — and its inner field is **private** (#132): the
+/// sentinel, no `DenseId` — and its inner field is **private**: the
 /// storage column is the only in-sim producer of a non-trivial stamp.
 /// Constructed via `ZERO` (fresh slot) or `bumped` (slot reuse). Copies
 /// `define_simple_id!`'s exact derive + rkyv attribute so the archived layout
@@ -219,14 +219,14 @@ macro_rules! define_generation {
             /// the wire-ingress resolver (which reconstructs typed refs from the
             /// `u16` generations carried in `SegmentIdMappings`) and tests; the
             /// storage column remains the sole in-sim producer of a non-trivial
-            /// stamp (#132). Not a general-purpose constructor.
+            /// stamp. Not a general-purpose constructor.
             #[inline]
             pub const fn from_raw(raw: u16) -> Self {
                 $name(raw)
             }
 
             /// The next generation on slot **reuse** (wrapping). Wraparound is
-            /// unreachable within the liveness window — see the #76
+            /// unreachable within the liveness window — see the
             /// drift-threshold precondition at `LIVENESS_TIMEOUT_TICKS`.
             #[inline]
             pub const fn bumped(self) -> Self {
@@ -461,9 +461,9 @@ impl BeltId {
     /// Creates a new belt ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedBeltRef`, which
+    /// at wire ingress: `Universe::validate_belt_ref` (factory-core)
     /// compares a claimed generation against the per-slot sidecar inside
-    /// `BeltSleepArrays`. See #80.
+    /// `BeltSleepArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -482,9 +482,9 @@ impl RouterId {
     /// Creates a new router ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedRouterRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `RouterArrays`. See #79.
+    /// at wire ingress: `Universe::validate_router_ref` (factory-core)
+    /// compares a claimed generation against the per-slot sidecar
+    /// inside `RouterArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -503,9 +503,9 @@ impl StorageId {
     /// Creates a new storage ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedStorageRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `StorageArrays`. See #77.
+    /// at wire ingress: `Universe::validate_storage_ref` (factory-core)
+    /// compares a claimed generation against the per-slot sidecar
+    /// inside `StorageArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -524,9 +524,9 @@ impl ConnectionBufferId {
     /// Creates a new connection buffer ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedConnectionBufferRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `ConnectionBufferArrays`. See #78.
+    /// at wire ingress: `Universe::validate_connection_buffer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `ConnectionBufferArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -549,9 +549,9 @@ impl FactoryId {
     /// Creates a new factory ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedFactoryRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `FactoryArrays`. See #81.
+    /// at wire ingress: `Universe::validate_factory_ref` (factory-core)
+    /// compares a claimed generation against the per-slot sidecar
+    /// inside `FactoryArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -584,17 +584,15 @@ define_ref_type!(PowerConsumerRef, PowerConsumerId);
 /// Generic segment-local logistics-port identity: a `(station, slot)`
 /// endpoint that participates in belt topology.
 ///
-/// Replaces the former `NodeId::StationSlot(StationId, StationSlotId)`
-/// two-field node-enum variant (Step 3 of the factory-spatial
-/// extraction). Segment-local — station slots only participate in belt
+/// Segment-local — station slots only participate in belt
 /// topology within their containing segment. Pair with a `SegmentId`
 /// (see `factory-core`'s `CorePort`) for cross-segment references,
 /// mirroring the `*Id` vs `*Ref` convention; cross-segment station
 /// coordination uses [`StationRef`] directly in drone messages.
 ///
-/// `station` is declared before `slot` so the derived `Hash`/`Eq` and
-/// the rkyv field order match the legacy `(StationId, StationSlotId)`
-/// tuple element order exactly.
+/// Field order (`station` before `slot`) is load-bearing: the derived
+/// `Hash`/`Eq` and the rkyv archived layout follow declaration order,
+/// so reordering is a wire-format change.
 #[derive(
     Debug,
     Clone,
@@ -648,7 +646,7 @@ pub enum NodeId {
 define_simple_id!(SlotLimitConfigId, u32);
 
 // =============================================================================
-// Generation newtypes (ABA-defense sidecar values, #135)
+// Generation newtypes (ABA-defense sidecar values)
 // =============================================================================
 //
 // One `#[repr(transparent)]` newtype per `TombstonedArrays` generation sidecar,
@@ -665,16 +663,17 @@ define_generation!(
     /// and re-checked against the column at apply time (`station_aba_ok`), on
     /// top of the shared wire-ingress `validate_station_ref` path. The archived
     /// layout matches a plain `u16` (rkyv emits a single-field `#[repr(C)]`
-    /// wrapper over `ArchivedU16`), so it is byte-identical on the wire — no
-    /// SAVE/PROTOCOL bump. #123/#135.
+    /// wrapper over `ArchivedU16`), so it is byte-identical on the wire to a
+    /// bare `u16`.
     StationGeneration
 );
 
 define_generation!(
     /// ABA-defense generation for `StationPowerBuffers` (`PowerConsumerId`).
     ///
-    /// Sibling of [`StationGeneration`]: the #123/#130 docs name this exact
-    /// pair as the cross-confusion the distinct newtypes prevent. Wire-ingress
+    /// Sibling of [`StationGeneration`] — keeping the two as distinct
+    /// newtypes prevents cross-wiring a station stamp into a
+    /// power-consumer check (and vice versa). Wire-ingress
     /// only (`validate_power_consumer_ref`) — never rides a deferred carrier.
     PowerConsumerGeneration
 );
@@ -753,7 +752,7 @@ define_generation!(
     /// ABA-defense generation for `FluidNodeGraph`'s node-ID slots (`FluidNodeId`).
     ///
     /// Unlike the other generation newtypes this rides a `BTreeMap`-backed node
-    /// graph, not a `TombstonedArrays` SoA column (#149): the sidecar is a
+    /// graph, not a `TombstonedArrays` SoA column: the sidecar is a
     /// parallel `Vec<FluidNodeGeneration>` indexed by `FluidNodeId`, sized to
     /// the graph's high-water mark and bounded by peak concurrent node count via
     /// lowest-first free-list reuse. Bumped on slot reuse; checked at wire
@@ -768,9 +767,9 @@ define_generation!(
 define_simple_id!(
     /// Identifier for a world within a `Universe`.
     ///
-    /// # ABA reuse hazard (Phase 3D onward)
+    /// # ABA reuse hazard
     ///
-    /// Worlds **may be removed** via `UniverseOp::RemoveWorld` (Phase 3D).
+    /// Worlds **may be removed** via `UniverseOp::RemoveWorld`.
     /// Removal goes through `Universe::remove_world_cache`, which calls
     /// `DenseMap::remove` on the universe's `worlds` map. The `DenseMap`
     /// recycles freed slot indices on the next `allocate_with`, so a
@@ -792,7 +791,7 @@ define_simple_id!(
     /// following the pattern documented for segment-local IDs
     /// (`docs/claude/id-generation.md`) and the
     /// `drone_network_generations` precedent on `Universe`. Tracked
-    /// under the `world-id-aba-sidecar` item in
+    /// in #140 (`world-id-aba-sidecar`, under the #137 umbrella); see
     /// `docs/claude/server-roadmap.md` §9.
     WorldId,
     u16
@@ -908,9 +907,9 @@ impl PowerConsumerId {
     /// Creates a new power consumer ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedPowerConsumerRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `StationPowerBuffers`. See #82.
+    /// at wire ingress: `Universe::validate_power_consumer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `StationPowerBuffers`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -933,9 +932,9 @@ impl EnergyBufferId {
     /// Creates a new energy buffer ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedEnergyBufferRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `EnergyBufferArrays`. See #83.
+    /// at wire ingress: `Universe::validate_energy_buffer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `EnergyBufferArrays`.
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -952,7 +951,7 @@ impl PassiveConsumerId {
     /// Creates a new passive consumer ID at the given slot index.
     ///
     /// Narrow id — no generation field. See
-    /// `factory-core::world::ref_validation::ValidatedPassiveConsumerRef`.
+    /// `Universe::validate_passive_consumer_ref` (factory-core).
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -968,7 +967,7 @@ impl ActivePowerBufferId {
     /// Creates a new active power buffer ID at the given slot index.
     ///
     /// Narrow id — no generation field. See
-    /// `factory-core::world::ref_validation::ValidatedActivePowerBufferRef`.
+    /// `Universe::validate_active_power_buffer_ref` (factory-core).
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -984,7 +983,7 @@ impl PassiveGeneratorId {
     /// Creates a new passive generator ID at the given slot index.
     ///
     /// Narrow id — no generation field. See
-    /// `factory-core::world::ref_validation::ValidatedPassiveGeneratorRef`.
+    /// `Universe::validate_passive_generator_ref` (factory-core).
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -1000,7 +999,7 @@ impl CyclicGeneratorId {
     /// Creates a new cyclic generator ID at the given slot index.
     ///
     /// Narrow id — no generation field. See
-    /// `factory-core::world::ref_validation::ValidatedCyclicGeneratorRef`.
+    /// `Universe::validate_cyclic_generator_ref` (factory-core).
     #[inline]
     pub const fn new(idx: u32) -> Self {
         Self(idx)
@@ -1163,9 +1162,9 @@ impl FluidTankId {
     /// Creates a new fluid tank ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedFluidTankRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `FluidTankArrays`. See #82.
+    /// at wire ingress: `Universe::validate_fluid_tank_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `FluidTankArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1184,9 +1183,9 @@ impl PassiveFluidSourceId {
     /// Creates a new passive fluid source ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedPassiveFluidSourceRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `PassiveFluidSourceArrays`. See #82.
+    /// at wire ingress: `Universe::validate_passive_fluid_source_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `PassiveFluidSourceArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1205,9 +1204,9 @@ impl FluidConsumerId {
     /// Creates a new fluid consumer ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedFluidConsumerRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `FluidConsumerBufferArrays`. See #90.
+    /// at wire ingress: `Universe::validate_fluid_consumer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `FluidConsumerBufferArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1226,9 +1225,9 @@ impl FluidProducerId {
     /// Creates a new fluid producer ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedFluidProducerRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `FluidProducerBufferArrays`. See #90.
+    /// at wire ingress: `Universe::validate_fluid_producer_ref`
+    /// (factory-core) compares a claimed generation against the per-slot
+    /// sidecar inside `FluidProducerBufferArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1333,9 +1332,9 @@ impl StationId {
     /// Creates a new station ID at the given slot index.
     ///
     /// Narrow id — no generation field. Wire-level ABA protection lives
-    /// in `factory-core::world::ref_validation::ValidatedStationRef`,
-    /// which compares a claimed generation against the per-slot sidecar
-    /// inside `SegmentStationArrays`. See #83.
+    /// at wire ingress: `Universe::validate_station_ref` (factory-core)
+    /// compares a claimed generation against the per-slot sidecar
+    /// inside `SegmentStationArrays`.
     #[inline]
     pub const fn new(idx: u16) -> Self {
         Self(idx)
@@ -1579,7 +1578,8 @@ pub struct ResearchContribution {
     PartialEq,
     Eq,
     // `Ord` so `(SegmentId, StationId, TransportMode)` can key the
-    // deterministic BTreeMaps in the GH #156 enqueue availability gate.
+    // deterministic BTreeMaps in factory-spatial's enqueue
+    // availability gate.
     PartialOrd,
     Ord,
     Hash,
@@ -1681,7 +1681,7 @@ impl ScheduledMutationHandle {
 ///
 /// Lives in `factory-types` (the leaf primitives crate) so both
 /// `factory-protocol` and `factory-spatial-protocol` can name it without
-/// either depending on the other (Phase 7e — closed-core boundary lift).
+/// either depending on the other.
 #[derive(
     Archive,
     RkyvDeserialize,
@@ -1703,7 +1703,7 @@ pub struct ClientId(pub u64);
 ///
 /// Lives in `factory-types` (the leaf primitives crate) for the same
 /// reason as [`ClientId`]: both protocol crates name it without depending
-/// on each other (Phase 7e — closed-core boundary lift).
+/// on each other.
 #[derive(
     Archive,
     RkyvDeserialize,

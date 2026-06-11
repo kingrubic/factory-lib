@@ -11,7 +11,7 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 // =============================================================================
-// Phase 1.6 — Per-flight broadcast wire surface
+// Per-flight broadcast wire surface
 // =============================================================================
 
 /// Direction of cargo flow on a flight, distinct from [`TransportMode`]
@@ -38,14 +38,13 @@ pub enum FlightDirection {
 /// This is the **wire-format** disposition — distinct from
 /// `FlightCleanupDisposition`, which describes how a
 /// flight cleanup pass resolved an in-flight drone (subset of variants
-/// here). Phase 1.6 carries the wire-format disposition on
-/// [`DemandExpired`] so per-segment apply-time logic can branch on the
+/// here). Carrying the wire-format disposition on
+/// [`DemandExpired`] lets per-segment apply-time logic branch on the
 /// same enum the server emitted, including the pre-dispatch /
 /// age-based-expiry case which has no flight to clean up.
 ///
-/// Disposition matrix (from `docs/claude/drone-subsystem.md` §"Phase
-/// 1.6 (Path B)"; post-Phase-7b the sweep mask vocab is substrate-
-/// only `{EnergyWithdraw, Withdraw, Deposit}` + parallel spatial
+/// Disposition matrix (the sweep mask vocab is the substrate
+/// `{EnergyWithdraw, Withdraw, Deposit}` + the parallel spatial
 /// `{Dispatch, Return}` — see
 /// `factory_spatial::sim::cancel_sweep_kinds` for the full
 /// disposition→mask table):
@@ -53,7 +52,7 @@ pub enum FlightDirection {
 /// | Variant | When emitted | Apply effects |
 /// |---|---|---|
 /// | `OwnerKilledOutbound` | Owner=src removed during Outbound | Drop all queued substrate effects (`EnergyWithdraw` + `Withdraw` + `Deposit`) + spatial scheduler events (`Dispatch` + `Return`) for `flight_id`; clear demander `pending_request`; mark `active_flights` Cancelled |
-/// | `OwnerKilledReturning` | Owner=src removed during Returning | Drop queued spatial `Return` event for `flight_id` (substrate side has no `Return` post-7b); mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
+/// | `OwnerKilledReturning` | Owner=src removed during Returning | Drop queued spatial `Return` event for `flight_id` (the substrate lane has no `Return` kind); mark `active_flights` DeliveryComplete (cargo already delivered; no demander reservation release) |
 /// | `Converted { new_return_tick }` | Other endpoint removed during Outbound | Drop queued substrate cargo effects (`Withdraw` + `Deposit`) + spatial `Return` for `flight_id`; clear demander `pending_request`; re-queue spatial `Return` at `new_return_tick`; mark `active_flights` ConvertedReturning |
 /// | `AgedOut` | `pending_demands` aged past expiry without being scheduled | Clear demander `pending_request`; no flight ever existed |
 ///
@@ -83,27 +82,24 @@ pub enum FlightDisposition {
     AgedOut,
 }
 
-/// Single source of truth on the wire for a drone flight — Phase 1.6
-/// (Path B) consolidation of `DispatchNotification` + `CargoPickup` +
-/// `CargoDelivery` + `DroneReturn` into one broadcast-per-flight
-/// payload. Recipients with subscriptions to either `src.world` or
+/// Single source of truth on the wire for a drone flight — one
+/// broadcast-per-flight payload covering dispatch, pickup, delivery,
+/// and return. Recipients with subscriptions to either `src.world` or
 /// `dst.world` derive per-segment effects locally via the
-/// `SpatialSim::enqueue_outputs` bucketing path (formerly
-/// `enqueue_flight_events` per-flight; per-tick `drain_effects_at`
-/// on the substrate side, `drain_scheduler_events_at` on the spatial
-/// side).
+/// `SpatialSim::enqueue_outputs` bucketing path (per-tick
+/// `drain_effects_at` on the substrate side,
+/// `drain_scheduler_events_at` on the spatial side).
 ///
 /// Carries every tick the flight touches a segment so a destination-
 /// only client (subscribed to `dst.world` but not `src.world`) can
 /// schedule the dst-side delivery without needing the source-segment
-/// view. Same FlightInfo is consumed by the server's own segments —
-/// the server does not double-emit the legacy narrow kinds to its own
-/// queues.
+/// view. The server's own segments consume the same `FlightInfo` —
+/// there is no separate server-side event shape.
 ///
-/// Inserted into `Universe::active_flights` on
-/// receipt; auto-cleaned past `return_tick + small_margin` by the
-/// universe's per-tick maintenance pass. Status mutates on
-/// [`DemandExpired`] arrival.
+/// Inserted into `SpatialSim::active_flights` on
+/// receipt; auto-cleaned past `return_tick + margin` by the
+/// `SpatialSim::cleanup_completed_flights` maintenance pass. Status
+/// mutates on [`DemandExpired`] arrival.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct FlightInfo {
     /// Network-local flight identifier — uniquely names this flight
@@ -148,14 +144,6 @@ pub struct FlightInfo {
     /// Tick at which the drone arrives back at `src`.
     pub return_tick: Ticks,
 }
-
-// `DroneEventKind` (the legacy per-segment apply-queue tag) was removed
-// in Step 1 of the factory-spatial extraction: the apply queue is now
-// the generic [`crate::drone::EnqueuedEffect`] (a [`crate::drone::CoreEffect`]
-// + [`crate::drone::EffectKind`] tag + correlation), with no inlined
-// `FlightInfo`. The flight → per-effect resolution lives in
-// `crate::world` (`core_effect_for`); the per-variant effect summary is
-// documented on [`crate::drone::CoreEffect`].
 
 // =============================================================================
 // Capacity Updates (Supplier → Network → All Segments)
@@ -215,9 +203,9 @@ pub struct CapacityUpdate {
 /// `available_local_drones` / `available_global_drones` carry the
 /// demander's actual drone count so the network's `schedule_pull_trips`
 /// can reserve drones across multiple matched demands from the same
-/// demander in a single scheduling pass — preventing the over-scheduling
-/// race that the pre-1.6 `DispatchFailure` recovery path used to clean
-/// up.
+/// demander in a single scheduling pass — preventing an over-scheduling
+/// race that would otherwise dispatch more drones than the demander
+/// owns.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DemandRequest {
     /// Unique identifier for tracking this request.
@@ -255,12 +243,11 @@ pub struct DemandRequest {
 
 /// Segment reports it cannot execute a dispatch.
 ///
-/// **Inert post-Phase-1.6.** The reservation-based scheduler (`fulfill_demand`)
+/// **Inert.** The reservation-based scheduler (`fulfill_demand`)
 /// pre-decrements supplier drones+energy in the `SupplierCache` and tracks
 /// PULL-side demander drones in a per-pass map, so the dispatch-tick
 /// substrate `PortEnergyWithdraw` + spatial `SchedulerEventKind::Dispatch`
-/// pair (post-Phase-7b — was the single `CoreEffect::StationDrone Out`
-/// pre-#105) is infallible. No callsite emits
+/// pair is infallible. No callsite emits
 /// `DispatchFailure` today; the type and the
 /// `DroneNetwork::handle_dispatch_failures` path are kept to preserve the IPC
 /// channel shape and ease re-introduction if a runtime recovery loop is ever
@@ -291,14 +278,15 @@ pub enum DispatchFailureReason {
 /// Network informs the segments touching a flight (or a never-dispatched
 /// demand) that the demand has been cancelled or converted.
 ///
-/// Post-Phase-1.6E this is a **broadcast-per-flight** payload: the
-/// server fans it out to every client whose `assigned_worlds` covers
-/// either `flight.src.world` or `flight.dst.world` (resolved from the
-/// universe's `active_flights` registry at bucketing time). For the
-/// pre-dispatch [`FlightDisposition::AgedOut`] case there is no flight
-/// to look up, so the routing falls back to `demander_segment.world`.
+/// Wire-stable cancellation ingress: `SpatialSim::apply_demand_expired`
+/// composes a self-contained [`CancelOp`] from this payload plus the
+/// receiver-installed `active_flights` entry, then runs the generic
+/// cancel lane. The broadcast cancel lane itself carries [`CancelOp`]
+/// (the superset sibling, which embeds its own flight ref for routing —
+/// for the pre-dispatch [`FlightDisposition::AgedOut`] case there is no
+/// flight, so routing falls back to `demander_segment`'s world).
 ///
-/// Emitted in three situations:
+/// The dispositions arise from:
 /// * `expire_old_demands` — a `pending_demand` aged past the network's
 ///   threshold without being matched (disposition `AgedOut`).
 /// * `cleanup_for_removed_station` — owner removed during Outbound
@@ -307,8 +295,8 @@ pub enum DispatchFailureReason {
 ///   (`Converted`).
 ///
 /// The segment-side timeout sweep (`DEMAND_REQUEST_TIMEOUT`) is a
-/// strictly later safety net for true pipeline message loss; this
-/// channel is the primary cancellation path.
+/// strictly later safety net for true pipeline message loss; the cancel
+/// lane is the primary cancellation path.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct DemandExpired {
     /// The request that was dropped without dispatch (or whose flight
@@ -370,8 +358,8 @@ mod tests {
         assert_eq!(update.available_global_drones, 2);
     }
 
-    /// Phase 1.6D — wire round-trip for `FlightInfo`. Catches
-    /// schema-shape regressions when fields are added or reordered.
+    /// Wire round-trip for `FlightInfo`. Catches schema-shape
+    /// regressions when fields are added or reordered.
     #[test]
     fn flight_info_round_trip() {
         let flight = FlightInfo {
@@ -407,8 +395,8 @@ mod tests {
         assert_eq!(flight, rt);
     }
 
-    /// Phase 1.6D — wire round-trip for the extended `DemandExpired`,
-    /// covering `Converted { new_return_tick }` and the
+    /// Wire round-trip for `DemandExpired`, covering
+    /// `Converted { new_return_tick }` and the
     /// `flight_id == NONE` AgedOut sentinel path.
     #[test]
     fn demand_expired_round_trip_converted_and_aged_out() {
@@ -446,22 +434,20 @@ mod tests {
 }
 
 // =============================================================================
-// Cancel-lane wire carriers (GH #150 review: consumer vocabulary, moved out
-// of factory-core — core never reads these; they ride the Spatial*/
-// SpatialTick/DroneSegmentOutputs carriers next to their subset sibling
-// DemandExpired)
+// Cancel-lane wire carriers (consumer vocabulary — core never reads these;
+// they ride the Spatial*/SpatialTick/DroneSegmentOutputs carriers next to
+// their subset sibling DemandExpired)
 // =============================================================================
 
-/// Cancel-lane op — **self-contained** as of factory-spatial Step 5b
-/// (P-α). A strict superset of [`DemandExpired`]
-/// (the same six fields) plus the emission-composed [`CancelFlightRef`],
-/// so `SpatialSim::cancel` (factory-spatial Step 5c-ii) no longer reads the render-only
-/// `active_flights` registry: the sweep-segment set (step 3) and the
-/// `Converted` Return owner triple (step 5) are derived entirely from
-/// [`Self::flight`], which the server composes at emission from the
-/// authoritative `FlightArrays` row (and which now rides the post-5a
-/// spatial wire/save carriers, making the cancel sweep lockstep-safe at
-/// every `drone_apply_delay` — the round-4 resolution). `rkyv`-derived
+/// Cancel-lane op — **self-contained**: a strict superset of
+/// [`DemandExpired`] (the same six fields) plus the emission-composed
+/// [`CancelFlightRef`], so `SpatialSim::cancel` never reads the
+/// render-only `active_flights` registry. The sweep-segment set
+/// (cancel step 3) and the `Converted` Return owner triple (step 5)
+/// are derived entirely from [`Self::flight`], which the server
+/// composes at emission from the authoritative `FlightArrays` row;
+/// riding the spatial wire/save carriers keeps the cancel sweep
+/// lockstep-safe at every `drone_apply_delay`. `rkyv`-derived
 /// because the `pending_demand_expired_applies` queue + the
 /// `Spatial*`/`SpatialTick`/`DroneSegmentOutputs` carriers hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -479,11 +465,11 @@ pub struct CancelOp {
     /// `None` ⇒ `AgedOut` (no flight; `cancel()` step 2 returns before
     /// step 3). For kill/convert this is always `Some` — composed at
     /// emission from the live `FlightArrays` row (server scheduler /
-    /// cleanup) or, on the synchronous-test ingress, from the
-    /// just-upserted `active_flights` entry. Value-identical to what
-    /// the deleted `active_flights[(net,fid)].flight` lookup yielded.
+    /// cleanup) or, on the synchronous ingress
+    /// (`SpatialSim::apply_demand_expired`), from the just-upserted
+    /// `active_flights` entry.
     pub flight: Option<CancelFlightRef>,
-    /// GH #156 (scheduler pipeline): `true` iff this cancel targets a
+    /// `true` iff this cancel targets a
     /// flight that was **never enqueued** on either peer — the target
     /// sat in the server's decided-but-not-yet-enqueued
     /// `pending_outputs` when the cancel was composed (a between-tick
@@ -507,9 +493,8 @@ pub struct CancelOp {
     pub target_never_enqueued: bool,
 }
 
-/// The exact — and only — flight identity `SpatialSim::cancel`
-/// (factory-spatial Step 5c-ii) needs
-/// once it stops reading `active_flights`: the sweep endpoints (step 3:
+/// The exact — and only — flight identity `SpatialSim::cancel` needs
+/// without reading `active_flights`: the sweep endpoints (cancel step 3:
 /// `src_segment`/`dst_segment`) and the `Converted` Return owner triple
 /// (step 5 / `core_effect_for(Return,…)`: `src_segment`, `src_station`,
 /// `transport_mode`). Composed where the authoritative flight row is

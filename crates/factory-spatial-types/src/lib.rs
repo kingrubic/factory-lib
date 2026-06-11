@@ -1,16 +1,12 @@
 //! Spatial primitive types for factory-lib.
 //!
-//! The leaf "types" crate of the factory-spatial extraction (Step 4b):
-//! world/local coordinates and global position, relocated **verbatim**
-//! out of `factory-types` so the spatial layer owns its own primitives
+//! The leaf "types" crate of the spatial layer: world/local coordinates
+//! and global position. Keeping these in a leaf crate lets the spatial
+//! layer own its own primitives — and lets `factory-core` name them —
 //! without `factory-core` gaining a `factory-spatial` (driver) edge.
 //!
 //! These types are determinism-inert: no `Ord`, never used as a
 //! map key or ordering input, never read by the closed core tick.
-//! Their rkyv archived layout is byte-identical to the former
-//! `factory_types::*` definitions (same fields, order, derives, and the
-//! shared workspace `rkyv` version), so save/state hashes are unchanged
-//! by the relocation.
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -114,9 +110,9 @@ impl LocalCoords {
 /// [`WorldCoords`] are equal; otherwise transport is `TransportMode::Global`
 /// and distance is measured between the two worlds.
 ///
-/// Moving the validation into the type system means the ambiguity in the old
-/// `Coordinates` struct — which carried both local and global fields flat and
-/// silently swapped frames mid-computation — is not expressible anymore.
+/// Keeping the two frames as distinct typed fields (rather than flat
+/// coordinate fields side by side) makes silently mixing frames
+/// mid-computation inexpressible.
 #[derive(
     Debug,
     Clone,
@@ -188,13 +184,11 @@ impl GlobalPosition {
 
 /// World-level spatial identity.
 ///
-/// Step 4b wraps the in-memory `World.coords`; future world-scoped
-/// spatial data (the plan's "Spatial owns coords/WorldGeometry") lands
-/// here. rkyv-derived for symmetry, but **not** a serialized field in
-/// Step 4b — `WorldSnapshot` keeps `coords: WorldCoords` and the
-/// snapshot/restore paths map through [`WorldGeometry::coords`], so the
-/// serialized form (and every `state_hash`) is byte-identical to
-/// pre-4b.
+/// Wraps a world's in-memory coordinates (`World.geometry`); future
+/// world-scoped spatial data lands here. rkyv-derived for symmetry, but
+/// **not** itself a serialized field — `WorldSnapshot` carries
+/// `coords: WorldCoords` and the snapshot/restore paths map through
+/// [`WorldGeometry::coords`].
 #[derive(
     Debug,
     Clone,
@@ -222,13 +216,12 @@ impl WorldGeometry {
 
 /// Per-mode drone-fleet configuration — `{drone_count: u16}`.
 ///
-/// Relocated from `factory-core/src/drone/config.rs` by Phase 7a-iii of
-/// the closed-core boundary (the conservation invariant
-/// `available + in_flight == drone_count` is consumer-domain: only the
-/// spatial scheduler reads it). Placed in `factory-spatial-types` (leaf
-/// crate) so the `factory-core` `StationSpec` wire-op carrier can name
-/// it cross-crate without a `factory-core → factory-spatial` normal-dep
-/// edge — matches the existing `GlobalPosition` precedent.
+/// Consumer-domain data: the conservation invariant
+/// `available + in_flight == drone_count` is read only by the spatial
+/// scheduler, never by the closed core. Lives in this leaf crate so the
+/// `factory-core` `StationSpec` wire-op carrier can name it cross-crate
+/// without a `factory-core → factory-spatial` normal-dep edge — same
+/// pattern as [`GlobalPosition`].
 #[derive(
     Debug,
     Clone,
@@ -254,10 +247,8 @@ impl DroneModeConfig {
     }
 }
 
-/// IPC message types for queue-based drone logistics (relocated
-/// **verbatim** out of `factory-core`'s `drone::messages` in the
-/// factory-spatial extraction Step 5c-i-a — leaf-only deps, same
-/// pattern as the Step 4b geometry move; rkyv layout is crate-path-
-/// independent so save/state hashes are unchanged by the relocation).
+/// IPC message types for queue-based drone logistics — kept in this
+/// leaf crate so the closed core can name the drone/spatial wire enums
+/// without a spatial dep.
 pub mod messages;
 pub use messages::*;

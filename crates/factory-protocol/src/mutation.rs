@@ -190,7 +190,7 @@ pub enum WireApplyError {
 ///    refs as `is_dependency_failure: true` cascades.
 /// 4. Apply: lowers the post-filter `effective_ops` into a
 ///    `SegmentMutationBatch` via `apply_ops_to_batch`, then submits it
-///    through `spatial.commit_segment_batch_paired` (Phase 7a-i — the
+///    through `spatial.commit_segment_batch_paired` (the
 ///    paired commit mirrors station lifecycle into the spatial-owned
 ///    `SegmentStationSpatialIndex`).
 /// 5. Re-key: builds `SegmentIdMappings` keyed by original wire kind-position
@@ -209,8 +209,9 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     use factory_core::world::FailureKind;
 
     // 1. Cross-batch resolver pre-pass. Plumb `segment_id` so the
-    //    resolver can enforce same-segment cross-batch refs (§6.3) and
-    //    surface cross-scope refs as `CrossScopeRef`.
+    //    resolver can enforce same-segment cross-batch refs
+    //    (server-roadmap.md §6.3) and surface cross-scope refs as
+    //    `CrossScopeRef`.
     let unresolved_failures =
         crate::resolver::resolve_cross_batch_refs(&mut operations, handle_lookup, segment_id);
 
@@ -265,7 +266,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     // window to commit only.
     let mut batch = SegmentMutationBatch::new();
     apply_ops_to_batch(&mut batch, &effective_ops);
-    // Phase 7a-i (closed-core boundary): route through the spatial
+    // Route through the spatial
     // paired commit so the spatial-owned `SegmentStationSpatialIndex`
     // mirrors any station adds/removes in lockstep with core.
     let result = spatial.commit_segment_batch_paired(universe, segment_id, batch);
@@ -515,7 +516,7 @@ pub struct SegmentIdMappings {
     /// generation (`FluidNodeGeneration` lowered to `u16`): `0` for a fresh
     /// slot, bumped for a reused (freed-then-readded) slot. Clients record it
     /// and supply it back via `FluidNodeIdRef::External { id, generation }` so
-    /// later wire ops pass `validate_wire_ops` (#149).
+    /// later wire ops pass `validate_wire_ops`.
     pub fluid_nodes: Vec<(u16, FluidNodeId, u16)>,
     /// Fluid-tank id mappings. Clients record the third tuple element (the
     /// per-slot generation) and supply it back via
@@ -556,7 +557,7 @@ pub struct UniverseOpOutcome {
 }
 
 // =============================================================================
-// Phase 2C — Universe-tier mutation lifecycle (server-origin only)
+// Universe-tier mutation lifecycle (server-origin only)
 // =============================================================================
 
 /// Universe-scoped operations applied at universe granularity (not
@@ -564,15 +565,10 @@ pub struct UniverseOpOutcome {
 /// request/reject path because the upper-layer game logic owns when a
 /// universe op fires.
 ///
-/// **Phase 2C**: the enum is empty. Lifecycle plumbing (schedule, queue,
-/// broadcast, apply) exists ahead of any concrete op so 2D / 2E can drop
-/// variants in without re-touching the wire ABI:
-///
-/// - **Phase 2D** lands `SetResearchCap { rt, cap }`.
-/// - **Phase 2E** lands `UpdateResearchBlocked { bitmap }`.
-///
-/// Both are server-origin and apply at a future tick deterministically
-/// across server + every client (the lockstep contract). See
+/// Every variant is server-origin and applies at a future tick
+/// deterministically across server + every client (the lockstep
+/// contract). The enum is `#[non_exhaustive]` so new per-slice ops can
+/// land without re-touching downstream matches. See
 /// [`docs/claude/server-roadmap.md`](../../../docs/claude/server-roadmap.md)
 /// §6.4 and [`docs/claude/universe-mutation-audit.md`](../../../docs/claude/universe-mutation-audit.md)
 /// for the per-slice op inventory.
@@ -583,24 +579,22 @@ pub struct UniverseOpOutcome {
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum UniverseOp {
-    /// Phase 2D — sets or removes the cap for a research type.
+    /// Sets or removes the cap for a research type.
     /// `Some(cap)` sets to that value; `None` removes the cap entirely.
     ///
-    /// **Approach A wake decoupling**: the apply path calls
+    /// **Wake decoupling**: the apply path calls
     /// [`factory_core::world::Universe::set_research_cap`] /
     /// [`factory_core::world::Universe::remove_research_cap`] for the
     /// cap update only — it does *not* wake research factories. The
-    /// follow-up wake fires in Phase 2E's
+    /// follow-up wake fires in the
     /// `Self::UpdateResearchBlocked` apply after the server's pure-
     /// function `proposed_research_blocked_bitmap` detection picks up
-    /// the cap change. See
-    /// `.tmp/server-impl/phase-2-impl-notes.md` §2D for the full
-    /// rationale.
+    /// the cap change.
     SetResearchCap {
         rt: factory_types::ResearchTypeId,
         cap: Option<u64>,
     },
-    /// Phase 2E — server-derived bitmap of research types whose caps
+    /// Server-derived bitmap of research types whose caps
     /// currently block production. Mutates
     /// `Universe::research_blocked_bitmap` deterministically across
     /// server + every client at the same apply tick.
@@ -613,7 +607,7 @@ pub enum UniverseOp {
     /// against the current authoritative bitmap; if they differ, the
     /// server schedules this op with `apply_delay = effective_floor`.
     ///
-    /// **Server-side revalidation** (codex C6 / F4): apply checks the
+    /// **Server-side revalidation**: apply checks the
     /// current proposed bitmap matches the bundled value and drops
     /// the op as a no-op if state moved during the apply window
     /// (e.g. a drain landed first). The next tick's detection
@@ -629,7 +623,7 @@ pub enum UniverseOp {
     UpdateResearchBlocked {
         bitmap: factory_core::utils::PackedBitmap,
     },
-    /// Phase 3D — destructively remove a world from the universe.
+    /// Destructively remove a world from the universe.
     /// Runs the station-removal cascade for every station in every
     /// segment of the world (emits [`DemandExpired`] events for
     /// in-flight flights touching those stations) and then drops the
@@ -704,11 +698,11 @@ pub struct AppliedUniverseMutation {
 /// both the server-side [`apply_pending_universe_mutations_impl`] and
 /// the client-side mutation pump share one source of truth.
 ///
-/// **Approach A wake decoupling** (Phase 2D): the cap setters
-/// ([`factory_core::world::Universe::set_research_cap`] et al.) no
-/// longer wake factories internally. `apply_universe_op` mirrors that
+/// **Wake decoupling**: the cap setters
+/// ([`factory_core::world::Universe::set_research_cap`] et al.) do
+/// not wake factories internally. `apply_universe_op` mirrors that
 /// contract — `SetResearchCap` is cap-update only; the follow-up wake
-/// fires in Phase 2E's `UniverseOp::UpdateResearchBlocked` apply
+/// fires in the `UniverseOp::UpdateResearchBlocked` apply
 /// after the proposed-bitmap detection picks up the cap change.
 ///
 /// [`apply_pending_universe_mutations_impl`]: ../../factory_server/index.html
@@ -722,8 +716,8 @@ pub fn apply_universe_op(
     // exhaustive — the compiler will force a new arm here on every
     // future variant, which is what we want.
     match op {
-        // Phase 2D: cap-only update. No wake — see method-level doc on
-        // `set_research_cap` for the Approach A rationale.
+        // Cap-only update. No wake — see method-level doc on
+        // `set_research_cap` for the wake-decoupling rationale.
         UniverseOp::SetResearchCap { rt, cap } => {
             match cap {
                 Some(value) => universe.set_research_cap(rt, value),
@@ -731,7 +725,7 @@ pub fn apply_universe_op(
             }
             UniverseOpOutcome::default()
         }
-        // Phase 2E: blocked-bitmap update with split apply semantics.
+        // Blocked-bitmap update with split apply semantics.
         //
         // Server (`!is_client_mirror`): revalidate. If the current
         // proposed bitmap doesn't match the bundled value, state
@@ -784,8 +778,8 @@ pub fn apply_universe_op(
             }
             UniverseOpOutcome::default()
         }
-        // Phase 3D: destructive world removal. The station-removal
-        // cascade is server-only (consistent with Phase 1.5: the
+        // Destructive world removal. The station-removal
+        // cascade is server-only (the
         // drone subsystem is server-authoritative; clients are pure
         // mirrors). The server's cascade emits DemandExpired entries
         // for in-flight flights touching the removed world's
@@ -816,8 +810,8 @@ pub fn apply_universe_op(
         // `supplier_cache` entries referencing the removed world's
         // stations. These never get acted upon (clients don't run
         // the scheduler) and a future full resync rebuilds the
-        // network state from scratch via `UniverseContext`. Tracked
-        // as a Phase-4 follow-up if observed memory pressure surfaces.
+        // network state from scratch via `UniverseContext`. Revisit
+        // only if observed memory pressure surfaces.
         UniverseOp::RemoveWorld { world_id } => {
             if !spatial.is_client_mirror() {
                 spatial.cascade_drone_state_for_removed_world(universe, world_id);
@@ -916,7 +910,8 @@ pub enum SegmentMutationErrorKind {
     /// A `PendingInScheduled` cross-batch ref pointed at a handle whose
     /// applied mappings belong to a *different* segment than the
     /// referencing batch's `segment_id`. Cross-segment cross-batch refs
-    /// are a design rule violation (§6.3): same-segment is the contract,
+    /// are a design rule violation (server-roadmap.md §6.3):
+    /// same-segment is the contract,
     /// because local IDs are u16 and segment-scoped — generation
     /// sidecars across segments collide eagerly, so silently resolving
     /// against the wrong segment would corrupt state.
@@ -952,9 +947,9 @@ pub enum SegmentMutationErrorKind {
     RemovalTargetsPending { op_index: u16, kind: WireRefKind },
     /// Internal mutation error from the segment.
     MutationFailed { reason: String },
-    /// Phase 2G — the client is in `AwaitingResync` and the server
+    /// The client is in `AwaitingResync` and the server
     /// rejects any ingress until a `ResyncComplete` resets the sync
-    /// state. The client-side gate (Phase 2H) blocks well-behaved
+    /// state. The client-side gate blocks well-behaved
     /// clients before the wire; this variant covers the
     /// belt-and-suspenders path for clients that bypass the local
     /// gate (race, misbehavior, third-party tooling).
