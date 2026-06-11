@@ -69,7 +69,7 @@ impl CollectedPending {
 /// decided-but-not-yet-enqueued outputs persist across a save as
 /// `SpatialSnapshot.pending_scheduler_outputs` (every field is a wire
 /// type that already derives `Archive`).
-#[derive(Default, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
+#[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct NetworkOutputs {
     /// Self-contained cancel ops from networks to route to originating
     /// segments (factory-spatial Step 5b — was

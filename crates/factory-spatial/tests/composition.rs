@@ -51,9 +51,9 @@ use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_spatial::SpatialSim;
 use factory_spatial::composition::{Addon, CompositionDriver};
 use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
-use factory_spatial::{NetworkOutputs, SpatialSim};
 use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, ItemType, PortId, Power, RequestId, SegmentId, SlotLimitConfigId, StationId,
@@ -178,18 +178,6 @@ fn build_drone_universe() -> (Universe, SpatialSim) {
     (universe, spatial)
 }
 
-/// Stable structural fingerprint of a `NetworkOutputs` (it derives
-/// neither `PartialEq` nor `Debug`; the per-field lengths are a
-/// deterministic projection sufficient to prove `take_outputs()`
-/// returns the same outputs as the drone-only `tick`).
-fn outputs_fingerprint(o: &NetworkOutputs) -> (usize, usize) {
-    let NetworkOutputs {
-        demand_expirations,
-        flights,
-    } = o;
-    (demand_expirations.len(), flights.len())
-}
-
 /// Assertion 1 — phase order within a tick + a single trailing
 /// `advance_tick` across ticks.
 #[test]
@@ -245,10 +233,9 @@ fn composition_addon_isolation_and_take_outputs_recovery() {
     // Drone-only reference path (the preserved `SpatialSim::tick`).
     let (mut u_a, mut s_a) = build_drone_universe();
     let mut hash_a = Vec::with_capacity(K as usize);
-    let mut fp_a = Vec::with_capacity(K as usize);
+    let mut out_a = Vec::with_capacity(K as usize);
     for _ in 0..K {
-        let out = s_a.tick(&mut u_a);
-        fp_a.push(outputs_fingerprint(&out));
+        out_a.push(s_a.tick(&mut u_a));
         hash_a.push(s_a.state_hash(&u_a));
     }
 
@@ -259,13 +246,13 @@ fn composition_addon_isolation_and_take_outputs_recovery() {
     let seq = Rc::new(Cell::new(0u64));
     let mut probe = ProbeAddon::new(0, &log, &seq);
     let mut hash_b = Vec::with_capacity(K as usize);
-    let mut fp_b = Vec::with_capacity(K as usize);
+    let mut out_b = Vec::with_capacity(K as usize);
     for _ in 0..K {
         CompositionDriver::run(
             &mut u_b,
             &mut [&mut s_b as &mut dyn Addon, &mut probe as &mut dyn Addon],
         );
-        fp_b.push(outputs_fingerprint(&s_b.take_outputs()));
+        out_b.push(s_b.take_outputs());
         hash_b.push(s_b.state_hash(&u_b));
     }
 
@@ -273,14 +260,18 @@ fn composition_addon_isolation_and_take_outputs_recovery() {
         hash_a, hash_b,
         "composition must not perturb the drone addon (state_hash trajectory byte-identical)",
     );
+    // Full structural equality — every field of every per-tick
+    // `NetworkOutputs` (the wire payload), not a length projection
+    // (GH #150 review: equal lengths could mask differing payloads
+    // that equal state hashes don't constrain).
     assert_eq!(
-        fp_a, fp_b,
+        out_a, out_b,
         "take_outputs() recovers the same per-tick NetworkOutputs as the drone-only tick()",
     );
     // Teeth: the scenario actually exercised flights, so the equality
     // above is non-vacuous.
     assert!(
-        fp_a.iter().any(|f| f.1 > 0),
+        out_a.iter().any(|o| !o.flights.is_empty()),
         "scenario must dispatch flights for the recovery assertion to be meaningful",
     );
 }
@@ -366,8 +357,23 @@ fn composition_worker_joined_and_state_quiescent_after_run() {
     let (mut universe, mut spatial) = build_drone_universe();
     for _ in 0..30 {
         CompositionDriver::run(&mut universe, &mut [&mut spatial as &mut dyn Addon]);
+        // Structural quiescence: the pipeline barrier ran (the hand-off
+        // assert would fire next tick otherwise) — not a timing
+        // heuristic, the invariant itself.
+        assert!(
+            !spatial.scheduler_job_in_flight(),
+            "post_core's barrier must join the worker before run() returns"
+        );
+        // `last_outputs` is non-projected scratch: draining it must not
+        // move the hash (MF2 — excluded from spatial_snapshot by
+        // construction).
+        let h0 = spatial.state_hash(&universe);
         let _ = spatial.take_outputs();
         let h1 = spatial.state_hash(&universe);
+        assert_eq!(
+            h0, h1,
+            "take_outputs() must not affect state_hash (last_outputs is non-projected scratch)"
+        );
         std::thread::sleep(std::time::Duration::from_millis(1));
         let h2 = spatial.state_hash(&universe);
         assert_eq!(

@@ -136,6 +136,42 @@ fn build_pipeline_pair(
     (universe, spatial, supplier_seg, demander_seg)
 }
 
+/// Sum of the segment's pending-request `reserved_quantity` — the
+/// ledger side of the slot-reservation conservation invariant
+/// (`reserved_incoming == Σ pending reserved_quantity` for a
+/// single-station single-slot fixture).
+fn pending_reserved_total(spatial: &SpatialSim, segment: SegmentId) -> u16 {
+    spatial
+        .segment_spatial(segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .pending_requests()
+        .values()
+        .map(|pr| pr.reserved_quantity)
+        .sum()
+}
+
+/// The demander slot-0 `reserved_incoming` (same shape as the
+/// belt_station_integration.rs / wave_apply.rs read helpers — #125
+/// consolidation candidate).
+fn station_slot_reserved_incoming(
+    universe: &Universe,
+    segment_id: SegmentId,
+    station_idx: u16,
+) -> u16 {
+    universe
+        .segment(segment_id)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .station_arrays()
+        .station_slots(StationId::new(station_idx))
+        .and_then(|s| s.reserved_incoming(0))
+        .unwrap_or(0)
+}
+
 /// The demander segment's pending-request correlations.
 fn pending_correlations(spatial: &SpatialSim, segment: SegmentId) -> Vec<RequestId> {
     spatial
@@ -207,10 +243,20 @@ fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
 
     let (enqueue_tick, outputs) = run_until_first_flight(&mut universe, &mut spatial, 30);
     let flight = outputs.flights[0];
+    // Derived, not hardcoded (GH #150 review): the first demand-gen
+    // pass re-sleeps on a CAPACITY_BROADCAST_INTERVAL retry, so the
+    // DemandRequest issues at post_core of tick `INTERVAL + 1`, is
+    // collected at tick `INTERVAL + 2`'s pre_core, decided on the
+    // worker during that tick, and enqueued one tick later — pipeline
+    // depth = `INTERVAL + 3` (the pre-pipeline shape enqueued at
+    // `INTERVAL + 2`). A broadcast-interval or retry change moves the
+    // expectation with it instead of failing with a message blaming
+    // pipeline depth.
+    let expected_enqueue = factory_spatial::CAPACITY_BROADCAST_INTERVAL + 3;
     assert_eq!(
-        enqueue_tick, 13,
-        "pipeline depth: the demand collected at tick 12 decides on the worker \
-         during tick 12 and enqueues at tick 13 (pre-pipeline: tick 12)"
+        enqueue_tick, expected_enqueue,
+        "pipeline depth: the demand collected at tick INTERVAL+2 decides on the worker \
+         during that tick and enqueues at INTERVAL+3 (pre-pipeline: INTERVAL+2)"
     );
     assert_eq!(
         flight.dispatch_tick,
@@ -421,6 +467,21 @@ fn duplicate_aged_out_cancel_is_idempotent() {
     assert_eq!(correlations.len(), 1, "a pending demand within 30 ticks");
     let correlation = correlations[0];
 
+    // The demand reservation is visible on the demander slot and
+    // matches the ledger — the release observations below are
+    // non-vacuous (GH #150 review: the ledger-removal assert alone
+    // could not see a reservation-release regression).
+    let reserved_before = station_slot_reserved_incoming(&universe, demander_seg, 0);
+    assert!(
+        reserved_before > 0,
+        "pending demand must hold a reserved_incoming reservation"
+    );
+    assert_eq!(
+        reserved_before,
+        pending_reserved_total(&spatial, demander_seg),
+        "slot reservation must equal the pending ledger before the cancel"
+    );
+
     let apply_at = universe.current_tick() + 2;
     let cancel = factory_spatial_types::CancelOp {
         correlation,
@@ -442,11 +503,29 @@ fn duplicate_aged_out_cancel_is_idempotent() {
         !pending_correlations(&spatial, demander_seg).contains(&correlation),
         "first cancel released the pending entry"
     );
+    // The release came off the slot exactly once. Demand-gen may
+    // legitimately re-issue a FRESH request (new correlation, new
+    // reservation) after the release, so the release observable is
+    // CONSERVATION, not zero: slot `reserved_incoming` == Σ pending
+    // `reserved_quantity`. A missing release leaves the slot above
+    // the ledger; a double release (the duplicate is structurally
+    // gated on the pending-entry removal — lookup returns None ⇒
+    // short-circuit) or a saturating underflow leaves it below.
+    assert_eq!(
+        station_slot_reserved_incoming(&universe, demander_seg, 0),
+        pending_reserved_total(&spatial, demander_seg),
+        "slot reservation must equal the pending ledger after cancel + duplicate"
+    );
     // A few more ticks: the duplicate already no-opped; nothing panics
-    // and no negative/large reservation appears.
+    // and conservation holds through any re-issued demand.
     for _ in 0..3 {
         spatial.tick(&mut universe);
     }
+    assert_eq!(
+        station_slot_reserved_incoming(&universe, demander_seg, 0),
+        pending_reserved_total(&spatial, demander_seg),
+        "slot reservation stays ledger-conserved after the duplicate no-ops"
+    );
 }
 
 // =========================================================================
