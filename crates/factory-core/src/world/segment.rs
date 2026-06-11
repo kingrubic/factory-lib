@@ -2096,11 +2096,12 @@ impl Segment {
     ///   `PortEnergyReserve`). **No wake, no dirty mark**
     ///   (`energy_level` is eventually-consistent). Within-Vec order
     ///   keeps EnergyWithdraw-before-Withdraw exactly as enqueued.
-    /// * `PortReserve` — defensive: never enqueued (`EffectKind` has no
-    ///   Reserve tag); demand-gen applies it in place via
-    ///   [`SegmentPortState::apply_port_reserve`].
-    /// * `PortEnergyReserve` — `unreachable!`: applied in-place at
-    ///   flight commit, never enqueued.
+    ///
+    /// The reservations (`apply_port_reserve` /
+    /// `apply_port_energy_reserve`) are in-place calls under the live
+    /// segment lock — [`CoreEffect`] has no queued variant for them
+    /// (GH #150 review), so this match is exhaustive over exactly the
+    /// three queueable effects.
     ///
     /// The per-arm `port/node.segment != self.id` misroute guard is
     /// debug-asserted, then release-skipped (#127 fail-soft posture —
@@ -2110,17 +2111,6 @@ impl Segment {
         let effects = self.port_state.drain_effects_at(current_tick);
         for ee in &effects {
             match ee.effect {
-                CoreEffect::PortReserve { port: cp, qty } => {
-                    debug_assert_eq!(
-                        cp.segment, self.id,
-                        "misrouted PortReserve drained on segment {:?} (correlation {:?})",
-                        self.id, ee.correlation
-                    );
-                    if cp.segment != self.id {
-                        continue;
-                    }
-                    let _ = self.port_state.apply_port_reserve(cp, qty);
-                }
                 CoreEffect::PortWithdraw {
                     port: cp,
                     station_generation,
@@ -2211,21 +2201,6 @@ impl Segment {
                     // the spatial `is_awake` flip rides the `post_core`
                     // observable drain, before demand-gen reads it.
                     self.wake_station(st);
-                }
-                CoreEffect::PortEnergyReserve { .. } => {
-                    // #118: `PortEnergyReserve` is applied in-place at
-                    // flight commit via
-                    // `SegmentPortState::apply_port_energy_reserve`. It
-                    // is never enqueued onto `effect_apply_queue` —
-                    // `EffectKind` intentionally has no `EnergyReserve`
-                    // discriminant, mirroring `PortReserve`. If this
-                    // arm fires, an unknown caller has pushed an
-                    // `EnergyReserve` into the queue.
-                    unreachable!(
-                        "PortEnergyReserve is applied in-place at flight commit; \
-                         never enqueued onto effect_apply_queue (correlation={:?})",
-                        ee.correlation
-                    );
                 }
                 CoreEffect::PortEnergyWithdraw {
                     node,

@@ -24,7 +24,7 @@
 //!   clears a pending timed wake and lands the station awake before
 //!   demand-gen.
 
-use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind};
+use factory_core::drone::effect::{CoreEffect, CorePort};
 use factory_core::drone::{EnqueuedEffect, StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
@@ -134,7 +134,6 @@ fn deposit_effect(
 ) -> EnqueuedEffect {
     EnqueuedEffect {
         correlation: RequestId::new(0, 0, request_idx),
-        kind: EffectKind::Deposit,
         effect: CoreEffect::PortDeposit {
             port: CorePort {
                 segment,
@@ -159,7 +158,6 @@ fn withdraw_effect(
 ) -> EnqueuedEffect {
     EnqueuedEffect {
         correlation: RequestId::new(0, 0, request_idx),
-        kind: EffectKind::Withdraw,
         effect: CoreEffect::PortWithdraw {
             port: CorePort {
                 segment,

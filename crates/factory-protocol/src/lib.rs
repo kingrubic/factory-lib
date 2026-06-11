@@ -537,7 +537,15 @@ pub struct UnsubscribeWorld {
 ///   unchanged (the fluid node graph is core, not spatial). The wire ref shape
 ///   is unchanged — `FluidNodeIdRef::External { id, generation }` already
 ///   carried a `u16` generation; only its value is now meaningful.
-pub const PROTOCOL_VERSION: u32 = 33;
+/// - `34`: GH #150 review — queued-effect subset enum. `CoreEffect`
+///   drops the never-enqueued `PortReserve` / `PortEnergyReserve`
+///   variants and `EnqueuedEffect` drops its stored `kind` tag (derived
+///   from the payload variant). The queue rides the wire via `Segment`
+///   in `WorldSnapshotBundle.segments` / `UniverseSnapshot.segments`.
+///   `factory_core::world::SAVE_VERSION 18 → 19` bumps in parallel;
+///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   (the substrate queue is core-resident).
+pub const PROTOCOL_VERSION: u32 = 34;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

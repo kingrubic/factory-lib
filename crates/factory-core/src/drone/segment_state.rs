@@ -310,7 +310,7 @@ impl SegmentPortState {
         let mut swept = Vec::new();
         for effects in self.effect_apply_queue.values_mut() {
             effects.retain(|ee| {
-                let drop_it = ee.correlation == correlation && kinds.contains(&ee.kind);
+                let drop_it = ee.correlation == correlation && kinds.contains(&ee.kind());
                 if drop_it {
                     swept.push(*ee);
                 }
@@ -324,14 +324,11 @@ impl SegmentPortState {
     /// `PortReserve` primitive: `+= reserved_incoming`. **No wake.**
     /// Returns `false` iff the slot/station vanished (the in-place
     /// demand-gen caller uses this to `break`, mirroring the legacy
-    /// `slot_reserve_incoming` bool). Shared by the queued effect lane
-    /// (the defensive `PortReserve` arm of
-    /// [`crate::world::Segment::apply_due_port_effects`] — never
-    /// enqueued in production) and the in-place demand-gen
-    /// reservation — applied **in place at the same point** as the
-    /// legacy `slot_reserve_incoming` (Step 1 does NOT defer it to the
-    /// next tick; the deferred phase-7 form is Step 2's
-    /// explicit-driver-phase work).
+    /// `slot_reserve_incoming` bool). In-place ONLY —
+    /// [`crate::drone::CoreEffect`]
+    /// has no queued reservation variant (GH #150 review); demand-gen
+    /// applies it under the live segment lock at the same point as the
+    /// legacy `slot_reserve_incoming`.
     // factory-spatial Step 5c-ii: `pub` STAY-core seam — the relocated
     // `factory_spatial::segment_spatial_state::generate_demand_requests`
     // calls this cross-crate. Pure visibility, zero behavior.

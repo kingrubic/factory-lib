@@ -45,9 +45,7 @@ use std::rc::Rc;
 use common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
 };
-use factory_core::drone::{
-    CoreEffect, CorePort, EffectKind, EnqueuedEffect, StationConfig, StationSlotConfig,
-};
+use factory_core::drone::{CoreEffect, CorePort, EnqueuedEffect, StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
@@ -411,7 +409,6 @@ impl Addon for EnqueuingAddon {
                 // `RequestId.sequence == marker` is the per-addon
                 // fingerprint we read back from the drained queue.
                 correlation: RequestId::new(0, 0, self.marker),
-                kind: EffectKind::Deposit,
                 effect: CoreEffect::PortDeposit {
                     port: CorePort {
                         segment: self.segment,
@@ -798,7 +795,6 @@ impl Addon for CollidingDepositAddon {
             self.target_tick,
             EnqueuedEffect {
                 correlation: self.correlation,
-                kind: EffectKind::Deposit,
                 effect: CoreEffect::PortDeposit {
                     port: self.target_port,
                     station_generation,
@@ -1024,7 +1020,6 @@ impl Addon for PostCoreSameTickEnqueuingAddon {
             core.current_tick(),
             EnqueuedEffect {
                 correlation: RequestId::new(0, 0, 9),
-                kind: EffectKind::Deposit,
                 effect: CoreEffect::PortDeposit {
                     port: CorePort {
                         segment: self.segment,
@@ -1310,7 +1305,6 @@ fn no_pre_core_observes_same_tick_substrate_effects() {
                 universe.current_tick(),
                 EnqueuedEffect {
                     correlation: RequestId::new(0, 0, 11),
-                    kind: EffectKind::Deposit,
                     effect: CoreEffect::PortDeposit {
                         port: CorePort {
                             segment: segment_id,

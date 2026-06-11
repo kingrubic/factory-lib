@@ -204,8 +204,8 @@ pub struct SegmentSpatialState {
     /// Carries the drone-domain mutations that previously rode
     /// `CoreEffect::StationDrone` — dispatch-tick reservoir decrement
     /// and return-tick reservoir increment + scheduler wake. The
-    /// substrate queue (`SegmentPortState::effect_apply_queue`) now
-    /// names only `{PortReserve, PortDeposit, PortWithdraw,
+    /// substrate queue (`SegmentPortState::effect_apply_queue`) names
+    /// exactly the three queueable effects `{PortWithdraw, PortDeposit,
     /// PortEnergyWithdraw}`. Drained each tick by `SpatialSim::pre_core`'s
     /// pre-phase drain — BEFORE the substrate effects, which core
     /// applies later at the wave head (GH #157,

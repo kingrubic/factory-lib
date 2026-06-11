@@ -16,11 +16,12 @@
 //!   cross-segment `(SegmentId, PortId)` pair. Reused as the energy-node
 //!   identity for [`CoreEffect::PortEnergyWithdraw`].
 //! * [`CoreEffect`] — what the spatial layer pushes into core
-//!   (substrate-effect lane). Exhaustive: `{PortReserve, PortDeposit,
-//!   PortWithdraw, PortEnergyReserve, PortEnergyWithdraw}`. One
-//!   enqueued entry = [`EnqueuedEffect`] (correlation + kind tag +
-//!   effect). The two `*Reserve` variants are applied in-place at
-//!   schedule-time and never appear in `effect_apply_queue`.
+//!   (substrate-effect lane). Exactly the three queueable effects
+//!   `{PortWithdraw, PortDeposit, PortEnergyWithdraw}`; the seam's two
+//!   `*Reserve` ops are in-place calls (`apply_port_reserve` /
+//!   `apply_port_energy_reserve`) with no queued variant. One enqueued
+//!   entry = [`EnqueuedEffect`] (correlation + effect; the sweep tag is
+//!   derived).
 //! * [`EffectKind`] — substrate-only kind tag for cancel-lane sweeps.
 //!   Exhaustive: `{EnergyWithdraw, Withdraw, Deposit}`. One discriminant
 //!   per cancellable substrate-effect variant (the in-place `*Reserve`
@@ -54,9 +55,9 @@
 //! — the observable split is in-memory only (no rkyv derive on
 //! `PortObservable` / `AppliedPortWithdraw`). Issue #118
 //! (`SAVE_VERSION 11 → 12`, `PROTOCOL_VERSION 30 → 31`) adds
-//! `PortEnergyReserve` to the substrate vocabulary and makes
-//! `PortEnergyWithdraw` infallible bookkeeping; the wire shape grows
-//! by one variant tag but no field on any existing variant changes.
+//! the substrate-level energy reservation (now the in-place
+//! `apply_port_energy_reserve`) and makes
+//! `PortEnergyWithdraw` infallible bookkeeping.
 //! Issue #119 (`SAVE_VERSION 13 → 14`, `PROTOCOL_VERSION 31 → 32`)
 //! adds the `station_generation` field to the three enqueued
 //! variants (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) to
@@ -122,15 +123,22 @@ pub struct CorePort {
     pub port: PortId,
 }
 
-/// A generic, agent-agnostic effect the spatial layer pushes into core.
-/// Every parameter the apply needs is inline. Names ONLY substrate
-/// concepts — `{port, node, item, energy, qty}`.
+/// A generic, agent-agnostic **queued** effect the spatial layer pushes
+/// into core's per-segment `effect_apply_queue`. Every parameter the
+/// apply needs is inline. Names ONLY substrate concepts — `{port,
+/// node, item, energy, qty}`.
 ///
-/// Cancel-lane sweep masks are per-`EffectKind` discriminant
-/// (`EnergyWithdraw`/`Withdraw`/`Deposit`), one per variant. The two
-/// reservation variants (`PortReserve`, `PortEnergyReserve`) are
-/// applied in-place at schedule-time and never enqueued, so they have
-/// no `EffectKind` tag.
+/// Holds exactly the three queueable substrate effects — one per
+/// [`EffectKind`] discriminant (the cancel-lane sweep masks), with
+/// [`EnqueuedEffect::kind`] derived from the variant, so a
+/// kind/payload mismatch and a queued reservation are both
+/// unrepresentable (GH #150 review). The reservation half of the seam
+/// vocabulary (`PortReserve` / `PortEnergyReserve`) is applied **in
+/// place** under the live segment lock —
+/// [`crate::drone::SegmentPortState::apply_port_reserve`] /
+/// [`crate::drone::SegmentPortState::apply_port_energy_reserve`] —
+/// never queued, so it has no variant here and (with no
+/// enqueue→apply window) no ABA stamp.
 ///
 /// **Station-slot ABA defense (#119).** The three enqueued variants
 /// (`PortWithdraw`, `PortDeposit`, `PortEnergyWithdraw`) each carry a
@@ -151,10 +159,6 @@ pub struct CorePort {
 /// ABA window and need no stamp.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum CoreEffect {
-    /// `+= reserved_incoming`. No wake. Applied in-place by demand-gen
-    /// (never enqueued — the `EffectKind` tag set therefore has no
-    /// `Reserve` discriminant; see [`EffectKind`]).
-    PortReserve { port: CorePort, qty: u16 },
     /// `-= item_count` (clears outgoing reservation; sets
     /// `became_non_full` iff was full). Appends an
     /// [`AppliedPortWithdraw`] for the capacity rebroadcast. No wake.
@@ -186,19 +190,10 @@ pub enum CoreEffect {
         item: ItemType,
         qty: u16,
     },
-    /// `+= reserved_energy` on the node's power buffer (substrate-level
-    /// reservation; #118). No wake. Applied in-place at flight commit
-    /// (never enqueued — the `EffectKind` tag set therefore has no
-    /// `EnergyReserve` discriminant; see [`EffectKind`]). Returns `false`
-    /// iff `available_energy(node) < qty`; the scheduler pre-check at
-    /// `factory_spatial::network::*::schedule_*_trips`' transport-mode
-    /// arm guarantees `true` in practice, so callers `debug_assert!` the
-    /// return as a loud-fail tripwire for cache/substrate desync.
-    /// Symmetric to [`Self::PortReserve`].
-    PortEnergyReserve { node: CorePort, qty: CompactEnergy },
     /// Debit `qty` from the node's power buffer. **Post-#118: infallible
     /// bookkeeping** — precondition is a prior in-place
-    /// [`Self::PortEnergyReserve`] for ≥ `qty` on this node (applied at
+    /// [`crate::drone::SegmentPortState::apply_port_energy_reserve`]
+    /// for ≥ `qty` on this node (applied at
     /// flight commit in `factory_spatial::SpatialSim::enqueue_outputs`
     /// or the legacy `enqueue_flight_events`). Decrements both
     /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
@@ -227,14 +222,12 @@ pub enum CoreEffect {
     },
 }
 
-/// Substrate-effect kind tag for cancel-lane sweeps. One discriminant
-/// per cancellable [`CoreEffect`] variant; the two in-place reservation
-/// variants ([`CoreEffect::PortReserve`] and [`CoreEffect::PortEnergyReserve`])
-/// are omitted because they are applied in-place at schedule-time
-/// (never enqueued onto `effect_apply_queue` — verified at HEAD: the
-/// only `enqueue_effect` callers push only the three substrate variants
-/// below). Agent-side kind tags (e.g. drone Dispatch/Return) live on
-/// the consumer's scheduler queue, not here.
+/// Substrate-effect kind tag for cancel-lane sweeps. Bijective with
+/// [`CoreEffect`]'s variants ([`EnqueuedEffect::kind`] is the derived
+/// witness); the in-place reservations (`apply_port_reserve` /
+/// `apply_port_energy_reserve`) have no tag — and, post-GH-#150
+/// review, no queued variant to tag. Agent-side kind tags (e.g. drone
+/// Dispatch/Return) live on the consumer's scheduler queue, not here.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum EffectKind {
     /// Tag for [`CoreEffect::PortEnergyWithdraw`] (was `Dispatch`
@@ -246,14 +239,28 @@ pub enum EffectKind {
     Deposit,
 }
 
-/// One queued effect: correlation + kind tag + the effect. Replaces the
+/// One queued effect: correlation + the effect. Replaces the
 /// legacy `(DroneEventKind, FlightInfo)` apply-queue entry — the inlined
-/// `FlightInfo` is gone.
+/// `FlightInfo` is gone. The cancel-lane sweep tag is derived from the
+/// payload variant ([`Self::kind`]), not stored — a kind/payload
+/// mismatch is unrepresentable (GH #150 review).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct EnqueuedEffect {
     pub correlation: CoreCorrelationId,
-    pub kind: EffectKind,
     pub effect: CoreEffect,
+}
+
+impl EnqueuedEffect {
+    /// The cancel-lane sweep tag, derived from the payload variant
+    /// (bijective — see [`EffectKind`]).
+    #[inline]
+    pub fn kind(&self) -> EffectKind {
+        match self.effect {
+            CoreEffect::PortWithdraw { .. } => EffectKind::Withdraw,
+            CoreEffect::PortDeposit { .. } => EffectKind::Deposit,
+            CoreEffect::PortEnergyWithdraw { .. } => EffectKind::EnergyWithdraw,
+        }
+    }
 }
 
 /// The pure-core port observable projection (Phase 7c / #106): names

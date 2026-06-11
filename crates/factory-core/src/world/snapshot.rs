@@ -556,7 +556,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `SpatialSnapshot.pending_demand_expired_applies`.
 ///   `SPATIAL_PROTOCOL_VERSION 14 → 15` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SAVE_VERSION: u32 = 18;
+/// - `19`: GH #150 review — the queued-effect representation shrinks to
+///   the queueable subset: `CoreEffect` drops the never-enqueued
+///   `PortReserve` / `PortEnergyReserve` variants (the reservations are
+///   in-place calls — `apply_port_reserve` / `apply_port_energy_reserve`),
+///   and `EnqueuedEffect` drops its stored `kind: EffectKind` (now
+///   derived from the payload variant via `EnqueuedEffect::kind()`).
+///   The queue rides the save via `Segment.port_state.effect_apply_queue`,
+///   so the rkyv archive shape changes (enum tag set + struct width).
+///   `factory_protocol::PROTOCOL_VERSION 33 → 34` bumps in parallel;
+///   `SPATIAL_PROTOCOL_VERSION` unchanged (core-resident queue).
+pub const SAVE_VERSION: u32 = 19;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (factory-spatial Step 5c-ii: the

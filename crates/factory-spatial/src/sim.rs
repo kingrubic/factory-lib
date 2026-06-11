@@ -1336,7 +1336,6 @@ impl SpatialSim {
                         tick,
                         EnqueuedEffect {
                             correlation: flight.request_id,
-                            kind,
                             effect: core_effect_for(kind, flight, station_generation),
                         },
                     );
@@ -3226,7 +3225,6 @@ impl SpatialSim {
                         tick,
                         EnqueuedEffect {
                             correlation: flight.request_id,
-                            kind,
                             effect: core_effect_for(kind, flight, station_generation),
                         },
                     );
