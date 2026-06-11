@@ -2505,8 +2505,7 @@ impl SpatialSim {
             // readers and were dead weight on every save).
             // O(networks × messages): each network rescans all three
             // collected vectors. One-time binning by `network_id` is
-            // the scaling fix if network count grows — a deferred
-            // scaling item (GH #150 review), not closed as equivalent.
+            // the scaling fix if network count grows — deferred, GH #161.
             let network_capacity: Vec<_> = collected
                 .capacity
                 .iter()
