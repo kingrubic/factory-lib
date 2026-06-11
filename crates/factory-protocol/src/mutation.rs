@@ -810,8 +810,8 @@ pub fn apply_universe_op(
         // `supplier_cache` entries referencing the removed world's
         // stations. These never get acted upon (clients don't run
         // the scheduler) and a future full resync rebuilds the
-        // network state from scratch via `UniverseContext`. Revisit
-        // only if observed memory pressure surfaces.
+        // network state from scratch via `UniverseContext`.
+        // Client-side cleanup is tracked in #162.
         UniverseOp::RemoveWorld { world_id } => {
             if !spatial.is_client_mirror() {
                 spatial.cascade_drone_state_for_removed_world(universe, world_id);

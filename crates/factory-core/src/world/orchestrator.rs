@@ -323,7 +323,8 @@ impl World {
     /// Intended for per-world lockstep desync detection and
     /// `factory_protocol::ServerTick::world_checksums`. *Canonical-but-slow*:
     /// allocates the full per-world + per-segment serialized buffer on
-    /// every call.
+    /// every call (#97 tracks deduplicating / skipping this work at the
+    /// broadcast layer).
     ///
     /// [`WorldSnapshot`]: super::snapshot::WorldSnapshot
     pub fn state_hash(&self) -> u64 {

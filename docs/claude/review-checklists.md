@@ -34,6 +34,7 @@ Single source of truth for code review standards. Used by the `/factory-lib-revi
 - No backward narrative: no review-round attributions, design-doc section citations, "moved/renamed from X" notes, or phase/step labels from the project's history. Git history holds that. Phase/step vocabulary is fine only when it names actual code structure at the commented site (e.g. the phases of a multi-phase protocol implemented there).
 - Regression-pin comments state present-tense teeth ("if X regresses, this assert trips — that's the pin"), not history ("this used to panic before the fix").
 - Carve-outs: the per-bump changelog blocks on `SAVE_VERSION` / `PROTOCOL_VERSION` / `SPATIAL_PROTOCOL_VERSION` (issue numbers there are changelog entry keys), and bare commit hashes that anchor verifiable artifacts (e.g. parity golden provenance).
+- Never reference `.tmp/` paths in checked-in code or docs — the directory is gitignored scratch; anything it holds is unverifiable by a future reader. Durable content belongs in `docs/claude/` or a GH issue.
 
 Watch for: new comments citing issue numbers (verify state with `gh issue view` — never trust comment text or memory about whether an issue is open), contract content justified by an issue number instead of by the surrounding code, panic/assert message strings carrying issue refs (they surface to humans and are in scope for this rule).
 

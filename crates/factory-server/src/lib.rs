@@ -736,18 +736,22 @@ pub struct ServerSubsystem {
     /// Power-topology requests queued for future application, keyed by
     /// apply tick. Drained in the same pre-tick slot as
     /// [`Self::pending_segment_mutations`] so both families apply deterministically
-    /// at `apply_at_tick` before `universe.run()`.
+    /// at `apply_at_tick` before the tick runs (`SpatialSim::tick`).
     pending_world_mutations: BTreeMap<Ticks, Vec<ScheduledPowerTopology>>,
     /// Universe-tier mutations queued for future application,
     /// keyed by apply tick. Server-origin only — no client request /
     /// reject path. Drained in the same pre-tick slot as the segment
     /// and power-topology queues so universe ops apply deterministically
-    /// at `apply_at_tick` before `universe.run()`. Per the universe-tier
+    /// at `apply_at_tick` before the tick runs (`SpatialSim::tick`).
+    /// Per the universe-tier
     /// broadcast rule (every connected client observes universe ops),
     /// schedule + apply emit
     /// [`ServerOutput::BroadcastUniverseMutationScheduled`] and
     /// [`ServerOutput::BroadcastAppliedUniverseMutation`] to *every*
-    /// client — no per-world filter.
+    /// client — no per-world filter. In-flight entries are re-emitted
+    /// to late-joiners (`handle_client_connected_impl`) and resyncing
+    /// clients (the resync assembly), so pending universe ops survive
+    /// connect/resync without riding the snapshot itself.
     pending_universe_mutations: BTreeMap<Ticks, Vec<ScheduledUniverseMutation>>,
     /// Spatial-segment-tier mutations queued
     /// for future application, keyed by apply tick. Parallel to
@@ -3267,7 +3271,7 @@ struct AppliedWorldMutationsOutcome {
 }
 
 /// Apply all power-topology requests scheduled for the current tick
-/// (before `universe.run()`). Sibling to `apply_pending_mutations_impl`.
+/// (before the tick runs). Sibling to `apply_pending_mutations_impl`.
 fn apply_pending_power_topology_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
@@ -3473,7 +3477,7 @@ fn execute_tick_impl(
     spatial: &mut SpatialSim,
 ) -> Vec<ServerOutput> {
     // Universe-tier ops apply first so segment / world apply
-    // and `universe.run()` observe the post-universe state — e.g.
+    // and the tick itself observe the post-universe state — e.g.
     // `SetResearchCap` / `UpdateResearchBlocked` need to land before
     // any segment factory observes the new cap or bitmap.
     let AppliedUniverseMutationsOutcome {

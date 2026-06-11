@@ -1,6 +1,6 @@
 # Server Module Roadmap
 
-High-level architecture and roadmap for the authoritative simulation server in `factory-server`. **Design doc** — the WHY and HIGH-LEVEL WHAT. Per-phase implementation plans (PR sequencing, file:line citations) live in `.tmp/server-impl/` as gitignored working notes that get rewritten when each phase begins; this doc is the durable spec.
+High-level architecture and roadmap for the authoritative simulation server in `factory-server`. **Design doc** — the WHY and HIGH-LEVEL WHAT. Per-phase implementation plans (PR sequencing, file:line citations) are ephemeral working notes, not checked in; this doc is the durable spec.
 
 **Date drafted:** 2026-05-01. **Last revision:** 2026-05-12.
 **Owners (decision-of-record):** Richard Cho.
@@ -32,7 +32,7 @@ High-level architecture and roadmap for the authoritative simulation server in `
 - [`drone-subsystem.md`](drone-subsystem.md) — server-authoritative drone-network architecture, wire envelope, snapshot policy. Design-of-record for Phase 1.5.
 
 ### Implementation working notes
-Active per-phase impl plans live under `.tmp/server-impl/` (gitignored). Phase 0 / 1 / 1.5 plans were deleted on close-out — the roadmap below is the canonical post-mortem and the linked permanent docs (`networking.md`, `drone-subsystem.md`, `universe-mutation-audit.md`) carry the design-of-record.
+Per-phase impl plans are ephemeral working notes (not checked in) and are deleted on close-out — the roadmap below is the canonical post-mortem and the linked permanent docs (`networking.md`, `drone-subsystem.md`, `universe-mutation-audit.md`) carry the design-of-record.
 
 ## 2. Replication-model recap
 
@@ -81,7 +81,7 @@ The word "lockstep" appears in older comments and is colloquial; the doc-of-reco
 
 ## 5. Phased roadmap
 
-Phases are ordered so each is independently mergeable and individually leaves the system in a coherent state. Active per-phase impl plans live under `.tmp/server-impl/` (gitignored, ephemeral, rewritten when a phase begins). Closed-out plans were deleted; this doc plus the linked permanent docs are the post-mortems.
+Phases are ordered so each is independently mergeable and individually leaves the system in a coherent state. Per-phase impl plans are ephemeral working notes (not checked in), rewritten when a phase begins and deleted on close-out; this doc plus the linked permanent docs are the post-mortems.
 
 ### Phase 0 — Reify the implicit scope tiering ✅ landed
 Lifted the two-tier (segment/world) structure out of comments and into the type system. `SegmentMutationRequest` / `WorldMutationRequest` / `AppliedMappings::{Segment, World, Universe}` ship; the universe tier is a wire-shape placeholder until Phase 2+ universe-mutation ops land. `WorldMutationClient` → `WorldMutator` rename freed the namespace. Bundled the cross-batch-ref source-segment enforcement (originally a Phase 1 step) into the same wire break (`PROTOCOL_VERSION` 1 → 2).

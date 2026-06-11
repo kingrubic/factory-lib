@@ -24,10 +24,11 @@
 //!    the entry. The real entity, on success, is in the cache;
 //!    embedder rendering picks it up automatically.
 //! 4. **Reject / cancel** — drop the entry.
-//! 5. **Snapshot rehydration** — clear and repopulate from the
-//!    snapshot's `pending_segment_mutations` filtered to the originator's
-//!    own scheduled mutations, so a mid-construction reconnect still
-//!    renders correctly.
+//! 5. **Resync** — cleared, not rehydrated: the resync apply
+//!    (`handle_world_snapshot_bundle_inner`) drops every entry and does
+//!    not repopulate from the bundle's `pending_segment_mutations`, so
+//!    in-flight construction previews are absent across a resync (the
+//!    mutations themselves still apply — only the preview is lost).
 //!
 //! # Detecting removals (edge-triggered notifications)
 //!

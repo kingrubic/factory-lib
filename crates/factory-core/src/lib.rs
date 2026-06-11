@@ -49,7 +49,9 @@ use factory_types::Ticks;
 /// mismatch triggers a client-initiated resync. 32 ticks = 1 second at 32
 /// TPS, which bounds detection latency without paying the full-snapshot
 /// hash cost on every tick. Tuning knob, not a protocol constant —
-/// changing it is backwards-compatible.
+/// changing it is backwards-compatible. Reducing the per-cadence cost
+/// (payload dedup, skipping the build with no remote clients) is
+/// tracked in #97.
 pub const CHECKSUM_INTERVAL_TICKS: Ticks = 32;
 
 /// Owns a `Universe`. The single point of `Universe` ownership for every deployment
