@@ -3391,7 +3391,9 @@ fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
         DroneNetworkId(0),
     );
 
-    // Run for 30 ticks. Pre-fix, the Q0 contract assert fires at tick 15
+    // Run for 30 ticks. Under the failure mode
+    // (broadcast-before-Dispatch ordering), the Dispatch contract
+    // assert fires at tick 15
     // (= the dispatch_tick of the 3rd flight matched against the
     // poisoned cache): the first scheduling pass at tick 11 matches 2
     // demands and dispatches at tick 13; the per-PortWithdraw
@@ -3410,9 +3412,10 @@ fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
     //    else the scenario didn't reach the cross-pass leak surface
     //    (capacity broadcast never fired, demanders never emitted demand,
     //    or the scheduler never matched).
-    // 2. **Release-build regression gate** (`supplier_sent == 200`): under
-    //    POST exactly 2 dispatches of 100 items each succeed — supplier
-    //    drops 1000 → 800. Under PRE in a release build, the Q0
+    // 2. **Release-build regression gate** (`supplier_sent == 200`): in
+    //    the pass mode exactly 2 dispatches of 100 items each succeed —
+    //    supplier drops 1000 → 800. Under the failure mode in a release
+    //    build, the Dispatch contract
     //    `debug_assert!` is a no-op, so the (N+1)-th `Dispatch`'s
     //    `dispatch_drone_for_mode → false` is silently ignored, but its
     //    paired `PortWithdraw` still fires (separate effect, no scheduler

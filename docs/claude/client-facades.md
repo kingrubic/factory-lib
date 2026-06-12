@@ -27,7 +27,7 @@ wraps the core tier with automatic cache invalidation.
 
 ```
 NetworkedClient                    (top-level; the one type GDExtension binds)
-├── host:      SimHost             (sole owner of Universe — Option C, issue #69)
+├── host:      SimHost             (sole owner of Universe)
 │   └── Universe                   (contains N worlds)
 │       └── World { segments, power, ... }   × N
 ├── sim_state: SimState            (sim-only state; no render caches)
@@ -38,7 +38,7 @@ NetworkedClient                    (top-level; the one type GDExtension binds)
 │   ├── next_request_id           ┘
 │   ├── pending_segments
 │   ├── awaiting_resync
-│   └── world_sync_scratch        (Phase-2 reusable scratch)
+│   └── world_sync_scratch        (reusable cache-sync scratch)
 └── services:  ClientServices     (render caches: factory/belt/buffer/fluid/APB)
 ```
 
@@ -190,9 +190,9 @@ per-variant lock cadence:
   brief services-write window (just `sync_render_caches_inner`), and the
   post-sync wire bookkeeping (id-mapping drift, `SegmentMutationApplied` /
   `WorldMutationApplied` emission, checksum desync, `SendTickAck`). The
-  long universe `run` and the post-sync work do **not** hold
+  long sim tick and the post-sync work do **not** hold
   services-write — render reads block only for the brief sync window.
-- Phase-2J resync-stream variants (`ReceiveUniverseContext`,
+- Resync-stream variants (`ReceiveUniverseContext`,
   `ReceiveWorldSnapshot`, `ReceiveResyncComplete`): both locks held for
   the duration. The first two are allocation + REPLACE; the third
   drains buffered inputs (and may recursively `process` each one under

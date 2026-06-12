@@ -171,8 +171,8 @@ pub struct RemovedWorldCache {
 /// Cross-World power connections are a type error.
 ///
 /// World owns segments and power networks; drone networks live on
-/// `Universe` (cross-world by design). See `docs/claude/multiplayer.md`
-/// for the deployment model.
+/// `SpatialSim` in `factory-spatial` (cross-world by design). See
+/// `docs/claude/multiplayer.md` for the deployment model.
 pub struct World {
     /// Unique identifier for this world within the universe.
     /// Set by [`DenseMap::allocate_with`] at construction; immutable thereafter.

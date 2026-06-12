@@ -84,8 +84,7 @@
 //! `tracing::trace!` event. Enable with
 //! `RUST_LOG=factory_client::pending_constructions=trace` to get the
 //! full lifecycle timeline for debugging stuck-ghost / missed-apply
-//! scenarios. Snapshot rehydration also emits a `tracing::debug!`
-//! summary noting how many entries were restored.
+//! scenarios.
 
 use std::collections::BTreeMap;
 

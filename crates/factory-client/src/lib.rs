@@ -31,7 +31,6 @@
 //! // Per-tick loop
 //! for output in client.process(ClientInput::ReceiveTick {
 //!     tick,
-//!     drone_outputs,
 //!     segment_mutations_applied,
 //!     world_mutations_applied,
 //!     world_checksums,

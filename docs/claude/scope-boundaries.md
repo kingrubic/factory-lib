@@ -67,8 +67,8 @@ library and owns everything outside the sim.
   every `SegmentMutationScheduled` / `AppliedSegmentMutation` / `Cancelled`
   and in their power-topology siblings, so an external envelope can
   key off it without needing to embed our wire inside theirs. This is
-  the same scope-tightening rationale that removed `apply_delay_fn`
-  in Phase 8 (§M): anything that invites upper-layer state into
+  the same scope-tightening rationale that removed `apply_delay_fn`:
+  anything that invites upper-layer state into
   factory-lib's pipeline should live outside it.
 
 ## Cross-boundary interactions that *are* in scope

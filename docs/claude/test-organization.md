@@ -9,15 +9,16 @@ Tests in `tests/` are compiled as a separate crate and can only use the **public
 ```
 tests/
 ├── common/              # Shared test utilities (assertions, segment helpers)
-├── drone/               # Drone logistics (inter-segment, coordinates)
-├── execution/           # Segment execution (batch scheduling, compiled mode, determinism)
+├── execution/           # Segment execution (batch scheduling, compiled mode, parallel visits, stress)
 ├── fluid/               # Fluid node topology (merge/split, tanks, sources, entity attachment)
 ├── logistics/           # Belt + buffer interactions (backpressure, travel times, routers)
 ├── power/               # Power systems (fuel bootstrap, partial satisfaction)
 ├── production/          # Factory + buffer chains (factory_arrays, simple_chain, recipe_change)
-├── world/                  # World orchestration (orchestrator, fluid integration, snapshots, station management, mutation integration)
+├── world/               # World orchestration (orchestrator, fluid integration, snapshots, station management, mutation integration)
 └── *.rs                 # Entry point files declaring submodules
 ```
+
+Drone/spatial tests (including determinism and the drone↔core parity suites) live in `crates/factory-spatial/tests/`, alongside the `closed_core_boundary.rs` dependency-cut assertion and the `composition.rs` Addon/CompositionDriver tests.
 
 ## Internal tests (`crates/factory-core/src/tests/`)
 
@@ -29,14 +30,21 @@ src/tests/
 ├── belt/                # Belt integration tests needing pub(crate) access
 │   ├── connection_io.rs # Belt↔router/factory connection IO behavior
 │   ├── group_size.rs    # Belt group sizing
+│   ├── mutation_lifecycle.rs # Belt mutation lifecycle behavior
 │   ├── shrink_group.rs  # Group shrink on structural change
 │   └── travel_times.rs  # End-to-end travel-time verification
 ├── factory/             # Factory integration tests needing pub(crate) access
-│   ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
 │   ├── batch_execution.rs # Batch scheduling (classify, emit, consume-start)
+│   ├── brownout.rs      # Power brownout scenarios (factory + power network interaction)
+│   ├── buffer_loss_on_remove.rs # Buffer-content accounting on factory removal
 │   └── recipe_change.rs # Mid-cycle recipe change behavior
-└── fluid/               # Fluid integration tests needing pub(crate) access
-    └── type_mismatch.rs # Fluid type mismatch validation across node connections
+├── fluid/               # Fluid integration tests needing pub(crate) access
+│   └── type_mismatch.rs # Fluid type mismatch validation across node connections
+└── router/              # Router integration tests needing pub(crate) access
+    ├── buffer_loss_on_remove.rs
+    ├── disconnect_belt_loss.rs
+    ├── reassign_buffer_preservation.rs
+    └── sleeping_wake.rs
 ```
 
 ## Inline tests (inline `#[cfg(test)]`)

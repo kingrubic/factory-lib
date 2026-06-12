@@ -6,8 +6,9 @@
 SimState (factory-client)  ← Game engine integration, rendering caches
        │
        ▼
-    Universe (factory-core)       ← Global state: research, registries, drone networks,
-       │                             current_tick, ThreadPool, worlds: DenseMap<WorldId, World>
+    Universe (factory-core)       ← Global state: research, registries, current_tick,
+       │                             ThreadPool, worlds: DenseMap<WorldId, World>
+       │                             (drone networks live on factory-spatial's SpatialSim)
        ▼
     World (factory-core)          ← Power-closed segment group: segments + power networks
        │                             + power SoA arrays + power_cycles + WorldCoords
@@ -87,7 +88,7 @@ loop {
     let inputs = drain_player_actions_this_frame();
 
     // Run one tick (32 TPS). Routes the inputs through the authoritative
-    // server pipeline, runs `Universe::run`, routes commits into the client
+    // server pipeline, runs the sim tick, routes commits into the client
     // cache layer, and returns the events addressed to the local client.
     let events: Vec<LocalClientEvent> = client.tick(inputs);
 
@@ -284,10 +285,10 @@ client.observation_mut(world).unwrap().clear_observation();
 
 Render caches use **dirty-only sync**: per tick, only entries whose underlying segment state actually changed are re-synced. Per-tick dirty / removed / buffer-ids-changed signals are bundled into a [`CacheTracking`](../../crates/factory-core/src/utils/cache_tracking.rs) substruct on `Segment`. Two sync points fire:
 
-1. **Tick-aligned sync** in `sync_entities` (called once per segment per `tick()` after `Universe::run` returns): reads the segment's per-kind dirty bitmaps via accessors (`dirty_factories_bitmap`, `dirty_routers_bitmap`, `dirty_storages_bitmap`, `dirty_stations_bitmap`, `dirty_belts_bitmap`) plus `executed_factories_bitmap`, `executed_belts_bitmap`, `satisfaction_changed_bitmap`. Propagates dirty marks into each `EntityCache::dirty` set, drains the set via `sync_dirty_from_segment`, then clears the segment-side bitmaps via `clear_dirty_bitmaps`.
+1. **Tick-aligned sync** in `sync_entities` (called once per segment per `tick()` after the sim tick returns): reads the segment's per-kind dirty bitmaps via accessors (`dirty_factories_bitmap`, `dirty_routers_bitmap`, `dirty_storages_bitmap`, `dirty_stations_bitmap`, `dirty_belts_bitmap`) plus `executed_factories_bitmap`, `executed_belts_bitmap`, `satisfaction_changed_bitmap`. Propagates dirty marks into each `EntityCache::dirty` set, drains the set via `sync_dirty_from_segment`, then clears the segment-side bitmaps via `clear_dirty_bitmaps`.
 2. **Same-frame sync** in `apply_commit_cache_effects_impl` (fires after every `commit_segment_batch` commit) and in the direct `factory_buffer_push` / `factory_buffer_pull` wrappers: walks every cache-tracking bitmap immediately so mutations (recipe changes, buffer pushes/pulls, player drag-and-drop, fluid attach/detach, power topology changes) are visible to the renderer **without waiting for the next tick**.
 
-Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which delegates to the corresponding `CacheTracking` helper). Arena `wake()` / `remove()` methods take `Option<&mut CacheTracking>` and fold the dirty mark into the operation — so most mutation paths get the dirty mark for free without an explicit `mark_*` call. Sim execution sets dirty too where appropriate (e.g. `wake_storage_neighbors` marks dirty on transition; `execute_router_batch` marks dirty when routing actually moves items). The bitmaps survive `prepare_sync_bitmaps` (resize-not-clear) so mutation-time bits persist through `Universe::run` until consumed by `sync_entities`.
+Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which delegates to the corresponding `CacheTracking` helper). Arena `wake()` / `remove()` methods take `Option<&mut CacheTracking>` and fold the dirty mark into the operation — so most mutation paths get the dirty mark for free without an explicit `mark_*` call. Sim execution sets dirty too where appropriate (e.g. `wake_storage_neighbors` marks dirty on transition; `execute_router_batch` marks dirty when routing actually moves items). The bitmaps survive `prepare_sync_bitmaps` (resize-not-clear) so mutation-time bits persist through the tick until consumed by `sync_entities`.
 
 **Why a separate `dirty_factories_bitmap` from `executed_factories_bitmap`?** The latter is the execution dispatch table — `batch_exec.rs` takes ownership of it as `due_factory_set` to gate which factories actually run. Setting it from mutation paths would spuriously trigger factory execution. The two bitmaps are read together by `sync_entities` (full sync = `executed ∪ dirty_factories`) but populated by disjoint code paths.
 
@@ -295,8 +296,11 @@ Mutation paths in `factory-core` call `Segment::mark_<kind>_dirty(id)` (which de
 
 ## Universe Usage (Direct Simulation)
 
+The closed core has no self-driving tick — the per-tick driver is `factory_spatial::SpatialSim` (or the multi-addon `CompositionDriver`), paired with the core `Universe`:
+
 ```rust
 let mut universe = Universe::new_sequential();
+let mut spatial = SpatialSim::new();   // factory_spatial — drives the tick
 let world = universe.add_world(WorldCoords::default());
 
 // Power setup — power lives per-world; route through WorldMut.
@@ -311,7 +315,7 @@ let segment_id = universe.add_segment(world, segment)?;
 
 // Run simulation
 for _ in 0..100 {
-    let woken = universe.run();  // One tick
+    spatial.tick(&mut universe);  // One tick
 }
 
 // Query state via the WorldRef facade.
@@ -485,6 +489,7 @@ use factory_types::WorldCoords;
 #[test]
 fn production_chain() {
     let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::new();
     let world = universe.add_world(WorldCoords::default());
 
     // Power — power lives per-world, route through the WorldMut facade.
@@ -518,7 +523,7 @@ fn production_chain() {
 
     // Run and verify
     for _ in 0..200 {
-        universe.run();
+        spatial.tick(&mut universe);
     }
 
     let count = universe.world(world).unwrap()
@@ -569,7 +574,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 |-----------|-------|-----|
 | Create listen-host game | factory-host | `ListenHost::new()` |
 | Run one tick | factory-host | `client.tick(vec![])` (or with `LocalClientRequest`s) |
-| Run one tick (direct) | factory-core | `universe.run()` |
+| Run one tick (direct) | factory-spatial | `spatial.tick(&mut universe)` (`SpatialSim` paired with the core `Universe`; the core has no self-driving tick) |
 | Get current tick | both | `client.current_tick()` / `universe.current_tick()` |
 | Assigned worlds (post-welcome) | factory-client | `client.assigned_worlds()` → `&[WorldId]`; single-world fixtures use `client.assigned_worlds()[0]` (standalone clients / `ListenHost::new()` pre-populate `WorldId(0)`) |
 | Add segment (auto-ID) | factory-client | `client.world_mut(world).unwrap().add_segment(seg)` |
@@ -657,7 +662,7 @@ The handful of session-scoped APIs that are not world-scoped (research, drone-ne
 | **Stations** (world-scoped) | | |
 | Set station coords | factory-client | `client.world_mut(world).unwrap().set_station_coords(station, coords)` |
 | Get station coords | factory-client | `client.world(world).unwrap().station_coords(station)` |
-| Set drone count (wire op) | factory-client | `client.world_mut(world).unwrap().mutations().request_spatial_segment(segment_id, vec![SpatialSegmentOp::SetStationDroneCount { station: StationWireRef { id, generation }, mode, change: DroneCountChange::Set(count) }])` — Phase 7e Commit B (#108) relocated the wire op from `factory-protocol::SegmentOp::SetStationDroneCount` to `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount` (the wire-envelope module relocated to `factory-spatial` by Phase 7e-followup #115; re-exported from `factory_spatial_protocol::mutation` for API parity). Phase 7e-followup #115 added the client convenience wrapper (mirrors `request_segment` / `request_power_topology`) + the server-side schedule/broadcast/apply pipeline + the listen-host loopback (`LocalClientRequest::SpatialMutation` → `LocalClientEvent::SpatialMutation{Accepted,Rejected,Applied}`). Direct in-process callers (tests, single-process embedders) still use the pub `SpatialSim::apply_station_drone_count_change` seam. |
+| Set drone count (wire op) | factory-client | `client.world_mut(world).unwrap().mutations().request_spatial_segment(segment_id, vec![SpatialSegmentOp::SetStationDroneCount { station: StationWireRef { id, generation }, mode, change: DroneCountChange::Set(count) }])` — the wire op lives at `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount` (re-exported from `factory_spatial_protocol::mutation` for API parity). The client convenience wrapper mirrors `request_segment` / `request_power_topology`; the server side runs the schedule/broadcast/apply pipeline, and the listen-host loopback is `LocalClientRequest::SpatialMutation` → `LocalClientEvent::SpatialMutation{Accepted,Rejected,Applied}`. Direct in-process callers (tests, single-process embedders) use the pub `SpatialSim::apply_station_drone_count_change` seam. |
 | **Energy Buffers** | | |
 | Energy buffer lifecycle (wire) | factory-client | `client.world_mut(world).unwrap().mutations().request_power_topology(vec![PowerTopologyOp::AddEnergyBuffer { capacity }, PowerTopologyOp::RemoveEnergyBuffer { id }, PowerTopologyOp::AttachEnergyBuffer { id, node }, PowerTopologyOp::DetachEnergyBuffer { id }])` |
 | Query buffer info | factory-client | `client.world(world).unwrap().energy_buffer_info(id)` |

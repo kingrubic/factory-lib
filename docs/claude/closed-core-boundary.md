@@ -1,15 +1,16 @@
-# Closed-core boundary — the `factory-core` ⊥ consumer cut (target design)
+# Closed-core boundary — the `factory-core` ⊥ consumer cut (as-built)
 
-**Status (2026-05-20): design-of-target.** This doc specifies the
-target seam between the closed `factory-core` deterministic substrate
-and N consumer layers (today: `factory-spatial`; potential later
-consumers in the same shape: combat per-tick port I/O, construction
-fleets, manual-ferry tooling). The as-built Steps 0–6 boundary is
-[`spatial-boundary.md`](spatial-boundary.md); this doc is the next
-phase — completing the cut that Step 5c-ii deferred (`SegmentPortState`
-is a *"`pub` STAY-core seam"* per `factory-core/src/drone/segment_state.rs:66`)
-by folding the residual logistics-domain state out of `factory-core`
-behind a substrate-only seam.
+**Status: as-built.** This doc specifies the seam between the closed
+`factory-core` deterministic substrate and N consumer layers (today:
+`factory-spatial`; potential later consumers in the same shape: combat
+per-tick port I/O, construction fleets, manual-ferry tooling). The cut
+it designed has landed: the residual logistics-domain state lives
+consumer-side behind the substrate-only seam below (§7/§8 are the work
+record). The crate-level Steps 0–6 boundary is
+[`spatial-boundary.md`](spatial-boundary.md) (authoritative for crate
+placement); this doc is authoritative for the classification rule (the
+litmus), the seam vocabulary, and the substrate↔consumer state
+partition.
 
 **Maintenance clause:** when the litmus, the seam vocabulary
 (`CoreEffect`/observable projection/`StructuralEvent` carrier), the
@@ -60,19 +61,20 @@ two-part test is the criterion the proxy was approximating.
 | Item slots (`StationSlotConfig`, `reserved_incoming`, fullness flags) | **Yes** — port/belt logic every tick | **No** — port concept itself would externalize | **substrate** |
 | Power consumer slot (`power_consumer_id`) + buffer + charge math | **Yes** — power-network tick every step | **No** — power network would learn external-consumer concepts | **substrate** |
 | `StationConfig.{energy_buffer_capacity, energy_charge_rate, slots, slot_limit_config_id}` | **Yes** — read by power tick / port logic | **No** | **substrate** |
-| Drone reservoir (`available_*_drones`, `in_flight_*_drones`) | **No** — only spatial reads (dispatch decisions) | **Yes** — `CoreEffect::StationDrone` *disappears* | consumer |
+| Drone reservoir (`available_*_drones`, `in_flight_*_drones`) | **No** — only spatial reads (dispatch decisions) | **Yes** — `CoreEffect::StationDrone` *disappeared* with the cut | consumer |
 | Station-level `is_awake` / `wake_at_tick` | **No** — only spatial reads (demand-gen wake) | **Yes** | consumer |
 | `network_id` (drone-network membership) | **No** — only spatial reads | **Yes** | consumer |
 | `coordinates` (per-station storage) | **No** — only spatial reads (distance match) | **Yes** | consumer |
-| `StationConfig.{local_drones, global_drones}` (drone-count config) | **No** — only the conservation invariant reads it | **Yes** — invariant moves with reservoir | consumer |
+| `StationConfig.{local_drones, global_drones}` (drone-count config) | **No** — only the conservation invariant reads it | **Yes** — invariant moved with reservoir | consumer |
 
-Belts and item slots correctly classify as substrate; the rest is the
-**target leave-set** (everything currently in `SegmentStationArrays`
-that today fails the litmus by part 1 *and* extracts under part 2).
+Belts and item slots correctly classify as substrate; the rest failed
+the litmus by part 1 *and* extracted under part 2, and now lives
+consumer-side (the `SegmentStationSpatialIndex` columns inside
+`factory_spatial::SegmentSpatialState` — §3).
 
 The litmus answers *correct placement*, not *priority*. Something can
 classify as consumer-domain cleanly and still cost meaningful refactor
-work to relocate; cost is tracked in the open-items list (§8), not
+work to relocate; cost was tracked in the work record (§8), not
 re-litigated against the litmus.
 
 ## 2. The seam vocabulary
@@ -86,10 +88,10 @@ the part-2 litmus enforces.
 
 ```
 PortReserve        { port, qty }                                       — reserve incoming capacity.        No wake.   In-place at schedule-time.
-PortDeposit        { port, station_generation, item, qty }             — add items.                        Wakes intrinsically.  Apply gen-gated (#119).
-PortWithdraw       { port, station_generation, item, qty }             — remove items; record observable.  No wake.   Apply gen-gated (#119).
-PortEnergyReserve  { node, qty }                                       — reserve outgoing energy budget.   No wake.   In-place at flight commit.  #118
-PortEnergyWithdraw { node, station_generation, qty }                   — debit a node's power buffer.      No wake.   Apply + cancel-release gen-gated (#119). Infallible post-#118 (precondition = prior PortEnergyReserve).
+PortDeposit        { port, station_generation, item, qty }             — add items.                        Wakes intrinsically.  Apply generation-gated.
+PortWithdraw       { port, station_generation, item, qty }             — remove items; record observable.  No wake.   Apply generation-gated.
+PortEnergyReserve  { node, qty }                                       — reserve outgoing energy budget.   No wake.   In-place at flight commit.
+PortEnergyWithdraw { node, station_generation, qty }                   — debit a node's power buffer.      No wake.   Apply + cancel-release generation-gated. Infallible (precondition = prior PortEnergyReserve).
 StructuralEvent::{ PortAdded | PortRemoved | PortConfigChanged }(CorePort)
 ```
 
@@ -102,7 +104,7 @@ flight commit for energy via
 never enqueued onto `effect_apply_queue`. The `EffectKind` tag set
 omits both — only the cancellable variants (`{EnergyWithdraw, Withdraw,
 Deposit}`) need cancel-lane sweep discriminants. **The queued variants
-apply core-side, at the wave head (GH #157)**:
+apply core-side, at the wave head**:
 [`Segment::apply_due_port_effects`](../../crates/factory-core/src/world/segment.rs)
 drains `effect_apply_queue` as the first statement of
 `Universe::prepare_and_run_segment`, per segment on its pinned wave
@@ -110,7 +112,7 @@ worker — a litmus upgrade (read-test, §1 part 1): the queue is read by
 core's **own per-tick simulation**, consumers are pure producers on
 the channel, and the per-withdraw observation rides the
 `Segment.applied_port_withdraws` sibling channel back out (drained by
-the consumer's `post_core`). **The post-#118
+the consumer's `post_core`). **The energy reserve→withdraw
 contract**: every `PortEnergyWithdraw` enqueued onto a segment's
 `effect_apply_queue` has a matching, already-applied `PortEnergyReserve`
 on the supplier's `StationPowerBuffers.reserved_energy[supplier]` column;
@@ -118,13 +120,15 @@ apply-time `consume_amount` is infallible bookkeeping that decrements
 both columns. The cancel sweep returns swept entries so the cancel path
 can release the reservation per unfired `PortEnergyWithdraw`.
 
-**Station-slot ABA defense (#119).** Each of the three queued variants
-carries a `station_generation: u16` captured at enqueue time from the
-target station's `SegmentStationArrays.generations[idx]` sidecar.
-Apply (`Segment::apply_due_port_effects` — core-owned at the wave head
-as of GH #157) and energy cancel-release
-(`SpatialSim::cancel`'s swept-Vec loop) validate `is_valid(target_station)
-&& generation(target_station.idx()) == Some(stamp)` before any slot
+**Station-slot ABA defense.** Each of the three queued variants
+carries a `station_generation: StationGeneration` (a typed `u16`
+newtype) captured at enqueue time from the target station's
+generation sidecar on `SegmentStationArrays` (the standard
+`TombstonedArrays` lifecycle).
+Apply (`Segment::apply_due_port_effects` — core-owned at the wave
+head) and energy cancel-release
+(`SpatialSim::cancel`'s swept-Vec loop) validate liveness AND
+generation (`SegmentStationArrays::station_aba_ok`) before any slot
 mutation; a mismatch (slot reused or tombstoned since enqueue) silently
 skips. The OLD occupant's reservation/buffer was zeroed at tombstone
 (`StationPowerBuffers::remove_consumer` zeros `reserved_energy[idx]`;
@@ -142,27 +146,30 @@ from the same authoritative wire. `PendingRequest` is unstamped — the
 `SpatialSim::consume_structural` retain on station removal closes
 the demander-side `pending_requests`-path ABA by construction.
 
-`crates/factory-core/src/drone/effect.rs` (as of Phase 7b / #105):
-`CoreEffect::StationDrone` (with `StationDroneDir` and `mode:
-TransportMode`) is **deleted**. The Out-side energy debit became the
-generic `PortEnergyWithdraw`; the Out-side reservoir decrement and
-the In-side reservoir increment + scheduler wake are spatial-internal
-events on
+`crates/factory-core/src/drone/effect.rs` carries **no agent
+vocabulary** (the pre-cut `CoreEffect::StationDrone`, with
+`StationDroneDir` and `mode: TransportMode`, is gone). The Out-side
+energy debit is the generic `PortEnergyWithdraw`; the Out-side
+reservoir decrement and the In-side reservoir increment + scheduler
+wake are spatial-internal events on
 [`factory_spatial::SegmentSpatialState`](../../crates/factory-spatial/src/segment_spatial_state.rs)'s
-new `scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>`
-field (kinds: `Dispatch { owner, mode }` / `Return { owner, mode }`).
+`scheduler_apply_queue: BTreeMap<Ticks, Vec<SchedulerApplyEvent>>`
+field (kinds: `Dispatch { owner, station_generation, mode }` /
+`Return { owner, station_generation, mode }` /
+`DeliveryCleanup { demander }` — the Dispatch/Return stamps are the
+agent-side half of the station-slot ABA defense; `DeliveryCleanup` is
+the drone-private demander-side delivery cleanup, see §5 item 2).
 A bare drone return moves nothing in the substrate (no items, no
-energy — the deleted pre-#105 substrate-side `CoreEffect` Return
-helper passed `energy: 0`), so its spatial-only event composition is
-value-preserving by construction.
+energy), so its spatial-only event composition is value-preserving by
+construction.
 
-The substrate kind tag `EffectKind` similarly shrinks to substrate
+The substrate kind tag `EffectKind` holds only substrate
 vocabulary: `{EnergyWithdraw, Withdraw, Deposit}` (one per cancellable
 substrate-effect variant). `PortReserve` is applied in-place by
 demand-gen and never enqueued onto `effect_apply_queue`, so it has no
 kind discriminant. Agent-side cancel-lane sweeps go through a parallel
-spatial-side `SchedulerEventKindTag` (`{Dispatch, Return}`) on the
-consumer's queue.
+spatial-side `SchedulerEventKindTag` (`{Dispatch, Return,
+DeliveryCleanup}`) on the consumer's queue.
 
 ### 2.2 Core → outside (observability projection)
 
@@ -185,29 +192,26 @@ pub struct PortObservable {
 Each consumer maintains its **own per-station agent index**
 (`{coordinates, network_id, reservoir, ...}` for the drone consumer)
 and **joins** core's projection with its index by port id to form
-its scheduling input. Phase 7c (#106) landed this: core's
+its scheduling input. As built: core's
 [`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
 is the pure-core projection;
 [`factory_spatial::observable_join::PortSupplyJoined`](../../crates/factory-spatial/src/observable_join.rs)
 is the consumer-side join (drone consumer's `{coordinates, network_id,
 available_local_drones, available_global_drones}` composed from the
-per-segment `SegmentStationSpatialIndex`). The pre-7c mixed
-`PortSupplyObservable` was deleted along with the channel-rename
-follow-on (`CommitResult.stations_woken` →
-`CommitResult.port_observables: Vec<PortObservable>` and
-`Segment.pending_station_wakes` → `Segment.port_observables:
-Vec<PortObservable>`); the spatial `SpatialSim` drains both
-post-7c channels and calls `station_index.wake(obs.port.port.station)`
-per event (1:1 retitling, wake-cardinality preserved → wake_traj
-BYTE-IDENTICAL, no version bumps).
+per-segment `SegmentStationSpatialIndex`). The observables ride two
+channels — `CommitResult.port_observables: Vec<PortObservable>`
+(commit-time) and `Segment.port_observables: Vec<PortObservable>`
+(tick-time); `SpatialSim` drains both and calls
+`station_index.wake(obs.port.port.station)` per event. (There is no
+mixed substrate/consumer observable type — the pre-split
+`PortSupplyObservable` is gone.)
 
 ### 2.3 Structural events
 
-The `StructuralEvent` log is **carrier-clean** (Phase 7d / #107
-landed):
+The `StructuralEvent` log is **carrier-clean**:
 
 ```rust
-// As-built (factory-core/src/world/orchestrator.rs):
+// factory-core/src/world/orchestrator.rs:
 structural_log: Vec<StructuralEvent>          // port-lifecycle ONLY
 ```
 
@@ -231,12 +235,8 @@ happens in spatial, on spatial's data, in spatial's order. The
 immediately after the add-mirror loop (where `station_index` is
 freshly seeded for this commit's adds), so the spatial-side join
 hits the just-added value AND no subsequent commit can reuse the
-slot via `free_list.pop_first()` before the consume runs. Pre-7d
-the consume ran tick-start (`pre_core_structural`, now folded into
-`pre_core` — D5 had renamed it `reconcile`) and the carrier
-shipped the eager-captured `network_id` via the transitional
-`NetworkIdResolver`; #107 retired both — the per-commit drain is
-the slot-reuse safety net.
+slot via `free_list.pop_first()` before the consume runs — the
+per-commit drain placement is the slot-reuse safety net.
 
 ### 2.4 Wake
 
@@ -251,16 +251,14 @@ no `waiting_for_power` bit transitions on reserve, only on the
 fire-time `consume_amount`); `PortEnergyWithdraw` does not wake
 (an energy debit is not a graph mutation per se — the substrate
 clamp / brownout updates a buffer level but doesn't schedule any
-logistics work). Phase 7b (#105) confirmed this end state: the
-drone-return wake left with the reservoir to the spatial scheduler
-(it fires from
+logistics work). The drone-return wake lives with the reservoir in
+the spatial scheduler (it fires from
 `factory_spatial::segment_spatial_state::apply_scheduler_event`'s
 `SchedulerEventKind::Return` arm — agent-domain, not substrate).
-#118 preserved this contract: the new in-place
-`apply_port_energy_reserve` and the cancel-time
+The in-place `apply_port_energy_reserve` and the cancel-time
 `release_energy_reservation` both mutate substrate without
-touching the wake channel. After the cut, every remaining core
-wake follows a substrate mutation.
+touching the wake channel. Every core wake follows a substrate
+mutation.
 
 ## 3. State partition
 
@@ -288,25 +286,30 @@ The substrate↔consumer cut, made concrete:
    │   • drone reservoir (available_*, in_flight_*)                  │
    │   • is_awake, wake_at_tick (logistics-scheduling wake state)    │
    │   • network_id, coordinates                                     │
-   │   • DroneModeConfig (the moved StationConfig slice)             │
+   │   • DroneModeConfig (the ex-StationConfig drone-count slice;    │
+   │       type lives in factory-spatial-types)                      │
    │   Scheduler: DroneNetwork / FlightArrays / SupplierCache /      │
-   │              DroneQueues (already here from Steps 0–6)          │
+   │              DroneQueues (on SpatialSim)                        │
    │   pending_requests, demand-gen, capacity broadcast              │
    │   Cancel lane (CancelOp / CancelFlightRef)                      │
    │   Spatial wire: SpatialTick / DroneSegmentOutputs               │
-   │     — gains a per-segment drone-count projection                │
-   │   Player wire op: SetStationDroneCount                          │
-   │     (moves from factory-protocol to factory-spatial-protocol)   │
+   │     (per-flight carrier + spatial_segment_mutations_applied     │
+   │      + spatial_world_checksums)                                 │
+   │   Player wire op: SpatialSegmentOp::SetStationDroneCount        │
+   │     (defined in factory_spatial::mutation, re-exported via      │
+   │      factory-spatial-protocol)                                  │
    │                                                                 │
    └─────────────────────────────────────────────────────────────────┘
 ```
 
-`StationConfig` is split: the slot/energy fields stay core
-(factory-graph properties); the drone-count fields (`local_drones`,
-`global_drones`) leave with the reservoir, because the conservation
-invariant `available + in_flight == drone_count`
-(`station.rs:1657-1672`) lives entirely on the moving side
-post-cut.
+`StationConfig` is split: the slot/energy fields are core
+(factory-graph properties); the drone-count config lives with the
+reservoir (`DroneModeConfig` columns on the spatial index;
+`StationSpec` carries `local_drones` / `global_drones` as top-level
+fields so the wire `AddStation` op still ships the data), because the
+conservation invariant `available + in_flight == drone_count`
+(`SegmentStationSpatialIndex::sanity_check_against_is_alive`) lives
+entirely consumer-side.
 
 ## 4. Two-ingress taxonomy
 
@@ -324,11 +327,11 @@ work picks the one matching its shape, not a third:
 A consumer that does **per-tick port I/O at existing ports** uses the
 effect seam. A consumer that does **discrete validatable
 structural/config edits** uses the mutation API. The drone subsystem
-is the first effect-seam consumer; combat and construction sit on the
-mutation API today and were verified (codex C8) not to need the
+is the first effect-seam consumer; combat and construction (both
+still design-stage) sit on the mutation API and do not need the
 effect seam.
 
-The effect seam's **apply point is core's own wave** (GH #157):
+The effect seam's **apply point is core's own wave**:
 consumers enqueue, core drains at the head of each segment's wave slot
 (`Segment::apply_due_port_effects`), and the seam stays
 mailbox-in / observations-out — no callbacks. Any consumer's
@@ -338,8 +341,8 @@ future-stamp.
 
 ## 5. Multi-consumer extensibility
 
-Step 6 (`composition::{Addon, CompositionDriver}` in
-`factory-composition/src/lib.rs`, its own crate — #153,
+The `composition::{Addon, CompositionDriver}` orchestrator
+(`factory-composition/src/lib.rs`, its own crate,
 re-exported as `factory_spatial::composition`) makes ≥2 effect-seam consumers
 *structurally* possible. The agent-agnostic seam vocabulary makes
 that *semantically* sound: each consumer (a) owns its agent state,
@@ -366,7 +369,7 @@ has no snapshot slot (3), no paired-commit sequencing (2), no resync
 envelope or per-world bundle pairing (4), and must hand-copy the
 lifecycle/reconcile pattern (5). Generalizing surfaces 2–5 is
 **deliberately deferred** until such a consumer is concrete — the
-same logic as the #117 deferral below: each generic slot is only
+same logic as the contract-hardening deferral below: each generic slot is only
 load-bearing once a real second consumer states its requirements
 (e.g. the snapshot slot's shape depends on whether the addon's state
 is per-segment, universe-level, or both; the commit slot on whether
@@ -380,11 +383,10 @@ ownership.
 
 Cross-consumer **queue ordering** is a property of the orchestrator,
 not the queue. `CompositionDriver` runs Addons in a fixed slice order;
-each Addon's `pre_core` hook (the decide/enqueue step — the ex-`plan` /
-`decide` hook, folded into `pre_core` at the #128 4→2 collapse) pushes
+each Addon's `pre_core` hook (the decide/enqueue step) pushes
 its effects via standard
 `Vec::push` into the per-segment apply queue
-(`BTreeMap<Ticks, Vec<EnqueuedEffect>>`, `segment_state.rs:94-103`).
+(`BTreeMap<Ticks, Vec<EnqueuedEffect>>` in `segment_state.rs`).
 The resulting inner-`Vec` interleaves consumers in deterministic
 order without any queue-level discriminator — the within-`Vec` push
 order is sufficient because the orchestrator guarantees a
@@ -411,23 +413,22 @@ lands:
 1. **Drain ownership.** The channel-ownership contract
    ([`factory-composition` "Channel-ownership contract"](../../crates/factory-composition/src/lib.rs))
    gives each tick-time channel **exactly one** consuming caller. For
-   `effect_apply_queue` that caller is **core itself** (GH #157: the
+   `effect_apply_queue` that caller is **core itself** (the
    wave-head `Segment::apply_due_port_effects`) — every addon is a
    pure producer, may *push* freely, but must not *drain*; the
    multi-consumer drain-ownership question for this channel is
    dissolved, not deferred. For the observation channels the consuming
    caller is an addon, and a second consumer either picks a different
    channel, shares the existing drainer, or co-designs a fan-out.
-   **Post-Phase-7 review D3 + post-#118 review #121 footgun-2 full
-   enforcement:** all channels are **runtime debug-asserted**
+   All channels are **runtime debug-asserted**
    (a per-tick drain counter; a second tick-time call fires
    `debug_assert!`).
    * `Universe::drain_structural_log` — Universe-resident `AtomicU8`,
      reset by `CompositionDriver::run` via
-     `Universe::reset_per_tick_drain_counters` (D3). Per-commit drains
+     `Universe::reset_per_tick_drain_counters`. Per-commit drains
      inside `SpatialSim::commit_segment_batch_paired` bypass via the
-     `Universe::drain_structural_log_per_commit` variant. **Post-#128**
-     the two `Addon` hooks take `&Universe`, so no addon can drain this
+     `Universe::drain_structural_log_per_commit` variant. The
+     two `Addon` hooks take `&Universe`, so no addon can drain this
      tick-level channel in-hook (it needs `&mut Universe`) — the
      debug-assert now guards a direct `&mut Universe` caller; a future
      second consumer that needs the structural log reads it per-commit
@@ -438,7 +439,7 @@ lands:
      — per-segment `u8`, reset by `CompositionDriver::run` via
      `Universe::reset_per_tick_segment_drain_counters` (iterates every
      segment, debug-only). `drain_effects_at` is drained by **core**
-     (the GH #157 wave-head apply; an addon's tick-time drain trips
+     (the wave-head apply; an addon's tick-time drain trips
      the counter); the two observation channels are drained by the
      drone addon in `post_core`.
    * `SegmentSpatialState::drain_scheduler_events_at` — per-segment
@@ -447,7 +448,7 @@ lands:
      `SpatialSim::reset_segment_spatial_drain_counters`) since
      `factory-core` doesn't see `SegmentSpatialState`.
 
-   All three new counters are `#[cfg(debug_assertions)]`-gated
+   All three counters are `#[cfg(debug_assertions)]`-gated
    (zero release cost) and `#[rkyv(with = Skip)]`-excluded from
    save / `state_hash` (transient runtime invariant). `PartialEq`
    on the parent structs is manual to keep snapshot round-trip
@@ -455,15 +456,15 @@ lands:
    drainer that picks any of these channels MUST share the existing
    owner or co-design a fan-out wrapper — the regression is now
    caught at debug-time, not silently in production.
-2. **Correlation-namespace collision (RESOLVED post-#118 review #121
-   footgun-1).** Pre-fix the substrate `PortDeposit` arm called
+2. **Correlation-namespace collision (apply path: RESOLVED).** The
+   hazard: a substrate `PortDeposit` arm that looked up
    `spatial.pending_requests.remove(&ee.correlation)`
    unconditionally — a drone-`RequestId` namespace lookup at a
    substrate-named seam. A second composition addon emitting
    `CoreEffect::PortDeposit` with a colliding correlation would
    silently destroy the drone's pending and mis-decrement an
-   unrelated slot's `reserved_incoming`. **Fix (option (c))**: the
-   demander-side cleanup relocated to a new drone-private
+   unrelated slot's `reserved_incoming`. As built, the
+   demander-side cleanup lives on the drone-private
    [`SchedulerEventKind::DeliveryCleanup { demander: PortId }`](../../crates/factory-spatial/src/segment_spatial_state.rs)
    variant on `SegmentSpatialState.scheduler_apply_queue`. The drone
    subsystem enqueues both halves at flight commit
@@ -471,38 +472,30 @@ lands:
    via the shared `compose_delivery_cleanup` helper; cancel-lane
    `cancel_sweep_kinds` sweeps `DeliveryCleanup` in lockstep with the
    substrate `Deposit` for `OwnerKilledOutbound` / `Converted`. The
-   substrate `PortDeposit` arm (in `Segment::apply_due_port_effects`
-   as of GH #157) is purely substrate
+   substrate `PortDeposit` arm (in `Segment::apply_due_port_effects`)
+   is purely substrate
    (`add_items` + `wake`); the substrate seam is genuinely
    namespace-agnostic by construction (the enum lives in
    `factory-spatial`; only the drone subsystem can enqueue this
    variant). Regression test:
    `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
-   Bumps: `SAVE_VERSION 12 → 13` + `SPATIAL_PROTOCOL_VERSION 11 → 12`
-   (new variant on the archived scheduler queue); `factory_protocol::PROTOCOL_VERSION`
-   unchanged. State_traj re-recorded for 4/5 parity goldens
-   (wake_traj BYTE-IDENTICAL; the re-record is the motivated
-   cleanup-order shift from substrate-loop to spatial-loop within
-   the same per-segment lock, lockstep-safe via the SPATIAL_PROTOCOL
-   bump).
 3. **Ambient wake-trace ownership.** `wake_trace::current_tick` is
    process-global ambient state (a `static Mutex<WakeTraceState>`) that
    the parity oracle hashes per-tick.
    It MUST be set exactly once per orchestrator tick.
-   **Post-Phase-7 review D5:** `CompositionDriver::run` owns the
+   `CompositionDriver::run` owns the
    `wake_trace::set_current_tick` call (right after the per-tick
-   span enter, before any addon hook). Pre-D5 the call lived inside
-   `SpatialSim::pre_core_structural` (D5 renamed it `reconcile`; #128
-   folded it into `pre_core`). The function stays `pub` (cross-crate) but
+   span enter, before any addon hook). The function is `pub`
+   (cross-crate) but
    carries a strong doc-comment warning that addon hooks must NOT
    call it — the orchestrator alone owns it.
 
-### Deferred contract-hardening (GH #117)
+### Deferred contract-hardening
 
-GH #117 investigated pushing the three contracts above into the **type
+A dedicated investigation (GH #117, closed) looked at pushing the
+three contracts above into the **type
 system** (so they fail at compile time instead of relying on
-doc-comments or debug-asserts). Conclusion — corroborated by Codex
-(gpt-5.5, high effort) and an internal review — **defer all three**
+doc-comments or debug-asserts). Conclusion: **defer all three**
 until a second channel-consuming addon is concrete: each is only
 load-bearing once ≥2 effect-seam consumers exist, so landing them now
 would be a speculative abstraction with no driver. The validated shapes,
@@ -513,16 +506,17 @@ recorded so the next implementer doesn't re-derive them:
   `Arc<Mutex<Segment>>`, so drain access is gated on the `MutexGuard`,
   not on `Universe` exclusivity. The real type shape is per-channel
   drain **leases** handed to selected addons by the orchestrator — a
-  larger API redesign. The #121 footgun-2 runtime counters are the
-  proportionate enforcement until then.
+  larger API redesign. The runtime drain counters (item 1 above) are
+  the proportionate enforcement until then.
 - **#2 (correlation namespace).** The apply-path collision is already
   closed (item 2 above). The **residual** hazard is the cancel-lane
   sweep: `SegmentPortState::sweep_effects` and
   `SegmentSpatialState::sweep_scheduler_events` match on the raw
   `correlation` field, so a second producer's colliding `RequestId`
   could be swept by a drone cancel. Fixing it means putting the
-  namespace discriminator *in the serialized field* (a typed
-  `CoreCorrelationId` enum) — `EnqueuedEffect` and `CancelOp` are
+  namespace discriminator *in the serialized field* — upgrading
+  today's `pub type CoreCorrelationId = RequestId` alias
+  (`effect.rs`) to a typed enum — `EnqueuedEffect` and `CancelOp` are
   rkyv-serialized, so that is a `SAVE_VERSION` + core `PROTOCOL_VERSION`
   + `SPATIAL_PROTOCOL_VERSION` bump. A producer-side `enqueue_*` split
   does not help (both producers still store indistinguishable
@@ -543,18 +537,20 @@ recorded so the next implementer doesn't re-derive them:
 
 ## 6. Data-layout constraints
 
-To honor when the detailed design is written. None of these are
-new — they preserve the existing per-segment-pinned-thread model:
+These hold as built and must keep holding for any new consumer —
+they preserve the per-segment-pinned-thread model:
 
 - The consumer's per-station index/reservoir lives as **per-segment
-  SoA inside the consumer's per-segment state** (e.g. spatial's
-  `SegmentSpatialState` — already per-segment, already
-  `BTreeMap<SegmentId, Mutex<…>>` from Step 5a-i). Dispatch/return
+  SoA inside the consumer's per-segment state** (spatial's
+  `SegmentSpatialState`, held per-segment in
+  `SpatialSim.segment_spatial: BTreeMap<SegmentId, Mutex<…>>`).
+  Dispatch/return
   bookkeeping is then a local op on the segment's own consumer state,
   co-located with where its effects apply on the segment's pinned
   thread.
-- The non-local part (cross-segment / cross-network matching) stays
-  at universe level (`DroneNetwork`) and **emits per-segment effect
+- The non-local part (cross-segment / cross-network matching) lives
+  at the consumer's universe-spanning level (`DroneNetwork`, on
+  `SpatialSim`) and **emits per-segment effect
   batches**. The local part (apply into the segment's slot SoA,
   consumed by that segment's machines) runs on the segment's pinned
   thread.
@@ -563,9 +559,9 @@ new — they preserve the existing per-segment-pinned-thread model:
   The per-flight-`BTreeMap`-lookup pattern is the explicit
   anti-pattern.
 
-## 7. Current vs target (the gap)
+## 7. The cut, as landed (work record)
 
-Phases 7a-i (#102), 7a-ii (#103), and 7a-iii (#104) have landed: per-station
+Phases 7a-i (#102), 7a-ii (#103), and 7a-iii (#104) landed: per-station
 `network_ids` / `coordinates` (7a-i), `is_awake` / `wake_at_tick`
 (7a-ii), AND the drone reservoir (4 `available_*` / `in_flight_*`
 SoA columns) + `StationConfig` drone-count slice
@@ -587,72 +583,62 @@ charge rate / slot-limit-config-id); `StationInfoCoreFields` dropped
 introduced during 7a:
 - `CommitResult.stations_woken` (7a-ii) and
   `Segment.pending_station_wakes` (7a-ii) — wake state, retired by #106.
-- ~~`CommitResult.pending_drone_count_ops` (7a-iii) — drone-count ops,
-  retired by #108.~~ **Retired by Phase 7e Commit B (#108).** The
+- ~~`CommitResult.pending_drone_count_ops` (7a-iii) — drone-count
+  ops.~~ **Retired by #108.** The
   channel + `apply_station_drone_count_op` + the bare-commit
   assertion's `SetStationDroneCount` arm + the
   `PendingOperation::SetStationDroneCount` variant + the four legacy
-  builder methods + the spatial-side Channel-A drain all deleted in
-  Commit B. The post-#108 spatial wire op
-  (`factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`)
+  builder methods + the spatial-side Channel-A drain are all
+  deleted. The spatial wire op
+  (`factory_spatial_protocol::mutation::SpatialSegmentOp::SetStationDroneCount`)
   applies directly via the pub
   `SpatialSim::apply_station_drone_count_change` seam — no core
   bridging required.
 - `Segment::mark_stations_dirty_batch` (7a-iii) — **re-classified by
-  Phase 7e Commit B (#108) as permanent cross-cutting cache infra**,
-  NOT retired. **Phase 7f (#109) PROMOTED this seam to a load-bearing
+  #108 as permanent cross-cutting cache infra**,
+  NOT retired, and **promoted by #109 to a load-bearing
   per-flight caller**: the per-flight Dispatch / Return cache-freshness
-  fix (the MF1 codex-DESIGN-pressure-test caught) calls
-  `mark_stations_dirty_batch` from `SpatialSim::pre_core`'s drain
-  (ex-`apply_due_effects`, folded into `pre_core` at #128;
-  collects affected station IDs from drained scheduler events AND from
-  drained substrate `PortWithdraw` / `PortDeposit` effects per the
-  post-Phase-7 C4-symmetric fix), so this marker is now the lockstep
-  link between every spatial-side drone-count mutation path (post-#108
-  player mutations via `apply_station_drone_count_change`; #109
-  per-flight scheduler events via `pre_core`'s drain; cross-segment
-  substrate effects via the C4-symmetric collection in the same hook)
-  and the dirty-driven client cache. `cache_tracking` is auxiliary
+  fix calls
+  `mark_stations_dirty_batch` from `SpatialSim::pre_core`'s
+  scheduler-event drain (collects the owner station from every
+  drained Dispatch / Return and the demander from every
+  `DeliveryCleanup`, one batched mark per segment). The substrate
+  half (`PortWithdraw` / `PortDeposit` stations) is marked
+  **core-side**, per-arm, inside `Segment::apply_due_port_effects`
+  at the wave head. Together these keep every drone-count /
+  slot-state mutation path (player mutations via
+  `apply_station_drone_count_change`; per-flight scheduler events
+  via `pre_core`'s drain; substrate effects at the wave-head apply)
+  visible to the dirty-driven client cache. `cache_tracking` is
+  auxiliary
   client-cache infrastructure (not part of the substrate↔consumer
   state cut), so the cross-crate marker is legitimate permanent
-  surface (§(a) Phase 7e analysis).
+  surface.
 
-### Failure ordering: **sequence order** (the new paradigm)
+### Failure ordering: **sequence order** (the contract)
 
-7a-iii promotes a side-effect of the Channel-A merge to an explicit
-contract: **`CommitFailures.failures` is returned in sequence order**
+**`CommitFailures.failures` is returned in sequence order**
 (ascending `op_index` = the order operations were pushed to the
-batch). `SpatialSim::commit_segment_batch_paired` sorts the merged
-Vec by `op_index` after extending core's failures with the spatial
-drain's failures, so `CommitFailures::first_direct()` returns the
+batch): `commit_inner` sorts by `op_index`, so
+`CommitFailures::first_direct()` returns the
 smallest-`op_index` Direct failure and `Display` iteration walks
-failures in send order.
+failures in send order, on every commit path (paired AND bare).
 
-This aligns the server-side merge contract with the client-side
-overlay paradigm already documented in
+This aligns the server-side contract with the client-side
+overlay paradigm documented in
 [`overlay.md`](overlay.md) §"In-batch composition and apply order":
 the overlay walks wire ops in send order and indexes predictions by
-the original wire `op_index`. Pre-7a-iii, the server's
-`commit_inner` produced failures in bin-major order (a side effect
-of `categorize_operations`'s kind-bucketed processing), which
-sometimes-but-not-always matched send order for cross-bin
-mixed-failure batches. **7a-iii invoked the paradigm at the
-paired-merge layer; Phase 7b (Commit A) closed the remaining gap by
-sorting inside `commit_inner` itself** so every commit path (paired
-AND bare) returns failures in sequence order uniformly.
-`CommitFailures::first_direct()` therefore returns the
-smallest-`op_index` `Direct` failure on every path, and `Display`
-iteration walks failures in send order. **The Channel-A merge sort
-in `SpatialSim::commit_segment_batch_paired` is gone post-#108** —
-Commit B deleted the spatial-side drain that contributed
-`spatial_failures` to the merge, so `commit_segment_batch_paired`
-now returns `result` directly from
+the original wire `op_index`. (Historically `commit_inner` produced
+failures in bin-major order — a side effect
+of `categorize_operations`'s kind-bucketed processing — and a
+transitional Channel-A merge sort lived in
+`SpatialSim::commit_segment_batch_paired`; both are gone.
+`commit_segment_batch_paired` returns `result` directly from
 `core.commit_segment_batch_paired_internal(...)` without touching
-`failures`. The sequence-order contract still holds because
-`commit_inner`'s single sort is now the only sort point (every
-paired AND bare commit path).
+`failures`, and `commit_inner`'s single sort is the only sort
+point.)
 
-The residual entanglement is now:
+The residual-entanglement list, all items closed:
 
 - ~~`CoreEffect::StationDrone` + `StationDroneDir` in
   `factory-core/src/drone/effect.rs` — agent-vocab in the substrate
@@ -660,43 +646,35 @@ The residual entanglement is now:
   energy debit became the generic `CoreEffect::PortEnergyWithdraw`;
   reservoir + return-wake became spatial-side `SchedulerApplyEvent`
   on `factory_spatial::SegmentSpatialState.scheduler_apply_queue`).
-- The transitional `CommitResult.stations_woken` field +
+- ~~The transitional `CommitResult.stations_woken` field +
   `Segment.pending_station_wakes` `#[rkyv(with = Skip)]` scratch field
-  (7a-ii) — retired by #106 (pure-core `PortObservable`
+  (7a-ii).~~ **Closed by #106** (pure-core `PortObservable`
   `became_non_*` + `available_energy` projection lets spatial wake
-  its own stations from observables). **#106 must additionally
-  revert `Segment.pending_station_wakes`'s widened `pub` visibility** —
-  it was made `pub` (vs the `pub(super)` convention of every other
-  `#[rkyv(with = Skip)]` field on `Segment`) solely to expose the
-  field to `factory_spatial::SpatialSim::post_core`'s cross-crate
-  `mem::take` drain (D5 named it `observe`; #128 restored `post_core`);
-  when the field
-  is deleted, the visibility exception goes with it. The field
-  doc-comment captures this contract.
+  its own stations from observables). The fields are gone, and the
+  visibility exception went with them: the successor tick-time
+  channel `Segment.port_observables` follows the `pub(super)`
+  convention of every other `#[rkyv(with = Skip)]` field on
+  `Segment`, with the narrow `pub fn take_port_observables()` as the
+  cross-crate drain.
 - ~~The transitional `CommitResult.pending_drone_count_ops` field +
-  `Segment::mark_stations_dirty_batch` `pub` API (7a-iii) — retired
-  by #108~~ — **partially closed by #108 (Phase 7e Commit A `af64cd4`
-  + Commit B):** the channel + the field-pushing core helper
+  `Segment::mark_stations_dirty_batch` `pub` API (7a-iii).~~
+  **Closed by #108:** the channel + the field-pushing core helper
   (`apply_station_drone_count_op`) + the bare-commit assertion's
   `SetStationDroneCount` arm + the `PendingOperation` variant +
   the four builder methods (`set_station_drone_count` /
   `add_station_drones` / `remove_station_drones` /
   `set_station_drone_count_change`) + `station_drone_ops` bin all
-  **deleted by Commit B**. `Segment::mark_stations_dirty_batch`
-  **re-classified as permanent cross-cutting cache infra** (Phase 7e
-  §(a) analysis); the new pub
+  deleted. `Segment::mark_stations_dirty_batch`
+  re-classified as permanent cross-cutting cache infra; the pub
   `SpatialSim::apply_station_drone_count_change` seam is the
-  canonical post-#108 caller. **Not closed: the server/client
-  wire-envelope integration** (`pending_spatial_segment_mutations` /
+  canonical caller. The server/client
+  wire-envelope integration (`pending_spatial_segment_mutations` /
   `HandleFamily::SpatialSegment` / `apply_pending_spatial_mutations_impl`
   / `ServerInput::ClientSpatialMutation` / client `scheduled_spatial`
   / `apply_scheduled_spatial_mutations_impl` / `SpatialTick.spatial_segment_mutations_applied`
   / `SpatialWorldBundle.pending_spatial_segment_mutations` /
-  `AppliedMappings::SpatialSegment`). The wire op exists in
-  `factory_spatial_protocol::mutation` and is directly testable via
-  `apply_wire_spatial_segment_batch` but is not yet plumbed through
-  `factory-server` / `factory-client` — follow-up commit will land
-  the integration.
+  `AppliedMappings::SpatialSegment`) landed separately via #115 —
+  see §8 item 1.
 - ~~`PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
   consumer fields.~~ **Closed by #106** (Phase 7c — split into the
   pure-core `PortObservable` + the consumer-side `PortSupplyJoined`
@@ -710,48 +688,52 @@ The residual entanglement is now:
   before any subsequent commit can reuse it — equivalent safety to
   the pre-#107 eager capture).
 - ~~`SetStationDroneCount` is in `factory-protocol`'s mutation pipeline
-  rather than `factory-spatial-protocol`.~~ **Closed by #108** (Phase
-  7e Commit A `af64cd4` + Commit B): the wire op variant relocated to
+  rather than `factory-spatial-protocol`.~~ **Closed by #108**:
+  the wire op variant relocated to
   `factory_spatial_protocol::mutation::SpatialSegmentOp`; the apply
-  pipeline (`apply_wire_spatial_segment_batch` + the new pub
+  pipeline (`apply_wire_spatial_segment_batch` + the pub
   `SpatialSim::apply_station_drone_count_change` seam) replaces the
   factory-core/factory-protocol-side `SegmentOp::SetStationDroneCount`
   variant + Channel-A drain. Server/client wire-envelope integration
-  is deferred to a follow-up commit (see §7 transitional accounting
-  for the deferred surfaces).
-- `factory-client/src/station_cache.rs` reads drone counts via core
+  landed via #115 (see §8 item 1).
+- ~~`factory-client/src/station_cache.rs` reads drone counts via core
   segment-sync (`StationInfo`, joined spatial-side) rather than the
-  spatial wire.
+  spatial wire.~~ **Resolved by #104 + #109**: the cache-source
+  split (`SyncFromSegmentAndSpatial` on `StationCacheEntry`) joins
+  per-station drone counts from the client's mirror spatial index,
+  which the spatial wire keeps lockstep (per-flight
+  `DroneSegmentOutputs.flights` +
+  `SpatialTick.spatial_segment_mutations_applied`), with
+  `SpatialTick.spatial_world_checksums` guarding divergence.
 
-The target is the §3 partition. Every gap item is independently
-mechanical given the litmus + the §2 seam.
+The §3 partition is the as-built state; every gap item above is
+closed.
 
-## 8. Open items (known work)
+## 8. Work record (ex-open items)
 
-The cut is feasible by the litmus; the work below is the known cost:
+The cut's work items, all landed:
 
 1. ~~**`SetStationDroneCount` wire-op relocation** to
    `factory-spatial-protocol`, including its ABA-validated station
    reference (the existing validation surface reuses).~~ **Closed by
-   #108** (Phase 7e Commit A `af64cd4` + Commit B). The new wire op
+   #108.** The wire op
    `factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`
    (re-exported via `factory_spatial_protocol::mutation`; the module
    relocated from `factory-spatial-protocol` → `factory-spatial` by
-   Phase 7e-followup #115 to avoid a `factory-spatial →
-   factory-spatial-protocol` cycle introduced by the new
+   #115 to avoid a `factory-spatial →
+   factory-spatial-protocol` cycle introduced by the
    `SpatialWorldBundle.pending_spatial_segment_mutations` field)
    carries `StationWireRef` (External-only); validation uses pub
    `Universe::validate_station_ref`; apply uses pub
    `SpatialSim::apply_station_drone_count_change`. Cross-batch ref
-   support dropped (Phase 7e — `StationSpec` already carries initial
+   support dropped (`StationSpec` already carries initial
    drone counts so the AddStation + same-batch SetStationDroneCount
-   pattern has a workaround). ~~Server/client wire-envelope integration
-   deferred to a follow-up commit.~~ **Server/client wire-envelope
-   integration closed by Phase 7e-followup #115**:
+   pattern has a workaround). **Server/client wire-envelope
+   integration closed by #115**:
    `factory-server` schedules + broadcasts +
-   applies via `pending_spatial_segment_mutations` + the new
+   applies via `pending_spatial_segment_mutations` + the
    `apply_pending_spatial_mutations_impl` (slotted Universe → Segment
-   → SpatialSegment → PowerTopology per R2-M1); `factory-client` queues
+   → SpatialSegment → PowerTopology); `factory-client` queues
    via `scheduled_spatial` + applies via the matching
    `apply_scheduled_spatial_mutations_impl` (calls the same
    `apply_wire_spatial_segment_batch` for lockstep determinism);
@@ -760,76 +742,65 @@ The cut is feasible by the litmus; the work below is the known cost:
    bundles the per-tick apply stream; `SpatialWorldBundle.pending_spatial_segment_mutations`
    carries the per-world resync rehydration set. Factory-host
    `LocalClientRequest::SpatialMutation` + `LocalClientEvent::SpatialMutation*`
-   route the listen-host loopback. `PROTOCOL_VERSION` 29→30
-   (`AppliedMappings::SpatialSegment` variant added);
-   `SPATIAL_PROTOCOL_VERSION` 7→8 (`SpatialTick` + `SpatialWorldBundle`
-   fields added). Parity 5/5 (wake_traj + state_traj BYTE-IDENTICAL,
-   asserted NOT re-recorded — no wake-site moves, no parity-golden
-   exercises `SetStationDroneCount`).
+   route the listen-host loopback.
 2. ~~**Client replication path** — counts source from a new per-segment
    drone-count projection on `SpatialTick`/`DroneSegmentOutputs`
    instead of `StationInfo` segment-sync. Same *kind* of work as
-   Step 5a-ii. Largest single work item.~~ **Closed by #109 (Phase 7f).**
+   Step 5a-ii. Largest single work item.~~ **Closed by #109.**
    The original "add a `station_counts` wire projection" framing was
-   obsoleted by #104 (Phase 7a-iii) — the cache-source split it
+   obsoleted by #104 — the cache-source split it
    landed (`SyncFromSegmentAndSpatial`) already joins per-station
    drone counts from spatial side, and the existing per-flight
    `DroneSegmentOutputs.flights` carrier + #115's
    `SpatialTick.spatial_segment_mutations_applied` together keep the
    client's mirror `SegmentStationSpatialIndex` lockstep with the
-   server. The actual residual gaps (caught by codex DESIGN pressure-
-   testing the "obsolete" claim):
-   * **MF1 — cache freshness on flight Dispatch / Return.**
+   server. The actual residual gaps, both closed by #109:
+   * **Cache freshness on flight Dispatch / Return.**
      `apply_scheduler_event` mutated the spatial-side counts but had
      no `&mut Segment` handle, so the dirty-driven
      `StationCacheEntry::sync_from_segment_and_spatial` never re-synced
      until some unrelated mutation dirtied the segment. Fixed in
-     `SpatialSim::pre_core`'s drain (ex-`apply_due_effects`, folded at
-     #128; collects affected station IDs
+     `SpatialSim::pre_core`'s scheduler-event drain
+     (collects affected station IDs
      from drained scheduler events, calls `segment.mark_stations_dirty_batch`
      once per segment after the drain — same shape as
-     `apply_station_drone_count_change`'s post-#108 site). The
-     post-Phase-7 C4-symmetric follow-up extended the collection to
-     also include the local station from every drained substrate
-     `PortWithdraw` / `PortDeposit` effect, closing the cross-segment
-     demander/supplier cache-staleness gap that the MF1 owner-only
-     collection missed.
-   * **SF1 — per-world checksum gap.** Production desync detection
+     `apply_station_drone_count_change`'s). The substrate half
+     (`PortWithdraw` / `PortDeposit` stations) is marked core-side,
+     per-arm, inside `Segment::apply_due_port_effects` at the wave
+     head — closing the cross-segment
+     demander/supplier cache-staleness gap that an owner-only
+     collection would miss.
+   * **Per-world checksum gap.** Production desync detection
      uses `Universe::world_state_hash` → `World::state_hash` which is
      core-only; spatial-side drone-count divergence between server
      and client would silently escape the per-world checksum loop.
-     New `SpatialSim::world_state_hash(core, world_id)` (the spatial
+     `SpatialSim::world_state_hash(core, world_id)` (the spatial
      sibling, mirrors `World::state_hash`'s `WorldHashRepr` pattern:
-     one rkyv serialize of the canonical per-world repr → xxh3),
-     emitted via new `SpatialTick.spatial_world_checksums` field on
+     one rkyv serialize of the canonical per-world repr → xxh3) is
+     emitted via the `SpatialTick.spatial_world_checksums` field on
      the same `CHECKSUM_INTERVAL_TICKS` cadence as
      `ServerTick.world_checksums`, compared client-side in
-     `handle_tick_post_sync_phase_inner`'s existing desync loop.
-   `SPATIAL_PROTOCOL_VERSION` 9 → 10 (additive `SpatialTick` field);
-   `PROTOCOL_VERSION` / `SAVE_VERSION` unchanged. wake_traj +
-   state_traj BYTE-IDENTICAL (no wake-site or state changes —
-   `mark_stations_dirty_batch` mutates a `#[rkyv(with = Skip)]`
-   scratch field absent from snapshots/hashes; `world_state_hash`
-   is read-only). 2 new tests in
+     `handle_tick_post_sync_phase_inner`'s desync loop.
+   Regression tests in
    `crates/factory-client/tests/modes.rs`:
-   `drone_count_cache_refresh_after_dispatch_and_return` (verified
-   load-bearing during development — fails without MF1 with `left: 4
-   stale-cache, right: 3 post-Dispatch`),
+   `drone_count_cache_refresh_after_dispatch_and_return` and
    `spatial_world_state_hash_detects_drone_count_divergence`
-   (deterministic equality + divergence detection). Phase 7's main
-   thread closes with #109. **`Segment::mark_stations_dirty_batch`
-   was PROMOTED by #109, not retired** — its doc comment was updated
-   to reflect that #109 depends on this surface for per-flight cache
-   freshness.
-3. **Per-segment SoA column layout** of the spatial-side station
+   (deterministic equality + divergence detection).
+   **`Segment::mark_stations_dirty_batch`
+   was PROMOTED by #109, not retired** — its doc comment records
+   that the per-flight cache freshness path depends on this surface.
+3. ~~**Per-segment SoA column layout** of the spatial-side station
    index — concrete column placement, alignment, and the
-   conservation-invariant move.
+   conservation-invariant move.~~ **Landed**: the spatial-side
+   station index is a 10-column per-station SoA
+   (`SegmentStationSpatialIndex` on `SegmentSpatialState`), and the
+   conservation invariant lives in its
+   `sanity_check_against_is_alive`.
 4. ~~**`StructuralEvent` carrier cleanup** — `structural_log` becomes
    `Vec<StructuralEvent>` (port-only); spatial joins
    `port → network_id` from its index pre-cleanup. Per-commit
    ordering contract (`pending_requests` clear *then* drone-network
-   cleanup) preserved on the spatial side.~~ **Closed by #107**
-   (Phase 7d).
+   cleanup) preserved on the spatial side.~~ **Closed by #107.**
 
 Note: an earlier draft listed an "inter-consumer ordering key" item
 here (tracked as #110, closed wontfix). That was over-engineering —
@@ -840,8 +811,8 @@ future second effect-seam consumer would face (drain ownership +
 correlation-namespace collision) are forward-noted in §5 so the next
 consumer doesn't trip on them silently.
 
-Save/protocol/spatial-protocol version bumps are expected and
-acceptable — byte-identity is not the target for this cut (the
+The cut landed with save/protocol/spatial-protocol version bumps
+along the way — byte-identity was not the target (the
 `spatial-boundary.md` posture: "byte-identity not mandatory but
 divergence must be motivated ∧ lockstep-safe").
 

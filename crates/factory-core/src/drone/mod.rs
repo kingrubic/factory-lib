@@ -135,7 +135,8 @@ pub enum DroneError {
     /// scheduler-apply queue (the window between `T_decide` and
     /// `dispatch_tick = T_decide + drone_apply_delay`). A player drone-count
     /// reduction inside that window must not invalidate the pending dispatch,
-    /// otherwise the Q0 contract gate trips in debug and a release-build
+    /// otherwise the Dispatch contract gate (`apply_scheduler_event`)
+    /// trips in debug and a release-build
     /// phantom flight ships items without a drone.
     PendingDispatchesExceedCount {
         in_flight: u16,

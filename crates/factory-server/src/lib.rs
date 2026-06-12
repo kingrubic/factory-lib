@@ -208,7 +208,8 @@ pub enum ServerOutput {
         /// Power-topology requests applied this tick. Parallel to
         /// [`Self::SendTick::segment_mutations_applied`] for the power-topology wire family.
         world_mutations_applied: Arc<[AppliedWorldMutation]>,
-        /// Authoritative `Universe::state_hash` entries at the end of this
+        /// Authoritative per-world core checksums
+        /// (`Universe::world_state_hash`) at the end of this
         /// tick. Non-empty on every `CHECKSUM_INTERVAL_TICKS`-th tick, empty
         /// otherwise.
         ///

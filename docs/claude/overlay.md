@@ -8,7 +8,7 @@ Two distinct client-side subsystems sharing a lifecycle but with separate concer
 
 Both live on `ClientServices` as siblings; both sit entirely render-side and never feed the deterministic sim. The lockstep `state_hash` cross-check holds with both active.
 
-**Resync lifecycle (Phase-3 follow-up).** Both subsystems were previously reset/rehydrated via the legacy full-universe `ReceiveUniverseSnapshot` path, which Phase 2L deleted. The replacement hooks into the Phase-2J resync stream (`SendUniverseContext` + per-world `SendWorldSnapshot` + `ResyncComplete`) are tracked as Phase-3 follow-ups (`overlay-reset-on-resync` and `pending-constructions-rehydration` in [`server-roadmap.md`](server-roadmap.md) §9). Until they land, an `AwaitingResync` cycle leaves both registries untouched; the per-world REPLACE applier clears `ClientServices` observations but does not currently clear overlay entries or pending constructions.
+**Resync lifecycle.** Both subsystems reset on resync, scoped to the resynced state: the per-world REPLACE applier (`apply_world_snapshot_bundle_immediate_inner`) calls `OverlayService::drop_for_segments` + `PendingConstructions::drop_for_segments` for the affected segment set, and a full resync (`handle_universe_context_inner`) wholesale-clears both registries. Entries are **cleared, not rehydrated** — the resync apply does not repopulate from the bundle's `pending_segment_mutations`, so in-flight previews are absent across a resync (the mutations themselves still apply; only the preview is lost). Rehydration is tracked in [#163](https://github.com/richkcho/factory-lib/issues/163).
 
 The wire side has no awareness of either subsystem — server delivers `SegmentMutationScheduled` / `AppliedSegmentMutation` / `SegmentMutationRejected` / `Cancelled` exactly as it does for clients without overlays, and these subsystems consume those broadcasts to drive their lifecycle.
 
@@ -18,9 +18,9 @@ The wire side has no awareness of either subsystem — server delivers `SegmentM
 
 - `OverlayService::push` and `PendingConstructions::push` only run on the originator's local client (the submit path); broadcasts arriving from other clients never produce entries.
 - `predict_one()` reads cached entity state but never mutates it — predictions feed stack-local temp `Storage` instances, mutations to those temps never escape into sim or caches.
-- Submit-time captures are the only authoritative source of overlay/pending-construction state. Resync-time rehydration is a Phase-3 follow-up (`overlay-reset-on-resync` / `pending-constructions-rehydration`); after Phase 2L deleted the legacy full-snapshot wire op, both registries are simply preserved across an `AwaitingResync` cycle. Filtering on `origin == Client(my_client_id)` (the legacy rehydrate's filter) returns when those follow-ups land against the Phase-2J `WorldSnapshotBundle.pending_segment_mutations`.
+- Submit-time captures are the only authoritative source of overlay/pending-construction state. Resync clears entries for the resynced scope (per-segment via `drop_for_segments`, wholesale on full resync) and does not rehydrate; rehydration from `WorldSnapshotBundle.pending_segment_mutations` (filtered on `origin == Client(my_client_id)`) is tracked in [#163](https://github.com/richkcho/factory-lib/issues/163).
 
-Tests in [`crates/factory-core/tests/execution/determinism.rs`](../../crates/factory-core/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
+Tests in [`crates/factory-spatial/tests/execution/determinism.rs`](../../crates/factory-spatial/tests/execution/determinism.rs) enforce the lockstep contract independent of the overlay subsystems; the per-op overlay tests assert mismatch detection separately.
 
 # `OverlayService` — value prediction
 
@@ -36,9 +36,8 @@ Submit → Schedule → Apply
 
 Reject → drop_request (drops every entry sharing request_id, no per-op signal)
 Cancel → drop_by_handle (drops every entry whose bound handle matches)
-Resync → no-op today (Phase-3 follow-up `overlay-reset-on-resync`; the legacy
-         wholesale-clear on `ReceiveUniverseSnapshot` was removed in 2L when
-         that wire op was deleted)
+Resync → drop_for_segments (per-world REPLACE bundle) /
+         wholesale clear (full resync, `ReceiveUniverseContext`)
 ```
 
 Lifecycle hook sites in [`crates/factory-client/src/lib.rs`](../../crates/factory-client/src/lib.rs):
@@ -50,7 +49,7 @@ Lifecycle hook sites in [`crates/factory-client/src/lib.rs`](../../crates/factor
 | `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` → `reconcile_overlay_with_applied` | `drop_entry` per op_index after structural compare |
 | `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
 | `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
-| Phase-2J resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | _no hook_ — Phase-3 follow-up `overlay-reset-on-resync`; legacy wholesale-clear on `ReceiveUniverseSnapshot` removed in 2L |
+| Resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | `handle_universe_context_inner` (full resync) / `apply_world_snapshot_bundle_immediate_inner` (per-world REPLACE) | wholesale `clear` / `drop_for_segments` |
 | Listen-host (in-process server outputs) | `dispatch_overlay_events` in `factory-host/src/lib.rs` | mirrors apply/reject/cancel paths |
 
 ## Domain composition
@@ -82,10 +81,10 @@ Cross-client `request_id` collisions are filtered: each client's counter starts 
 
 For value resolvers, default to **mirroring the sim's apply path via a `from_observed_state`-equivalent constructor on the natural domain type**:
 
-- [`Storage::from_observed_state`](../../crates/factory-core/src/logistics/storage.rs) (PR4 extraction) — reconstructs a fresh `Storage` from cached observed fields; overlay calls the existing `Storage::*` methods against it. ~80 lines of duplicated FIFO/LIFO walk eliminated.
-- [`InputItemBuffer::from_observed_buffer_state`](../../crates/factory-core/src/logistics/buffer.rs) (PR5 extraction) — same pattern for factory connection buffers. Calls the existing `inc_item_count` / `dec_item_count`.
+- [`Storage::from_observed_state`](../../crates/factory-core/src/logistics/storage.rs) — reconstructs a fresh `Storage` from cached observed fields; overlay calls the existing `Storage::*` methods against it. ~80 lines of duplicated FIFO/LIFO walk eliminated.
+- [`InputItemBuffer::from_observed_buffer_state`](../../crates/factory-core/src/logistics/buffer.rs) — same pattern for factory connection buffers. Calls the existing `inc_item_count` / `dec_item_count`.
 
-**Exception:** when the cache entry already exposes the value the resolver needs AND the apply arithmetic is trivial (saturating add / `min(qty, count)` — no filter / slot-limit / cursor semantics), duplicate the 1-2 lines in the overlay. PR6's `station_slot_add_items` / `_remove_items` resolvers compute against `StationCacheEntry::slots()` directly without a constructor extraction; the constructor would be ceremony.
+**Exception:** when the cache entry already exposes the value the resolver needs AND the apply arithmetic is trivial (saturating add / `min(qty, count)` — no filter / slot-limit / cursor semantics), duplicate the 1-2 lines in the overlay. The `station_slot_add_items` / `_remove_items` resolvers compute against `StationCacheEntry::slots()` directly without a constructor extraction; the constructor would be ceremony.
 
 **Decision rule**: build the constructor when sim-apply uses non-trivial domain logic (filter / slot-limit / FIFO-LIFO cursors); duplicate when sim-apply is one or two arithmetic ops on already-exposed cache fields.
 
@@ -95,7 +94,7 @@ For value resolvers, default to **mirroring the sim's apply path via a `from_obs
 
 The server's `categorize_operations` puts ops into kind-bucketed bins and applies bins in a fixed order (factory_adds, edge_adds, …, recipe_ops, station_slot_ops, …, storage_item_ops, factory_buffer_item_ops, station_slot_item_ops, …). The three consolidated item-op bins each apply in op-index order (`categorize_operations` enumerates `pending` once and pushes in traversal order), so wire order = apply order **within** an item-op bin.
 
-**Failure-Vec ordering** (Phase 7a-iii + 7b update): `CommitFailures.failures` is returned in **sequence order** (ascending `op_index` = the order operations were pushed to the batch) — the explicit "failures returned in send order" contract documented in [`closed-core-boundary.md` §7](closed-core-boundary.md). 7a-iii invoked the paradigm at the Channel-A merge layer; **Phase 7b (Commit A) closed the gap by sorting inside `commit_inner` itself**, so every commit path (paired AND bare) returns failures in sequence order uniformly. `CommitFailures::first_direct()` therefore returns the smallest-`op_index` Direct failure on every path. Pre-7a-iii failures were in bin-major order from `commit_inner`'s `categorize_operations` traversal — a side effect, never a contract. The `commit_segment_batch_paired` Channel-A merge sort is retained: it extends core's already-sorted failures with the spatial-drain failures and re-sorts to preserve the merged ordering.
+**Failure-Vec ordering**: `CommitFailures.failures` is returned in **sequence order** (ascending `op_index` = the order operations were pushed to the batch) — the explicit "failures returned in send order" contract documented in [`closed-core-boundary.md` §7](closed-core-boundary.md). The sort runs inside `commit_inner` immediately before return, so every commit path (paired AND bare) returns failures in sequence order uniformly; `CommitFailures::first_direct()` therefore returns the smallest-`op_index` Direct failure on every path. (Without the sort, failures would come out in bin-major order from `commit_inner`'s `categorize_operations` traversal — a side effect, never a contract.) `SpatialSim::commit_segment_batch_paired` returns core's failures unchanged; spatial-op failures ride the separate `AppliedSpatialSegmentMutation::operation_failures` wire.
 
 **Cross-bin same-batch composition** (e.g. `[SetStorageSlotLimitConfigId, StoragePushStacks]` on the same storage) is the only place the overlay can drift from server semantics. The server applies the config bin first; the overlay reads cached pre-batch state for the push prediction. If the new config affects push semantics, the prediction differs from the server's apply result and `pair_matches` fires `PendingResultMismatch` at apply time. This is documented best-effort: same-source-of-truth (`categorize_operations`) lives on the server only; the overlay does not mirror it. Mismatch detection is the safety net for both cross-bin same-batch divergence and the more common cross-batch case (another client's mutation lands between submit and apply).
 
@@ -117,9 +116,9 @@ Submit → Schedule → Apply / Reject / Cancel → entry gone
   |        └── rebind_to_handle (for cancel-by-handle teardown)
   └── push (handle: None until broadcast)
 
-Resync → no-op today (Phase-3 follow-up `pending-constructions-rehydration`;
-         the legacy clear+repopulate ran on `ReceiveUniverseSnapshot` and was
-         removed in 2L when that wire op was deleted)
+Resync → drop_for_segments (per-world REPLACE bundle) /
+         wholesale clear (full resync, `ReceiveUniverseContext`);
+         not rehydrated from the bundle — rehydration tracked in #163
 ```
 
 Lifecycle hook sites:
@@ -131,7 +130,7 @@ Lifecycle hook sites:
 | `ReceiveTick(segment_mutations_applied)` | `handle_tick_post_sync_phase_inner` | `drop_request` per applied batch |
 | `ReceiveSegmentMutationRejected` | `handle_segment_mutation_rejected_inner` | `drop_request` |
 | `ReceiveCancelled` | `handle_cancelled_inner` | `drop_by_handle` |
-| Phase-2J resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | _no hook_ — Phase-3 follow-up `pending-constructions-rehydration`; legacy `ReceiveUniverseSnapshot` clear+repopulate removed in 2L |
+| Resync stream (`ReceiveUniverseContext` + per-world `ReceiveWorldSnapshot` + `ReceiveResyncComplete`) | `handle_universe_context_inner` (full resync) / `apply_world_snapshot_bundle_immediate_inner` (per-world REPLACE) | wholesale `clear` / `drop_for_segments` (no rehydration — tracked in #163) |
 | Listen-host | `dispatch_overlay_events` | mirrors apply/reject/cancel paths |
 
 Eight construction op kinds covered — the full set of `SegmentOp::Add*`:
@@ -156,7 +155,7 @@ The registry is poll-only: there is no event log emitted by the registry itself.
 | `SegmentMutationApplied(applied)` | drop entries where `key.request_id == applied.request_id` | release the placeholder; cache iteration picks up the real entity automatically |
 | `SegmentMutationRejected { request_id, .. }` | drop entries with that `request_id` | tear down the placeholder; surface error in UI |
 | `Cancelled { handle, .. }` | drop entries whose `handle` matches | tear down the placeholder |
-| `Ready` after `RequestResync` | wholesale clear (then repopulated from snapshot) | wipe the embedder's placeholder cache |
+| `Ready` after `RequestResync` | wholesale clear (not repopulated — rehydration tracked in #163) | wipe the embedder's placeholder cache |
 
 Per-frame work is `O(outputs) × O(matches per request_id)` — typically 1-5 ghosts per submission — not `O(N)` lookups across every tracked entry. Per-handle polling is unnecessary; consume the `ClientOutput` stream and apply removals to your render set there.
 
@@ -198,7 +197,7 @@ LocalClientEvent::Cancelled { handle, .. } →
 
 ## Tracing
 
-`PendingConstructions` mutation methods (`push` / `rebind_to_handle` / `drop_request` / `drop_by_handle` / `clear`) emit `tracing::trace!` events. Enable with `RUST_LOG=factory_client::pending_constructions=trace` for full lifecycle visibility. Snapshot rehydration emits a `tracing::debug!` summary with the rehydrated count. `OverlayService` mutation methods are not currently traced — add inline tracing there if a debugging session demands it.
+`PendingConstructions` mutation methods (`push` / `rebind_to_handle` / `drop_request` / `drop_by_handle` / `clear`) emit `tracing::trace!` events. Enable with `RUST_LOG=factory_client::pending_constructions=trace` for full lifecycle visibility. `OverlayService` mutation methods are not currently traced — add inline tracing there if a debugging session demands it.
 
 # Out of scope
 

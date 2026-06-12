@@ -21,14 +21,14 @@ sidecar at the wire boundary.
   an arbitrary amount of time ago.
 - A sidecar is a single generation column indexed in parallel. Reading it is one
   extra load, paid once at the wire ingress check. The element type is a distinct
-  `#[repr(transparent)]` newtype over `u16` per container (`define_generation!`,
-  #135) — `BeltGeneration`, `StationGeneration`, etc. — so the type system blocks
+  `#[repr(transparent)]` newtype over `u16` per container (`define_generation!`)
+  — `BeltGeneration`, `StationGeneration`, etc. — so the type system blocks
   cross-wiring one container's stamp into another's validation, at zero runtime
   cost (byte-identical archive; lowered back to `u16` at wire ingress via
   `Into<u16>`). The two `DenseMap`-backed network sidecars
   (`power_network_generations`, `fluid_network_generations`) stay bare `Vec<u16>`
   — they validate through a different path (`check_dense_map_generation`) and are
-  outside the `TombstonedArrays` trait #135 covers. `FluidNodeGeneration` (#149)
+  outside the `TombstonedArrays` trait. `FluidNodeGeneration`
   is also a typed newtype but sits on neither a `TombstonedArrays` SoA nor a
   `DenseMap`: it is a parallel `Vec` on the `BTreeMap`-backed `FluidNodeGraph`,
   validated via `check_generation_parts` directly.
@@ -40,7 +40,7 @@ sidecar at the wire boundary.
 define_simple_id!(FactoryId, u16);
 define_simple_id!(BeltId, u16);
 
-// In factory-types: a distinct generation newtype per container (#135).
+// In factory-types: a distinct generation newtype per container.
 define_generation!(BeltGeneration); // #[repr(transparent)] over u16
 
 // In factory-core: per-array sidecar, born typed.
@@ -80,7 +80,7 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `FactoryId` | `FactoryArrays.generations` | `validate_factory_ref` | yes |
 | `StationId` | `SegmentStationArrays.generations` | `validate_station_ref` | yes |
 | `FluidTankId` | `FluidTankArrays.generations` | `validate_fluid_tank_ref` | yes |
-| `FluidNodeId` | `FluidNodeGraph.node_generations` (`BTreeMap`-graph parallel `Vec`, #149) | `validate_fluid_node_ref` | yes |
+| `FluidNodeId` | `FluidNodeGraph.node_generations` (`BTreeMap`-graph parallel `Vec`) | `validate_fluid_node_ref` | yes |
 | `PassiveFluidSourceId` | `PassiveFluidSourceArrays.generations` | `validate_passive_fluid_source_ref` | yes |
 | `PassiveGeneratorId` | `World.passive_generator_arrays.generations` | `validate_passive_generator_ref` | yes |
 | `EnergyBufferId` | `World.energy_buffer_arrays.generations` | `validate_energy_buffer_ref` | yes |
@@ -93,7 +93,7 @@ wire boundary, instead of silently indexing into an unrelated entity.
 | `PowerConsumerId` | `StationPowerBuffers.generations` | `validate_power_consumer_ref` | no (test-only) |
 | `CyclicGeneratorId` | `World.cyclic_generator_arrays.generations` | `validate_cyclic_generator_ref` | no (test-only) |
 | `PowerNetworkId` | `World.power_network_generations` | `validate_power_network_ref` | no (test-only) |
-| `DroneNetworkId` | `Universe.drone_network_generations` | `validate_drone_network_ref` | no (test-only) |
+| `DroneNetworkId` | `SpatialSim.drone_network_generations` (`factory-spatial`) | `SpatialSim::validate_drone_network_ref` | no (test-only) |
 | `PowerNodeId` | (monotonic; no sidecar) | `PowerTopologyOp` ingress checks existence via `WorldRef::network_for_node` | n/a |
 
 The "test-only" rows have the validator written but no wire handler reaches

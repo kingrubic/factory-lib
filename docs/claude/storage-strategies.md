@@ -22,14 +22,14 @@ Primary storage for each entity kind, with the ID width that indexes it. "Hot" m
 | Fluid tank | `FluidTankArrays` (SoA) | u16 | Hot | `fluid/tanks.rs` |
 | Passive fluid source | `PassiveFluidSourceArrays` (SoA) | u16 | Hot | `fluid/sources.rs` |
 | Fluid network | `DenseMap<FluidNetworkId, FluidNetwork>` | `FluidNetworkId` u16 | Hot | `world/segment.rs` |
-| Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (free-list reuse + `node_generations` sidecar, #149) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
+| Fluid node graph | `BTreeMap`-backed `FluidNodeGraph` | `FluidNodeId` u16 (free-list reuse + `node_generations` sidecar) | Cold | `fluid/node_graph.rs` (via `define_node_graph!`) |
 | Station (segment-side) | `SegmentStationArrays` (SoA) | `StationId` u32 | Hot | `drone/station.rs` |
 | Station power buffer | `StationPowerBuffers` (SoA) | `PowerConsumerId` u16 | Hot | `power/buffers.rs` |
 | Power network | `DenseMap<PowerNetworkId, PowerNetwork>` | `PowerNetworkId` u32 | Hot | `world/orchestrator.rs` |
 | Power node graph | `BTreeMap`-backed `PowerNodeGraph` | `PowerNodeId` u32 (monotonic, no reuse) | Cold | `power/node_graph.rs` (via `define_node_graph!`) |
-| Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs:148-156` |
+| Power-node reverse indexes (5×) | `BTreeMap<PowerNodeId, Vec<X>>` | `PowerNodeId` u32 | Cold | `world/orchestrator.rs` (on `World`) |
 | Energy buffer / passive consumer / passive generator / cyclic generator / active power buffer | `*Arrays` (SoA, universe-level) | u32 | Hot | `world/power_api.rs` |
-| Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `world/orchestrator.rs` |
+| Drone network | `DenseMap<DroneNetworkId, Arc<Mutex<DroneNetwork>>>` | `DroneNetworkId` u32 | Hot | `factory-spatial/src/sim.rs` (`SpatialSim`) |
 | Research counter / cap | `DenseMap<ResearchTypeId, u64>` | `ResearchTypeId` u8 (≤256) | Cold | `world/orchestrator.rs`, `world/segment.rs` |
 | World | `DenseMap<WorldId, World>` | `WorldId` u32 | Hot | `world/orchestrator.rs` |
 
@@ -48,14 +48,14 @@ Parallel `Vec<T>` columns with a shared `PackedBitmap` liveness bitmap and a `Ve
 Vec-backed dense map with a `BTreeSet<usize>` free list. Allocation pops the lowest free index; `remove` returns the slot to the list. Defined at `utils/dense_map.rs`.
 
 - **When**: hot-path iteration keyed by ID, but values are AoS (often `Arc<RwLock<_>>` or sub-graphs) and don't fit a flat SoA layout. Reuse is desired and the caller routes allocation through a wrapper that bumps a per-slot generation sidecar.
-- **Examples**: `Universe.worlds`, `World.power_networks` (via `PowerNetAlloc`), `Universe.drone_networks` (via `DroneNetAlloc`), `Segment.fluid_networks` (via `FluidNetAlloc`).
+- **Examples**: `Universe.worlds`, `World.power_networks` (via `PowerNetAlloc`), `SpatialSim.drone_networks` (via `DroneNetAlloc`, in `factory-spatial`), `Segment.fluid_networks` (via `FluidNetAlloc`).
 - **Reclamation**: `compact_tail()` trims trailing `None` slots; min-first `allocate()` keeps live entries low.
 
 ### `DenseMap<K, V>` mirrored to a freelist source
 
 Same container, populated with `insert` from externally-allocated keys whose source allocator already has freelist semantics. The `Vec<Option<V>>` stays bounded because the source ID space is bounded.
 
-- **Example**: `Universe.network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>` — sibling to `drone_networks`, mutated in lockstep with `DroneNetAlloc::allocate`.
+- **Example**: `SpatialSim.network_config_ids: DenseMap<DroneNetworkId, TransportCostConfigId>` — sibling to `drone_networks`, mutated in lockstep with `DroneNetAlloc::allocate`.
 
 ### `DenseMap<K, V>` over a bounded enum-like ID
 
@@ -65,9 +65,9 @@ Where the ID type is bounded by definition (`u8`, ≤256 entries), the DenseMap 
 
 ### `BTreeMap` for determinism + monotonic keys
 
-Ordered iteration is bytewise-stable across rebuilds (required by `Universe::state_hash`, gh #67); ABA-free because monotonic keys never collide; `O(log n)` lookup is fine on cold paths.
+Ordered iteration is bytewise-stable across rebuilds (required by `World::state_hash` / `SpatialSim::state_hash`); ABA-free because monotonic keys never collide; `O(log n)` lookup is fine on cold paths.
 
-- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined at `world/orchestrator.rs:148-156`.
+- **Examples**: `Universe.segment_to_world`, `World.segments`, the `nodes` / `entity_to_node` / `network_to_nodes` maps inside `define_node_graph!` (shared by power and fluid), and the **five power-node reverse indexes** (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) defined on `World` in `world/orchestrator.rs`.
 
 ### Node graphs: node-ID allocation (asymmetric — fluid reuses, power monotonic)
 
@@ -76,12 +76,12 @@ Ordered iteration is bytewise-stable across rebuilds (required by `Universe::sta
 - **Not a SoA candidate.** Node graphs are cold (topology-only; the per-tick hot loop iterates `fluid_networks` / `power_networks` and the consumer/producer membership `Vec`s, never the graph) and their payload is a variable-width vertex (`connections` / `attached_entities` `BTreeSet`s). The "prefer SoA" principle (per-tick fixed-width iteration) does not apply; `BTreeMap` is the right container for both.
 - **No leak either way.** The backing `BTreeMap` truly removes entries on node deletion, so memory tracks live count, not high-water mark.
 
-`FluidNodeGraph` (`FluidNodeId` u16) — **free-list reuse + generation sidecar (#149, as-built).** Because u16 exhaustion (~65 k cumulative alloc/free cycles in one segment) is reachable, the graph carries (emitted only when the macro is given `node_generation:`):
+`FluidNodeGraph` (`FluidNodeId` u16) — **free-list reuse + generation sidecar.** Because u16 exhaustion (~65 k cumulative alloc/free cycles in one segment) is reachable, the graph carries (emitted only when the macro is given `node_generation:`):
 - `node_free_list: BTreeSet<FluidNodeId>` — freed slots, reclaimed deterministically lowest-first (`pop_first`). With lowest-first reuse the high-water `next_node_id` equals **peak concurrent live count**, so the sidecar `Vec` is bounded by concurrency, not cumulative adds.
 - `node_generations: Vec<FluidNodeGeneration>` — per-slot generation, parallel to the node-ID space, sized to `next_node_id`. A fresh slot starts at `ZERO`; reuse `bumped()`s it. `Universe::validate_fluid_node_ref` checks a wire claim against it at ingress (`Mismatch` on a reused slot, `NotFound` on a missing one), and `add_fluid_node_to_segment` stamps it onto the egress mapping. Reuse + generations + ingress are one coupled unit: reuse creates the ABA hazard the sidecar + ingress check defend.
 - `Segment::sanity_check` invokes `fluid_node_graph.sanity_check()`, which asserts the exact partition `nodes.len() + free_list.len() == next_node_id` (the "no leak / bounded" guarantee).
 
-`PowerNodeGraph` (`PowerNodeId` u32) — **monotonic, no reuse (no action planned).** ~4.3 B IDs → exhaustion is effectively impossible, so the hardening would buy nothing; the macro is invoked *without* the `node_generation:` param, so power keeps the bare monotonic `next_node_id` (byte-identical struct/archive). Its wire ingress stays existence-only. If power ever needs uniformity it's a trivial mirror of the fluid work. See #149 and [id-generation.md](id-generation.md).
+`PowerNodeGraph` (`PowerNodeId` u32) — **monotonic, no reuse (no action planned).** ~4.3 B IDs → exhaustion is effectively impossible, so the hardening would buy nothing; the macro is invoked *without* the `node_generation:` param, so power keeps the bare monotonic `next_node_id` (byte-identical struct/archive). Its wire ingress stays existence-only. If power ever needs uniformity it's a trivial mirror of the fluid work. See [id-generation.md](id-generation.md).
 
 By contrast, the **network** IDs that pair with these graphs are already fully hardened — `DenseMap` + `allocate()` reuse + generation sidecar (`FluidNetAlloc` / `PowerNetAlloc`), justified by per-tick iteration (see the `DenseMap`-with-`allocate` section above). The `insert` paths on those maps (snapshot/bundle restore, and the heir re-key in `reconcile_node_removal_split`) are all bounded — IDs come from `allocate` or a mirrored server layout, never a monotonic external counter — and `DenseMap::insert` is free-list-safe by construction (it pushes skipped holes onto the free list and removes a reused ID from it).
 
@@ -113,7 +113,7 @@ The fix is either:
 1. Switch to `BTreeMap`. Removed entries are truly removed.
 2. Switch to `DenseMap::allocate` so reuse pops freed slots — but this only works if you can also redesign the ID's source allocator.
 
-Example in the codebase: the five power-node reverse indexes at `world/orchestrator.rs:148-156` (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) are `BTreeMap<PowerNodeId, Vec<X>>`, not `DenseMap`. `PowerNodeId` is minted by a monotonic counter that never reuses, so a `DenseMap` here would leak exactly as described above. The choice is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
+Example in the codebase: the five power-node reverse indexes on `World` in `world/orchestrator.rs` (`node_buffers`, `node_passive_consumers`, `node_active_buffers`, `node_passive_generators`, `node_cyclic_generators`) are `BTreeMap<PowerNodeId, Vec<X>>`, not `DenseMap`. `PowerNodeId` is minted by a monotonic counter that never reuses, so a `DenseMap` here would leak exactly as described above. The choice is enforced by the rubric in [architecture.md → "What not to do"](architecture.md#what-not-to-do).
 
 ## Verification
 

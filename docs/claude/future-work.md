@@ -10,10 +10,10 @@ Currently wake state is stored in SoA arrays (`FactoryArrays`, `BeltSleepArrays`
 
 ## Networking
 
-Core networking is complete through Phase 10 (server as sole handle allocator, cross-batch refs, typed per-op failures, power-topology wire family, opaque metadata channel removed). See [networking.md](networking.md) for current architecture. Remaining work:
+Core networking is complete (server as sole handle allocator, cross-batch refs, typed per-op failures, power-topology wire family; the opaque metadata channel was removed). See [networking.md](networking.md) for current architecture. Remaining work:
 
-- **Segment-granularity snapshots**: Currently using universe-level `UniverseSnapshot` for initial sync and resync. For large worlds, segment-level delta sync would reduce bandwidth. Defer until universe snapshots prove too expensive.
+- **Segment-granularity snapshots**: Initial sync and resync currently ship per-world `WorldSnapshotBundle`s (full segment payloads for each subscribed world). For large worlds, segment-level delta sync would reduce bandwidth. Defer until per-world bundles prove too expensive.
 - **Command batching**: Multiple mutations in rapid succession could be batched into a single protocol message to reduce per-message overhead. Not needed for alpha.
 - **Blueprint pasting**: A blueprint paste is N `SegmentOp` operations. The wire protocol already delivers best-effort per-op semantics (`AppliedSegmentMutation::operation_failures`), which is what a blueprint paste wants — place what you can, report the rest. If a future need arises for single-message all-or-nothing blueprints, add a meta-command then.
 - **Authority transfer**: Currently clients can only mutate their assigned segments. Multi-player collaboration (both players building in the same segment) requires conflict resolution. Defer to post-alpha.
-- **Protocol-level wire format**: The server currently sends `factory_core::UniverseSnapshot` directly for sync. If we need to decouple core serialization from the wire format (e.g., for versioning or compression), introduce a protocol-level snapshot type in `factory-protocol`.
+- **Protocol-level wire format**: The resync payloads embed `factory-core` snapshot types directly (`UniverseContext` is a core type re-exported by `factory-protocol`; `WorldSnapshotBundle` carries core `WorldSnapshot` / segment payloads). If we need to decouple core serialization from the wire format (e.g., for versioning or compression), introduce fully protocol-owned snapshot types in `factory-protocol`.

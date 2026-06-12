@@ -4552,12 +4552,11 @@ impl SegmentMutationBatch {
 pub struct CommitFailures {
     /// Operations that failed, with their original index in the pending
     /// list, **returned in sequence order** (ascending `op_index` = the
-    /// order operations were pushed to the batch). The sort applies
-    /// uniformly across all commit paths:
-    /// - bare `commit` / `Universe::commit_segment_batch{,_paired_internal}`
-    ///   sort inside `commit_inner` immediately before return;
-    /// - `SpatialSim::commit_segment_batch_paired` extends with
-    ///   spatial-side failures then sorts.
+    /// order operations were pushed to the batch). The sort runs inside
+    /// `commit_inner` immediately before return, so every commit path is
+    /// sequence-ordered uniformly — `SpatialSim::commit_segment_batch_paired`
+    /// returns core's failures unchanged (spatial-op failures ride the
+    /// separate `AppliedSpatialSegmentMutation::operation_failures` wire).
     ///
     /// `CommitFailures::first_direct()` therefore returns the
     /// smallest-`op_index` `Direct` failure (the first send-order

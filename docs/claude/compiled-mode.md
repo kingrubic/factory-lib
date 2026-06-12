@@ -147,7 +147,7 @@ The design's load-bearing axioms. `run_compiled` enforces (1)–(3) at runtime;
 | Sync bitmaps (`sync_executed_factories`) | bits set for executed factories each tick |
 | Fluid networks, consumer/producer buffers | n/a — fluid factories can't compile |
 
-## Mutation hook (closes #74)
+## Mutation hook
 
 `SegmentMutationBatch::commit_inner` decompiles any compiled segment with at
 least one queued operation, before applying the operations. Reached by both
@@ -159,13 +159,13 @@ recompile after the mutation lands is cheap relative to the risk of running
 with a stale `CompiledSegmentState`. Empty mutations are a no-op and leave
 compiled state intact (see test `empty_mutation_does_not_decompile`).
 
-## Brownout decompile (closes #59)
+## Brownout decompile
 
 `run_compiled` checks `network_satisfactions[network_id] < 1024` at the top
 of every tick and returns `NoPower`. This means satisfaction is always full
 during compiled execution, which is why the loop body advances exactly 1
-tick per executed factory and the obsolete `power_delivered_at_compile` /
-`power_delta` plumbing was removed in this work.
+tick per executed factory and no partial-power
+(`power_delivered_at_compile` / `power_delta`) plumbing exists.
 
 ## Sanity invariants under `--features sanity-check`
 
@@ -217,10 +217,6 @@ Per-trigger coverage:
   `Storage::take_items_of_type` directly; the integration path is covered by
   conservation.
 - `mutation_decompiles_compiled_segment` / `empty_mutation_does_not_decompile`
-  — the coarse mutation hook (rule 6, #74).
+  — the coarse mutation hook (rule 6).
 - `mixed_external_internal_io_rejected` — rule 9 mixed-I/O case.
 - `ambiguous_external_io_rejected` — rule 9 ambiguous-storage case.
-
-History: closes #59 (brownout silently advanced under partial power) and #74
-(mutations didn't decompile). Both bugs were real and shipped during the
-multi-world work.

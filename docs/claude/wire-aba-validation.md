@@ -189,11 +189,12 @@ their pending-ref kind-positions never shift.
 
 Sidecars ride along with the segment / world snapshot. Per-segment
 sidecars (`FactoryArrays.generations`, `BeltSleepArrays.generations`,
-…) are part of the SoA structs that serialize with `Segment`; world-
-level ones (`power_network_generations`, `drone_network_generations`)
-are explicit fields on `WorldSnapshot` / `UniverseSnapshot`. New
-clients joining mid-session inherit the live sidecar state through the
-same `UniverseSnapshot` mechanism used for save/load.
+…) are part of the SoA structs that serialize with `Segment`;
+`power_network_generations` is an explicit field on `WorldSnapshot`,
+and `drone_network_generations` rides the spatial snapshot surface
+(`SpatialUniverseContext` / `SpatialSnapshot` in `factory-spatial`).
+New clients joining mid-session inherit the live sidecar state through
+the same snapshot mechanism used for save/load.
 
 ## Cross-segment validation
 
@@ -202,8 +203,9 @@ carries one `segment_id`, and segment-local refs (factory, storage,
 router, etc.) are validated against that segment's sidecar.
 Cross-segment ABA in the drone path is handled separately:
 `RequestId.segment_generation` defeats reuse of a freed segment
-slot in flight messages (see the `RequestId::from_segment` usage in
-`drone/queues.rs`).
+slot in flight messages (see `DroneQueues::next_request_id` in
+`factory-spatial/src/queues.rs`, which stamps the issuing segment's
+generation into every emitted `RequestId`).
 
 `PowerTopologyOp` is world-scoped — `ConnectPowerNodes(a, b)` can name
 power nodes in different segments of the same world. Validation runs
@@ -220,21 +222,21 @@ fires `NotFound` (slot doesn't exist) and accepts the claimed generation
 as-is. Adopting a slot-reusing allocator for it would only need a new
 sidecar wired into `validate_*_ref`; the wire format stays the same.
 
-`FluidNodeId` was the sibling here until #149: it is `u16`, so its graph
-now reuses freed slots with a real generation sidecar
+`FluidNodeId` is no longer in this category: it is `u16`, so its graph
+reuses freed slots with a real generation sidecar
 (`FluidNodeGraph.node_generations`) and `validate_fluid_node_ref` fires
 `Mismatch` on a reused slot. See [id-generation.md](id-generation.md)
 and [storage-strategies.md](storage-strategies.md).
 
 ## Save-file migration
 
-`SAVE_VERSION` is currently a placeholder (pinned at `0`). Per the
-breaking-changes-are-acceptable policy, any change to the archived
-shape of `Segment` / `World` / `Universe` would bump it; older blobs
-fail `Universe::from_save_bytes` with `SaveError::VersionMismatch`.
-When external save consumers appear, restart the running counter and
-maintain a `Version history` section in
-`factory-core/src/world/snapshot.rs`.
+`SAVE_VERSION` (`factory-core/src/world/snapshot.rs`) is a running
+counter: any change to the archived shape of `Segment` / `World` /
+`Universe` bumps it, and older blobs fail
+`SpatialSim::from_save_bytes` with `SaveError::VersionMismatch`. A
+`Version history` list is maintained alongside the constant in
+`snapshot.rs`; the spatial wire/save surface versions separately via
+`SPATIAL_PROTOCOL_VERSION` (`factory-spatial-protocol`).
 
 ## Pointers
 
