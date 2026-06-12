@@ -8,7 +8,7 @@
 //! segments can run independently while the network processes requests using
 //! its (slightly stale) cached view of capacities.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
 use crate::cache::SupplierCache;
@@ -22,8 +22,8 @@ use factory_spatial_types::{
     CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
 };
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FlightId, RequestId, StationRef, StationSlotId, Ticks,
-    TransportCostConfigId, TransportMode,
+    CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
+    Ticks, TransportCostConfigId, TransportMode,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -353,6 +353,38 @@ impl DroneNetwork {
         self.supplier_cache.drop_supplier_entries(removed);
 
         demand_expirations
+    }
+
+    /// Drops the scheduler-facing bookkeeping referencing any segment
+    /// in `removed` — `pending_demands` / `pending_dispatches` entries
+    /// whose demander lives there, and `supplier_cache` entries whose
+    /// supplier does. Returns the total dropped-entry count.
+    ///
+    /// The client-mirror half of the wholesale-removal cleanup
+    /// (`RemoveWorld` apply / segment removal): unlike
+    /// [`Self::cleanup_for_removed_station`], this touches **no**
+    /// flight state and emits **no** [`CancelOp`]s — a mirror's flight
+    /// registry converges through the server's per-flight cancel wire
+    /// path, and locally emitted cancels would diverge from that
+    /// fan-out. Retained `pending_dispatches` entries cannot dangle:
+    /// a [`DemandRequest`] names only the demander (no supplier
+    /// field), so an entry whose demander survives holds no reference
+    /// to the removed segments even when its flight's supplier was
+    /// there (the server drops those via the flight walk; the wire
+    /// cancel cleans the mirror's registry).
+    ///
+    /// On the server this runs as a defensive no-op after the station
+    /// cascade (which already cleared every matching entry); the
+    /// caller asserts the zero count.
+    pub fn scrub_for_removed_segments(&mut self, removed: &BTreeSet<SegmentId>) -> usize {
+        let maps_before = self.pending_demands.len() + self.pending_dispatches.len();
+        self.pending_demands
+            .retain(|_, demand| !removed.contains(&demand.demander.segment));
+        self.pending_dispatches
+            .retain(|_, demand| !removed.contains(&demand.demander.segment));
+        let maps_dropped =
+            maps_before - (self.pending_demands.len() + self.pending_dispatches.len());
+        maps_dropped + self.supplier_cache.scrub_for_removed_segments(removed)
     }
 
     /// Ingests demand requests from segments.
@@ -884,5 +916,122 @@ impl DroneNetwork {
         for flight in completed {
             self.flight_arrays.complete_flight(flight.flight_id);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use factory_spatial_types::GlobalPosition;
+    use factory_types::{SegmentId, StationId};
+
+    fn station(segment: SegmentId, local: u16) -> StationRef {
+        StationRef {
+            segment,
+            local: StationId::new(local),
+        }
+    }
+
+    fn demand(network_id: DroneNetworkId, demander: StationRef, sequence: u32) -> DemandRequest {
+        DemandRequest {
+            request_id: RequestId::from_segment(demander.segment, sequence),
+            network_id,
+            demander,
+            demander_slot: StationSlotId(0),
+            demander_coords: GlobalPosition::at_origin(0, 0),
+            item_type: 42,
+            quantity: 10,
+            min_batch: 1,
+            tick: 0,
+            available_local_drones: 2,
+            available_global_drones: 0,
+            available_energy: 1000,
+        }
+    }
+
+    fn capacity(network_id: DroneNetworkId, supplier: StationRef) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 100,
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id,
+            tick: 0,
+            push_enabled: false,
+            available_local_drones: 2,
+            available_global_drones: 0,
+            available_energy: 1000,
+        }
+    }
+
+    /// The wholesale-removal scrub drops demander-keyed demand/dispatch
+    /// entries and supplier-keyed cache entries for the removed
+    /// segments, keeps every other entry, and reports the dropped
+    /// count.
+    #[test]
+    fn scrub_for_removed_segments_drops_only_removed_segment_entries() {
+        let net_id = DroneNetworkId(0);
+        let mut network = DroneNetwork::new(net_id, TransportCostConfigId(0));
+        let removed_seg = SegmentId::new(0, 0);
+        let surviving_seg = SegmentId::new(1, 0);
+
+        network.ingest_demand_requests(&[
+            demand(net_id, station(removed_seg, 0), 1),
+            demand(net_id, station(surviving_seg, 0), 2),
+        ]);
+        // `pending_dispatches` has no public insert path outside the
+        // scheduler; seed it directly (same-module test).
+        let dispatched_removed = demand(net_id, station(removed_seg, 1), 3);
+        let dispatched_surviving = demand(net_id, station(surviving_seg, 1), 4);
+        network
+            .pending_dispatches
+            .insert(dispatched_removed.request_id, dispatched_removed);
+        network
+            .pending_dispatches
+            .insert(dispatched_surviving.request_id, dispatched_surviving);
+        network.ingest_capacity_updates(&[
+            capacity(net_id, station(removed_seg, 2)),
+            capacity(net_id, station(surviving_seg, 2)),
+        ]);
+
+        let removed: BTreeSet<SegmentId> = std::iter::once(removed_seg).collect();
+        let dropped = network.scrub_for_removed_segments(&removed);
+
+        assert_eq!(dropped, 3, "one demand + one dispatch + one cache entry");
+        assert_eq!(network.pending_demand_count(), 1);
+        assert!(
+            network
+                .pending_demands
+                .values()
+                .all(|d| d.demander.segment == surviving_seg),
+            "surviving demand belongs to the surviving segment"
+        );
+        assert_eq!(network.pending_dispatches.len(), 1);
+        assert!(
+            network
+                .pending_dispatches
+                .values()
+                .all(|d| d.demander.segment == surviving_seg),
+            "surviving dispatch belongs to the surviving segment"
+        );
+        assert_eq!(network.supplier_cache.len(), 1);
+    }
+
+    /// Scrubbing with no matching entries is a no-op reporting zero —
+    /// the server-side post-cascade invariant
+    /// (`SpatialSim::remove_world_cache` debug-asserts this).
+    #[test]
+    fn scrub_for_removed_segments_no_match_is_zero() {
+        let net_id = DroneNetworkId(0);
+        let mut network = DroneNetwork::new(net_id, TransportCostConfigId(0));
+        let surviving_seg = SegmentId::new(1, 0);
+        network.ingest_demand_requests(&[demand(net_id, station(surviving_seg, 0), 1)]);
+        network.ingest_capacity_updates(&[capacity(net_id, station(surviving_seg, 1))]);
+
+        let removed: BTreeSet<SegmentId> = std::iter::once(SegmentId::new(0, 0)).collect();
+        assert_eq!(network.scrub_for_removed_segments(&removed), 0);
+        assert_eq!(network.pending_demand_count(), 1);
+        assert_eq!(network.supplier_cache.len(), 1);
     }
 }

@@ -805,13 +805,12 @@ pub fn apply_universe_op(
         // `assigned_worlds` scrub + `SendWorldUnsubscribed` emit
         // without a pre-apply op peek.
         //
-        // Known limitation: the client's `drone_networks` state may
-        // retain stale `pending_demands` / `pending_dispatches` /
-        // `supplier_cache` entries referencing the removed world's
-        // stations. These never get acted upon (clients don't run
-        // the scheduler) and a future full resync rebuilds the
-        // network state from scratch via `UniverseContext`.
-        // Client-side cleanup is tracked in #162.
+        // The mirror's drone-network bookkeeping (`pending_demands` /
+        // `pending_dispatches` / `supplier_cache` entries naming the
+        // removed world's segments) is scrubbed inside
+        // `SpatialSim::remove_world_cache` — the cancel-free half of
+        // the cascade; on the server that scrub is a debug-asserted
+        // no-op because the cascade above already cleared it.
         UniverseOp::RemoveWorld { world_id } => {
             if !spatial.is_client_mirror() {
                 spatial.cascade_drone_state_for_removed_world(universe, world_id);

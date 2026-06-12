@@ -1785,3 +1785,118 @@ fn remove_world_cache_leaves_other_worlds_intact() {
         "sibling world's reverse-index entries untouched"
     );
 }
+
+/// Builds a `DemandRequest` whose demander station lives on `segment`.
+fn demand_for_segment(
+    network_id: DroneNetworkId,
+    segment: SegmentId,
+    sequence: u32,
+) -> factory_spatial_types::DemandRequest {
+    factory_spatial_types::DemandRequest {
+        request_id: factory_types::RequestId::from_segment(segment, sequence),
+        network_id,
+        demander: factory_types::StationRef {
+            segment,
+            local: factory_types::StationId::new(0),
+        },
+        demander_slot: StationSlotId(0),
+        demander_coords: GlobalPosition::at_origin(0, 0),
+        item_type: 42,
+        quantity: 10,
+        min_batch: 1,
+        tick: 0,
+        available_local_drones: 2,
+        available_global_drones: 0,
+        available_energy: 1000,
+    }
+}
+
+/// Pending-demand count for one network, via the public iterator.
+fn pending_demands_for(spatial: &SpatialSim, network: DroneNetworkId) -> usize {
+    let (_, arc) = spatial
+        .drone_networks_iter()
+        .find(|(id, _)| *id == network)
+        .expect("network exists");
+    arc.lock().unwrap().pending_demand_count()
+}
+
+/// On a client mirror, dropping a world's cache scrubs the drone
+/// networks' demander/supplier-keyed bookkeeping for the removed
+/// segments. Mirrors skip the station cascade (no scheduler, no
+/// cancel emission), so without the scrub these entries would
+/// dangle until a full resync.
+#[test]
+fn remove_world_cache_scrubs_drone_bookkeeping_on_mirror() {
+    let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new_client_mirror();
+    let world_a = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let world_b = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let seg_a = spatial
+        .add_segment(&mut universe, world_a, SegmentBuilder::new().build())
+        .unwrap();
+    let seg_b = spatial
+        .add_segment(&mut universe, world_b, SegmentBuilder::new().build())
+        .unwrap();
+    let net = spatial.add_drone_network();
+
+    // Mirrors normally receive network state via resync; ingest
+    // directly to seed entries naming both worlds' segments.
+    {
+        let (_, arc) = spatial
+            .drone_networks_iter()
+            .find(|(id, _)| *id == net)
+            .expect("network exists");
+        let mut network = arc.lock().unwrap();
+        network.ingest_demand_requests(&[
+            demand_for_segment(net, seg_a, 1),
+            demand_for_segment(net, seg_b, 2),
+        ]);
+    }
+    assert_eq!(pending_demands_for(&spatial, net), 2);
+
+    spatial
+        .remove_world_cache(&mut universe, world_b)
+        .expect("world_b removed");
+
+    assert_eq!(
+        pending_demands_for(&spatial, net),
+        1,
+        "world_b's demand scrubbed, world_a's kept"
+    );
+}
+
+/// The same mirror scrub fires on wholesale segment removal (the
+/// `cleanup_drone_state_for_removed_segment` mirror arm).
+#[test]
+fn remove_segment_scrubs_drone_bookkeeping_on_mirror() {
+    let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new_client_mirror();
+    let world = universe.add_world(factory_spatial_types::WorldCoords::default());
+    let seg_a = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
+        .unwrap();
+    let seg_b = spatial
+        .add_segment(&mut universe, world, SegmentBuilder::new().build())
+        .unwrap();
+    let net = spatial.add_drone_network();
+
+    {
+        let (_, arc) = spatial
+            .drone_networks_iter()
+            .find(|(id, _)| *id == net)
+            .expect("network exists");
+        let mut network = arc.lock().unwrap();
+        network.ingest_demand_requests(&[
+            demand_for_segment(net, seg_a, 1),
+            demand_for_segment(net, seg_b, 2),
+        ]);
+    }
+
+    assert!(spatial.remove_segment(&mut universe, seg_b));
+
+    assert_eq!(
+        pending_demands_for(&spatial, net),
+        1,
+        "removed segment's demand scrubbed, sibling kept"
+    );
+}

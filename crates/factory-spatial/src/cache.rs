@@ -397,6 +397,22 @@ impl SupplierCache {
             .retain(|(_, station, _), _| *station != removed);
     }
 
+    /// Drops every entry whose supplier station lives on one of the
+    /// `removed` segments, returning the dropped-entry count.
+    ///
+    /// The segment-keyed sibling of the per-station
+    /// [`Self::drop_supplier_entries`], used by the wholesale-removal
+    /// scrub ([`crate::network::DroneNetwork::scrub_for_removed_segments`]).
+    pub fn scrub_for_removed_segments(
+        &mut self,
+        removed: &std::collections::BTreeSet<factory_types::SegmentId>,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(_, station, _), _| !removed.contains(&station.segment));
+        before - self.entries.len()
+    }
+
     /// Invalidate stale entries (TTL-based).
     ///
     /// Removes all entries older than `ttl` ticks.
@@ -1109,5 +1125,53 @@ mod tests {
         );
         // Cross-global-position should have actual global distance (global coords (0,0,0) vs (1,0,0) = 1.0)
         assert!((results[1].3 - 1.0).abs() < 0.01);
+    }
+
+    #[test]
+    fn scrub_for_removed_segments_drops_only_matching_suppliers() {
+        let mut cache = SupplierCache::new();
+        let removed_supplier = make_station(0, 0);
+        let surviving_supplier = make_station(1, 0);
+        let updates = vec![
+            make_capacity_update(
+                removed_supplier,
+                StationSlotId(0),
+                42,
+                100,
+                GlobalPosition::at_origin(0, 0),
+                0,
+            ),
+            make_capacity_update(
+                removed_supplier,
+                StationSlotId(1),
+                7,
+                50,
+                GlobalPosition::at_origin(0, 0),
+                0,
+            ),
+            make_capacity_update(
+                surviving_supplier,
+                StationSlotId(0),
+                42,
+                100,
+                GlobalPosition::at_origin(10, 0),
+                0,
+            ),
+        ];
+        cache.apply_updates(&updates, 0);
+        assert_eq!(cache.len(), 3);
+
+        let removed: std::collections::BTreeSet<SegmentId> =
+            std::iter::once(removed_supplier.segment).collect();
+        let dropped = cache.scrub_for_removed_segments(&removed);
+
+        assert_eq!(dropped, 2, "both slots on the removed segment drop");
+        assert_eq!(cache.len(), 1);
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
+                .is_some_and(|(station, _, _)| station == surviving_supplier),
+            "the surviving segment's supplier remains findable"
+        );
     }
 }

@@ -8,7 +8,7 @@
 //! `pub` phase seams and never lets `core`
 //! call back into spatial (the closed-core layering).
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
@@ -2145,26 +2145,50 @@ impl SpatialSim {
     /// MUST run BEFORE the core segment is removed and BEFORE its
     /// `segment_spatial` entry is dropped — the collection reads both.
     ///
-    /// Server-authoritative only: no-ops on a client mirror. A mirror runs no
-    /// scheduler, so a stale supplier cache is benign (it converges on the
-    /// next resync), and a mirror must NOT locally emit [`CancelOp`]s — they
-    /// are never broadcast (so they would diverge from the server's
-    /// authoritative per-flight cancellation fan-out) and must not sit in
-    /// `pending_drone_demand_expirations` across a snapshot (the snapshot path
-    /// asserts that buffer empty). This is the same `!is_client_mirror()`
-    /// condition the `UniverseOp::RemoveWorld` apply path puts around
-    /// [`Self::cascade_drone_state_for_removed_world`]; the gate lives inside
-    /// this method because both wholesale segment-removal callers
-    /// ([`Self::remove_segment`] and the embedder-owner path through
-    /// `factory_client`'s `ClientWorldMut::remove_segment`) funnel here.
+    /// The flight kills and [`CancelOp`] emission are server-authoritative: a
+    /// mirror's flight registry converges through the server's per-flight
+    /// cancel wire path instead, and a mirror must NOT locally emit
+    /// [`CancelOp`]s — they are never broadcast (so they would diverge from
+    /// the server's authoritative per-flight cancellation fan-out) and must
+    /// not sit in `pending_drone_demand_expirations` across a snapshot (the
+    /// snapshot path asserts that buffer empty). A client mirror therefore
+    /// takes only the bookkeeping half: the demander/supplier-keyed
+    /// drone-network scrub ([`DroneNetwork::scrub_for_removed_segments`]),
+    /// which would otherwise leave dangling entries until a full resync. This
+    /// is the same mirror/server split the `UniverseOp::RemoveWorld` apply
+    /// path makes around [`Self::cascade_drone_state_for_removed_world`]; the
+    /// mode branch lives inside this method because both wholesale
+    /// segment-removal callers ([`Self::remove_segment`] and the
+    /// embedder-owner path through `factory_client`'s
+    /// `ClientWorldMut::remove_segment`) funnel here.
     pub fn cleanup_drone_state_for_removed_segment(&mut self, core: &Universe, segment: SegmentId) {
         if self.is_client_mirror() {
+            let removed: BTreeSet<SegmentId> = std::iter::once(segment).collect();
+            self.scrub_drone_networks_for_removed_segments(&removed);
             return;
         }
         let to_clean = self.collect_segment_stations_to_clean(core, segment);
         for (station_ref, network_id) in to_clean {
             self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
         }
+    }
+
+    /// Locks every drone network in slot order and drops the
+    /// scheduler-facing bookkeeping referencing the `removed` segments
+    /// ([`DroneNetwork::scrub_for_removed_segments`]). Returns the
+    /// total dropped-entry count. Callers hold the between-tick
+    /// ingress contract (no scheduler job in flight — the worker owns
+    /// `DroneNetwork` state while one is).
+    fn scrub_drone_networks_for_removed_segments(
+        &mut self,
+        removed: &BTreeSet<SegmentId>,
+    ) -> usize {
+        let mut dropped = 0;
+        for (_, arc) in self.drone_networks.iter() {
+            let mut network = arc.lock().expect("drone network lock poisoned");
+            dropped += network.scrub_for_removed_segments(removed);
+        }
+        dropped
     }
 
     /// Drives the station-removal cascade for every station
@@ -4527,14 +4551,36 @@ impl SpatialSim {
     }
 
     /// Drops a world from the local universe cache, dropping every
-    /// owned segment's `SegmentSpatialState` in lockstep. Preserves
-    /// `Universe::remove_world_cache`'s return-value semantics
-    /// (`None` if the world wasn't present).
+    /// owned segment's `SegmentSpatialState` in lockstep and scrubbing
+    /// the drone networks' scheduler-facing bookkeeping for the
+    /// removed segments. Preserves `Universe::remove_world_cache`'s
+    /// return-value semantics (`None` if the world wasn't present).
+    ///
+    /// On a server the scrub is a defensive no-op (debug-asserted):
+    /// the `UniverseOp::RemoveWorld` apply runs
+    /// [`Self::cascade_drone_state_for_removed_world`] first, which
+    /// already cleared every matching entry and killed/converted the
+    /// affected flights. On a client mirror — which skips the cascade
+    /// (no scheduler, no local [`CancelOp`] emission) — the scrub is
+    /// what drops the demander/supplier-keyed `pending_demands` /
+    /// `pending_dispatches` / `supplier_cache` entries that would
+    /// otherwise dangle until a full resync. Mirror flight state is
+    /// deliberately untouched: it converges through the server's
+    /// per-flight cancel wire path.
     pub fn remove_world_cache(
         &mut self,
         core: &mut Universe,
         world_id: WorldId,
     ) -> Option<factory_core::world::RemovedWorldCache> {
+        // Between-tick ingress: the scrub below locks DroneNetwork
+        // state the scheduler worker owns while a job is in flight
+        // (see the panic-poisoning contract on [`Self::tick`]).
+        assert!(
+            !self.scheduler_job_in_flight,
+            "remove_world_cache with a scheduler job in flight — a panic escaped tick() and \
+             the pipeline is poisoned; drop the SpatialSim instead of continuing (see \
+             SpatialSim::tick's panic contract)"
+        );
         // Get the world's segment list from `core` BEFORE delegating
         // (post-remove the world is gone). `remove_world_cache`
         // returns exactly this segment set in `BTreeSet`-sorted
@@ -4544,6 +4590,14 @@ impl SpatialSim {
         for seg in &removed.segments {
             self.segment_spatial.remove(seg);
         }
+        let removed_set: BTreeSet<SegmentId> = removed.segments.iter().copied().collect();
+        let scrubbed = self.scrub_drone_networks_for_removed_segments(&removed_set);
+        debug_assert!(
+            self.is_client_mirror() || scrubbed == 0,
+            "server-side remove_world_cache scrubbed {scrubbed} stale drone-network entries \
+             — the station cascade (cascade_drone_state_for_removed_world) must run before \
+             the world cache drops"
+        );
         Some(removed)
     }
 }
@@ -4578,8 +4632,9 @@ impl SpatialSim {
     /// using this `SpatialSim` — drop it (its `Drop` joins the
     /// worker). Every between-tick ingress that touches network state
     /// (`commit_segment_batch_paired`, `remove_segment`,
-    /// `cascade_drone_state_for_removed_world`, `spatial_snapshot` /
-    /// `spatial_universe_context`, the next tick's hand-off)
+    /// `cascade_drone_state_for_removed_world`, `remove_world_cache`,
+    /// `spatial_snapshot` / `spatial_universe_context`, the next
+    /// tick's hand-off)
     /// unconditionally asserts no job is in flight, so an embedder
     /// that catches the panic and continues fails fast at the first
     /// touchpoint instead of racing the worker.
