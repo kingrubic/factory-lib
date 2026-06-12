@@ -2893,8 +2893,51 @@ pub fn apply_world_snapshot_bundle_immediate_inner(
         spatial_sim.queue_cancel(cancel);
     }
 
-    // Install bundle's pending mutations.
+    // Install bundle's pending mutations. Our own `Add*` ops also
+    // rehydrate the pending-construction registry: the
+    // `drop_for_segments` above wiped this world's preview entries,
+    // and the bundle's scheduled set is the authoritative in-flight
+    // list post-resync — without the re-push, a player mid-
+    // construction would see their ghosts vanish until apply time.
+    // The bundle reships the server-allocated handles, so entries
+    // bind directly (the `SegmentMutationScheduled` broadcast that
+    // would normally `rebind_to_handle` already ran before the
+    // snapshot was cut). Ownership matches
+    // `handle_segment_mutation_scheduled_inner`'s rule: strict
+    // `my_client_id` equality when known, never `Server`. With
+    // `my_client_id` unset (listen-host / offline) the scheduled
+    // handler corroborates via its pending-map removal; the resync
+    // equivalent is the `request_to_handle` forward index, which
+    // only ever holds our own requests (inserted under the scheduled
+    // handler's `is_ours` gate, removed at apply/reject/cancel —
+    // exactly when the registry entry dies too).
+    let pending_constructions = services.pending_constructions_mut();
     for s in bundle.pending_segment_mutations {
+        let is_ours = match (s.origin, sim_state.my_client_id) {
+            (factory_protocol::ScheduledMutationOrigin::Client(sender), Some(my_id)) => {
+                sender == my_id
+            }
+            (factory_protocol::ScheduledMutationOrigin::Client(_), None) => sim_state
+                .requests
+                .request_to_handle
+                .contains_key(&s.request_id),
+            (factory_protocol::ScheduledMutationOrigin::Server, _) => false,
+        };
+        if is_ours {
+            for (op_index, op) in s.operations.iter().enumerate() {
+                if let Some(spec) = crate::pending_constructions::ConstructionSpec::from_op(op) {
+                    pending_constructions.push(crate::pending_constructions::PendingConstruction {
+                        key: crate::overlay::RequestKey {
+                            request_id: s.request_id,
+                            op_index: op_index as u32,
+                        },
+                        segment_id: s.segment_id,
+                        spec,
+                        handle: Some(s.handle),
+                    });
+                }
+            }
+        }
         let apply_at_tick = s.apply_at_tick;
         sim_state
             .requests

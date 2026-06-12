@@ -2740,6 +2740,120 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
     }
 }
 
+/// A full resync mid-construction-window rehydrates the
+/// pending-construction registry from the bundle's
+/// `pending_segment_mutations`: the originator's ghost previews
+/// survive the resync (wholesale-cleared by the context apply,
+/// re-pushed by the bundle install) bound to the reshipped handle, and
+/// still tear down at apply time. A non-originating client's resync
+/// must NOT rehydrate them (origin filter — its bundle carries the
+/// same pending mutation).
+#[test]
+fn full_resync_rehydrates_pending_constructions() {
+    use factory_client::pending_constructions::ConstructionSpec;
+
+    // 4-tick apply-latency floor keeps the construction pending across
+    // the mid-window resync.
+    let mut h = TestHarness::with_min_apply_latency(2, 4);
+    // Strict origin matching, as in production networked sessions.
+    for (handle, client) in &mut h.clients {
+        client.set_client_id(factory_protocol::ClientId(handle.0));
+    }
+
+    // Submit through the client's WorldMutator (not the harness's raw
+    // `submit_mutation`) so the registry captures at submit time.
+    let segment_id = h.segment_id;
+    let cfg = h.cfg;
+    let handle_a = h.clients[0].0;
+    let ack = h.clients[0]
+        .1
+        .world_mut(WorldId(0))
+        .unwrap()
+        .mutations()
+        .request_segment(
+            segment_id,
+            vec![SegmentOp::AddStorage {
+                spec: StorageSpec::new(500, cfg),
+            }],
+        )
+        .unwrap();
+    let request_id = ack.request_id;
+    for output in ack.outputs {
+        if let ClientOutput::SendSegmentMutationRequest(request) = output {
+            let server_outputs = h.server.process(ServerInput::ClientMutation {
+                client: handle_a,
+                request,
+            });
+            h.dispatch_server_outputs(&server_outputs);
+        }
+    }
+
+    // Pre-resync: A has the preview, bound to the broadcast handle;
+    // B (non-originator) has nothing.
+    let bound_handle = {
+        let registry = h.clients[0].1.services().pending_constructions();
+        assert_eq!(registry.len(), 1, "A captured the Add at submit");
+        let entry = registry.iter().next().unwrap();
+        entry.handle.expect("scheduled broadcast bound the handle")
+    };
+    assert!(h.clients[1].1.services().pending_constructions().is_empty());
+
+    // A couple of in-window ticks so the resync cuts at a non-zero
+    // tick (apply is at tick 4).
+    for _ in 0..2 {
+        h.tick();
+    }
+
+    // Both clients resync mid-window.
+    for client_index in 0..2 {
+        let client_handle = h.clients[client_index].0;
+        let resync_outputs = h.server.process(ServerInput::ClientRequestResync {
+            client: client_handle,
+            at_tick: h.server.current_tick(),
+            local_checksum: Some(0xDEADBEEF),
+            world_subset: None,
+        });
+        h.dispatch_server_outputs(&resync_outputs);
+        let current = h.server.current_tick();
+        let _ = h.server.process(ServerInput::ClientTickAck {
+            client: client_handle,
+            tick: current,
+        });
+    }
+
+    {
+        let registry = h.clients[0].1.services().pending_constructions();
+        assert_eq!(registry.len(), 1, "A's preview rehydrated from the bundle");
+        let entry = registry.iter().next().unwrap();
+        assert_eq!(entry.key.request_id, request_id);
+        assert_eq!(entry.key.op_index, 0);
+        assert_eq!(entry.segment_id, segment_id);
+        assert_eq!(
+            entry.handle,
+            Some(bound_handle),
+            "handle bound directly from the reshipped entry",
+        );
+        assert!(matches!(entry.spec, ConstructionSpec::Storage(_)));
+    }
+    assert!(
+        h.clients[1].1.services().pending_constructions().is_empty(),
+        "non-originating client must not rehydrate another client's preview",
+    );
+
+    // The rehydrated entry still follows the normal lifecycle: the
+    // apply broadcast tears it down.
+    for _ in 0..4 {
+        h.tick();
+    }
+    assert!(
+        h.clients[0].1.services().pending_constructions().is_empty(),
+        "rehydrated preview drops at apply time",
+    );
+    assert_eq!(h.server_storage_count(), 2);
+    assert_eq!(h.client_storage_count(0), 2);
+    assert_eq!(h.client_storage_count(1), 2);
+}
+
 // =============================================================================
 // Render-overlay prediction integration tests
 //

@@ -24,12 +24,18 @@
 //!    the entry. The real entity, on success, is in the cache;
 //!    embedder rendering picks it up automatically.
 //! 4. **Reject / cancel** — drop the entry.
-//! 5. **Resync** — cleared, not rehydrated: the resync apply
-//!    (`handle_world_snapshot_bundle_inner`) drops every entry and does
-//!    not repopulate from the bundle's `pending_segment_mutations`, so
-//!    in-flight construction previews are absent across a resync (the
-//!    mutations themselves still apply — only the preview is lost).
-//!    Rehydration is tracked in #163.
+//! 5. **Resync** — cleared, then rehydrated from the bundle: the
+//!    full-resync context apply wholesale-clears the registry, the
+//!    per-world bundle apply drops the affected world's entries
+//!    ([`PendingConstructions::drop_for_segments`]), and the bundle's
+//!    install loop re-pushes every `Add*` op from
+//!    `pending_segment_mutations` whose origin is this client
+//!    (`apply_world_snapshot_bundle_immediate_inner`), with `handle`
+//!    bound directly from the reshipped entry. The submit → scheduled
+//!    window (~1 RTT) is the one preview class a resync still loses:
+//!    requests the server hasn't scheduled yet are absent from the
+//!    bundle, and the later `SegmentMutationScheduled` broadcast only
+//!    rebinds handles — it does not re-create entries.
 //!
 //! # Detecting removals (edge-triggered notifications)
 //!

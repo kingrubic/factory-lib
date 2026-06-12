@@ -2531,12 +2531,13 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
     );
 }
 
-// Note: the resync path
-// (`handle_world_snapshot_bundle_inner`) does not
-// repopulate the pending-construction registry from bundle pending
-// mutations, so there is no repopulate-from-resync test — in-flight
-// construction previews are absent across a resync. Rehydration (and
-// the accompanying test) is tracked in #163.
+// Note: the resync rehydration half of the lifecycle (the bundle
+// install re-pushing our own pending `Add*` ops, origin-filtered) is
+// covered end-to-end in `factory-server`'s
+// `client_server_integration.rs`
+// (`full_resync_rehydrates_pending_constructions`) — it needs a real
+// server to cut a snapshot whose `pending_segment_mutations` is
+// non-empty.
 
 /// `bundle_replay_dropped_by_tick_cursor` — exercises bundle-level
 /// tick replay rejection.
