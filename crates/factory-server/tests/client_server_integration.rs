@@ -5817,7 +5817,7 @@ mod world_removal_cascade_wire_routing {
         StationSlotId, StorageId, Ticks, TransportMode,
     };
 
-    const ITEM_X: ItemType = 1;
+    pub(super) const ITEM_X: ItemType = 1;
     const CYCLE_TICKS: u16 = 5;
     const ENERGY_PER_TICK: u64 = 100;
     const SUPPLIER_DRONES: u16 = 2;
@@ -5995,13 +5995,19 @@ mod world_removal_cascade_wire_routing {
     /// therefore constructed here (with its fresh `SpatialSim`), the
     /// drone network allocated on it, and the segments + stations
     /// installed through it.
-    fn build_two_world_drone_server() -> (
+    ///
+    /// The trailing `PowerNetworkRef` is the demander world's power
+    /// network — needed by the scheduler-pipeline wire-lockstep test's
+    /// mid-stream station re-add, which must replicate
+    /// [`add_demander_station`]'s spec over the wire.
+    pub(super) fn build_two_world_drone_server() -> (
         DedicatedServer,
         WorldId,
         WorldId,
         SegmentId,
         SegmentId,
         DroneNetworkId,
+        PowerNetworkRef,
     ) {
         let mut universe = Universe::new_sequential();
         let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -6071,6 +6077,7 @@ mod world_removal_cascade_wire_routing {
             supplier_seg_id,
             demander_seg_id,
             drone_network,
+            dem_net,
         )
     }
 
@@ -6113,7 +6120,7 @@ mod world_removal_cascade_wire_routing {
         // installed through its owned `SpatialSim` (the drone scheduler
         // needs the spatial-side `station_index` correctly seeded for
         // the supplier/demander coordinate split).
-        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net) =
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
             build_two_world_drone_server();
 
         let client_a_only = ClientHandle(1);
@@ -6176,6 +6183,399 @@ mod world_removal_cascade_wire_routing {
 
         // Touch a few unused identifiers to keep the lints quiet.
         let _ = (TransportMode::Local, StationId::new(0));
+    }
+}
+
+// =============================================================================
+// GH #156 scheduler pipeline — E2E wire-path lockstep
+// =============================================================================
+//
+// Drives the one-tick-deep drone-scheduler pipeline through the REAL
+// protocol path: server `SpatialSim::take_outputs()` → `SpatialTick` →
+// rkyv encode/decode → client `enqueue_flight_events` / `queue_cancel`
+// ingest → lockstep convergence. The `SpatialSim`-level mirror test
+// (`factory-spatial/tests/drone/pipeline.rs`) hand-feeds the server's
+// outputs to a mirror and is structurally blind to wire-path timing
+// asymmetries (the class GH #122 fixed); this module pins, per tick,
+// that the per-world core hashes converge across a server, a
+// fully-subscribed client, and a supplier-world-only subscriber while
+// flights, a same-tick same-slot station remove+add, a
+// duplicate-delivery replay, and empty bundles all ride the wire.
+//
+// Deliberately NOT covered: a demander-world-only subscriber — that
+// subscription shape diverges today because demand-gen inputs (the
+// cross-world capacity scatter) never ride the wire and owner-absent
+// flight ingest drops held-segment deposits; tracked in GH #164 with
+// the probe evidence.
+
+#[cfg(test)]
+mod scheduler_pipeline_wire_lockstep {
+    use super::world_removal_cascade_wire_routing::{ITEM_X, build_two_world_drone_server};
+    use super::*;
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::world::StationIdRef;
+    use factory_core::world::mutation::StationSpec;
+    use factory_spatial_protocol::SpatialTick;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
+    use factory_types::{StationId, StationSlotId, Ticks};
+
+    /// Wire-delivery counters for the non-vacuity asserts.
+    #[derive(Default)]
+    struct WireStats {
+        flights: usize,
+        cancels: usize,
+        spatial_ticks: usize,
+    }
+
+    /// Deliver server outputs to one client, pushing every
+    /// `SpatialTick` payload through a full rkyv encode/decode round
+    /// trip (the production wire path — pins that the pipeline's
+    /// +1-deep enqueue stamps survive serialization) and asserting the
+    /// `SendSpatialTick`-before-`SendTick` emit order the client
+    /// ingest contract requires. Returns the collected
+    /// `ClientOutput`s for the drift-silence assert.
+    fn deliver(
+        client: &mut NetworkedClient,
+        handle: ClientHandle,
+        outs: &[ServerOutput],
+        stats: &mut WireStats,
+    ) -> Vec<ClientOutput> {
+        let mut collected = Vec::new();
+        let mut saw_spatial_tick = false;
+        for out in outs {
+            match out {
+                ServerOutput::SendWelcome {
+                    client: c,
+                    assigned_worlds,
+                    initial_tick,
+                } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveWelcome {
+                        assigned_worlds: assigned_worlds.clone(),
+                        initial_tick: *initial_tick,
+                    }));
+                }
+                ServerOutput::SendWorldSubscribed { client: c, ack } if *c == handle => {
+                    collected
+                        .extend(client.process(ClientInput::ReceiveWorldSubscribed(ack.clone())));
+                }
+                ServerOutput::SendUniverseContext { client: c, context } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveUniverseContext {
+                        context: context.clone(),
+                    }));
+                }
+                ServerOutput::SendSpatialUniverseContext { client: c, spatial } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveSpatialUniverseContext {
+                        spatial: spatial.clone(),
+                    }));
+                }
+                ServerOutput::SendWorldSnapshot { client: c, bundle } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveWorldSnapshot {
+                        bundle: bundle.clone(),
+                    }));
+                }
+                ServerOutput::SendSpatialWorldSnapshot { client: c, spatial } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveSpatialWorldSnapshot {
+                        spatial: spatial.clone(),
+                    }));
+                }
+                ServerOutput::ResyncComplete {
+                    client: c,
+                    at_tick,
+                    worlds,
+                    assigned_worlds,
+                    kind,
+                } if *c == handle => {
+                    collected.extend(client.process(ClientInput::ReceiveResyncComplete {
+                        at_tick: *at_tick,
+                        worlds: worlds.clone(),
+                        assigned_worlds: assigned_worlds.clone(),
+                        kind: *kind,
+                    }));
+                }
+                ServerOutput::SendSpatialTick { client: c, spatial } if *c == handle => {
+                    saw_spatial_tick = true;
+                    stats.spatial_ticks += 1;
+                    stats.flights += spatial.drone_outputs.flights.len();
+                    stats.cancels += spatial.drone_outputs.demand_expirations.len();
+                    // The rkyv round trip IS the assertion: a stamp or
+                    // ref that doesn't survive archive→deserialize
+                    // diverges the hashes below.
+                    let bytes =
+                        rkyv::to_bytes::<rkyv::rancor::Error>(spatial).expect("encode SpatialTick");
+                    let decoded = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes)
+                        .expect("decode SpatialTick");
+                    collected.extend(
+                        client.process(ClientInput::ReceiveSpatialTick { spatial: decoded }),
+                    );
+                }
+                ServerOutput::SendTick {
+                    client: c,
+                    tick,
+                    segment_mutations_applied,
+                    world_mutations_applied,
+                    world_checksums,
+                } if *c == handle => {
+                    assert!(
+                        saw_spatial_tick,
+                        "SendSpatialTick must precede SendTick for {handle:?} at tick {tick} \
+                         (the client ingests drone outputs before the core tick advances)",
+                    );
+                    collected.extend(client.process(ClientInput::ReceiveTick {
+                        tick: *tick,
+                        segment_mutations_applied: segment_mutations_applied.clone(),
+                        world_mutations_applied: world_mutations_applied.clone(),
+                        world_checksums: world_checksums.clone(),
+                    }));
+                }
+                ServerOutput::BroadcastSegmentMutationScheduled {
+                    recipients,
+                    scheduled,
+                } if recipients.contains(&handle) => {
+                    collected.extend(client.process(ClientInput::ReceiveSegmentMutationScheduled(
+                        scheduled.clone(),
+                    )));
+                }
+                _ => {}
+            }
+        }
+        collected
+    }
+
+    fn assert_no_resync_request(outputs: &[ClientOutput], who: &str, tick: Ticks) {
+        assert!(
+            !outputs
+                .iter()
+                .any(|o| matches!(o, ClientOutput::RequestResync { .. })),
+            "{who} requested a resync at tick {tick} — its local state diverged from a \
+             server-broadcast checksum",
+        );
+    }
+
+    /// The end-to-end pin: ~150 ticks of cross-segment PUSH drone
+    /// traffic through real encode/decode with `drone_apply_delay = 3`
+    /// (a real pipeline window), a same-tick same-slot demander
+    /// remove+add interleaved mid-flight (the GH #122 scenario: the
+    /// in-flight trip cancels over the wire, the reused slot's
+    /// generation gates stale stamped events identically on both
+    /// peers), and a full duplicate redelivery of one (SpatialTick,
+    /// ServerTick) pair (replay rejection via the
+    /// `last_drone_apply_tick` cursor). Per-tick `world_state_hash`
+    /// equality across all three participants is the oracle — a
+    /// flight effect applying at different ticks on any peer, a stamp
+    /// broken by serialization, or a replay double-apply diverges it
+    /// at that tick.
+    #[test]
+    fn pipeline_wire_lockstep_with_mid_stream_station_swap() {
+        let (mut server, world_a, world_b, sup_seg, dem_seg, drone_net, dem_net) =
+            build_two_world_drone_server();
+        // A real pipeline window: decide@N enqueues at N+1, applies at
+        // enqueue+delay. Set BEFORE the clients join so the resync
+        // context ships the same delay to the mirrors.
+        server.spatial_mut().set_drone_apply_delay(3);
+
+        // FULL subscribes to both worlds (full lockstep oracle); SUB
+        // to the supplier world only — its deliveries pin the
+        // per-world bucketing + per-flight broadcast filter, including
+        // the supplier-side copy of the mid-stream cancel.
+        let full_handle = ClientHandle(1);
+        let sub_handle = ClientHandle(2);
+        let mut full = NetworkedClient::new();
+        let mut sub = NetworkedClient::new();
+        full.set_client_id(factory_protocol::ClientId(full_handle.0));
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut full_stats = WireStats::default();
+        let mut sub_stats = WireStats::default();
+
+        for (handle, client, stats, worlds) in [
+            (
+                full_handle,
+                &mut full,
+                &mut full_stats,
+                vec![world_a, world_b],
+            ),
+            (sub_handle, &mut sub, &mut sub_stats, vec![world_a]),
+        ] {
+            let outs = register_client(&mut server, handle, &worlds);
+            deliver(client, handle, &outs, stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(client, handle, &outs, stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: handle,
+                tick: current,
+            });
+        }
+
+        // Joined in lockstep.
+        assert_eq!(
+            full.universe().world_state_hash(world_a),
+            server.universe().world_state_hash(world_a),
+        );
+        assert_eq!(
+            full.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+        assert_eq!(
+            sub.universe().world_state_hash(world_a),
+            server.universe().world_state_hash(world_a),
+        );
+
+        let mut mutation_tick: Option<Ticks> = None;
+        let mut replay_done = false;
+
+        for _ in 0..150 {
+            // Mid-stream station swap, triggered on the first tick
+            // with an airborne flight so stamped events for the old
+            // slot are genuinely in the pipeline. Remove and re-add
+            // ride two REQUESTS applied back-to-back on the same tick
+            // (adds run before removes WITHIN a batch, so a single
+            // batch would not reuse the slot).
+            if mutation_tick.is_none() && server.spatial().active_flights().count() > 0 {
+                let remove = SegmentMutationRequest {
+                    request_id: 100,
+                    segment_id: dem_seg,
+                    operations: vec![SegmentOp::RemoveStation {
+                        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                        cascade: true,
+                    }],
+                };
+                let re_add = SegmentMutationRequest {
+                    request_id: 101,
+                    segment_id: dem_seg,
+                    operations: vec![SegmentOp::AddStation {
+                        // Replicates the fixture's demander spec — the
+                        // reused slot picks up generation 1.
+                        spec: StationSpec {
+                            config: StationConfig::new(
+                                vec![StationSlotConfig::demand(ITEM_X, 100)],
+                                SlotLimitConfigId(0),
+                            )
+                            .with_energy_buffer_capacity(10_000),
+                            coordinates: GlobalPosition::at_origin(80, 0),
+                            network_id: drone_net,
+                            power_network_id: Some(dem_net.local),
+                            local_drones: DroneModeConfig::default(),
+                            global_drones: DroneModeConfig::default(),
+                        },
+                    }],
+                };
+                // Restock the supplier alongside the swap: the
+                // removal converts the in-flight trip (cargo lost by
+                // contract) and the first flight may have committed
+                // the whole pre-staged stock, so without a restock no
+                // post-swap flight could ever dispatch.
+                let restock = SegmentMutationRequest {
+                    request_id: 102,
+                    segment_id: sup_seg,
+                    operations: vec![SegmentOp::StationSlotAddItems {
+                        station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                        slot: StationSlotId(0),
+                        quantity: 100,
+                    }],
+                };
+                for request in [remove, re_add, restock] {
+                    let outs = server.process(ServerInput::ClientMutation {
+                        client: full_handle,
+                        request,
+                    });
+                    deliver(&mut full, full_handle, &outs, &mut full_stats);
+                    deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+                }
+                mutation_tick = Some(server.current_tick());
+            }
+
+            for handle in [full_handle, sub_handle] {
+                let current = server.current_tick();
+                let _ = server.process(ServerInput::ClientTickAck {
+                    client: handle,
+                    tick: current,
+                });
+            }
+            let outs = server.force_tick();
+            let full_outputs = deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let tick = server.current_tick();
+            assert_no_resync_request(&full_outputs, "full client", tick);
+            assert_no_resync_request(&sub_outputs, "sub client", tick);
+
+            // Replay probe (once, shortly after the swap): re-deliver
+            // the SAME tick's SpatialTick. Replay rejection is
+            // bundle-level by contract — the `last_drone_apply_tick`
+            // cursor (which advanced even on empty bundles) drops the
+            // stale bundle; `ReceiveTick` is deliberately not
+            // re-delivered (an ordered transport cannot duplicate it,
+            // and it carries no replay gate). The convergence asserts
+            // below catch any double-apply.
+            if !replay_done && mutation_tick.is_some_and(|t| tick >= t + 10) {
+                let replayed_spatial: Vec<ServerOutput> = outs
+                    .iter()
+                    .filter(|o| matches!(o, ServerOutput::SendSpatialTick { client: c, .. } if *c == full_handle))
+                    .cloned()
+                    .collect();
+                assert_eq!(
+                    replayed_spatial.len(),
+                    1,
+                    "exactly one SpatialTick per tick"
+                );
+                let mut replay_stats = WireStats::default();
+                let replay_outputs =
+                    deliver(&mut full, full_handle, &replayed_spatial, &mut replay_stats);
+                assert_no_resync_request(&replay_outputs, "full client (replay)", tick);
+                replay_done = true;
+            }
+
+            // The per-tick oracle.
+            assert_eq!(
+                full.universe().world_state_hash(world_a),
+                server.universe().world_state_hash(world_a),
+                "full client world-A hash diverged at tick {tick}",
+            );
+            assert_eq!(
+                full.universe().world_state_hash(world_b),
+                server.universe().world_state_hash(world_b),
+                "full client world-B hash diverged at tick {tick}",
+            );
+            assert_eq!(
+                sub.universe().world_state_hash(world_a),
+                server.universe().world_state_hash(world_a),
+                "sub client world-A hash diverged at tick {tick}",
+            );
+        }
+
+        // Non-vacuity: the run must have exercised what it claims to.
+        let mutation_tick =
+            mutation_tick.expect("no flight ever dispatched — the fixture never fed the pipeline");
+        assert!(replay_done, "replay probe never ran (run too short?)");
+        assert!(
+            full_stats.flights >= 2,
+            "expected flight wire traffic both before and after the station swap \
+             (saw {} FlightInfo entries; swap at tick {mutation_tick})",
+            full_stats.flights,
+        );
+        assert!(
+            full_stats.cancels >= 1,
+            "the station swap must cancel the in-flight trip over the wire",
+        );
+        assert!(
+            sub_stats.flights >= 1,
+            "the supplier-only subscriber must receive the cross-segment flight's \
+             FlightInfo via the per-flight broadcast filter",
+        );
+        assert!(
+            sub_stats.cancels >= 1,
+            "the supplier-only subscriber must receive the swap's cancel via the \
+             per-flight broadcast filter (the D6-symmetric routing)",
+        );
+        assert_eq!(
+            full_stats.spatial_ticks, sub_stats.spatial_ticks,
+            "every tick ships a SpatialTick to every client (empty bundles advance \
+             the replay cursor)",
+        );
     }
 }
 

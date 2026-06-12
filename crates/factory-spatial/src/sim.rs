@@ -1177,6 +1177,14 @@ impl SpatialSim {
             // skips absent segments, deliberately leaving the
             // owner-segment-absent case to this branch (see that helper's
             // "Segment absent → not this gate's concern" note).
+            //
+            // Known gap (GH #164): on a partially-subscribed mirror
+            // that holds the NON-owner endpoint (e.g. the demander of
+            // a PUSH flight), this wholesale drop also discards the
+            // held segment's `Deposit`/`DeliveryCleanup` — one of the
+            // two mechanisms that break per-world lockstep for that
+            // subscription shape (the other is the un-shipped
+            // demand-gen capacity inputs).
             return;
         };
 
@@ -1361,17 +1369,21 @@ impl SpatialSim {
         // cleanup carries the demander port (== the `PortDeposit`'s
         // `port` by construction; `compose_delivery_cleanup` uses the
         // same per-direction `(dst, dst_slot)` / `(src, src_slot)`
-        // table as `core_effect_for(Deposit, flight)`). A committed
-        // flight implies a live demander spatial entry (demand-gen
-        // ran on the demander segment, which means it had a spatial
-        // entry then); the `debug_assert!` is the invariant
-        // tripwire.
+        // table as `core_effect_for(Deposit, flight)`). Wherever the
+        // demander's core segment is held, a committed flight implies
+        // a live paired spatial entry (demand-gen ran there); the
+        // `debug_assert!` is that pairing tripwire. A
+        // partially-subscribed mirror that lacks the demander segment
+        // entirely (the per-flight broadcast filter ships flights to
+        // clients covering EITHER endpoint world) skips the cleanup by
+        // design — same fail-soft as the substrate-deposit skip above.
         let (demander_seg, delivery_tick_for_cleanup, cleanup_event) =
             compose_delivery_cleanup(flight);
         debug_assert!(
-            self.segment_spatial.contains_key(&demander_seg),
-            "DeliveryCleanup enqueue: demander_seg {:?} has no spatial entry — \
-             a committed flight implies a live demander spatial entry",
+            self.segment_spatial.contains_key(&demander_seg)
+                || core.segment_arc(demander_seg).is_none(),
+            "DeliveryCleanup enqueue: demander_seg {:?} has a live core segment but no \
+             spatial entry — the core/spatial pairing is broken",
             demander_seg,
         );
         if let Some(spatial_mut) = self.segment_spatial.get(&demander_seg) {

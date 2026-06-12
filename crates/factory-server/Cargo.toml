@@ -36,6 +36,9 @@ tracing = { workspace = true }
 
 [dev-dependencies]
 factory-client = { path = "../factory-client" }
+# The scheduler-pipeline wire-lockstep test round-trips `SpatialTick`
+# through a real rkyv encode/decode (the production wire path).
+rkyv = { workspace = true }
 
 [lints]
 workspace = true
