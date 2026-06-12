@@ -29,6 +29,7 @@
 //!    not repopulate from the bundle's `pending_segment_mutations`, so
 //!    in-flight construction previews are absent across a resync (the
 //!    mutations themselves still apply — only the preview is lost).
+//!    Rehydration is tracked in #163.
 //!
 //! # Detecting removals (edge-triggered notifications)
 //!

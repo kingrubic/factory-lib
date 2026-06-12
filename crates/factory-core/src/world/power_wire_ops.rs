@@ -350,9 +350,10 @@ pub enum WorldMutationErrorKind {
     WorldNotAssigned { world_id: WorldId },
     /// The client is in `AwaitingResync` and the server rejects any
     /// ingress until a `ResyncComplete` resets the sync state. The
-    /// client-side gate blocks well-behaved clients before the wire;
-    /// this variant covers the belt-and-suspenders path for clients
-    /// that bypass the local gate (race, misbehavior, third-party
-    /// tooling).
+    /// client-side gate (`factory-client`'s `world_mutations` submit
+    /// paths, which return `WorldMutationError::AwaitingResync`) blocks
+    /// well-behaved clients before the wire; this variant covers the
+    /// belt-and-suspenders path for clients that bypass the local gate
+    /// (race, misbehavior, third-party tooling).
     AwaitingResync,
 }

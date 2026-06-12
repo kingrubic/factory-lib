@@ -2535,7 +2535,8 @@ fn pending_constructions_dropped_on_mutation_cancelled() {
 // (`handle_world_snapshot_bundle_inner`) does not
 // repopulate the pending-construction registry from bundle pending
 // mutations, so there is no repopulate-from-resync test — in-flight
-// construction previews are absent across a resync.
+// construction previews are absent across a resync. Rehydration (and
+// the accompanying test) is tracked in #163.
 
 /// `bundle_replay_dropped_by_tick_cursor` — exercises bundle-level
 /// tick replay rejection.

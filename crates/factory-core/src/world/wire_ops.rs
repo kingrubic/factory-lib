@@ -2361,7 +2361,7 @@ mod cascade_remap_tests {
     /// Validates the executor + apply pipeline for SetSlot, TakeSlot,
     /// MoveStack, SplitStack, PushStacks in one go (per-op surface
     /// is otherwise covered by integration tests in
-    /// `client_server_integration.rs::overlay_pr4`).
+    /// `client_server_integration.rs::overlay_storage_ops`).
     #[test]
     fn wire_storage_write_ops_round_trip_emit_op_results() {
         use crate::logistics::{SlotLimitConfig, Stack};

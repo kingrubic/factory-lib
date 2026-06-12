@@ -2741,7 +2741,7 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
 }
 
 // =============================================================================
-// PR3: render-overlay prediction integration tests
+// Render-overlay prediction integration tests
 //
 // These exercise the end-to-end overlay flow:
 //   1. Caller submits via `request_segment` — the overlay pre-computes
@@ -2757,7 +2757,7 @@ fn late_join_receives_handle_mappings_for_pending_cross_batch_refs() {
 // determinism (overlay must not perturb `state_hash`).
 // =============================================================================
 
-mod overlay_pr3 {
+mod overlay_prediction {
     use super::*;
     use factory_client::WorldMutationError;
     use factory_client::overlay::OpPrediction;
@@ -3293,16 +3293,16 @@ mod overlay_pr3 {
 }
 
 // =============================================================================
-// PR4: storage write ops overlay (set / take / move / split / push)
+// Storage write ops overlay (set / take / move / split / push)
 //
-// Reuses PR3's harness via `super::overlay_pr3::*` (build_seeded_harness,
+// Reuses the prediction harness via `super::overlay_prediction::*` (build_seeded_harness,
 // observe_chest, tick_and_collect_all, outputs_for). Each test exercises
 // one or more `SegmentOp::Storage*` variants through the full overlay
 // pipeline and asserts predicted == authoritative + overlay drops.
 // =============================================================================
 
-mod overlay_pr4 {
-    use super::overlay_pr3::{
+mod overlay_storage_ops {
+    use super::overlay_prediction::{
         build_seeded_harness, observe_chest, outputs_for, tick_and_collect_all,
     };
     use super::*;
@@ -3604,7 +3604,7 @@ mod overlay_pr4 {
     }
 
     /// Mixed-kind in-batch ops apply in **wire order** within the
-    /// consolidated `storage_item_ops` bin (PR4 design). Submit
+    /// consolidated `storage_item_ops` bin. Submit
     /// `[push, set_slot]` — server applies push first, then
     /// set_slot. predictions[0] = empty leftover; predictions[1] =
     /// the displaced ITEM_X(30) (different-type swap).
@@ -3733,8 +3733,8 @@ mod overlay_pr4 {
 
     /// Determinism: a mixed workload of write ops + pulls across 2
     /// clients leaves server + both clients with byte-identical
-    /// `state_hash`. PR3's overlay-active determinism test extended
-    /// to PR4's new ops.
+    /// `state_hash`. `overlay_prediction`'s overlay-active determinism
+    /// test extended to the storage write ops.
     #[test]
     fn mixed_write_workload_state_hash_matches_across_participants() {
         let mut h = build_seeded_harness(2, 60);
@@ -3805,15 +3805,15 @@ mod overlay_pr4 {
 }
 
 // =============================================================================
-// PR5 — overlay coverage for the 2 factory connection-buffer item ops
-// (`factory_buffer_push`, `factory_buffer_pull`). Mirrors overlay_pr4's
+// Overlay coverage for the 2 factory connection-buffer item ops
+// (`factory_buffer_push`, `factory_buffer_pull`). Mirrors overlay_storage_ops's
 // shape: round-trip per op, in-batch composition, in-batch mixed-kind
 // across bins (storage_item_ops vs factory_buffer_item_ops), unobserved
 // factory, 2-client mismatch on a near-full output buffer, determinism
 // with a mixed factory-buffer + storage workload.
 // =============================================================================
 
-mod overlay_pr5 {
+mod overlay_connection_buffer_ops {
     use super::*;
     use factory_client::FactoryBufferPort;
     use factory_client::overlay::OpPrediction;
@@ -3900,8 +3900,8 @@ mod overlay_pr5 {
             .observe_factory(segment, FactoryId::new(0));
     }
 
-    /// Mark the harness's chest as observed (mirrors overlay_pr3's
-    /// helper but local to PR5's harness).
+    /// Mark the harness's chest as observed (mirrors overlay_prediction's
+    /// helper but local to this module's harness).
     fn observe_chest(h: &mut TestHarness, client_index: usize) {
         let segment = h.segment_id;
         let (_, client) = &mut h.clients[client_index];
@@ -3943,7 +3943,7 @@ mod overlay_pr5 {
     }
 
     /// Run one tick across the harness and collect every client's
-    /// outputs in a single pass. Mirror of overlay_pr3's
+    /// outputs in a single pass. Mirror of overlay_prediction's
     /// `tick_and_collect_all`.
     fn tick_and_collect_all(h: &mut TestHarness) -> Vec<(ClientHandle, Vec<ClientOutput>)> {
         let server_outputs = h.server.force_tick();
@@ -4365,8 +4365,8 @@ mod overlay_pr5 {
 
     /// Determinism: a mixed workload of factory-buffer + storage ops
     /// across 2 clients leaves server + both clients with byte-
-    /// identical `state_hash`. PR4's mixed-write test extended to
-    /// PR5's ops. Specifically guards against the wake state from a
+    /// identical `state_hash`. `overlay_storage_ops`' mixed-write test
+    /// extended to the factory-buffer ops. Specifically guards against the wake state from a
     /// successful push leaking into overlay state and desyncing
     /// participants.
     #[test]
@@ -4441,7 +4441,7 @@ mod overlay_pr5 {
     }
 }
 
-mod overlay_pr6 {
+mod overlay_abort {
     use super::*;
     use factory_client::FactoryBufferPort;
     use factory_client::overlay::OpPrediction;
@@ -4981,7 +4981,7 @@ mod overlay_pr6 {
     }
 
     /// Cancel-by-`request_id` on a batch that's overlay-tracked op kinds
-    /// only but targets an unobserved entity: with PR6's full-abort,
+    /// only but targets an unobserved entity: with the overlay's full-abort,
     /// the batch produces zero overlay entries (`predictions[0]` is
     /// `None`), so `OverlayService::rebind_to_handle` no-ops on the
     /// `SegmentMutationAccepted` broadcast. Cancel still works because
@@ -5189,7 +5189,7 @@ mod overlay_pr6 {
             .state_hash(h.clients[1].1.universe());
         assert_eq!(
             a_hash, server_hash,
-            "client A must hash identically to server (PR6 overlay must be sim-invisible)"
+            "client A must hash identically to server (overlay must be sim-invisible)"
         );
         assert_eq!(
             b_hash, server_hash,
