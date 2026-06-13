@@ -322,11 +322,13 @@ impl<'a> ClientWorldMut<'a> {
         // Clean the paired drone network for this segment's stations
         // BEFORE the core remove (the cleanup reads core station arrays + the
         // spatial `station_index`), matching the per-station removal seam. The
-        // helper self-gates on server-authoritative sims, so this is a no-op on
-        // a client mirror but closes the wholesale-removal
-        // leak on an authoritative sim — the listen-host (which funnels through
-        // here) and a standalone authoritative client. `core` and `spatial` are
-        // disjoint fields, so the borrows do not conflict.
+        // helper branches by sim mode: on a client mirror it runs the
+        // bookkeeping-only scrub (drone-network maps + the replicated
+        // per-segment caches — #162/#158), and on an authoritative sim (the
+        // listen-host, which funnels through here, and a standalone
+        // authoritative client) it additionally runs the station cascade
+        // (flight cleanup), closing the wholesale-removal leak. `core` and
+        // `spatial` are disjoint fields, so the borrows do not conflict.
         self.spatial
             .cleanup_drone_state_for_removed_segment(self.core.universe(), segment);
         let removed = self.core.remove_segment(segment);

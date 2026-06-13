@@ -1615,6 +1615,26 @@ pub struct CommitResult {
     /// so the spatial-side lookup happens before any subsequent commit
     /// can reuse the slot.
     pub structural_removals: Vec<StructuralEvent>,
+    /// Station slots whose supply-relevant config changed in this batch
+    /// — one `(station, slot)` per `SetItemType` that actually changed
+    /// the item type and per `SetMode` that actually changed the mode.
+    ///
+    /// **Drain**: `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// reads this (from the normalized `Ok` / `Err.partial_result`) and
+    /// scrubs the slot's now-stale supplier advertisement from every
+    /// drone-network cache, every per-segment demand-gen cache, and the
+    /// committed segment's capacity carriers (the §2g config-change
+    /// invalidation rule). Carries no item type: the old item key is
+    /// gone post-rewrite, and a `(station, slot)` retain drops the stale
+    /// row whatever its old item was.
+    ///
+    /// **Channel choice**: rides `CommitResult` rather than the
+    /// structural log because the structural log's "bare commits never
+    /// push" hygiene is a release-mode invariant while bare slot-config
+    /// commits are legal — a bare caller receives this field, has no
+    /// spatial state, and ignores it harmlessly.
+    /// See `StructuralEvent::PortConfigChanged` (reserved, no producer).
+    pub slot_config_changes: Vec<(StationId, StationSlotId)>,
     /// Fluid nodes removed during this mutation. Each entry pairs the removed
     /// node id with the full `FluidNodeRemovalResult` describing network
     /// splits, resulting-network ids, and affected factories.
@@ -6008,6 +6028,11 @@ fn apply_station_slot_op(
             if prev != new_item_type {
                 let new_filter = new_item_type.map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 rebuild_station_slot_filters(segment, sid, slot_id, new_filter, result);
+                // §2g: the old item-keyed supplier advertisement for
+                // this slot is now stale (the periodic rebroadcast keys
+                // by the new item). Record the slot so the spatial-side
+                // commit scrub drops the old key.
+                result.slot_config_changes.push((sid, slot_id));
             }
             // global_id is needed for downstream wake/cache; mark dirty after.
             segment.mark_station_dirty(sid);
@@ -6051,6 +6076,15 @@ fn apply_station_slot_op(
                     item_type.map_or(BufferFilter::RejectAll, BufferFilter::Typed)
                 };
                 rebuild_station_slot_filters(segment, sid, slot_id, new_filter, result);
+            }
+            if prev_mode != new_mode {
+                // §2g: a mode change can flip the slot's supply
+                // eligibility — Supply→Demand/Disabled strands the old
+                // advertisement; the reverse direction makes the scrub a
+                // harmless no-op. Record the slot unconditionally on any
+                // real mode change; the spatial-side scrub is an
+                // idempotent `(station, slot)` retain.
+                result.slot_config_changes.push((sid, slot_id));
             }
             segment.mark_station_dirty(sid);
         }

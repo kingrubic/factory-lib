@@ -586,17 +586,21 @@ fn items_never_exceed_capacity_stress() {
 
 /// Demand generates a request, then the supplier's whole segment is removed.
 /// Run past `DEMAND_REQUEST_TIMEOUT` and verify the stale reservation is
-/// cleared (the network demand-expiry path releases it) while the demander
-/// keeps generating fresh requests — without leaking or tripping the 200-tick
-/// safety-net `debug_assert`.
+/// cleared (the network demand-expiry path releases it) and — post-#158 —
+/// NOT replaced: with the ghost supplier scrubbed from the demander's
+/// per-segment cache, `has_potential_supplier` returns false, so the
+/// demander stops re-demanding into the void (timed wakes still fire; no
+/// request is generated without a cached supplier). No leak, no 200-tick
+/// safety-net `debug_assert` trip.
 ///
 /// Removing the supplier's segment cleans the drone network for
-/// that segment's stations, so the scheduler can no longer match the absent
-/// supplier. The demander therefore receives NOTHING. (A stale
-/// `supplier_cache` would let the scheduler keep dispatching doomed
-/// deliveries that
-/// "satisfied" the demand — a `Deposit` with no matching `Withdraw`, i.e. item
-/// creation; that would mask the leak this test guards against.)
+/// that segment's stations AND scrubs the surviving segments' replicated
+/// caches (§2a), so the scheduler can no longer match the absent supplier
+/// and the demander no longer generates doomed demand. It therefore
+/// receives NOTHING. (A stale `supplier_cache` would let the scheduler keep
+/// dispatching doomed deliveries that "satisfied" the demand — a `Deposit`
+/// with no matching `Withdraw`, i.e. item creation; that would mask the leak
+/// this test guards against.)
 #[test]
 fn stale_reservation_timeout_cleanup() {
     let (mut universe, mut spatial, world, _power_node_a, power_net_a, cfg) = setup_world();
@@ -662,8 +666,10 @@ fn stale_reservation_timeout_cleanup() {
     );
 
     // Capture the `submitted_at` of the request outstanding when the supplier
-    // is removed, so we can prove that stale request gets expired and replaced
-    // (rather than leaking forever / tripping the 200-tick safety net).
+    // is removed, so we can prove that stale request gets expired and NOT
+    // replaced — post-#158 the ghost-supplier scrub stops the demander
+    // re-demanding into the void (rather than leaking forever / tripping the
+    // 200-tick safety net).
     let submitted_at_removal = spatial
         .segment_spatial(seg_b_id)
         .unwrap()
@@ -703,12 +709,14 @@ fn stale_reservation_timeout_cleanup() {
          (a non-zero count is a `Deposit` with no matching `Withdraw` — item creation)"
     );
 
-    // The stale reservation outstanding at removal was cleared (the network
-    // demand-expiry path released it) and the demander kept generating fresh
-    // requests — the outstanding request's `submitted_at` advanced rather than
-    // the original leaking forever. The reservation cycles in place (released
-    // then re-made each expiry window), so it never accumulates beyond a single
-    // demand's worth.
+    // Post-#158 (§2a invalidation rule): removing the supplier's segment
+    // scrubs the ghost from the demander's replicated per-segment cache, so
+    // `has_potential_supplier` correctly returns false and the demander STOPS
+    // generating doomed requests. The stale reservation outstanding at removal
+    // is released by the demand-expiry path and NOT replaced — the
+    // ghost-driven AgedOut churn this test used to observe (the demander
+    // re-demanding into the void forever) is exactly the bug the invalidation
+    // rule closes.
     let submitted_at_now = spatial
         .segment_spatial(seg_b_id)
         .unwrap()
@@ -719,13 +727,16 @@ fn stale_reservation_timeout_cleanup() {
         .next()
         .map(|pr| pr.submitted_at);
     assert!(
-        submitted_at_now > submitted_at_removal,
-        "the stale request should have been expired and replaced by newer ones \
-         (submitted_at advanced from {submitted_at_removal:?} to {submitted_at_now:?})"
+        submitted_at_now.is_none(),
+        "after its only supplier's segment is removed, the demander must stop \
+         re-demanding (the ghost-supplier scrub ends the churn); the original \
+         request at {submitted_at_removal:?} expired and was not replaced, \
+         found {submitted_at_now:?}"
     );
-    assert!(
-        station_slot_reserved_incoming(&universe, seg_b_id, 0, 0) <= 50,
-        "reservation must not accumulate; it cycles via expiry + re-demand"
+    assert_eq!(
+        station_slot_reserved_incoming(&universe, seg_b_id, 0, 0),
+        0,
+        "the stale reservation must be released and not re-made (no supplier to match)"
     );
 }
 

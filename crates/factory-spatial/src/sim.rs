@@ -32,6 +32,7 @@ use factory_types::{
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
 
+use crate::cache::SupplierCache;
 use crate::drone_coord::{CollectedPending, NetworkOutputs};
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::{
@@ -2091,6 +2092,13 @@ impl SpatialSim {
         // spatial guard. Segment-then-spatial lock order preserved
         // (no segment lock involved; spatial guard already dropped).
         self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
+        // §2a station-removal scrub of the two surfaces
+        // `cleanup_for_removed_station` leaves stale — the universe-wide
+        // replicated demand-gen caches and the surviving supplier
+        // segment's parked carriers (both pre-existing gaps). Per
+        // `PortRemoved`; removals are rare user ops so the per-station
+        // walk is fine.
+        self.scrub_supplier_station_advertisements(station_ref);
     }
 
     /// Snapshots `(StationRef, DroneNetworkId)` for every live station on
@@ -2174,15 +2182,27 @@ impl SpatialSim {
     /// embedder-owner path through `factory_client`'s
     /// `ClientWorldMut::remove_segment`) funnel here.
     pub fn cleanup_drone_state_for_removed_segment(&mut self, core: &Universe, segment: SegmentId) {
+        let removed: BTreeSet<SegmentId> = std::iter::once(segment).collect();
         if self.is_client_mirror() {
-            let removed: BTreeSet<SegmentId> = std::iter::once(segment).collect();
             self.scrub_drone_networks_for_removed_segments(&removed);
-            return;
+        } else {
+            let to_clean = self.collect_segment_stations_to_clean(core, segment);
+            for (station_ref, network_id) in to_clean {
+                self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
+            }
         }
-        let to_clean = self.collect_segment_stations_to_clean(core, segment);
-        for (station_ref, network_id) in to_clean {
-            self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
-        }
+        // §2a: the network-cache cleanup above (per-station cascade on
+        // the server, wholesale scrub on the mirror) leaves the
+        // surviving segments' replicated demand-gen caches stale — scrub
+        // the removed segment's suppliers from them. The removed
+        // segment's own cache + carriers are excluded from the walk
+        // (`scrub_segment_caches_for_removed_segments` skips `removed`):
+        // they die with its `segment_spatial` entry, dropped either by
+        // the caller (`Self::remove_segment`) or by the next tick-start
+        // `reconcile_segment_spatial` (the `ClientWorldMut::remove_segment`
+        // path leaves the core segment removed but the spatial entry to
+        // the reconcile).
+        self.scrub_segment_caches_for_removed_segments(&removed);
     }
 
     /// Locks every drone network in slot order and drops the
@@ -2201,6 +2221,93 @@ impl SpatialSim {
             dropped += network.scrub_for_removed_segments(removed);
         }
         dropped
+    }
+
+    /// Walks every per-segment demand-gen supplier cache and applies
+    /// `f`, locking each spatial sibling in `BTreeMap` slot order and
+    /// skipping the `excluded` segments (whose caches are about to be
+    /// dropped). The per-segment caches are the universe-wide replicated
+    /// demand-gen view (`has_potential_supplier`), so a removed or
+    /// re-keyed supplier must be scrubbed from all of them, not just the
+    /// network caches. Mutates only through the spatial `Mutex`es —
+    /// callers must hold no `segment_spatial` guard.
+    fn for_each_segment_supplier_cache(
+        &self,
+        excluded: &BTreeSet<SegmentId>,
+        mut f: impl FnMut(&mut SupplierCache),
+    ) {
+        for (seg_id, m) in self.segment_spatial.iter() {
+            if excluded.contains(seg_id) {
+                continue;
+            }
+            let mut spatial = m.lock().expect("spatial lock poisoned");
+            f(spatial.drone_queues_mut().supplier_cache_mut());
+        }
+    }
+
+    /// §2g config-change scrub for one reconfigured supply slot: drops
+    /// the slot's now-stale advertisement from all three invalidation
+    /// surfaces — every drone-network scheduler cache, every per-segment
+    /// demand-gen cache, and the committed segment's capacity carriers.
+    /// The slot re-advertises under its new config at the next periodic
+    /// broadcast (≤ `CAPACITY_BROADCAST_INTERVAL` ticks). `station.segment`
+    /// IS the committed segment (the reconfigured station lives there),
+    /// so its carriers are the only ones that can hold a parked update
+    /// for this supplier (all three producers push to the supplier's own
+    /// segment queues).
+    fn scrub_supplier_slot_advertisements(&mut self, station: StationRef, slot: StationSlotId) {
+        for (_, arc) in self.drone_networks.iter() {
+            let mut network = arc.lock().expect("drone network lock poisoned");
+            network.drop_supplier_slot(station, slot);
+        }
+        self.for_each_segment_supplier_cache(&BTreeSet::new(), |cache| {
+            cache.drop_supplier_slot_entries(station, slot);
+        });
+        if let Some(m) = self.segment_spatial.get(&station.segment) {
+            let mut spatial = m.lock().expect("spatial lock poisoned");
+            spatial
+                .drone_queues_mut()
+                .scrub_capacity_carriers_for_slot(station, slot);
+        }
+    }
+
+    /// Station-removal scrub for a removed supplier whose segment
+    /// survives (the per-`PortRemoved` funnel [`Self::consume_structural`]).
+    /// The network-cache half is already done by
+    /// [`crate::network::DroneNetwork::cleanup_for_removed_station`]; this
+    /// closes the two pre-existing gaps it leaves — the universe-wide
+    /// per-segment demand-gen caches (which would otherwise match the
+    /// ghost supplier forever via `has_potential_supplier`) and the
+    /// removed station's surviving-segment carriers (a parked update
+    /// would otherwise re-insert the ghost into the network cache one
+    /// tick after the network scrub).
+    fn scrub_supplier_station_advertisements(&mut self, station: StationRef) {
+        self.for_each_segment_supplier_cache(&BTreeSet::new(), |cache| {
+            cache.drop_supplier_entries(station);
+        });
+        if let Some(m) = self.segment_spatial.get(&station.segment) {
+            let mut spatial = m.lock().expect("spatial lock poisoned");
+            spatial
+                .drone_queues_mut()
+                .scrub_capacity_carriers_for_station(station);
+        }
+    }
+
+    /// Wholesale-removal scrub: drops every supplier living on a
+    /// `removed` segment from the **surviving** segments' per-segment
+    /// demand-gen caches. The removed segments' own caches and carriers
+    /// die with them (`segment_spatial.remove`), and a surviving
+    /// segment's carriers only ever hold its own suppliers, so only the
+    /// replicated demand-gen caches need this scrub. The network-cache
+    /// half is the per-station cascade (server) /
+    /// [`Self::scrub_drone_networks_for_removed_segments`] (mirror); this
+    /// is the per-segment-cache half both leave open. Called from both
+    /// branches of [`Self::cleanup_drone_state_for_removed_segment`] and
+    /// from [`Self::remove_world_cache`].
+    fn scrub_segment_caches_for_removed_segments(&mut self, removed: &BTreeSet<SegmentId>) {
+        self.for_each_segment_supplier_cache(removed, |cache| {
+            cache.scrub_for_removed_segments(removed);
+        });
     }
 
     /// Drives the station-removal cascade for every station
@@ -4110,6 +4217,32 @@ impl SpatialSim {
         for event in core.drain_structural_log_per_commit() {
             self.consume_structural(core, event);
         }
+        // 5. §2g config-change invalidation: scrub stale supplier
+        //    advertisements for slots whose item type / mode changed in
+        //    this commit. Read the NORMALIZED result so a failed batch's
+        //    already-committed slot ops (`partial_result`) are not
+        //    skipped (a failed batch can still have committed earlier
+        //    slot ops). Each `(station, slot)` is dropped from every
+        //    network cache, every per-segment demand-gen cache, and this
+        //    committed segment's carriers; the slot re-advertises under
+        //    its new config at the next periodic. Bare callers (no
+        //    spatial state) never reach here.
+        let slot_config_changes: Vec<(StationId, StationSlotId)> = result
+            .as_ref()
+            .map(|r| match r {
+                Ok(cr) => cr.slot_config_changes.clone(),
+                Err(cf) => cf.partial_result.slot_config_changes.clone(),
+            })
+            .unwrap_or_default();
+        for (station_id, slot_id) in slot_config_changes {
+            self.scrub_supplier_slot_advertisements(
+                StationRef {
+                    segment,
+                    local: station_id,
+                },
+                slot_id,
+            );
+        }
         result
     }
 
@@ -4610,6 +4743,12 @@ impl SpatialSim {
              — the station cascade (cascade_drone_state_for_removed_world) must run before \
              the world cache drops"
         );
+        // §2a: scrub the removed world's suppliers from the SURVIVING
+        // segments' replicated demand-gen caches (the removed segments'
+        // own caches were just dropped above). Server and mirror both
+        // need this — the cascade / network scrub above only touch the
+        // network caches.
+        self.scrub_segment_caches_for_removed_segments(&removed_set);
         Some(removed)
     }
 }

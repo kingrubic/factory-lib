@@ -355,6 +355,18 @@ impl DroneNetwork {
         demand_expirations
     }
 
+    /// Drops the `(station, slot)` supplier-cache row (all item types)
+    /// from this network's scheduler cache, returning the dropped
+    /// count. The slot-keyed sibling of the per-station drop inside
+    /// [`Self::cleanup_for_removed_station`] (step 4); driver-invoked
+    /// from the §2g config-change scrub at commit time, when a supply
+    /// slot's item type or mode changes and its old item-keyed row would
+    /// otherwise strand.
+    pub fn drop_supplier_slot(&mut self, station: StationRef, slot: StationSlotId) -> usize {
+        self.supplier_cache
+            .drop_supplier_slot_entries(station, slot)
+    }
+
     /// Drops the scheduler-facing bookkeeping referencing any segment
     /// in `removed` — `pending_demands` / `pending_dispatches` entries
     /// whose demander lives there, and `supplier_cache` entries whose

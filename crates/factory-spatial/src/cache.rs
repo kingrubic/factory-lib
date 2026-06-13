@@ -397,6 +397,28 @@ impl SupplierCache {
             .retain(|(_, station, _), _| *station != removed);
     }
 
+    /// Drops every entry for the `(station, slot)` pair regardless of
+    /// item type, returning the dropped-entry count.
+    ///
+    /// The slot-keyed sibling of [`Self::drop_supplier_entries`], used
+    /// by the config-change invalidation scrub (§2g): when a supply
+    /// slot is re-typed (`SetItemType`) or its mode leaves Supply
+    /// (`SetMode`), the old item-keyed row would otherwise strand
+    /// forever — the periodic rebroadcast keys updates by the slot's
+    /// *current* item type and never revisits the old key. Retaining on
+    /// the `(station, slot)` key components drops the stale row whatever
+    /// its (now-unknown) old item type was.
+    pub fn drop_supplier_slot_entries(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+    ) -> usize {
+        let before = self.entries.len();
+        self.entries
+            .retain(|(_, s, sl), _| !(*s == station && *sl == slot));
+        before - self.entries.len()
+    }
+
     /// Drops every entry whose supplier station lives on one of the
     /// `removed` segments, returning the dropped-entry count.
     ///
@@ -1172,6 +1194,75 @@ mod tests {
                 .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
                 .is_some_and(|(station, _, _)| station == surviving_supplier),
             "the surviving segment's supplier remains findable"
+        );
+    }
+
+    /// `drop_supplier_slot_entries` (§2g config-change scrub) drops
+    /// exactly the named `(station, slot)` row regardless of item type,
+    /// leaving sibling slots on the same station and the same slot id on
+    /// other stations untouched; a re-drop reports zero (idempotent).
+    #[test]
+    fn drop_supplier_slot_entries_drops_only_the_named_slot() {
+        let mut cache = SupplierCache::new();
+        let station = make_station(0, 0);
+        let other_station = make_station(1, 0);
+        let updates = vec![
+            make_capacity_update(
+                station,
+                StationSlotId(0),
+                42,
+                100,
+                GlobalPosition::at_origin(0, 0),
+                0,
+            ),
+            make_capacity_update(
+                station,
+                StationSlotId(1),
+                7,
+                50,
+                GlobalPosition::at_origin(0, 0),
+                0,
+            ),
+            make_capacity_update(
+                other_station,
+                StationSlotId(0),
+                42,
+                100,
+                GlobalPosition::at_origin(10, 0),
+                0,
+            ),
+        ];
+        cache.apply_updates(&updates, 0);
+        assert_eq!(cache.len(), 3);
+
+        let dropped = cache.drop_supplier_slot_entries(station, StationSlotId(0));
+        assert_eq!(dropped, 1, "exactly the (station, slot 0) row drops");
+        assert_eq!(cache.len(), 2);
+
+        assert!(
+            cache
+                .find_supplier(7, 1, GlobalPosition::at_origin(0, 0))
+                .is_some_and(|(s, slot, _)| s == station && slot == StationSlotId(1)),
+            "the station's sibling slot is untouched"
+        );
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
+                .is_some_and(|(s, _, _)| s == other_station),
+            "the same slot id on a different station is untouched"
+        );
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .is_some_and(|(s, _, _)| s == other_station),
+            "with the closer item-42 slot dropped, the match falls through \
+             to the farther station — proving the dropped row is gone"
+        );
+
+        assert_eq!(
+            cache.drop_supplier_slot_entries(station, StationSlotId(0)),
+            0,
+            "re-dropping an already-scrubbed slot reports zero"
         );
     }
 }

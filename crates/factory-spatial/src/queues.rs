@@ -15,7 +15,9 @@
 
 use crate::cache::SupplierCache;
 use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure};
-use factory_types::{PowerConsumerId, RequestId, SegmentId, StationId, StationSlotId, Ticks};
+use factory_types::{
+    PowerConsumerId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Interval between capacity broadcasts (in ticks).
@@ -215,6 +217,44 @@ impl DroneQueues {
         &mut self.supplier_cache
     }
 
+    // === Capacity carrier scrubs (invalidation rule §2g / §2a) ===
+
+    /// Drops every parked capacity update for the `(supplier, slot)`
+    /// pair from both carrier buffers, returning the dropped count.
+    ///
+    /// Used by the config-change scrub (§2g): a between-tick slot-config
+    /// commit lands after `post_core`'s `swap_buffers`, so the previous
+    /// tick's old-config update is sitting in `pending_capacity` and
+    /// would be collected and re-ingested next `pre_core`, re-inserting
+    /// the stale key permanently. `outgoing_capacity` is empty between
+    /// ticks but the retain is uniform and free.
+    pub fn scrub_capacity_carriers_for_slot(
+        &mut self,
+        supplier: StationRef,
+        slot: StationSlotId,
+    ) -> usize {
+        let before = self.pending_capacity.len() + self.outgoing_capacity.len();
+        self.pending_capacity
+            .retain(|u| !(u.supplier == supplier && u.slot_id == slot));
+        self.outgoing_capacity
+            .retain(|u| !(u.supplier == supplier && u.slot_id == slot));
+        before - (self.pending_capacity.len() + self.outgoing_capacity.len())
+    }
+
+    /// Drops every parked capacity update naming `supplier` (all slots)
+    /// from both carrier buffers, returning the dropped count.
+    ///
+    /// Used by the station-removal scrub (§2a): the supplier's segment
+    /// survives the station removal, so a parked update would otherwise
+    /// re-insert the removed station into the network cache one tick
+    /// after the network-cache scrub.
+    pub fn scrub_capacity_carriers_for_station(&mut self, supplier: StationRef) -> usize {
+        let before = self.pending_capacity.len() + self.outgoing_capacity.len();
+        self.pending_capacity.retain(|u| u.supplier != supplier);
+        self.outgoing_capacity.retain(|u| u.supplier != supplier);
+        before - (self.pending_capacity.len() + self.outgoing_capacity.len())
+    }
+
     // === Request ID generation ===
 
     /// Generates the next request ID.
@@ -403,5 +443,78 @@ mod tests {
         assert!(q.should_broadcast_capacity());
         q.reset_broadcast_countdown();
         assert!(!q.should_broadcast_capacity());
+    }
+
+    fn cap_for(supplier: StationRef, slot: StationSlotId) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier,
+            slot_id: slot,
+            item_type: 1,
+            available: 10,
+            coordinates: GlobalPosition::at_origin(0, 0),
+            network_id: DroneNetworkId(0),
+            tick: 0,
+            push_enabled: false,
+            available_local_drones: 0,
+            available_global_drones: 0,
+            available_energy: 0,
+        }
+    }
+
+    /// The §2g/§2a carrier scrubs drop matching parked updates from
+    /// **both** the `pending` and `outgoing` buffers (the between-tick
+    /// re-insertion vector), keying by `(supplier, slot)` or by supplier
+    /// alone, and leave every other update intact.
+    #[test]
+    fn scrub_capacity_carriers_drops_from_both_buffers() {
+        let mut q = DroneQueues::new();
+        let a = station(0);
+        let b = station(1);
+        let batch = [
+            cap_for(a, StationSlotId(0)),
+            cap_for(a, StationSlotId(1)),
+            cap_for(b, StationSlotId(0)),
+        ];
+        // Stage an identical batch into `pending` (push + swap) and
+        // `outgoing` (push) so both buffers hold all three updates.
+        for u in batch {
+            q.push_capacity_update(u);
+        }
+        q.swap_buffers();
+        for u in batch {
+            q.push_capacity_update(u);
+        }
+
+        // By-slot: drops (a, slot 0) from pending AND outgoing.
+        assert_eq!(
+            q.scrub_capacity_carriers_for_slot(a, StationSlotId(0)),
+            2,
+            "(a, slot 0) dropped from both buffers"
+        );
+        let outgoing = q.get_outgoing_capacity();
+        assert_eq!(outgoing.len(), 2);
+        assert!(
+            outgoing
+                .iter()
+                .all(|u| !(u.supplier == a && u.slot_id == StationSlotId(0))),
+            "the scrubbed slot is gone from outgoing"
+        );
+
+        // By-station: drops the remaining (a, slot 1) from both buffers.
+        assert_eq!(
+            q.scrub_capacity_carriers_for_station(a),
+            2,
+            "(a, *) dropped from both buffers"
+        );
+        assert!(
+            q.get_outgoing_capacity().iter().all(|u| u.supplier == b),
+            "only b's updates remain in outgoing"
+        );
+        let pending: Vec<_> = q.drain_pending_capacity().collect();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending.iter().all(|u| u.supplier == b),
+            "only b's update remains in pending"
+        );
     }
 }
