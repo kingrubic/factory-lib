@@ -11,6 +11,7 @@ mod drone {
     mod inter_segment;
     mod outgoing_reservation;
     mod pipeline;
+    mod routing_stranding;
     mod seed_uniqueness;
     mod sleep_scheduling;
     mod snapshot;

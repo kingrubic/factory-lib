@@ -7,7 +7,7 @@
 //! helpers in `factory-core/tests/common/mod.rs`. Sibling copies are
 //! by design — Rust does not let one test crate import another test
 //! crate's `tests/common/`, so the cross-crate split forces two
-//! sources. The drone-specific builders (`DRONE_HELPER_*`, the four
+//! sources. The drone-specific builders (`DRONE_HELPER_*`, the
 //! `build_drone_*` segment builders) live here only, since they take
 //! `&mut SpatialSim` to drive the paired
 //! `commit_segment_batch_paired`.
@@ -208,6 +208,39 @@ pub fn build_drone_demander_segment(
     coords: GlobalPosition,
     cfg: SlotLimitConfigId,
 ) -> SegmentId {
+    build_drone_demander_segment_with_drones(
+        spatial,
+        core,
+        world,
+        segment_id,
+        power_net,
+        drone_network,
+        item_type,
+        coords,
+        2,
+        cfg,
+    )
+}
+
+/// Like [`build_drone_demander_segment`] but with a configurable local
+/// drone count (the base helper hardcodes 2). A single-drone demander
+/// reaches 0 free drones the moment its one drone dispatches — the
+/// saturated `skip_for_pull_recovery` regime (GH #169) — since with one
+/// demand slot and no batch cap a demander emits at most one PULL request
+/// per demand-gen pass.
+#[allow(clippy::too_many_arguments)]
+pub fn build_drone_demander_segment_with_drones(
+    spatial: &mut SpatialSim,
+    core: &mut Universe,
+    world: WorldId,
+    segment_id: SegmentId,
+    power_net: PowerNetworkRef,
+    drone_network: DroneNetworkId,
+    item_type: ItemType,
+    coords: GlobalPosition,
+    drones: u16,
+    cfg: SlotLimitConfigId,
+) -> SegmentId {
     let segment = Segment::with_id(
         segment_id,
         vec![],
@@ -233,7 +266,7 @@ pub fn build_drone_demander_segment(
         coordinates: coords,
         network_id: drone_network,
         power_network_id: Some(power_net.local),
-        local_drones: DroneModeConfig::new(2),
+        local_drones: DroneModeConfig::new(drones),
         global_drones: DroneModeConfig::default(),
     });
     spatial

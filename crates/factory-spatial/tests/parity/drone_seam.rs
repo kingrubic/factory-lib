@@ -7,8 +7,8 @@
 
 use super::super::common::{
     TEST_CFG, add_power_network_in, build_drone_demander_segment,
-    build_drone_push_supplier_segment, build_drone_supplier_segment,
-    build_drone_zero_drone_demander_segment,
+    build_drone_demander_segment_with_drones, build_drone_push_supplier_segment,
+    build_drone_supplier_segment, build_drone_zero_drone_demander_segment,
 };
 use super::harness::{Trajectory, assert_or_record, record};
 
@@ -409,4 +409,118 @@ fn disposition_apply_matrix() {
         state_traj,
     };
     assert_or_record("disposition_apply_matrix", &traj);
+}
+
+const SATURATED_TICK_COUNT: u32 = 400;
+
+/// One non-push supplier (segment 0) + one **single-drone** demander
+/// (segment 1), one drone network, one world. With a single drone and one
+/// demand slot the demander reaches 0 free drones the instant its drone
+/// dispatches, so the sustained refill/drain drive below pushes it into the
+/// `skip_for_pull_recovery` regime (GH #169) — the regime the seed-once
+/// goldens above never reach.
+fn build_pull_recovery_universe(thread_count: usize) -> (Universe, SpatialSim) {
+    let mut universe = if thread_count == 1 {
+        Universe::new_sequential()
+    } else {
+        Universe::new_with_threads(thread_count)
+    };
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let (power_node_supplier, power_net_supplier) =
+        add_power_network_in(&mut universe, world, SUPPLIER_GEN_POWER);
+    let (_node_a, power_net_a) = add_power_network_in(&mut universe, world, DEMANDER_GEN_POWER);
+
+    let drone_net = spatial.add_drone_network();
+
+    build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(0, 0),
+        power_node_supplier,
+        power_net_supplier,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(0, 0),
+        SUPPLIER_INITIAL_ITEMS,
+        TEST_CFG,
+    );
+
+    build_drone_demander_segment_with_drones(
+        &mut spatial,
+        &mut universe,
+        world,
+        SegmentId::new(1, 0),
+        power_net_a,
+        drone_net,
+        ITEM,
+        GlobalPosition::at_origin(30, 0),
+        1,
+        TEST_CFG,
+    );
+
+    (universe, spatial)
+}
+
+/// Drives the single-drone demander into sustained saturation: refill the
+/// supplier slot and drain the demander slot every 32 ticks, so demand
+/// stays actionable while the one drone is out (0 free). Records the
+/// `(state_traj, wake_traj)` and asserts the run was non-degenerate (the
+/// drone actually went out at least once, i.e. the skip regime was
+/// reached). `thread_count` selects the execution mode; `golden` names the
+/// per-mode golden.
+fn run_saturated_pull_recovery(thread_count: usize, golden: &str) {
+    let (u, s) = build_pull_recovery_universe(thread_count);
+    let mut saturated = false;
+    let traj = record(u, s, SATURATED_TICK_COUNT, |u, s, tick| {
+        // Observed before the tick: with one drone, an active flight means
+        // the demander is at 0 free drones.
+        if s.active_flights().count() >= 1 {
+            saturated = true;
+        }
+        if tick % 32 == 0 {
+            let mut b = SegmentMutationBatch::new();
+            b.station_slot_add_items(StationId::new(0), StationSlotId(0), 80);
+            s.commit_segment_batch_paired(u, SegmentId::new(0, 0), b)
+                .expect("supplier segment present")
+                .expect("supplier refill commits");
+            let mut b = SegmentMutationBatch::new();
+            b.station_slot_remove_items(StationId::new(0), StationSlotId(0), 40);
+            s.commit_segment_batch_paired(u, SegmentId::new(1, 0), b)
+                .expect("demander segment present")
+                .expect("demander drain commits");
+        }
+    });
+    assert!(
+        saturated,
+        "saturated_pull_recovery never drove the demander to 0 free drones \
+         within {SATURATED_TICK_COUNT} ticks — scenario degenerate, the \
+         skip_for_pull_recovery branch was never exercised",
+    );
+    assert_or_record(golden, &traj);
+}
+
+/// Sequential saturated `skip_for_pull_recovery` parity (GH #169).
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn saturated_pull_recovery_sequential() {
+    run_saturated_pull_recovery(1, "saturated_pull_recovery_seq");
+}
+
+/// Parallel-4 saturated `skip_for_pull_recovery` parity (GH #169): the
+/// demand-gen skip runs in the parallel per-segment pass, so this pins its
+/// determinism under multi-threaded execution too.
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn saturated_pull_recovery_parallel4() {
+    run_saturated_pull_recovery(4, "saturated_pull_recovery_par4");
 }

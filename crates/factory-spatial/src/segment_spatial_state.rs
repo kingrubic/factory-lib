@@ -883,6 +883,32 @@ fn process_station_demand_requests(
     let available_global_drones = spatial
         .station_index
         .available_drones_for_mode(station_id, TransportMode::Global);
+
+    // Routing-stranding guard (GH #169). A demander that OWNS drones but
+    // has none free right now must not freeze a 0-free-drone PUSH demand:
+    // the scheduler buckets on this gen-time snapshot, so against a
+    // non-push supplier the demand never matches, yet its held incoming
+    // reservation blocks PULL re-gen until it AgedOuts ~100 ticks later.
+    // It recovers via PULL the instant a drone returns (the `Return` wake
+    // below re-runs demand-gen with `can_pull` true), so skip this pass
+    // and hold no reservation. STATION-LEVEL / loop-invariant: every slot
+    // skips ⇒ `generated` stays false ⇒ the caller's existing `!generated`
+    // timed retry re-polls. Pure-PUSH demanders (0 configured drones) have
+    // `owns_drones == false` ⇒ never skip ⇒ unaffected (PUSH is their only
+    // path).
+    let can_pull = available_local_drones > 0 || available_global_drones > 0;
+    // Boolean OR, not a `u16 + u16` sum — each mode independently allows
+    // up to `u16::MAX` configured drones.
+    let owns_drones = spatial
+        .station_index
+        .drone_count_for_mode(station_id, TransportMode::Local)
+        > 0
+        || spatial
+            .station_index
+            .drone_count_for_mode(station_id, TransportMode::Global)
+            > 0;
+    let skip_for_pull_recovery = !can_pull && owns_drones;
+
     // Scheduler-facing reads use post-reservation
     // `available_energy`, not raw `buffer_level`. This ensures the
     // demander's per-pass budget reflects what's actually schedulable
@@ -896,6 +922,13 @@ fn process_station_demand_requests(
 
     for mut info in demand_info {
         if info.available < info.min_batch_size {
+            continue;
+        }
+
+        // GH #169: drone-owning demander with no free drones — skip this
+        // doomed 0-free-drone PUSH demand and recover via PULL on the next
+        // drone return (see the station-level computation above).
+        if skip_for_pull_recovery {
             continue;
         }
 
