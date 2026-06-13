@@ -217,7 +217,7 @@ pub use effect::{
 };
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;
-// `CachedCapacity`/`SupplierCache`/
+// `SlotCapacity`/`StationMeta`/`SupplierCandidate`/`SupplierCache`/
 // `DroneFlightState`/`FlightArrays`/`FlightCleanup*`/`FlightRequest`/
 // `ObservedFlightState`/`DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
 // `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/

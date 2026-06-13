@@ -11,7 +11,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
 
-use crate::cache::SupplierCache;
+use crate::cache::{SupplierCache, SupplierCandidate};
 use crate::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
 use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
@@ -210,13 +210,7 @@ impl DroneNetwork {
     /// Called at the sync barrier to update the network's authoritative cache
     /// with the latest supplier capacities from all segments.
     pub fn ingest_capacity_updates(&mut self, updates: &[CapacityUpdate]) {
-        self.supplier_cache
-            .apply_updates(updates, self.current_tick);
-    }
-
-    /// Invalidates stale cache entries older than the specified TTL.
-    pub fn invalidate_stale_cache(&mut self, ttl: Ticks) {
-        self.supplier_cache.invalidate_stale(self.current_tick, ttl);
+        self.supplier_cache.apply_updates(updates);
     }
 
     // =========================================================================
@@ -546,12 +540,12 @@ impl DroneNetwork {
                 request.demander_coords,
             );
 
-            let Some((supplier_id, supplier_slot, &capacity)) = supplier_match else {
+            let Some(candidate) = supplier_match else {
                 continue;
             };
 
             let distance =
-                TransportDistance::between(&request.demander_coords, &capacity.coordinates);
+                TransportDistance::between(&request.demander_coords, &candidate.coordinates);
 
             // Read the demander's current per-pass budget.
             let budget = demander_budget.entry(request.demander).or_insert((
@@ -577,9 +571,7 @@ impl DroneNetwork {
                 self.current_tick,
                 drone_apply_delay,
                 &request,
-                supplier_id,
-                supplier_slot,
-                &capacity,
+                &candidate,
                 distance,
                 transport_mode,
                 cost_config,
@@ -647,15 +639,15 @@ impl DroneNetwork {
                 min_energy_needed,
             );
 
-            for (supplier_id, supplier_slot, capacity, _distance) in push_suppliers {
+            for candidate in push_suppliers {
                 let distance =
-                    TransportDistance::between(&capacity.coordinates, &request.demander_coords);
+                    TransportDistance::between(&candidate.coordinates, &request.demander_coords);
 
                 let Some(transport_mode) = cost_config.determine_transport_mode(
                     distance,
-                    capacity.available_local_drones > 0,
-                    capacity.available_global_drones > 0,
-                    capacity.available_energy,
+                    candidate.available_local_drones > 0,
+                    candidate.available_global_drones > 0,
+                    candidate.available_energy,
                 ) else {
                     continue;
                 };
@@ -668,9 +660,7 @@ impl DroneNetwork {
                     self.current_tick,
                     drone_apply_delay,
                     &request,
-                    supplier_id,
-                    supplier_slot,
-                    &capacity,
+                    &candidate,
                     distance,
                     transport_mode,
                     cost_config,
@@ -707,9 +697,7 @@ impl DroneNetwork {
         current_tick: Ticks,
         drone_apply_delay: Ticks,
         request: &DemandRequest,
-        supplier_id: StationRef,
-        supplier_slot: StationSlotId,
-        capacity: &crate::cache::CachedCapacity,
+        candidate: &SupplierCandidate,
         distance: TransportDistance,
         transport_mode: factory_types::TransportMode,
         cost_config: &TransportCostConfig,
@@ -729,7 +717,7 @@ impl DroneNetwork {
         let dst_arrival_tick = dispatch_tick.wrapping_add(travel_ticks);
         let return_tick = dispatch_tick.wrapping_add(travel_ticks.wrapping_mul(2));
 
-        let mut quantity = request.quantity.min(capacity.available);
+        let mut quantity = request.quantity.min(candidate.available);
         if cost_config.max_drone_capacity > 0 {
             quantity = quantity.min(cost_config.max_drone_capacity);
         }
@@ -740,11 +728,11 @@ impl DroneNetwork {
         let flight_id = flight_arrays.start_flight(FlightRequest {
             request_id: request.request_id,
             direction,
-            from_station: supplier_id,
+            from_station: candidate.station,
             to_station: request.demander,
             item_type: request.item_type,
             quantity,
-            source_slot: supplier_slot,
+            source_slot: candidate.slot,
             // `arrival_tick` mirrors the apply-queue Pickup / Delivery
             // schedule (`dispatch_tick + half_trip`) so the
             // state-machine transitions stay aligned with the
@@ -757,20 +745,20 @@ impl DroneNetwork {
         });
         let (src_ref, dst_ref, src_pos, dst_pos, fi_src_slot, fi_dst_slot) = match direction {
             FlightDirection::Push => (
-                supplier_id,
+                candidate.station,
                 request.demander,
-                capacity.coordinates,
+                candidate.coordinates,
                 request.demander_coords,
-                supplier_slot,
+                candidate.slot,
                 request.demander_slot,
             ),
             FlightDirection::Pull => (
                 request.demander,
-                supplier_id,
+                candidate.station,
                 request.demander_coords,
-                capacity.coordinates,
+                candidate.coordinates,
                 request.demander_slot,
-                supplier_slot,
+                candidate.slot,
             ),
         };
         flights.push(FlightInfo {
@@ -793,7 +781,16 @@ impl DroneNetwork {
             return_tick,
         });
 
-        supplier_cache.decrement_capacity(request.item_type, supplier_id, supplier_slot, quantity);
+        // Stamp the cargo decrement with the enqueue clock (`current_tick`
+        // == `enqueue_tick` during the worker pass, via `set_tick`) so the
+        // next pass's stale pre-reservation snapshot can't resurrect it.
+        supplier_cache.decrement_capacity(
+            request.item_type,
+            candidate.station,
+            candidate.slot,
+            quantity,
+            current_tick,
+        );
 
         // Reservation: for PUSH the supplier provides the
         // drone and energy. Decrement the cache so subsequent matches
@@ -803,8 +800,15 @@ impl DroneNetwork {
         // per-pass demander budgets locally and does not touch the
         // cache.
         if direction == FlightDirection::Push {
-            supplier_cache.decrement_drone_availability(supplier_id, transport_mode);
-            supplier_cache.decrement_energy_reserve(supplier_id, energy_cost);
+            // The supplier reservoir decrement lands at the Dispatch apply
+            // (`dispatch_tick`); the energy reserve at enqueue
+            // (`current_tick`). Stamp each on its own anticipation clock.
+            supplier_cache.decrement_drone_availability(
+                candidate.station,
+                transport_mode,
+                dispatch_tick,
+            );
+            supplier_cache.decrement_energy_reserve(candidate.station, energy_cost, current_tick);
         }
 
         Some(request.request_id)
@@ -1045,5 +1049,138 @@ mod tests {
         assert_eq!(network.scrub_for_removed_segments(&removed), 0);
         assert_eq!(network.pending_demand_count(), 1);
         assert_eq!(network.supplier_cache.len(), 1);
+    }
+
+    /// §6.2 resurrection repro (the issue's scenario). Under the
+    /// one-tick-deep pipeline the scheduler decrements a matched supplier
+    /// stamped at the enqueue tick, and the NEXT pass ingests a snapshot
+    /// generated one batch earlier (pre-reservation). The §2a stamp must
+    /// block that stale snapshot from resurrecting the pre-reservation
+    /// availability — the arrival-order LWW bug this redesign fixes. This
+    /// also verifies the stamp WIRING: `fulfill_demand` passes the enqueue
+    /// `current_tick` into `decrement_capacity`.
+    #[test]
+    fn stamped_decrement_blocks_pre_reservation_resurrection() {
+        let net_id = DroneNetworkId(0);
+        let mut network = DroneNetwork::new(net_id, TransportCostConfigId(0));
+        let cost_config = TransportCostConfig::default_config();
+        let supplier = station(SegmentId::new(0, 0), 0);
+        let demander = station(SegmentId::new(1, 0), 0);
+        let demander_coords = GlobalPosition::at_origin(0, 0);
+
+        // Tick N (=0): supplier advertises available=100 (snapshot stamped
+        // tick 0); a demander with its own drones requests the item (PULL).
+        network.set_tick(0);
+        network.ingest_capacity_updates(&[capacity(net_id, supplier)]);
+        network.ingest_demand_requests(&[demand(net_id, demander, 1)]);
+
+        // Tick N+1 (=1, the enqueue tick): schedule → match → the scheduler
+        // decrements the supplier, stamping the row at the enqueue tick.
+        network.set_tick(1);
+        let flights = network.schedule_trips(&cost_config, 1);
+        assert_eq!(
+            flights.len(),
+            1,
+            "the demand matched and a flight was scheduled"
+        );
+        let after_decrement = network
+            .supplier_cache
+            .find_supplier(42, 1, demander_coords)
+            .expect("supplier row still present")
+            .available;
+        assert!(
+            after_decrement < 100,
+            "the scheduler decremented the matched supplier (was 100, now {after_decrement})"
+        );
+
+        // Next pass: ingest a STALE pre-reservation snapshot — generated at
+        // tick 0 (one batch behind), re-advertising the pre-reservation 100.
+        network.set_tick(2);
+        network.ingest_capacity_updates(&[capacity(net_id, supplier)]);
+
+        let after_stale = network
+            .supplier_cache
+            .find_supplier(42, 1, demander_coords)
+            .expect("supplier row still present")
+            .available;
+        assert_eq!(
+            after_stale, after_decrement,
+            "the stale (older-tick) pre-reservation snapshot must NOT resurrect availability"
+        );
+    }
+
+    /// §2b PUSH-path stamp wiring: `fulfill_demand` must stamp the supplier's
+    /// drone-count decrement with `dispatch_tick` (the reservoir lands at the
+    /// Dispatch apply) and the energy decrement with `enqueue_tick`. Verified
+    /// via the meta scope-split: after a PUSH match at enqueue tick 1 with
+    /// `drone_apply_delay = 5` (so dispatch_tick = 6), a snapshot stamped 2
+    /// refreshes the energy (stamp 1 ≤ 2) but HOLDS the anticipated drone
+    /// decrement (stamp 6 > 2).
+    #[test]
+    fn push_decrement_stamps_drones_at_dispatch_energy_at_enqueue() {
+        let net_id = DroneNetworkId(0);
+        let mut network = DroneNetwork::new(net_id, TransportCostConfigId(0));
+        let cost_config = TransportCostConfig::default_config();
+        let supplier = station(SegmentId::new(0, 0), 0);
+        let supplier_coords = GlobalPosition::at_origin(0, 0);
+        let push_supplier = |tick: Ticks, drones: u16, energy: CompactEnergy| CapacityUpdate {
+            supplier,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available: 100,
+            coordinates: supplier_coords,
+            network_id: net_id,
+            tick,
+            push_enabled: true,
+            available_local_drones: drones,
+            available_global_drones: 0,
+            available_energy: energy,
+        };
+
+        // Supplier PUSH-capable (drones + energy); demander has NO drones (so
+        // it routes to the PUSH phase) and sits a non-zero distance away so
+        // the flight actually costs energy.
+        network.set_tick(0);
+        network.ingest_capacity_updates(&[push_supplier(0, 2, 100_000)]);
+        let mut dem = demand(net_id, station(SegmentId::new(1, 0), 0), 1);
+        dem.available_local_drones = 0;
+        dem.available_global_drones = 0;
+        dem.demander_coords = GlobalPosition::at_origin(10, 0);
+        network.ingest_demand_requests(&[dem]);
+
+        // enqueue_tick = 1, drone_apply_delay = 5 → dispatch_tick = 6.
+        network.set_tick(1);
+        let flights = network.schedule_trips(&cost_config, 5);
+        assert_eq!(flights.len(), 1, "a PUSH flight was scheduled");
+        assert_eq!(flights[0].direction, FlightDirection::Push);
+        let after = network
+            .supplier_cache
+            .find_supplier(42, 1, supplier_coords)
+            .expect("supplier present");
+        assert_eq!(
+            after.available_local_drones, 1,
+            "supplier drone decremented"
+        );
+        assert!(
+            after.available_energy < 100_000,
+            "supplier energy decremented"
+        );
+
+        // Snapshot stamped 2: fresh for the energy clock (enqueue 1 ≤ 2) but
+        // stale for the drone clock (dispatch 6 > 2).
+        network.set_tick(7);
+        network.ingest_capacity_updates(&[push_supplier(2, 2, 100_000)]);
+        let held = network
+            .supplier_cache
+            .find_supplier(42, 1, supplier_coords)
+            .expect("supplier present");
+        assert_eq!(
+            held.available_local_drones, 1,
+            "drones HELD — stamped dispatch_tick 6, snapshot tick 2 is stale for the drone clock"
+        );
+        assert_eq!(
+            held.available_energy, 100_000,
+            "energy REFRESHED — stamped enqueue_tick 1, snapshot tick 2 is fresh for the energy clock"
+        );
     }
 }

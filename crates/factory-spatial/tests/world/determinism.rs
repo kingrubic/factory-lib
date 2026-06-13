@@ -291,14 +291,14 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
         );
         let entry = found
             .iter()
-            .find(|(st, slot, _, _)| *st == key_station && *slot == StationSlotId(0))
+            .find(|c| c.station == key_station && c.slot == StationSlotId(0))
             .expect("staged supplier entry must be present in the demander's cache");
         assert_eq!(
-            entry.2.available, 3,
+            entry.available, 3,
             "same-key duplicates in one gather must resolve by CROSS-SEGMENT gather \
              position — last wins (workers={thread_count})"
         );
-        observed.push(entry.2.available);
+        observed.push(entry.available);
     }
     assert_eq!(
         observed[0], observed[1],

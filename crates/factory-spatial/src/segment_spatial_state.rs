@@ -1168,7 +1168,7 @@ mod tests {
         spatial
             .drone_queues
             .supplier_cache_mut()
-            .apply_updates(&[update], 0);
+            .apply_updates(&[update]);
 
         (port, spatial, power_buffers)
     }

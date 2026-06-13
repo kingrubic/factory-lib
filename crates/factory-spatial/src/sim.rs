@@ -2621,10 +2621,11 @@ impl SpatialSim {
 
             // Sync the network's tick to the STAMP clock (= the enqueue
             // tick, spawn + 1 under the pipeline) so age-based logic
-            // (`expire_old_demands`, `ingest_capacity_updates`,
-            // `invalidate_stale_cache`) and all output stamping compare
-            // against the tick the outputs will actually be enqueued at
-            // (see the split-clock doc above).
+            // (`expire_old_demands`), the supplier-cache decrement stamps
+            // (`fulfill_demand`'s `decrement_capacity` / `_energy_reserve` at
+            // `enqueue_tick`, `_drone_availability` at `dispatch_tick`), and
+            // all output stamping compare against the tick the outputs will
+            // actually be enqueued at (see the split-clock doc above).
             network.set_tick(enqueue_tick);
 
             // Handle dispatch failures from previous tick - re-schedule failed demands
@@ -3547,7 +3548,6 @@ impl SpatialSim {
         // The two per-segment halves (drain `outgoing_capacity` in the
         // gather, then `apply_updates` + `swap_buffers` here) keep
         // their exact order.
-        let current_tick = core.current_tick();
         let segment_spatial = &self.segment_spatial;
         let all_capacity_updates = &all_capacity_updates;
         core.for_each_segment_parallel(&|seg_id, _segment| {
@@ -3559,7 +3559,7 @@ impl SpatialSim {
             let queues = spatial.drone_queues_mut();
             queues
                 .supplier_cache_mut()
-                .apply_updates(all_capacity_updates, current_tick);
+                .apply_updates(all_capacity_updates);
             queues.swap_buffers();
         });
     }

@@ -43,7 +43,7 @@ pub mod composition {
     pub use factory_composition::*;
 }
 
-pub use cache::{CachedCapacity, SupplierCache};
+pub use cache::{SlotCapacity, StationMeta, SupplierCache, SupplierCandidate};
 pub use composition::{Addon, CompositionDriver};
 pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{

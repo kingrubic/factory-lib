@@ -559,7 +559,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `SpatialUniverseContext` / `SpatialWorldBundle`, which don't
 ///   carry it) — `SPATIAL_PROTOCOL_VERSION` and
 ///   `factory_protocol::PROTOCOL_VERSION` both unchanged.
-pub const SAVE_VERSION: u32 = 20;
+/// - `21`: GH #158 158-i-b — the supplier cache normalizes from a single
+///   `BTreeMap<(item, station, slot), CachedCapacity>` to `SlotCapacity`
+///   rows + a `StationMeta` station-scoped sidecar, each carrying its own
+///   per-scope anticipation stamp (the dead TTL `cached_at` field is
+///   dropped). The cache rides the save via `DroneNetwork` (spatial
+///   snapshot) and `DroneQueues` (`SegmentSpatialState.segment_spatial`),
+///   so the rkyv archive shape changes. `SPATIAL_PROTOCOL_VERSION 15 → 16`
+///   bumps in parallel (the cache also rides the resync projection);
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SAVE_VERSION: u32 = 21;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

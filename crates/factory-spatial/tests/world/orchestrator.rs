@@ -1068,19 +1068,19 @@ fn segment_local_capacity_broadcasting() {
         "Segment 1's cache should contain supplier from segment 0"
     );
 
-    let (found_station, found_slot, capacity) = found.unwrap();
+    let candidate = found.unwrap();
     assert_eq!(
-        found_station.segment,
+        candidate.station.segment,
         SegmentId::new(0, 0),
         "Supplier should be from segment 0"
     );
     assert_eq!(
-        found_station.local, supplier_global_id.local,
+        candidate.station.local, supplier_global_id.local,
         "Should find the correct supplier"
     );
-    assert_eq!(found_slot, StationSlotId(0));
+    assert_eq!(candidate.slot, StationSlotId(0));
     assert_eq!(
-        capacity.available, 50,
+        candidate.available, 50,
         "Cached capacity should match supplier items"
     );
 }

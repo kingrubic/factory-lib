@@ -364,7 +364,15 @@ impl SpatialTick {
 ///   pre-pass before fan-out) — content change, no envelope change.
 ///   `factory_core::world::SAVE_VERSION 17 → 18` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 15;
+/// - `16`: GH #158 158-i-b — the supplier cache (`SupplierCache`)
+///   normalizes to `SlotCapacity` rows + a `StationMeta` sidecar with
+///   per-scope stamps (the dead TTL `cached_at` field is dropped). It
+///   rides the resync projection via the per-segment `DroneQueues` caches
+///   (`segment_spatial_touching_world` / `SpatialUniverseContext`) and the
+///   `DroneNetwork` snapshot, so the archive shape changes.
+///   `factory_core::world::SAVE_VERSION 20 → 21` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 16;
 
 #[cfg(test)]
 mod tests {

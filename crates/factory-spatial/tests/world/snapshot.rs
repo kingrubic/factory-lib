@@ -1207,8 +1207,8 @@ fn strong_roundtrip_segment_equality() {
 /// Build a universe that exercises drone logistics state: supplier + demander
 /// segments sharing a drone network, with the supplier seeded with stock and
 /// ticked far enough that drones are in flight and `pending_requests` /
-/// `reserved_incoming` / `SupplierCache.entries` / `flight_arrays` all hold
-/// non-trivial state at snapshot time.
+/// `reserved_incoming` / `SupplierCache` (rows + metas) / `flight_arrays` all
+/// hold non-trivial state at snapshot time.
 fn build_rich_drone_world() -> (Universe, SpatialSim) {
     use factory_spatial_types::GlobalPosition;
     use factory_types::SegmentId;

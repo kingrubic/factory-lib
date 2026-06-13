@@ -8,63 +8,169 @@
 //! network processes requests using its (slightly stale) cached view of capacities.
 
 use std::collections::BTreeMap;
+use std::collections::btree_map::Entry;
 
 use crate::transport::TransportDistance;
 use factory_spatial_types::CapacityUpdate;
 use factory_spatial_types::GlobalPosition;
-use factory_types::{CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode};
+use factory_types::{
+    CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode, tick_is_after,
+    tick_later,
+};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-/// Cached capacity information for a supplier slot.
+/// Slot-scoped cached capacity for one supplier `(ItemType, StationRef,
+/// StationSlotId)` row (GH #158 §2a).
 ///
-/// Cost parameters (energy per distance, global costs) are per-network via
-/// `TransportCostConfig`, not stored here.
+/// Only the per-slot cargo datum lives here; the station-scoped fields
+/// (coordinates / drones / energy) live once in [`StationMeta`], joined
+/// at lookup time. Denormalizing them back into every row is the
+/// scope-mismatch the §2a normalization removes — cargo is per-slot while
+/// drones/energy are per-station, and each anticipates segment truth on
+/// its own clock.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
-pub struct CachedCapacity {
-    /// Quantity available at this supplier slot.
+pub struct SlotCapacity {
+    /// Quantity available to supply at this slot.
     pub available: u16,
-    /// Supplier station's coordinates (for distance calculation).
-    pub coordinates: GlobalPosition,
-    /// Tick when this capacity was cached.
-    pub cached_at: Ticks,
     /// Whether this slot has push mode enabled.
     pub push_enabled: bool,
+    /// Anticipation clock for `available`: the earliest tick T such that
+    /// segment truth at T is reflected by (snapshot path) or anticipated
+    /// by (decrement path) this value. Snapshot ingests stamp the
+    /// generation tick; `decrement_capacity` raises it to `enqueue_tick`.
+    /// `apply_updates` accepts an update iff `update.tick >= this`
+    /// (wrapping-aware) — blocking the LWW resurrection of pre-reservation
+    /// availability under the one-tick-deep pipeline.
+    pub available_modified_tick: Ticks,
+}
+
+/// Station-scoped cached capacity sidecar for one supplier `StationRef`
+/// (GH #158 §2a). Stores each station-level datum once, on its own
+/// anticipation clock, instead of denormalizing it into every slot row.
+#[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct StationMeta {
+    /// Supplier station's coordinates (for distance calculation).
+    /// Construction-static; kept here for #158 (the segment-decoupled
+    /// scheduler has no other coord source). Extracting it to a
+    /// per-network write-on-add registry is tracked in #166.
+    pub coordinates: GlobalPosition,
     /// Number of local drones available at this station.
     pub available_local_drones: u16,
     /// Number of global drones available at this station.
     pub available_global_drones: u16,
+    /// Anticipation clock for the drone counts: snapshot ingests stamp the
+    /// generation tick; `decrement_drone_availability` raises it to
+    /// `dispatch_tick` (the reservoir decrement lands at the Dispatch
+    /// apply, `enqueue_tick + drone_apply_delay`).
+    pub drones_modified_tick: Ticks,
     /// Energy available at this station (shared between modes).
+    pub available_energy: CompactEnergy,
+    /// Anticipation clock for `available_energy`: snapshot ingests stamp
+    /// the generation tick; `decrement_energy_reserve` raises it to
+    /// `enqueue_tick` (the energy reserve lands at enqueue).
+    pub energy_modified_tick: Ticks,
+}
+
+/// Owned, `Copy` result of a supplier lookup — the slot row joined with
+/// its station meta (GH #158 §2a). Returned by the five `find_*` methods.
+///
+/// Composed at the join because references into the two backing maps
+/// cannot outlive the mutable decrements `fulfill_demand` performs right
+/// after matching, and a two-map join has no single referent.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SupplierCandidate {
+    /// Supplier station.
+    pub station: StationRef,
+    /// Supplier slot.
+    pub slot: StationSlotId,
+    /// Quantity available to supply at the slot.
+    pub available: u16,
+    /// Whether the slot has push mode enabled.
+    pub push_enabled: bool,
+    /// Supplier station's coordinates.
+    pub coordinates: GlobalPosition,
+    /// Local drones available at the station.
+    pub available_local_drones: u16,
+    /// Global drones available at the station.
+    pub available_global_drones: u16,
+    /// Energy available at the station.
     pub available_energy: CompactEnergy,
 }
 
-/// Per-network cache of supplier capacities.
+/// Per-network cache of supplier capacities, normalized to its real
+/// scopes (GH #158 §2a): slot-scoped [`SlotCapacity`] rows plus a
+/// station-scoped [`StationMeta`] sidecar, each carrying its own
+/// per-scope anticipation stamp.
 ///
-/// Owned by DroneNetwork, not segments. Updated at sync barrier from segment
-/// capacity broadcasts. The network uses this cache to match demand requests
-/// to the closest suppliers with sufficient capacity.
+/// Owned by DroneNetwork, not segments. Updated at the sync barrier from
+/// segment capacity broadcasts; the network matches demand requests
+/// against the row+meta join.
 #[derive(Debug, Default, Clone, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SupplierCache {
-    /// Map: (ItemType, StationRef, SlotId) → CachedCapacity
-    /// Key includes slot_id to distinguish multiple supply slots for same item type.
+    /// Map: (ItemType, StationRef, SlotId) → [`SlotCapacity`]. Key
+    /// includes slot_id to distinguish multiple supply slots for the same
+    /// item type.
     ///
     /// **BTreeMap** (not HashMap) for deterministic iteration order. The
-    /// `find_supplier*` methods break distance ties by iteration order; with
-    /// HashMap that order is seeded per-process and would desync lockstep
-    /// peers.
+    /// `find_supplier*` methods break distance ties by iteration order;
+    /// with HashMap that order is seeded per-process and would desync
+    /// lockstep peers. The `(item, station, slot)` key order keeps
+    /// same-station rows adjacent, so the meta lookup is cheap during a
+    /// scan.
     ///
-    /// Serialized: this cache is consulted by the drone network's scheduling
-    /// loop (`fulfill_demand` in `network.rs`), so any save/load that zeroed
-    /// it would produce divergent dispatch decisions during the window before
+    /// Serialized: consulted by the drone network's scheduling loop
+    /// (`fulfill_demand` in `network.rs`), so any save/load that zeroed it
+    /// would produce divergent dispatch decisions during the window before
     /// the next `CAPACITY_BROADCAST_INTERVAL`.
-    entries: BTreeMap<(ItemType, StationRef, StationSlotId), CachedCapacity>,
+    rows: BTreeMap<(ItemType, StationRef, StationSlotId), SlotCapacity>,
+    /// Map: StationRef → [`StationMeta`] — the station-scoped sidecar.
+    /// Created by the first update that names the station (the decrement
+    /// helpers no-op when the meta is absent — a matched supplier always
+    /// has one);
+    /// dropped by the station-removal and segment-removal scrubs (the §2a
+    /// invalidation rule), but NOT by the config-change scrub (drones /
+    /// energy / coordinates are config-independent). The honest
+    /// steady-state bound is therefore live stations that have ever
+    /// advertised; GC of row-less metas is an optional nicety.
+    metas: BTreeMap<StationRef, StationMeta>,
 }
 
 impl SupplierCache {
     /// Creates a new empty supplier cache.
     pub fn new() -> Self {
         Self {
-            entries: BTreeMap::new(),
+            rows: BTreeMap::new(),
+            metas: BTreeMap::new(),
         }
+    }
+
+    /// Joins a slot row with its station meta into an owned
+    /// [`SupplierCandidate`]. Returns `None` if the row is a zeroed
+    /// tombstone (`available == 0` — the §2c find-path zero-guard,
+    /// load-bearing once `min_qty` can be 0, §1g) or its station meta is
+    /// somehow absent (every row-creating update also upserts the meta, so
+    /// a missing meta means a malformed cache — skip rather than fabricate
+    /// coordinates).
+    fn candidate(
+        &self,
+        station: StationRef,
+        slot: StationSlotId,
+        row: &SlotCapacity,
+    ) -> Option<SupplierCandidate> {
+        if row.available == 0 {
+            return None;
+        }
+        let meta = self.metas.get(&station)?;
+        Some(SupplierCandidate {
+            station,
+            slot,
+            available: row.available,
+            push_enabled: row.push_enabled,
+            coordinates: meta.coordinates,
+            available_local_drones: meta.available_local_drones,
+            available_global_drones: meta.available_global_drones,
+            available_energy: meta.available_energy,
+        })
     }
 
     /// Find best supplier for item type (closest to demander with sufficient capacity).
@@ -81,35 +187,40 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
-    ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
-        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity, f32)> = None;
+    ) -> Option<SupplierCandidate> {
+        let mut best: Option<(SupplierCandidate, f32)> = None;
 
-        for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
-            // Filter by item type and minimum quantity
+        for ((cached_item_type, station, slot), row) in &self.rows {
+            // Filter by item type and minimum quantity (the `candidate`
+            // join additionally drops zeroed tombstones — load-bearing for
+            // min_qty == 0).
             if *cached_item_type != item_type {
                 continue;
             }
-            if capacity.available < min_qty {
+            if row.available < min_qty {
                 continue;
             }
+            let Some(candidate) = self.candidate(*station, *slot, row) else {
+                continue;
+            };
 
             // distance_to returns None for different global positions (Local transport)
-            let Some(distance) = demander_coords.local_distance_to(&capacity.coordinates) else {
+            let Some(distance) = demander_coords.local_distance_to(&candidate.coordinates) else {
                 continue;
             };
 
             match &best {
                 None => {
-                    best = Some((*station_id, *slot_id, capacity, distance));
+                    best = Some((candidate, distance));
                 }
-                Some((_, _, _, best_distance)) if distance < *best_distance => {
-                    best = Some((*station_id, *slot_id, capacity, distance));
+                Some((_, best_distance)) if distance < *best_distance => {
+                    best = Some((candidate, distance));
                 }
                 _ => {}
             }
         }
 
-        best.map(|(station_id, slot_id, capacity, _)| (station_id, slot_id, capacity))
+        best.map(|(candidate, _)| candidate)
     }
 
     /// Find best supplier for item type, including cross-global-position suppliers for global transport.
@@ -127,37 +238,40 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
-    ) -> Option<(StationRef, StationSlotId, &CachedCapacity)> {
+    ) -> Option<SupplierCandidate> {
         // First, try same-global-position suppliers (prefer local transport)
         if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords) {
             return Some(result);
         }
 
         // No same-global-position supplier found, look for cross-global-position suppliers (closest first)
-        let mut best: Option<(StationRef, StationSlotId, &CachedCapacity, f32)> = None;
+        let mut best: Option<(SupplierCandidate, f32)> = None;
 
-        for ((cached_item_type, station_id, slot_id), capacity) in &self.entries {
+        for ((cached_item_type, station, slot), row) in &self.rows {
             if *cached_item_type != item_type {
                 continue;
             }
-            if capacity.available < min_qty {
+            if row.available < min_qty {
                 continue;
             }
+            let Some(candidate) = self.candidate(*station, *slot, row) else {
+                continue;
+            };
             // Must be cross-global-position (same-global-position already handled above)
-            if demander_coords.same_world(&capacity.coordinates) {
+            if demander_coords.same_world(&candidate.coordinates) {
                 continue;
             }
-            let global_dist = demander_coords.world_distance_to(&capacity.coordinates);
+            let global_dist = demander_coords.world_distance_to(&candidate.coordinates);
             let is_closer = match &best {
                 None => true,
-                Some((_, _, _, best_dist)) => global_dist < *best_dist,
+                Some((_, best_dist)) => global_dist < *best_dist,
             };
             if is_closer {
-                best = Some((*station_id, *slot_id, capacity, global_dist));
+                best = Some((candidate, global_dist));
             }
         }
 
-        best.map(|(station_id, slot_id, capacity, _)| (station_id, slot_id, capacity))
+        best.map(|(candidate, _)| candidate)
     }
 
     /// Find all suppliers for item type, sorted by distance to demander.
@@ -171,22 +285,26 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
-    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
-        let mut results: Vec<_> = self
-            .entries
+    ) -> Vec<SupplierCandidate> {
+        let mut results: Vec<(SupplierCandidate, f32)> = self
+            .rows
             .iter()
-            .filter(|((cached_item_type, _, _), capacity)| {
-                *cached_item_type == item_type && capacity.available >= min_qty
+            .filter(|((cached_item_type, _, _), row)| {
+                *cached_item_type == item_type && row.available >= min_qty
             })
-            .filter_map(|((_, station_id, slot_id), capacity)| {
+            .filter_map(|((_, station, slot), row)| {
+                let candidate = self.candidate(*station, *slot, row)?;
                 // Only include suppliers at the same global position
-                let distance = demander_coords.local_distance_to(&capacity.coordinates)?;
-                Some((*station_id, *slot_id, *capacity, distance))
+                let distance = demander_coords.local_distance_to(&candidate.coordinates)?;
+                Some((candidate, distance))
             })
             .collect();
 
-        results.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         results
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect()
     }
 
     /// Find push-capable suppliers for item type, sorted by distance to demander.
@@ -208,36 +326,40 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
-    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
-        let mut results: Vec<_> = self
-            .entries
+    ) -> Vec<SupplierCandidate> {
+        let mut results: Vec<(SupplierCandidate, f32)> = self
+            .rows
             .iter()
-            .filter_map(|((cached_item_type, station_id, slot_id), capacity)| {
+            .filter_map(|((cached_item_type, station, slot), row)| {
                 if *cached_item_type != item_type {
                     return None;
                 }
-                if capacity.available < min_qty {
+                if row.available < min_qty {
                     return None;
                 }
-                if !capacity.push_enabled {
+                if !row.push_enabled {
                     return None;
                 }
-                if capacity.available_local_drones == 0 && capacity.available_global_drones == 0 {
+                let candidate = self.candidate(*station, *slot, row)?;
+                if candidate.available_local_drones == 0 && candidate.available_global_drones == 0 {
                     return None;
                 }
                 // distance_to returns None for different global positions
-                let local_distance = demander_coords.local_distance_to(&capacity.coordinates)?;
+                let local_distance = demander_coords.local_distance_to(&candidate.coordinates)?;
                 // Check energy - supplier needs enough for round-trip
                 let energy_needed = min_energy_needed(TransportDistance::Local(local_distance));
-                if capacity.available_energy < energy_needed {
+                if candidate.available_energy < energy_needed {
                     return None;
                 }
-                Some((*station_id, *slot_id, *capacity, local_distance))
+                Some((candidate, local_distance))
             })
             .collect();
 
-        results.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
+        results.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
         results
+            .into_iter()
+            .map(|(candidate, _)| candidate)
+            .collect()
     }
 
     /// Find push-capable suppliers including cross-global-position for global transport.
@@ -255,133 +377,206 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
-    ) -> Vec<(StationRef, StationSlotId, CachedCapacity, f32)> {
+    ) -> Vec<SupplierCandidate> {
         // First, get same-global-position suppliers (existing behavior)
         let mut results =
             self.find_push_suppliers(item_type, min_qty, demander_coords, &min_energy_needed);
 
         // Then add cross-global-position suppliers with global capability
-        let mut cross_global: Vec<_> = self
-            .entries
+        let mut cross_global: Vec<(SupplierCandidate, f32)> = self
+            .rows
             .iter()
-            .filter_map(|((cached_item_type, station_id, slot_id), capacity)| {
+            .filter_map(|((cached_item_type, station, slot), row)| {
                 if *cached_item_type != item_type {
                     return None;
                 }
-                if capacity.available < min_qty {
+                if row.available < min_qty {
                     return None;
                 }
-                if !capacity.push_enabled {
+                if !row.push_enabled {
                     return None;
                 }
+                let candidate = self.candidate(*station, *slot, row)?;
                 // Must be cross-global-position (same-global-position handled above)
-                if demander_coords.same_world(&capacity.coordinates) {
+                if demander_coords.same_world(&candidate.coordinates) {
                     return None;
                 }
                 // Cross-global-position requires global drones
-                if capacity.available_global_drones == 0 {
+                if candidate.available_global_drones == 0 {
                     return None;
                 }
-                let global_distance = demander_coords.world_distance_to(&capacity.coordinates);
+                let global_distance = demander_coords.world_distance_to(&candidate.coordinates);
                 // Check energy for global round-trip
                 let energy_needed = min_energy_needed(TransportDistance::Global(global_distance));
-                if capacity.available_energy < energy_needed {
+                if candidate.available_energy < energy_needed {
                     return None;
                 }
-                Some((*station_id, *slot_id, *capacity, global_distance))
+                Some((candidate, global_distance))
             })
             .collect();
 
         // Sort cross-global-position suppliers by global distance (closest first)
-        cross_global.sort_by(|a, b| a.3.partial_cmp(&b.3).unwrap_or(std::cmp::Ordering::Equal));
-        results.extend(cross_global);
+        cross_global.sort_by(|a, b| a.1.partial_cmp(&b.1).unwrap_or(std::cmp::Ordering::Equal));
+        results.extend(cross_global.into_iter().map(|(candidate, _)| candidate));
         results
     }
 
-    /// Update cache from segment capacity broadcasts.
+    /// Updates the cache from segment capacity broadcasts via the §2a
+    /// per-scope merge.
     ///
-    /// Each update replaces the existing entry (if any) for that supplier/slot combination.
-    /// Called at the sync barrier when the network ingests capacity updates from segments.
-    pub fn apply_updates(&mut self, updates: &[CapacityUpdate], current_tick: Ticks) {
+    /// Each update is merged into the row scope and the station-meta scope
+    /// independently, each accepted iff the update's generation tick is not
+    /// older than that scope's stamp (`!tick_is_after(stamp, update.tick)`
+    /// — equal-tick accept, wrapping-aware). The scheduler's own
+    /// future-stamped decrements are the only out-of-order freshness source
+    /// (§2d), so entry-level stamping suffices: a stale snapshot can no
+    /// longer resurrect pre-reservation availability under the one-tick-deep
+    /// pipeline. Within a single gathered batch every update carries the
+    /// same tick, so every merge accepts and the merge reduces to positional
+    /// last-write-wins per scope — keeping the per-segment caches'
+    /// observable behavior identical to the old LWW (§1a).
+    pub fn apply_updates(&mut self, updates: &[CapacityUpdate]) {
         for update in updates {
-            let key = (update.item_type, update.supplier, update.slot_id);
-            let capacity = CachedCapacity {
-                available: update.available,
-                coordinates: update.coordinates,
-                cached_at: current_tick,
-                push_enabled: update.push_enabled,
-                available_local_drones: update.available_local_drones,
-                available_global_drones: update.available_global_drones,
-                available_energy: update.available_energy,
-            };
+            // Row scope (per slot): cargo availability + push flag.
+            match self
+                .rows
+                .entry((update.item_type, update.supplier, update.slot_id))
+            {
+                Entry::Vacant(v) => {
+                    // No entry → insert iff positive; a zero-with-no-entry
+                    // stays a no-op.
+                    if update.available > 0 {
+                        v.insert(SlotCapacity {
+                            available: update.available,
+                            push_enabled: update.push_enabled,
+                            available_modified_tick: update.tick,
+                        });
+                    }
+                }
+                Entry::Occupied(mut o) => {
+                    if !tick_is_after(o.get().available_modified_tick, update.tick) {
+                        if update.available == 0 {
+                            // Snapshot-driven fresh zero removes the row
+                            // outright — the station sidecar holds the
+                            // station-level stamps, so row removal is
+                            // unconditionally safe (the decrement path keeps
+                            // a stamped zero tombstone instead, §2c).
+                            o.remove();
+                        } else {
+                            let row = o.get_mut();
+                            row.available = update.available;
+                            row.push_enabled = update.push_enabled;
+                            row.available_modified_tick = update.tick;
+                        }
+                    }
+                }
+            }
 
-            if update.available > 0 {
-                self.entries.insert(key, capacity);
-            } else {
-                // Remove entries with zero capacity
-                self.entries.remove(&key);
+            // Meta scope (per station): coordinates + drones + energy, each
+            // on its own clock. Created by the first update that names the
+            // station; coordinates are construction-static and written
+            // unconditionally, while drone/energy writes are gated by their
+            // own stamps so a sibling slot's first snapshot cannot overwrite
+            // anticipated station state with stale-positive values (the
+            // round-2 scope-mismatch fix).
+            match self.metas.entry(update.supplier) {
+                Entry::Vacant(v) => {
+                    v.insert(StationMeta {
+                        coordinates: update.coordinates,
+                        available_local_drones: update.available_local_drones,
+                        available_global_drones: update.available_global_drones,
+                        drones_modified_tick: update.tick,
+                        available_energy: update.available_energy,
+                        energy_modified_tick: update.tick,
+                    });
+                }
+                Entry::Occupied(mut o) => {
+                    let meta = o.get_mut();
+                    meta.coordinates = update.coordinates;
+                    if !tick_is_after(meta.drones_modified_tick, update.tick) {
+                        meta.available_local_drones = update.available_local_drones;
+                        meta.available_global_drones = update.available_global_drones;
+                        meta.drones_modified_tick = update.tick;
+                    }
+                    if !tick_is_after(meta.energy_modified_tick, update.tick) {
+                        meta.available_energy = update.available_energy;
+                        meta.energy_modified_tick = update.tick;
+                    }
+                }
             }
         }
     }
 
-    /// Decrements cached capacity for a supplier slot.
+    /// Decrements the matched slot row's cargo availability and raises its
+    /// stamp to `stamp` (the `enqueue_tick` — the cargo reservation lands
+    /// at enqueue), KEEPING the row at zero as a stamped tombstone (§2c)
+    /// rather than removing it: a removed row would lose its stamp and
+    /// re-admit the very resurrection a stale snapshot causes. The tombstone
+    /// is transient — the flight that zeroed it rebroadcasts at its withdraw
+    /// tick, and a configured supply slot rebroadcasts every periodic, so a
+    /// fresh accepted update refreshes or removes it.
     ///
-    /// Called by the network after accepting a request to prevent over-commitment
-    /// when multiple requests target the same supplier in the same tick.
-    /// Removes the entry if capacity drops to zero.
+    /// Called by the network after accepting a request to prevent
+    /// over-commitment when multiple requests target the same supplier slot
+    /// in the same pass, and to block the next pass's stale snapshot.
     pub fn decrement_capacity(
         &mut self,
         item_type: ItemType,
         supplier: StationRef,
         slot_id: StationSlotId,
         quantity: u16,
+        stamp: Ticks,
     ) {
-        let key = (item_type, supplier, slot_id);
-        if let Some(capacity) = self.entries.get_mut(&key) {
-            capacity.available = capacity.available.saturating_sub(quantity);
-            if capacity.available == 0 {
-                self.entries.remove(&key);
-            }
+        if let Some(row) = self.rows.get_mut(&(item_type, supplier, slot_id)) {
+            row.available = row.available.saturating_sub(quantity);
+            row.available_modified_tick = tick_later(row.available_modified_tick, stamp);
         }
     }
 
-    /// Decrements the cached drone availability for `supplier`'s
-    /// `mode` channel across every cache entry that names this
-    /// supplier. Walks all slots because every entry shares the
-    /// supplier-level drone counters; saturating-sub guards against
-    /// double-decrement if the cache is stale.
+    /// Decrements the supplier station's cached `mode`-channel drone count
+    /// in its meta and raises the meta's drone stamp to `stamp` (the
+    /// `dispatch_tick` — the reservoir decrement lands at the Dispatch
+    /// apply, `enqueue_tick + drone_apply_delay`). Saturating-sub guards
+    /// against double-decrement on a stale meta.
     ///
-    /// Used by `fulfill_demand` (PUSH path) at schedule time so a
-    /// supplier with one drone can match at most one demand per
-    /// scheduling pass — over-scheduling is prevented up front rather
-    /// than recovered from via `DispatchFailure` after the fact.
-    pub fn decrement_drone_availability(&mut self, supplier: StationRef, mode: TransportMode) {
-        for ((_, sup, _), capacity) in self.entries.iter_mut() {
-            if *sup == supplier {
-                match mode {
-                    TransportMode::Local => {
-                        capacity.available_local_drones =
-                            capacity.available_local_drones.saturating_sub(1);
-                    }
-                    TransportMode::Global => {
-                        capacity.available_global_drones =
-                            capacity.available_global_drones.saturating_sub(1);
-                    }
+    /// Used by `fulfill_demand` (PUSH path) at schedule time so a supplier
+    /// with one drone can match at most one demand per scheduling pass —
+    /// over-scheduling is prevented up front rather than recovered from via
+    /// `DispatchFailure` after the fact. A missing meta no-ops (every
+    /// matched supplier has one — the find that produced the match required
+    /// it).
+    pub fn decrement_drone_availability(
+        &mut self,
+        supplier: StationRef,
+        mode: TransportMode,
+        stamp: Ticks,
+    ) {
+        if let Some(meta) = self.metas.get_mut(&supplier) {
+            match mode {
+                TransportMode::Local => {
+                    meta.available_local_drones = meta.available_local_drones.saturating_sub(1);
+                }
+                TransportMode::Global => {
+                    meta.available_global_drones = meta.available_global_drones.saturating_sub(1);
                 }
             }
+            meta.drones_modified_tick = tick_later(meta.drones_modified_tick, stamp);
         }
     }
 
-    /// Decrements the cached energy reserve for `supplier` across
-    /// every cache entry that names this supplier. Same rationale as
-    /// `decrement_drone_availability` — prevents the scheduler from
-    /// matching against energy that's already been booked in the
-    /// same pass.
-    pub fn decrement_energy_reserve(&mut self, supplier: StationRef, amount: CompactEnergy) {
-        for ((_, sup, _), capacity) in self.entries.iter_mut() {
-            if *sup == supplier {
-                capacity.available_energy = capacity.available_energy.saturating_sub(amount);
-            }
+    /// Decrements the supplier station's cached energy reserve in its meta
+    /// and raises the meta's energy stamp to `stamp` (the `enqueue_tick` —
+    /// the energy reserve lands at enqueue). Same rationale as
+    /// [`Self::decrement_drone_availability`]; PUSH-only.
+    pub fn decrement_energy_reserve(
+        &mut self,
+        supplier: StationRef,
+        amount: CompactEnergy,
+        stamp: Ticks,
+    ) {
+        if let Some(meta) = self.metas.get_mut(&supplier) {
+            meta.available_energy = meta.available_energy.saturating_sub(amount);
+            meta.energy_modified_tick = tick_later(meta.energy_modified_tick, stamp);
         }
     }
 
@@ -393,69 +588,70 @@ impl SupplierCache {
     /// non-existent supplier and emit dispatches against it. Cheap
     /// `BTreeMap::retain` walk; the cache is small per network.
     pub fn drop_supplier_entries(&mut self, removed: StationRef) {
-        self.entries
-            .retain(|(_, station, _), _| *station != removed);
+        self.rows.retain(|(_, station, _), _| *station != removed);
+        // Station removal also drops the station meta (drones / energy /
+        // coordinates) — the station is gone.
+        self.metas.remove(&removed);
     }
 
-    /// Drops every entry for the `(station, slot)` pair regardless of
-    /// item type, returning the dropped-entry count.
+    /// Drops every row for the `(station, slot)` pair regardless of item
+    /// type, returning the dropped-row count. **Leaves the station meta**
+    /// (drones / energy / coordinates are config-independent — §2g).
     ///
-    /// The slot-keyed sibling of [`Self::drop_supplier_entries`], used
-    /// by the config-change invalidation scrub (§2g): when a supply
-    /// slot is re-typed (`SetItemType`) or its mode leaves Supply
-    /// (`SetMode`), the old item-keyed row would otherwise strand
-    /// forever — the periodic rebroadcast keys updates by the slot's
-    /// *current* item type and never revisits the old key. Retaining on
-    /// the `(station, slot)` key components drops the stale row whatever
-    /// its (now-unknown) old item type was.
+    /// The slot-keyed sibling of [`Self::drop_supplier_entries`], used by
+    /// the config-change invalidation scrub (§2g): when a supply slot is
+    /// re-typed (`SetItemType`) or its mode leaves Supply (`SetMode`), the
+    /// old item-keyed row would otherwise strand forever — the periodic
+    /// rebroadcast keys updates by the slot's *current* item type and never
+    /// revisits the old key. Retaining on the `(station, slot)` key
+    /// components drops the stale row whatever its (now-unknown) old item
+    /// type was.
     pub fn drop_supplier_slot_entries(
         &mut self,
         station: StationRef,
         slot: StationSlotId,
     ) -> usize {
-        let before = self.entries.len();
-        self.entries
+        let before = self.rows.len();
+        self.rows
             .retain(|(_, s, sl), _| !(*s == station && *sl == slot));
-        before - self.entries.len()
+        before - self.rows.len()
     }
 
-    /// Drops every entry whose supplier station lives on one of the
-    /// `removed` segments, returning the dropped-entry count.
+    /// Drops every row (and station meta) whose supplier station lives on
+    /// one of the `removed` segments, returning the dropped-**row** count
+    /// (dropped metas are not counted — the scrub-count callers assert row
+    /// semantics, §2a).
     ///
     /// The segment-keyed sibling of the per-station
-    /// [`Self::drop_supplier_entries`], used by the wholesale-removal
-    /// scrub ([`crate::network::DroneNetwork::scrub_for_removed_segments`]).
+    /// [`Self::drop_supplier_entries`], used by the wholesale-removal scrub
+    /// ([`crate::network::DroneNetwork::scrub_for_removed_segments`]).
     pub fn scrub_for_removed_segments(
         &mut self,
         removed: &std::collections::BTreeSet<factory_types::SegmentId>,
     ) -> usize {
-        let before = self.entries.len();
-        self.entries
+        let before = self.rows.len();
+        self.rows
             .retain(|(_, station, _), _| !removed.contains(&station.segment));
-        before - self.entries.len()
+        self.metas
+            .retain(|station, _| !removed.contains(&station.segment));
+        before - self.rows.len()
     }
 
-    /// Invalidate stale entries (TTL-based).
-    ///
-    /// Removes all entries older than `ttl` ticks.
-    pub fn invalidate_stale(&mut self, current_tick: Ticks, ttl: Ticks) {
-        self.entries
-            .retain(|_, capacity| current_tick.saturating_sub(capacity.cached_at) < ttl);
-    }
-
-    /// Returns the number of cached entries.
+    /// Returns the number of cached slot rows (including stamped zero
+    /// tombstones; row-less station metas are not counted).
     pub fn len(&self) -> usize {
-        self.entries.len()
+        self.rows.len()
     }
 
-    /// Returns true if the cache is empty.
+    /// Returns true if the cache holds no slot rows.
     pub fn is_empty(&self) -> bool {
-        self.entries.is_empty()
+        self.rows.is_empty()
     }
 
-    /// Clears all cached entries.
+    /// Clears all cached rows and station metas.
     pub fn clear(&mut self) {
-        self.entries.clear();
+        self.rows.clear();
+        self.metas.clear();
     }
 }
 
@@ -496,48 +692,72 @@ mod tests {
         }
     }
 
+    /// Flexible per-scope helper: same-position item-42 supplier slot 0, with
+    /// caller-chosen `available` / local-drone count / energy / generation
+    /// tick — used by the §2a per-scope stamp tests.
+    fn cap(
+        st: StationRef,
+        available: u16,
+        drones: u16,
+        energy: CompactEnergy,
+        tick: Ticks,
+    ) -> CapacityUpdate {
+        CapacityUpdate {
+            supplier: st,
+            slot_id: StationSlotId(0),
+            item_type: 42,
+            available,
+            coordinates: GlobalPosition::at_origin(10, 0),
+            network_id: DroneNetworkId(0),
+            tick,
+            push_enabled: false,
+            available_local_drones: drones,
+            available_global_drones: 0,
+            available_energy: energy,
+        }
+    }
+
     #[test]
     fn empty_cache_returns_none() {
         let cache = SupplierCache::new();
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_none());
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .is_none()
+        );
     }
 
     #[test]
     fn find_single_supplier() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_some());
-
-        let (station_id, slot_id, capacity) = result.unwrap();
-        assert_eq!(station_id, make_station(0, 0));
-        assert_eq!(slot_id, StationSlotId(0));
-        assert_eq!(capacity.available, 100);
+        let candidate = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(candidate.station, make_station(0, 0));
+        assert_eq!(candidate.slot, StationSlotId(0));
+        assert_eq!(candidate.available, 100);
+        assert_eq!(candidate.coordinates, GlobalPosition::at_origin(10, 0));
     }
 
     #[test]
     fn find_closest_supplier() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![
+        cache.apply_updates(&[
             make_capacity_update(
                 make_station(0, 0),
                 StationSlotId(0),
                 42,
                 100,
-                GlobalPosition::at_origin(100, 0), // Far
+                GlobalPosition::at_origin(100, 0),
                 0,
             ),
             make_capacity_update(
@@ -545,119 +765,70 @@ mod tests {
                 StationSlotId(0),
                 42,
                 50,
-                GlobalPosition::at_origin(10, 0), // Close
+                GlobalPosition::at_origin(10, 0),
                 0,
             ),
-        ];
+        ]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Demander at origin should find closer supplier
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_some());
-
-        let (station_id, _, _) = result.unwrap();
-        assert_eq!(station_id, make_station(1, 0));
+        let candidate = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(candidate.station, make_station(1, 0));
     }
 
     #[test]
     fn filter_by_min_quantity() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             10,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Should find with min_qty = 10
-        let result = cache.find_supplier(42, 10, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_some());
-
-        // Should not find with min_qty = 11
-        let result = cache.find_supplier(42, 11, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_none());
+        assert!(
+            cache
+                .find_supplier(42, 10, GlobalPosition::at_origin(0, 0))
+                .is_some()
+        );
+        assert!(
+            cache
+                .find_supplier(42, 11, GlobalPosition::at_origin(0, 0))
+                .is_none()
+        );
     }
 
     #[test]
-    fn zero_capacity_removes_entry() {
+    fn snapshot_zero_capacity_removes_row() {
         let mut cache = SupplierCache::new();
-
-        // Add entry
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
-        cache.apply_updates(&updates, 0);
+        )]);
         assert_eq!(cache.len(), 1);
 
-        // Update with zero capacity
-        let updates = vec![make_capacity_update(
+        // A fresh (later-tick) zero snapshot removes the row outright.
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             0,
             GlobalPosition::at_origin(10, 0),
             1,
-        )];
-        cache.apply_updates(&updates, 1);
+        )]);
         assert_eq!(cache.len(), 0);
-    }
-
-    #[test]
-    fn invalidate_stale_entries() {
-        let mut cache = SupplierCache::new();
-
-        let updates = [
-            make_capacity_update(
-                make_station(0, 0),
-                StationSlotId(0),
-                42,
-                100,
-                GlobalPosition::at_origin(10, 0),
-                0,
-            ),
-            make_capacity_update(
-                make_station(1, 0),
-                StationSlotId(0),
-                42,
-                50,
-                GlobalPosition::at_origin(20, 0),
-                5,
-            ),
-        ];
-
-        cache.apply_updates(&updates[0..1], 0);
-        cache.apply_updates(&updates[1..2], 5);
-        assert_eq!(cache.len(), 2);
-
-        // Invalidate entries older than 3 ticks (at tick 7)
-        cache.invalidate_stale(7, 3);
-
-        // First entry (cached at 0) should be removed, second (cached at 5) should remain
-        assert_eq!(cache.len(), 1);
-
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_some());
-        let (station_id, _, _) = result.unwrap();
-        assert_eq!(station_id, make_station(1, 0));
     }
 
     #[test]
     fn multiple_slots_same_item() {
         let mut cache = SupplierCache::new();
-
-        // Same station, same item, different slots
-        let updates = vec![
+        cache.apply_updates(&[
             make_capacity_update(
                 make_station(0, 0),
                 StationSlotId(0),
@@ -674,86 +845,80 @@ mod tests {
                 GlobalPosition::at_origin(10, 0),
                 0,
             ),
-        ];
-
-        cache.apply_updates(&updates, 0);
+        ]);
         assert_eq!(cache.len(), 2);
     }
 
     #[test]
     fn decrement_capacity_reduces_available() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
+        )]);
 
-        cache.apply_updates(&updates, 0);
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30, 1);
 
-        // Decrement by 30
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30);
-
-        // Should now have 70 available
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_some());
-        let (_, _, capacity) = result.unwrap();
-        assert_eq!(capacity.available, 70);
-
-        // Should not find if we need more than 70
-        let result = cache.find_supplier(42, 71, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_none());
+        let candidate = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(candidate.available, 70);
+        assert!(
+            cache
+                .find_supplier(42, 71, GlobalPosition::at_origin(0, 0))
+                .is_none()
+        );
     }
 
     #[test]
-    fn decrement_capacity_removes_when_zero() {
+    fn decrement_capacity_keeps_zero_tombstone() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             50,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
-
-        cache.apply_updates(&updates, 0);
+        )]);
         assert_eq!(cache.len(), 1);
 
-        // Decrement by exactly 50
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 50);
-
-        // Entry should be removed
-        assert_eq!(cache.len(), 0);
-        let result = cache.find_supplier(42, 1, GlobalPosition::at_origin(0, 0));
-        assert!(result.is_none());
+        // Decrement by exactly 50: the row is KEPT at zero as a stamped
+        // tombstone (§2c), not removed — a removed row would lose its stamp.
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 50, 1);
+        assert_eq!(cache.len(), 1, "the zeroed row is kept as a tombstone");
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .is_none(),
+            "the find-path zero-guard skips the tombstone"
+        );
     }
 
     #[test]
-    fn decrement_capacity_saturates_at_zero() {
+    fn decrement_capacity_saturates_keeps_tombstone() {
         let mut cache = SupplierCache::new();
-
-        let updates = vec![make_capacity_update(
+        cache.apply_updates(&[make_capacity_update(
             make_station(0, 0),
             StationSlotId(0),
             42,
             30,
             GlobalPosition::at_origin(10, 0),
             0,
-        )];
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Decrement by more than available
-        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 100);
-
-        // Entry should be removed (saturated to 0)
-        assert_eq!(cache.len(), 0);
+        cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 100, 1);
+        // Saturated to zero, kept as a tombstone.
+        assert_eq!(cache.len(), 1);
+        assert!(
+            cache
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .is_none()
+        );
     }
 
     /// Creates a CapacityUpdate with custom global drone settings.
@@ -784,109 +949,86 @@ mod tests {
     #[test]
     fn find_supplier_any_global_position_same_global_position_first() {
         let mut cache = SupplierCache::new();
-
-        // Same global position supplier (preferred)
-        let updates = vec![make_capacity_update_with_global(
+        cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             0,
-            2, // global drones
-        )];
+            2,
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Demander in same global position should find it
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
-        );
-        assert!(result.is_some());
-        let (station_id, _, _) = result.unwrap();
-        assert_eq!(station_id, make_station(0, 0));
+        let candidate = cache
+            .find_supplier_any_global_position(
+                42,
+                1,
+                GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+            )
+            .unwrap();
+        assert_eq!(candidate.station, make_station(0, 0));
     }
 
     #[test]
     fn find_supplier_any_global_position_cross_global() {
         let mut cache = SupplierCache::new();
-
-        // Supplier at global position 0
-        let updates = vec![make_capacity_update_with_global(
+        cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             0,
-            2, // global drones
-        )];
+            2,
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Demander at global position 1 should find cross-global-position supplier
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
-        );
-        assert!(
-            result.is_some(),
-            "Should find cross-global-position supplier for global transport"
-        );
-        let (station_id, _, _) = result.unwrap();
-        assert_eq!(station_id, make_station(0, 0));
+        let candidate = cache
+            .find_supplier_any_global_position(
+                42,
+                1,
+                GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
+            )
+            .expect("should find cross-global-position supplier for global transport");
+        assert_eq!(candidate.station, make_station(0, 0));
     }
 
     #[test]
     fn find_supplier_any_global_position_cross_dim_no_supplier_drones() {
         let mut cache = SupplierCache::new();
-
-        // Supplier at global position 0 with NO drones at all
-        // The cache should still return this - it's the network's job to decide
-        // whether PULL (demander dispatches) or PUSH (supplier dispatches) is viable.
-        let updates = vec![make_capacity_update_with_global(
+        // No drones at all — the cache still returns it (drone feasibility is
+        // the network's job, not the cache's).
+        cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             0,
-            0, // NO global drones (but demander might have global drones for PULL)
-        )];
+            0,
+        )]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Demander at global position 1 SHOULD find supplier - drone check is not the cache's job
-        // The network determines if PULL/PUSH is feasible based on who has drones.
-        let result = cache.find_supplier_any_global_position(
+        let candidate = cache.find_supplier_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
         );
         assert!(
-            result.is_some(),
-            "Should find cross-global-position supplier (demander might have global drones for PULL)"
+            candidate.is_some(),
+            "cache returns the supplier regardless of drones (demander may PULL)"
         );
-        let (station_id, _, _) = result.unwrap();
-        assert_eq!(station_id, make_station(0, 0));
+        assert_eq!(candidate.unwrap().station, make_station(0, 0));
     }
 
     #[test]
     fn find_supplier_prefers_same_global_position() {
         let mut cache = SupplierCache::new();
-
-        // Supplier at global position 0 (same as demander)
-        // Supplier at global position 1 (different from demander)
-        let updates = vec![
+        cache.apply_updates(&[
             make_capacity_update_with_global(
                 make_station(0, 0),
                 StationSlotId(0),
                 42,
                 100,
-                GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(100, 0)), // global position 0, far
+                GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(100, 0)),
                 0,
                 2,
             ),
@@ -895,32 +1037,25 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(10, 0)), // global position 1, close but different global pos
+                GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(10, 0)),
                 0,
                 2,
             ),
-        ];
+        ]);
 
-        cache.apply_updates(&updates, 0);
-
-        // Demander at global position 0 should prefer same-global-position supplier even if farther
-        let result = cache.find_supplier_any_global_position(
-            42,
-            1,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
-        );
-        assert!(result.is_some());
-        let (station_id, _, _) = result.unwrap();
+        let candidate = cache
+            .find_supplier_any_global_position(
+                42,
+                1,
+                GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+            )
+            .unwrap();
         assert_eq!(
-            station_id,
+            candidate.station,
             make_station(0, 0),
-            "Should prefer same-global-position supplier"
+            "should prefer same-global-position supplier even if farther"
         );
     }
-
-    // =========================================================================
-    // Tests for find_push_suppliers_any_global_position
-    // =========================================================================
 
     fn base_push_capacity_update() -> CapacityUpdate {
         CapacityUpdate {
@@ -938,30 +1073,25 @@ mod tests {
         }
     }
 
+    fn round_trip_energy(distance: TransportDistance) -> CompactEnergy {
+        match distance {
+            TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
+            TransportDistance::Global(_) => 200,
+        }
+    }
+
     #[test]
     fn find_push_suppliers_any_global_position_same_global_position() {
         let mut cache = SupplierCache::new();
-
-        // Push-enabled supplier at same global position with local drones
-        let updates = vec![CapacityUpdate {
+        cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
-            available_local_drones: 2, // local drones
-            available_energy: 1000,    // enough energy
+            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            available_local_drones: 2,
+            available_energy: 1000,
             ..base_push_capacity_update()
-        }];
+        }]);
 
-        cache.apply_updates(&updates, 0);
-
-        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
-            match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
-                TransportDistance::Global(_) => 200,
-            }
-        };
-
-        // Demander in same global position should find the supplier
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
@@ -969,135 +1099,96 @@ mod tests {
             round_trip_energy,
         );
         assert_eq!(results.len(), 1);
-        assert_eq!(results[0].0, make_station(0, 0));
+        assert_eq!(results[0].station, make_station(0, 0));
     }
 
     #[test]
     fn find_push_suppliers_any_global_position_cross_global() {
         let mut cache = SupplierCache::new();
-
-        // Push-enabled supplier at global position 0 with global drones
-        let updates = vec![CapacityUpdate {
+        cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
-            available_global_drones: 2, // global drones available
-            available_energy: 500,      // enough energy for global round-trip (100 * 2 = 200)
+            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            available_global_drones: 2,
+            available_energy: 500,
             ..base_push_capacity_update()
-        }];
+        }]);
 
-        cache.apply_updates(&updates, 0);
-
-        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
-            match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
-                TransportDistance::Global(_) => 200,
-            }
-        };
-
-        // Demander at global position 1 should find cross-global-position supplier via global transport
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)), // different global posension
+            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
         );
         assert_eq!(
             results.len(),
             1,
-            "Should find cross-global-position push supplier"
+            "should find cross-global-position push supplier"
         );
-        assert_eq!(results[0].0, make_station(0, 0));
+        assert_eq!(results[0].station, make_station(0, 0));
     }
 
     #[test]
     fn find_push_suppliers_any_global_position_requires_global_drones_for_cross_global() {
         let mut cache = SupplierCache::new();
-
-        // Push-enabled supplier at global position 0 with NO global drones
-        let updates = vec![CapacityUpdate {
+        cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
-            available_local_drones: 2, // local drones only
-            available_energy: 500,     // energy
+            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            available_local_drones: 2,
+            available_energy: 500,
             ..base_push_capacity_update()
-        }];
+        }]);
 
-        cache.apply_updates(&updates, 0);
-
-        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
-            match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
-                TransportDistance::Global(_) => 200,
-            }
-        };
-
-        // Demander at global position 1 should NOT find supplier (no global drones)
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)), // different global posension
+            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
         );
         assert!(
             results.is_empty(),
-            "Should not find cross-global-position push supplier without global drones"
+            "no cross-global-position push supplier without global drones"
         );
     }
 
     #[test]
     fn find_push_suppliers_any_global_position_requires_energy_for_global() {
         let mut cache = SupplierCache::new();
-
-        // Push-enabled supplier with global drones but insufficient energy
-        let updates = vec![CapacityUpdate {
+        cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)), // global position 0
-            available_global_drones: 2, // global drones
-            available_energy: 150,      // NOT enough for global round-trip (100 * 2 = 200)
+            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            available_global_drones: 2,
+            available_energy: 150,
             ..base_push_capacity_update()
-        }];
+        }]);
 
-        cache.apply_updates(&updates, 0);
-
-        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
-            match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
-                TransportDistance::Global(_) => 200,
-            }
-        };
-
-        // Demander at global position 1 should NOT find supplier (insufficient energy)
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
-            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)), // different global posension
+            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
         );
         assert!(
             results.is_empty(),
-            "Should not find cross-global-position push supplier with insufficient energy"
+            "no cross-global-position push supplier with insufficient energy"
         );
     }
 
     #[test]
     fn find_push_suppliers_any_global_position_prefers_same_global_position() {
         let mut cache = SupplierCache::new();
-
-        // Same-global-position supplier (should be preferred/first)
-        // Cross-global-position supplier with global (should be included but after same-global-pos)
-        let updates = vec![
+        cache.apply_updates(&[
             CapacityUpdate {
                 item_type: 42,
                 available: 100,
                 coordinates: GlobalPosition::new(
                     WorldCoords::new(0, 0, 0),
                     LocalCoords::new(50, 0),
-                ), // global position 0, far
-                available_local_drones: 2, // local drones
-                available_energy: 1000,    // energy
+                ),
+                available_local_drones: 2,
+                available_energy: 1000,
                 ..base_push_capacity_update()
             },
             CapacityUpdate {
@@ -1107,46 +1198,30 @@ mod tests {
                 coordinates: GlobalPosition::new(
                     WorldCoords::new(1, 0, 0),
                     LocalCoords::new(10, 0),
-                ), // global position 1
-                available_global_drones: 2, // global drones
-                available_energy: 1000,     // energy
+                ),
+                available_global_drones: 2,
+                available_energy: 1000,
                 ..base_push_capacity_update()
             },
-        ];
+        ]);
 
-        cache.apply_updates(&updates, 0);
-
-        let round_trip_energy = |distance: TransportDistance| -> CompactEnergy {
-            match distance {
-                TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
-                TransportDistance::Global(_) => 200,
-            }
-        };
-
-        // Demander at global position 0 should get both suppliers, with same-global-position first
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
         );
+        assert_eq!(results.len(), 2);
         assert_eq!(
-            results.len(),
-            2,
-            "Should find both same-global-position and cross-global-position suppliers"
-        );
-        assert_eq!(
-            results[0].0,
+            results[0].station,
             make_station(0, 0),
-            "Same-global-position supplier should be first"
+            "same-global-position supplier first"
         );
         assert_eq!(
-            results[1].0,
+            results[1].station,
             make_station(1, 0),
-            "Cross-global-position supplier should be second"
+            "cross-global-position supplier second"
         );
-        // Cross-global-position should have actual global distance (global coords (0,0,0) vs (1,0,0) = 1.0)
-        assert!((results[1].3 - 1.0).abs() < 0.01);
     }
 
     #[test]
@@ -1154,7 +1229,7 @@ mod tests {
         let mut cache = SupplierCache::new();
         let removed_supplier = make_station(0, 0);
         let surviving_supplier = make_station(1, 0);
-        let updates = vec![
+        cache.apply_updates(&[
             make_capacity_update(
                 removed_supplier,
                 StationSlotId(0),
@@ -1179,34 +1254,37 @@ mod tests {
                 GlobalPosition::at_origin(10, 0),
                 0,
             ),
-        ];
-        cache.apply_updates(&updates, 0);
+        ]);
         assert_eq!(cache.len(), 3);
 
         let removed: std::collections::BTreeSet<SegmentId> =
             std::iter::once(removed_supplier.segment).collect();
+        // Returns the dropped-ROW count (2 rows) — the dropped station meta
+        // is NOT counted (§2a scrub-count semantics).
         let dropped = cache.scrub_for_removed_segments(&removed);
-
-        assert_eq!(dropped, 2, "both slots on the removed segment drop");
+        assert_eq!(
+            dropped, 2,
+            "both rows on the removed segment drop (metas not counted)"
+        );
         assert_eq!(cache.len(), 1);
         assert!(
             cache
                 .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
-                .is_some_and(|(station, _, _)| station == surviving_supplier),
+                .is_some_and(|c| c.station == surviving_supplier),
             "the surviving segment's supplier remains findable"
         );
     }
 
-    /// `drop_supplier_slot_entries` (§2g config-change scrub) drops
-    /// exactly the named `(station, slot)` row regardless of item type,
-    /// leaving sibling slots on the same station and the same slot id on
-    /// other stations untouched; a re-drop reports zero (idempotent).
+    /// `drop_supplier_slot_entries` (§2g config-change scrub) drops exactly
+    /// the named `(station, slot)` row regardless of item type, **leaves the
+    /// station meta** (so the station's other slots stay findable), leaves
+    /// sibling slots / other stations untouched, and a re-drop reports zero.
     #[test]
     fn drop_supplier_slot_entries_drops_only_the_named_slot() {
         let mut cache = SupplierCache::new();
         let station = make_station(0, 0);
         let other_station = make_station(1, 0);
-        let updates = vec![
+        cache.apply_updates(&[
             make_capacity_update(
                 station,
                 StationSlotId(0),
@@ -1231,38 +1309,236 @@ mod tests {
                 GlobalPosition::at_origin(10, 0),
                 0,
             ),
-        ];
-        cache.apply_updates(&updates, 0);
+        ]);
         assert_eq!(cache.len(), 3);
 
         let dropped = cache.drop_supplier_slot_entries(station, StationSlotId(0));
         assert_eq!(dropped, 1, "exactly the (station, slot 0) row drops");
         assert_eq!(cache.len(), 2);
 
+        // The station meta survives (config scrub leaves it), so the
+        // station's sibling slot is still findable (its candidate joins the
+        // surviving meta).
         assert!(
             cache
                 .find_supplier(7, 1, GlobalPosition::at_origin(0, 0))
-                .is_some_and(|(s, slot, _)| s == station && slot == StationSlotId(1)),
-            "the station's sibling slot is untouched"
+                .is_some_and(|c| c.station == station && c.slot == StationSlotId(1)),
+            "the station's sibling slot is untouched (meta retained)"
         );
         assert!(
             cache
                 .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
-                .is_some_and(|(s, _, _)| s == other_station),
+                .is_some_and(|c| c.station == other_station),
             "the same slot id on a different station is untouched"
         );
         assert!(
             cache
                 .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
-                .is_some_and(|(s, _, _)| s == other_station),
-            "with the closer item-42 slot dropped, the match falls through \
-             to the farther station — proving the dropped row is gone"
+                .is_some_and(|c| c.station == other_station),
+            "with the closer item-42 slot dropped, the match falls through to the farther station"
         );
 
         assert_eq!(
             cache.drop_supplier_slot_entries(station, StationSlotId(0)),
             0,
             "re-dropping an already-scrubbed slot reports zero"
+        );
+    }
+
+    // =========================================================================
+    // §2a per-scope stamp tests (158-i-b)
+    // =========================================================================
+
+    fn available_of(cache: &SupplierCache) -> Option<u16> {
+        cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .map(|c| c.available)
+    }
+
+    /// A stale (older-tick) update is ignored; an equal-tick update is
+    /// accepted (a `post_core` snapshot reflects the same tick's
+    /// reservations and must beat a decrement stamped that tick).
+    #[test]
+    fn stale_update_ignored_equal_tick_accepted() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 100, 2, 1000, 5)]);
+        assert_eq!(available_of(&cache), Some(100));
+
+        cache.apply_updates(&[cap(st, 40, 2, 1000, 3)]);
+        assert_eq!(available_of(&cache), Some(100), "older-tick update ignored");
+
+        cache.apply_updates(&[cap(st, 70, 2, 1000, 5)]);
+        assert_eq!(available_of(&cache), Some(70), "equal-tick update accepted");
+
+        cache.apply_updates(&[cap(st, 55, 2, 1000, 6)]);
+        assert_eq!(available_of(&cache), Some(55), "fresher update accepted");
+    }
+
+    /// Scope-split: a snapshot fresh for the slot row but stale for the
+    /// station drone meta updates cargo while HOLDING the anticipated drone
+    /// decrement (round-1 MF1's churn vector) — and energy updates on its
+    /// own fresh clock.
+    #[test]
+    fn scope_split_merge_holds_drones_while_updating_cargo() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 100, 2, 1000, 5)]);
+        // PUSH drone decrement: drones land at dispatch_tick = 10 (future).
+        cache.decrement_drone_availability(st, TransportMode::Local, 10);
+
+        // Snapshot at tick 7: FRESH for the row (7 >= 5) but STALE for the
+        // drone meta (7 < 10) — it re-advertises drones=2 (reservoir hasn't
+        // moved) while a belt has drained cargo to 80.
+        cache.apply_updates(&[cap(st, 80, 2, 900, 7)]);
+
+        let c = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(c.available, 80, "cargo updates on the fresh row");
+        assert_eq!(
+            c.available_local_drones, 1,
+            "the anticipated drone decrement is NOT resurrected by the stale-for-drones snapshot"
+        );
+        assert_eq!(
+            c.available_energy, 900,
+            "energy updates on its own fresh clock"
+        );
+    }
+
+    /// New-row inherit: a sibling slot's first-sighting snapshot inserts the
+    /// row but does NOT disturb the station's anticipated drone meta
+    /// (round-2 MF1's vector — station anticipation survives row insertion).
+    #[test]
+    fn new_sibling_row_does_not_disturb_anticipated_station_meta() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 100, 2, 1000, 5)]);
+        cache.decrement_drone_availability(st, TransportMode::Local, 10); // drones 2 -> 1, stamp 10
+
+        // A sibling slot's FIRST snapshot at tick 7 (stale for the drone
+        // meta): inserts the row but must not overwrite the anticipated
+        // station drone count.
+        cache.apply_updates(&[CapacityUpdate {
+            slot_id: StationSlotId(1),
+            ..cap(st, 50, 2, 1000, 7)
+        }]);
+
+        assert_eq!(cache.len(), 2, "the sibling row is inserted");
+        let c = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(
+            c.available_local_drones, 1,
+            "the sibling row insert leaves the anticipated station drone decrement intact"
+        );
+    }
+
+    /// Tombstone lifecycle: decrement -> 0 keeps a stamped zero row; a stale
+    /// snapshot cannot resurrect it; a fresh positive snapshot refreshes it;
+    /// a fresh zero snapshot removes it.
+    #[test]
+    fn decrement_tombstone_lifecycle() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 50, 2, 1000, 5)]);
+
+        cache.decrement_capacity(42, st, StationSlotId(0), 50, 6); // stamp -> 6
+        assert_eq!(cache.len(), 1, "zeroed row kept as a stamped tombstone");
+        assert!(available_of(&cache).is_none(), "find skips the tombstone");
+
+        // Stale snapshot (tick 5 < stamp 6) cannot resurrect it.
+        cache.apply_updates(&[cap(st, 50, 2, 1000, 5)]);
+        assert!(
+            available_of(&cache).is_none(),
+            "stale snapshot does not resurrect"
+        );
+
+        // Fresh positive snapshot (tick 6 >= stamp 6) refreshes it.
+        cache.apply_updates(&[cap(st, 30, 2, 1000, 6)]);
+        assert_eq!(
+            available_of(&cache),
+            Some(30),
+            "fresh equal-tick snapshot refreshes"
+        );
+
+        // Decrement again, then a fresh zero snapshot removes the row.
+        cache.decrement_capacity(42, st, StationSlotId(0), 30, 7);
+        assert_eq!(cache.len(), 1);
+        cache.apply_updates(&[cap(st, 0, 2, 1000, 8)]);
+        assert_eq!(
+            cache.len(),
+            0,
+            "a fresh zero snapshot removes the row outright"
+        );
+    }
+
+    /// The find-path zero-guard skips a zero tombstone even at `min_qty == 0`
+    /// (the §1g zero-quantity-flight edge).
+    #[test]
+    fn find_skips_zero_row_even_with_min_qty_zero() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 10, 2, 1000, 5)]);
+        cache.decrement_capacity(42, st, StationSlotId(0), 10, 6); // zero tombstone
+
+        assert!(
+            cache
+                .find_supplier(42, 0, GlobalPosition::at_origin(0, 0))
+                .is_none(),
+            "min_qty 0 must not match a zero tombstone"
+        );
+        assert!(
+            cache
+                .find_suppliers_sorted(42, 0, GlobalPosition::at_origin(0, 0))
+                .is_empty()
+        );
+    }
+
+    /// The candidate join carries the slot row (`available`) plus the station
+    /// meta (coordinates / drones / energy).
+    #[test]
+    fn find_joins_row_and_station_meta() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        cache.apply_updates(&[cap(st, 80, 3, 777, 5)]);
+
+        let c = cache
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .unwrap();
+        assert_eq!(c.station, st);
+        assert_eq!(c.slot, StationSlotId(0));
+        assert_eq!(c.available, 80); // row
+        assert_eq!(c.available_local_drones, 3); // meta
+        assert_eq!(c.available_energy, 777); // meta
+        assert_eq!(c.coordinates, GlobalPosition::at_origin(10, 0)); // meta
+    }
+
+    /// The fresh/stamp comparison is wrapping-aware at the `Ticks` boundary:
+    /// a tick that wrapped past `Ticks::MAX` is treated as later, and a
+    /// pre-wrap tick as older.
+    #[test]
+    fn stamp_comparison_wraps_at_ticks_boundary() {
+        let mut cache = SupplierCache::new();
+        let st = make_station(0, 0);
+        let near_max = Ticks::MAX - 5;
+        cache.apply_updates(&[cap(st, 100, 2, 1000, near_max)]);
+
+        // near_max + 10 wraps to tick 4 — still "after" near_max under serial
+        // comparison, so it is accepted.
+        cache.apply_updates(&[cap(st, 60, 2, 1000, 4)]);
+        assert_eq!(
+            available_of(&cache),
+            Some(60),
+            "wrapped-around later tick accepted"
+        );
+
+        // A pre-wrap tick (near_max - 1) is older than the current stamp (4).
+        cache.apply_updates(&[cap(st, 20, 2, 1000, near_max - 1)]);
+        assert_eq!(
+            available_of(&cache),
+            Some(60),
+            "pre-wrap older tick ignored"
         );
     }
 }
