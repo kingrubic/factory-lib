@@ -2624,6 +2624,20 @@ impl SpatialSim {
         drone_apply_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
+        // Scheduler decide-cost (`T_sched`) for the pipeline-overlap
+        // analysis (GH #171). Runs on the `drone-scheduler` worker
+        // thread, so a tracing capture shows it on its own track,
+        // concurrent with `world_tick` (the core tick) — and
+        // `decide_tick == world_tick.tick` for the tick they overlap, so
+        // the two durations line up. Read one against the other to see
+        // whether the scheduler fits inside the core tick (free under the
+        // pipeline) or runs past it (scheduler-bound).
+        let _span = info_span!(
+            "scheduler_decide",
+            networks = drone_networks.len(),
+            decide_tick = decide_tick,
+        )
+        .entered();
         let mut outputs = NetworkOutputs::default();
 
         // Iterate the **real** `DroneNetworkId` carried per entry (from
