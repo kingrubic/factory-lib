@@ -11,7 +11,9 @@
 
 use crate::network::CancelBatch;
 use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
+use factory_types::DroneNetworkId;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+use std::collections::BTreeMap;
 
 /// Pending messages collected from segments before parallel execution.
 ///
@@ -37,6 +39,87 @@ impl CollectedPending {
             dispatch_failures,
         } = self;
         capacity.is_empty() && demand_requests.is_empty() && dispatch_failures.is_empty()
+    }
+
+    /// Bins each of the three message vectors by `network_id` in one
+    /// stable pass, so the per-network scheduler loop reads its own bin
+    /// in O(log networks) instead of rescanning all three vectors per
+    /// network (the old O(networks × messages) filter — GH #161).
+    /// Consumes `self`: the messages are MOVED into the bins, not
+    /// cloned. See [`BinnedPending`] for the load-bearing
+    /// order-preservation contract.
+    pub(crate) fn bin_by_network(self) -> BinnedPending {
+        // Destructure so adding a field forces this binning to be
+        // revisited.
+        let Self {
+            capacity,
+            demand_requests,
+            dispatch_failures,
+        } = self;
+        let mut binned = BinnedPending::default();
+        for u in capacity {
+            binned.capacity.entry(u.network_id).or_default().push(u);
+        }
+        for r in demand_requests {
+            binned
+                .demand_requests
+                .entry(r.network_id)
+                .or_default()
+                .push(r);
+        }
+        for f in dispatch_failures {
+            binned
+                .dispatch_failures
+                .entry(f.network_id)
+                .or_default()
+                .push(f);
+        }
+        binned
+    }
+}
+
+/// [`CollectedPending`] re-binned by `network_id` for the per-network
+/// scheduler loop, built by [`CollectedPending::bin_by_network`].
+///
+/// **Within-bin order is load-bearing.** Each bin preserves the
+/// messages' original `CollectedPending` order — a stable partition (one
+/// forward pass with `push`; the `BTreeMap` only orders the keys, never
+/// the values within a key). The scheduler's `find_supplier` tie-breaks
+/// by iteration order and `decrement_capacity` mutates between
+/// iterations, so the within-network message order is
+/// lockstep-significant: the bins reproduce exactly what the old
+/// per-network `filter(|m| m.network_id == id).cloned().collect()`
+/// yielded, keeping the drone parity goldens byte-identical.
+#[derive(Default)]
+pub(crate) struct BinnedPending {
+    capacity: BTreeMap<DroneNetworkId, Vec<CapacityUpdate>>,
+    demand_requests: BTreeMap<DroneNetworkId, Vec<DemandRequest>>,
+    dispatch_failures: BTreeMap<DroneNetworkId, Vec<DispatchFailure>>,
+}
+
+impl BinnedPending {
+    /// Removes and returns `network_id`'s `(capacity, demand_requests,
+    /// dispatch_failures)` bins, leaving empties for a network with no
+    /// messages. Each network appears once in the scheduler loop, so a
+    /// bin is taken at most once; messages whose `network_id` matches no
+    /// scheduled network stay un-taken and drop with the
+    /// `BinnedPending` — exactly as the old filter silently dropped a
+    /// non-matching message.
+    pub(crate) fn take(
+        &mut self,
+        network_id: DroneNetworkId,
+    ) -> (
+        Vec<CapacityUpdate>,
+        Vec<DemandRequest>,
+        Vec<DispatchFailure>,
+    ) {
+        (
+            self.capacity.remove(&network_id).unwrap_or_default(),
+            self.demand_requests.remove(&network_id).unwrap_or_default(),
+            self.dispatch_failures
+                .remove(&network_id)
+                .unwrap_or_default(),
+        )
     }
 }
 

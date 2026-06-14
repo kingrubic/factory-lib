@@ -2706,34 +2706,20 @@ impl SpatialSim {
         // `DenseMap` could have holes and the index would mis-map
         // networks; today there is no remove path so this is a no-op
         // fix on current behavior (the parity goldens are unaffected).
+        // Bin the collected segment messages by `network_id` in one
+        // stable pass up front, so each network reads its own bin in
+        // O(log networks) instead of rescanning all three vectors
+        // (GH #161). `collected` is consumed here and dropped at return —
+        // the scheduler's inputs are not echoed into `outputs`.
+        let mut binned = collected.bin_by_network();
         for (network_id, network_arc) in drone_networks {
             let network_id = *network_id;
-            // Filter the collected segment messages for this network.
-            // `collected` is consumed here and dropped at return — the
-            // scheduler's inputs are not echoed into `outputs`.
-            // O(networks × messages): each network rescans all three
-            // collected vectors. One-time binning by `network_id` is
-            // the scaling fix if network count grows — deferred, GH #161.
-            let network_capacity: Vec<_> = collected
-                .capacity
-                .iter()
-                .filter(|u| u.network_id == network_id)
-                .cloned()
-                .collect();
-            let network_demand_requests: Vec<_> = collected
-                .demand_requests
-                .iter()
-                .filter(|r| r.network_id == network_id)
-                .cloned()
-                .collect();
-            // Filter dispatch failures by network_id, like the other
-            // two message kinds.
-            let network_failures: Vec<_> = collected
-                .dispatch_failures
-                .iter()
-                .filter(|f| f.network_id == network_id)
-                .cloned()
-                .collect();
+            // Take this network's bins. The stable partition preserves
+            // each vector's original collected order (see `BinnedPending`),
+            // so the scheduler's input order is byte-identical to the old
+            // per-network filter.
+            let (network_capacity, network_demand_requests, network_failures) =
+                binned.take(network_id);
 
             let mut network = network_arc.lock().expect("lock poisoned");
 
