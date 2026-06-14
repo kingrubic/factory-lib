@@ -1769,6 +1769,11 @@ impl SpatialSim {
             // is collected here and asserted AFTER the segment lock drops —
             // a `debug_assert!` panic under the lock would poison the `Mutex`.
             let mut outgoing_release_underflow = false;
+            // Whether this segment's sweep released any supplier's outgoing
+            // reservation (raising `available_to_supply`). Carried out of the
+            // segment block below — where `released_suppliers` is scoped — to
+            // the spatial re-lock, which arms the periodic capacity broadcast.
+            let mut released_any = false;
             if let Some(seg_arc) = core.segment_arc(*seg_id) {
                 let mut seg = seg_arc.lock().expect("segment lock poisoned");
                 // `sweep_effects` returns the swept entries so
@@ -1888,6 +1893,7 @@ impl SpatialSim {
                 // `mark_stations_dirty_batch` above.
                 if !released_suppliers.is_empty() {
                     seg.mark_stations_dirty_batch(&released_suppliers);
+                    released_any = true;
                 }
                 // A release raises `available_to_supply` without a raw
                 // `item_count` transition, so the normal `became_non_empty`
@@ -1914,6 +1920,15 @@ impl SpatialSim {
             );
             if let Some(spatial_mut) = self.segment_spatial.get(seg_id) {
                 let mut sp = spatial_mut.lock().expect("spatial lock poisoned");
+                // If this segment's sweep freed a supplier reservation, arm
+                // its periodic capacity broadcast to fire at this tick's
+                // `post_core`. The periodic already runs post-wave and
+                // post-Dispatch — the correct read point for the freed
+                // capacity — so the early fire re-advertises it ~1 tick after
+                // the cancel instead of at the next scheduled periodic.
+                if released_any {
+                    sp.drone_queues_mut().arm_broadcast_countdown();
+                }
                 let swept_spatial = sp.sweep_scheduler_events(op.correlation, masks.spatial);
                 // Capture the original Return event from
                 // `op.flight.src_segment` for the Converted re-queue

@@ -286,6 +286,19 @@ impl DroneQueues {
     pub fn reset_broadcast_countdown(&mut self) {
         self.capacity_broadcast_countdown = CAPACITY_BROADCAST_INTERVAL;
     }
+
+    /// Arms the capacity broadcast to fire on the next `post_core` by setting
+    /// the countdown to 1: the next `tick_broadcast_countdown` drives it to 0,
+    /// `should_broadcast_capacity` then returns true, and the broadcast path
+    /// re-arms to the full interval through `reset_broadcast_countdown`. The
+    /// cancel lane uses this to re-advertise a supplier whose outgoing
+    /// reservation a flight cancellation released, so the freed capacity
+    /// re-enters scheduler matching ~1 tick after the cancel instead of
+    /// waiting up to a full `CAPACITY_BROADCAST_INTERVAL` for the next
+    /// scheduled periodic.
+    pub fn arm_broadcast_countdown(&mut self) {
+        self.capacity_broadcast_countdown = 1;
+    }
 }
 
 #[cfg(test)]
@@ -443,6 +456,32 @@ mod tests {
         assert!(q.should_broadcast_capacity());
         q.reset_broadcast_countdown();
         assert!(!q.should_broadcast_capacity());
+    }
+
+    #[test]
+    fn arm_broadcast_countdown_fires_on_next_tick_then_rearms() {
+        let mut q = DroneQueues::new();
+        // Move the countdown to mid-interval so the arm — not the natural
+        // periodic — is what triggers the next fire.
+        q.tick_broadcast_countdown();
+        q.tick_broadcast_countdown();
+        assert!(!q.should_broadcast_capacity(), "mid-interval, not yet due");
+
+        // Arm: countdown = 1, still not due until the next tick.
+        q.arm_broadcast_countdown();
+        assert!(!q.should_broadcast_capacity(), "armed but not yet ticked");
+        q.tick_broadcast_countdown();
+        assert!(
+            q.should_broadcast_capacity(),
+            "the arm fires the broadcast on the very next post_core tick"
+        );
+
+        // The broadcast path re-arms to the full interval.
+        q.reset_broadcast_countdown();
+        assert!(
+            !q.should_broadcast_capacity(),
+            "re-armed to the full interval"
+        );
     }
 
     fn cap_for(supplier: StationRef, slot: StationSlotId) -> CapacityUpdate {

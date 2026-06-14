@@ -226,6 +226,71 @@ fn converted_releases_outgoing_reservation() {
     assert_eq!(supplier_item_pair(&universe, supplier_seg, 0), (50, 0));
 }
 
+/// A cancel that releases a supplier's outgoing reservation arms that
+/// segment's periodic capacity broadcast to fire at the cancel tick's
+/// `post_core`, re-advertising the freed capacity ~1 tick later instead of
+/// waiting up to a full `CAPACITY_BROADCAST_INTERVAL` (10 ticks) for the next
+/// scheduled periodic. Observed via the sibling (demander) segment's supplier
+/// cache, which the post_core scatter populates only when a broadcast fires;
+/// a no-cancel negative control confirms no broadcast lands by the cancel tick
+/// on its own.
+#[test]
+fn cancel_release_pokes_early_capacity_broadcast() {
+    fn sibling_cache_empty(spatial: &SpatialSim, demander_seg: SegmentId) -> bool {
+        spatial
+            .segment_spatial(demander_seg)
+            .unwrap()
+            .lock()
+            .unwrap()
+            .drone_queues()
+            .supplier_cache()
+            .is_empty()
+    }
+
+    // Dispatch far out so the Withdraw never fires before the cancel; the
+    // cancel tick (+3) is well short of the first natural periodic (~10).
+    let (mut universe, mut spatial, supplier_seg, demander_seg) = setup_with_items(50);
+    let dispatch_tick = universe.current_tick() + 50;
+    let flight = push_flight(supplier_seg, demander_seg, dispatch_tick, 10, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+    assert_eq!(supplier_item_pair(&universe, supplier_seg, 0), (50, 10));
+    assert!(
+        sibling_cache_empty(&spatial, demander_seg),
+        "no broadcast has fired yet"
+    );
+
+    let cancel_tick = universe.current_tick() + 3;
+    spatial.queue_cancel(owner_cancel(&flight, demander_seg, cancel_tick));
+    while universe.current_tick() < cancel_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    // Reservation released, and the early broadcast reached the sibling cache.
+    assert_eq!(
+        supplier_item_pair(&universe, supplier_seg, 0),
+        (50, 0),
+        "cancel released the outgoing reservation"
+    );
+    assert!(
+        !sibling_cache_empty(&spatial, demander_seg),
+        "the cancel-release poke fired the periodic at the cancel tick: the \
+         freed capacity reached the sibling cache before any natural periodic"
+    );
+
+    // Negative control: identical flight, NO cancel — the sibling cache is
+    // still empty at the same tick (no natural periodic has fired yet), so the
+    // population above is attributable to the poke.
+    let (mut universe2, mut spatial2, supplier_seg2, demander_seg2) = setup_with_items(50);
+    let f2 = push_flight(supplier_seg2, demander_seg2, dispatch_tick, 10, 1);
+    spatial2.enqueue_flight_events(&universe2, &f2);
+    while universe2.current_tick() < cancel_tick + 1 {
+        spatial2.tick(&mut universe2);
+    }
+    assert!(
+        sibling_cache_empty(&spatial2, demander_seg2),
+        "without the cancel, no broadcast lands by the cancel tick"
+    );
+}
+
 /// Server-batched ingress reserves outgoing for every committed flight.
 #[test]
 fn enqueue_outputs_reserves_in_batched_path() {
