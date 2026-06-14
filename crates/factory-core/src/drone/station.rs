@@ -1082,6 +1082,23 @@ impl SegmentStationArrays {
         self.configs.get(id.idx())
     }
 
+    /// Returns one slot's currently-configured `item_type`, or `None` if
+    /// the station/slot is out of range or the slot has no item type.
+    ///
+    /// The flight pipeline uses this to validate that an in-flight pickup
+    /// still matches the slot's configuration: the queued `PortWithdraw`
+    /// is type-blind (`remove_items` drains whatever the slot holds), so a
+    /// flight decided against item A must be dropped if the slot was
+    /// re-typed to B between the decision and the withdraw — otherwise the
+    /// pickup removes B and the flight delivers it as A.
+    #[inline]
+    pub fn slot_item_type(&self, id: StationId, slot: StationSlotId) -> Option<ItemType> {
+        self.configs
+            .get(id.idx())
+            .and_then(|cfg| cfg.slots.get(slot.0 as usize))
+            .and_then(|slot_cfg| slot_cfg.item_type)
+    }
+
     /// Sets the `item_type` on one slot of a station.
     ///
     /// Returns the previous `Option<ItemType>`, or `None` if the station or
@@ -1237,6 +1254,24 @@ impl SegmentStationArrays {
             if was_full && slots.item_count_unchecked(sl) < capacity {
                 slots.set_became_non_full(sl);
             }
+        }
+    }
+
+    /// Releases an outgoing reservation by `quantity` WITHOUT removing
+    /// items — the cross-item-withdrawal guard's release of an abandoned
+    /// pickup. When a supply slot is re-typed mid-flight, the type-blind
+    /// withdraw is skipped (it would otherwise drain the slot's new stock),
+    /// but the flight's `reserved_outgoing` claim must still be freed.
+    /// `available_to_supply` rises by `quantity`; `item_count` is untouched.
+    /// A nonexistent station/slot is a silent no-op.
+    pub fn release_outgoing_reservation(
+        &mut self,
+        station_id: StationId,
+        slot_id: StationSlotId,
+        quantity: u16,
+    ) {
+        if let Some(slots) = self.slot_states.get_mut(station_id.idx()) {
+            let _ = slots.clear_outgoing_reservation(slot_id.idx(), quantity);
         }
     }
 

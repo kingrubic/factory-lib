@@ -217,12 +217,12 @@ impl DroneQueues {
         &mut self.supplier_cache
     }
 
-    // === Capacity carrier scrubs (invalidation rule §2g / §2a) ===
+    // === Capacity carrier scrubs (config-change + removal invalidation) ===
 
     /// Drops every parked capacity update for the `(supplier, slot)`
     /// pair from both carrier buffers, returning the dropped count.
     ///
-    /// Used by the config-change scrub (§2g): a between-tick slot-config
+    /// Used by the config-change scrub: a between-tick slot-config
     /// commit lands after `post_core`'s `swap_buffers`, so the previous
     /// tick's old-config update is sitting in `pending_capacity` and
     /// would be collected and re-ingested next `pre_core`, re-inserting
@@ -244,7 +244,7 @@ impl DroneQueues {
     /// Drops every parked capacity update naming `supplier` (all slots)
     /// from both carrier buffers, returning the dropped count.
     ///
-    /// Used by the station-removal scrub (§2a): the supplier's segment
+    /// Used by the station-removal scrub: the supplier's segment
     /// survives the station removal, so a parked update would otherwise
     /// re-insert the removed station into the network cache one tick
     /// after the network-cache scrub.
@@ -461,7 +461,7 @@ mod tests {
         }
     }
 
-    /// The §2g/§2a carrier scrubs drop matching parked updates from
+    /// The carrier scrubs drop matching parked updates from
     /// **both** the `pending` and `outgoing` buffers (the between-tick
     /// re-insertion vector), keying by `(supplier, slot)` or by supplier
     /// alone, and leave every other update intact.

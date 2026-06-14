@@ -150,7 +150,10 @@ impl StationSlotConfig {
         }
     }
 
-    /// Sets the minimum batch size for shipping.
+    /// Sets the minimum batch size for shipping. A value of `0` is treated
+    /// as `1` by demand generation (a request always ships at least one
+    /// item), so it can never produce a zero-quantity request or stall the
+    /// demand-gen loop.
     pub fn with_min_batch_size(mut self, min_batch_size: u16) -> Self {
         debug_assert!(
             self.max_batch_size == 0 || self.max_batch_size >= min_batch_size,

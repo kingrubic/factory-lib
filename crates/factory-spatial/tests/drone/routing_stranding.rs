@@ -1,4 +1,4 @@
-//! GH #169 — transport-mode routing-stranding regression coverage.
+//! Transport-mode routing-stranding regression coverage.
 //!
 //! A demand's PULL-vs-PUSH lane is frozen at demand-gen time from the
 //! demander's instantaneous free-drone count. A drone-owning demander
@@ -10,7 +10,7 @@
 //! the 0-free-drone demand of a drone-owning demander and lets the next
 //! drone-return wake re-gen it as PULL.
 //!
-//! These scenarios pin the behaviors that skip must exhibit (design §8):
+//! These scenarios pin the behaviors that skip must exhibit:
 //! 1. drone-owning demander with a free drone ⇒ generates a PULL flight;
 //! 2. pure-PUSH demander (0 configured drones) ⇒ `owns_drones == false`,
 //!    so it never takes the skip; generates iff a supplier exists;
@@ -77,7 +77,7 @@ fn build_pull_pair(demander_drones: u16) -> (Universe, SpatialSim, SegmentId, Se
     (universe, spatial, supplier, demander)
 }
 
-/// Gate (design §8, case b): a drone-owning demander with a free drone
+/// Gate: a drone-owning demander with a free drone
 /// generates a PULL flight — the skip is NOT taken when `can_pull`.
 #[test]
 fn drone_owning_demander_with_free_drone_generates_pull() {
@@ -101,7 +101,7 @@ fn drone_owning_demander_with_free_drone_generates_pull() {
     );
 }
 
-/// Gate (design §8, case c): a pure-PUSH demander (0 configured drones)
+/// Gate: a pure-PUSH demander (0 configured drones)
 /// has `owns_drones == false`, so it never takes the skip. It is served by
 /// a PUSH-enabled supplier, and gets nothing when no supplier exists — the
 /// `owns_drones == false` path the skip must leave alone.
@@ -191,7 +191,7 @@ fn pure_push_demander_generates_iff_supplier_exists() {
     }
 }
 
-/// Saturated regime (design §8, case a): a single-drone demander driven to
+/// Saturated regime: a single-drone demander driven to
 /// 0-free with live demand. The one drone reaches 0 free the instant it
 /// dispatches, and sustained drain keeps demand actionable while it is out,
 /// so demand-gen takes the `skip_for_pull_recovery` branch and re-gens as
@@ -310,7 +310,7 @@ fn saturated_demander_recovers_via_pull_without_stranding() {
     // skip leaves only the rare irreducible PULL/supplier-timing residual.
     assert!(
         flightless_cancels * 2 <= total_flights,
-        "stranding not controlled (GH #169): {flightless_cancels} flightless \
+        "stranding not controlled: {flightless_cancels} flightless \
          AgedOut cancels vs {total_flights} successful PULL flights — a \
          0-free-drone demander is freezing doomed PUSH demands instead of \
          skipping for PULL recovery",

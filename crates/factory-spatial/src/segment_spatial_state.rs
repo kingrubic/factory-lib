@@ -806,8 +806,14 @@ pub fn generate_demand_requests(
             continue;
         }
 
-        // Process timed wakes
-        if spatial.station_index.wake_at_tick(station_id) <= current_tick {
+        // Process timed wakes. Wrap-safe: a real scheduled wake (not the
+        // `TICK_NEVER` sleep sentinel) fires once `current_tick` has reached
+        // or passed it in serial-tick order — correct across the `u32` wrap,
+        // and identical to a plain `<=` everywhere except the rollover edge.
+        let scheduled = spatial.station_index.wake_at_tick(station_id);
+        if scheduled != factory_types::TICK_NEVER
+            && !factory_types::tick_is_after(scheduled, current_tick)
+        {
             spatial.station_index.wake(station_id);
         }
 
@@ -818,9 +824,10 @@ pub fn generate_demand_requests(
         // No actionable demand → sleep (with timed retry for sub-threshold demand)
         if !port.station_arrays.has_actionable_demand(station_id) {
             if port.station_arrays.has_sub_threshold_demand(station_id) {
-                spatial
-                    .station_index
-                    .schedule_wake(station_id, current_tick + SUB_THRESHOLD_DEMAND_RETRY_TICKS);
+                spatial.station_index.schedule_wake(
+                    station_id,
+                    current_tick.wrapping_add(SUB_THRESHOLD_DEMAND_RETRY_TICKS),
+                );
             }
             spatial.station_index.sleep(station_id);
             continue;
@@ -849,9 +856,12 @@ pub fn generate_demand_requests(
 
         if !generated {
             // Had demand space but no supplier in cache → timed retry
-            spatial
-                .station_index
-                .schedule_wake(station_id, current_tick + CAPACITY_BROADCAST_INTERVAL + 1);
+            spatial.station_index.schedule_wake(
+                station_id,
+                current_tick
+                    .wrapping_add(CAPACITY_BROADCAST_INTERVAL)
+                    .wrapping_add(1),
+            );
         }
     }
 }
@@ -954,8 +964,17 @@ fn process_station_demand_requests(
             effective_max = effective_max.min(max_drone_capacity);
         }
 
+        // Floor the batch threshold at 1: a `min_batch_size` of 0 (the
+        // public slot config does not forbid it, and a wire-carried spec
+        // could too) would otherwise spin this loop forever — `available
+        // >= 0` stays true while `batch` saturates to 0 once availability
+        // is drained, emitting zero-quantity requests without progress.
+        // Flooring makes a 0-min slot behave exactly like a 1-min slot
+        // (terminates, and never emits a zero-quantity request).
+        let min_batch = info.min_batch_size.max(1);
+
         // Emit one sub-request per batch chunk (each gets its own RequestId)
-        while info.available >= info.min_batch_size {
+        while info.available >= min_batch {
             let batch = info.available.min(effective_max);
 
             let request_id = spatial.next_request_id();
@@ -971,7 +990,7 @@ fn process_station_demand_requests(
                 demander_coords,
                 item_type: info.item_type,
                 quantity: batch,
-                min_batch: info.min_batch_size,
+                min_batch,
                 tick,
                 available_local_drones,
                 available_global_drones,
@@ -1140,16 +1159,28 @@ mod tests {
         SegmentId::new(0, 0)
     }
 
-    /// Sets up port + spatial state with one demand station and a seeded supplier cache.
+    /// Sets up port + spatial state with one demand station and a seeded
+    /// supplier cache. Defaults `min_batch_size` to 1 (the common case).
     fn setup_demand_generation_test(
         demand_capacity: u16,
         max_batch_size: u16,
+    ) -> (SegmentPortState, SegmentSpatialState, StationPowerBuffers) {
+        setup_demand_generation_test_with_min_batch(demand_capacity, max_batch_size, 1)
+    }
+
+    /// As [`setup_demand_generation_test`], with an explicit `min_batch_size`
+    /// (0 exercises the demand-gen loop's zero-floor guard).
+    fn setup_demand_generation_test_with_min_batch(
+        demand_capacity: u16,
+        max_batch_size: u16,
+        min_batch_size: u16,
     ) -> (SegmentPortState, SegmentSpatialState, StationPowerBuffers) {
         let mut port = SegmentPortState::new();
         let mut spatial = SegmentSpatialState::new();
         let mut power_buffers = StationPowerBuffers::new();
 
-        let mut slot_config = StationSlotConfig::demand(42, demand_capacity);
+        let mut slot_config =
+            StationSlotConfig::demand(42, demand_capacity).with_min_batch_size(min_batch_size);
         if max_batch_size > 0 {
             slot_config = slot_config.with_max_batch_size(max_batch_size);
         }
@@ -1240,6 +1271,46 @@ mod tests {
         assert_eq!(ids.len(), 4);
 
         assert_eq!(spatial.pending_requests().len(), 4);
+    }
+
+    /// A `min_batch_size` of 0 (constructible via the public slot config, or
+    /// a wire-carried spec) must not stall the demand-gen loop. With the
+    /// zero-floor guard it behaves like `min_batch_size == 1`: the loop
+    /// terminates and every emitted request is positive-quantity. Without
+    /// the guard the loop spins forever (`available >= 0` stays true while
+    /// `batch` saturates to 0), so reaching these assertions AT ALL is the
+    /// regression proof.
+    #[test]
+    fn generate_demand_requests_min_batch_zero_terminates_with_positive_quantities() {
+        let (mut port, mut spatial, power_buffers) =
+            setup_demand_generation_test_with_min_batch(100, 25, 0);
+        let (reg, ids) = empty_registry();
+
+        generate_demand_requests(
+            &mut port,
+            &mut spatial,
+            segment_id(),
+            0,
+            &power_buffers,
+            &reg,
+            &ids,
+        );
+
+        spatial.drone_queues.swap_buffers();
+        let demands: Vec<_> = spatial
+            .drone_queues
+            .drain_pending_demand_requests()
+            .collect();
+        // Behaves like min_batch_size == 1: 100 capacity / 25 max → 4 requests.
+        assert_eq!(
+            demands.len(),
+            4,
+            "min_batch_size 0 generates a finite number of requests",
+        );
+        for demand in &demands {
+            assert!(demand.quantity >= 1, "no zero-quantity request emitted");
+            assert!(demand.min_batch >= 1, "request min_batch floored to 1");
+        }
     }
 
     #[test]

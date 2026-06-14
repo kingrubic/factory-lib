@@ -1623,7 +1623,7 @@ pub struct CommitResult {
     /// reads this (from the normalized `Ok` / `Err.partial_result`) and
     /// scrubs the slot's now-stale supplier advertisement from every
     /// drone-network cache, every per-segment demand-gen cache, and the
-    /// committed segment's capacity carriers (the §2g config-change
+    /// committed segment's capacity carriers (the config-change
     /// invalidation rule). Carries no item type: the old item key is
     /// gone post-rewrite, and a `(station, slot)` retain drops the stale
     /// row whatever its old item was.
@@ -6028,7 +6028,7 @@ fn apply_station_slot_op(
             if prev != new_item_type {
                 let new_filter = new_item_type.map_or(BufferFilter::RejectAll, BufferFilter::Typed);
                 rebuild_station_slot_filters(segment, sid, slot_id, new_filter, result);
-                // §2g: the old item-keyed supplier advertisement for
+                // The old item-keyed supplier advertisement for
                 // this slot is now stale (the periodic rebroadcast keys
                 // by the new item). Record the slot so the spatial-side
                 // commit scrub drops the old key.
@@ -6078,7 +6078,7 @@ fn apply_station_slot_op(
                 rebuild_station_slot_filters(segment, sid, slot_id, new_filter, result);
             }
             if prev_mode != new_mode {
-                // §2g: a mode change can flip the slot's supply
+                // A mode change can flip the slot's supply
                 // eligibility — Supply→Demand/Disabled strands the old
                 // advertisement; the reverse direction makes the scrub a
                 // harmless no-op. Record the slot unconditionally on any

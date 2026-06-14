@@ -2106,6 +2106,36 @@ impl Segment {
                     {
                         continue;
                     }
+                    // Cross-item-withdrawal guard (withdraw-apply half).
+                    // The supply slot may have been re-typed AFTER this
+                    // flight reserved its cargo but before the pickup
+                    // applies (the enqueue-half guard in
+                    // `reserve_flight_outgoing` only covers re-typing
+                    // before enqueue). `remove_items` is type-blind, so
+                    // committing here would drain the slot's now-different
+                    // stock and deliver it as `item`. Release the stale
+                    // outgoing reservation (which the normal `remove_items`
+                    // would have cleared) and skip the withdraw — no
+                    // cross-item removal, no rebroadcast against the stale
+                    // identity. The far-side delivery still deposits
+                    // `item` (the demander gains phantom items the supplier
+                    // never sourced); fully cancelling the in-flight leg on
+                    // a mid-flight re-type is tracked in #170.
+                    if qty > 0
+                        && self
+                            .port_state
+                            .station_arrays
+                            .slot_item_type(st, cp.port.slot)
+                            != Some(item)
+                    {
+                        self.port_state.station_arrays.release_outgoing_reservation(
+                            st,
+                            cp.port.slot,
+                            qty,
+                        );
+                        self.mark_station_dirty(st);
+                        continue;
+                    }
                     self.port_state
                         .station_arrays
                         .remove_items(st, cp.port.slot, qty);

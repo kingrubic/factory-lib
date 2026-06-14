@@ -353,7 +353,7 @@ impl DroneNetwork {
     /// from this network's scheduler cache, returning the dropped
     /// count. The slot-keyed sibling of the per-station drop inside
     /// [`Self::cleanup_for_removed_station`] (step 4); driver-invoked
-    /// from the §2g config-change scrub at commit time, when a supply
+    /// from the config-change scrub at commit time, when a supply
     /// slot's item type or mode changes and its old item-keyed row would
     /// otherwise strand.
     pub fn drop_supplier_slot(&mut self, station: StationRef, slot: StationSlotId) -> usize {
@@ -1051,10 +1051,10 @@ mod tests {
         assert_eq!(network.supplier_cache.len(), 1);
     }
 
-    /// §6.2 resurrection repro (the issue's scenario). Under the
+    /// Resurrection repro (the issue's scenario). Under the
     /// one-tick-deep pipeline the scheduler decrements a matched supplier
     /// stamped at the enqueue tick, and the NEXT pass ingests a snapshot
-    /// generated one batch earlier (pre-reservation). The §2a stamp must
+    /// generated one batch earlier (pre-reservation). The stamp must
     /// block that stale snapshot from resurrecting the pre-reservation
     /// availability — the arrival-order LWW bug this redesign fixes. This
     /// also verifies the stamp WIRING: `fulfill_demand` passes the enqueue
@@ -1109,7 +1109,7 @@ mod tests {
         );
     }
 
-    /// §2b PUSH-path stamp wiring: `fulfill_demand` must stamp the supplier's
+    /// PUSH-path stamp wiring: `fulfill_demand` must stamp the supplier's
     /// drone-count decrement with `dispatch_tick` (the reservoir lands at the
     /// Dispatch apply) and the energy decrement with `enqueue_tick`. Verified
     /// via the meta scope-split: after a PUSH match at enqueue tick 1 with

@@ -42,7 +42,7 @@ use factory_types::{
 };
 
 use super::super::common::{
-    ITEM_A, setup_two_segment_pair, station_slot_add_items_via_queue, supplier_buffer_pair,
+    ITEM_A, ITEM_B, setup_two_segment_pair, station_slot_add_items_via_queue, supplier_buffer_pair,
     synthetic_flight,
 };
 
@@ -1276,5 +1276,132 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
         station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
         20,
         "NEW supplier reserved_outgoing untouched after ABA-skipped cancel-release",
+    );
+}
+
+// =============================================================================
+// X1 / X2 — cross-item-withdrawal guard (a re-typed supply slot must not be
+// drained by a flight decided against its OLD item type).
+//
+// The queued `PortWithdraw` is type-blind (`remove_items` drains whatever the
+// slot holds; the effect's `item` is carried only for the rebroadcast), and a
+// `SetItemType` does NOT bump the station generation, so the ABA gate does not
+// catch a same-station re-type. Without the item-type guard, a flight decided
+// for item A against a slot since re-typed to B would withdraw B stock and
+// deliver it as A. Two windows, two halves of the guard:
+//   X1 — re-typed BEFORE enqueue → rejected at `reserve_flight_outgoing`
+//        (`ItemTypeMismatch`), no reservation, no withdraw. This is the
+//        decide→enqueue window a stale `pending_outputs` flight rides.
+//   X2 — re-typed AFTER enqueue, before pickup → the withdraw-apply half in
+//        `Segment::apply_due_port_effects` releases the stale reservation and
+//        skips the type-blind removal.
+// =============================================================================
+
+/// X1: a flight decided for ITEM_A is enqueued (server `enqueue_outputs`
+/// path) AFTER the supply slot was re-typed ITEM_A→ITEM_B. The enqueue-half
+/// guard must reject it: no outgoing reservation, and no cross-item withdraw
+/// when ticked through dispatch.
+#[test]
+fn x1_enqueue_rejects_flight_after_supplier_retyped() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+        setup_two_segment_pair(2000, 8);
+
+    // Seed the supplier (configured ITEM_A) with stock the type-blind
+    // withdraw could wrongly drain.
+    seed_supply(&mut universe, supplier_seg, 100);
+
+    // Re-type the supply slot ITEM_A→ITEM_B (a user reconfig that lands
+    // before the decided flight enqueues). Config changes; physical stock
+    // stays.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    spatial
+        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .unwrap()
+        .unwrap();
+    let pre = station_item_count(&universe, supplier_seg, StationId::new(0));
+
+    // A flight decided (pre-reconfig) for ITEM_A now enqueues against the
+    // re-typed slot via the server/`pending_outputs` path.
+    let dispatch_tick = universe.current_tick() + 2;
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 1, 200, 7, 1);
+    assert_eq!(
+        flight.item_type, ITEM_A,
+        "fixture: the flight carries the OLD item"
+    );
+    spatial.enqueue_outputs(
+        &universe,
+        &mut NetworkOutputs {
+            flights: vec![flight],
+            ..Default::default()
+        },
+    );
+
+    // Rejected at the outgoing reserve → no reservation taken (an ungated
+    // enqueue would reserve 7 against the now-ITEM_B slot).
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        0,
+        "flight rejected at enqueue — no cross-item reservation against the re-typed slot",
+    );
+
+    // No PortWithdraw was queued, so the stock is untouched through dispatch.
+    while universe.current_tick() < dispatch_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        pre,
+        "supplier stock untouched — no type-blind cross-item withdrawal",
+    );
+}
+
+/// X2: a flight decided for ITEM_A reserves while the slot is still ITEM_A,
+/// then the slot is re-typed ITEM_A→ITEM_B before the pickup applies. The
+/// withdraw-apply half of the guard must release the stale reservation and
+/// skip the type-blind removal (an ungated apply would drain 7 of the now-
+/// ITEM_B stock and clear the reservation).
+#[test]
+fn x2_withdraw_skipped_after_supplier_retyped_mid_flight() {
+    let (mut universe, mut spatial, supplier_seg, demander_seg, _cid) =
+        setup_two_segment_pair(2000, 8);
+    seed_supply(&mut universe, supplier_seg, 50);
+
+    // Enqueue while the slot is still ITEM_A — the enqueue-half guard passes
+    // and reserves 7.
+    let dispatch_tick = universe.current_tick() + 3;
+    let flight = synthetic_flight(supplier_seg, demander_seg, dispatch_tick, 1, 200, 7, 1);
+    spatial.enqueue_flight_events(&universe, &flight);
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        7,
+        "flight reserved 7 against the still-ITEM_A slot",
+    );
+
+    // Re-type the slot ITEM_A→ITEM_B AFTER enqueue but BEFORE dispatch.
+    let mut batch = SegmentMutationBatch::new();
+    batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    spatial
+        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .unwrap()
+        .unwrap();
+    let pre = station_item_count(&universe, supplier_seg, StationId::new(0));
+
+    // Tick through dispatch: the PortWithdraw fires but the slot is now
+    // ITEM_B != the flight's ITEM_A, so the removal is skipped and the stale
+    // reservation released.
+    while universe.current_tick() < dispatch_tick + 1 {
+        spatial.tick(&mut universe);
+    }
+    assert_eq!(
+        station_item_count(&universe, supplier_seg, StationId::new(0)),
+        pre,
+        "supplier stock untouched — type-blind cross-item withdrawal skipped \
+         (an ungated apply would have drained 7)",
+    );
+    assert_eq!(
+        station_reserved_outgoing(&universe, supplier_seg, StationId::new(0)),
+        0,
+        "stale outgoing reservation released — no capacity leak",
     );
 }

@@ -196,11 +196,22 @@ fn target_station_for(kind: EffectKind, flight: &FlightInfo) -> (SegmentId, Stat
 ///   commit. Drop + roll back energy AND `debug_assert!` at the caller —
 ///   **after the segment lock is released** (a panic under the lock would
 ///   poison the `Mutex`; the no-poison contract).
+/// * `ItemTypeMismatch` — the supplier slot's configured `item_type` no
+///   longer matches the flight's. EXPECTED: a user re-typed the supply
+///   slot (`SetItemType` / a `SetMode` that flips it off supply) between
+///   the scheduler's decision and this enqueue. The queued `PortWithdraw`
+///   is type-blind, so committing here would drain the slot's now-different
+///   stock and deliver it as the flight's original item. Drop quietly
+///   (roll back energy), like `Insufficient`; the demander re-requests
+///   against the slot's new advertisement. This is the enqueue-time half
+///   of the cross-item-withdrawal guard (the withdraw-apply half lives in
+///   `Segment::apply_due_port_effects`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum OutgoingReserveOutcome {
     Reserved,
     Insufficient,
     InvalidSlot,
+    ItemTypeMismatch,
 }
 
 /// Per-disposition cancel-lane masks (split substrate /
@@ -902,6 +913,24 @@ impl SpatialSim {
         match available {
             None => OutgoingReserveOutcome::InvalidSlot,
             Some(avail) if avail < flight.quantity => OutgoingReserveOutcome::Insufficient,
+            // Cross-item-withdrawal guard (enqueue half): if the supply
+            // slot was re-typed since the scheduler decided this flight,
+            // the type-blind `PortWithdraw` would drain the slot's now-
+            // different stock and deliver it as the flight's original
+            // item. Drop the flight before reserving (the demander
+            // re-requests against the new advertisement). Only a
+            // cargo-moving flight (`quantity > 0`) can mis-withdraw — every
+            // scheduler flight does, so the gate fully covers them.
+            Some(_)
+                if flight.quantity > 0
+                    && seg
+                        .port_state()
+                        .station_arrays()
+                        .slot_item_type(supplier_station, supplier_slot)
+                        != Some(flight.item_type) =>
+            {
+                OutgoingReserveOutcome::ItemTypeMismatch
+            }
             Some(_) => {
                 let ok = seg
                     .port_state_mut()
@@ -2092,7 +2121,7 @@ impl SpatialSim {
         // spatial guard. Segment-then-spatial lock order preserved
         // (no segment lock involved; spatial guard already dropped).
         self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
-        // §2a station-removal scrub of the two surfaces
+        // Station-removal scrub of the two surfaces
         // `cleanup_for_removed_station` leaves stale — the universe-wide
         // replicated demand-gen caches and the surviving supplier
         // segment's parked carriers (both pre-existing gaps). Per
@@ -2191,7 +2220,7 @@ impl SpatialSim {
                 self.cleanup_drone_network_for_removed_station(core, network_id, station_ref);
             }
         }
-        // §2a: the network-cache cleanup above (per-station cascade on
+        // The network-cache cleanup above (per-station cascade on
         // the server, wholesale scrub on the mirror) leaves the
         // surviving segments' replicated demand-gen caches stale — scrub
         // the removed segment's suppliers from them. The removed
@@ -2245,7 +2274,7 @@ impl SpatialSim {
         }
     }
 
-    /// §2g config-change scrub for one reconfigured supply slot: drops
+    /// Config-change scrub for one reconfigured supply slot: drops
     /// the slot's now-stale advertisement from all three invalidation
     /// surfaces — every drone-network scheduler cache, every per-segment
     /// demand-gen cache, and the committed segment's capacity carriers.
@@ -3163,6 +3192,14 @@ impl SpatialSim {
                         // Drop it (Pass 1.6 rolls back its energy); the demander
                         // re-requests next broadcast.
                         OutgoingReserveOutcome::Insufficient => {
+                            rejected_flights.insert(flight.request_id);
+                            item_reserve_failed.push(flight);
+                        }
+                        // Supply slot re-typed between decision and enqueue:
+                        // same quiet drop + energy rollback as Insufficient (a
+                        // user-reconfig race, not malformed), so the type-blind
+                        // withdraw never commits cross-item.
+                        OutgoingReserveOutcome::ItemTypeMismatch => {
                             rejected_flights.insert(flight.request_id);
                             item_reserve_failed.push(flight);
                         }
@@ -4217,7 +4254,7 @@ impl SpatialSim {
         for event in core.drain_structural_log_per_commit() {
             self.consume_structural(core, event);
         }
-        // 5. §2g config-change invalidation: scrub stale supplier
+        // 5. Config-change invalidation: scrub stale supplier
         //    advertisements for slots whose item type / mode changed in
         //    this commit. Read the NORMALIZED result so a failed batch's
         //    already-committed slot ops (`partial_result`) are not
@@ -4227,11 +4264,20 @@ impl SpatialSim {
         //    committed segment's carriers; the slot re-advertises under
         //    its new config at the next periodic. Bare callers (no
         //    spatial state) never reach here.
-        let slot_config_changes: Vec<(StationId, StationSlotId)> = result
+        // Dedup into a `BTreeSet` (deterministic order): a slot hit by both
+        // a `SetItemType` and a `SetMode` in one batch appears twice, and
+        // each scrub walks every network + segment, so collapsing duplicates
+        // avoids a redundant O(networks + segments) pass.
+        let slot_config_changes: BTreeSet<(StationId, StationSlotId)> = result
             .as_ref()
             .map(|r| match r {
-                Ok(cr) => cr.slot_config_changes.clone(),
-                Err(cf) => cf.partial_result.slot_config_changes.clone(),
+                Ok(cr) => cr.slot_config_changes.iter().copied().collect(),
+                Err(cf) => cf
+                    .partial_result
+                    .slot_config_changes
+                    .iter()
+                    .copied()
+                    .collect(),
             })
             .unwrap_or_default();
         for (station_id, slot_id) in slot_config_changes {
@@ -4743,7 +4789,7 @@ impl SpatialSim {
              — the station cascade (cascade_drone_state_for_removed_world) must run before \
              the world cache drops"
         );
-        // §2a: scrub the removed world's suppliers from the SURVIVING
+        // Scrub the removed world's suppliers from the SURVIVING
         // segments' replicated demand-gen caches (the removed segments'
         // own caches were just dropped above). Server and mirror both
         // need this — the cascade / network scrub above only touch the

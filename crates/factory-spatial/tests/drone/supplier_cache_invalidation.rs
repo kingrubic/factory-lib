@@ -1,5 +1,4 @@
-//! Three-surface supplier-cache invalidation rule (GH #158 §2a/§2g,
-//! 158-i-a).
+//! Three-surface supplier-cache invalidation rule (GH #158).
 //!
 //! These tests pin the *pre-existing-bug* half of #158: every event that
 //! permanently invalidates a supplier advertisement — a slot-config
@@ -8,7 +7,7 @@
 //! for the network caches + carriers, the unit-tested leaf helpers in
 //! `cache.rs` / `queues.rs`). The per-segment cache is the surface
 //! `has_potential_supplier` reads, so a stale entry here is the
-//! ghost-supplier / cross-item-withdrawal (#165) hazard the rule closes.
+//! ghost-supplier / cross-item-withdrawal hazard the rule closes.
 //!
 //! Inspection is via the public `SpatialSim::with_segment_spatial` →
 //! `drone_queues().supplier_cache()` accessor; single-supplier fixtures
@@ -75,12 +74,12 @@ fn tick_until_cached(
     panic!("supplier for item {item} not cached on segment {seg:?} after {max_ticks} ticks");
 }
 
-/// §2g: re-typing a supply slot's item (`SetStationSlotItemType`) through
+/// Re-typing a supply slot's item (`SetStationSlotItemType`) through
 /// the paired commit scrubs the slot's stale advertisement from **every**
 /// per-segment cache — the supplier's own and the replicated copy on an
 /// unrelated segment — and the stale key never returns (the carrier scrub
 /// prevents a parked update from re-seeding it). This is the
-/// cross-item-withdrawal (#165) precondition being defused: the cache no
+/// cross-item-withdrawal precondition being defused: the cache no
 /// longer points an item-A demand at a now-item-B slot.
 #[test]
 fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
@@ -130,7 +129,7 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
         "precondition: the supplier's own segment also caches ITEM_A",
     );
 
-    // Re-type the supply slot A→B via the PAIRED commit (fires §2g).
+    // Re-type the supply slot A→B via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
     spatial
@@ -173,7 +172,7 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
     );
 }
 
-/// §2a station removal: tombstoning a supplier station whose segment
+/// Station removal: tombstoning a supplier station whose segment
 /// survives scrubs the ghost from every per-segment cache (the
 /// `consume_structural` funnel) — the pre-existing gap that otherwise
 /// leaves `has_potential_supplier` matching a non-existent supplier
@@ -239,7 +238,7 @@ fn station_removal_scrubs_ghost_supplier_from_per_segment_caches() {
     );
 }
 
-/// §2a segment/world removal: removing the supplier's world scrubs the
+/// Segment/world removal: removing the supplier's world scrubs the
 /// removed world's suppliers from **surviving** segments' replicated
 /// caches (the new surviving-segment walk in `remove_world_cache`),
 /// following the production `UniverseOp::RemoveWorld` order (cascade then
@@ -303,7 +302,7 @@ fn world_removal_scrubs_surviving_segment_caches() {
     );
 }
 
-/// §2g via `SetStationSlotMode`: flipping a supply slot off Supply
+/// Via `SetStationSlotMode`: flipping a supply slot off Supply
 /// (Supply→Demand) strands its advertisement (the slot stops
 /// broadcasting), so the scrub must drop it from every per-segment cache
 /// — and, with no re-advertise, it stays gone. Exercises the `SetMode`
@@ -350,7 +349,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
         30,
     );
 
-    // Flip the supply slot to Demand via the PAIRED commit (fires §2g).
+    // Flip the supply slot to Demand via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
     spatial
@@ -377,7 +376,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
     );
 }
 
-/// §2a on a CLIENT MIRROR: the surviving-segment scrub runs symmetrically
+/// On a CLIENT MIRROR: the surviving-segment scrub runs symmetrically
 /// on a mirror. A mirror runs no scheduler and skips the server's station
 /// cascade, so its `RemoveWorld` apply reaches the surviving-segment scrub
 /// only through `remove_world_cache` — pinning the lockstep symmetry of

@@ -300,7 +300,7 @@ pub struct AppliedPortWithdraw {
 /// `CommitResult.slot_config_changes` (an in-process commit-time
 /// channel) rather than this release-mode log, because bare slot-config
 /// commits are legal and the log forbids bare-commit producers — see the
-/// §2g rationale on `CommitResult.slot_config_changes`.
+/// config-change-invalidation rationale on `CommitResult.slot_config_changes`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum StructuralEvent {
     PortAdded(CorePort),
