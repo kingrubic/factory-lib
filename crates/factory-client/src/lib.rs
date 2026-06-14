@@ -1283,6 +1283,7 @@ impl NetworkedClient {
                 self.host.universe_mut(),
                 &mut self.sim_state,
                 &mut self.services,
+                &mut self.spatial,
                 ack,
             ),
             ClientInput::ReceiveSpatialWorldSnapshot { spatial } => {
@@ -3169,32 +3170,57 @@ pub fn handle_subscribe_rejected_inner(
 
 /// Free-fn body for [`ClientInput::ReceiveWorldUnsubscribed`].
 /// Drops the world from the local universe entirely via
-/// [`Universe::remove_world_cache`] and runs [`on_world_removed_inner`]
-/// to scrub every client-side bookkeeping slice (scheduled mutations,
-/// handle mappings, overlay, pending constructions, services caches,
-/// `assigned_worlds`). Re-subscribing later resyncs from scratch via
-/// the per-world snapshot path.
+/// [`SpatialSim::remove_world_cache`] — which wraps core's
+/// `Universe::remove_world_cache` and additionally scrubs the mirror's
+/// drone-network caches and the surviving segments' replicated
+/// demand-gen caches, so the removed world's suppliers don't linger in
+/// the mirror until the next full resync — then runs
+/// [`on_world_removed_inner`] to scrub every client-side bookkeeping
+/// slice (scheduled mutations, handle mappings, overlay, pending
+/// constructions, services caches, `assigned_worlds`). Re-subscribing
+/// later resyncs from scratch via the per-world snapshot path.
+///
+/// Mirrors the `UniverseOp::RemoveWorld` apply path's mode branch: a
+/// self-authoritative (non-mirror) client — e.g. a standalone test
+/// client fed this message through `process` — runs the station-removal
+/// cascade first (flight cleanup + cancel emission), so
+/// `remove_world_cache`'s post-cascade `scrubbed == 0` invariant holds;
+/// a mirror skips the cascade (it emits no cancel ops — it applies the
+/// server's wire cancels) and runs only the cancel-free
+/// `remove_world_cache` scrub. In normal operation only mirrors receive
+/// `WorldUnsubscribed`.
 ///
 /// Idempotent: an `Unsubscribed` ack for a world that's already gone
-/// locally is a true no-op. This covers the flow
-/// where `UniverseOp::RemoveWorld` already applied the cleanup during
-/// the same-tick `ReceiveTick` (via
-/// `apply_scheduled_universe_mutations_impl` →
-/// `on_world_removed_inner`); the subsequent `WorldUnsubscribed`
-/// message has nothing left to scrub.
+/// locally is a true no-op. This covers the flow where
+/// `UniverseOp::RemoveWorld` already applied the cleanup during the
+/// same-tick `ReceiveTick` (via `apply_scheduled_universe_mutations_impl`,
+/// whose `apply_universe_op` runs the same `spatial.remove_world_cache`
+/// scrub before `on_world_removed_inner`); the subsequent
+/// `WorldUnsubscribed` message finds the world already gone
+/// (`remove_world_cache` returns `None`) and has nothing left to scrub.
 #[doc(hidden)]
 pub fn handle_world_unsubscribed_inner(
     universe: &mut Universe,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
+    spatial: &mut SpatialSim,
     ack: WorldUnsubscribed,
 ) -> Vec<ClientOutput> {
-    let outputs = match universe.remove_world_cache(ack.world_id) {
+    // Self-authoritative (non-mirror) clients run the station-removal
+    // cascade BEFORE the scrub, exactly as the `UniverseOp::RemoveWorld`
+    // apply path does (see `apply_universe_op`), so the cascade clears
+    // the network-cache entries the scrub would otherwise find and
+    // `remove_world_cache`'s `scrubbed == 0` server-side assert holds. A
+    // mirror skips this (no local cancel emission).
+    if !spatial.is_client_mirror() {
+        spatial.cascade_drone_state_for_removed_world(universe, ack.world_id);
+    }
+    let outputs = match spatial.remove_world_cache(universe, ack.world_id) {
         Some(removed) => on_world_removed_inner(sim_state, services, removed),
         None => {
-            // Idempotent: the apply path already ran `on_world_removed_inner`,
-            // or the client was never subscribed to
-            // this world. Nothing to scrub.
+            // Idempotent: the apply path already ran the scrub +
+            // `on_world_removed_inner`, or the client was never
+            // subscribed to this world. Nothing to scrub.
             vec![]
         }
     };

@@ -417,10 +417,18 @@ impl ConcurrentNetworkedClient {
                 // both sim and services need write access.
                 let mut sim = self.sim.lock();
                 let SimSlot {
-                    host, sim_state, ..
+                    host,
+                    sim_state,
+                    spatial,
                 } = &mut *sim;
                 let mut services = self.services.write();
-                handle_world_unsubscribed_inner(host.universe_mut(), sim_state, &mut services, ack)
+                handle_world_unsubscribed_inner(
+                    host.universe_mut(),
+                    sim_state,
+                    &mut services,
+                    spatial,
+                    ack,
+                )
             }
             ClientInput::ReceiveSpatialWorldSnapshot { spatial } => {
                 // Mirrors the bare

@@ -3071,8 +3071,9 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
     // `WorldUnsubscribed` drops the world from the
     // client's local `Universe` (was previously a metadata-only
     // update of `assigned_worlds`). Sibling-world data is left
-    // untouched. The mechanism is `Universe::remove_world_cache` +
-    // `on_world_removed_inner`.
+    // untouched. The mechanism is `SpatialSim::remove_world_cache`
+    // (which wraps core's `remove_world_cache` plus the drone-cache
+    // scrub) followed by `on_world_removed_inner`.
     use factory_client::factory_core::world::Universe;
 
     let mut client = NetworkedClient::new();
@@ -3159,5 +3160,225 @@ fn receive_world_unsubscribed_is_idempotent_for_unknown_world() {
     assert!(
         !client.assigned_worlds().contains(&bogus_world),
         "assigned_worlds stays unchanged (bogus was never in it)"
+    );
+}
+
+#[test]
+fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
+    // GH #168: the message-driven world-unsubscribe path must run the
+    // `SpatialSim` drone-cache scrub (not just core's
+    // `remove_world_cache`), so a removed world's suppliers don't
+    // linger in the SURVIVING segments' replicated demand-gen caches
+    // until a full resync. Builds two local worlds on a mirror —
+    // world A advertises an ITEM_A supplier, world B holds an inert
+    // observer segment whose replicated cache picks up that supplier
+    // via the per-tick capacity broadcast + scatter (both run on
+    // mirrors; only the scheduler is gated off) — then unsubscribes
+    // world A and asserts world B's cache drops the now-removed
+    // supplier.
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::world::StationSpec;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_types::{ItemType, StationSlotId};
+
+    const ITEM_A: ItemType = 1; // supplied in world A
+    const ITEM_C: ItemType = 3; // inert demand in world B (never matched)
+
+    let mut client = NetworkedClient::new();
+    let _ = client.process(ClientInput::ReceiveWelcome {
+        assigned_worlds: vec![],
+        initial_tick: 0,
+    });
+
+    // Two local worlds: A (supplier) + B (observer).
+    let world_a = client
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(0, 0, 0));
+    let world_b = client
+        .host_mut()
+        .universe_mut()
+        .add_world(WorldCoords::new(1, 0, 0));
+
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+
+    // World A: a supply station for ITEM_A, slot pre-filled so it
+    // advertises non-zero capacity. No power needed — the broadcast
+    // advertises item availability, which is item-count-driven.
+    let supplier_seg = SegmentBuilder::new().build_for_world(client.universe(), world_a);
+    let supplier_seg_id = client
+        .world_mut(world_a)
+        .unwrap()
+        .add_segment(supplier_seg)
+        .unwrap();
+    let mut supply_batch = SegmentMutationBatch::new();
+    let pending = supply_batch.add_station(StationSpec {
+        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+        network_id: drone_net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
+    });
+    supply_batch.station_slot_add_items(pending, StationSlotId(0), 100);
+    client
+        .world_mut(world_a)
+        .unwrap()
+        .commit_segment_batch(supplier_seg_id, supply_batch)
+        .unwrap()
+        .unwrap();
+
+    // World B: an inert observer demand station (ITEM_C, never
+    // supplied). Its only job is to own a replicated per-segment cache
+    // that the scatter populates with world A's ITEM_A supplier.
+    let observer_seg = SegmentBuilder::new().build_for_world(client.universe(), world_b);
+    let observer_seg_id = client
+        .world_mut(world_b)
+        .unwrap()
+        .add_segment(observer_seg)
+        .unwrap();
+    let mut demand_batch = SegmentMutationBatch::new();
+    demand_batch.add_station(StationSpec {
+        config: StationConfig::new(vec![StationSlotConfig::demand(ITEM_C, 100)], cfg),
+        coordinates: GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
+        network_id: drone_net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
+    });
+    client
+        .world_mut(world_b)
+        .unwrap()
+        .commit_segment_batch(observer_seg_id, demand_batch)
+        .unwrap()
+        .unwrap();
+
+    let cache_has_a = |c: &NetworkedClient, seg: SegmentId| -> bool {
+        c.spatial()
+            .with_segment_spatial(seg, |s| {
+                s.drone_queues().supplier_cache().has_supplier(ITEM_A, 1)
+            })
+            .unwrap_or(false)
+    };
+
+    // Tick the mirror until world B's observer cache replicates world
+    // A's supplier (the periodic capacity broadcast fires within a few
+    // dozen ticks).
+    let mut cached = false;
+    for _ in 0..40 {
+        let _ = client.tick_sim();
+        if cache_has_a(&client, observer_seg_id) {
+            cached = true;
+            break;
+        }
+    }
+    assert!(
+        cached,
+        "precondition: world B's observer cache should replicate world A's ITEM_A supplier",
+    );
+
+    // Unsubscribe world A through the message-driven path under test.
+    let _ = client.process(ClientInput::ReceiveWorldUnsubscribed(
+        factory_protocol::WorldUnsubscribed {
+            request_id: factory_types::ClientRequestId(1),
+            world_id: world_a,
+            reason: factory_protocol::UnsubscribeReason::UserRequested,
+        },
+    ));
+
+    // The #168 fix: world A's supplier must be scrubbed from world B's
+    // SURVIVING segment cache immediately — without waiting for a full
+    // resync. With the pre-fix wiring (core-only `remove_world_cache`)
+    // this assert fails: the ghost supplier lingers. Use `.expect()`
+    // (not the loop's `unwrap_or(false)`) so the test also fails if the
+    // scrub wrongly dropped world B's whole spatial-state entry instead
+    // of just the stale supplier.
+    let observer_still_has_a = client
+        .spatial()
+        .with_segment_spatial(observer_seg_id, |s| {
+            s.drone_queues().supplier_cache().has_supplier(ITEM_A, 1)
+        })
+        .expect("world B's observer spatial state must survive world A's removal");
+    assert!(
+        !observer_still_has_a,
+        "world A's supplier must be scrubbed from world B's surviving cache on unsubscribe",
+    );
+    // Sanity: the surviving world stayed; the removed world is gone.
+    assert!(
+        client.universe().world(world_b).is_some(),
+        "sibling world B must survive",
+    );
+    assert!(
+        client.universe().world(world_a).is_none(),
+        "unsubscribed world A should be gone from the local universe",
+    );
+}
+
+#[test]
+fn unsubscribe_on_standalone_client_cascades_before_scrub_without_panicking() {
+    // GH #168 (codex follow-up): the unsubscribe path is public via
+    // `process`, so a self-authoritative (non-mirror) client can reach
+    // it. Such a client schedules locally (server-mode `SpatialSim`), so
+    // its drone-network cache holds the advertised supplier — and
+    // `SpatialSim::remove_world_cache` debug-asserts `scrubbed == 0`
+    // for non-mirrors (the station cascade must clear the network
+    // entries first). `handle_world_unsubscribed_inner` runs that
+    // cascade before the scrub for non-mirrors, exactly as the
+    // `UniverseOp::RemoveWorld` apply path does; without it this test
+    // panics on the assert.
+    use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_client::factory_core::world::StationSpec;
+    use factory_client::factory_core::world::mutation::SegmentMutationBatch;
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
+    use factory_types::{ItemType, StationSlotId};
+
+    const ITEM_A: ItemType = 1;
+
+    let mut client = NetworkedClient::new_standalone();
+    let world = client.assigned_worlds()[0];
+    let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
+    let drone_net = client.add_drone_network();
+
+    // A supply station that advertises ITEM_A. With no demander the
+    // local scheduler ingests the capacity into its network supplier
+    // cache but schedules no flight — leaving a stable cross-tick cache
+    // entry that the wholesale-removal scrub would otherwise find.
+    let seg = SegmentBuilder::new().build_for_world(client.universe(), world);
+    let seg_id = client.world_mut(world).unwrap().add_segment(seg).unwrap();
+    let mut batch = SegmentMutationBatch::new();
+    let pending = batch.add_station(StationSpec {
+        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        coordinates: GlobalPosition::new(WorldCoords::default(), LocalCoords::new(0, 0)),
+        network_id: drone_net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(2),
+        global_drones: DroneModeConfig::default(),
+    });
+    batch.station_slot_add_items(pending, StationSlotId(0), 100);
+    client
+        .world_mut(world)
+        .unwrap()
+        .commit_segment_batch(seg_id, batch)
+        .unwrap()
+        .unwrap();
+
+    // Let the supplier advertise and the local scheduler ingest it.
+    for _ in 0..30 {
+        let _ = client.tick_sim();
+    }
+
+    // The path under test: must not panic on the non-mirror scrub assert.
+    let _ = client.process(ClientInput::ReceiveWorldUnsubscribed(
+        factory_protocol::WorldUnsubscribed {
+            request_id: factory_types::ClientRequestId(1),
+            world_id: world,
+            reason: factory_protocol::UnsubscribeReason::UserRequested,
+        },
+    ));
+    assert!(
+        client.universe().world(world).is_none(),
+        "the unsubscribed world should be removed on a standalone client",
     );
 }
