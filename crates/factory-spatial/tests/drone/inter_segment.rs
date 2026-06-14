@@ -3299,19 +3299,20 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 ///
 /// Items per dispatch (= 100, the demander's slot capacity) are below
 /// the supplier's initial 1000, so after the two tick-13 dispatches the
-/// supplier retains 800 items ⇒ the final per-PortWithdraw
-/// `rebuild_pickup_broadcasts` `CapacityUpdate` carries `available=800`
-/// (> 0), keeping the cache entry alive with the PRE-Dispatch
-/// `available_local_drones=2` over-count (vs the real reservoir of 0
-/// after the 2 dispatches). The 3rd demander's still-pending
+/// supplier retains 800 items ⇒ the post-wave per-station
+/// `rebuild_pickup_broadcasts` re-snapshot carries `available=800`
+/// (> 0), keeping the cache entry alive — and were that re-snapshot to
+/// read the drone reservoir PRE-Dispatch it would bake in
+/// `available_local_drones=2` (vs the real reservoir of 0 after the 2
+/// dispatches). The 3rd demander's still-pending
 /// `DemandRequest` is then matched against the poisoned cache, the
 /// (N+1)-th `Dispatch` fires with reservoir=0, and the Dispatch
 /// contract `debug_assert` (`apply_scheduler_event(Dispatch)`,
 /// `segment_spatial_state.rs`) trips.
 ///
 /// Test runs for 30 ticks — well past the first
-/// `CAPACITY_BROADCAST_INTERVAL = 10` (`queues.rs:22`) so the
-/// `rebuild_pickup_broadcasts` per-PortWithdraw broadcasts have at
+/// `CAPACITY_BROADCAST_INTERVAL = 10` so the
+/// `rebuild_pickup_broadcasts` per-station re-snapshots have at
 /// least one cycle to poison the cache, but short of any cancellation
 /// or expiry that would mask the race.
 ///
@@ -3326,8 +3327,8 @@ fn segment_receives_parallel_inputs_from_two_drone_networks() {
 /// within the 30-tick window.
 ///
 /// Runs at BOTH worker counts (sequential + 4 workers) — the
-/// post-Dispatch join input (`rebuild_pickup_broadcasts` consuming the
-/// wave's applied log against the `pre_core`-drained reservoir) must
+/// post-Dispatch read point (`rebuild_pickup_broadcasts` re-snapshotting
+/// the touched station against the `pre_core`-drained reservoir) must
 /// hold under the parallelized `post_core` broadcast too.
 fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
     let mut universe = if thread_count == 1 {
@@ -3348,14 +3349,13 @@ fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
     // 70-tick round trip) keeps drones unavailable ≥ 70 ticks per dispatch.
     //
     // Why "items > per-tick throughput" matters: `SupplierCache::apply_updates`
-    // (cache.rs:318-323) REMOVES entries with `available == 0`. If the supplier
-    // drains fully on its dispatch tick, the second-and-final per-PortWithdraw
-    // `rebuild_pickup_broadcasts` CapacityUpdate has `available=0` ⇒ cache
-    // entry gone ⇒ no cross-pass match possible. With 1000 initial items,
-    // two 100-item PortWithdraws at tick 13 leave the supplier at 800 ⇒
-    // last CapacityUpdate carries `available=800` (> 0) so the entry stays
-    // and the PRE-Dispatch `available_local_drones=2` over-count poisons
-    // the cache for the next scheduling pass at tick 14.
+    // REMOVES entries with `available == 0`. If the supplier drains fully on
+    // its dispatch tick, the post-wave per-station `rebuild_pickup_broadcasts`
+    // re-snapshot reads `available=0` ⇒ cache entry gone ⇒ no cross-pass match
+    // possible. With 1000 initial items, two 100-item PortWithdraws at tick 13
+    // leave the supplier at 800 ⇒ the re-snapshot carries `available=800` (> 0)
+    // so the entry stays; a PRE-Dispatch drone read would then poison it with
+    // an `available_local_drones=2` over-count for the next pass at tick 14.
     let supplier_seg = build_push_supplier_segment(
         &mut spatial,
         &mut universe,
@@ -3396,7 +3396,7 @@ fn run_dispatch_contract_gate_no_phantom_flight_push(thread_count: usize) {
     // assert fires at tick 15
     // (= the dispatch_tick of the 3rd flight matched against the
     // poisoned cache): the first scheduling pass at tick 11 matches 2
-    // demands and dispatches at tick 13; the per-PortWithdraw
+    // demands and dispatches at tick 13; the per-station
     // `rebuild_pickup_broadcasts` at tick 13 poisons the cache with
     // PRE-Dispatch `available_local_drones=2`; tick 14's scheduler
     // matches the 3rd pending demand against the poisoned cache; tick

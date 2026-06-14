@@ -282,6 +282,18 @@ impl DroneQueues {
         }
     }
 
+    /// Pre-decrement peek: whether the periodic capacity broadcast will
+    /// fire this tick once `maybe_broadcast_capacity_updates` runs its
+    /// `tick_broadcast_countdown` + `should_broadcast_capacity` pair.
+    /// True iff the countdown is `<= 1` (the decrement drives `1 -> 0`,
+    /// firing; a `0` is held by the `> 0` guard and also fires). The
+    /// pickup-rebuild producer reads this before the periodic runs to
+    /// skip its per-station rebroadcasts when the periodic will cover
+    /// every station this tick anyway.
+    pub fn will_broadcast_this_tick(&self) -> bool {
+        self.capacity_broadcast_countdown <= 1
+    }
+
     /// Resets the capacity broadcast countdown.
     pub fn reset_broadcast_countdown(&mut self) {
         self.capacity_broadcast_countdown = CAPACITY_BROADCAST_INTERVAL;

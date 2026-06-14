@@ -194,17 +194,19 @@ Each consumer maintains its **own per-station agent index**
 and **joins** core's projection with its index by port id to form
 its scheduling input. As built: core's
 [`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
-is the pure-core projection;
-[`factory_spatial::observable_join::PortSupplyJoined`](../../crates/factory-spatial/src/observable_join.rs)
-is the consumer-side join (drone consumer's `{coordinates, network_id,
-available_local_drones, available_global_drones}` composed from the
-per-segment `SegmentStationSpatialIndex`). The observables ride two
-channels — `CommitResult.port_observables: Vec<PortObservable>`
-(commit-time) and `Segment.port_observables: Vec<PortObservable>`
-(tick-time); `SpatialSim` drains both and calls
-`station_index.wake(obs.port.port.station)` per event. (There is no
-mixed substrate/consumer observable type — the pre-split
-`PortSupplyObservable` is gone.)
+is the pure-core projection. It rides two channels —
+`CommitResult.port_observables: Vec<PortObservable>` (commit-time) and
+`Segment.port_observables: Vec<PortObservable>` (tick-time); `SpatialSim`
+drains both and calls `station_index.wake(obs.port.port.station)` per
+event. The drone consumer's spatial-domain fields (`{coordinates,
+network_id, available_local_drones, available_global_drones}`) are joined
+from its per-segment `SegmentStationSpatialIndex` inline where it builds
+scheduling input — e.g.
+[`broadcast_station_capacity`](../../crates/factory-spatial/src/segment_spatial_state.rs)
+re-snapshots a station into a `CapacityUpdate` for both the periodic and
+the pickup rebroadcast — rather than through a separate observable-join
+type. (There is no mixed substrate/consumer observable type — the
+pre-split `PortSupplyObservable` is gone.)
 
 ### 2.3 Structural events
 
@@ -677,8 +679,11 @@ The residual-entanglement list, all items closed:
   see §8 item 1.
 - ~~`PortSupplyObservable` (`effect.rs:142-151`) mixes substrate and
   consumer fields.~~ **Closed by #106** (Phase 7c — split into the
-  pure-core `PortObservable` + the consumer-side `PortSupplyJoined`
-  in `factory-spatial`).
+  pure-core `PortObservable` + a consumer-side join in `factory-spatial`;
+  that join type, `PortSupplyJoined`, was later removed by #158-iii when
+  the pickup rebroadcast was unified onto the live
+  `broadcast_station_capacity` per-station re-snapshot — `PortObservable`
+  remains, now serving only the wake channels).
 - ~~`Universe.structural_log: Vec<(StructuralEvent, DroneNetworkId)>`
   (`orchestrator.rs:453`) is dual-vocab.~~ **Closed by #107**
   (Phase 7d — carrier-clean `Vec<StructuralEvent>`; `NetworkIdResolver`

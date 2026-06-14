@@ -212,8 +212,8 @@ use factory_types::SegmentId;
 // substrate↔consumer boundary explicit at the import line.
 pub use config::{DisplacedItems, SlotConfiguration, SlotMode, StationConfig, StationSlotConfig};
 pub use effect::{
-    AppliedPortWithdraw, CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect,
-    PortObservable, StructuralEvent,
+    CoreCorrelationId, CoreEffect, CorePort, EffectKind, EnqueuedEffect, PortObservable,
+    StructuralEvent,
 };
 pub use segment_state::SegmentPortState;
 pub use station::SegmentStationArrays;

@@ -31,14 +31,16 @@
 //!   observable projection. Carries substrate-only fields
 //!   (`{port, station_present, available, push_enabled,
 //!   available_energy, became_non_full, became_non_empty}`). Consumed
-//!   by `AppliedPortWithdraw` for capacity rebroadcast (joined
-//!   consumer-side into `CapacityUpdate`) AND by the
-//!   `Segment.port_observables` wake channel (drained by
+//!   by the `Segment.port_observables` wake channel (drained by
 //!   `factory_spatial::SpatialSim`'s commit-time + tick-time paths).
-//! * [`AppliedPortWithdraw`] — the per-tick ephemeral log core appends,
-//!   one per applied [`CoreEffect::PortWithdraw`], in exact application
-//!   order, so the capacity rebroadcast can be reconstructed
-//!   byte-identically. Carries a [`PortObservable`].
+//! * The per-tick applied-withdraw log core appends — one
+//!   `(StationId, StationGeneration)` record per applied
+//!   [`CoreEffect::PortWithdraw`], naming the supplier station (plus its
+//!   ABA stamp) whose capacity the spatial addon re-advertises in
+//!   `post_core`. The addon re-snapshots that station live, so the log
+//!   carries only the identity, not captured values. Lives on
+//!   `crate::world::Segment` (drained via
+//!   `crate::world::Segment::take_applied_port_withdraws`).
 //! * [`StructuralEvent`] — the core→spatial port-lifecycle event.
 //!
 //! The cancel-lane wire carriers (`CancelOp` / `CancelFlightRef`) live
@@ -130,9 +132,10 @@ pub struct CorePort {
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub enum CoreEffect {
     /// `-= item_count` (clears outgoing reservation; sets
-    /// `became_non_full` iff was full). Appends an
-    /// [`AppliedPortWithdraw`] for the capacity rebroadcast. No wake.
-    /// Carried with [`EffectKind::Withdraw`].
+    /// `became_non_full` iff was full). Appends a
+    /// `(station, generation)` record to the per-tick applied-withdraw
+    /// log so the spatial addon re-advertises the supplier's capacity in
+    /// `post_core`. No wake. Carried with [`EffectKind::Withdraw`].
     ///
     /// `station_generation` is the supplier station's generation at
     /// enqueue time (PUSH=src, PULL=dst). Apply silently skips if the
@@ -234,23 +237,20 @@ impl EnqueuedEffect {
 /// The pure-core port observable projection: names
 /// only substrate concepts — `{port, station_present, available,
 /// push_enabled, available_energy, became_non_*}`. **No agent vocab**
-/// (no coordinates, no network_id, no drone counts) — those are
-/// composed consumer-side via
-/// `factory_spatial::observable_join::PortSupplyJoined`
-/// from the consumer's per-station index.
+/// (no coordinates, no network_id, no drone counts).
 ///
 /// Captured **immediately after** the underlying substrate mutation
-/// (e.g. a `PortWithdraw` item-count decrement) so any same-tick
+/// (e.g. a `PortDeposit` item-count increment) so any same-tick
 /// earlier substrate effect on this station is already reflected.
 /// `station_present == false` reproduces today's `config(station).is_none()`
-/// early-return (no rebroadcast pushed by the spatial consumer).
+/// early-return.
 ///
-/// Used by:
-/// 1. [`AppliedPortWithdraw`] for the capacity-rebroadcast
-///    reconstruction (joined consumer-side into `CapacityUpdate`).
-/// 2. The wake channel (`crate::world::Segment.port_observables`)
-///    — every wake-source push site captures the post-mutation slot
-///    state, and the spatial drain calls `wake()` per event.
+/// Consumed by the wake channel
+/// (`crate::world::Segment.port_observables`) — every wake-source push
+/// site captures the post-mutation slot state, and the spatial drain
+/// calls `wake()` per event. (The capacity rebroadcast no longer reads
+/// a captured observable: it re-snapshots each withdrawn-from station
+/// live in `post_core` from the applied-withdraw identity log.)
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PortObservable {
     pub port: CorePort,
@@ -267,23 +267,6 @@ pub struct PortObservable {
     /// `true` iff the slot went from empty to non-empty since the
     /// last per-slot consume.
     pub became_non_empty: bool,
-}
-
-/// Per-tick ephemeral record core appends during the effect-lane drain,
-/// one per applied [`CoreEffect::PortWithdraw`], in exact application
-/// order. **Not serialized** — pure within-tick scratch, consumed the
-/// same tick by the capacity-rebroadcast reconstruction.
-///
-/// The embedded observable is the pure-core
-/// [`PortObservable`]; the spatial-domain fields
-/// (`coordinates`, `network_id`, `available_local_drones`,
-/// `available_global_drones`) are joined consumer-side via
-/// `factory_spatial::observable_join::PortSupplyJoined`.
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct AppliedPortWithdraw {
-    pub port: CorePort,
-    pub item: ItemType,
-    pub observable: PortObservable,
 }
 
 /// Generic core→spatial port-lifecycle event.

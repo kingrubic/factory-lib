@@ -1,7 +1,6 @@
 use crate::drone::config::StationConfig;
 use crate::drone::{
-    AppliedPortWithdraw, CoreEffect, PortObservable, SegmentPortState, StationInfoCoreFields,
-    StationSlotInfo,
+    CoreEffect, PortObservable, SegmentPortState, StationInfoCoreFields, StationSlotInfo,
 };
 use crate::execution::{BatchExecutionMetrics, BatchSchedule, ExecutionStep};
 use crate::fluid::{
@@ -24,7 +23,7 @@ use crate::world::graph::{GraphEdge, GraphNode};
 pub use factory_types::NodeId;
 use factory_types::{
     BeltId, CompactEnergy, DenseId, FactoryId, FluidNetworkId, PowerNetworkId, ResearchTypeId,
-    RouterId, SegmentId, StationId, StationRef, StationSlotId, StorageId, Ticks,
+    RouterId, SegmentId, StationGeneration, StationId, StationRef, StationSlotId, StorageId, Ticks,
 };
 use fixedbitset::FixedBitSet;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -259,27 +258,30 @@ pub struct Segment {
     #[rkyv(with = rkyv::with::Skip)]
     port_observables_drain_count: u8,
     /// The per-tick applied-withdraw log — one
-    /// [`AppliedPortWithdraw`] per `CoreEffect::PortWithdraw` the wave-head
-    /// [`Self::apply_due_port_effects`] applied, in exact application
-    /// order. Sibling channel to [`Self::port_observables`] with the same
-    /// lifecycle: filled during `run_closed_tick_core_wave` (the wave-head
-    /// apply), drained once per tick by the spatial addon's `post_core`
+    /// `(StationId, StationGeneration)` record per `CoreEffect::PortWithdraw`
+    /// the wave-head [`Self::apply_due_port_effects`] applied. The record
+    /// is the withdrawn-from supplier station plus the ABA stamp the apply
+    /// arm already validated (`station_aba_ok`); the spatial addon
+    /// re-snapshots that station's capacity live in `post_core`, so the
+    /// log carries only the identity, not captured field values. Sibling
+    /// channel to [`Self::port_observables`] with the same lifecycle:
+    /// filled during `run_closed_tick_core_wave` (the wave-head apply),
+    /// drained once per tick by the spatial addon's `post_core`
     /// (`take_applied_port_withdraws()` →
-    /// `SegmentSpatialState::rebuild_pickup_broadcasts`), empty at every
+    /// `segment_spatial_state::rebuild_pickup_broadcasts`), empty at every
     /// tick boundary by construction.
     ///
     /// Feeds the **advisory** supplier-cache freshness rebroadcast; the
-    /// ordering-critical signal is the post-Dispatch drone-count
-    /// join (PUSH race surface), and the cargo over-commit gate is the
-    /// commit-time reservation, not this channel. Payload thinning is
-    /// tracked in GH #158.
+    /// ordering-critical signal is the post-Dispatch drone-count read
+    /// (PUSH race surface), and the cargo over-commit gate is the
+    /// commit-time reservation, not this channel.
     ///
     /// `#[rkyv(with = Skip)]` ⇒ excluded from snapshot / save /
     /// `state_hash` (pure within-tick scratch). The sanity-check assert
     /// in `SpatialSim::pre_core` enforces "empty at tick start" via
     /// [`Self::applied_port_withdraws_len_for_sanity_check`].
     #[rkyv(with = rkyv::with::Skip)]
-    pub(super) applied_port_withdraws: Vec<AppliedPortWithdraw>,
+    pub(super) applied_port_withdraws: Vec<(StationId, StationGeneration)>,
     /// Channel-ownership debug counter for
     /// [`Self::take_applied_port_withdraws`] (same shape as
     /// [`Self::port_observables_drain_count`]). Reset by
@@ -2035,11 +2037,10 @@ impl Segment {
     /// mutation — a mismatch is a silent skip, the NEW occupant's row
     /// must not be touched):
     /// * `PortWithdraw` — `remove_items` (items + `reserved_outgoing`
-    ///   atomically; sets `became_non_full`) →
-    ///   [`SegmentPortState::snapshot_port_observable`] (captured
-    ///   post-apply, pre-`run()`) → push an [`AppliedPortWithdraw`]
-    ///   onto the per-tick applied log (drained by the spatial addon's
-    ///   `post_core` for the capacity rebroadcast) → station cache
+    ///   atomically; sets `became_non_full`) → push a
+    ///   `(station, generation)` record onto the per-tick applied log
+    ///   (drained by the spatial addon's `post_core`, which re-snapshots
+    ///   the station's capacity live for the rebroadcast) → station cache
     ///   dirty mark. **No wake.**
     /// * `PortDeposit` — `add_items` (sets `became_non_empty`) →
     ///   [`Self::wake_station`] (the same core wake the in-wave
@@ -2095,9 +2096,9 @@ impl Segment {
                     // predicates are required — a tombstoned-but-not-
                     // yet-reused slot keeps its pre-tombstone
                     // `generations[idx]`, so the generation check alone
-                    // would falsely match. No `remove_items`, no
-                    // `AppliedPortWithdraw` (so no rebroadcast against
-                    // the stale identity), no dirty mark.
+                    // would falsely match. No `remove_items`, no applied-
+                    // withdraw record (so no rebroadcast against the
+                    // stale identity), no dirty mark.
                     let st = cp.port.station;
                     if !self
                         .port_state
@@ -2139,22 +2140,14 @@ impl Segment {
                     self.port_state
                         .station_arrays
                         .remove_items(st, cp.port.slot, qty);
-                    // Pure-core observable; the spatial
-                    // join (`coordinates`, `network_id`, drone counts)
-                    // happens consumer-side in
-                    // `rebuild_pickup_broadcasts` via
-                    // `PortSupplyJoined::from_observable_and_index`.
-                    let observable = self.port_state.snapshot_port_observable(
-                        self.id,
-                        st,
-                        cp.port.slot,
-                        &self.power_buffers,
-                    );
-                    self.applied_port_withdraws.push(AppliedPortWithdraw {
-                        port: cp,
-                        item,
-                        observable,
-                    });
+                    // Record only the supplier station + the ABA stamp
+                    // just validated above. The spatial addon's
+                    // `post_core` re-snapshots this station's capacity
+                    // live (`broadcast_station_capacity`) — it does not
+                    // replay any value captured here — so the log needs
+                    // no observable, item, or slot, just the identity to
+                    // rebroadcast and re-gate against.
+                    self.applied_port_withdraws.push((st, station_generation));
                     // Slot state (`item_count`, `reserved_outgoing`)
                     // changed — mark for the client cache sync (the
                     // `client-cache-tracking` cfg lives in the
@@ -2283,14 +2276,13 @@ impl Segment {
         std::mem::take(&mut self.port_observables)
     }
 
-    /// Cross-crate drain of the per-segment per-tick
-    /// [`AppliedPortWithdraw`] log filled by the wave-head
-    /// [`Self::apply_due_port_effects`]. Called by
-    /// `factory_spatial::SpatialSim::post_core` (the head of its
-    /// per-segment loop) to feed
-    /// `SegmentSpatialState::rebuild_pickup_broadcasts` — the
-    /// capacity-rebroadcast reconstruction consumes the wave's applied
-    /// log with post-Dispatch reservoir state.
+    /// Cross-crate drain of the per-segment per-tick applied-withdraw
+    /// log (`(StationId, StationGeneration)` records) filled by the
+    /// wave-head [`Self::apply_due_port_effects`]. Called by
+    /// `factory_spatial::SpatialSim::post_core` to feed
+    /// `segment_spatial_state::rebuild_pickup_broadcasts` — which dedups
+    /// the touched stations and re-advertises each one's capacity live
+    /// against post-Dispatch reservoir state.
     ///
     /// Returns the current Vec and replaces the field with an empty Vec
     /// — the post-drain invariant is `applied_port_withdraws.is_empty()`.
@@ -2300,7 +2292,7 @@ impl Segment {
     /// drain this channel per orchestrator tick; a second tick-time call
     /// fires `debug_assert!`. Reset per tick by
     /// [`Self::reset_per_tick_drain_counters`].
-    pub fn take_applied_port_withdraws(&mut self) -> Vec<AppliedPortWithdraw> {
+    pub fn take_applied_port_withdraws(&mut self) -> Vec<(StationId, StationGeneration)> {
         #[cfg(debug_assertions)]
         {
             self.applied_port_withdraws_drain_count =

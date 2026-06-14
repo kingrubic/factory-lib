@@ -345,13 +345,13 @@ impl SegmentPortState {
     /// Snapshots the **pure-core**
     /// [`PortObservable`] projection for a station slot —
     /// substrate-only fields, no agent vocab. The spatial-domain
-    /// fields (`coordinates`, `network_id`,
-    /// `available_local_drones`, `available_global_drones`) are
-    /// joined consumer-side via
-    /// `factory_spatial::observable_join::PortSupplyJoined::from_observable_and_index`.
+    /// fields (`coordinates`, `network_id`, `available_local_drones`,
+    /// `available_global_drones`) are composed consumer-side by the
+    /// spatial addon from its per-station index when it builds a
+    /// `CapacityUpdate`.
     ///
     /// Captured immediately after a substrate mutation (e.g. a
-    /// `PortWithdraw`'s item-count decrement) so any same-tick earlier
+    /// `PortDeposit`'s item-count increment) so any same-tick earlier
     /// substrate effect on this station is already reflected.
     /// `config(station).is_none()` ⇒ `station_present = false`, which
     /// makes the spatial consumer skip the push.
@@ -404,13 +404,12 @@ impl SegmentPortState {
             .is_some_and(|s| s.is_push_enabled());
 
         let consumer_id = self.station_arrays.power_consumer_id(station_id);
-        // `PortObservable.available_energy` feeds the
-        // capacity rebroadcast (`CapacityUpdate.available_energy` in
-        // `factory_spatial::segment_spatial_state::broadcast_station_capacity`).
-        // Reading raw `buffer_level` here would let a post-withdraw
-        // capacity update broadcast pre-reservation truth and re-open
-        // the overcommit window the substrate-reservation fix is
-        // designed to close.
+        // `available_energy` reads post-reservation availability (not raw
+        // `buffer_level`): exposing pre-reservation energy here would
+        // misrepresent the slot's spendable energy. This observable now
+        // feeds only the wake channels; the capacity rebroadcast computes
+        // its own post-reservation energy independently in
+        // `factory_spatial::segment_spatial_state::broadcast_station_capacity`.
         let available_energy = power_buffers.available_energy(consumer_id);
 
         let (became_non_empty, became_non_full) = self

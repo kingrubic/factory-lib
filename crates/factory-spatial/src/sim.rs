@@ -5253,19 +5253,13 @@ impl crate::composition::Addon for SpatialSim {
                     .expect("segment_spatial entry missing")
                     .lock()
                     .expect("spatial lock poisoned");
-                // Reconstruct the per-pickup capacity
-                // rebroadcast from the wave's applied-withdraw log
-                // (core applied the substrate effects at the wave
-                // head; this addon consumes the observation
-                // channel). The capacity join holds: Dispatch applied
-                // in
-                // `pre_core` ⇒ the `PortSupplyJoined` join sees
-                // post-Dispatch reservoir values. Runs at the visit HEAD
-                // so the rebroadcast keeps its position before
-                // demand-gen / periodic capacity broadcasts within
-                // each segment.
+                // Take the wave's applied-withdraw log — the supplier
+                // stations this tick withdrew from. The per-station
+                // capacity rebuild that consumes it runs below, after
+                // `port_power_parts_mut`: it re-snapshots each station
+                // live (no captured values in the log), so it needs the
+                // port + power borrows.
                 let applied_port_withdraws = segment.take_applied_port_withdraws();
-                spatial.rebuild_pickup_broadcasts(&applied_port_withdraws, current_tick);
                 // Drain the `Segment.port_observables` **tick-time**
                 // wake channel. The commit-time half is
                 // separate and drains synchronously inside
@@ -5290,6 +5284,24 @@ impl crate::composition::Addon for SpatialSim {
                     spatial.station_index_mut().wake(obs.port.port.station);
                 }
                 let (port, power, id, ctick) = segment.port_power_parts_mut();
+                // Re-advertise the capacity of every supplier station this
+                // tick's wave withdrew from, re-snapshotting live via the
+                // same `broadcast_station_capacity` join the periodic uses
+                // (post-wave, post-Dispatch read point — Dispatch applied
+                // in `pre_core`). Stamps `current_tick` (N), NOT the
+                // segment's `ctick` (N+1 post-wave): the rebroadcast must
+                // carry the tick the withdraws applied at, exactly as
+                // before this producer was unified onto the shared join.
+                // Runs before the periodic so its `will_broadcast_this_tick`
+                // skip-opt sees the un-decremented countdown.
+                crate::segment_spatial_state::rebuild_pickup_broadcasts(
+                    port,
+                    &mut spatial,
+                    id,
+                    current_tick,
+                    &*power,
+                    &applied_port_withdraws,
+                );
                 crate::segment_spatial_state::generate_demand_requests(
                     port,
                     &mut spatial,

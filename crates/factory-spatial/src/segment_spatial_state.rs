@@ -22,14 +22,13 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use crate::observable_join::PortSupplyJoined;
 use crate::policy::{
     DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, SUB_THRESHOLD_DEMAND_RETRY_TICKS,
 };
 use crate::queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 use crate::segment_station_spatial_index::SegmentStationSpatialIndex;
 use crate::transport_cost;
-use factory_core::drone::effect::{AppliedPortWithdraw, CoreCorrelationId, CorePort};
+use factory_core::drone::effect::{CoreCorrelationId, CorePort};
 use factory_core::drone::segment_state::SegmentPortState;
 use factory_core::drone::station::StationSlotOps;
 use factory_core::utils::TombstonedArrays;
@@ -495,54 +494,6 @@ impl SegmentSpatialState {
     /// Generates a new unique request ID via monotonic counter.
     pub fn next_request_id(&mut self) -> RequestId {
         self.drone_queues.next_request_id()
-    }
-
-    /// Reconstructs the per-pickup capacity rebroadcast from the
-    /// per-tick applied log and pushes it to the outgoing capacity
-    /// queue: one `CapacityUpdate` per
-    /// applied `PortWithdraw`, **in application (drain) order**, with
-    /// field values from observables captured post-withdraw.
-    /// Consumes the wave's
-    /// applied log (`Segment::take_applied_port_withdraws`) at the
-    /// HEAD of `SpatialSim::post_core`'s per-segment loop — before
-    /// demand-gen and the periodic capacity broadcast within each
-    /// segment; `tick` is the pre-increment universe tick N (the tick
-    /// the withdraws applied at). The join sees
-    /// post-Dispatch reservoir values (the scheduler-event drain ran
-    /// in `pre_core`). Runs for the
-    /// server **and** client mirrors (it is part of the apply path,
-    /// not scheduler-gated).
-    pub fn rebuild_pickup_broadcasts(&mut self, log: &[AppliedPortWithdraw], tick: Ticks) {
-        for entry in log {
-            if !entry.observable.station_present {
-                // Station absent at capture time — nothing to rebroadcast.
-                continue;
-            }
-            // Join the pure-core observable with
-            // this segment's per-station spatial index to recover the
-            // 4 spatial-domain fields (`coordinates`, `network_id`,
-            // `available_local/global_drones`). One O(1) `station_index`
-            // lookup per pickup.
-            let joined =
-                PortSupplyJoined::from_observable_and_index(entry.observable, &self.station_index);
-            let update = CapacityUpdate {
-                supplier: StationRef {
-                    segment: entry.port.segment,
-                    local: entry.port.port.station,
-                },
-                slot_id: entry.port.port.slot,
-                item_type: entry.item,
-                available: joined.observable.available,
-                coordinates: joined.coordinates,
-                network_id: joined.network_id,
-                tick,
-                push_enabled: joined.observable.push_enabled,
-                available_local_drones: joined.available_local_drones,
-                available_global_drones: joined.available_global_drones,
-                available_energy: joined.observable.available_energy,
-            };
-            self.drone_queues.push_capacity_update(update);
-        }
     }
 }
 
@@ -1044,6 +995,65 @@ fn process_station_demand_requests(
     generated
 }
 
+/// Re-advertises the capacity of every supplier station this tick's wave
+/// withdrew from — one per-station `CapacityUpdate` batch per touched
+/// station, **in deterministic station order** (the `BTreeMap` keys
+/// iterate in `StationId` order, matching the periodic's `0..len()`
+/// order). Reads each station's slots live via the same
+/// `broadcast_station_capacity` join the periodic producer and the
+/// cancel-lane poke use, so all three capacity producers advertise the
+/// same post-wave, post-Dispatch truth.
+///
+/// Consumes the wave's applied-withdraw log
+/// (`Segment::take_applied_port_withdraws`) inside
+/// `SpatialSim::post_core`'s per-segment loop, before demand-gen and the
+/// periodic broadcast; `tick` is the pre-increment universe tick N (the
+/// tick the withdraws applied at). The reservoir reads are post-Dispatch
+/// (the scheduler-event drain ran in `pre_core`). Runs for the server
+/// **and** client mirrors (it is part of the apply path, not
+/// scheduler-gated).
+///
+/// Two gates:
+/// * If the periodic broadcast fires this tick
+///   ([`DroneQueues::will_broadcast_this_tick`]) it re-advertises every
+///   station anyway, so the per-station rebuild is fully redundant and is
+///   skipped (equal-tick equal-value duplicates would be harmless, but
+///   trimming the batch is free).
+/// * Each touched station is re-checked with `station_aba_ok` against the
+///   stamp the withdraw apply validated. The
+///   no-intra-tick-structural-mutation invariant makes this always pass
+///   in production, but the `pub` segment surfaces an addon can reach are
+///   not enforced against it, so the live re-snapshot keeps the house ABA
+///   discipline (#119/#121) rather than trusting the convention; a
+///   tombstoned/reused station is skipped exactly as the apply-side gates
+///   do.
+pub fn rebuild_pickup_broadcasts(
+    port: &mut SegmentPortState,
+    spatial: &mut SegmentSpatialState,
+    segment: SegmentId,
+    tick: Ticks,
+    power_buffers: &StationPowerBuffers,
+    log: &[(StationId, StationGeneration)],
+) {
+    if spatial.drone_queues.will_broadcast_this_tick() {
+        return;
+    }
+    // Dedup the touched stations (one tick can withdraw from the same
+    // station's slots more than once); all entries for a station share its
+    // generation (structural mutation is between-tick). `BTreeMap` gives
+    // both the dedup and the deterministic station iteration order.
+    let mut touched: BTreeMap<StationId, StationGeneration> = BTreeMap::new();
+    for &(station, generation) in log {
+        touched.insert(station, generation);
+    }
+    for (station, generation) in touched {
+        if !port.station_arrays.station_aba_ok(station, generation) {
+            continue;
+        }
+        broadcast_station_capacity(port, spatial, station, segment, tick, power_buffers);
+    }
+}
+
 /// Broadcasts capacity updates for supply slots (periodic, every N ticks).
 ///
 /// Suppliers advertise their available capacity so demanders can cache it locally.
@@ -1463,5 +1473,175 @@ mod tests {
             .collect();
         assert_eq!(demands.len(), 1);
         assert_eq!(demands[0].quantity, 100);
+    }
+
+    // === Problem C (#158-iii): pickup-rebuild producer unification ===
+
+    /// Builds port + spatial state with one SUPPLY station (two supply
+    /// slots, both seeded with items) plus its spatial-index row, for
+    /// exercising `rebuild_pickup_broadcasts` and the shared
+    /// `broadcast_station_capacity` join. Two slots make the
+    /// "all supply slots of the touched station" coverage observable.
+    fn setup_supply_for_rebuild() -> (
+        SegmentPortState,
+        SegmentSpatialState,
+        StationPowerBuffers,
+        StationId,
+    ) {
+        let mut port = SegmentPortState::new();
+        let mut spatial = SegmentSpatialState::new();
+        let mut power_buffers = StationPowerBuffers::new();
+
+        let config = StationConfig::new(
+            vec![
+                StationSlotConfig::supply(42, 1000, false),
+                StationSlotConfig::supply(43, 1000, false),
+            ],
+            SlotLimitConfigId(0),
+        )
+        .with_energy_buffer_capacity(10000)
+        .with_charge_rate(1000);
+
+        let consumer_id = power_buffers.add_station_consumer(
+            Some(PowerNetworkId(0)),
+            config.energy_buffer_capacity,
+            config.energy_charge_rate,
+            StationId::new(0),
+        );
+        let station_id = port.add_station(segment_id(), config, consumer_id);
+        spatial.station_index.add(
+            station_id,
+            GlobalPosition::at_origin(7, 0),
+            DroneNetworkId(0),
+            DroneModeConfig::new(4),
+            DroneModeConfig::default(),
+        );
+        power_buffers.add_energy(consumer_id, 10000);
+
+        // Seed both supply slots so `available_to_supply` is positive.
+        port.station_arrays
+            .add_items(station_id, StationSlotId(0), 800);
+        port.station_arrays
+            .add_items(station_id, StationSlotId(1), 600);
+
+        (port, spatial, power_buffers, station_id)
+    }
+
+    /// Multiple withdraws from the same station this tick dedup to a
+    /// single per-station rebroadcast — one `CapacityUpdate` per supply
+    /// slot (covering ALL supply slots of the touched station), not one
+    /// per withdraw.
+    #[test]
+    fn rebuild_pickup_dedups_multi_withdraw_to_one_per_station_batch() {
+        let (mut port, mut spatial, power, station) = setup_supply_for_rebuild();
+        let log = [
+            (station, StationGeneration::ZERO),
+            (station, StationGeneration::ZERO),
+        ];
+        rebuild_pickup_broadcasts(&mut port, &mut spatial, segment_id(), 5, &power, &log);
+
+        let out = spatial.drone_queues.get_outgoing_capacity();
+        assert_eq!(
+            out.len(),
+            2,
+            "deduped to one per-station batch = one update per supply slot (2), \
+             not one per withdraw (4)"
+        );
+        let mut items: Vec<_> = out.iter().map(|u| u.item_type).collect();
+        items.sort();
+        assert_eq!(items, vec![42, 43], "both supply slots re-advertised");
+        for u in &out {
+            assert_eq!(u.tick, 5, "stamped the withdraw tick N");
+        }
+    }
+
+    /// The rebuild emits exactly what a live `broadcast_station_capacity`
+    /// read produces — the per-station join (coordinates, network, drone
+    /// counts, energy, availability) flows through unchanged.
+    #[test]
+    fn rebuild_pickup_values_match_live_broadcast() {
+        let (mut p1, mut s1, pw1, station) = setup_supply_for_rebuild();
+        let (mut p2, mut s2, pw2, _) = setup_supply_for_rebuild();
+
+        broadcast_station_capacity(&mut p1, &mut s1, station, segment_id(), 5, &pw1);
+        let direct = s1.drone_queues.get_outgoing_capacity();
+
+        rebuild_pickup_broadcasts(
+            &mut p2,
+            &mut s2,
+            segment_id(),
+            5,
+            &pw2,
+            &[(station, StationGeneration::ZERO)],
+        );
+        let rebuilt = s2.drone_queues.get_outgoing_capacity();
+
+        assert_eq!(
+            rebuilt, direct,
+            "rebuild emits the live broadcast_station_capacity output verbatim"
+        );
+    }
+
+    /// A withdraw record whose stamp no longer matches the station's live
+    /// generation (as if the station were removed + re-added between the
+    /// withdraw apply and the rebuild) is skipped — no rebroadcast against
+    /// the stale identity, exactly as the apply-side ABA gates do.
+    #[test]
+    fn rebuild_pickup_skips_aba_stale_station() {
+        let (mut port, mut spatial, power, station) = setup_supply_for_rebuild();
+
+        let stale = StationGeneration::from_raw(1);
+        rebuild_pickup_broadcasts(
+            &mut port,
+            &mut spatial,
+            segment_id(),
+            5,
+            &power,
+            &[(station, stale)],
+        );
+        assert!(
+            spatial.drone_queues.get_outgoing_capacity().is_empty(),
+            "ABA-stale station is skipped"
+        );
+
+        // Negative control: the live (ZERO) stamp does rebroadcast.
+        rebuild_pickup_broadcasts(
+            &mut port,
+            &mut spatial,
+            segment_id(),
+            5,
+            &power,
+            &[(station, StationGeneration::ZERO)],
+        );
+        assert_eq!(
+            spatial.drone_queues.get_outgoing_capacity().len(),
+            2,
+            "the gen-valid stamp rebroadcasts both supply slots"
+        );
+    }
+
+    /// When the periodic broadcast will fire this tick it re-advertises
+    /// every station anyway, so the per-station pickup rebuild is skipped
+    /// entirely (batch-size trim; the default un-armed countdown does not
+    /// trigger the skip — the other tests exercise the firing path).
+    #[test]
+    fn rebuild_pickup_skips_when_periodic_fires_this_tick() {
+        let (mut port, mut spatial, power, station) = setup_supply_for_rebuild();
+
+        spatial.drone_queues.arm_broadcast_countdown();
+        assert!(spatial.drone_queues.will_broadcast_this_tick());
+
+        rebuild_pickup_broadcasts(
+            &mut port,
+            &mut spatial,
+            segment_id(),
+            5,
+            &power,
+            &[(station, StationGeneration::ZERO)],
+        );
+        assert!(
+            spatial.drone_queues.get_outgoing_capacity().is_empty(),
+            "pickup rebuild skipped — the periodic covers every station this tick"
+        );
     }
 }

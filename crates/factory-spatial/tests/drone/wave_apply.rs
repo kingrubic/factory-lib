@@ -268,8 +268,8 @@ fn wave_head_deposit_visible_to_same_tick_belt_run() {
 
 /// Direct-drive pin for `apply_due_port_effects` +
 /// `take_applied_port_withdraws`: a valid withdraw records exactly one
-/// `AppliedPortWithdraw` (post-apply observable), an ABA-stale withdraw
-/// is silently skipped with NO record and NO item mutation.
+/// `(station, generation)` entry, an ABA-stale withdraw is silently
+/// skipped with NO record and NO item mutation.
 #[test]
 fn aba_skipped_withdraw_records_no_applied_entry() {
     let (mut universe, _spatial, supplier_seg, _demander_seg, _cid) =
@@ -301,13 +301,16 @@ fn aba_skipped_withdraw_records_no_applied_entry() {
     assert_eq!(
         applied.len(),
         1,
-        "exactly the gen-valid withdraw records an AppliedPortWithdraw; the ABA-stale \
-         one is silently skipped"
+        "exactly the gen-valid withdraw records a (station, generation) entry; the \
+         ABA-stale one is silently skipped"
     );
-    assert_eq!(applied[0].item, ITEM_A);
-    assert_eq!(applied[0].port.port.station, StationId::new(0));
-    // The observable is captured POST-apply: 50 - 5 = 45 available.
-    assert_eq!(applied[0].observable.available, 45);
+    assert_eq!(applied[0].0, StationId::new(0));
+    assert_eq!(
+        applied[0].1, live_gen,
+        "the recorded stamp is the generation the apply arm validated"
+    );
+    // Post-apply availability (50 - 5 = 45) is asserted on the slot state
+    // below; the thinned log no longer carries a captured observable.
     let items = seg
         .port_state()
         .station_arrays()

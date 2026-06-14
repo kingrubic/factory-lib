@@ -570,12 +570,12 @@ hardening. The per-phase records:
   [`factory_core::drone::PortObservable`](../../crates/factory-core/src/drone/effect.rs)
   (7 fields: `{port, station_present, available, push_enabled,
   available_energy, became_non_full, became_non_empty}`) + the
-  consumer-side
-  [`factory_spatial::PortSupplyJoined`](../../crates/factory-spatial/src/observable_join.rs)
-  (joins core observable with per-segment
+  (then) consumer-side `factory_spatial::PortSupplyJoined`
+  (joined the core observable with per-segment
   `SegmentStationSpatialIndex`'s 4 spatial-domain fields:
   `coordinates`, `network_id`, `available_local_drones`,
-  `available_global_drones`). The two pre-7c transitional wake
+  `available_global_drones`; **later removed by #158-iii** — see the
+  supersession note at the end of this entry). The two pre-7c transitional wake
   channels (`CommitResult.stations_woken` + `Segment.pending_station_wakes`)
   are deleted and replaced by `Vec<PortObservable>` channels at the
   same two ownership sites (`CommitResult.port_observables` for
@@ -599,7 +599,15 @@ hardening. The per-phase records:
   **wake_traj BYTE-IDENTICAL** (same per-site emit cardinality, same
   ambient tick bucket — verified parity 5/5 NOT re-recorded);
   **state_traj BYTE-IDENTICAL** (the rebuild reorder restores pre-7c
-  capture timing). The `StationSlots.became_non_*: Vec<bool>`
+  capture timing).
+  **Superseded by #158-iii**: `PortSupplyJoined` and the per-pickup
+  `AppliedPortWithdraw` payload are gone — the applied-withdraw log is now
+  a thin `(StationId, StationGeneration)` record, and the pickup
+  rebroadcast re-snapshots each touched station live (post-wave,
+  post-Dispatch in `post_core`) via `broadcast_station_capacity`, the same
+  per-station join the periodic and cancel-poke producers use.
+  `PortObservable` remains, now serving only the wake channels.
+  The `StationSlots.became_non_*: Vec<bool>`
   cleanup originally folded into #106 was deferred — analysis (see
   #106 design comment §(c)) showed the bools are the per-slot
   per-tick dedup substrate for the intra-core belt-wake path;
