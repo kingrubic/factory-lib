@@ -302,7 +302,7 @@ impl DroneNetwork {
         &mut self,
         removed: StationRef,
         current_tick: Ticks,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
     ) -> Vec<CancelOp> {
         let mut demand_expirations: Vec<CancelOp> = Vec::new();
 
@@ -324,11 +324,11 @@ impl DroneNetwork {
         let flight_cleanup = self
             .flight_arrays
             .cleanup_for_removed_station(removed, current_tick);
-        // Stamp apply_at_tick offset by drone_apply_delay so the
+        // Stamp apply_at_tick offset by drone_pipeline_delay so the
         // universe-level apply queue drains the cancellation on a
         // future segment pre-phase rather than the same tick the
         // cleanup ran on.
-        let apply_tick = current_tick.wrapping_add(drone_apply_delay);
+        let apply_tick = current_tick.wrapping_add(drone_pipeline_delay);
 
         for entry in &flight_cleanup {
             self.pending_dispatches.remove(&entry.request_id);
@@ -472,7 +472,7 @@ impl DroneNetwork {
     pub fn expire_old_demands(
         &mut self,
         expiry_ticks: Ticks,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
     ) -> CancelBatch {
         let mut expired = CancelBatch::new();
         let current = self.current_tick;
@@ -480,10 +480,10 @@ impl DroneNetwork {
         // `apply_at_tick` is the universe tick at which the
         // server-local apply queue (and the equivalent client-side
         // ingest) should fire the cancellation. Offset by
-        // drone_apply_delay so the queue drain lands on a future
+        // drone_pipeline_delay so the queue drain lands on a future
         // pre-phase rather than the same tick that scheduled this
         // expiry.
-        let apply_tick = current.wrapping_add(drone_apply_delay);
+        let apply_tick = current.wrapping_add(drone_pipeline_delay);
         self.pending_demands.retain(|&request_id, request| {
             if current.wrapping_sub(request.tick) > expiry_ticks {
                 expired.push(CancelOp {
@@ -527,15 +527,15 @@ impl DroneNetwork {
     pub fn schedule_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
 
         // Phase 1: PULL - demanders with available drones
-        flights.extend(self.schedule_pull_trips(cost_config, drone_apply_delay));
+        flights.extend(self.schedule_pull_trips(cost_config, drone_pipeline_delay));
 
         // Phase 2: PUSH - suppliers with drones for remaining demands
-        flights.extend(self.schedule_push_trips(cost_config, drone_apply_delay));
+        flights.extend(self.schedule_push_trips(cost_config, drone_pipeline_delay));
 
         flights
     }
@@ -555,7 +555,7 @@ impl DroneNetwork {
     fn schedule_pull_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -623,7 +623,7 @@ impl DroneNetwork {
                 &mut self.supplier_cache,
                 self.id,
                 self.current_tick,
-                drone_apply_delay,
+                drone_pipeline_delay,
                 &request,
                 &candidate,
                 demander_coords,
@@ -663,7 +663,7 @@ impl DroneNetwork {
     fn schedule_push_trips(
         &mut self,
         cost_config: &TransportCostConfig,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -719,7 +719,7 @@ impl DroneNetwork {
                     &mut self.supplier_cache,
                     self.id,
                     self.current_tick,
-                    drone_apply_delay,
+                    drone_pipeline_delay,
                     &request,
                     &candidate,
                     demander_coords,
@@ -757,7 +757,7 @@ impl DroneNetwork {
         supplier_cache: &mut SupplierCache,
         network_id: DroneNetworkId,
         current_tick: Ticks,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
         request: &DemandRequest,
         candidate: &SupplierCandidate,
         demander_coords: GlobalPosition,
@@ -776,7 +776,7 @@ impl DroneNetwork {
         // — wrap on add/sub for time-delta arithmetic. Keep these
         // consistent so a future audit doesn't have to reason about
         // mixed wrap/saturate semantics across the scheduler.
-        let dispatch_tick = current_tick.wrapping_add(drone_apply_delay);
+        let dispatch_tick = current_tick.wrapping_add(drone_pipeline_delay);
         let dst_arrival_tick = dispatch_tick.wrapping_add(travel_ticks);
         let return_tick = dispatch_tick.wrapping_add(travel_ticks.wrapping_mul(2));
 
@@ -1194,7 +1194,7 @@ mod tests {
     /// drone-count decrement with `dispatch_tick` (the reservoir lands at the
     /// Dispatch apply) and the energy decrement with `enqueue_tick`. Verified
     /// via the meta scope-split: after a PUSH match at enqueue tick 1 with
-    /// `drone_apply_delay = 5` (so dispatch_tick = 6), a snapshot stamped 2
+    /// `drone_pipeline_delay = 5` (so dispatch_tick = 6), a snapshot stamped 2
     /// refreshes the energy (stamp 1 ≤ 2) but HOLDS the anticipated drone
     /// decrement (stamp 6 > 2).
     #[test]
@@ -1234,7 +1234,7 @@ mod tests {
         dem.available_global_drones = 0;
         network.ingest_demand_requests(&[dem]);
 
-        // enqueue_tick = 1, drone_apply_delay = 5 → dispatch_tick = 6.
+        // enqueue_tick = 1, drone_pipeline_delay = 5 → dispatch_tick = 6.
         network.set_tick(1);
         let flights = network.schedule_trips(&cost_config, 5);
         assert_eq!(flights.len(), 1, "a PUSH flight was scheduled");

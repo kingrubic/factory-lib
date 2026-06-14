@@ -1,6 +1,6 @@
 //! The flight-aware pending-request deadline (message-loss sweep
 //! stays silent for legitimately long flights) and the shared
-//! `drone_apply_delay` ingress clamp.
+//! `drone_pipeline_delay` ingress clamp.
 
 use crate::common::{
     add_power_network_in, build_drone_demander_segment, build_drone_supplier_segment,
@@ -9,7 +9,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::Universe;
 use factory_spatial::SpatialSim;
 use factory_spatial::policy::{
-    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_APPLY_DELAY,
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_PIPELINE_DELAY,
 };
 use factory_spatial::segment_spatial_state::{SchedulerApplyEvent, SchedulerEventKind};
 use factory_spatial::transport_cost::TransportCostConfig;
@@ -19,7 +19,7 @@ use factory_types::{
     tick_is_after,
 };
 
-/// Every `drone_apply_delay` ingress clamps to `1..=MAX_DRONE_APPLY_DELAY`:
+/// Every `drone_pipeline_delay` ingress clamps to `1..=MAX_DRONE_PIPELINE_DELAY`:
 /// the setter, snapshot restore, and universe-context restore.
 #[test]
 fn delay_clamps_at_setter_snapshot_and_context_ingress() {
@@ -28,40 +28,40 @@ fn delay_clamps_at_setter_snapshot_and_context_ingress() {
     let mut spatial = SpatialSim::new();
 
     // Setter: floor and ceiling.
-    spatial.set_drone_apply_delay(0);
-    assert_eq!(spatial.drone_apply_delay(), 1, "0 floors to 1");
-    spatial.set_drone_apply_delay(MAX_DRONE_APPLY_DELAY);
+    spatial.set_drone_pipeline_delay(0);
+    assert_eq!(spatial.drone_pipeline_delay(), 1, "0 floors to 1");
+    spatial.set_drone_pipeline_delay(MAX_DRONE_PIPELINE_DELAY);
     assert_eq!(
-        spatial.drone_apply_delay(),
-        MAX_DRONE_APPLY_DELAY,
+        spatial.drone_pipeline_delay(),
+        MAX_DRONE_PIPELINE_DELAY,
         "max passes through"
     );
-    spatial.set_drone_apply_delay(MAX_DRONE_APPLY_DELAY + 1);
+    spatial.set_drone_pipeline_delay(MAX_DRONE_PIPELINE_DELAY + 1);
     assert_eq!(
-        spatial.drone_apply_delay(),
-        MAX_DRONE_APPLY_DELAY,
+        spatial.drone_pipeline_delay(),
+        MAX_DRONE_PIPELINE_DELAY,
         "max+1 clamps to max"
     );
 
     // Snapshot restore: a wire/save-supplied over-max delay clamps.
     let mut snap = spatial.spatial_snapshot(&universe);
-    snap.drone_apply_delay = MAX_DRONE_APPLY_DELAY + 150;
+    snap.drone_pipeline_delay = MAX_DRONE_PIPELINE_DELAY + 150;
     let mut restored = SpatialSim::new();
     restored.apply_spatial_snapshot(snap);
     assert_eq!(
-        restored.drone_apply_delay(),
-        MAX_DRONE_APPLY_DELAY,
+        restored.drone_pipeline_delay(),
+        MAX_DRONE_PIPELINE_DELAY,
         "snapshot restore clamps over-max delay"
     );
 
     // Universe-context restore: same clamp.
     let mut ctx = spatial.spatial_universe_context(&universe);
-    ctx.drone_apply_delay = MAX_DRONE_APPLY_DELAY + 150;
+    ctx.drone_pipeline_delay = MAX_DRONE_PIPELINE_DELAY + 150;
     let mut restored = SpatialSim::new();
     restored.apply_spatial_universe_context(ctx);
     assert_eq!(
-        restored.drone_apply_delay(),
-        MAX_DRONE_APPLY_DELAY,
+        restored.drone_pipeline_delay(),
+        MAX_DRONE_PIPELINE_DELAY,
         "context restore clamps over-max delay"
     );
 }

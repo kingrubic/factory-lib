@@ -342,16 +342,16 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
 }
 
 #[test]
-fn drone_apply_delay_clamped_to_floor_of_one() {
+fn drone_pipeline_delay_clamped_to_floor_of_one() {
     let mut universe = Universe::new_sequential();
     let mut spatial = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
 
-    spatial.set_drone_apply_delay(0);
-    assert_eq!(spatial.drone_apply_delay(), 1);
+    spatial.set_drone_pipeline_delay(0);
+    assert_eq!(spatial.drone_pipeline_delay(), 1);
 
-    spatial.set_drone_apply_delay(7);
-    assert_eq!(spatial.drone_apply_delay(), 7);
+    spatial.set_drone_pipeline_delay(7);
+    assert_eq!(spatial.drone_pipeline_delay(), 7);
 }
 
 /// Snapshot/resync regression — the universe-level cancellation queue
@@ -401,26 +401,26 @@ fn snapshot_preserves_pending_demand_expired_applies() {
     rehydrated_spatial.apply_due_demand_expirations(&rehydrated, 43);
 }
 
-/// Snapshot/resync regression — `drone_apply_delay` is
+/// Snapshot/resync regression — `drone_pipeline_delay` is
 /// operator-configurable; if it were not persisted it would revert to
 /// the listen-host default (1) on rehydrate, and multi-client
 /// deployments that set it to absorb network latency would lose the
 /// config silently across save/load. It is persisted in the sibling
 /// `SpatialSnapshot`.
 #[test]
-fn snapshot_preserves_drone_apply_delay() {
+fn snapshot_preserves_drone_pipeline_delay() {
     let mut universe = Universe::new_sequential();
     let mut spatial_sim = SpatialSim::new();
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    spatial_sim.set_drone_apply_delay(7);
-    assert_eq!(spatial_sim.drone_apply_delay(), 7);
+    spatial_sim.set_drone_pipeline_delay(7);
+    assert_eq!(spatial_sim.drone_pipeline_delay(), 7);
 
     let snapshot = universe.snapshot();
     let spatial = spatial_sim.spatial_snapshot(&universe);
     let _rehydrated = factory_core::world::Universe::from_snapshot(snapshot);
     let mut rehydrated_spatial = SpatialSim::new();
     rehydrated_spatial.apply_spatial_snapshot(spatial);
-    assert_eq!(rehydrated_spatial.drone_apply_delay(), 7);
+    assert_eq!(rehydrated_spatial.drone_pipeline_delay(), 7);
 }
 
 /// C1 regression — cleanup_for_removed_station must emit a `DemandExpired`

@@ -394,7 +394,7 @@ impl SegmentSpatialState {
     /// [`Self::drain_scheduler_events_at`]). The
     /// `available_drones` reservoir on the spatial index is **only
     /// decremented at apply-tick** (`dispatch_tick = T_decide +
-    /// drone_apply_delay`), so between `T_decide` and `dispatch_tick`
+    /// drone_pipeline_delay`), so between `T_decide` and `dispatch_tick`
     /// the reservoir over-counts by the pending-dispatches total.
     ///
     /// Used by [`crate::SpatialSim::apply_station_drone_count_change`]

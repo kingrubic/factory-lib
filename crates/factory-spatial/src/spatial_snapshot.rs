@@ -17,7 +17,7 @@
 //! [`CancelOp`]: the cancel/expiry lane reads only the op —
 //! `SpatialSim::cancel` never reads the render-only `active_flights`
 //! registry — and the op rides these carriers so the sweep is
-//! lockstep-safe at every `drone_apply_delay`.
+//! lockstep-safe at every `drone_pipeline_delay`.
 //!
 //! [`SpatialSim::spatial_snapshot`]: crate::sim::SpatialSim::spatial_snapshot
 //! [`SpatialSim::apply_spatial_snapshot`]: crate::sim::SpatialSim::apply_spatial_snapshot
@@ -64,7 +64,7 @@ pub struct SpatialSnapshot {
     /// Wire-propagation budget for drone-flight events.
     /// Persisted so multi-client deployments that configured a
     /// non-default value preserve it across save/load and resync.
-    pub drone_apply_delay: Ticks,
+    pub drone_pipeline_delay: Ticks,
 
     /// Pending self-contained [`CancelOp`] applies keyed by their
     /// stamped `apply_at_tick`. Persisted because the per-segment
@@ -149,7 +149,7 @@ pub struct SpatialUniverseContext {
     /// Wire-propagation budget for drone-flight events.
     /// Re-applied so multi-client deployments that bumped the default
     /// preserve it across resync.
-    pub drone_apply_delay: Ticks,
+    pub drone_pipeline_delay: Ticks,
     /// Pending self-contained [`CancelOp`] applies keyed by their
     /// stamped `apply_at_tick`. Carried in full (no per-world filter)
     /// — these are universe-scoped, and resync mid-window must

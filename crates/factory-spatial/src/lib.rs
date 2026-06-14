@@ -51,8 +51,8 @@ pub use flight::{
 };
 pub use network::DroneNetwork;
 pub use policy::{
-    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_APPLY_DELAY, MAX_FLIGHT_LEG_TICKS,
-    NETWORK_DEMAND_EXPIRY_TICKS, SUB_THRESHOLD_DEMAND_RETRY_TICKS, clamp_drone_apply_delay,
+    DEMAND_REQUEST_SLACK, DEMAND_REQUEST_TIMEOUT, MAX_DRONE_PIPELINE_DELAY, MAX_FLIGHT_LEG_TICKS,
+    NETWORK_DEMAND_EXPIRY_TICKS, SUB_THRESHOLD_DEMAND_RETRY_TICKS, clamp_drone_pipeline_delay,
 };
 pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;

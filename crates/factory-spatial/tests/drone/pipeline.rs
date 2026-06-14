@@ -233,12 +233,12 @@ fn run_until_first_flight(
 /// `DemandRequest` issues at tick 11's post_core → collected + decided
 /// on the WORKER during tick 12 → enqueued at tick 13 (pre-pipeline:
 /// decided and enqueued at tick 12). The stamp invariant holds at the
-/// enqueue tick: `dispatch_tick == enqueue_tick + drone_apply_delay`
+/// enqueue tick: `dispatch_tick == enqueue_tick + drone_pipeline_delay`
 /// (the worker is told its `enqueue_tick` = spawn + 1 at hand-off).
 #[test]
 fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
     let (mut universe, mut spatial, _sup, _dem) = build_pipeline_pair(false, 4, 0);
-    let delay = spatial.drone_apply_delay();
+    let delay = spatial.drone_pipeline_delay();
 
     let (enqueue_tick, outputs) = run_until_first_flight(&mut universe, &mut spatial, 30);
     let flight = outputs.flights[0];
@@ -260,7 +260,7 @@ fn pipeline_bootstrap_first_flight_enqueues_one_tick_deep() {
     assert_eq!(
         flight.dispatch_tick,
         enqueue_tick.wrapping_add(delay),
-        "stamp invariant: dispatch_tick = enqueue_tick + drone_apply_delay \
+        "stamp invariant: dispatch_tick = enqueue_tick + drone_pipeline_delay \
          (the worker is told its enqueue_tick = spawn + 1 at hand-off)"
     );
 }
@@ -352,7 +352,7 @@ fn availability_rejection_composes_cancel_and_survives_owner_removal() {
 
     // Fresh identical pair, stopped at the decide→enqueue boundary.
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_pipeline_pair(false, 4, 0);
-    let delay = spatial.drone_apply_delay();
+    let delay = spatial.drone_pipeline_delay();
     for _ in 0..first_flight_tick {
         spatial.tick(&mut universe);
     }
@@ -828,7 +828,7 @@ fn owner_removal_in_decide_window_suppresses_decided_flight() {
 /// CONVERTS the still-active row (drone "returns home") and flags the
 /// `Converted` cancel. The enqueue tick suppresses the flight and
 /// retires the ACTIVE row (validated `(flight_id, request_id)` match).
-/// At `drone_apply_delay = 5` the flagged cancel sits QUEUED in
+/// At `drone_pipeline_delay = 5` the flagged cancel sits QUEUED in
 /// `pending_demand_expired_applies` for several ticks — a save in that
 /// window must round-trip it (the flag included): when it applies, its
 /// sweep finds nothing and the `Converted` missing-Return
@@ -839,11 +839,11 @@ fn owner_removal_in_decide_window_suppresses_decided_flight() {
 fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip() {
     let delay = 5;
     let (mut p_universe, mut p_spatial, _ps, _pd) = build_pipeline_pair(false, 4, 0);
-    p_spatial.set_drone_apply_delay(delay);
+    p_spatial.set_drone_pipeline_delay(delay);
     let (first_flight_tick, _) = run_until_first_flight(&mut p_universe, &mut p_spatial, 30);
 
     let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pipeline_pair(false, 4, 0);
-    spatial.set_drone_apply_delay(delay);
+    spatial.set_drone_pipeline_delay(delay);
     for _ in 0..first_flight_tick {
         spatial.tick(&mut universe);
     }
@@ -923,7 +923,7 @@ fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip
 #[test]
 fn outgoing_cargo_rejection_composes_flagged_cancel() {
     let (mut universe, mut spatial, supplier_seg, demander_seg) = build_pipeline_pair(false, 4, 0);
-    let delay = spatial.drone_apply_delay();
+    let delay = spatial.drone_pipeline_delay();
     let enqueue_tick = universe.current_tick();
 
     // Supplier seeded 200 items; demand 250 ⇒ Insufficient (quiet).

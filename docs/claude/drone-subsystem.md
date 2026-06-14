@@ -438,11 +438,11 @@ each event to its effect (direction-aware slot selection):
 
 ### Apply-at-tick discipline
 
-`Universe::drone_apply_delay` is a separate knob (default 1,
-clamped `1..=MAX_DRONE_APPLY_DELAY` = 100 at every ingress — GH #156). The scheduler stamps
-`dispatch_tick = T_decide + drone_apply_delay` on every `FlightInfo`,
+`Universe::drone_pipeline_delay` is a separate knob (default 1,
+clamped `1..=MAX_DRONE_PIPELINE_DELAY` = 100 at every ingress — GH #156). The scheduler stamps
+`dispatch_tick = T_decide + drone_pipeline_delay` on every `FlightInfo`,
 and `expire_old_demands` / `cleanup_for_removed_station` stamp
-`apply_at_tick = current_tick + drone_apply_delay` on every
+`apply_at_tick = current_tick + drone_pipeline_delay` on every
 `DemandExpired`. Listen-host runs at the default 1 (shared universe,
 no wire propagation); multi-client dedicated servers should set it
 to ≥ worst-case one-way network latency in ticks.
@@ -451,7 +451,7 @@ Floor of 1: a 0-tick budget would target the same tick the scheduler
 ran on, but the segment pre-phase drains the apply queue earlier in
 that very tick — the event would be stranded.
 
-`TransportCostConfig.{local,global}_static_ticks > drone_apply_delay`
+`TransportCostConfig.{local,global}_static_ticks > drone_pipeline_delay`
 (strictly greater — equality means flight is entirely in the
 no-rescind window) is required for **mid-flight cancellation** to
 be possible. `Universe::add_transport_cost_config` /

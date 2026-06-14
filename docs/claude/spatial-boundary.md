@@ -129,7 +129,7 @@ this file in the same commit. It must stay true to the as-built tree.
 
 `factory_spatial::SpatialSim` owns the moved runtime state
 (drone_networks, network_config_ids, segment_spatial,
-transport_cost_registry, drone_apply_delay,
+transport_cost_registry, drone_pipeline_delay,
 pending_drone_demand_expirations, pending_demand_expired_applies,
 active_flights, + the `is_client_mirror` mode). **As of Step 5d the
 client-mirror mode lives SOLELY on `SpatialSim`** —
@@ -263,7 +263,7 @@ Load-bearing facts:
   hand-off to barrier; an `Arc<Mutex<DroneNetwork>>` escaped via
   `drone_networks_iter` must not be accessed (reads included) for the
   full `tick()` duration — see that method's rustdoc.
-- `drone_apply_delay` is clamped `1..=MAX_DRONE_APPLY_DELAY` (= 100 =
+- `drone_pipeline_delay` is clamped `1..=MAX_DRONE_PIPELINE_DELAY` (= 100 =
   `NETWORK_DEMAND_EXPIRY_TICKS`) at ALL ingresses (setter, snapshot
   restore, context restore) — never unbounded.
 
@@ -661,7 +661,7 @@ hardening. The per-phase records:
   **No version bumps** (`Universe.structural_log` and
   `CommitResult.structural_removals` are both in-memory only — no
   rkyv derive on either type). `apply_at_tick = current_tick +
-  drone_apply_delay` is identical between per-tick and per-commit
+  drone_pipeline_delay` is identical between per-tick and per-commit
   drains because `core.current_tick()` is constant across the
   between-tick mutation-ingress window (the trailing `advance_tick`
   addon hook ran at tick T's end; no between-tick code mutates

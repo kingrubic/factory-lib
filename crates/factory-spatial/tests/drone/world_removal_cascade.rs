@@ -368,7 +368,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // Slice 1: immediately after cascade. The cascade emits cleanup
     // entries into the `pending_drone_demand_expirations` buffer for
     // apply-time processing one tick later (via the default
-    // `drone_apply_delay = 1`). At this snapshot, `active_flights`
+    // `drone_pipeline_delay = 1`). At this snapshot, `active_flights`
     // status is still `Active` and the supplier's drone counters are
     // unchanged.
     // -----------------------------------------------------------------
@@ -403,7 +403,7 @@ fn cross_world_push_world_removal_supplier_recovers_drone() {
     // `ConvertedReturning { new_return_tick }`, and the supplier
     // segment gets a re-queued `Return` event at `new_return_tick`.
     // -----------------------------------------------------------------
-    let apply_at_tick = universe.current_tick() + spatial.drone_apply_delay();
+    let apply_at_tick = universe.current_tick() + spatial.drone_pipeline_delay();
     while universe.current_tick() <= apply_at_tick {
         spatial.tick(&mut universe);
     }

@@ -117,7 +117,7 @@
 //!   `pre_core`.
 //! * The drone addon's own enqueue paths — the server
 //!   `enqueue_outputs` and the client wire-ingest — stamp everything
-//!   `≥ current_tick + 1` (`drone_apply_delay` is floored to ≥ 1).
+//!   `≥ current_tick + 1` (`drone_pipeline_delay` is floored to ≥ 1).
 //!
 //! **Runtime backstop:** the tick-keyed drains
 //! (`drain_effects_at` / `drain_scheduler_events_at` /

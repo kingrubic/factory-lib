@@ -47,7 +47,7 @@ use std::sync::Arc;
 /// `SpatialSim::enqueue_flight_events`; clients consume through the same
 /// entry-point in `apply_drone_outputs`. Cancellations apply through
 /// `SpatialSim::queue_cancel` at `cancel.apply_at_tick`, stamped by the
-/// server at emit time with `T_decide + drone_apply_delay`.
+/// server at emit time with `T_decide + drone_pipeline_delay`.
 ///
 /// Replay rejection runs at the bundle level via [`SpatialTick::tick`].
 #[derive(Archive, Deserialize, Serialize, Debug, Clone, Default, PartialEq)]
@@ -70,7 +70,7 @@ pub struct DroneSegmentOutputs {
     /// flight_id, disposition)` and apply via `SpatialSim::queue_cancel`
     /// — `SpatialSim::cancel` reads only the op, never `active_flights`,
     /// so server and client sweep identically at every
-    /// `drone_apply_delay`.
+    /// `drone_pipeline_delay`.
     pub demand_expirations: Vec<CancelOp>,
 }
 

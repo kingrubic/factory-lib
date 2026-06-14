@@ -2768,7 +2768,7 @@ impl Universe {
     /// ([`Self::apply_world_snapshot`]).
     ///
     /// The drone/spatial half (`transport_cost_registry`,
-    /// `drone_networks`, `drone_apply_delay`,
+    /// `drone_networks`, `drone_pipeline_delay`,
     /// `pending_demand_expired_applies`, `active_flights`) ships
     /// alongside this context as a
     /// `SpatialUniverseContext`

@@ -169,7 +169,7 @@ pub struct UniverseSnapshot {
     pub next_segment: usize,
     // The drone/spatial serialized surface (`drone_networks`,
     // `drone_network_generations`, `transport_cost_registry`,
-    // `drone_apply_delay`, `pending_demand_expired_applies`,
+    // `drone_pipeline_delay`, `pending_demand_expired_applies`,
     // `segment_spatial`) lives in the sibling
     // `factory_spatial::SpatialSnapshot`, paired with this snapshot in
     // the save blob + combined `state_hash` via `SaveBlob`.
@@ -245,7 +245,7 @@ pub struct UniverseContext {
     pub next_segment: usize,
     // The drone/spatial resync surface (`last_drone_apply_tick`,
     // `transport_cost_registry`, `drone_networks`,
-    // `drone_network_generations`, `drone_apply_delay`,
+    // `drone_network_generations`, `drone_pipeline_delay`,
     // `pending_demand_expired_applies`, `active_flights_projection`,
     // and `assigned_worlds` — the per-recipient filter key for the
     // projection) lives in the sibling
@@ -319,7 +319,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 /// - `5`: factory-spatial Step 5a-ii — the `Spatial*` protocol/save
 ///   split. The drone/spatial serialized surface
 ///   (`drone_networks`, `drone_network_generations`,
-///   `transport_cost_registry`, `drone_apply_delay`,
+///   `transport_cost_registry`, `drone_pipeline_delay`,
 ///   `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
 ///   sibling) regrouped out of the monolithic `UniverseSnapshot` into
 ///   the sibling `SpatialSnapshot` (factory-spatial Step 5c-ii: in
@@ -344,11 +344,11 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `Option<CancelFlightRef>` composed at emission from the
 ///   authoritative `FlightArrays`). `Universe::cancel` no longer reads
 ///   the render-only `active_flights`; the sweep is lockstep-safe at
-///   every `drone_apply_delay`. `factory-spatial-protocol`'s
+///   every `drone_pipeline_delay`. `factory-spatial-protocol`'s
 ///   `SPATIAL_PROTOCOL_VERSION` 1→2; `factory-protocol`'s
 ///   `PROTOCOL_VERSION` is **unchanged** (no `factory-protocol`
 ///   serialized type carries drone state post-5a). Wake behavior is
-///   byte-identical at the parity gate (`drone_apply_delay = 1`); the
+///   byte-identical at the parity gate (`drone_pipeline_delay = 1`); the
 ///   rkyv element type changes so `state_hash` / `state_traj`
 ///   re-records.
 /// - `7`: factory-spatial Phase 7a-i (closed-core boundary) — the

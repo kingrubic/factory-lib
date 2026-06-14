@@ -498,7 +498,7 @@ pub struct SpatialSim {
     transport_cost_registry: TransportCostConfigRegistry,
     /// Wire-propagation budget for drone-flight events, in
     /// ticks. Floor 1.
-    drone_apply_delay: Ticks,
+    drone_pipeline_delay: Ticks,
     /// Single-tick buffer of mutation-driven `CancelOp` entries awaiting
     /// emission (station-removal cleanup); drained at the end of
     /// [`Self::tick`] into `NetworkOutputs.demand_expirations`.
@@ -558,7 +558,7 @@ pub struct SpatialSim {
 
 impl SpatialSim {
     /// Creates a server-mode spatial driver (empty maps;
-    /// `drone_apply_delay: 1`; scheduler runs). Pair with
+    /// `drone_pipeline_delay: 1`; scheduler runs). Pair with
     /// `Universe::new*` (server, non-mirror).
     pub fn new() -> Self {
         Self {
@@ -567,7 +567,7 @@ impl SpatialSim {
             network_config_ids: factory_core::utils::dense_map::DenseMap::new(),
             segment_spatial: BTreeMap::new(),
             transport_cost_registry: TransportCostConfigRegistry::new(),
-            drone_apply_delay: 1,
+            drone_pipeline_delay: 1,
             pending_drone_demand_expirations: Vec::new(),
             pending_demand_expired_applies: BTreeMap::new(),
             active_flights: BTreeMap::new(),
@@ -1151,7 +1151,7 @@ impl SpatialSim {
         // exact tick only; a flight whose `dispatch_tick` has already
         // passed would strand its `PortEnergyWithdraw` (and the matching
         // `reserved_energy` reservation) until tick-wrap. Production
-        // server scheduling future-stamps via `drone_apply_delay ≥ 1`,
+        // server scheduling future-stamps via `drone_pipeline_delay ≥ 1`,
         // so this guard only fires under degenerate client/test ingest
         // (e.g. severe lag, or a test fixture using `dispatch_tick: 0`
         // against an already-advanced core). Returning here is safe:
@@ -1487,7 +1487,7 @@ impl SpatialSim {
     /// Derives `touches_via_flight` from the
     /// **self-contained `CancelOp.flight`**, NOT the render-only
     /// `active_flights` registry. This makes the per-world resync
-    /// carrier GC-independent: at `drone_apply_delay ≥ 6` a
+    /// carrier GC-independent: at `drone_pipeline_delay ≥ 6` a
     /// still-pending op whose flight's render entry was already GC'd
     /// is still routed to the non-demander endpoint world.
     /// AgedOut (`flight == None`) ⇒
@@ -2077,11 +2077,11 @@ impl SpatialSim {
         let Some(arc) = self.drone_networks.get(network_id) else {
             return;
         };
-        let drone_apply_delay = self.drone_apply_delay;
+        let drone_pipeline_delay = self.drone_pipeline_delay;
         let current_tick = core.current_tick();
         let demand_expirations = {
             let mut net = arc.lock().expect("drone network lock poisoned");
-            net.cleanup_for_removed_station(removed, current_tick, drone_apply_delay)
+            net.cleanup_for_removed_station(removed, current_tick, drone_pipeline_delay)
         };
         // Stamp `target_never_enqueued` here —
         // the single funnel every production cleanup path buffers
@@ -2496,7 +2496,7 @@ impl SpatialSim {
     /// Registers a transport cost config and returns its ID.
     ///
     /// Soft-validates that the static-tick floor for the config
-    /// strictly exceeds [`Self::drone_apply_delay`]; equality means
+    /// strictly exceeds [`Self::drone_pipeline_delay`]; equality means
     /// the entire flight is in the no-rescind window — flights using
     /// the config cannot be cancelled mid-flight. Logged but not
     /// rejected.
@@ -2522,33 +2522,33 @@ impl SpatialSim {
     }
 
     /// Soft validation. Static-tick floors below or equal
-    /// to `drone_apply_delay` mean the entire flight lives inside
+    /// to `drone_pipeline_delay` mean the entire flight lives inside
     /// the no-rescind window; cancellation logic still executes but
     /// the supply chain can't observe a mid-flight kill before the
     /// drone has already landed. We log and continue rather than
     /// reject so existing tests with tiny tick budgets keep passing.
     fn warn_transport_cost_config_below_apply_delay(&self, config: &TransportCostConfig) {
         let min_static = config.local_static_ticks.min(config.global_static_ticks);
-        if min_static <= self.drone_apply_delay {
+        if min_static <= self.drone_pipeline_delay {
             tracing::warn!(
-                "TransportCostConfig static_ticks ({}) at or below drone_apply_delay \
+                "TransportCostConfig static_ticks ({}) at or below drone_pipeline_delay \
                  ({}); flights using this config cannot be cancelled mid-flight",
                 min_static,
-                self.drone_apply_delay
+                self.drone_pipeline_delay
             );
         }
     }
 
     /// Returns the configured wire-propagation budget for drone
     /// flight events. See the field-level docs on
-    /// [`SpatialSim::drone_apply_delay`] for semantics.
-    pub fn drone_apply_delay(&self) -> Ticks {
-        self.drone_apply_delay
+    /// [`SpatialSim::drone_pipeline_delay`] for semantics.
+    pub fn drone_pipeline_delay(&self) -> Ticks {
+        self.drone_pipeline_delay
     }
 
     /// Sets the wire-propagation budget for drone flight events.
-    /// Clamped to `1..=MAX_DRONE_APPLY_DELAY` via the shared
-    /// [`crate::policy::clamp_drone_apply_delay`] (
+    /// Clamped to `1..=MAX_DRONE_PIPELINE_DELAY` via the shared
+    /// [`crate::policy::clamp_drone_pipeline_delay`] (
     /// values above the demand-expiry horizon would let cancels
     /// outlive the requests they release; a 0-tick budget would
     /// strand events at the same tick the scheduler ran).
@@ -2558,8 +2558,8 @@ impl SpatialSim {
     /// now below the new delay — the failure mode would otherwise be
     /// silent (cancellations land in the no-rescind window from the
     /// next scheduling pass forward without operator notice).
-    pub fn set_drone_apply_delay(&mut self, ticks: Ticks) {
-        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(ticks);
+    pub fn set_drone_pipeline_delay(&mut self, ticks: Ticks) {
+        self.drone_pipeline_delay = crate::policy::clamp_drone_pipeline_delay(ticks);
         // Re-validate every existing TransportCostConfig against the
         // new delay; cloning the registry view keeps the borrow
         // checker happy across the helper call.
@@ -2681,7 +2681,7 @@ impl SpatialSim {
         collected: CollectedPending,
         enqueue_tick: Ticks,
         decide_tick: Ticks,
-        drone_apply_delay: Ticks,
+        drone_pipeline_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
     ) -> NetworkOutputs {
         // Scheduler decide-cost (`T_sched`) for the pipeline-overlap
@@ -2743,7 +2743,7 @@ impl SpatialSim {
 
             // Ingest demand requests and run scheduling
             network.ingest_demand_requests(&network_demand_requests);
-            let new_flights = network.schedule_trips(cost_config, drone_apply_delay);
+            let new_flights = network.schedule_trips(cost_config, drone_pipeline_delay);
             outputs.flights.extend(new_flights);
 
             // Drop pending demands that aged past the network expiry and route a
@@ -2755,7 +2755,7 @@ impl SpatialSim {
                 .demand_expirations
                 .extend(network.expire_old_demands(
                     crate::policy::NETWORK_DEMAND_EXPIRY_TICKS,
-                    drone_apply_delay,
+                    drone_pipeline_delay,
                 ));
 
             // Advance flight state machine (Outbound → Returning → completed).
@@ -2938,7 +2938,7 @@ impl SpatialSim {
     /// the same `SpatialSim::enqueue_flight_events` /
     /// `SpatialSim::queue_cancel` entry-points so server and client
     /// apply on the same tick from the same self-contained op
-    /// (lockstep at every drone_apply_delay).
+    /// (lockstep at every drone_pipeline_delay).
     ///
     /// Borrows `outputs` so the caller can keep ownership for
     /// downstream per-client wire fan-out — every payload field is
@@ -2950,7 +2950,7 @@ impl SpatialSim {
     /// cleanup-merge and **before** the closed core tick's
     /// cancel-drain/effect-drain.
     /// Ordering invariant: every enqueued
-    /// effect/cancel is future-stamped (`≥ N+1`; `drone_apply_delay`
+    /// effect/cancel is future-stamped (`≥ N+1`; `drone_pipeline_delay`
     /// floored ≥ 1) so neither this tick's `drain_effects_at(N)` nor
     /// the cancel `remove(&N)` observes it; `SpatialSim::cancel` reads
     /// no `active_flights`; the fresh `active_flights` upsert is not
@@ -2981,7 +2981,7 @@ impl SpatialSim {
     /// / outgoing-cargo failure — NOT suppression, whose cleanup cancel
     /// already owns the release) composes one AgedOut-class rejection
     /// `CancelOp` (`flight: None`, `target_never_enqueued: true`,
-    /// `apply_at = enqueue_tick + drone_apply_delay`), composed ONCE
+    /// `apply_at = enqueue_tick + drone_pipeline_delay`), composed ONCE
     /// from the final rejected set in original flight order and pushed
     /// into the same `outputs.demand_expirations` batch — reusing the
     /// existing AgedOut demander release verbatim on both peers.
@@ -3333,7 +3333,7 @@ impl SpatialSim {
         // flight order — `flight: None` (nothing was enqueued; AgedOut's
         // existing `flight_id == NONE ⇒ step-2 return` shape),
         // `target_never_enqueued: true`, applying at `enqueue_tick +
-        // drone_apply_delay`. Pushed into the same batch so it rides
+        // drone_pipeline_delay`. Pushed into the same batch so it rides
         // the wire AND the queue_cancel loop below: the AgedOut
         // demander arm releases `pending_requests` + `reserved_incoming`
         // and wakes the station on both peers at the same stamped tick
@@ -3343,7 +3343,7 @@ impl SpatialSim {
         // message-loss sweep (`DEMAND_REQUEST_TIMEOUT`). Suppressed
         // flights are skipped — their flagged cleanup cancel already
         // owns the release (one cancel per correlation).
-        let rejection_apply_at = core.current_tick().wrapping_add(self.drone_apply_delay);
+        let rejection_apply_at = core.current_tick().wrapping_add(self.drone_pipeline_delay);
         let rejection_cancels: Vec<CancelOp> = outputs
             .flights
             .iter()
@@ -3728,7 +3728,7 @@ impl SpatialSim {
             drone_networks,
             drone_network_generations: self.drone_network_generations.clone(),
             transport_cost_registry: self.transport_cost_registry.clone(),
-            drone_apply_delay: self.drone_apply_delay,
+            drone_pipeline_delay: self.drone_pipeline_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
             segment_spatial,
             // The decided-but-not-yet-enqueued outputs — the
@@ -3781,7 +3781,7 @@ impl SpatialSim {
             transport_cost_registry: self.transport_cost_registry.clone(),
             drone_networks,
             drone_network_generations: self.drone_network_generations.clone(),
-            drone_apply_delay: self.drone_apply_delay,
+            drone_pipeline_delay: self.drone_pipeline_delay,
             pending_demand_expired_applies: self.pending_demand_expired_applies.clone(),
             active_flights_projection,
             assigned_worlds: Vec::new(),
@@ -3799,10 +3799,11 @@ impl SpatialSim {
         spatial: crate::spatial_snapshot::SpatialUniverseContext,
     ) {
         self.transport_cost_registry = spatial.transport_cost_registry;
-        // Shared `1..=MAX_DRONE_APPLY_DELAY` clamp at every ingress
+        // Shared `1..=MAX_DRONE_PIPELINE_DELAY` clamp at every ingress
         // (matches `Self::apply_spatial_snapshot` and
-        // `Self::set_drone_apply_delay`).
-        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(spatial.drone_apply_delay);
+        // `Self::set_drone_pipeline_delay`).
+        self.drone_pipeline_delay =
+            crate::policy::clamp_drone_pipeline_delay(spatial.drone_pipeline_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
         // `pending_drone_demand_expirations` is a single-tick transient
         // and is never carried on `SpatialUniverseContext`. The local
@@ -3921,7 +3922,7 @@ impl SpatialSim {
     /// onto a freshly-`new()` driver: the
     /// `network_config_ids` rebuild from
     /// [`DroneNetwork::transport_cost_config_id`], the shared
-    /// `clamp_drone_apply_delay` ingress clamp, and the `segment_spatial`
+    /// `clamp_drone_pipeline_delay` ingress clamp, and the `segment_spatial`
     /// rebuild.
     pub fn apply_spatial_snapshot(&mut self, spatial: crate::spatial_snapshot::SpatialSnapshot) {
         let mut drone_networks = factory_core::utils::dense_map::DenseMap::new();
@@ -3936,7 +3937,8 @@ impl SpatialSim {
         self.network_config_ids = network_config_ids;
         self.drone_network_generations = drone_network_generations;
         self.transport_cost_registry = spatial.transport_cost_registry;
-        self.drone_apply_delay = crate::policy::clamp_drone_apply_delay(spatial.drone_apply_delay);
+        self.drone_pipeline_delay =
+            crate::policy::clamp_drone_pipeline_delay(spatial.drone_pipeline_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;
         // Resume the one-tick-deep pipeline exactly where the
         // saved server stopped — the restored outputs are enqueued by
@@ -4333,7 +4335,7 @@ impl SpatialSim {
         //    drained their own entries at their own tails — there is
         //    no cross-segment accumulation.
         //
-        //    `apply_at_tick = current_tick + drone_apply_delay`:
+        //    `apply_at_tick = current_tick + drone_pipeline_delay`:
         //    `core.current_tick()` is constant across between-tick
         //    mutation application (the trailing `advance_tick` ran at
         //    the end of the previous tick; no
@@ -5076,7 +5078,7 @@ impl crate::composition::Addon for SpatialSim {
         // Ordering invariant: everything enqueued here is
         // future-stamped `≥ N+1` (the worker was told THIS tick as its
         // `enqueue_tick` — its spawn tick + 1 — and stamps everything
-        // `enqueue_tick + drone_apply_delay`, delay floored ≥ 1), so this tick's
+        // `enqueue_tick + drone_pipeline_delay`, delay floored ≥ 1), so this tick's
         // `drain_effects_at(N)` / cancel `remove(&N)` never see it;
         // `cancel()` reads no `active_flights`. The
         // capacity-bookkeeping + `swap_buffers` half runs
@@ -5153,7 +5155,7 @@ impl crate::composition::Addon for SpatialSim {
                 networks,
                 enqueue_tick: current_tick.wrapping_add(1),
                 decide_tick: current_tick,
-                delay: self.drone_apply_delay,
+                delay: self.drone_pipeline_delay,
                 registry: self.transport_cost_registry.clone(),
             };
             self.hand_off_scheduler_job(job);

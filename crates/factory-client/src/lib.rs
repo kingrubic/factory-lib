@@ -2000,7 +2000,7 @@ fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: Dr
 /// apply on the same `dispatch_tick` / `apply_at_tick` (the op
 /// carries its own emission-composed flight ref, so the
 /// client's `SpatialSim::cancel` sweep matches the server's
-/// at every `drone_apply_delay` — no cross-bundle `active_flights`
+/// at every `drone_pipeline_delay` — no cross-bundle `active_flights`
 /// compose).
 ///
 /// **Called post-mutation** ([`tick_sim_inner`], after the four
@@ -2036,7 +2036,7 @@ fn ingest_drone_outputs(
     // queue the server uses, matched on `cancel.apply_at_tick`.
     // Both sides apply on the same tick
     // from the same self-contained op — lockstep determinism for
-    // cancellations at every `drone_apply_delay`.
+    // cancellations at every `drone_pipeline_delay`.
     for cancel in outputs.demand_expirations {
         spatial.queue_cancel(cancel);
     }

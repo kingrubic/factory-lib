@@ -10,7 +10,7 @@
 //! factory-core in-`src` `#[cfg(test)]` module because they drive
 //! `SpatialSim::{spatial_universe_context,
 //! apply_spatial_universe_context, upsert_active_flight,
-//! add_drone_network, set_drone_apply_delay, drone_network_count,
+//! add_drone_network, set_drone_pipeline_delay, drone_network_count,
 //! active_flights, network_config_count}` — `factory-core` carries no
 //! `factory-spatial` edge (closed-core boundary), so factory-core
 //! tests cannot name `SpatialSim`. The drone/spatial universe-tier
@@ -31,7 +31,7 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
     // freshly constructed client universe.
     universe.set_research_cap(ResearchTypeId(0), 1_000);
     universe.set_research_cap(ResearchTypeId(2), 42);
-    spatial.set_drone_apply_delay(3);
+    spatial.set_drone_pipeline_delay(3);
     let _net = spatial.add_drone_network();
     // Stash a flight in the active_flights registry so the
     // projection round-trip has something to carry. Build the
@@ -84,7 +84,7 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
 fn universe_context_round_trip() {
     let (server, s_server) = seeded_server_universe();
     let ctx = server.universe_context_snapshot();
-    // The drone/spatial universe-tier fields (`drone_apply_delay`,
+    // The drone/spatial universe-tier fields (`drone_pipeline_delay`,
     // `drone_networks`, `network_config_ids`/`active_flights`
     // projection) live on the sibling `SpatialUniverseContext`,
     // not `UniverseContext`.
@@ -115,7 +115,10 @@ fn universe_context_round_trip() {
     );
     assert_eq!(client.research_caps().get(ResearchTypeId(2)), Some(&42));
     assert_eq!(client.research_caps().get(ResearchTypeId(1)), None);
-    assert_eq!(s_client.drone_apply_delay(), s_server.drone_apply_delay());
+    assert_eq!(
+        s_client.drone_pipeline_delay(),
+        s_server.drone_pipeline_delay()
+    );
     assert_eq!(client.next_segment(), server.next_segment());
     assert_eq!(
         s_client.drone_network_count(),
@@ -264,18 +267,18 @@ fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
     assert_eq!(spatial.last_drone_apply_tick, server.current_tick());
 }
 
-/// `drone_apply_delay` floors at 1 on apply
-/// (`policy::clamp_drone_apply_delay` in
+/// `drone_pipeline_delay` floors at 1 on apply
+/// (`policy::clamp_drone_pipeline_delay` in
 /// `apply_spatial_universe_context`) — the same clamp
-/// `SpatialSim::set_drone_apply_delay` and the rehydrate path in
+/// `SpatialSim::set_drone_pipeline_delay` and the rehydrate path in
 /// `apply_spatial_snapshot` use.
 #[test]
-fn apply_universe_context_floors_drone_apply_delay() {
+fn apply_universe_context_floors_drone_pipeline_delay() {
     let (server, s_server) = seeded_server_universe();
     let mut spatial = s_server.spatial_universe_context(&server);
-    spatial.drone_apply_delay = 0;
+    spatial.drone_pipeline_delay = 0;
 
     let mut s_client = SpatialSim::new_client_mirror();
     s_client.apply_spatial_universe_context(spatial);
-    assert_eq!(s_client.drone_apply_delay(), 1, "floor must clamp to 1");
+    assert_eq!(s_client.drone_pipeline_delay(), 1, "floor must clamp to 1");
 }

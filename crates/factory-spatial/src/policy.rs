@@ -1,6 +1,6 @@
 //! Drone-scheduler timing policy: the demand-expiry horizon, the
 //! pending-request message-loss deadline (+ flight-commit slack), the
-//! `drone_apply_delay` clamp, the flight-leg horizon bound, and the
+//! `drone_pipeline_delay` clamp, the flight-leg horizon bound, and the
 //! sub-threshold demand retry interval.
 //!
 //! One module because the values form a single invariant cluster (the
@@ -40,39 +40,39 @@ pub const NETWORK_DEMAND_EXPIRY_TICKS: Ticks = 100;
 /// the sweep — the sweep stays a pure message-loss detector.
 ///
 /// Invariant: `DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS +
-/// MAX_DRONE_APPLY_DELAY + 2` — a cancel stamped `tick +
-/// drone_apply_delay` always applies before the base deadline of the
+/// MAX_DRONE_PIPELINE_DELAY + 2` — a cancel stamped `tick +
+/// drone_pipeline_delay` always applies before the base deadline of the
 /// request it releases (const-asserted below).
 pub const DEMAND_REQUEST_TIMEOUT: Ticks = 256;
 
-/// Upper bound for `drone_apply_delay`, tied to
+/// Upper bound for `drone_pipeline_delay`, tied to
 /// [`NETWORK_DEMAND_EXPIRY_TICKS`] (a wire-propagation budget beyond
 /// the demand-expiry horizon would let cancels outlive the requests
-/// they release). Every `drone_apply_delay` ingress clamps to
-/// `1..=MAX_DRONE_APPLY_DELAY`.
-pub const MAX_DRONE_APPLY_DELAY: Ticks = NETWORK_DEMAND_EXPIRY_TICKS;
+/// they release). Every `drone_pipeline_delay` ingress clamps to
+/// `1..=MAX_DRONE_PIPELINE_DELAY`.
+pub const MAX_DRONE_PIPELINE_DELAY: Ticks = NETWORK_DEMAND_EXPIRY_TICKS;
 
 /// Slack added to a flight's demander-delivery tick when extending the
 /// pending request's deadline at flight commit. Covers the worst-case
 /// cleanup-cancel latency: a removal at any pre-delivery tick applies
-/// its cancel at `removal + delay ≤ delivery + MAX_DRONE_APPLY_DELAY`,
+/// its cancel at `removal + delay ≤ delivery + MAX_DRONE_PIPELINE_DELAY`,
 /// strictly inside the slack.
-pub const DEMAND_REQUEST_SLACK: Ticks = MAX_DRONE_APPLY_DELAY + 4;
+pub const DEMAND_REQUEST_SLACK: Ticks = MAX_DRONE_PIPELINE_DELAY + 4;
 
 const _: () = assert!(
-    DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS + MAX_DRONE_APPLY_DELAY + 2,
+    DEMAND_REQUEST_TIMEOUT > NETWORK_DEMAND_EXPIRY_TICKS + MAX_DRONE_PIPELINE_DELAY + 2,
     "cancels stamped tick+delay must apply before the base pending-request deadline"
 );
 
-/// Normalizes a wire/save/API-supplied `drone_apply_delay` to the
-/// valid `1..=`[`MAX_DRONE_APPLY_DELAY`] range. The single shared
+/// Normalizes a wire/save/API-supplied `drone_pipeline_delay` to the
+/// valid `1..=`[`MAX_DRONE_PIPELINE_DELAY`] range. The single shared
 /// clamp for EVERY ingress (setter, snapshot restore, universe-context
 /// restore) — a 0-tick budget would strand events at the tick the
 /// scheduler ran; an over-max budget would let cancels outlive the
 /// requests they release.
 #[inline]
-pub fn clamp_drone_apply_delay(ticks: Ticks) -> Ticks {
-    ticks.clamp(1, MAX_DRONE_APPLY_DELAY)
+pub fn clamp_drone_pipeline_delay(ticks: Ticks) -> Ticks {
+    ticks.clamp(1, MAX_DRONE_PIPELINE_DELAY)
 }
 
 /// Upper bound on a single flight leg's travel ticks, enforced at the
@@ -90,7 +90,7 @@ pub const MAX_FLIGHT_LEG_TICKS: Ticks = (1 << 30) - 256;
 
 const _: () = assert!(
     2 * (MAX_FLIGHT_LEG_TICKS as u64)
-        + (MAX_DRONE_APPLY_DELAY as u64)
+        + (MAX_DRONE_PIPELINE_DELAY as u64)
         + (DEMAND_REQUEST_SLACK as u64)
         + 2
         < (1 << 31),

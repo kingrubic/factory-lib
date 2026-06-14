@@ -62,7 +62,7 @@ pub struct StationMeta {
     /// Anticipation clock for the drone counts: snapshot ingests stamp the
     /// generation tick; `decrement_drone_availability` raises it to
     /// `dispatch_tick` (the reservoir decrement lands at the Dispatch
-    /// apply, `enqueue_tick + drone_apply_delay`).
+    /// apply, `enqueue_tick + drone_pipeline_delay`).
     pub drones_modified_tick: Ticks,
     /// Energy available at this station (shared between modes).
     pub available_energy: CompactEnergy,
@@ -587,7 +587,7 @@ impl SupplierCache {
     /// Decrements the supplier station's cached `mode`-channel drone count
     /// in its meta and raises the meta's drone stamp to `stamp` (the
     /// `dispatch_tick` — the reservoir decrement lands at the Dispatch
-    /// apply, `enqueue_tick + drone_apply_delay`). Saturating-sub guards
+    /// apply, `enqueue_tick + drone_pipeline_delay`). Saturating-sub guards
     /// against double-decrement on a stale meta.
     ///
     /// Used by `fulfill_demand` (PUSH path) at schedule time so a supplier

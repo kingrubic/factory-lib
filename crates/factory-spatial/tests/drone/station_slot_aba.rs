@@ -18,7 +18,7 @@
 //! Reachability: every queued substrate / spatial effect can fire BEFORE
 //! the matching cancel sweep
 //! when `dispatch_tick` / `dst_arrival_tick` lies between `T_removal` and
-//! `T_removal + drone_apply_delay`. The cancel-mask coverage matrix
+//! `T_removal + drone_pipeline_delay`. The cancel-mask coverage matrix
 //! does NOT prove apply-side unreachability.
 //!
 //! Negative-control protocol (manual): each `is_valid + generation` check

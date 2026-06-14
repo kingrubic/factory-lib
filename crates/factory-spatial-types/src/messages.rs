@@ -136,7 +136,7 @@ pub struct FlightInfo {
     /// Total round-trip energy cost; consumed at dispatch time.
     pub energy_cost: CompactEnergy,
     /// Tick at which the drone leaves `src`. Equal to `T_decide +
-    /// drone_apply_delay`; minimum 1 tick after the scheduling tick to
+    /// drone_pipeline_delay`; minimum 1 tick after the scheduling tick to
     /// give every segment's pre-phase a chance to drain the event.
     pub dispatch_tick: Ticks,
     /// Tick at which the drone reaches `dst`.
@@ -317,7 +317,7 @@ pub struct DemandExpired {
     /// [`FlightDisposition`].
     pub disposition: FlightDisposition,
     /// Tick at which the apply path runs. Server emits at
-    /// `T_decide + drone_apply_delay` so all clients have time to
+    /// `T_decide + drone_pipeline_delay` so all clients have time to
     /// receive and schedule before the per-segment pre-phase drains
     /// the event.
     pub apply_at_tick: Ticks,
@@ -442,7 +442,7 @@ mod tests {
 /// are derived entirely from [`Self::flight`], which the server
 /// composes at emission from the authoritative `FlightArrays` row;
 /// riding the spatial wire/save carriers keeps the cancel sweep
-/// lockstep-safe at every `drone_apply_delay`. `rkyv`-derived
+/// lockstep-safe at every `drone_pipeline_delay`. `rkyv`-derived
 /// because the `pending_demand_expired_applies` queue + the
 /// `Spatial*`/`SpatialTick`/`DroneSegmentOutputs` carriers hold it.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]

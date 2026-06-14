@@ -6352,7 +6352,7 @@ mod scheduler_pipeline_wire_lockstep {
     }
 
     /// The end-to-end pin: ~150 ticks of cross-segment PUSH drone
-    /// traffic through real encode/decode with `drone_apply_delay = 3`
+    /// traffic through real encode/decode with `drone_pipeline_delay = 3`
     /// (a real pipeline window), a same-tick same-slot demander
     /// remove+add interleaved mid-flight (the GH #122 scenario: the
     /// in-flight trip cancels over the wire, the reused slot's
@@ -6371,7 +6371,7 @@ mod scheduler_pipeline_wire_lockstep {
         // A real pipeline window: decide@N enqueues at N+1, applies at
         // enqueue+delay. Set BEFORE the clients join so the resync
         // context ships the same delay to the mirrors.
-        server.spatial_mut().set_drone_apply_delay(3);
+        server.spatial_mut().set_drone_pipeline_delay(3);
 
         // FULL subscribes to both worlds (full lockstep oracle); SUB
         // to the supplier world only — its deliveries pin the

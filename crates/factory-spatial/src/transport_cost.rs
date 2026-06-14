@@ -244,7 +244,7 @@ impl TransportCostConfigRegistry {
     /// Iterates `(TransportCostConfigId, &TransportCostConfig)` pairs
     /// in registration order. Used by validation hooks that need to
     /// re-check existing configs against a changed environmental
-    /// parameter (e.g. `Universe::set_drone_apply_delay`).
+    /// parameter (e.g. `Universe::set_drone_pipeline_delay`).
     pub fn iter(&self) -> impl Iterator<Item = (TransportCostConfigId, &TransportCostConfig)> {
         self.configs
             .iter()

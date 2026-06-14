@@ -133,7 +133,7 @@ pub enum DroneError {
     /// Pending-dispatched drones have been committed by the scheduler but
     /// have not yet fired their `Dispatch` event on the per-segment
     /// scheduler-apply queue (the window between `T_decide` and
-    /// `dispatch_tick = T_decide + drone_apply_delay`). A player drone-count
+    /// `dispatch_tick = T_decide + drone_pipeline_delay`). A player drone-count
     /// reduction inside that window must not invalidate the pending dispatch,
     /// otherwise the Dispatch contract gate (`apply_scheduler_event`)
     /// trips in debug and a release-build
@@ -224,6 +224,6 @@ pub use station::SegmentStationArrays;
 // `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
 // `TripCost` are re-exported from `factory_spatial::*` (the modules
 // live there). Scheduler timing policy (demand-expiry horizon, the
-// pending-request deadline + slack, the `drone_apply_delay` clamp,
+// pending-request deadline + slack, the `drone_pipeline_delay` clamp,
 // flight-leg bounds) lives in `factory_spatial::policy` — consumer
 // vocabulary with no core reader.
