@@ -372,7 +372,15 @@ impl SpatialTick {
 ///   `DroneNetwork` snapshot, so the archive shape changes.
 ///   `factory_core::world::SAVE_VERSION 20 → 21` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 16;
+/// - `17`: GH #166 — construction-static station coordinates are
+///   extracted into a per-network `DroneNetwork.station_coords` registry.
+///   `StationMeta.coordinates`, `CapacityUpdate.coordinates`, and
+///   `DemandRequest.demander_coords` are dropped; `DroneNetwork` gains the
+///   registry map. All ride the resync projection (`DroneNetwork`
+///   snapshot + per-segment `DroneQueues` caches/queues), so the archive
+///   shape changes. `factory_core::world::SAVE_VERSION 21 → 22` bumps in
+///   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 17;
 
 #[cfg(test)]
 mod tests {

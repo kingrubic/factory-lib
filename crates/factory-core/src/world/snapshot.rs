@@ -568,7 +568,15 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   so the rkyv archive shape changes. `SPATIAL_PROTOCOL_VERSION 15 → 16`
 ///   bumps in parallel (the cache also rides the resync projection);
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SAVE_VERSION: u32 = 21;
+/// - `22`: GH #166 — construction-static station coordinates move into a
+///   per-network `DroneNetwork.station_coords` registry;
+///   `StationMeta.coordinates`, `CapacityUpdate.coordinates`, and
+///   `DemandRequest.demander_coords` are dropped. Rides the save via
+///   `DroneNetwork` (spatial snapshot) and `DroneQueues`
+///   (`SegmentSpatialState.segment_spatial`), so the archive shape
+///   changes. `SPATIAL_PROTOCOL_VERSION 16 → 17` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SAVE_VERSION: u32 = 22;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

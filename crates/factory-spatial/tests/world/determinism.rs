@@ -247,7 +247,6 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
             slot_id: StationSlotId(0),
             item_type: ITEM,
             available,
-            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             tick: universe.current_tick(),
             push_enabled: false,
@@ -284,10 +283,16 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
             .segment_spatial(SegmentId::new(2, 0))
             .expect("second demander spatial");
         let sp = arc.lock().expect("spatial lock poisoned");
+        // GH #166: coords live in a per-network registry the scheduler joins
+        // in at match time; build the equivalent from the staged update's
+        // coords (at_origin(0, 0)) so the candidate resolves.
+        let registry: std::collections::BTreeMap<StationRef, GlobalPosition> =
+            std::iter::once((key_station, GlobalPosition::at_origin(0, 0))).collect();
         let found = sp.drone_queues().supplier_cache().find_suppliers_sorted(
             ITEM,
             1,
             GlobalPosition::at_origin(30, 0),
+            &registry,
         );
         let entry = found
             .iter()

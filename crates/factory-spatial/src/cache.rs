@@ -22,12 +22,13 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// Slot-scoped cached capacity for one supplier `(ItemType, StationRef,
 /// StationSlotId)` row (GH #158).
 ///
-/// Only the per-slot cargo datum lives here; the station-scoped fields
-/// (coordinates / drones / energy) live once in [`StationMeta`], joined
-/// at lookup time. Denormalizing them back into every row is the
-/// scope-mismatch the normalization removes — cargo is per-slot while
-/// drones/energy are per-station, and each anticipates segment truth on
-/// its own clock.
+/// Only the per-slot cargo datum lives here; the station-scoped freshness
+/// fields (drones / energy) live once in [`StationMeta`], joined at lookup
+/// time, and the construction-static coordinates live in the per-network
+/// [`crate::DroneNetwork`] registry (GH #166), joined in by `find_*`.
+/// Denormalizing them back into every row is the scope-mismatch the
+/// normalization removes — cargo is per-slot while drones/energy are
+/// per-station, and each anticipates segment truth on its own clock.
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct SlotCapacity {
     /// Quantity available to supply at this slot.
@@ -44,16 +45,16 @@ pub struct SlotCapacity {
     pub available_modified_tick: Ticks,
 }
 
-/// Station-scoped cached capacity sidecar for one supplier `StationRef`
+/// Station-scoped cached *freshness* sidecar for one supplier `StationRef`
 /// (GH #158). Stores each station-level datum once, on its own
 /// anticipation clock, instead of denormalizing it into every slot row.
+///
+/// Construction-static coordinates used to live here; GH #166 extracted
+/// them to the per-network [`crate::DroneNetwork`] coord registry (the
+/// scheduler joins them in at match time), leaving this struct pure
+/// freshness state (drones + energy, each with its stamp).
 #[derive(Debug, Clone, Copy, PartialEq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct StationMeta {
-    /// Supplier station's coordinates (for distance calculation).
-    /// Construction-static; kept here for #158 (the segment-decoupled
-    /// scheduler has no other coord source). Extracting it to a
-    /// per-network write-on-add registry is tracked in #166.
-    pub coordinates: GlobalPosition,
     /// Number of local drones available at this station.
     pub available_local_drones: u16,
     /// Number of global drones available at this station.
@@ -157,32 +158,52 @@ impl SupplierCache {
         }
     }
 
-    /// Joins a slot row with its station meta into an owned
-    /// [`SupplierCandidate`]. Returns `None` if the row is a zeroed
-    /// tombstone (`available == 0` — the find-path zero-guard,
-    /// load-bearing once `min_qty` can be 0) or its station meta is
-    /// somehow absent (every row-creating update also upserts the meta, so
-    /// a missing meta means a malformed cache — skip rather than fabricate
-    /// coordinates).
+    /// Joins a slot row with its station meta and the per-network coord
+    /// registry into an owned [`SupplierCandidate`]. Returns `None` if the
+    /// row is a zeroed tombstone (`available == 0` — the find-path
+    /// zero-guard, load-bearing once `min_qty` can be 0), its station meta
+    /// is somehow absent (every row-creating update also upserts the meta),
+    /// or the station has no `coords` registry entry (GH #166 — a station
+    /// mid-removal or never-registered is skipped rather than matched on
+    /// fabricated coordinates).
     fn candidate(
         &self,
         station: StationRef,
         slot: StationSlotId,
         row: &SlotCapacity,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         if row.available == 0 {
             return None;
         }
         let meta = self.metas.get(&station)?;
+        let coordinates = *coords.get(&station)?;
         Some(SupplierCandidate {
             station,
             slot,
             available: row.available,
             push_enabled: row.push_enabled,
-            coordinates: meta.coordinates,
+            coordinates,
             available_local_drones: meta.available_local_drones,
             available_global_drones: meta.available_global_drones,
             available_energy: meta.available_energy,
+        })
+    }
+
+    /// Coord-free existence check (GH #166): whether ANY supply row for
+    /// `item_type` has `available >= min_qty` (and `> 0`, the tombstone
+    /// gate) with a live station meta. Returns the identical boolean to the
+    /// pre-#166 `find_supplier_any_global_position(item, min_qty, _).is_some()`
+    /// (existence is coord-independent — every candidate is same-world XOR
+    /// cross-world, both phases covered), but without needing any
+    /// coordinates — so the per-segment demand-gen existence filter no
+    /// longer needs the (now registry-resident) coords.
+    pub fn has_supplier(&self, item_type: ItemType, min_qty: u16) -> bool {
+        self.rows.iter().any(|((row_item, station, _slot), row)| {
+            *row_item == item_type
+                && row.available >= min_qty
+                && row.available > 0
+                && self.metas.contains_key(station)
         })
     }
 
@@ -200,20 +221,21 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         let mut best: Option<(SupplierCandidate, f32)> = None;
 
         for ((cached_item_type, station, slot), row) in &self.rows {
             // Filter by item type and minimum quantity (the `candidate`
             // join additionally drops zeroed tombstones — load-bearing for
-            // min_qty == 0).
+            // min_qty == 0 — and stations with no coord registry entry).
             if *cached_item_type != item_type {
                 continue;
             }
             if row.available < min_qty {
                 continue;
             }
-            let Some(candidate) = self.candidate(*station, *slot, row) else {
+            let Some(candidate) = self.candidate(*station, *slot, row, coords) else {
                 continue;
             };
 
@@ -251,9 +273,10 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
         // First, try same-global-position suppliers (prefer local transport)
-        if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords) {
+        if let Some(result) = self.find_supplier(item_type, min_qty, demander_coords, coords) {
             return Some(result);
         }
 
@@ -267,7 +290,7 @@ impl SupplierCache {
             if row.available < min_qty {
                 continue;
             }
-            let Some(candidate) = self.candidate(*station, *slot, row) else {
+            let Some(candidate) = self.candidate(*station, *slot, row, coords) else {
                 continue;
             };
             // Must be cross-global-position (same-global-position already handled above)
@@ -298,6 +321,7 @@ impl SupplierCache {
         item_type: ItemType,
         min_qty: u16,
         demander_coords: GlobalPosition,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Vec<SupplierCandidate> {
         let mut results: Vec<SupplierCandidate> = self
             .rows
@@ -306,7 +330,7 @@ impl SupplierCache {
                 *cached_item_type == item_type && row.available >= min_qty
             })
             .filter_map(|((_, station, slot), row)| {
-                let candidate = self.candidate(*station, *slot, row)?;
+                let candidate = self.candidate(*station, *slot, row, coords)?;
                 // Only include suppliers at the same global position
                 demander_coords.local_distance_to(&candidate.coordinates)?;
                 Some(candidate)
@@ -340,6 +364,7 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Vec<SupplierCandidate> {
         let mut results: Vec<SupplierCandidate> = self
             .rows
@@ -354,7 +379,7 @@ impl SupplierCache {
                 if !row.push_enabled {
                     return None;
                 }
-                let candidate = self.candidate(*station, *slot, row)?;
+                let candidate = self.candidate(*station, *slot, row, coords)?;
                 if candidate.available_local_drones == 0 && candidate.available_global_drones == 0 {
                     return None;
                 }
@@ -392,10 +417,16 @@ impl SupplierCache {
         min_qty: u16,
         demander_coords: GlobalPosition,
         min_energy_needed: impl Fn(TransportDistance) -> CompactEnergy,
+        coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Vec<SupplierCandidate> {
         // First, get same-global-position suppliers (existing behavior)
-        let mut results =
-            self.find_push_suppliers(item_type, min_qty, demander_coords, &min_energy_needed);
+        let mut results = self.find_push_suppliers(
+            item_type,
+            min_qty,
+            demander_coords,
+            &min_energy_needed,
+            coords,
+        );
 
         // Then add cross-global-position suppliers with global capability
         let mut cross_global: Vec<SupplierCandidate> = self
@@ -411,7 +442,7 @@ impl SupplierCache {
                 if !row.push_enabled {
                     return None;
                 }
-                let candidate = self.candidate(*station, *slot, row)?;
+                let candidate = self.candidate(*station, *slot, row, coords)?;
                 // Must be cross-global-position (same-global-position handled above)
                 if demander_coords.same_world(&candidate.coordinates) {
                     return None;
@@ -494,17 +525,16 @@ impl SupplierCache {
                 }
             }
 
-            // Meta scope (per station): coordinates + drones + energy, each
-            // on its own clock. Created by the first update that names the
-            // station; coordinates are construction-static and written
-            // unconditionally, while drone/energy writes are gated by their
-            // own stamps so a sibling slot's first snapshot cannot overwrite
-            // anticipated station state with stale-positive values (the
-            // scope-mismatch fix).
+            // Meta scope (per station): drones + energy, each on its own
+            // clock. Created by the first update that names the station;
+            // each write is gated by its own stamp so a sibling slot's
+            // first snapshot cannot overwrite anticipated station state with
+            // stale-positive values (the scope-mismatch fix). Coordinates
+            // are construction-static and live in the per-network registry
+            // (GH #166), not in this freshness sidecar.
             match self.metas.entry(update.supplier) {
                 Entry::Vacant(v) => {
                     v.insert(StationMeta {
-                        coordinates: update.coordinates,
                         available_local_drones: update.available_local_drones,
                         available_global_drones: update.available_global_drones,
                         drones_modified_tick: update.tick,
@@ -514,7 +544,6 @@ impl SupplierCache {
                 }
                 Entry::Occupied(mut o) => {
                     let meta = o.get_mut();
-                    meta.coordinates = update.coordinates;
                     if !tick_is_after(meta.drones_modified_tick, update.tick) {
                         meta.available_local_drones = update.available_local_drones;
                         meta.available_global_drones = update.available_global_drones;
@@ -690,13 +719,29 @@ mod tests {
         }
     }
 
+    /// Builds a `(StationRef, GlobalPosition)` coord registry for the
+    /// `find_*` calls. GH #166 moved construction-static coords out of the
+    /// `CapacityUpdate`/cache into a per-network registry the scheduler
+    /// joins in at match time; tests pass the same coords they previously
+    /// put in each supplier's `CapacityUpdate`. `candidate()` skips any
+    /// station with no entry, so every supplier a test expects to match
+    /// must be listed here.
+    fn coord_registry(
+        pairs: &[(StationRef, GlobalPosition)],
+    ) -> BTreeMap<StationRef, GlobalPosition> {
+        pairs.iter().copied().collect()
+    }
+
     /// Creates a CapacityUpdate for testing with default push-related fields.
+    /// `coordinates` is no longer stored on the update (GH #166) — callers
+    /// keep passing it so they can mirror it into the `find_*` coord
+    /// registry.
     fn make_capacity_update(
         supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u16,
-        coordinates: GlobalPosition,
+        _coordinates: GlobalPosition,
         tick: Ticks,
     ) -> CapacityUpdate {
         CapacityUpdate {
@@ -704,7 +749,6 @@ mod tests {
             slot_id,
             item_type,
             available,
-            coordinates,
             network_id: DroneNetworkId(0),
             tick,
             push_enabled: false,
@@ -714,9 +758,10 @@ mod tests {
         }
     }
 
-    /// Flexible per-scope helper: same-position item-42 supplier slot 0, with
-    /// caller-chosen `available` / local-drone count / energy / generation
-    /// tick — used by the per-scope stamp tests.
+    /// Flexible per-scope helper: item-42 supplier slot 0, with caller-chosen
+    /// `available` / local-drone count / energy / generation tick — used by
+    /// the per-scope stamp tests. The supplier's coords (for the `find_*`
+    /// registry) are fixed at `at_origin(10, 0)`; see [`cap_coords`].
     fn cap(
         st: StationRef,
         available: u16,
@@ -729,7 +774,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available,
-            coordinates: GlobalPosition::at_origin(10, 0),
             network_id: DroneNetworkId(0),
             tick,
             push_enabled: false,
@@ -739,12 +783,19 @@ mod tests {
         }
     }
 
+    /// The construction-static coords [`cap`] used to embed; the per-scope
+    /// stamp tests register `st` at this position for their `find_supplier`
+    /// existence checks.
+    const fn cap_coords() -> GlobalPosition {
+        GlobalPosition::at_origin(10, 0)
+    }
+
     #[test]
     fn empty_cache_returns_none() {
         let cache = SupplierCache::new();
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &coord_registry(&[]))
                 .is_none()
         );
     }
@@ -761,8 +812,9 @@ mod tests {
             0,
         )]);
 
+        let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         let candidate = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(candidate.station, make_station(0, 0));
         assert_eq!(candidate.slot, StationSlotId(0));
@@ -792,8 +844,14 @@ mod tests {
             ),
         ]);
 
+        // Each supplier registered at its own coords so the distance sort
+        // (station 1 at 10 beats station 0 at 100) holds.
+        let registry = coord_registry(&[
+            (make_station(0, 0), GlobalPosition::at_origin(100, 0)),
+            (make_station(1, 0), GlobalPosition::at_origin(10, 0)),
+        ]);
         let candidate = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(candidate.station, make_station(1, 0));
     }
@@ -810,14 +868,15 @@ mod tests {
             0,
         )]);
 
+        let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         assert!(
             cache
-                .find_supplier(42, 10, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 10, GlobalPosition::at_origin(0, 0), &registry)
                 .is_some()
         );
         assert!(
             cache
-                .find_supplier(42, 11, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 11, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none()
         );
     }
@@ -885,13 +944,14 @@ mod tests {
 
         cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 30, 1);
 
+        let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         let candidate = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(candidate.available, 70);
         assert!(
             cache
-                .find_supplier(42, 71, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 71, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none()
         );
     }
@@ -913,9 +973,10 @@ mod tests {
         // tombstone, not removed — a removed row would lose its stamp.
         cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 50, 1);
         assert_eq!(cache.len(), 1, "the zeroed row is kept as a tombstone");
+        let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none(),
             "the find-path zero-guard skips the tombstone"
         );
@@ -936,20 +997,23 @@ mod tests {
         cache.decrement_capacity(42, make_station(0, 0), StationSlotId(0), 100, 1);
         // Saturated to zero, kept as a tombstone.
         assert_eq!(cache.len(), 1);
+        let registry = coord_registry(&[(make_station(0, 0), GlobalPosition::at_origin(10, 0))]);
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none()
         );
     }
 
     /// Creates a CapacityUpdate with custom global drone settings.
+    /// `coordinates` is no longer stored (GH #166); callers keep passing it
+    /// to mirror into the `find_*` registry.
     fn make_capacity_update_with_global(
         supplier: StationRef,
         slot_id: StationSlotId,
         item_type: ItemType,
         available: u16,
-        coordinates: GlobalPosition,
+        _coordinates: GlobalPosition,
         tick: Ticks,
         available_global_drones: u16,
     ) -> CapacityUpdate {
@@ -958,7 +1022,6 @@ mod tests {
             slot_id,
             item_type,
             available,
-            coordinates,
             network_id: DroneNetworkId(0),
             tick,
             push_enabled: false,
@@ -971,21 +1034,25 @@ mod tests {
     #[test]
     fn find_supplier_any_global_position_same_global_position_first() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            supplier_coords,
             0,
             2,
         )]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let candidate = cache
             .find_supplier_any_global_position(
                 42,
                 1,
                 GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+                &registry,
             )
             .unwrap();
         assert_eq!(candidate.station, make_station(0, 0));
@@ -994,21 +1061,25 @@ mod tests {
     #[test]
     fn find_supplier_any_global_position_cross_global() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[make_capacity_update_with_global(
             make_station(0, 0),
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            supplier_coords,
             0,
             2,
         )]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let candidate = cache
             .find_supplier_any_global_position(
                 42,
                 1,
                 GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
+                &registry,
             )
             .expect("should find cross-global-position supplier for global transport");
         assert_eq!(candidate.station, make_station(0, 0));
@@ -1017,6 +1088,8 @@ mod tests {
     #[test]
     fn find_supplier_any_global_position_cross_dim_no_supplier_drones() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         // No drones at all — the cache still returns it (drone feasibility is
         // the network's job, not the cache's).
         cache.apply_updates(&[make_capacity_update_with_global(
@@ -1024,15 +1097,17 @@ mod tests {
             StationSlotId(0),
             42,
             100,
-            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
+            supplier_coords,
             0,
             0,
         )]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let candidate = cache.find_supplier_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
+            &registry,
         );
         assert!(
             candidate.is_some(),
@@ -1044,13 +1119,17 @@ mod tests {
     #[test]
     fn find_supplier_prefers_same_global_position() {
         let mut cache = SupplierCache::new();
+        let same_world_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(100, 0));
+        let cross_world_coords =
+            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[
             make_capacity_update_with_global(
                 make_station(0, 0),
                 StationSlotId(0),
                 42,
                 100,
-                GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(100, 0)),
+                same_world_coords,
                 0,
                 2,
             ),
@@ -1059,17 +1138,22 @@ mod tests {
                 StationSlotId(0),
                 42,
                 100,
-                GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(10, 0)),
+                cross_world_coords,
                 0,
                 2,
             ),
         ]);
 
+        let registry = coord_registry(&[
+            (make_station(0, 0), same_world_coords),
+            (make_station(1, 0), cross_world_coords),
+        ]);
         let candidate = cache
             .find_supplier_any_global_position(
                 42,
                 1,
                 GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
+                &registry,
             )
             .unwrap();
         assert_eq!(
@@ -1085,7 +1169,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 0,
             available: 0,
-            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: true,
@@ -1105,20 +1188,23 @@ mod tests {
     #[test]
     fn find_push_suppliers_any_global_position_same_global_position() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             available_local_drones: 2,
             available_energy: 1000,
             ..base_push_capacity_update()
         }]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
+            &registry,
         );
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].station, make_station(0, 0));
@@ -1127,20 +1213,23 @@ mod tests {
     #[test]
     fn find_push_suppliers_any_global_position_cross_global() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             available_global_drones: 2,
             available_energy: 500,
             ..base_push_capacity_update()
         }]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
+            &registry,
         );
         assert_eq!(
             results.len(),
@@ -1153,20 +1242,23 @@ mod tests {
     #[test]
     fn find_push_suppliers_any_global_position_requires_global_drones_for_cross_global() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             available_local_drones: 2,
             available_energy: 500,
             ..base_push_capacity_update()
         }]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
+            &registry,
         );
         assert!(
             results.is_empty(),
@@ -1177,20 +1269,23 @@ mod tests {
     #[test]
     fn find_push_suppliers_any_global_position_requires_energy_for_global() {
         let mut cache = SupplierCache::new();
+        let supplier_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[CapacityUpdate {
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(10, 0)),
             available_global_drones: 2,
             available_energy: 150,
             ..base_push_capacity_update()
         }]);
 
+        let registry = coord_registry(&[(make_station(0, 0), supplier_coords)]);
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
+            &registry,
         );
         assert!(
             results.is_empty(),
@@ -1201,14 +1296,14 @@ mod tests {
     #[test]
     fn find_push_suppliers_any_global_position_prefers_same_global_position() {
         let mut cache = SupplierCache::new();
+        let same_world_coords =
+            GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(50, 0));
+        let cross_world_coords =
+            GlobalPosition::new(WorldCoords::new(1, 0, 0), LocalCoords::new(10, 0));
         cache.apply_updates(&[
             CapacityUpdate {
                 item_type: 42,
                 available: 100,
-                coordinates: GlobalPosition::new(
-                    WorldCoords::new(0, 0, 0),
-                    LocalCoords::new(50, 0),
-                ),
                 available_local_drones: 2,
                 available_energy: 1000,
                 ..base_push_capacity_update()
@@ -1217,21 +1312,22 @@ mod tests {
                 supplier: make_station(1, 0),
                 item_type: 42,
                 available: 100,
-                coordinates: GlobalPosition::new(
-                    WorldCoords::new(1, 0, 0),
-                    LocalCoords::new(10, 0),
-                ),
                 available_global_drones: 2,
                 available_energy: 1000,
                 ..base_push_capacity_update()
             },
         ]);
 
+        let registry = coord_registry(&[
+            (make_station(0, 0), same_world_coords),
+            (make_station(1, 0), cross_world_coords),
+        ]);
         let results = cache.find_push_suppliers_any_global_position(
             42,
             1,
             GlobalPosition::new(WorldCoords::new(0, 0, 0), LocalCoords::new(0, 0)),
             round_trip_energy,
+            &registry,
         );
         assert_eq!(results.len(), 2);
         assert_eq!(
@@ -1289,9 +1385,10 @@ mod tests {
             "both rows on the removed segment drop (metas not counted)"
         );
         assert_eq!(cache.len(), 1);
+        let registry = coord_registry(&[(surviving_supplier, GlobalPosition::at_origin(10, 0))]);
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0), &registry)
                 .is_some_and(|c| c.station == surviving_supplier),
             "the surviving segment's supplier remains findable"
         );
@@ -1338,24 +1435,28 @@ mod tests {
         assert_eq!(dropped, 1, "exactly the (station, slot 0) row drops");
         assert_eq!(cache.len(), 2);
 
+        let registry = coord_registry(&[
+            (station, GlobalPosition::at_origin(0, 0)),
+            (other_station, GlobalPosition::at_origin(10, 0)),
+        ]);
         // The station meta survives (config scrub leaves it), so the
         // station's sibling slot is still findable (its candidate joins the
         // surviving meta).
         assert!(
             cache
-                .find_supplier(7, 1, GlobalPosition::at_origin(0, 0))
+                .find_supplier(7, 1, GlobalPosition::at_origin(0, 0), &registry)
                 .is_some_and(|c| c.station == station && c.slot == StationSlotId(1)),
             "the station's sibling slot is untouched (meta retained)"
         );
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(10, 0), &registry)
                 .is_some_and(|c| c.station == other_station),
             "the same slot id on a different station is untouched"
         );
         assert!(
             cache
-                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
                 .is_some_and(|c| c.station == other_station),
             "with the closer item-42 slot dropped, the match falls through to the farther station"
         );
@@ -1371,9 +1472,11 @@ mod tests {
     // Per-scope stamp tests
     // =========================================================================
 
-    fn available_of(cache: &SupplierCache) -> Option<u16> {
+    fn available_of(cache: &SupplierCache, st: StationRef) -> Option<u16> {
+        // The per-scope stamp fixtures stage `st` via `cap` at `cap_coords()`.
+        let registry = coord_registry(&[(st, cap_coords())]);
         cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .map(|c| c.available)
     }
 
@@ -1385,16 +1488,28 @@ mod tests {
         let mut cache = SupplierCache::new();
         let st = make_station(0, 0);
         cache.apply_updates(&[cap(st, 100, 2, 1000, 5)]);
-        assert_eq!(available_of(&cache), Some(100));
+        assert_eq!(available_of(&cache, st), Some(100));
 
         cache.apply_updates(&[cap(st, 40, 2, 1000, 3)]);
-        assert_eq!(available_of(&cache), Some(100), "older-tick update ignored");
+        assert_eq!(
+            available_of(&cache, st),
+            Some(100),
+            "older-tick update ignored"
+        );
 
         cache.apply_updates(&[cap(st, 70, 2, 1000, 5)]);
-        assert_eq!(available_of(&cache), Some(70), "equal-tick update accepted");
+        assert_eq!(
+            available_of(&cache, st),
+            Some(70),
+            "equal-tick update accepted"
+        );
 
         cache.apply_updates(&[cap(st, 55, 2, 1000, 6)]);
-        assert_eq!(available_of(&cache), Some(55), "fresher update accepted");
+        assert_eq!(
+            available_of(&cache, st),
+            Some(55),
+            "fresher update accepted"
+        );
     }
 
     /// Scope-split: a snapshot fresh for the slot row but stale for the
@@ -1414,8 +1529,9 @@ mod tests {
         // moved) while a belt has drained cargo to 80.
         cache.apply_updates(&[cap(st, 80, 2, 900, 7)]);
 
+        let registry = coord_registry(&[(st, cap_coords())]);
         let c = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(c.available, 80, "cargo updates on the fresh row");
         assert_eq!(
@@ -1447,8 +1563,9 @@ mod tests {
         }]);
 
         assert_eq!(cache.len(), 2, "the sibling row is inserted");
+        let registry = coord_registry(&[(st, cap_coords())]);
         let c = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(
             c.available_local_drones, 1,
@@ -1467,19 +1584,22 @@ mod tests {
 
         cache.decrement_capacity(42, st, StationSlotId(0), 50, 6); // stamp -> 6
         assert_eq!(cache.len(), 1, "zeroed row kept as a stamped tombstone");
-        assert!(available_of(&cache).is_none(), "find skips the tombstone");
+        assert!(
+            available_of(&cache, st).is_none(),
+            "find skips the tombstone"
+        );
 
         // Stale snapshot (tick 5 < stamp 6) cannot resurrect it.
         cache.apply_updates(&[cap(st, 50, 2, 1000, 5)]);
         assert!(
-            available_of(&cache).is_none(),
+            available_of(&cache, st).is_none(),
             "stale snapshot does not resurrect"
         );
 
         // Fresh positive snapshot (tick 6 >= stamp 6) refreshes it.
         cache.apply_updates(&[cap(st, 30, 2, 1000, 6)]);
         assert_eq!(
-            available_of(&cache),
+            available_of(&cache, st),
             Some(30),
             "fresh equal-tick snapshot refreshes"
         );
@@ -1504,36 +1624,45 @@ mod tests {
         cache.apply_updates(&[cap(st, 10, 2, 1000, 5)]);
         cache.decrement_capacity(42, st, StationSlotId(0), 10, 6); // zero tombstone
 
+        let registry = coord_registry(&[(st, cap_coords())]);
         assert!(
             cache
-                .find_supplier(42, 0, GlobalPosition::at_origin(0, 0))
+                .find_supplier(42, 0, GlobalPosition::at_origin(0, 0), &registry)
                 .is_none(),
             "min_qty 0 must not match a zero tombstone"
         );
         assert!(
             cache
-                .find_suppliers_sorted(42, 0, GlobalPosition::at_origin(0, 0))
+                .find_suppliers_sorted(42, 0, GlobalPosition::at_origin(0, 0), &registry)
                 .is_empty()
+        );
+        // GH #166: `has_supplier` must agree with `find_*.is_some()` on the
+        // `min_qty == 0` tombstone edge (its `available > 0` gate mirrors
+        // `candidate()`'s tombstone rejection).
+        assert!(
+            !cache.has_supplier(42, 0),
+            "has_supplier(min_qty=0) rejects a zero tombstone, like find_*",
         );
     }
 
-    /// The candidate join carries the slot row (`available`) plus the station
-    /// meta (coordinates / drones / energy).
+    /// The candidate join carries the slot row (`available`) + the station
+    /// meta (drones / energy) + the registry-sourced coordinates.
     #[test]
     fn find_joins_row_and_station_meta() {
         let mut cache = SupplierCache::new();
         let st = make_station(0, 0);
         cache.apply_updates(&[cap(st, 80, 3, 777, 5)]);
 
+        let registry = coord_registry(&[(st, cap_coords())]);
         let c = cache
-            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0))
+            .find_supplier(42, 1, GlobalPosition::at_origin(0, 0), &registry)
             .unwrap();
         assert_eq!(c.station, st);
         assert_eq!(c.slot, StationSlotId(0));
         assert_eq!(c.available, 80); // row
         assert_eq!(c.available_local_drones, 3); // meta
         assert_eq!(c.available_energy, 777); // meta
-        assert_eq!(c.coordinates, GlobalPosition::at_origin(10, 0)); // meta
+        assert_eq!(c.coordinates, cap_coords()); // registry (GH #166)
     }
 
     /// The fresh/stamp comparison is wrapping-aware at the `Ticks` boundary:
@@ -1550,7 +1679,7 @@ mod tests {
         // comparison, so it is accepted.
         cache.apply_updates(&[cap(st, 60, 2, 1000, 4)]);
         assert_eq!(
-            available_of(&cache),
+            available_of(&cache, st),
             Some(60),
             "wrapped-around later tick accepted"
         );
@@ -1558,9 +1687,47 @@ mod tests {
         // A pre-wrap tick (near_max - 1) is older than the current stamp (4).
         cache.apply_updates(&[cap(st, 20, 2, 1000, near_max - 1)]);
         assert_eq!(
-            available_of(&cache),
+            available_of(&cache, st),
             Some(60),
             "pre-wrap older tick ignored"
         );
+    }
+
+    /// GH #166: the coord-free `has_supplier` existence check returns the
+    /// identical boolean to the pre-#166
+    /// `find_supplier_any_global_position(..).is_some()` across same-world,
+    /// cross-world, no-supplier, and below-min fixtures — the property that
+    /// lets per-segment demand-gen drop its (now registry-resident) coords.
+    #[test]
+    fn has_supplier_matches_find_any_global_position_is_some() {
+        let same = make_station(0, 0);
+        let cross = make_station(1, 0);
+        let demander = GlobalPosition::at_origin(0, 0);
+        // `same` shares the demander's world; `cross` is in another world.
+        let same_coords = GlobalPosition::at_origin(5, 0);
+        let cross_coords = GlobalPosition::new(WorldCoords::new(9, 0, 0), LocalCoords::new(0, 0));
+
+        let mut cache = SupplierCache::new();
+        cache.apply_updates(&[
+            make_capacity_update(same, StationSlotId(0), 42, 100, same_coords, 0),
+            make_capacity_update(cross, StationSlotId(0), 7, 100, cross_coords, 0),
+        ]);
+        let registry = coord_registry(&[(same, same_coords), (cross, cross_coords)]);
+
+        // item 42: only the SAME-world supplier. item 7: only the CROSS-world
+        // supplier. item 99: none. (42, 200): available below min_qty.
+        for (item, min_qty) in [(42u16, 1u16), (7, 1), (99, 1), (42, 200)] {
+            assert_eq!(
+                cache.has_supplier(item, min_qty),
+                cache
+                    .find_supplier_any_global_position(item, min_qty, demander, &registry)
+                    .is_some(),
+                "has_supplier disagrees with find_*.is_some() for (item={item}, min={min_qty})",
+            );
+        }
+        assert!(cache.has_supplier(42, 1), "same-world supplier exists");
+        assert!(cache.has_supplier(7, 1), "cross-world supplier exists");
+        assert!(!cache.has_supplier(99, 1), "no supplier for item 99");
+        assert!(!cache.has_supplier(42, 200), "available below min_qty");
     }
 }

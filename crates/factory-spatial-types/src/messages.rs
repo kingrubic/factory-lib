@@ -167,8 +167,6 @@ pub struct CapacityUpdate {
     pub item_type: ItemType,
     /// Quantity available for pickup.
     pub available: u16,
-    /// Supplier station's coordinates (for distance calculation).
-    pub coordinates: GlobalPosition,
     /// Which drone network this supplier belongs to.
     pub network_id: DroneNetworkId,
     /// Tick when this update was generated.
@@ -216,8 +214,6 @@ pub struct DemandRequest {
     pub demander: StationRef,
     /// Which slot at the demander needs items.
     pub demander_slot: StationSlotId,
-    /// Demander station's coordinates (for distance calculation).
-    pub demander_coords: GlobalPosition,
     /// Type of item requested.
     pub item_type: ItemType,
     /// Quantity requested.
@@ -342,7 +338,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::at_origin(10, 20),
             network_id: DroneNetworkId(0),
             tick: 1000,
             push_enabled: true,

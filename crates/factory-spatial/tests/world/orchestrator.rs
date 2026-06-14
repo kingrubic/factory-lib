@@ -1059,9 +1059,14 @@ fn segment_local_capacity_broadcasting() {
     let segment_1_guard = segment_1_lock.lock().unwrap();
     let cache = segment_1_guard.drone_queues().supplier_cache();
 
-    // Try to find the supplier in segment 1's cache
+    // Try to find the supplier in segment 1's cache. GH #166: the
+    // construction-static coords live in a per-network registry the
+    // scheduler joins in at match time; build the equivalent here from the
+    // supplier's known coords (the station was added at at_origin(10, 20)).
     let demander_coords = GlobalPosition::at_origin(50, 50);
-    let found = cache.find_supplier(item_type, 1, demander_coords);
+    let registry: std::collections::BTreeMap<factory_types::StationRef, GlobalPosition> =
+        std::iter::once((supplier_global_id, GlobalPosition::at_origin(10, 20))).collect();
+    let found = cache.find_supplier(item_type, 1, demander_coords, &registry);
 
     assert!(
         found.is_some(),
@@ -1800,7 +1805,6 @@ fn demand_for_segment(
             local: factory_types::StationId::new(0),
         },
         demander_slot: StationSlotId(0),
-        demander_coords: GlobalPosition::at_origin(0, 0),
         item_type: 42,
         quantity: 10,
         min_batch: 1,

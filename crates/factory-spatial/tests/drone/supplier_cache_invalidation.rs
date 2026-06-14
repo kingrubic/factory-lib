@@ -34,40 +34,35 @@ const ITEM_C: ItemType = 3;
 const SUPPLIER_COORDS: GlobalPosition = GlobalPosition::at_origin(0, 0);
 
 /// True if `seg`'s per-segment demand-gen cache currently holds any
-/// supplier for `item` (same- *or* cross-global-position) reachable from
-/// `query`. With single-supplier fixtures this reads as "the supplier is
-/// cached on this segment".
-fn cache_has_item_supplier(
-    spatial: &SpatialSim,
-    seg: SegmentId,
-    item: ItemType,
-    query: GlobalPosition,
-) -> bool {
+/// supplier for `item`. With single-supplier fixtures this reads as "the
+/// supplier is cached on this segment".
+///
+/// GH #166 moved construction-static coords out of the cache into a
+/// per-network registry, so the existence check is now coord-free
+/// (`has_supplier` — the exact boolean the demand-gen path itself reads,
+/// see `segment_spatial_state.rs`).
+fn cache_has_item_supplier(spatial: &SpatialSim, seg: SegmentId, item: ItemType) -> bool {
     spatial
         .with_segment_spatial(seg, |s| {
-            s.drone_queues()
-                .supplier_cache()
-                .find_supplier_any_global_position(item, 1, query)
-                .is_some()
+            s.drone_queues().supplier_cache().has_supplier(item, 1)
         })
         .unwrap_or(false)
 }
 
-/// Ticks until `seg`'s per-segment cache holds an `item` supplier
-/// reachable from `query`, or panics after `max_ticks`. The supplier
-/// advertises on the periodic broadcast (`CAPACITY_BROADCAST_INTERVAL`),
-/// scattered into every segment's cache at the sync barrier.
+/// Ticks until `seg`'s per-segment cache holds an `item` supplier, or
+/// panics after `max_ticks`. The supplier advertises on the periodic
+/// broadcast (`CAPACITY_BROADCAST_INTERVAL`), scattered into every
+/// segment's cache at the sync barrier.
 fn tick_until_cached(
     spatial: &mut SpatialSim,
     universe: &mut Universe,
     seg: SegmentId,
     item: ItemType,
-    query: GlobalPosition,
     max_ticks: u32,
 ) {
     for _ in 0..max_ticks {
         spatial.tick(universe);
-        if cache_has_item_supplier(spatial, seg, item, query) {
+        if cache_has_item_supplier(spatial, seg, item) {
             return;
         }
     }
@@ -116,16 +111,9 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
         cfg,
     );
 
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        observer_seg,
-        ITEM_A,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_A, 30);
     assert!(
-        cache_has_item_supplier(&spatial, supplier_seg, ITEM_A, SUPPLIER_COORDS),
+        cache_has_item_supplier(&spatial, supplier_seg, ITEM_A),
         "precondition: the supplier's own segment also caches ITEM_A",
     );
 
@@ -138,11 +126,11 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
         .expect("re-type commits");
 
     assert!(
-        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
         "the observer segment's replicated cache must drop the stale ITEM_A key",
     );
     assert!(
-        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A),
         "the supplier segment's own cache must drop the stale ITEM_A key",
     );
 
@@ -158,16 +146,9 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
         local: StationId::new(0),
     };
     station_slot_add_items_via_queue(&mut universe, supplier_station, StationSlotId(0), 100);
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        observer_seg,
-        ITEM_B,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_B, 30);
     assert!(
-        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
         "the stale ITEM_A key never returns after the slot re-advertises as ITEM_B",
     );
 }
@@ -210,14 +191,7 @@ fn station_removal_scrubs_ghost_supplier_from_per_segment_caches() {
         cfg,
     );
 
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        observer_seg,
-        ITEM_A,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_A, 30);
 
     // Remove the supplier station (its segment survives) via the PAIRED
     // commit → `consume_structural`.
@@ -229,11 +203,11 @@ fn station_removal_scrubs_ghost_supplier_from_per_segment_caches() {
         .expect("station removal commits");
 
     assert!(
-        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
         "the ghost supplier must be scrubbed from the observer's replicated cache",
     );
     assert!(
-        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A),
         "the ghost supplier must be scrubbed from the surviving supplier segment's own cache",
     );
 }
@@ -282,14 +256,7 @@ fn world_removal_scrubs_surviving_segment_caches() {
         cfg,
     );
 
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        surviving_seg,
-        ITEM_A,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, surviving_seg, ITEM_A, 30);
 
     // Remove world A (production order: cascade clears the network caches,
     // then the cache drop runs the surviving-segment scrub).
@@ -297,7 +264,7 @@ fn world_removal_scrubs_surviving_segment_caches() {
     spatial.remove_world_cache(&mut universe, world_a);
 
     assert!(
-        !cache_has_item_supplier(&spatial, surviving_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, surviving_seg, ITEM_A),
         "the surviving world-B cache must drop the removed world-A supplier",
     );
 }
@@ -340,14 +307,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
         cfg,
     );
 
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        observer_seg,
-        ITEM_A,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, observer_seg, ITEM_A, 30);
 
     // Flip the supply slot to Demand via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
@@ -358,11 +318,11 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
         .expect("mode change commits");
 
     assert!(
-        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
         "the observer's replicated cache must drop the no-longer-supplying slot",
     );
     assert!(
-        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, supplier_seg, ITEM_A),
         "the supplier's own cache must drop the no-longer-supplying slot",
     );
 
@@ -371,7 +331,7 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
         spatial.tick(&mut universe);
     }
     assert!(
-        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, observer_seg, ITEM_A),
         "a slot flipped off Supply never re-advertises; the stale key stays scrubbed",
     );
 }
@@ -419,21 +379,93 @@ fn mirror_world_removal_scrubs_surviving_segment_caches() {
         cfg,
     );
 
-    tick_until_cached(
-        &mut spatial,
-        &mut universe,
-        surviving_seg,
-        ITEM_A,
-        SUPPLIER_COORDS,
-        30,
-    );
+    tick_until_cached(&mut spatial, &mut universe, surviving_seg, ITEM_A, 30);
 
     // Mirror RemoveWorld: the server-authoritative cascade is skipped; only
     // the cache drop runs, which performs the surviving-segment scrub.
     spatial.remove_world_cache(&mut universe, world_a);
 
     assert!(
-        !cache_has_item_supplier(&spatial, surviving_seg, ITEM_A, SUPPLIER_COORDS),
+        !cache_has_item_supplier(&spatial, surviving_seg, ITEM_A),
         "a client mirror must scrub the removed world's supplier from surviving caches too",
+    );
+}
+
+/// GH #166 (codex DIFF must-fix): a station removed BEFORE its drone
+/// network is created must NOT be resurrected into the per-network coord
+/// registry by the network-create backfill. Removal clears the station's
+/// spatial network membership (`clear_network_membership`), so the
+/// backfill's `network_id == N` filter skips the dead slot — no stale,
+/// never-dropped registry entry.
+#[test]
+fn backfill_skips_station_removed_before_network() {
+    use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::production::FactoryArrays;
+    use factory_core::world::StationSpec;
+    use factory_core::world::segment::Segment;
+    use factory_spatial_types::DroneModeConfig;
+    use factory_types::DroneNetworkId;
+
+    let mut universe = Universe::new();
+    let mut spatial = SpatialSim::new();
+    let world = universe.add_world(WorldCoords::default());
+    let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let seg_id = SegmentId::new(0, 0);
+    spatial
+        .add_segment(
+            &mut universe,
+            world,
+            Segment::with_id(
+                seg_id,
+                vec![],
+                FactoryArrays::new(),
+                RouterArrays::new(),
+                vec![Storage::new(100, cfg)],
+                ConnectionBufferArrays::new(),
+                vec![],
+            ),
+        )
+        .unwrap();
+
+    // `DroneNetworkId(0)` is the deterministic first-network id, named by
+    // the station before the network exists (deferred reference).
+    let net = DroneNetworkId(0);
+    let mut add = SegmentMutationBatch::new();
+    add.add_station(StationSpec {
+        config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, false)], cfg),
+        coordinates: GlobalPosition::at_origin(7, 0),
+        network_id: net,
+        power_network_id: None,
+        local_drones: DroneModeConfig::new(1),
+        global_drones: DroneModeConfig::default(),
+    });
+    spatial
+        .commit_segment_batch_paired(&mut universe, seg_id, add)
+        .unwrap()
+        .unwrap();
+
+    // Remove it — still before the network exists.
+    let mut rm = SegmentMutationBatch::new();
+    rm.remove_station(StationId::new(0));
+    spatial
+        .commit_segment_batch_paired(&mut universe, seg_id, rm)
+        .unwrap()
+        .unwrap();
+
+    // Create the network: the backfill must NOT resurrect the dead station.
+    let created = spatial.add_drone_network();
+    assert_eq!(created, net, "deterministic first-network id");
+
+    let (_id, net_arc) = spatial
+        .drone_networks_iter()
+        .next()
+        .expect("the network was created");
+    let n = net_arc.lock().expect("drone network lock");
+    assert_eq!(
+        n.station_coords(StationRef::new(seg_id, StationId::new(0))),
+        None,
+        "a station removed before its network is created is not backfilled",
     );
 }

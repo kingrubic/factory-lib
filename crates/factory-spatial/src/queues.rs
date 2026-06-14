@@ -255,6 +255,28 @@ impl DroneQueues {
         before - (self.pending_capacity.len() + self.outgoing_capacity.len())
     }
 
+    /// Scrubs every parked demand request (outgoing + pending) whose
+    /// `demander` is the removed station (GH #166 §2f), returning the
+    /// dropped count. Sibling of [`Self::scrub_capacity_carriers_for_station`].
+    ///
+    /// Used by the station-removal funnel: a demand produced before the
+    /// demander's removal would otherwise survive in these buffers
+    /// (removal clears the `pending_requests` ledger + supplier
+    /// advertisements, but not the demand buffers), get collected +
+    /// ingested once the demander's (possibly deferred) network exists,
+    /// and match — reading a stale or `StationId`-reused coord-registry
+    /// entry. Dropping it here closes that window; runs per-segment, NOT
+    /// network-gated, so it fires even when the network is absent at
+    /// removal.
+    pub fn scrub_demand_requests_for_station(&mut self, demander: StationRef) -> usize {
+        let before = self.outgoing_demand_requests.len() + self.pending_demand_requests.len();
+        self.outgoing_demand_requests
+            .retain(|r| r.demander != demander);
+        self.pending_demand_requests
+            .retain(|r| r.demander != demander);
+        before - (self.outgoing_demand_requests.len() + self.pending_demand_requests.len())
+    }
+
     // === Request ID generation ===
 
     /// Generates the next request ID.
@@ -329,7 +351,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 1,
             available: 10,
-            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             tick,
             push_enabled: false,
@@ -345,7 +366,6 @@ mod tests {
             network_id: DroneNetworkId(0),
             demander: station(0),
             demander_slot: StationSlotId(0),
-            demander_coords: GlobalPosition::at_origin(0, 0),
             item_type: 1,
             quantity: 5,
             min_batch: 1,
@@ -502,7 +522,6 @@ mod tests {
             slot_id: slot,
             item_type: 1,
             available: 10,
-            coordinates: GlobalPosition::at_origin(0, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,
@@ -566,6 +585,54 @@ mod tests {
         assert!(
             pending.iter().all(|u| u.supplier == b),
             "only b's update remains in pending"
+        );
+    }
+
+    /// GH #166 §2f: the parked-demand scrub drops only the removed
+    /// demander's requests, from BOTH the outgoing and pending buffers,
+    /// leaving an unrelated demander's requests intact.
+    #[test]
+    fn scrub_demand_requests_drops_only_removed_demander_from_both_buffers() {
+        let mut q = DroneQueues::new();
+        let a = station(0);
+        let b = station(1);
+        let dr = |id: u32, demander: StationRef| DemandRequest {
+            request_id: RequestId::new(0, 0, id),
+            network_id: DroneNetworkId(0),
+            demander,
+            demander_slot: StationSlotId(0),
+            item_type: 1,
+            quantity: 5,
+            min_batch: 1,
+            tick: 0,
+            available_local_drones: 0,
+            available_global_drones: 0,
+            available_energy: 0,
+        };
+        // a + b in pending (push then swap), a + b again in outgoing (push).
+        q.push_demand_request(dr(1, a));
+        q.push_demand_request(dr(2, b));
+        q.swap_buffers();
+        q.push_demand_request(dr(3, a));
+        q.push_demand_request(dr(4, b));
+
+        assert_eq!(
+            q.scrub_demand_requests_for_station(a),
+            2,
+            "a's demands dropped from both outgoing and pending"
+        );
+        let pending: Vec<_> = q.drain_pending_demand_requests().collect();
+        assert_eq!(pending.len(), 1);
+        assert!(
+            pending.iter().all(|r| r.demander == b),
+            "only b's demand remains in pending"
+        );
+        q.swap_buffers();
+        let outgoing: Vec<_> = q.drain_pending_demand_requests().collect();
+        assert_eq!(outgoing.len(), 1);
+        assert!(
+            outgoing.iter().all(|r| r.demander == b),
+            "only b's demand remains in outgoing"
         );
     }
 }

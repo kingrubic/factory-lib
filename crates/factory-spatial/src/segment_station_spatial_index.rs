@@ -38,9 +38,11 @@
 //!
 //! **Lifecycle: core owns `StationId` liveness.** The lockstep
 //! invariant remains `len() == port_state.station_arrays().len()`.
-//! Station removals need no mirror action — the slot is left stale and
-//! no consumer reads a tombstoned slot. `factory-core`'s
-//! `SegmentStationArrays::is_valid`-equivalent gate is the
+//! A station removal leaves the slot's coord / reservoir columns stale
+//! (no consumer reads a tombstoned slot) and clears only its network
+//! membership (`clear_network_membership` → `DroneNetworkId::NONE`, GH
+//! #166) so the per-network coord-registry backfill skips the dead slot.
+//! `factory-core`'s `SegmentStationArrays::is_valid`-equivalent gate is the
 //! authoritative liveness check; for the wake state specifically,
 //! `factory_spatial::segment_spatial_state::generate_demand_requests`
 //! gates its per-station loop on `is_valid` *before* reading
@@ -260,6 +262,21 @@ impl SegmentStationSpatialIndex {
             self.in_flight_global_drones.push(0);
             self.local_drones_config.push(local_drones);
             self.global_drones_config.push(global_drones);
+        }
+    }
+
+    /// Clears a station's network membership on removal: sets
+    /// `network_ids[idx] = DroneNetworkId::NONE` (GH #166). The coords /
+    /// reservoir columns stay (a removed station is gated out of live
+    /// reads by core's `is_valid`), but resetting membership lets the
+    /// per-network coord-registry backfill — which filters by
+    /// `network_id(i) == N` — skip this dead slot rather than resurrect
+    /// it (the slot's network may not exist yet, so the network-side
+    /// registry drop can't reach it). A subsequent `add` (slot reuse)
+    /// re-sets the membership.
+    pub(crate) fn clear_network_membership(&mut self, id: StationId) {
+        if let Some(slot) = self.network_ids.get_mut(id.idx()) {
+            *slot = DroneNetworkId::NONE;
         }
     }
 

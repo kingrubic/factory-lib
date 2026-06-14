@@ -453,12 +453,17 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
         local: StationId::new(0),
     };
 
+    // GH #166: construction-static coords live in the per-network registry,
+    // not on the CapacityUpdate/DemandRequest. Register both stations at the
+    // coords they previously carried so the scheduler can resolve them.
+    network.register_station_coords(supplier, GlobalPosition::at_origin(10, 0));
+    network.register_station_coords(demander, GlobalPosition::at_origin(0, 0));
+
     let cap = CapacityUpdate {
         supplier,
         slot_id: StationSlotId(0),
         item_type: 42,
         available: 100,
-        coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         tick: 0,
         push_enabled: false,
@@ -473,7 +478,6 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
         network_id: DroneNetworkId(0),
         demander,
         demander_slot: StationSlotId(0),
-        demander_coords: GlobalPosition::at_origin(0, 0),
         item_type: 42,
         quantity: 10,
         min_batch: 1,
@@ -538,13 +542,17 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     };
     let item_type: ItemType = 42;
 
+    // GH #166: register construction-static coords on the network registry.
+    network.register_station_coords(supplier, GlobalPosition::at_origin(10, 0));
+    network.register_station_coords(demander1, GlobalPosition::at_origin(0, 0));
+    network.register_station_coords(demander2, GlobalPosition::at_origin(5, 0));
+
     // Supplier broadcasts: lots of cargo, ONE local drone, ample energy.
     let cap = CapacityUpdate {
         supplier,
         slot_id: StationSlotId(0),
         item_type,
         available: 100,
-        coordinates: GlobalPosition::at_origin(10, 0),
         network_id: DroneNetworkId(0),
         tick: 0,
         push_enabled: true,
@@ -560,7 +568,6 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
         network_id: DroneNetworkId(0),
         demander: demander1,
         demander_slot: StationSlotId(0),
-        demander_coords: GlobalPosition::at_origin(0, 0),
         item_type,
         quantity: 10,
         min_batch: 1,
@@ -572,7 +579,6 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     let demand2 = factory_spatial_types::DemandRequest {
         request_id: RequestId::new(0, 0, 2),
         demander: demander2,
-        demander_coords: GlobalPosition::at_origin(5, 0),
         ..demand1
     };
     network.ingest_demand_requests(&[demand1, demand2]);
@@ -616,13 +622,17 @@ fn demander_reservation_blocks_pull_over_scheduling() {
     };
     let item: ItemType = 42;
 
+    // GH #166: register construction-static coords on the network registry.
+    network.register_station_coords(supplier_a, GlobalPosition::at_origin(10, 0));
+    network.register_station_coords(supplier_b, GlobalPosition::at_origin(20, 0));
+    network.register_station_coords(demander, GlobalPosition::at_origin(0, 0));
+
     network.ingest_capacity_updates(&[
         CapacityUpdate {
             supplier: supplier_a,
             slot_id: StationSlotId(0),
             item_type: item,
             available: 100,
-            coordinates: GlobalPosition::at_origin(10, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,
@@ -635,7 +645,6 @@ fn demander_reservation_blocks_pull_over_scheduling() {
             slot_id: StationSlotId(0),
             item_type: item,
             available: 100,
-            coordinates: GlobalPosition::at_origin(20, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,
@@ -652,7 +661,6 @@ fn demander_reservation_blocks_pull_over_scheduling() {
         network_id: DroneNetworkId(0),
         demander,
         demander_slot: slot,
-        demander_coords: GlobalPosition::at_origin(0, 0),
         item_type: item,
         quantity: 10,
         min_batch: 1,

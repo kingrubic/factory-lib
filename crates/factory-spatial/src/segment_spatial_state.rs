@@ -829,11 +829,12 @@ fn process_station_demand_requests(
     power_buffers: &StationPowerBuffers,
     max_drone_capacity: u16,
 ) -> bool {
-    // `network_id` / `coordinates` and the drone-reservoir reads come
-    // from the spatial-owned `station_index` column-mirror;
-    // `power_consumer_id` stays core (substrate).
+    // `network_id` and the drone-reservoir reads come from the
+    // spatial-owned `station_index` column-mirror; `power_consumer_id`
+    // stays core (substrate). The demander's coordinates are no longer
+    // read here — they ride the per-network registry (GH #166), and the
+    // existence filter below is coord-free.
     let network_id = spatial.station_index.network_id(station_id);
-    let demander_coords = spatial.station_index.coordinates(station_id);
     let consumer_id = port.station_arrays.power_consumer_id(station_id);
 
     // Drone availability for both modes. Counts (not flags) so the
@@ -893,14 +894,15 @@ fn process_station_demand_requests(
             continue;
         }
 
-        // Use local cache as optimization to skip obviously-doomed requests.
-        // Use find_supplier_any_global_position to include cross-position suppliers
-        // for global transport when no same-position supplier is available.
+        // Use local cache as optimization to skip obviously-doomed
+        // requests. Coord-free existence check (GH #166): true iff any
+        // supplier row for this item exists (same- OR cross-position) —
+        // the boolean the old `find_supplier_any_global_position(..).is_some()`
+        // returned, without needing the (now registry-resident) coords.
         let has_potential_supplier = spatial
             .drone_queues
             .supplier_cache()
-            .find_supplier_any_global_position(info.item_type, 1, demander_coords)
-            .is_some();
+            .has_supplier(info.item_type, 1);
 
         if !has_potential_supplier {
             continue; // No potential supplier in local cache
@@ -938,7 +940,6 @@ fn process_station_demand_requests(
                     local: station_id,
                 },
                 demander_slot: info.slot_id,
-                demander_coords,
                 item_type: info.item_type,
                 quantity: batch,
                 min_batch,
@@ -1108,9 +1109,10 @@ fn broadcast_station_capacity(
         return;
     }
 
-    // `coordinates` / `network_id` and the drone-reservoir reads come
-    // from the spatial-owned `station_index`.
-    let coordinates = spatial.station_index.coordinates(station_id);
+    // `network_id` and the drone-reservoir reads come from the
+    // spatial-owned `station_index`. Coordinates are no longer broadcast
+    // (GH #166): they ride the per-network registry, written at
+    // station-add, so the scheduler joins them in at match time.
     let network_id = spatial.station_index.network_id(station_id);
 
     // Station-level info (shared across all slots)
@@ -1144,7 +1146,6 @@ fn broadcast_station_capacity(
             slot_id,
             item_type,
             available,
-            coordinates,
             network_id,
             tick,
             push_enabled: slot_config.is_push_enabled(),
@@ -1231,7 +1232,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 200,
-            coordinates: GlobalPosition::at_origin(10, 0),
             network_id: DroneNetworkId(0),
             tick: 0,
             push_enabled: false,

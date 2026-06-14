@@ -466,12 +466,38 @@ pub fn setup_two_segment_pair(
     supplier_energy: u32,
     supplier_drones: u16,
 ) -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
+    setup_two_segment_pair_impl(supplier_energy, supplier_drones, true)
+}
+
+/// Like [`setup_two_segment_pair`] but creates the drone network AFTER
+/// both stations are committed (the deferred-`network_id` ordering, GH
+/// #166): the stations name `DroneNetworkId(0)` before it exists, and the
+/// network-create backfill is what seeds their coord-registry entries.
+pub fn setup_two_segment_pair_network_last(
+    supplier_energy: u32,
+    supplier_drones: u16,
+) -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
+    setup_two_segment_pair_impl(supplier_energy, supplier_drones, false)
+}
+
+fn setup_two_segment_pair_impl(
+    supplier_energy: u32,
+    supplier_drones: u16,
+    network_first: bool,
+) -> (Universe, SpatialSim, SegmentId, SegmentId, PowerConsumerId) {
     let mut universe = Universe::new();
     let mut spatial = SpatialSim::new();
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
 
-    let drone_net = spatial.add_drone_network();
+    // `DroneNetworkId(0)` is the deterministic first-network id; in the
+    // network-last ordering the stations name it before it exists, and
+    // `add_drone_network()` (called after the commits) backfills.
+    let drone_net = if network_first {
+        spatial.add_drone_network()
+    } else {
+        DroneNetworkId(0)
+    };
 
     let supplier_seg_id = SegmentId::new(0, 0);
     let supplier_seg = Segment::with_id(
@@ -529,6 +555,13 @@ pub fn setup_two_segment_pair(
         .commit_segment_batch_paired(&mut universe, demander_seg_id, demand_batch)
         .unwrap()
         .unwrap();
+
+    // Network-last ordering: create the network now that both stations are
+    // committed. The GH #166 backfill seeds the coord registry from them.
+    if !network_first {
+        let created = spatial.add_drone_network();
+        debug_assert_eq!(created, drone_net, "deterministic first-network id");
+    }
 
     // Bump the supplier's energy directly to bypass charging.
     let consumer_id = {

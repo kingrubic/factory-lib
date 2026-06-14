@@ -650,7 +650,49 @@ impl SpatialSim {
         let network = DroneNetwork::new(DroneNetworkId(0), transport_cost_config_id);
         let id = alloc.allocate(network);
         self.network_config_ids.insert(id, transport_cost_config_id);
+        // GH #166: backfill the coord registry from stations already
+        // committed for this network. `StationSpec.network_id` is a
+        // deferred reference — stations may be added before their network
+        // exists (the network resolves by id at tick time), so register-at-
+        // add alone would miss them. One-time O(stations) walk at creation.
+        self.backfill_station_coords(id);
         id
+    }
+
+    /// Seeds the new network `id`'s coord registry with the construction-
+    /// static coordinates of every already-committed station that names it
+    /// (GH #166 — the deferred-network ordering; see
+    /// [`Self::add_drone_network_with_config`]). Gathers under each
+    /// segment's spatial lock, then writes once under the network lock — no
+    /// lock-order entanglement. Stations added AFTER this point are
+    /// registered by the station-add mirror instead.
+    fn backfill_station_coords(&mut self, id: DroneNetworkId) {
+        let mut entries: Vec<(StationRef, GlobalPosition)> = Vec::new();
+        for (seg_id, spatial_mutex) in self.segment_spatial.iter() {
+            let spatial = spatial_mutex.lock().expect("spatial lock poisoned");
+            let index = spatial.station_index();
+            for i in 0..index.len() {
+                let sid = StationId::new(i as u16);
+                if index.network_id(sid) == id {
+                    entries.push((
+                        StationRef {
+                            segment: *seg_id,
+                            local: sid,
+                        },
+                        index.coordinates(sid),
+                    ));
+                }
+            }
+        }
+        if entries.is_empty() {
+            return;
+        }
+        if let Some(net_arc) = self.drone_networks.get(id) {
+            let mut net = net_arc.lock().expect("drone network lock poisoned");
+            for (station, coords) in entries {
+                net.register_station_coords(station, coords);
+            }
+        }
     }
 
     /// Adds a drone network with a default transport cost config.
@@ -2128,7 +2170,25 @@ impl SpatialSim {
             let mut s = spatial.lock().expect("spatial lock poisoned");
             s.pending_requests_mut()
                 .retain(|_, pending| pending.station_id != station_id);
-            s.station_index().network_id(station_id)
+            // GH #166 §2f: scrub parked demand requests for the removed
+            // demander from this segment's queues. Removal clears the
+            // `pending_requests` ledger + supplier advertisements but not
+            // the demand buffers; a demand produced before removal would
+            // otherwise be ingested once the demander's (possibly deferred)
+            // network exists and matched on a stale / `StationId`-reused
+            // coord-registry entry. Network-independent — fires even when
+            // the network is absent at removal (the hole's precondition).
+            s.drone_queues_mut()
+                .scrub_demand_requests_for_station(station_ref);
+            let nid = s.station_index().network_id(station_id);
+            // GH #166: clear the removed station's spatial network
+            // membership so the network-create backfill (which filters by
+            // `network_id == N`) cannot resurrect this dead `StationRef`
+            // into a registry — the registry drop below only reaches it if
+            // its network already exists, but a station removed before its
+            // (deferred) network is created has no network to drop from.
+            s.station_index_mut().clear_network_membership(station_id);
+            nid
         } else {
             DroneNetworkId::NONE
         };
@@ -4224,6 +4284,24 @@ impl SpatialSim {
                             local_drones,
                             global_drones,
                         );
+                        // GH #166: register the station's construction-static
+                        // coords in its network's registry (if the network
+                        // exists now — stations added before their network are
+                        // picked up by the network-create backfill). Disjoint
+                        // field borrow: `segment_spatial` (held via `s`) vs
+                        // `drone_networks`. Between-tick, scheduler parked.
+                        if let Some(net_arc) = self.drone_networks.get(network_id) {
+                            net_arc
+                                .lock()
+                                .expect("drone network lock poisoned")
+                                .register_station_coords(
+                                    StationRef {
+                                        segment,
+                                        local: *sid,
+                                    },
+                                    coords,
+                                );
+                        }
                     }
                 }
                 // Apply commit-time station wakes

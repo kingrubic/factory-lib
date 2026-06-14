@@ -454,3 +454,35 @@ fn partial_subscription_absent_supplier_no_reserve_no_reject() {
         spatial.tick(&mut universe);
     }
 }
+
+/// GH #166 round-1 regression: a station committed BEFORE its drone
+/// network exists (deferred `network_id`) still gets its construction-
+/// static coords into the per-network registry — via the network-create
+/// backfill — so the segment-decoupled scheduler (which post-#166 reads
+/// coords only from the registry) can match it. Without the backfill the
+/// registry would stay empty for these stations forever and scheduling
+/// would silently never match them. (The existing network-first tests
+/// prove `find_*` reads the registry correctly; this pins that the
+/// backfill populates that same registry.)
+#[test]
+fn deferred_network_backfills_committed_station_coords() {
+    let (_universe, spatial, supplier_seg, demander_seg, _cid) =
+        common::setup_two_segment_pair_network_last(1000, 8);
+
+    let (_id, net_arc) = spatial
+        .drone_networks_iter()
+        .next()
+        .expect("the network was created (network-last)");
+    let net = net_arc.lock().expect("drone network lock");
+
+    assert_eq!(
+        net.station_coords(StationRef::new(supplier_seg, StationId::new(0))),
+        Some(GlobalPosition::at_origin(0, 0)),
+        "supplier coords backfilled at network creation",
+    );
+    assert_eq!(
+        net.station_coords(StationRef::new(demander_seg, StationId::new(0))),
+        Some(GlobalPosition::at_origin(100, 0)),
+        "demander coords backfilled at network creation",
+    );
+}

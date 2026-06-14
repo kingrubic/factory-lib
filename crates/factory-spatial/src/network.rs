@@ -20,6 +20,7 @@ use factory_core::utils::DenseMap;
 use factory_spatial_types::CancelOp;
 use factory_spatial_types::{
     CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
+    GlobalPosition,
 };
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
@@ -121,6 +122,15 @@ pub struct DroneNetwork {
     /// Authoritative supplier cache for this network.
     /// Updated at sync barrier from segment capacity broadcasts.
     supplier_cache: SupplierCache,
+    /// Construction-static coordinates of every station in this network
+    /// (GH #166). Written at station-add (and backfilled at network
+    /// creation for stations committed before this network existed),
+    /// dropped on station/segment removal. The scheduler's `find_*`
+    /// match resolves both the supplier candidate's and the demander's
+    /// coordinates from here, so `StationMeta` / `CapacityUpdate` /
+    /// `DemandRequest` no longer re-ship or re-store the static datum.
+    /// `BTreeMap` for deterministic iteration/serialization.
+    station_coords: BTreeMap<StationRef, GlobalPosition>,
     /// Network-local flight tracking (SoA storage for in-flight drones).
     flight_arrays: FlightArrays,
     /// Pending demand requests awaiting scheduling.
@@ -146,11 +156,40 @@ impl DroneNetwork {
             id,
             current_tick: 0,
             supplier_cache: SupplierCache::new(),
+            station_coords: BTreeMap::new(),
             flight_arrays: FlightArrays::new(),
             pending_demands: BTreeMap::new(),
             pending_dispatches: BTreeMap::new(),
             transport_cost_config_id,
         }
+    }
+
+    /// Registers (or overwrites — `StationId` reuse, #119) a station's
+    /// construction-static coordinates in this network's registry (GH
+    /// #166). Called at station-add (when this network exists) and at
+    /// this network's creation backfill.
+    pub fn register_station_coords(&mut self, station: StationRef, coords: GlobalPosition) {
+        self.station_coords.insert(station, coords);
+    }
+
+    /// Drops a station's registry entry (station removal). No-op if absent.
+    pub fn drop_station_coords(&mut self, station: StationRef) {
+        self.station_coords.remove(&station);
+    }
+
+    /// Drops every registry entry on a removed segment (segment removal).
+    pub fn drop_station_coords_for_segments(
+        &mut self,
+        removed: &std::collections::BTreeSet<SegmentId>,
+    ) {
+        self.station_coords
+            .retain(|station, _| !removed.contains(&station.segment));
+    }
+
+    /// Resolves a station's construction-static coordinates. `None` if the
+    /// station has no registry entry (mid-removal, or never registered).
+    pub fn station_coords(&self, station: StationRef) -> Option<GlobalPosition> {
+        self.station_coords.get(&station).copied()
     }
 
     // There are deliberately NO `flight_arrays` / `flight_arrays_mut`
@@ -346,6 +385,10 @@ impl DroneNetwork {
         //    demands to it.
         self.supplier_cache.drop_supplier_entries(removed);
 
+        // 5. Drop the station's coord-registry entry (GH #166), so a
+        //    reused slot can't be matched on the dead occupant's coords.
+        self.drop_station_coords(removed);
+
         demand_expirations
     }
 
@@ -390,6 +433,8 @@ impl DroneNetwork {
             .retain(|_, demand| !removed.contains(&demand.demander.segment));
         let maps_dropped =
             maps_before - (self.pending_demands.len() + self.pending_dispatches.len());
+        // Drop coord-registry entries on the removed segments (GH #166).
+        self.drop_station_coords_for_segments(removed);
         maps_dropped + self.supplier_cache.scrub_for_removed_segments(removed)
     }
 
@@ -534,18 +579,27 @@ impl DroneNetwork {
         for key in candidates {
             let request = self.pending_demands[&key];
 
+            // Resolve the demander's construction-static coords from the
+            // per-network registry (GH #166 — no longer carried on the
+            // request). Skip a demand whose demander has no entry (it was
+            // removed; its parked request is scrubbed at removal, so this is
+            // defensive).
+            let Some(demander_coords) = self.station_coords.get(&request.demander).copied() else {
+                continue;
+            };
+
             let supplier_match = self.supplier_cache.find_supplier_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
-                request.demander_coords,
+                demander_coords,
+                &self.station_coords,
             );
 
             let Some(candidate) = supplier_match else {
                 continue;
             };
 
-            let distance =
-                TransportDistance::between(&request.demander_coords, &candidate.coordinates);
+            let distance = TransportDistance::between(&demander_coords, &candidate.coordinates);
 
             // Read the demander's current per-pass budget.
             let budget = demander_budget.entry(request.demander).or_insert((
@@ -572,6 +626,7 @@ impl DroneNetwork {
                 drone_apply_delay,
                 &request,
                 &candidate,
+                demander_coords,
                 distance,
                 transport_mode,
                 cost_config,
@@ -632,16 +687,22 @@ impl DroneNetwork {
         for key in candidates {
             let request = self.pending_demands[&key];
 
+            // Resolve the demander's static coords from the registry (GH
+            // #166); skip if absent (mid-removal — request scrubbed).
+            let Some(demander_coords) = self.station_coords.get(&request.demander).copied() else {
+                continue;
+            };
+
             let push_suppliers = self.supplier_cache.find_push_suppliers_any_global_position(
                 request.item_type,
                 request.quantity.min(request.min_batch),
-                request.demander_coords,
+                demander_coords,
                 min_energy_needed,
+                &self.station_coords,
             );
 
             for candidate in push_suppliers {
-                let distance =
-                    TransportDistance::between(&candidate.coordinates, &request.demander_coords);
+                let distance = TransportDistance::between(&candidate.coordinates, &demander_coords);
 
                 let Some(transport_mode) = cost_config.determine_transport_mode(
                     distance,
@@ -661,6 +722,7 @@ impl DroneNetwork {
                     drone_apply_delay,
                     &request,
                     &candidate,
+                    demander_coords,
                     distance,
                     transport_mode,
                     cost_config,
@@ -698,6 +760,7 @@ impl DroneNetwork {
         drone_apply_delay: Ticks,
         request: &DemandRequest,
         candidate: &SupplierCandidate,
+        demander_coords: GlobalPosition,
         distance: TransportDistance,
         transport_mode: factory_types::TransportMode,
         cost_config: &TransportCostConfig,
@@ -748,14 +811,14 @@ impl DroneNetwork {
                 candidate.station,
                 request.demander,
                 candidate.coordinates,
-                request.demander_coords,
+                demander_coords,
                 candidate.slot,
                 request.demander_slot,
             ),
             FlightDirection::Pull => (
                 request.demander,
                 candidate.station,
-                request.demander_coords,
+                demander_coords,
                 candidate.coordinates,
                 request.demander_slot,
                 candidate.slot,
@@ -954,7 +1017,6 @@ mod tests {
             network_id,
             demander,
             demander_slot: StationSlotId(0),
-            demander_coords: GlobalPosition::at_origin(0, 0),
             item_type: 42,
             quantity: 10,
             min_batch: 1,
@@ -971,7 +1033,6 @@ mod tests {
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 100,
-            coordinates: GlobalPosition::at_origin(0, 0),
             network_id,
             tick: 0,
             push_enabled: false,
@@ -979,6 +1040,17 @@ mod tests {
             available_global_drones: 0,
             available_energy: 1000,
         }
+    }
+
+    /// Builds a `(StationRef, GlobalPosition)` coord registry for the
+    /// `find_*` calls (GH #166 moved construction-static coords out of the
+    /// `CapacityUpdate`/cache into a per-network registry the scheduler
+    /// joins in at match time). Tests pass the same coords they previously
+    /// put in each supplier's `CapacityUpdate`.
+    fn coord_registry(
+        pairs: &[(StationRef, GlobalPosition)],
+    ) -> BTreeMap<StationRef, GlobalPosition> {
+        pairs.iter().copied().collect()
     }
 
     /// The wholesale-removal scrub drops demander-keyed demand/dispatch
@@ -1067,6 +1139,15 @@ mod tests {
         let supplier = station(SegmentId::new(0, 0), 0);
         let demander = station(SegmentId::new(1, 0), 0);
         let demander_coords = GlobalPosition::at_origin(0, 0);
+        // `capacity(net_id, supplier)` advertises at_origin(0, 0); register
+        // the supplier at the same coords so `candidate()` resolves it.
+        let registry = coord_registry(&[(supplier, GlobalPosition::at_origin(0, 0))]);
+
+        // GH #166: the scheduler resolves both supplier and demander coords
+        // from the per-network registry, so register them (same coords the
+        // capacity/demand previously carried).
+        network.register_station_coords(supplier, GlobalPosition::at_origin(0, 0));
+        network.register_station_coords(demander, demander_coords);
 
         // Tick N (=0): supplier advertises available=100 (snapshot stamped
         // tick 0); a demander with its own drones requests the item (PULL).
@@ -1085,7 +1166,7 @@ mod tests {
         );
         let after_decrement = network
             .supplier_cache
-            .find_supplier(42, 1, demander_coords)
+            .find_supplier(42, 1, demander_coords, &registry)
             .expect("supplier row still present")
             .available;
         assert!(
@@ -1100,7 +1181,7 @@ mod tests {
 
         let after_stale = network
             .supplier_cache
-            .find_supplier(42, 1, demander_coords)
+            .find_supplier(42, 1, demander_coords, &registry)
             .expect("supplier row still present")
             .available;
         assert_eq!(
@@ -1123,12 +1204,13 @@ mod tests {
         let cost_config = TransportCostConfig::default_config();
         let supplier = station(SegmentId::new(0, 0), 0);
         let supplier_coords = GlobalPosition::at_origin(0, 0);
+        // GH #166: coords live in the per-network registry, not the update.
+        let registry = coord_registry(&[(supplier, supplier_coords)]);
         let push_supplier = |tick: Ticks, drones: u16, energy: CompactEnergy| CapacityUpdate {
             supplier,
             slot_id: StationSlotId(0),
             item_type: 42,
             available: 100,
-            coordinates: supplier_coords,
             network_id: net_id,
             tick,
             push_enabled: true,
@@ -1140,12 +1222,16 @@ mod tests {
         // Supplier PUSH-capable (drones + energy); demander has NO drones (so
         // it routes to the PUSH phase) and sits a non-zero distance away so
         // the flight actually costs energy.
+        let demander = station(SegmentId::new(1, 0), 0);
+        // GH #166: register both stations' coords (the demander a non-zero
+        // distance away, as its request previously carried).
+        network.register_station_coords(supplier, supplier_coords);
+        network.register_station_coords(demander, GlobalPosition::at_origin(10, 0));
         network.set_tick(0);
         network.ingest_capacity_updates(&[push_supplier(0, 2, 100_000)]);
-        let mut dem = demand(net_id, station(SegmentId::new(1, 0), 0), 1);
+        let mut dem = demand(net_id, demander, 1);
         dem.available_local_drones = 0;
         dem.available_global_drones = 0;
-        dem.demander_coords = GlobalPosition::at_origin(10, 0);
         network.ingest_demand_requests(&[dem]);
 
         // enqueue_tick = 1, drone_apply_delay = 5 → dispatch_tick = 6.
@@ -1155,7 +1241,7 @@ mod tests {
         assert_eq!(flights[0].direction, FlightDirection::Push);
         let after = network
             .supplier_cache
-            .find_supplier(42, 1, supplier_coords)
+            .find_supplier(42, 1, supplier_coords, &registry)
             .expect("supplier present");
         assert_eq!(
             after.available_local_drones, 1,
@@ -1172,7 +1258,7 @@ mod tests {
         network.ingest_capacity_updates(&[push_supplier(2, 2, 100_000)]);
         let held = network
             .supplier_cache
-            .find_supplier(42, 1, supplier_coords)
+            .find_supplier(42, 1, supplier_coords, &registry)
             .expect("supplier present");
         assert_eq!(
             held.available_local_drones, 1,
