@@ -5,8 +5,8 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, DroneCountChange, PendingEdgeSpec, SegmentMutationBatch,
-    StationSpec,
+    BeltEndpointRef, ConnectionTarget, DroneCountChange, MutationError, PendingEdgeSpec,
+    SegmentMutationBatch, StationSpec,
 };
 use factory_spatial::SpatialSim;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
@@ -1004,8 +1004,8 @@ fn set_station_slot_item_type_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-        // Swap item_type from A to B.
-        universe.commit_segment_batch(segment_id, batch)
+        // Swap item_type from A to B. (#172 P2) retypes are scheduled-only.
+        universe.commit_segment_batch_scheduled(segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1021,8 +1021,8 @@ fn set_station_slot_item_type_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), None);
-        // Clear item_type entirely.
-        universe.commit_segment_batch(segment_id, batch)
+        // Clear item_type entirely. (#172 P2) retypes are scheduled-only.
+        universe.commit_segment_batch_scheduled(segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1064,8 +1064,8 @@ fn set_station_slot_mode_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
-        // Flip to Demand.
-        universe.commit_segment_batch(segment_id, batch)
+        // Flip to Demand. (#172 P2) retypes are scheduled-only.
+        universe.commit_segment_batch_scheduled(segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1079,8 +1079,8 @@ fn set_station_slot_mode_updates_config() {
     {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
-        // Disable the slot.
-        universe.commit_segment_batch(segment_id, batch)
+        // Disable the slot. (#172 P2) retypes are scheduled-only.
+        universe.commit_segment_batch_scheduled(segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1090,6 +1090,60 @@ fn set_station_slot_mode_updates_config() {
             .mode,
         SlotMode::Disabled
     ));
+}
+
+/// (#172 P2) The op-gate fires through the spatial paired commit too: a
+/// `Direct` retype routed via `commit_segment_batch_paired` is rejected
+/// (the gate lives in core's universal `commit_inner`, which the paired path
+/// funnels through), and does not mutate the slot. The scheduled paired
+/// entry accepts it — covered by `set_station_slot_item_type_updates_config`
+/// and the supplier-cache invalidation tests.
+#[test]
+fn set_station_slot_retype_rejected_under_direct_paired_commit() {
+    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
+    let segment = build_source_segment(&universe, world, power_node, cfg);
+    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(supply_station_spec(ITEM_A));
+        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
+    }
+    .unwrap()
+    .unwrap();
+
+    let station_ref = StationRef {
+        segment: segment_id,
+        local: StationId::new(0),
+    };
+
+    // Direct paired retype: rejected by the op-gate (retypes must be scheduled).
+    let failures = {
+        let mut batch = SegmentMutationBatch::new();
+        batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        spatial
+            .commit_segment_batch_paired(&mut universe, segment_id, batch)
+            .expect("segment present")
+            .expect_err("direct paired retype must be rejected by the op-gate")
+    }
+    .failures;
+    assert!(
+        matches!(
+            failures[0].1.error,
+            MutationError::ReconfigRequiresScheduling { .. }
+        ),
+        "expected ReconfigRequiresScheduling, got {:?}",
+        failures[0].1.error
+    );
+
+    // The slot's item_type is unchanged — the rejected retype did not apply.
+    assert_eq!(
+        spatial.station_info(&universe, station_ref).unwrap().slots[0]
+            .config
+            .item_type,
+        Some(ITEM_A),
+        "a rejected retype must not mutate the slot config",
+    );
 }
 
 #[test]
@@ -1169,6 +1223,11 @@ fn set_station_slot_item_type_unknown_station_silent_skip() {
     let result = {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+        // Intentionally the DIRECT path (#172 P2): the op-gate sits *after* the
+        // station `is_valid` check, so a retype on a tombstoned station
+        // silent-skips before the gate can fire — no rejection, `is_ok()`.
+        // This guards that gate placement (a gate moved before `is_valid`
+        // would wrongly reject this and fail the test).
         universe.commit_segment_batch(segment_id, batch)
     }
     .unwrap();

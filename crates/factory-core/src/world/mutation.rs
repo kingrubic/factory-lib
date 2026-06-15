@@ -1189,6 +1189,16 @@ pub enum MutationError {
         station: StationId,
         source: DroneError,
     },
+    /// (#172 P2) A station-slot retype (item-type or mode change) was
+    /// submitted on the `Direct` (0-lead) commit path. Slot retypes MUST be
+    /// scheduled so the drone scheduler gets a reconfiguration lock plus
+    /// lead time before the slot's config changes — a 0-lead retype races
+    /// in-flight withdraws and orphans the paired deposit (#170/#167).
+    /// Resubmit the op through the scheduled-mutation path.
+    ReconfigRequiresScheduling {
+        station: StationId,
+        slot: StationSlotId,
+    },
 }
 
 impl std::fmt::Display for MutationError {
@@ -1293,11 +1303,52 @@ impl std::fmt::Display for MutationError {
                     station, source
                 )
             }
+            Self::ReconfigRequiresScheduling { station, slot } => {
+                write!(
+                    f,
+                    "Station {:?} slot {:?} retype rejected: slot reconfiguration must be \
+                     scheduled (drone reconfiguration lock + lead time), not applied directly",
+                    station, slot
+                )
+            }
         }
     }
 }
 
 impl std::error::Error for MutationError {}
+
+// =============================================================================
+// Apply Context (the #172 P2 0-lead op-gate)
+// =============================================================================
+
+/// In-process commit-path classifier the universal commit choke point
+/// ([`SegmentMutationBatch::commit_inner`]) consults to gate slot-retype ops.
+///
+/// Station-slot retypes (item-type / mode) MUST be applied through the
+/// scheduled-mutation pipeline so the drone scheduler installs a
+/// reconfiguration lock and gets lead time before the slot's config changes;
+/// a 0-lead `Direct` retype races in-flight withdraws and orphans the paired
+/// deposit (#170/#167). The gate rejects retype ops under [`Self::Direct`] and
+/// accepts them under [`Self::Scheduled`].
+///
+/// This is **not** wire/save state — it is an in-process parameter threaded
+/// through the commit machinery, never serialized. [`Self::Scheduled`] is set
+/// only by the shared scheduled-apply executor
+/// (`factory_protocol::apply_wire_segment_batch`, the sole wire executor for
+/// both server and client) via the `*_scheduled` commit entry points; every
+/// public/test/builder commit entry defaults to [`Self::Direct`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum ApplyContext {
+    /// The default for every public, test, wrapper, and builder commit entry.
+    /// Slot-retype ops are rejected with
+    /// [`MutationError::ReconfigRequiresScheduling`].
+    #[default]
+    Direct,
+    /// The scheduled-apply path (set only by the wire executor via the
+    /// `*_scheduled` entry points). Slot-retype ops apply normally — the
+    /// drone reconfiguration lock has already drained in-flight withdraws.
+    Scheduled,
+}
 
 // =============================================================================
 // Item Loss Report
@@ -2662,6 +2713,22 @@ impl<'a> SegmentMutation<'a> {
         self.commit(&registry)
     }
 
+    /// (#172 P2) Scheduled-apply counterpart of [`Self::commit_default`] —
+    /// applies under [`ApplyContext::Scheduled`] so station-slot retypes
+    /// (item-type / mode) are accepted rather than rejected by the op-gate.
+    ///
+    /// Internal: this is the scheduled-mutation seam, not a casually
+    /// selectable flag. Production reconfig ops ride the wire (which always
+    /// schedules); this entry exists for the wire executor's path and for
+    /// `factory-core` inline tests that exercise retype-apply mechanics
+    /// directly.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_default_scheduled(self) -> Result<CommitResult, CommitFailures> {
+        let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
+        self.commit_with_context(&registry, ApplyContext::Scheduled)
+    }
+
     /// Applies all pending changes.
     ///
     /// The commit walks every op independently. Ops that fail directly
@@ -2700,6 +2767,20 @@ impl<'a> SegmentMutation<'a> {
         self,
         registry: &SlotLimitConfigRegistry,
     ) -> Result<CommitResult, CommitFailures> {
+        self.commit_with_context(registry, ApplyContext::Direct)
+    }
+
+    /// `commit` worker carrying the [`ApplyContext`] the #172 P2 op-gate
+    /// consults. [`Self::commit`] passes [`ApplyContext::Direct`]; the
+    /// scheduled-apply entry points (`commit_default_scheduled`,
+    /// `Universe::commit_segment_batch_scheduled`) pass
+    /// [`ApplyContext::Scheduled`] so slot-retype ops are accepted.
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn commit_with_context(
+        self,
+        registry: &SlotLimitConfigRegistry,
+        context: ApplyContext,
+    ) -> Result<CommitResult, CommitFailures> {
         let SegmentMutation { segment, batch } = self;
         // A bare (spatial-less)
         // commit must not carry station adds or removals: (1) the
@@ -2722,7 +2803,7 @@ impl<'a> SegmentMutation<'a> {
              network_id lookup in SpatialSim::consume_structural) is permanent; the add-side \
              reason (column-mirror seeding) is permanent."
         );
-        let (result, failures) = batch.commit_inner(segment, registry);
+        let (result, failures) = batch.commit_inner(segment, registry, context);
         if failures.is_empty() {
             Ok(result)
         } else {
@@ -2755,8 +2836,23 @@ impl<'a> SegmentMutation<'a> {
         self,
         registry: &SlotLimitConfigRegistry,
     ) -> Result<CommitResult, CommitFailures> {
+        self.commit_no_assert_with_context(registry, ApplyContext::Direct)
+    }
+
+    /// `commit_no_assert` worker carrying the [`ApplyContext`] the #172 P2
+    /// op-gate consults. [`Self::commit_no_assert`] passes
+    /// [`ApplyContext::Direct`]; the paired scheduled-apply path
+    /// (`Universe::commit_segment_batch_paired_internal_scheduled`, reached
+    /// from `factory_spatial::SpatialSim::commit_segment_batch_paired_scheduled`)
+    /// passes [`ApplyContext::Scheduled`].
+    #[allow(clippy::result_large_err)]
+    pub(crate) fn commit_no_assert_with_context(
+        self,
+        registry: &SlotLimitConfigRegistry,
+        context: ApplyContext,
+    ) -> Result<CommitResult, CommitFailures> {
         let SegmentMutation { segment, batch } = self;
-        let (result, failures) = batch.commit_inner(segment, registry);
+        let (result, failures) = batch.commit_inner(segment, registry, context);
         if failures.is_empty() {
             Ok(result)
         } else {
@@ -2863,6 +2959,14 @@ impl SegmentMutationBatch {
     /// ownership of the queue), applies ops to `segment`, and returns the
     /// `CommitResult` plus per-op failures (empty on full success).
     ///
+    /// `context` is the #172 P2 op-gate: under [`ApplyContext::Direct`] a
+    /// station-slot retype op (item-type / mode) is rejected with
+    /// [`MutationError::ReconfigRequiresScheduling`] rather than applied —
+    /// retypes must go through the scheduled pipeline so the drone scheduler
+    /// installs a reconfiguration lock + lead time first (#170/#167). Every
+    /// other op kind ignores `context`. This is the universal choke point
+    /// every commit path funnels through, so the gate closes them all.
+    ///
     /// The `apply_removal` station arm emits a bare
     /// `StructuralEvent::PortRemoved(CorePort)`; the spatial-side
     /// consumer joins `port → network_id` at consume time.
@@ -2870,6 +2974,7 @@ impl SegmentMutationBatch {
         self,
         segment: &mut Segment,
         registry: &SlotLimitConfigRegistry,
+        context: ApplyContext,
     ) -> (CommitResult, Vec<(usize, OperationFailure)>) {
         let mut result = CommitResult::default();
         // Size every `added_*` slot vec to its pending counter up front so
@@ -3192,6 +3297,28 @@ impl SegmentMutationBatch {
                 continue;
             };
             if !segment.port_state().station_arrays().is_valid(sid) {
+                continue;
+            }
+            // (#172 P2) 0-lead op-gate. A slot retype (item-type / mode) on the
+            // `Direct` commit path is rejected: retypes must go through the
+            // scheduled pipeline so the drone scheduler installs a
+            // reconfiguration lock + lead time before the slot's config
+            // changes — a 0-lead retype races in-flight withdraws and orphans
+            // the paired deposit (#170/#167). `SetSlotLimitConfigId` is not a
+            // retype (`retype_slot()` is `None`) and applies under either
+            // context. The wire / scheduled-apply path passes
+            // `ApplyContext::Scheduled` (via the `*_scheduled` commit entries),
+            // bypassing this gate.
+            if context == ApplyContext::Direct
+                && let Some(slot) = op.retype_slot()
+            {
+                failures.push((
+                    op_index,
+                    OperationFailure {
+                        error: MutationError::ReconfigRequiresScheduling { station: sid, slot },
+                        kind: FailureKind::Direct,
+                    },
+                ));
                 continue;
             }
             if let Err(e) = apply_station_slot_op(segment, sid, op, registry, &mut result) {
@@ -8532,6 +8659,21 @@ impl StationSlotOp {
             | StationSlotOp::SetSlotLimitConfigId(s, _) => *s,
         }
     }
+
+    /// The slot a *retype* op targets — `Some` for item-type / mode changes
+    /// (the ops the #172 P2 0-lead op-gate rejects under
+    /// [`ApplyContext::Direct`]: a mid-flight retype races in-flight
+    /// withdraws and orphans the paired deposit, #170/#167), `None` for
+    /// `SetSlotLimitConfigId` (never changes which item a slot
+    /// supplies/demands, so it applies freely under either context).
+    fn retype_slot(&self) -> Option<StationSlotId> {
+        match self {
+            StationSlotOp::SetItemType(_, slot, _) | StationSlotOp::SetMode(_, slot, _) => {
+                Some(*slot)
+            }
+            StationSlotOp::SetSlotLimitConfigId(..) => None,
+        }
+    }
 }
 
 /// Storage-side reconfiguration ops that share the dep-fail / resolve /
@@ -9935,7 +10077,9 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
-            mutation.commit_default().unwrap()
+            // (#172 P2) slot retypes are scheduled-only; use the scheduled
+            // commit entry so the op-gate accepts the item-type change.
+            mutation.commit_default_scheduled().unwrap()
         };
 
         assert_eq!(
@@ -9976,7 +10120,8 @@ mod tests {
         let result = {
             let mut mutation = segment.begin_mutation();
             mutation.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
-            mutation.commit_default().unwrap()
+            // (#172 P2) slot retypes are scheduled-only.
+            mutation.commit_default_scheduled().unwrap()
         };
 
         assert_eq!(result.item_loss.station_slots.len(), 1);
@@ -10012,11 +10157,84 @@ mod tests {
                 StationSlotId(0),
                 SlotMode::Supply { push_enabled: true },
             );
-            mutation.commit_default().unwrap()
+            // (#172 P2) slot retypes are scheduled-only.
+            mutation.commit_default_scheduled().unwrap()
         };
 
         assert!(result.item_loss.station_slots.is_empty());
         assert_eq!(segment.connection_buffers.buffered_item_count(buf_id), 4);
+    }
+
+    /// (#172 P2) The 0-lead op-gate at the universal commit choke point: a
+    /// station-slot retype (item-type / mode) is REJECTED under the `Direct`
+    /// context with [`MutationError::ReconfigRequiresScheduling`] and does not
+    /// mutate the slot, but is ACCEPTED under `Scheduled`. Retypes must be
+    /// scheduled so the drone scheduler installs a reconfiguration lock + lead
+    /// time first (#170/#167). `SetSlotLimitConfigId` is not a retype and
+    /// applies under `Direct` — see
+    /// `test_set_station_slot_limit_config_id_propagates_to_connected_buffers`,
+    /// which commits one directly.
+    #[test]
+    fn reconfig_op_gate_rejects_direct_retype_accepts_scheduled() {
+        const ITEM_A: factory_types::ItemType = 1;
+        const ITEM_B: factory_types::ItemType = 2;
+        let station = StationId::new(0);
+        let slot = StationSlotId(0);
+        let (mut segment, _buf_id) = segment_with_supply_slot_and_outbound_belt(ITEM_A);
+
+        let read_item_type = |segment: &Segment| {
+            segment
+                .port_state()
+                .station_arrays()
+                .slot_item_type(station, slot)
+        };
+        assert_eq!(read_item_type(&segment), Some(ITEM_A));
+
+        // Direct item-type retype: rejected, and NOT applied.
+        let failures = {
+            let mut m = segment.begin_mutation();
+            m.set_station_slot_item_type(station, slot, Some(ITEM_B));
+            m.commit_default()
+                .expect_err("direct slot retype must be rejected by the op-gate")
+                .failures
+        };
+        assert_eq!(failures.len(), 1, "exactly the retype op fails");
+        assert!(
+            matches!(
+                failures[0].1.error,
+                MutationError::ReconfigRequiresScheduling { station: s, slot: sl }
+                    if s == station && sl == slot
+            ),
+            "expected ReconfigRequiresScheduling, got {:?}",
+            failures[0].1.error
+        );
+        assert_eq!(
+            read_item_type(&segment),
+            Some(ITEM_A),
+            "a rejected retype must not mutate the slot",
+        );
+
+        // Same retype via the scheduled entry: accepted and applied.
+        {
+            let mut m = segment.begin_mutation();
+            m.set_station_slot_item_type(station, slot, Some(ITEM_B));
+            m.commit_default_scheduled()
+                .expect("scheduled slot retype must be accepted");
+        }
+        assert_eq!(read_item_type(&segment), Some(ITEM_B));
+
+        // Mode retypes are gated identically (not just item-type changes).
+        let failures = {
+            let mut m = segment.begin_mutation();
+            m.set_station_slot_mode(station, slot, SlotMode::Disabled);
+            m.commit_default()
+                .expect_err("direct mode retype must be rejected")
+                .failures
+        };
+        assert!(matches!(
+            failures[0].1.error,
+            MutationError::ReconfigRequiresScheduling { .. }
+        ));
     }
 
     #[test]

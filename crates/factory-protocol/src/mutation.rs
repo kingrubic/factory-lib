@@ -190,9 +190,11 @@ pub enum WireApplyError {
 ///    refs as `is_dependency_failure: true` cascades.
 /// 4. Apply: lowers the post-filter `effective_ops` into a
 ///    `SegmentMutationBatch` via `apply_ops_to_batch`, then submits it
-///    through `spatial.commit_segment_batch_paired` (the
+///    through `spatial.commit_segment_batch_paired_scheduled` (the
 ///    paired commit mirrors station lifecycle into the spatial-owned
-///    `SegmentStationSpatialIndex`).
+///    `SegmentStationSpatialIndex`; the SCHEDULED context lets slot
+///    retypes through the #172 P2 op-gate — gameplay reconfigs ride the
+///    wire, which always schedules).
 /// 5. Re-key: builds `SegmentIdMappings` keyed by original wire kind-position
 ///    so cross-batch refs from later batches resolve correctly.
 ///
@@ -268,8 +270,13 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     apply_ops_to_batch(&mut batch, &effective_ops);
     // Route through the spatial
     // paired commit so the spatial-owned `SegmentStationSpatialIndex`
-    // mirrors any station adds/removes in lockstep with core.
-    let result = spatial.commit_segment_batch_paired(universe, segment_id, batch);
+    // mirrors any station adds/removes in lockstep with core. This is the
+    // shared scheduled-apply executor (server scheduled-apply + the client
+    // mutation pump both reach here), so it drives the SCHEDULED op-context
+    // (#172 P2): station-slot retypes ride the wire, which always schedules,
+    // so they are accepted here — the direct (0-lead) commit path rejects
+    // them.
+    let result = spatial.commit_segment_batch_paired_scheduled(universe, segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
         Some(Err(cf)) => (cf.partial_result, cf.failures),
@@ -1381,5 +1388,102 @@ mod tests {
             let rt = roundtrip!(rejected, SegmentMutationRejected);
             assert_eq!(rt.request_id, 0);
         }
+    }
+
+    /// (#172 P2) End-to-end guard for the SOLE production scheduled-apply
+    /// path. `apply_wire_segment_batch` is the shared server+client wire
+    /// executor; it must drive core's commit under the SCHEDULED op-context
+    /// (`SpatialSim::commit_segment_batch_paired_scheduled`) so a wire
+    /// slot-retype APPLIES rather than being rejected by the 0-lead op-gate.
+    /// If this call ever reverts to the Direct paired commit, the retype is
+    /// rejected and this test fails — a production regression no other test
+    /// catches (the migrated unit tests call the `*_scheduled` entries
+    /// directly, not the wire executor).
+    #[test]
+    fn apply_wire_segment_batch_applies_slot_retype_under_scheduled_context() {
+        use crate::AppliedMappings;
+        use factory_core::drone::{StationConfig, StationSlotConfig};
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_core::utils::builders::SegmentBuilder;
+        use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+        use factory_core::world::{StationIdRef, Universe};
+        use factory_spatial::SpatialSim;
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+        use factory_types::{
+            DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
+            StationRef, StationSlotId,
+        };
+        use std::collections::HashMap;
+
+        const ITEM_A: ItemType = 1;
+        const ITEM_B: ItemType = 2;
+
+        let mut universe = Universe::new_sequential();
+        let mut spatial = SpatialSim::new();
+        let world = universe.add_world(WorldCoords::default());
+        spatial.add_drone_network();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+        // Empty segment + one supply station (item-type A). Station adds are
+        // not retypes, so the Direct paired commit accepts the setup.
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg)
+                    .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
+            });
+            spatial
+                .commit_segment_batch_paired(&mut universe, seg_id, batch)
+                .unwrap()
+                .unwrap();
+        }
+
+        let station_ref = StationRef {
+            segment: seg_id,
+            local: StationId::new(0),
+        };
+        assert_eq!(
+            spatial.station_info(&universe, station_ref).unwrap().slots[0]
+                .config
+                .item_type,
+            Some(ITEM_A),
+        );
+
+        // Retype A→B through the WIRE executor (the path under test). An empty
+        // handle map is a valid lookup here — the op carries an `Existing`
+        // station ref (no `PendingInScheduled` cross-batch resolution needed).
+        let lookup: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        let outcome = apply_wire_segment_batch(
+            &mut universe,
+            &mut spatial,
+            &lookup,
+            seg_id,
+            vec![SegmentOp::SetStationSlotItemType {
+                station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+                slot: StationSlotId(0),
+                item_type: Some(ITEM_B),
+            }],
+        )
+        .expect("segment present");
+        assert!(
+            outcome.failures.is_empty(),
+            "wire slot-retype must apply under the scheduled op-context (op-gate bypassed), \
+             got failures: {:?}",
+            outcome.failures,
+        );
+        assert_eq!(
+            spatial.station_info(&universe, station_ref).unwrap().slots[0]
+                .config
+                .item_type,
+            Some(ITEM_B),
+            "the wire retype must have changed the slot's item_type",
+        );
     }
 }

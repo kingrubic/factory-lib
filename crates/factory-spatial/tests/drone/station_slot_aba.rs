@@ -1315,8 +1315,9 @@ fn x1_enqueue_rejects_flight_after_supplier_retyped() {
     // stays.
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
     spatial
-        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
         .unwrap();
     let pre = station_item_count(&universe, supplier_seg, StationId::new(0));
@@ -1381,8 +1382,9 @@ fn x2_withdraw_skipped_after_supplier_retyped_mid_flight() {
     // Re-type the slot ITEM_A→ITEM_B AFTER enqueue but BEFORE dispatch.
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
     spatial
-        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .unwrap()
         .unwrap();
     let pre = station_item_count(&universe, supplier_seg, StationId::new(0));

@@ -2000,6 +2000,28 @@ impl Universe {
         })
     }
 
+    /// (#172 P2) Scheduled-apply counterpart of [`Self::commit_segment_batch`]
+    /// — applies under [`super::mutation::ApplyContext::Scheduled`] so
+    /// station-slot retypes (item-type / mode) are accepted by the op-gate
+    /// rather than rejected. Bare (spatial-less) scheduled path; the paired
+    /// scheduled path is
+    /// [`Self::commit_segment_batch_paired_internal_scheduled`].
+    ///
+    /// Internal: the scheduled-mutation seam, not a casually selectable flag.
+    /// Production reconfig ops ride the wire (which always schedules).
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch_scheduled(
+        &mut self,
+        segment: SegmentId,
+        batch: super::mutation::SegmentMutationBatch,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
+        self.commit_segment_locked(segment, |seg, registry| {
+            super::mutation::SegmentMutation::from_batch(seg, batch)
+                .commit_with_context(registry, super::mutation::ApplyContext::Scheduled)
+        })
+    }
+
     /// Spatial-paired commit entry — sibling of [`Self::commit_segment_batch`]
     /// that **bypasses the bare-commit station-op assertion**. Used by
     /// `factory_spatial::SpatialSim::commit_segment_batch_paired` (the
@@ -2021,6 +2043,28 @@ impl Universe {
     ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
         self.commit_segment_locked(segment, |seg, registry| {
             super::mutation::SegmentMutation::from_batch(seg, batch).commit_no_assert(registry)
+        })
+    }
+
+    /// (#172 P2) Scheduled-apply counterpart of
+    /// [`Self::commit_segment_batch_paired_internal`] — applies under
+    /// [`super::mutation::ApplyContext::Scheduled`] so station-slot retypes
+    /// (item-type / mode) are accepted by the op-gate. Driven by
+    /// `factory_spatial::SpatialSim::commit_segment_batch_paired_scheduled`,
+    /// which is the sole production caller (the shared wire executor
+    /// `factory_protocol::apply_wire_segment_batch` routes through it).
+    ///
+    /// Internal: the scheduled-mutation seam, not a casually selectable flag.
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch_paired_internal_scheduled(
+        &mut self,
+        segment: SegmentId,
+        batch: super::mutation::SegmentMutationBatch,
+    ) -> Option<Result<super::mutation::CommitResult, super::mutation::CommitFailures>> {
+        self.commit_segment_locked(segment, |seg, registry| {
+            super::mutation::SegmentMutation::from_batch(seg, batch)
+                .commit_no_assert_with_context(registry, super::mutation::ApplyContext::Scheduled)
         })
     }
 

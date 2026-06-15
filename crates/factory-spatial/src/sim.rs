@@ -4137,9 +4137,10 @@ impl SpatialSim {
 // =============================================================================
 
 impl SpatialSim {
-    /// Canonical commit entry for spatial-using callers.
-    /// Bookends `factory-core`'s commit so the
-    /// spatial-owned `SegmentStationSpatialIndex` mirrors station
+    /// Canonical commit entry for spatial-using callers (the `Direct`
+    /// op-context — see [`Self::commit_segment_batch_paired_scheduled`] for
+    /// the scheduled-apply counterpart). Bookends `factory-core`'s commit so
+    /// the spatial-owned `SegmentStationSpatialIndex` mirrors station
     /// lifecycle in lockstep with core's `SegmentStationArrays`:
     ///
     /// 1. Pre-extract each station add's `(coordinates, network_id,
@@ -4167,6 +4168,44 @@ impl SpatialSim {
         core: &mut Universe,
         segment: SegmentId,
         batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        self.commit_segment_batch_paired_inner(core, segment, batch, false)
+    }
+
+    /// (#172 P2) Scheduled-apply counterpart of
+    /// [`Self::commit_segment_batch_paired`] — drives core's commit under
+    /// `ApplyContext::Scheduled` (via
+    /// [`Universe::commit_segment_batch_paired_internal_scheduled`]) so
+    /// station-slot retypes (item-type / mode) are accepted by the op-gate
+    /// rather than rejected. The shared wire executor
+    /// `factory_protocol::apply_wire_segment_batch` is the sole production
+    /// caller; reconfig integration tests drive it directly.
+    ///
+    /// Internal: the scheduled-mutation seam, not a casually selectable flag.
+    /// Production reconfig ops ride the wire (which always schedules).
+    #[doc(hidden)]
+    #[allow(clippy::result_large_err)]
+    pub fn commit_segment_batch_paired_scheduled(
+        &mut self,
+        core: &mut Universe,
+        segment: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        self.commit_segment_batch_paired_inner(core, segment, batch, true)
+    }
+
+    /// Shared body of [`Self::commit_segment_batch_paired`] (Direct) and
+    /// [`Self::commit_segment_batch_paired_scheduled`] (Scheduled). When
+    /// `scheduled` is set, core's commit runs under `ApplyContext::Scheduled`
+    /// so slot-retype ops apply rather than being rejected by the #172 P2
+    /// op-gate; otherwise `Direct`. Every other step is context-independent.
+    #[allow(clippy::result_large_err)]
+    fn commit_segment_batch_paired_inner(
+        &mut self,
+        core: &mut Universe,
+        segment: SegmentId,
+        batch: SegmentMutationBatch,
+        scheduled: bool,
     ) -> Option<Result<CommitResult, CommitFailures>> {
         // Between-tick ingress: the removal path's consume_structural
         // locks DroneNetwork state the scheduler worker owns while a
@@ -4235,8 +4274,14 @@ impl SpatialSim {
         // 2. Drive core's commit via the paired-internal entry
         //    (bypasses the bare-commit station-op assertion). The
         //    `port → network_id` join happens spatial-side in
-        //    `consume_structural` (step 4 below).
-        let mut result = core.commit_segment_batch_paired_internal(segment, batch);
+        //    `consume_structural` (step 4 below). `scheduled` selects the
+        //    op-context: the scheduled entry accepts slot-retype ops (#172 P2
+        //    op-gate); the Direct entry rejects them.
+        let mut result = if scheduled {
+            core.commit_segment_batch_paired_internal_scheduled(segment, batch)
+        } else {
+            core.commit_segment_batch_paired_internal(segment, batch)
+        };
         // 3. Mirror successful station adds into the spatial index, in
         //    core's `StationId`-assignment order (`added_stations` is
         //    indexed by `PendingStationId`, and station adds run before

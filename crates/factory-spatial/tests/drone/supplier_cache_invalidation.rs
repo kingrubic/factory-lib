@@ -120,8 +120,9 @@ fn config_change_scrubs_stale_supplier_from_per_segment_caches() {
     // Re-type the supply slot A→B via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
+    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
     spatial
-        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .expect("supplier segment present")
         .expect("re-type commits");
 
@@ -312,8 +313,9 @@ fn mode_change_off_supply_scrubs_stale_supplier_from_per_segment_caches() {
     // Flip the supply slot to Demand via the PAIRED commit (fires the config-change scrub).
     let mut batch = SegmentMutationBatch::new();
     batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
+    // (#172 P2) retypes are scheduled-only — use the scheduled paired commit.
     spatial
-        .commit_segment_batch_paired(&mut universe, supplier_seg, batch)
+        .commit_segment_batch_paired_scheduled(&mut universe, supplier_seg, batch)
         .expect("supplier segment present")
         .expect("mode change commits");
 

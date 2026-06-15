@@ -1105,7 +1105,13 @@ impl SegmentStationArrays {
     /// slot id is out of range. The connected belt buffers' filters are NOT
     /// touched here — the segment-level mutation that wraps this call is
     /// responsible for rebuilding filters via the connection-buffer pool.
-    pub fn set_slot_item_type(
+    ///
+    /// `pub(crate)` (#172 P2): the only sanctioned way to retype a slot is the
+    /// scheduled mutation API (`SetStationSlotItemType` through the wire /
+    /// scheduled commit path), which installs a drone reconfiguration lock +
+    /// lead time first. Bypassing it with this raw setter would reopen the
+    /// 0-lead race the op-gate closes (#170/#167).
+    pub(crate) fn set_slot_item_type(
         &mut self,
         id: StationId,
         slot: StationSlotId,
@@ -1122,7 +1128,11 @@ impl SegmentStationArrays {
     ///
     /// Returns the previous mode, or `None` if the station or slot id is
     /// out of range.
-    pub fn set_slot_mode(
+    ///
+    /// `pub(crate)` (#172 P2): see [`Self::set_slot_item_type`] — slot retypes
+    /// must go through the scheduled mutation API so the drone reconfiguration
+    /// lock drains in-flight withdraws before the mode changes.
+    pub(crate) fn set_slot_mode(
         &mut self,
         id: StationId,
         slot: StationSlotId,
