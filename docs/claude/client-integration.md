@@ -398,7 +398,7 @@ The engine wires `fixed_step` into its fixed-rate slot and `render_frame` into i
 
 ### Default apply latency
 
-`ListenHost::new()` sets a minimum apply latency of **1 tick**, so a mutation submitted in frame N takes effect at frame N+1 — the synchronous feel single-player code expects. Use `ListenHost::with_min_apply_latency(n)` for tests that want to exercise deeper scheduling queues. The floor is construction-only — `n: Ticks` (>= 1 asserted); there are no runtime setters.
+`ListenHost::new()` sets a minimum apply latency of **3 ticks** — `DEFAULT_MIN_APPLY_LATENCY` = `drone_pipeline_delay + 2`, the GH #172 mutation lead-time floor — so a mutation submitted in frame N takes effect at frame N+3. (Pre-#172 this was 1 tick for a synchronous feel; that responsiveness is now restored at the render layer by the deferred eager-visual-apply overlay (#176), not by a sub-floor latency — the authoritative sim keeps the safe lead time so scheduled reconfigurations can drain in-flight drones.) Use `ListenHost::with_min_apply_latency(n)` for a deeper (floor-satisfying) scheduling queue. The floor is construction-only — `n: Ticks` (asserted `>= drone_pipeline_delay + 2` at every server/spatial pairing, including every `ServerView::new`, the tick/apply choke point); there are no runtime setters.
 
 ## Rendering (both modes)
 

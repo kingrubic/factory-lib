@@ -1947,13 +1947,13 @@ fn apply_failed_cancelled_for_unknown_handle_still_emits_event() {
     );
 }
 
-/// Verifies that a mutation submitted via the server with a 2-tick apply
-/// delay is applied on the second tick and not earlier. Exercises the
+/// Verifies that a mutation submitted via the server with a 3-tick apply
+/// delay is applied on the third tick and not earlier. Exercises the
 /// server-side `pending_segment_mutations` queue (the `ListenHost` equivalent of
 /// the old client-side `scheduled_mutations` path).
 #[test]
 fn scheduled_mutation_applied_at_correct_tick() {
-    let mut client = ListenHost::with_min_apply_latency(2);
+    let mut client = ListenHost::with_min_apply_latency(3);
     let cfg = client.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment = SegmentBuilder::new()
         .storage(100, cfg)
@@ -1979,8 +1979,8 @@ fn scheduled_mutation_applied_at_correct_tick() {
             },
         });
 
-    // Submit a mutation via the server path. With min_apply_latency = 2
-    // it will be scheduled for apply_at_tick = current + 2.
+    // Submit a mutation via the server path. With min_apply_latency = 3
+    // it will be scheduled for apply_at_tick = current + 3.
     client.server_view().process(ServerInput::ClientMutation {
         client: handle,
         request: SegmentMutationRequest {
@@ -1992,12 +1992,16 @@ fn scheduled_mutation_applied_at_correct_tick() {
         },
     });
 
-    // Tick 1: mutation should NOT be applied yet (apply_at_tick = 2, drain
+    // Tick 1: mutation should NOT be applied yet (apply_at_tick = 3, drain
     // point is current+1 = 1).
     client.tick(vec![]);
     assert_eq!(client.storage_count(segment_id), Some(1));
 
-    // Tick 2: drain point is 2, mutation applies.
+    // Tick 2: still NOT applied (drain point is current+1 = 2).
+    client.tick(vec![]);
+    assert_eq!(client.storage_count(segment_id), Some(1));
+
+    // Tick 3: drain point is 3, mutation applies.
     client.tick(vec![]);
     assert_eq!(client.storage_count(segment_id), Some(2));
 }

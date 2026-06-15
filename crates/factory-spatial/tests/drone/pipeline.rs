@@ -78,11 +78,28 @@ fn build_pipeline_pair(
     supplier_drones: u16,
     demander_drones: u16,
 ) -> (Universe, SpatialSim, SegmentId, SegmentId) {
+    build_pipeline_pair_with_delay(
+        mirror,
+        supplier_drones,
+        demander_drones,
+        factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY,
+    )
+}
+
+/// Like [`build_pipeline_pair`] but with an explicit construction-time
+/// `drone_pipeline_delay` (restart-only config; replaces the removed
+/// `set_drone_pipeline_delay`).
+fn build_pipeline_pair_with_delay(
+    mirror: bool,
+    supplier_drones: u16,
+    demander_drones: u16,
+    pipeline_delay: factory_types::Ticks,
+) -> (Universe, SpatialSim, SegmentId, SegmentId) {
     let mut universe = Universe::new_sequential();
     let mut spatial = if mirror {
-        SpatialSim::new_client_mirror()
+        SpatialSim::new_client_mirror_with_pipeline_delay(pipeline_delay)
     } else {
-        SpatialSim::new()
+        SpatialSim::with_pipeline_delay(pipeline_delay)
     };
     let world = universe.add_world(WorldCoords::default());
     let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
@@ -838,12 +855,12 @@ fn owner_removal_in_decide_window_suppresses_decided_flight() {
 #[test]
 fn demander_removal_converted_row_gated_assert_and_flagged_cancel_save_roundtrip() {
     let delay = 5;
-    let (mut p_universe, mut p_spatial, _ps, _pd) = build_pipeline_pair(false, 4, 0);
-    p_spatial.set_drone_pipeline_delay(delay);
+    let (mut p_universe, mut p_spatial, _ps, _pd) =
+        build_pipeline_pair_with_delay(false, 4, 0, delay);
     let (first_flight_tick, _) = run_until_first_flight(&mut p_universe, &mut p_spatial, 30);
 
-    let (mut universe, mut spatial, _supplier_seg, demander_seg) = build_pipeline_pair(false, 4, 0);
-    spatial.set_drone_pipeline_delay(delay);
+    let (mut universe, mut spatial, _supplier_seg, demander_seg) =
+        build_pipeline_pair_with_delay(false, 4, 0, delay);
     for _ in 0..first_flight_tick {
         spatial.tick(&mut universe);
     }

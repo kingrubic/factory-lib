@@ -20,25 +20,27 @@ use factory_types::{
 };
 
 /// Every `drone_pipeline_delay` ingress clamps to `1..=MAX_DRONE_PIPELINE_DELAY`:
-/// the setter, snapshot restore, and universe-context restore.
+/// construction (`with_pipeline_delay`), snapshot restore, and
+/// universe-context restore.
 #[test]
-fn delay_clamps_at_setter_snapshot_and_context_ingress() {
+fn delay_clamps_at_construction_snapshot_and_context_ingress() {
     let mut universe = Universe::new_sequential();
     let _world = universe.add_world(WorldCoords::default());
-    let mut spatial = SpatialSim::new();
+    let spatial = SpatialSim::new();
 
-    // Setter: floor and ceiling.
-    spatial.set_drone_pipeline_delay(0);
-    assert_eq!(spatial.drone_pipeline_delay(), 1, "0 floors to 1");
-    spatial.set_drone_pipeline_delay(MAX_DRONE_PIPELINE_DELAY);
+    // Construction (restart-only config): floor and ceiling.
     assert_eq!(
-        spatial.drone_pipeline_delay(),
+        SpatialSim::with_pipeline_delay(0).drone_pipeline_delay(),
+        1,
+        "0 floors to 1"
+    );
+    assert_eq!(
+        SpatialSim::with_pipeline_delay(MAX_DRONE_PIPELINE_DELAY).drone_pipeline_delay(),
         MAX_DRONE_PIPELINE_DELAY,
         "max passes through"
     );
-    spatial.set_drone_pipeline_delay(MAX_DRONE_PIPELINE_DELAY + 1);
     assert_eq!(
-        spatial.drone_pipeline_delay(),
+        SpatialSim::with_pipeline_delay(MAX_DRONE_PIPELINE_DELAY + 1).drone_pipeline_delay(),
         MAX_DRONE_PIPELINE_DELAY,
         "max+1 clamps to max"
     );

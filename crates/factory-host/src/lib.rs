@@ -60,7 +60,10 @@
 //! let mut listen = ListenHost::new();
 //! let segment_id = listen.add_segment(factory_types::WorldId(0), my_segment)?;
 //!
-//! // Submit a mutation and advance one tick.
+//! // Submit a mutation, then pump `tick()` each frame; the apply
+//! // (`SegmentMutationApplied`) arrives `min_apply_latency` ticks later
+//! // (the GH #172 lead-time floor, default 3) — this snippet handles one
+//! // frame's events.
 //! let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 //! for event in events {
 //!     match event {
@@ -271,22 +274,24 @@ pub struct ListenHost {
 }
 
 impl ListenHost {
-    /// Constructs a new `ListenHost` with the default minimum apply-latency
-    /// floor (1 tick) — the minimum that keeps
-    /// `server_view().process(ClientMutation); tick(); read(...)` synchronous.
+    /// Constructs a new `ListenHost` with the
+    /// [`DEFAULT_MIN_APPLY_LATENCY`](factory_server::DEFAULT_MIN_APPLY_LATENCY)
+    /// floor — the GH #172 lead-time floor for the default
+    /// `drone_pipeline_delay`, the minimum that lets a scheduled
+    /// reconfiguration install its drone-drain lock before applying.
     ///
     /// The server schedules mutations at `current + effective_floor()` and
     /// applies them inside `execute_tick` when the queue key equals
-    /// `current + 1`. A floor of 1 therefore causes a mutation submitted at
-    /// tick N to take effect during the very next `tick()` call —
-    /// preserves the synchronous-mutation feel single-player code
-    /// expects. A floor of 0 would schedule at apply_at_tick N, which
-    /// `execute_tick` skips (it only drains N+1), so the mutation would
-    /// never apply — the effective floor clamps at 1. Use
-    /// [`with_min_apply_latency`](Self::with_min_apply_latency) for tests
-    /// that want larger delays or queued-mutation behavior.
+    /// `current + 1`, so a mutation submitted at tick N takes effect
+    /// `min_apply_latency` ticks later (was 1 pre-#172, when the floor was
+    /// the synchronous minimum). Single-player's synchronous-mutation feel
+    /// is restored at the render layer by the deferred eager-visual-apply
+    /// overlay (GH #176), not by a sub-floor latency — the authoritative
+    /// sim keeps the safe lead time. Use
+    /// [`with_min_apply_latency`](Self::with_min_apply_latency) for an
+    /// explicit (floor-satisfying) latency.
     pub fn new() -> Self {
-        Self::with_min_apply_latency(1)
+        Self::with_min_apply_latency(factory_server::DEFAULT_MIN_APPLY_LATENCY)
     }
 
     /// Constructs a new `ListenHost` with an explicit minimum
@@ -295,9 +300,15 @@ impl ListenHost {
     /// ticks after submission. Construction-only — no runtime setter;
     /// rationale on
     /// [`factory_server::DedicatedServer::with_min_apply_latency`].
-    /// Panics on `0`.
+    /// Panics on `0` or below the GH #172 lead-time floor for the embedded
+    /// spatial's `drone_pipeline_delay` (see
+    /// [`factory_server::assert_mutation_lead_time_floor`]).
     pub fn with_min_apply_latency(min_apply_latency: Ticks) -> Self {
         let mut client = NetworkedClient::new_standalone();
+        factory_server::assert_mutation_lead_time_floor(
+            min_apply_latency,
+            client.spatial().drone_pipeline_delay(),
+        );
         let mut server = ServerSubsystem::new_bare_with_min_apply_latency(min_apply_latency);
         // Register the in-process local client. The handle is a reserved
         // const (`u64::MAX`) so it cannot collide with sequential test

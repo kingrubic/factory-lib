@@ -425,9 +425,10 @@ pub struct SegmentMutationScheduled {
     pub operations: Vec<SegmentOp>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
-    /// Tick when all clients apply the mutation.
-    /// May equal `accepted_at_tick + 1` (immediate) or be further in the future
-    /// (construction delay, configured by the game layer).
+    /// Tick when all clients apply the mutation. At the earliest
+    /// `accepted_at_tick + min_apply_latency` (the GH #172 lead-time
+    /// floor, default 3); further in the future for a larger configured
+    /// floor or per-mutation delay.
     pub apply_at_tick: Ticks,
 }
 
@@ -888,8 +889,9 @@ pub enum SegmentMutationErrorKind {
     ///   observed submissions in — not something the submitting client
     ///   can reason about from its own perspective. Clients expecting
     ///   a cross-batch ref to resolve should space the referencing
-    ///   batch to a later `apply_at_tick` (natural consequence of the
-    ///   default 1-tick floor: resubmit the next tick).
+    ///   batch to a later `apply_at_tick` (resubmit once batch 1 has
+    ///   applied — the `min_apply_latency` lead-time floor guarantees a
+    ///   gap between accept and apply).
     /// - `op_index` is out of range for the referenced handle's
     ///   `Add{Kind}` count.
     /// - `kind` doesn't match the actual entity kind the ref is used as

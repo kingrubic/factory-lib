@@ -343,15 +343,9 @@ fn apply_due_demand_expirations_drains_only_matching_tick() {
 
 #[test]
 fn drone_pipeline_delay_clamped_to_floor_of_one() {
-    let mut universe = Universe::new_sequential();
-    let mut spatial = SpatialSim::new();
-    let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-
-    spatial.set_drone_pipeline_delay(0);
-    assert_eq!(spatial.drone_pipeline_delay(), 1);
-
-    spatial.set_drone_pipeline_delay(7);
-    assert_eq!(spatial.drone_pipeline_delay(), 7);
+    // Restart-only config: the `1..=MAX` clamp lives at construction now.
+    assert_eq!(SpatialSim::with_pipeline_delay(0).drone_pipeline_delay(), 1);
+    assert_eq!(SpatialSim::with_pipeline_delay(7).drone_pipeline_delay(), 7);
 }
 
 /// Snapshot/resync regression — the universe-level cancellation queue
@@ -410,9 +404,8 @@ fn snapshot_preserves_pending_demand_expired_applies() {
 #[test]
 fn snapshot_preserves_drone_pipeline_delay() {
     let mut universe = Universe::new_sequential();
-    let mut spatial_sim = SpatialSim::new();
+    let spatial_sim = SpatialSim::with_pipeline_delay(7);
     let _ = universe.add_world(factory_spatial_types::WorldCoords::default());
-    spatial_sim.set_drone_pipeline_delay(7);
     assert_eq!(spatial_sim.drone_pipeline_delay(), 7);
 
     let snapshot = universe.snapshot();

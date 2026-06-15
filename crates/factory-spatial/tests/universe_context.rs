@@ -10,7 +10,7 @@
 //! factory-core in-`src` `#[cfg(test)]` module because they drive
 //! `SpatialSim::{spatial_universe_context,
 //! apply_spatial_universe_context, upsert_active_flight,
-//! add_drone_network, set_drone_pipeline_delay, drone_network_count,
+//! add_drone_network, with_pipeline_delay, drone_network_count,
 //! active_flights, network_config_count}` — `factory-core` carries no
 //! `factory-spatial` edge (closed-core boundary), so factory-core
 //! tests cannot name `SpatialSim`. The drone/spatial universe-tier
@@ -24,14 +24,15 @@ use factory_types::ResearchTypeId;
 
 fn seeded_server_universe() -> (Universe, SpatialSim) {
     let mut universe = Universe::new();
-    let mut spatial = SpatialSim::new();
+    // Non-default pipeline delay (restart-only config) so the
+    // round-trip carries a distinguishable value.
+    let mut spatial = SpatialSim::with_pipeline_delay(3);
     let w0 = universe.add_world(WorldCoords::new(1, 2, 3));
     let _w1 = universe.add_world(WorldCoords::new(-4, 5, 6));
     // Touch enough universe-tier state to differentiate from a
     // freshly constructed client universe.
     universe.set_research_cap(ResearchTypeId(0), 1_000);
     universe.set_research_cap(ResearchTypeId(2), 42);
-    spatial.set_drone_pipeline_delay(3);
     let _net = spatial.add_drone_network();
     // Stash a flight in the active_flights registry so the
     // projection round-trip has something to carry. Build the
@@ -270,7 +271,7 @@ fn bare_extractor_stamps_last_drone_apply_tick_equal_to_current_tick() {
 /// `drone_pipeline_delay` floors at 1 on apply
 /// (`policy::clamp_drone_pipeline_delay` in
 /// `apply_spatial_universe_context`) — the same clamp
-/// `SpatialSim::set_drone_pipeline_delay` and the rehydrate path in
+/// `SpatialSim::with_pipeline_delay` and the rehydrate path in
 /// `apply_spatial_snapshot` use.
 #[test]
 fn apply_universe_context_floors_drone_pipeline_delay() {

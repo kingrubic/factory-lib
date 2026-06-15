@@ -42,7 +42,7 @@ fn empty_segment() -> Segment {
 }
 
 /// Submits a `LocalClientRequest::Mutation` that adds a factory, advances
-/// one `tick`, and asserts the new factory is visible in the shared
+/// to the apply tick, and asserts the new factory is visible in the shared
 /// universe AND the client's factory cache observes it via the
 /// bitmap-driven render-cache sync wired through `ListenHost::tick`.
 /// This is the central correctness claim of the listen-host loopback:
@@ -65,8 +65,8 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
 
     // Submit an AddFactory mutation through the loopback. Routes through
     // the authoritative server pipeline under the reserved local-client
-    // handle, scheduled at `apply_at_tick = current + 1` (the default
-    // delay).
+    // handle, scheduled at `apply_at_tick = current + min_apply_latency = 3`
+    // (the GH #172 lead-time floor for the default `ListenHost::new`).
     let request = SegmentMutationRequest {
         request_id: 1,
         segment_id,
@@ -76,11 +76,11 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
     };
     let events = listen.tick(vec![LocalClientRequest::Mutation(request)]);
 
-    // One tick does it all: the server accepts (SegmentMutationAccepted from
-    // `BroadcastSegmentMutationScheduled`), schedules for `current + delay = 1`,
-    // then `execute_tick_impl` drains pending at `apply_tick = current + 1
-    // = 1` and applies it inside the same tick call (SegmentMutationApplied from
-    // `SendTick`).
+    // The first tick accepts (SegmentMutationAccepted from
+    // `BroadcastSegmentMutationScheduled`) and schedules for
+    // `apply_at_tick = current + min_apply_latency = 3`, but does NOT yet
+    // apply: `execute_tick_impl` only drains pending whose key equals
+    // `current + 1`, which is 1 on this tick.
     assert!(
         events.iter().any(|e| matches!(
             e,
@@ -89,16 +89,37 @@ fn listen_mode_server_mutation_routes_into_client_caches() {
         "expected SegmentMutationAccepted{{request_id=1}} event, got {events:?}"
     );
     assert!(
-        events.iter().any(|e| matches!(
+        !events.iter().any(|e| matches!(
             e,
             LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 1
         )),
-        "expected SegmentMutationApplied event with request_id=1, got {events:?}"
+        "mutation must not apply on the submission tick (apply_at_tick=3), got {events:?}"
     );
     assert!(
         events
             .iter()
             .any(|e| matches!(e, LocalClientEvent::TickCompleted { .. }))
+    );
+
+    // Tick 2: drain key is current+1 = 2 < apply_at_tick = 3, still not applied.
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 1
+        )),
+        "mutation must not apply at tick 2 (apply_at_tick=3), got {events2:?}"
+    );
+
+    // Tick 3: drain key is current+1 = 3 == apply_at_tick, so the mutation
+    // applies inside this tick (SegmentMutationApplied from `SendTick`).
+    let events3 = listen.tick(vec![]);
+    assert!(
+        events3.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 1
+        )),
+        "expected SegmentMutationApplied event with request_id=1, got {events3:?}"
     );
 
     // Universe state reflects the mutation.
@@ -161,8 +182,9 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
         listen.tick(inputs);
     }
 
-    // 1 initial (accepted tick 0, applied tick 1) + 3 interleaved
-    // (tick 25/50/75, applied 26/51/76) = 4 total factories after 100 ticks.
+    // 1 initial (accepted tick 0, applied tick 3 — the min_apply_latency
+    // floor) + 3 interleaved (submitted tick 25/50/75, applied 28/53/78)
+    // = 4 total factories after 100 ticks.
     let segment_arc = listen.universe().segment(segment_id).unwrap();
     let segment = segment_arc.lock().unwrap();
     assert_eq!(
@@ -177,13 +199,13 @@ fn listen_mode_many_ticks_with_interleaved_mutations() {
 
 /// Server-origin schedule → tick → SegmentMutationApplied round-trip via
 /// `ServerSubsystem::schedule_server_mutation`. Confirms:
-/// (a) `schedule_server_mutation` with a delay of 2 lands `apply_at_tick = current + 2`
+/// (a) `schedule_server_mutation` with a delay of 3 lands `apply_at_tick = current + 3`
 /// (b) the local client sees no `SegmentMutationAccepted` (server-origin has no originator)
 /// (c) `tick()` at apply_at_tick fires `SegmentMutationApplied` via the normal path
 /// (d) factory count reflects the mutation in the shared universe
 #[test]
 fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
-    let mut listen = ListenHost::with_min_apply_latency(2);
+    let mut listen = ListenHost::with_min_apply_latency(3);
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
 
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
@@ -196,7 +218,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
             vec![SegmentOp::AddFactory {
                 spec: FactorySpec::without_recipe(PowerRole::None, 0, 0, cfg),
             }],
-            2,
+            3,
         )
         .unwrap();
 
@@ -210,8 +232,8 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
         "server-origin schedule must not emit SegmentMutationAccepted, got {schedule_events:?}"
     );
 
-    // Tick once at `start`: effective_floor=2 → apply_at_tick=start+2. Drain at
-    // `current+1` only hits on tick(start+1 → start+2). So tick 1 applies nothing.
+    // Tick once at `start`: effective_floor=3 → apply_at_tick=start+3. Drain at
+    // `current+1` only hits on tick(start+2 → start+3). So tick 1 applies nothing.
     let events1 = listen.tick(vec![]);
     assert!(
         !events1
@@ -227,14 +249,31 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
         assert_eq!(seg.factory_count(), 0);
     }
 
-    // Tick 2: `apply_pending_mutations_impl` drains at current+1 = start+2,
-    // applies, fires SegmentMutationApplied.
+    // Tick 2: drain at current+1 = start+2 < apply_at_tick = start+3, so the
+    // mutation still does not apply.
     let events2 = listen.tick(vec![]);
     assert!(
-        events2
+        !events2
             .iter()
             .any(|e| matches!(e, LocalClientEvent::SegmentMutationApplied(_))),
-        "mutation must apply at tick {}, got {events2:?}",
+        "mutation must not apply at tick {}, got {events2:?}",
+        listen.current_tick()
+    );
+    // Factory count still 0 after tick 2.
+    {
+        let seg = listen.universe().segment(segment_id).unwrap();
+        let seg = seg.lock().unwrap();
+        assert_eq!(seg.factory_count(), 0);
+    }
+
+    // Tick 3: `apply_pending_mutations_impl` drains at current+1 = start+3,
+    // applies, fires SegmentMutationApplied.
+    let events3 = listen.tick(vec![]);
+    assert!(
+        events3
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::SegmentMutationApplied(_))),
+        "mutation must apply at tick {}, got {events3:?}",
         listen.current_tick()
     );
     // Factory count now 1.
@@ -244,7 +283,7 @@ fn listen_mode_schedule_server_mutation_roundtrip_fires_applied() {
         assert_eq!(seg.factory_count(), 1);
     }
 
-    assert_eq!(listen.current_tick(), start + 2);
+    assert_eq!(listen.current_tick(), start + 3);
 }
 
 /// Server-origin schedule then cancel before apply: the pending entry is
@@ -336,9 +375,12 @@ fn listen_mode_mutation_applied_event_observed() {
     let cfg = listen.add_slot_limit_config(SlotLimitConfig::unlimited());
     let segment_id = listen.add_segment(WorldId(0), empty_segment()).unwrap();
 
-    // Submit three mutations on successive ticks. Each should produce
-    // exactly one `SegmentMutationAccepted` (on submission) and one
-    // `SegmentMutationApplied` (on the tick after).
+    // Submit three mutations on successive ticks. Each produces exactly one
+    // `SegmentMutationAccepted` (on submission) and one
+    // `SegmentMutationApplied` `min_apply_latency` (= 3) ticks later. With
+    // submissions on ticks 1/2/3 (submit ticks 0/1/2), the applies land on
+    // ticks 3/4/5 respectively — so id=1 applies inside the loop's third
+    // iteration, and id=2/id=3 land on the two drain ticks below.
     let mut accepted_ids = Vec::new();
     let mut applied_ids = Vec::new();
 
@@ -362,11 +404,14 @@ fn listen_mode_mutation_applied_event_observed() {
             }
         }
     }
-    // Drain one more tick so the last-submitted mutation lands.
-    let final_events = listen.tick(vec![]);
-    for e in &final_events {
-        if let LocalClientEvent::SegmentMutationApplied(a) = e {
-            applied_ids.push(a.request_id);
+    // Drain two more ticks (apply ticks 4 and 5) so the last two submitted
+    // mutations land.
+    for _ in 0..2 {
+        let drain_events = listen.tick(vec![]);
+        for e in &drain_events {
+            if let LocalClientEvent::SegmentMutationApplied(a) = e {
+                applied_ids.push(a.request_id);
+            }
         }
     }
 
@@ -399,20 +444,36 @@ fn power_topology_request_add_add_connect_applied() {
         ],
     };
 
-    // One tick does it all (same pattern as AddFactory test above): the
-    // server accepts + schedules for current+1, then `execute_tick_impl`
-    // drains pending at `apply_tick = current + 1` and applies inside the
-    // same `tick()` call.
-    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    // The submission tick accepts + schedules for `apply_at_tick = current +
+    // min_apply_latency = 3`; the apply lands on the third tick once
+    // `execute_tick_impl` drains pending at `apply_tick = current + 1 = 3`.
+    let accept_events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
 
     assert!(
-        events.iter().any(|e| matches!(
+        accept_events.iter().any(|e| matches!(
             e,
             LocalClientEvent::WorldMutationAccepted { request_id: 1, .. }
         )),
-        "expected WorldMutationAccepted, got {events:?}"
+        "expected WorldMutationAccepted, got {accept_events:?}"
+    );
+    assert!(
+        !accept_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply on the submission tick (apply_at_tick=3), got {accept_events:?}"
     );
 
+    // Tick 2: drain key current+1 = 2 < 3, still not applied.
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply at tick 2 (apply_at_tick=3), got {events2:?}"
+    );
+
+    // Tick 3: drain key current+1 = 3 == apply_at_tick, applies now.
+    let events = listen.tick(vec![]);
     let applied = events
         .iter()
         .find_map(|e| match e {
@@ -470,8 +531,25 @@ fn power_topology_cross_world_connect_surfaces_as_op_failure() {
         }],
     };
 
-    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    // Submission tick accepts + schedules for apply_at_tick = current +
+    // min_apply_latency = 3; ticks 1 and 2 drain below the apply key.
+    let accept_events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    assert!(
+        !accept_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply on the submission tick (apply_at_tick=3), got {accept_events:?}"
+    );
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply at tick 2 (apply_at_tick=3), got {events2:?}"
+    );
 
+    // Tick 3: drain key current+1 = 3 == apply_at_tick, applies now.
+    let events = listen.tick(vec![]);
     let applied = events
         .iter()
         .find_map(|e| match e {
@@ -583,7 +661,23 @@ fn power_topology_disconnect_roundtrip_splits_network() {
             },
         ],
     };
-    let connect_events = listen.tick(vec![LocalClientRequest::PowerTopology(connect_req)]);
+    // Submission tick accepts + schedules for apply_at_tick = current +
+    // min_apply_latency = 3; the connect applies on the third tick.
+    let accept_events = listen.tick(vec![LocalClientRequest::PowerTopology(connect_req)]);
+    assert!(
+        !accept_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "connect must not apply on the submission tick (apply_at_tick=3), got {accept_events:?}"
+    );
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "connect must not apply at tick 2 (apply_at_tick=3), got {events2:?}"
+    );
+    let connect_events = listen.tick(vec![]);
     let connect_applied = connect_events
         .iter()
         .find_map(|e| match e {
@@ -626,7 +720,23 @@ fn power_topology_disconnect_roundtrip_splits_network() {
             },
         }],
     };
-    let disc_events = listen.tick(vec![LocalClientRequest::PowerTopology(disconnect_req)]);
+    // Same apply latency for the disconnect request: accept on submission,
+    // apply on the third tick.
+    let disc_accept = listen.tick(vec![LocalClientRequest::PowerTopology(disconnect_req)]);
+    assert!(
+        !disc_accept
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2)),
+        "disconnect must not apply on the submission tick (apply_at_tick=3), got {disc_accept:?}"
+    );
+    let disc_events2 = listen.tick(vec![]);
+    assert!(
+        !disc_events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2)),
+        "disconnect must not apply at tick 2 (apply_at_tick=3), got {disc_events2:?}"
+    );
+    let disc_events = listen.tick(vec![]);
     let disc_applied = disc_events
         .iter()
         .find_map(|e| match e {
@@ -691,7 +801,23 @@ fn power_topology_creation_chain_attaches_generator() {
         ],
     };
 
-    let events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    // Submission tick accepts + schedules for apply_at_tick = current +
+    // min_apply_latency = 3; the attach chain applies on the third tick.
+    let accept_events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    assert!(
+        !accept_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply on the submission tick (apply_at_tick=3), got {accept_events:?}"
+    );
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "mutation must not apply at tick 2 (apply_at_tick=3), got {events2:?}"
+    );
+    let events = listen.tick(vec![]);
     let applied = events
         .iter()
         .find_map(|e| match e {
@@ -755,7 +881,23 @@ fn power_topology_best_effort_partial_success() {
 
     // Setup: create the consumer first, then a second request performs the
     // (add_node, detach_unattached, add_node_2) mix so op 1 fails and 0/2 pass.
-    let setup_events = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    // Submission tick accepts + schedules for apply_at_tick = current +
+    // min_apply_latency = 3; the setup applies on the third tick.
+    let setup_accept = listen.tick(vec![LocalClientRequest::PowerTopology(request)]);
+    assert!(
+        !setup_accept
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "setup must not apply on the submission tick (apply_at_tick=3), got {setup_accept:?}"
+    );
+    let setup_events2 = listen.tick(vec![]);
+    assert!(
+        !setup_events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 1)),
+        "setup must not apply at tick 2 (apply_at_tick=3), got {setup_events2:?}"
+    );
+    let setup_events = listen.tick(vec![]);
     let setup_applied = setup_events
         .iter()
         .find_map(|e| match e {
@@ -784,7 +926,23 @@ fn power_topology_best_effort_partial_success() {
         ],
     };
 
-    let events = listen.tick(vec![LocalClientRequest::PowerTopology(partial)]);
+    // Same apply latency for the best-effort request: accept on submission,
+    // apply on the third tick.
+    let partial_accept = listen.tick(vec![LocalClientRequest::PowerTopology(partial)]);
+    assert!(
+        !partial_accept
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2)),
+        "best-effort must not apply on the submission tick (apply_at_tick=3), got {partial_accept:?}"
+    );
+    let partial_events2 = listen.tick(vec![]);
+    assert!(
+        !partial_events2
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 2)),
+        "best-effort must not apply at tick 2 (apply_at_tick=3), got {partial_events2:?}"
+    );
+    let events = listen.tick(vec![]);
     let applied = events
         .iter()
         .find_map(|e| match e {
@@ -838,7 +996,8 @@ fn power_topology_attach_syncs_observed_factory_cache() {
         .services_mut()
         .set_observed_factories(segment_id, &[FactoryId::new(0)]);
 
-    // Tick 1: create a power-consuming factory via the wire.
+    // Tick 1 (submit): create a power-consuming factory via the wire.
+    // Scheduled for apply_at_tick = current + min_apply_latency = 3.
     let add_factory = SegmentMutationRequest {
         request_id: 10,
         segment_id,
@@ -850,8 +1009,13 @@ fn power_topology_attach_syncs_observed_factory_cache() {
 
     let factory = factory_client::factory_types::FactoryRef::new(segment_id, FactoryId::new(0));
 
-    // Tick 2: single power-topology request — add node, add generator,
-    // attach generator to node, attach factory to node.
+    // Tick 2 (submit): single power-topology request — add node, add
+    // generator, attach generator to node, attach factory to node.
+    // Scheduled for apply_at_tick = current + min_apply_latency = 4. The
+    // entity ref only validates the factory's segment-world at ingress (the
+    // factory itself need not exist yet), and the add-factory (apply tick 3)
+    // lands before this attach (apply tick 4), so the attach resolves the
+    // real factory at apply time.
     let attach_req = WorldMutationRequest {
         request_id: 11,
         world_id,
@@ -870,7 +1034,26 @@ fn power_topology_attach_syncs_observed_factory_cache() {
             },
         ],
     };
-    let events = listen.tick(vec![LocalClientRequest::PowerTopology(attach_req)]);
+    let attach_accept = listen.tick(vec![LocalClientRequest::PowerTopology(attach_req)]);
+    assert!(
+        !attach_accept
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 11)),
+        "attach must not apply on the submission tick (apply_at_tick=4), got {attach_accept:?}"
+    );
+
+    // Tick 3: the add-factory (apply_at_tick=3) lands here; the attach
+    // (apply_at_tick=4) has not yet applied.
+    let tick3_events = listen.tick(vec![]);
+    assert!(
+        !tick3_events
+            .iter()
+            .any(|e| matches!(e, LocalClientEvent::WorldMutationApplied(a) if a.request_id == 11)),
+        "attach must not apply at tick 3 (apply_at_tick=4), got {tick3_events:?}"
+    );
+
+    // Tick 4: drain key current+1 = 4 == apply_at_tick, attach applies now.
+    let events = listen.tick(vec![]);
     let applied = events
         .iter()
         .find_map(|e| match e {
@@ -944,7 +1127,25 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
         segment_id,
         operations: vec![SegmentOp::AddStation { spec: station_spec }],
     };
-    let add_events = listen.tick(vec![LocalClientRequest::Mutation(add_req)]);
+    // AddStation schedules for apply_at_tick = current + min_apply_latency = 3;
+    // it applies on the third tick.
+    let add_accept = listen.tick(vec![LocalClientRequest::Mutation(add_req)]);
+    assert!(
+        !add_accept.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
+        )),
+        "AddStation must not apply on the submission tick (apply_at_tick=3), got {add_accept:?}",
+    );
+    let add_events2 = listen.tick(vec![]);
+    assert!(
+        !add_events2.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SegmentMutationApplied(a) if a.request_id == 100
+        )),
+        "AddStation must not apply at tick 2 (apply_at_tick=3), got {add_events2:?}",
+    );
+    let add_events = listen.tick(vec![]);
     assert!(
         add_events.iter().any(|e| matches!(
             e,
@@ -980,15 +1181,38 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
             change: DroneCountChange::Add(3),
         }],
     };
-    let events = listen.tick(vec![LocalClientRequest::SpatialMutation(req)]);
+    // The spatial wire family is scheduled with the same effective floor:
+    // apply_at_tick = current + min_apply_latency = 3. Accept on the
+    // submission tick, apply on the third tick.
+    let accept_events = listen.tick(vec![LocalClientRequest::SpatialMutation(req)]);
 
     assert!(
-        events.iter().any(|e| matches!(
+        accept_events.iter().any(|e| matches!(
             e,
             LocalClientEvent::SpatialMutationAccepted { request_id: 1, .. }
         )),
-        "expected SpatialMutationAccepted{{request_id=1}} event, got {events:?}",
+        "expected SpatialMutationAccepted{{request_id=1}} event, got {accept_events:?}",
     );
+    assert!(
+        !accept_events.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SpatialMutationApplied(a) if a.request_id == 1
+        )),
+        "spatial mutation must not apply on the submission tick (apply_at_tick=3), got {accept_events:?}",
+    );
+
+    // Intermediate tick: drain key current+1 below apply_at_tick, still not applied.
+    let events2 = listen.tick(vec![]);
+    assert!(
+        !events2.iter().any(|e| matches!(
+            e,
+            LocalClientEvent::SpatialMutationApplied(a) if a.request_id == 1
+        )),
+        "spatial mutation must not apply at the intermediate tick (apply_at_tick=3), got {events2:?}",
+    );
+
+    // Apply tick: drain key current+1 == apply_at_tick, applies now.
+    let events = listen.tick(vec![]);
     assert!(
         events.iter().any(|e| matches!(
             e,

@@ -47,7 +47,9 @@ fn build_test_host() -> (ListenHost, SegmentId) {
     let segment_id = listen.add_segment(world, empty_segment()).unwrap();
 
     // Add a factory directly via the loopback so we have something
-    // observable. Single tick processes the AddFactory mutation.
+    // observable. The mutation is scheduled (applies after
+    // `min_apply_latency` ticks); this test exercises wrap/unwrap state
+    // preservation, not the apply, so a single tick is enough.
     use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
     let request = SegmentMutationRequest {
         request_id: 1,

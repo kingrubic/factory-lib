@@ -73,7 +73,7 @@ fn setup(num_clients: usize) -> Setup {
         .connect_factory_to_storage(0, 0)
         .build_for_world(&universe, world);
 
-    let mut server = DedicatedServer::with_min_apply_latency(universe, 1);
+    let mut server = DedicatedServer::with_min_apply_latency(universe, 3);
     server.spatial_mut().add_drone_network();
     // Use the disjoint accessor to install the segment cross-state.
     let segment_id = {
@@ -188,7 +188,22 @@ fn end_to_end_request_schedule_broadcast_apply() {
     assert_eq!(scheduled.request_id, 1);
     assert_eq!(pending_spatial_count(&s.server), 1);
 
-    // Tick the server to apply.
+    // Tick the server to apply. With min_apply_latency = 3, a request
+    // submitted at tick 0 applies on the 3rd force_tick (apply_at_tick =
+    // 0 + 3, drained when current_tick advances 2 → 3). The first two
+    // ticks are lead-in: the mutation has not applied yet.
+    s.server.force_tick();
+    assert_eq!(
+        pending_spatial_count(&s.server),
+        1,
+        "not applied yet (lead-in tick 1)"
+    );
+    s.server.force_tick();
+    assert_eq!(
+        pending_spatial_count(&s.server),
+        1,
+        "not applied yet (lead-in tick 2)"
+    );
     let tick_outputs = s.server.force_tick();
     let applied_count: usize = tick_outputs
         .iter()
@@ -480,6 +495,11 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
         spatial.remove_segment(universe, s.segment_id);
     }
 
+    // With min_apply_latency = 3, the cancel fires at the apply tick
+    // (the 3rd force_tick: apply_at_tick = 0 + 3). The first two ticks
+    // are lead-in. The segment stays tombstoned across all of them.
+    s.server.force_tick();
+    s.server.force_tick();
     let tick_outputs = s.server.force_tick();
     // The BroadcastCancelled MUST reach the
     // world's subscribers, NOT an empty list. A
@@ -633,8 +653,11 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
     });
 
     // Tick to apply all families in order. Both pending entries land
-    // at the same `apply_at_tick` since both used default floor (1).
-    let _ = s.server.force_tick();
+    // at the same `apply_at_tick` since both used default floor (3),
+    // so both apply on the 3rd force_tick (current_tick 2 → 3).
+    for _ in 0..3 {
+        let _ = s.server.force_tick();
+    }
 
     // Segment-family op applied: the supply slot has the 17 items.
     let item_count = s
@@ -713,7 +736,11 @@ fn lockstep_two_clients_converge_after_apply() {
         client: originator_handle,
         request,
     });
-    let _ = s.server.force_tick();
+    // min_apply_latency = 3: the op applies on the 3rd force_tick
+    // (apply_at_tick = 0 + 3, drained as current_tick advances 2 → 3).
+    for _ in 0..3 {
+        let _ = s.server.force_tick();
+    }
 
     // Server applied: 2 + 4 = 6.
     let server_total = s
@@ -903,7 +930,11 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
         },
     });
 
-    // Tick: server applies + emits per-client SpatialTick.
+    // Tick: server applies + emits per-client SpatialTick. With
+    // min_apply_latency = 3, the apply lands on the 3rd force_tick
+    // (apply_at_tick = 0 + 3); the first two ticks are lead-in.
+    s.server.force_tick();
+    s.server.force_tick();
     let tick_outputs = s.server.force_tick();
     let mut a_applied = 0usize;
     let mut b_applied = 0usize;

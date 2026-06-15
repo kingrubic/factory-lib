@@ -151,7 +151,7 @@ So a `CargoDelivery` produced by the network at tick N **applies at tick N+1's**
 
 **Lockstep, not "later".** "Tick N" is a logical step. Both sides advance through it; the wire envelope from server's tick N is the input to client's tick N. Wall-clock latency is the embedder's transport concern — at the logical-tick level both sides converge at the same moment. There is no client-side delay buffer beyond the existing 1-tick double-buffer that *both sides already have*.
 
-**Latency floors apply elsewhere.** Mutation requests have a construction-only `min_apply_latency` floor (Phase 2O — default 1 tick, baked at `with_min_apply_latency`); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
+**Latency floors apply elsewhere.** Mutation requests have a construction-only `min_apply_latency` floor (Phase 2O — default `drone_pipeline_delay + 2` = 3, the GH #172 lead-time floor, baked at `with_min_apply_latency`); drone outputs do not — they ride the existing double-buffer. The two latency mechanisms are independent and both load-bearing.
 
 ## 6. Defense in depth at wire ingest
 

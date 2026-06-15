@@ -567,7 +567,7 @@ impl SpatialSim {
             network_config_ids: factory_core::utils::dense_map::DenseMap::new(),
             segment_spatial: BTreeMap::new(),
             transport_cost_registry: TransportCostConfigRegistry::new(),
-            drone_pipeline_delay: 1,
+            drone_pipeline_delay: crate::policy::DEFAULT_DRONE_PIPELINE_DELAY,
             pending_drone_demand_expirations: Vec::new(),
             pending_demand_expired_applies: BTreeMap::new(),
             active_flights: BTreeMap::new(),
@@ -579,6 +579,27 @@ impl SpatialSim {
         }
     }
 
+    /// Creates a server-mode spatial driver with an explicit
+    /// `drone_pipeline_delay` (clamped to `1..=MAX_DRONE_PIPELINE_DELAY`
+    /// via [`clamp_drone_pipeline_delay`](crate::policy::clamp_drone_pipeline_delay)).
+    /// Otherwise identical to [`Self::new`].
+    ///
+    /// **Restart-only config.** There is no runtime setter for the
+    /// pipeline delay; it changes only through a snapshot /
+    /// universe-context restore (which re-clamps the wire-supplied value
+    /// at ingress; see [`Self::apply_spatial_snapshot`]). The lock-install
+    /// lead-time floor (`min_apply_latency ≥ drone_pipeline_delay + 2`,
+    /// GH #172) is asserted at every server/spatial pairing, including
+    /// every `ServerView::new` on the server side (the tick/apply choke
+    /// point), so a delay raised by such a restore is caught before the
+    /// next scheduled mutation could apply with insufficient drain lead.
+    pub fn with_pipeline_delay(delay: Ticks) -> Self {
+        Self {
+            drone_pipeline_delay: crate::policy::clamp_drone_pipeline_delay(delay),
+            ..Self::new()
+        }
+    }
+
     /// Creates a client-mirror spatial driver: identical to
     /// [`Self::new`] except the scheduler does not run. Pair with
     /// `Universe::new_client*`.
@@ -586,6 +607,18 @@ impl SpatialSim {
         Self {
             is_client_mirror: true,
             ..Self::new()
+        }
+    }
+
+    /// Client mirror (see [`Self::new_client_mirror`]) with an explicit
+    /// construction-time `drone_pipeline_delay` (clamped). A live mirror
+    /// normally inherits the server's delay via
+    /// [`Self::apply_spatial_universe_context`]; this seeds it for a
+    /// standalone mirror that is driven without a resync.
+    pub fn new_client_mirror_with_pipeline_delay(delay: Ticks) -> Self {
+        Self {
+            is_client_mirror: true,
+            ..Self::with_pipeline_delay(delay)
         }
     }
 
@@ -2546,33 +2579,6 @@ impl SpatialSim {
         self.drone_pipeline_delay
     }
 
-    /// Sets the wire-propagation budget for drone flight events.
-    /// Clamped to `1..=MAX_DRONE_PIPELINE_DELAY` via the shared
-    /// [`crate::policy::clamp_drone_pipeline_delay`] (
-    /// values above the demand-expiry horizon would let cancels
-    /// outlive the requests they release; a 0-tick budget would
-    /// strand events at the same tick the scheduler ran).
-    ///
-    /// Re-validates every registered [`TransportCostConfig`] so the
-    /// soft warning fires for any config whose static-tick floor is
-    /// now below the new delay — the failure mode would otherwise be
-    /// silent (cancellations land in the no-rescind window from the
-    /// next scheduling pass forward without operator notice).
-    pub fn set_drone_pipeline_delay(&mut self, ticks: Ticks) {
-        self.drone_pipeline_delay = crate::policy::clamp_drone_pipeline_delay(ticks);
-        // Re-validate every existing TransportCostConfig against the
-        // new delay; cloning the registry view keeps the borrow
-        // checker happy across the helper call.
-        let configs: Vec<_> = self
-            .transport_cost_registry
-            .iter()
-            .map(|(_, c)| c.clone())
-            .collect();
-        for config in &configs {
-            self.warn_transport_cost_config_below_apply_delay(config);
-        }
-    }
-
     /// Sets the transport cost config ID for a drone network.
     ///
     /// This switches which config the network uses for cost calculations.
@@ -3800,8 +3806,8 @@ impl SpatialSim {
     ) {
         self.transport_cost_registry = spatial.transport_cost_registry;
         // Shared `1..=MAX_DRONE_PIPELINE_DELAY` clamp at every ingress
-        // (matches `Self::apply_spatial_snapshot` and
-        // `Self::set_drone_pipeline_delay`).
+        // (matches `Self::apply_spatial_snapshot` and the
+        // `Self::with_pipeline_delay` construction clamp).
         self.drone_pipeline_delay =
             crate::policy::clamp_drone_pipeline_delay(spatial.drone_pipeline_delay);
         self.pending_demand_expired_applies = spatial.pending_demand_expired_applies;

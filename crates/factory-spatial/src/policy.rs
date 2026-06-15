@@ -52,6 +52,17 @@ pub const DEMAND_REQUEST_TIMEOUT: Ticks = 256;
 /// `1..=MAX_DRONE_PIPELINE_DELAY`.
 pub const MAX_DRONE_PIPELINE_DELAY: Ticks = NETWORK_DEMAND_EXPIRY_TICKS;
 
+/// Default `drone_pipeline_delay` for a freshly-constructed
+/// [`SpatialSim`](crate::SpatialSim) (server or mirror). A one-tick
+/// pipeline (`scheduler_pipeline_depth = 1`): a scheduler decision at
+/// tick N enqueues at N+1 and the withdraw fires at N+1. Restart-only
+/// config — pick a different value at construction via
+/// [`SpatialSim::with_pipeline_delay`](crate::SpatialSim::with_pipeline_delay);
+/// there is no runtime setter. The mutation-lead-time floor
+/// (`min_apply_latency ≥ drone_pipeline_delay + 2`, GH #172) is derived
+/// from this at the server/spatial pairing ctor.
+pub const DEFAULT_DRONE_PIPELINE_DELAY: Ticks = 1;
+
 /// Slack added to a flight's demander-delivery tick when extending the
 /// pending request's deadline at flight commit. Covers the worst-case
 /// cleanup-cancel latency: a removal at any pre-delivery tick applies
@@ -66,8 +77,8 @@ const _: () = assert!(
 
 /// Normalizes a wire/save/API-supplied `drone_pipeline_delay` to the
 /// valid `1..=`[`MAX_DRONE_PIPELINE_DELAY`] range. The single shared
-/// clamp for EVERY ingress (setter, snapshot restore, universe-context
-/// restore) — a 0-tick budget would strand events at the tick the
+/// clamp for EVERY ingress (construction, snapshot restore,
+/// universe-context restore) — a 0-tick budget would strand events at the tick the
 /// scheduler ran; an over-max budget would let cancels outlive the
 /// requests they release.
 #[inline]

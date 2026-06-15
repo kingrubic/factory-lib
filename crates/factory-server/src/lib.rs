@@ -842,6 +842,52 @@ pub struct ServerView<'a> {
     spatial: &'a mut SpatialSim,
 }
 
+/// Lower bound on `min_apply_latency` for the mutation lead-time
+/// contract (GH #172). Every scheduled mutation must have at least this
+/// many ticks of lead so a reconfiguration lock (P2) can be installed
+/// strictly before its drain window opens: with `drain_horizon =
+/// drone_pipeline_delay + 1` (a pending scheduler decision's withdraw
+/// fires one tick after enqueue, and mutation-apply precedes the
+/// same-tick wave-head drain), the lock's `lock_start = apply_at_tick -
+/// drain_horizon` must exceed the schedule-accept tick — i.e.
+/// `min_apply_latency > drain_horizon` — so the floor is
+/// `drone_pipeline_delay + 2`. Below it, a mid-flight supply-slot retype
+/// reopens the #170 cross-item-withdrawal phantom.
+pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
+    drone_pipeline_delay + 2
+}
+
+/// Default `min_apply_latency` for a server / listen-host paired with a
+/// default-delay [`SpatialSim`]: the [`min_apply_latency_floor`] for
+/// [`factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY`]. Raised from
+/// 1 (pre-#172) so the default authoritative server satisfies the
+/// lockout floor; single-player's synchronous-mutation feel is restored
+/// by the deferred eager-visual-apply overlay (GH #176), not by a
+/// sub-floor latency.
+pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
+    min_apply_latency_floor(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY);
+
+/// Panics if `min_apply_latency` is below the [`min_apply_latency_floor`]
+/// for `drone_pipeline_delay` (the GH #172 lead-time contract). Called at
+/// every server/spatial pairing ctor (fresh, restored, or custom-delay
+/// spatial) AND at every [`ServerView::new`] — the choke point for every
+/// tick/apply (the sole path to `execute_tick_impl`). So the invariant is
+/// re-validated not only at first construction but before any tick can
+/// APPLY a scheduled mutation, catching a `drone_pipeline_delay` that
+/// drifted post-construction via a snapshot/universe-context restore
+/// through `spatial_mut()`.
+pub fn assert_mutation_lead_time_floor(min_apply_latency: Ticks, drone_pipeline_delay: Ticks) {
+    let floor = min_apply_latency_floor(drone_pipeline_delay);
+    assert!(
+        min_apply_latency >= floor,
+        "min_apply_latency ({min_apply_latency}) is below the GH #172 mutation \
+         lead-time floor ({floor} = drone_pipeline_delay {drone_pipeline_delay} + 2): \
+         a scheduled reconfiguration could not install its lock before the drain \
+         window (lock_start = apply_at_tick - (drone_pipeline_delay + 1)), reopening \
+         the #170 cross-item-withdrawal phantom"
+    );
+}
+
 /// Owns a `SimHost` plus a `ServerSubsystem` sidecar. Top-level container for
 /// the authoritative dedicated-server deployment; sole owner of `Universe` on the
 /// server side.
@@ -859,9 +905,11 @@ pub struct DedicatedServer {
 
 impl DedicatedServer {
     /// Creates a new dedicated server with the given universe and the
-    /// default min-apply-latency floor of 1 tick.
+    /// [`DEFAULT_MIN_APPLY_LATENCY`] floor (the GH #172 lead-time floor
+    /// for the default `drone_pipeline_delay`; pairs with a fresh
+    /// default-delay [`SpatialSim`]).
     pub fn new(universe: Universe) -> Self {
-        Self::with_min_apply_latency(universe, 1)
+        Self::with_min_apply_latency(universe, DEFAULT_MIN_APPLY_LATENCY)
     }
 
     /// Creates a new dedicated server with an explicit min-apply-latency
@@ -881,10 +929,32 @@ impl DedicatedServer {
     /// order is no longer guaranteed) and require a deeper redesign.
     /// Operators tune the floor between sessions instead.
     ///
-    /// Panics if `min_apply_latency == 0`: the drain at `current_tick + 1`
-    /// would never revisit `current_tick`, stranding scheduled mutations
-    /// forever.
+    /// Panics if `min_apply_latency == 0` (the drain at `current_tick +
+    /// 1` would never revisit `current_tick`, stranding scheduled
+    /// mutations forever), or if it is below the GH #172 lead-time floor
+    /// for the paired spatial's `drone_pipeline_delay` (see
+    /// [`assert_mutation_lead_time_floor`]). This ctor pairs a fresh
+    /// default-delay [`SpatialSim`]; use
+    /// [`Self::with_min_apply_latency_and_spatial`] to pair a
+    /// custom-delay or snapshot-restored spatial.
     pub fn with_min_apply_latency(universe: Universe, min_apply_latency: Ticks) -> Self {
+        Self::with_min_apply_latency_and_spatial(universe, min_apply_latency, SpatialSim::new())
+    }
+
+    /// Base pairing ctor: pairs `universe` + `min_apply_latency` with an
+    /// explicit (possibly custom-delay or snapshot-restored)
+    /// [`SpatialSim`]. The GH #172 lead-time floor is asserted here
+    /// against `spatial.drone_pipeline_delay()`, so a restored spatial
+    /// whose `drone_pipeline_delay` differs from the default re-validates
+    /// the invariant at the pairing — not only at first construction.
+    ///
+    /// Panics if `min_apply_latency == 0` or below the lead-time floor
+    /// (see [`Self::with_min_apply_latency`]).
+    pub fn with_min_apply_latency_and_spatial(
+        universe: Universe,
+        min_apply_latency: Ticks,
+        spatial: SpatialSim,
+    ) -> Self {
         assert!(
             min_apply_latency >= 1,
             "DedicatedServer::with_min_apply_latency: floor must be >= 1 \
@@ -892,6 +962,7 @@ impl DedicatedServer {
              mutations because the drain runs at current_tick + 1 and \
              never revisits current_tick"
         );
+        assert_mutation_lead_time_floor(min_apply_latency, spatial.drone_pipeline_delay());
         Self {
             host: factory_core::SimHost::new(universe),
             server: ServerSubsystem {
@@ -906,12 +977,12 @@ impl DedicatedServer {
                 handle_index: HashMap::new(),
                 pending_research_bitmap_target: None,
             },
-            spatial: SpatialSim::new(),
+            spatial,
         }
     }
 
     /// Creates an empty dedicated server with a new universe and the
-    /// default min-apply-latency floor of 1 tick.
+    /// [`DEFAULT_MIN_APPLY_LATENCY`] floor.
     pub fn empty() -> Self {
         Self::new(Universe::new())
     }
@@ -922,13 +993,18 @@ impl DedicatedServer {
         Self::with_min_apply_latency(Universe::new(), min_apply_latency)
     }
 
-    /// Returns a transient `ServerView` bundling `&mut Universe` with the sidecar.
+    /// Returns a transient `ServerView` bundling `&mut Universe` with the
+    /// sidecar. Routes through [`ServerView::new`] so the GH #172
+    /// lead-time floor is re-validated against the current
+    /// `drone_pipeline_delay` on every `ServerView` construction — i.e.
+    /// before every tick/apply (catching a post-construction
+    /// snapshot/restore that drifted the delay via [`Self::spatial_mut`]).
     pub fn view_mut(&mut self) -> ServerView<'_> {
-        ServerView {
-            universe: self.host.universe_mut(),
-            server: &mut self.server,
-            spatial: &mut self.spatial,
-        }
+        ServerView::new(
+            self.host.universe_mut(),
+            &mut self.server,
+            &mut self.spatial,
+        )
     }
 
     /// Returns a reference to the underlying `ServerSubsystem` sidecar.
@@ -1156,14 +1232,18 @@ impl DedicatedServer {
 
 impl ServerSubsystem {
     /// Constructs a bare `ServerSubsystem` sidecar (no `Universe`
-    /// ownership) with the default min-apply-latency floor of 1 tick.
-    /// Used by `factory-host::ListenHost` which owns the shared
-    /// `SimHost` externally.
+    /// ownership) with the [`DEFAULT_MIN_APPLY_LATENCY`] floor. Used by
+    /// `factory-host::ListenHost` which owns the shared `SimHost`
+    /// externally. The default satisfies the GH #172 lead-time floor for
+    /// a default-delay [`SpatialSim`], so the bare subsystem pairs cleanly
+    /// at [`ServerView::new`] (a latency-1 default would always panic the
+    /// `ServerView::new` floor assert once paired with any
+    /// scheduler-running spatial).
     ///
     /// Override the floor via
     /// [`Self::new_bare_with_min_apply_latency`].
     pub fn new_bare() -> Self {
-        Self::new_bare_with_min_apply_latency(1)
+        Self::new_bare_with_min_apply_latency(DEFAULT_MIN_APPLY_LATENCY)
     }
 
     /// Bare-sidecar constructor with an explicit min-apply-latency
@@ -1207,9 +1287,12 @@ impl ServerSubsystem {
         handle
     }
 
-    /// Returns the latency floor in ticks. Always `>= 1` by
-    /// construction-time invariant — `new_bare` defaults to 1;
-    /// `new_bare_with_min_apply_latency` panics on `0`.
+    /// Returns the latency floor in ticks (the configured
+    /// `min_apply_latency`). `new_bare` defaults to
+    /// [`DEFAULT_MIN_APPLY_LATENCY`] (= `drone_pipeline_delay + 2` = 3);
+    /// the GH #172 lead-time floor (`>= drone_pipeline_delay + 2`) is
+    /// asserted at the server/spatial pairing, and
+    /// `new_bare_with_min_apply_latency` still panics on `0`.
     pub fn effective_floor(&self) -> Ticks {
         self.min_apply_latency
     }
@@ -2015,11 +2098,31 @@ impl<'a> ServerView<'a> {
     /// `DedicatedServer::view_mut` and by `factory-host::ListenHost` to drive
     /// the authoritative tick path against a universe borrowed from an external
     /// `SimHost`.
+    ///
+    /// Re-validates the GH #172 lead-time floor at this server/spatial
+    /// pairing boundary — the construction-time assert alone is
+    /// insufficient. `drone_pipeline_delay` can be replaced
+    /// post-construction by a snapshot / universe-context restore reached
+    /// through `spatial_mut()` ([`SpatialSim::apply_spatial_snapshot`] /
+    /// [`SpatialSim::apply_spatial_universe_context`]), and this `pub` ctor
+    /// can pair an arbitrary-floor `ServerSubsystem` with a
+    /// scheduler-running `SpatialSim`. Every tick/apply funnels through a
+    /// `ServerView` (the sole path to `execute_tick_impl`), so asserting
+    /// here catches any post-pairing delay drift or mispairing before a
+    /// reconfiguration could APPLY with insufficient drone-drain lead. (A
+    /// server-origin `schedule_server_*` injection bypasses `ServerView`
+    /// and can enqueue on a drifted server, but the entry cannot apply
+    /// without a tick — which panics here first.)
+    ///
+    /// # Panics
+    /// If `server.min_apply_latency < spatial.drone_pipeline_delay() + 2`
+    /// (see [`assert_mutation_lead_time_floor`]).
     pub fn new(
         universe: &'a mut Universe,
         server: &'a mut ServerSubsystem,
         spatial: &'a mut SpatialSim,
     ) -> Self {
+        assert_mutation_lead_time_floor(server.min_apply_latency, spatial.drone_pipeline_delay());
         Self {
             universe,
             server,
@@ -3535,8 +3638,9 @@ fn execute_tick_impl(
     // Research-blocked-bitmap detection. Runs *after*
     // `universe.run()` so `current_tick` already advanced to the
     // post-run value. The next `execute_tick_impl` drains entries
-    // at `current_tick + 1`, so scheduling here with delay 1 lands
-    // the apply on the next tick — not on a tick whose apply queue
+    // at `current_tick + 1`, so scheduling here (the delay is floored
+    // to `min_apply_latency`) lands the apply on a later, not-yet-drained
+    // tick — not on a tick whose apply queue
     // was already drained earlier in *this* call.
     //
     // Diff the pure-function proposed bitmap against the
@@ -4524,7 +4628,7 @@ mod tests {
     }
 
     fn setup_with_segment() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
-        setup_with_segment_floor(1)
+        setup_with_segment_floor(DEFAULT_MIN_APPLY_LATENCY)
     }
 
     fn setup_with_segment_floor(
@@ -4896,7 +5000,33 @@ mod tests {
             });
         }
 
-        // Advance one tick — the universe-mutation apply should fire.
+        // min_apply_latency floor is 3: scheduled at tick 0 (delay clamps up
+        // to 3), the apply fires on the 3rd tick. The first two ticks are
+        // lead-in — nothing applies yet. Re-ack before each try_tick so it
+        // can advance.
+        let collect_applied = |outs: &[ServerOutput]| -> usize {
+            outs.iter()
+                .filter(|o| matches!(o, ServerOutput::BroadcastAppliedUniverseMutation { .. }))
+                .count()
+        };
+        let lead_in_1 = subsystem.try_tick();
+        assert_eq!(collect_applied(&lead_in_1), 0, "tick 1: not applied yet");
+        for client in [ClientHandle(1), ClientHandle(2)] {
+            subsystem.process(ServerInput::ClientTickAck {
+                client,
+                tick: subsystem.current_tick(),
+            });
+        }
+        let lead_in_2 = subsystem.try_tick();
+        assert_eq!(collect_applied(&lead_in_2), 0, "tick 2: not applied yet");
+        for client in [ClientHandle(1), ClientHandle(2)] {
+            subsystem.process(ServerInput::ClientTickAck {
+                client,
+                tick: subsystem.current_tick(),
+            });
+        }
+
+        // Advance to the apply tick (tick 3) — the universe-mutation apply fires.
         let tick_outs = subsystem.try_tick();
         let applied: Vec<&AppliedUniverseMutation> = tick_outs
             .iter()
@@ -4969,7 +5099,35 @@ mod tests {
             None
         );
 
-        // Advance the server one tick — apply fires.
+        // min_apply_latency floor is 3: scheduled at tick 0 (delay clamps up
+        // to 3), the apply fires on the 3rd tick. Ticks 1 and 2 are lead-in
+        // — the cap stays unapplied. Re-ack before each try_tick.
+        let _tick_outs = server.try_tick();
+        assert_eq!(
+            server
+                .universe()
+                .research_cap(factory_types::ResearchTypeId(5)),
+            None,
+            "tick 1: not applied yet"
+        );
+        server.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: server.current_tick(),
+        });
+        let _tick_outs = server.try_tick();
+        assert_eq!(
+            server
+                .universe()
+                .research_cap(factory_types::ResearchTypeId(5)),
+            None,
+            "tick 2: not applied yet"
+        );
+        server.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: server.current_tick(),
+        });
+
+        // Advance to the apply tick (tick 3) — apply fires.
         let _tick_outs = server.try_tick();
 
         let applied_handle = match outs.into_iter().next().unwrap() {
@@ -5072,7 +5230,7 @@ mod tests {
 
         // Advance one tick. The detection at the end of
         // execute_tick_impl should fire and schedule an
-        // UpdateResearchBlocked op for the next tick.
+        // UpdateResearchBlocked op (floored to `min_apply_latency`).
         let outs = subsystem.try_tick();
         let scheduled: Vec<_> = outs
             .iter()
@@ -5129,14 +5287,42 @@ mod tests {
             tick: subsystem.current_tick(),
         });
 
-        // Tick 1: detection fires, schedules UpdateResearchBlocked.
+        // Tick 1: detection fires, schedules UpdateResearchBlocked. The
+        // detection runs at the tail of the tick (current_tick already
+        // advanced to 1) and schedules with delay = effective_floor (3),
+        // so apply_at_tick = 1 + 3 = 4.
         let _ = subsystem.try_tick();
         subsystem.process(ServerInput::ClientTickAck {
             client: ClientHandle(1),
             tick: subsystem.current_tick(),
         });
 
-        // Tick 2: apply pass fires, server-mode revalidates and applies.
+        // Ticks 2 and 3 are lead-in: the scheduled bitmap update has not
+        // drained yet, so the server bitmap stays empty. Re-ack each tick.
+        let empty = PackedBitmap::new(256);
+        let _ = subsystem.try_tick();
+        assert_eq!(
+            subsystem.universe().research_blocked_bitmap(),
+            &empty,
+            "tick 2: not applied yet"
+        );
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+        let _ = subsystem.try_tick();
+        assert_eq!(
+            subsystem.universe().research_blocked_bitmap(),
+            &empty,
+            "tick 3: not applied yet"
+        );
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Tick 4 (apply_at_tick): apply pass fires, server-mode revalidates
+        // and applies.
         let _ = subsystem.try_tick();
 
         // Server bitmap reflects the cap.
@@ -5203,18 +5389,45 @@ mod tests {
             tick: subsystem.current_tick(),
         });
 
-        // Between schedule (tick 1) and apply (tick 2), remove the cap.
-        // Proposed bitmap now diverges from the scheduled value.
+        // Detection runs at the tick tail (current_tick already advanced to
+        // 1) and schedules with delay = effective_floor (3), so
+        // apply_at_tick = 1 + 3 = 4. Between schedule (tick 1) and apply
+        // (tick 4), remove the cap. Proposed bitmap now diverges from the
+        // scheduled value.
         subsystem
             .view_mut()
             .universe
             .remove_research_cap(factory_types::ResearchTypeId(4));
 
-        // Tick 2: apply runs revalidation; proposed bitmap (empty)
-        // does NOT match the bundled value (bit 4 set), so the apply
+        // Ticks 2 and 3 are lead-in: the scheduled op has not drained yet
+        // and the now-empty proposed bitmap equals current, so no fresh op
+        // schedules — the bitmap stays empty. Re-ack each tick.
+        let empty = PackedBitmap::new(256);
+        let _ = subsystem.try_tick();
+        assert_eq!(
+            subsystem.universe().research_blocked_bitmap(),
+            &empty,
+            "tick 2: not applied yet"
+        );
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+        let _ = subsystem.try_tick();
+        assert_eq!(
+            subsystem.universe().research_blocked_bitmap(),
+            &empty,
+            "tick 3: not applied yet"
+        );
+        subsystem.process(ServerInput::ClientTickAck {
+            client: ClientHandle(1),
+            tick: subsystem.current_tick(),
+        });
+
+        // Tick 4 (apply_at_tick): apply runs revalidation; proposed bitmap
+        // (empty) does NOT match the bundled value (bit 4 set), so the apply
         // is a no-op. The bitmap stays empty.
         let _ = subsystem.try_tick();
-        let empty = PackedBitmap::new(256);
         assert_eq!(
             subsystem.universe().research_blocked_bitmap(),
             &empty,
@@ -5625,7 +5838,9 @@ mod tests {
                 assert_eq!(scheduled.segment_id, segment_id);
                 assert_eq!(scheduled.operations.len(), 1);
                 assert_eq!(scheduled.accepted_at_tick, subsystem.current_tick());
-                assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 1);
+                // min_apply_latency floor is 3: the default delay clamps up
+                // so apply_at_tick = current + 3.
+                assert_eq!(scheduled.apply_at_tick, subsystem.current_tick() + 3);
             }
             _ => panic!("Expected BroadcastSegmentMutationScheduled"),
         }
@@ -5715,7 +5930,7 @@ mod tests {
         let current = subsystem.current_tick();
 
         let (handle, outputs) = subsystem
-            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 2)
+            .schedule_server_power_topology(factory_types::WorldId(0), vec![], 3)
             .unwrap();
 
         assert_eq!(outputs.len(), 1);
@@ -5724,7 +5939,9 @@ mod tests {
                 assert_eq!(scheduled.handle, handle);
                 assert!(matches!(scheduled.origin, ScheduledMutationOrigin::Server));
                 assert_eq!(scheduled.request_id, 0);
-                assert_eq!(scheduled.apply_at_tick, current + 2);
+                // min_apply_latency floor is 3: delay 3 == the floor, so
+                // apply_at_tick = current + 3.
+                assert_eq!(scheduled.apply_at_tick, current + 3);
             }
             other => panic!("expected BroadcastWorldMutationScheduled, got {:?}", other),
         }
@@ -6102,25 +6319,27 @@ mod tests {
     fn cancel_too_late_rejected() {
         // cancel_at_tick =
         // min(current + effective_floor, apply_at_tick - 1). With
-        // the minimum apply_at_tick (current + 1 under floor = 1),
-        // the min clamp gives cancel_at_tick = current = 0 and
-        // apply_at_tick = 1. That math is *legal* (0 < 1), so cancel
-        // succeeds at delay = 1 — TooLate would only fire on an
-        // already-applying entry (apply_at_tick == current).
+        // the minimum apply_at_tick (current + effective_floor under
+        // the floor of 3 = 3), the min clamp gives cancel_at_tick =
+        // apply_at_tick - 1 = 2 and apply_at_tick = 3. That math is
+        // *legal* (2 < 3), so cancel succeeds at the floor-clamped
+        // delay — TooLate would only fire on an already-applying entry
+        // (apply_at_tick == current).
         //
         // To produce TooLate deterministically, drive the universe
         // past `apply_at_tick` so the scheduled entry's
         // `apply_at_tick - 1` drops below `current_tick + floor`.
-        // Easier path: schedule with apply_at_tick = current + 1 and
+        // Easier path: schedule at the minimum apply_at_tick and
         // then advance current via force_tick before cancel. After
-        // the tick, the entry has applied → NotFound, not TooLate.
+        // the apply tick, the entry has applied → NotFound, not TooLate.
         //
         // Constructing a TooLate case without an applying-entry race
-        // requires a delay-0 schedule, which the floor-clamp
+        // requires a sub-floor schedule, which the floor-clamp
         // refuses. So the synthesised path is internal: build a
         // dummy entry whose apply_at_tick == current_tick. We just
-        // verify the formula's lower-bound clamp at apply_at_tick =
-        // current + 1 succeeds (cancel goes through).
+        // verify the formula's lower-bound clamp at the minimum
+        // apply_at_tick = current + effective_floor succeeds (cancel
+        // goes through).
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
         let (handle, _) = subsystem
             .schedule_server_mutation(
@@ -6129,15 +6348,15 @@ mod tests {
                 vec![SegmentOp::AddStorage {
                     spec: StorageSpec::new(500, cfg),
                 }],
-                1,
+                3,
             )
             .unwrap();
-        // At delay = 1, apply_at_tick = 1, cancel_at_tick =
-        // min(0 + 1, 1 - 1) = 0. Cancel succeeds.
+        // At the floor-clamped delay = 3, apply_at_tick = 3, cancel_at_tick =
+        // min(0 + 3, 3 - 1) = 2. Cancel succeeds.
         let outputs = subsystem.cancel_scheduled(handle).unwrap();
         match &outputs[0] {
             ServerOutput::BroadcastCancelled { cancelled: msg, .. } => {
-                assert_eq!(msg.cancel_at_tick, 0);
+                assert_eq!(msg.cancel_at_tick, 2);
             }
             other => panic!("expected BroadcastCancelled, got {:?}", other),
         }
@@ -6186,7 +6405,8 @@ mod tests {
     #[test]
     fn cancel_after_apply_returns_not_found() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        // Default floor is 1, so mutation applies on next tick.
+        // Default floor is 3: delay 1 clamps up to apply_at_tick = 3, so the
+        // entry drains on the 3rd force_tick.
         let (handle, _) = subsystem
             .schedule_server_mutation(
                 factory_types::WorldId(0),
@@ -6198,6 +6418,8 @@ mod tests {
             )
             .unwrap();
         // Advance past apply_at_tick so the scheduled entry drains.
+        subsystem.force_tick();
+        subsystem.force_tick();
         subsystem.force_tick();
         let err = subsystem.cancel_scheduled(handle).unwrap_err();
         assert!(matches!(err, CancelError::NotFound { .. }));
@@ -6241,8 +6463,8 @@ mod tests {
         // routes via `recipients_for_world(server, owning_world)` —
         // matching the spatial family.
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
-        // Default floor = 1, so delay=1 schedules for apply_at_tick = 1
-        // and a single force_tick drains it.
+        // Default floor = 3, so delay=1 clamps up to apply_at_tick = 3 and
+        // the drain hits on the 3rd force_tick.
 
         let (handle, _) = subsystem
             .schedule_server_mutation(
@@ -6262,6 +6484,10 @@ mod tests {
             assert!(universe.remove_segment(segment_id));
         }
 
+        // min_apply_latency floor is 3: the apply-failure cancel fires on
+        // the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let outputs = subsystem.force_tick();
         let cancelled = outputs
             .iter()
@@ -6539,7 +6765,7 @@ mod tests {
     fn mutation_applied_at_scheduled_tick() {
         let (mut subsystem, segment_id, cfg) = setup_with_segment();
 
-        // Submit mutation (will be scheduled for tick 1)
+        // Submit mutation (scheduled for tick 3 — the `min_apply_latency` floor)
         subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
             request: SegmentMutationRequest {
@@ -6563,10 +6789,38 @@ mod tests {
             1
         );
 
-        // Force tick — mutation should be applied
+        // min_apply_latency floor is 3: submitted at tick 0, the mutation
+        // applies on the 3rd force_tick. Ticks 1 and 2 are lead-in — the
+        // storage count stays at 1 until the apply tick.
+        let _ = subsystem.force_tick();
+        assert_eq!(
+            subsystem
+                .universe()
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .storage_count(),
+            1,
+            "tick 1: not applied yet"
+        );
+        let _ = subsystem.force_tick();
+        assert_eq!(
+            subsystem
+                .universe()
+                .segment(segment_id)
+                .unwrap()
+                .lock()
+                .unwrap()
+                .storage_count(),
+            1,
+            "tick 2: not applied yet"
+        );
+
+        // Tick 3 (advances current_tick 2→3 == apply_at_tick): mutation applied.
         let outputs = subsystem.force_tick();
 
-        // After tick: 2 storages exist
+        // After the apply tick: 2 storages exist
         assert_eq!(
             subsystem
                 .universe()
@@ -6617,6 +6871,54 @@ mod tests {
             }
             _ => unreachable!(),
         }
+    }
+
+    /// GH #172: the lead-time floor is re-validated at every `ServerView`
+    /// pairing boundary (the tick/apply choke point), not only at first
+    /// construction. A
+    /// snapshot restore reached through the raw `spatial_mut()` accessor
+    /// can raise `drone_pipeline_delay` past what `min_apply_latency` was
+    /// floored against; the next view construction (here via `force_tick`)
+    /// must panic before any reconfiguration could be APPLIED with
+    /// insufficient drone-drain lead.
+    #[test]
+    #[should_panic(expected = "lead-time floor")]
+    fn snapshot_raising_delay_past_floor_panics_at_next_tick() {
+        // Default server: min_apply_latency 3, drone_pipeline_delay 1 (floor 3, ok).
+        let mut server = DedicatedServer::empty();
+        // Restore a delay-5 spatial into the paired sim through the raw
+        // accessor — the floor for delay 5 is 7 > 3.
+        let donor = SpatialSim::with_pipeline_delay(5);
+        let snap = donor.spatial_snapshot(server.universe());
+        server.spatial_mut().apply_spatial_snapshot(snap);
+        // Next tick re-validates (force_tick → ServerView::new): 3 < 5 + 2 = 7.
+        let _ = server.force_tick();
+    }
+
+    /// GH #172: the `pub` `ServerView::new` cannot pair a sub-floor
+    /// `ServerSubsystem` with a scheduler-running `SpatialSim`, bypassing
+    /// the construction-time floor assert.
+    #[test]
+    #[should_panic(expected = "lead-time floor")]
+    fn server_view_new_rejects_subfloor_pairing() {
+        let mut universe = Universe::new();
+        let mut sub = ServerSubsystem::new_bare_with_min_apply_latency(1);
+        let mut spatial = SpatialSim::new();
+        let _ = ServerView::new(&mut universe, &mut sub, &mut spatial);
+    }
+
+    /// GH #172 (positive counterpart): the DEFAULT public constructors
+    /// compose cleanly — `ServerSubsystem::new_bare()`
+    /// ([`DEFAULT_MIN_APPLY_LATENCY`] = 3) paired with a default-delay
+    /// `SpatialSim` (`drone_pipeline_delay` = 1, floor 3) satisfies the
+    /// floor, so `ServerView::new` does NOT panic and the view ticks.
+    #[test]
+    fn server_view_new_accepts_default_pairing() {
+        let mut universe = Universe::new();
+        let mut sub = ServerSubsystem::new_bare();
+        let mut spatial = SpatialSim::new();
+        let mut view = ServerView::new(&mut universe, &mut sub, &mut spatial);
+        let _ = view.force_tick();
     }
 
     #[test]
@@ -6674,6 +6976,18 @@ mod tests {
             },
         });
 
+        // min_apply_latency floor is 3: both mutations apply on the 3rd
+        // force_tick. Ticks 1 and 2 are lead-in (nothing applied yet).
+        let outputs = subsystem.force_tick();
+        assert!(
+            get_applied_mutations(&outputs).is_empty(),
+            "tick 1: not applied yet"
+        );
+        let outputs = subsystem.force_tick();
+        assert!(
+            get_applied_mutations(&outputs).is_empty(),
+            "tick 2: not applied yet"
+        );
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied.len(), 2);
@@ -6716,6 +7030,17 @@ mod tests {
             },
         });
 
+        // min_apply_latency floor is 3: applies on the 3rd force_tick.
+        let outputs = subsystem.force_tick();
+        assert!(
+            get_applied_mutations(&outputs).is_empty(),
+            "tick 1: not applied yet"
+        );
+        let outputs = subsystem.force_tick();
+        assert!(
+            get_applied_mutations(&outputs).is_empty(),
+            "tick 2: not applied yet"
+        );
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied.len(), 1);
@@ -6751,6 +7076,24 @@ mod tests {
             Some(HandleIndexEntry::Scheduled { .. })
         ));
 
+        // min_apply_latency floor is 3: the entry stays Scheduled through
+        // ticks 1 and 2 and transitions to Applied on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        assert!(
+            matches!(
+                subsystem.sidecar().handle_index_entry(handle),
+                Some(HandleIndexEntry::Scheduled { .. })
+            ),
+            "tick 1: still Scheduled (not applied yet)"
+        );
+        let _ = subsystem.force_tick();
+        assert!(
+            matches!(
+                subsystem.sidecar().handle_index_entry(handle),
+                Some(HandleIndexEntry::Scheduled { .. })
+            ),
+            "tick 2: still Scheduled (not applied yet)"
+        );
         let _ = subsystem.force_tick();
         // Post-apply: transitioned to Applied.
         assert!(matches!(
@@ -6804,6 +7147,24 @@ mod tests {
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
 
+        // min_apply_latency floor is 3: the entry stays Scheduled through
+        // ticks 1 and 2 and applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        assert!(
+            matches!(
+                subsystem.sidecar().handle_index_entry(handle),
+                Some(HandleIndexEntry::Scheduled { .. })
+            ),
+            "tick 1: still Scheduled (not applied yet)"
+        );
+        let _ = subsystem.force_tick();
+        assert!(
+            matches!(
+                subsystem.sidecar().handle_index_entry(handle),
+                Some(HandleIndexEntry::Scheduled { .. })
+            ),
+            "tick 2: still Scheduled (not applied yet)"
+        );
         let _ = subsystem.force_tick();
         assert!(matches!(
             subsystem.sidecar().handle_index_entry(handle),
@@ -6811,10 +7172,11 @@ mod tests {
         ));
 
         // Still within retention window (< LIVENESS_TIMEOUT_TICKS past
-        // applied_at_tick). Even with acks, the entry stays.
+        // applied_at_tick). Even with acks, the entry stays. current_tick
+        // is 3 after the apply tick.
         subsystem.process(ServerInput::ClientTickAck {
             client: ClientHandle(1),
-            tick: 1,
+            tick: 3,
         });
         assert!(
             matches!(
@@ -6929,6 +7291,9 @@ mod tests {
             ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
+        // min_apply_latency floor is 3: batch1 applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let _ = subsystem.force_tick();
         // Index now holds batch1 in Applied state with id_mappings.
         match subsystem.sidecar().handle_index_entry(batch1_handle) {
@@ -6965,6 +7330,9 @@ mod tests {
                 }],
             },
         });
+        // Batch2 submitted at tick 3 applies on its own 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let tick_outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&tick_outputs);
         assert_eq!(applied.len(), 1, "batch2 should apply");
@@ -7003,6 +7371,9 @@ mod tests {
                 }],
             },
         });
+        // min_apply_latency floor is 3: applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied.len(), 1);
@@ -7050,6 +7421,9 @@ mod tests {
             ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             other => panic!("expected BroadcastSegmentMutationScheduled, got {other:?}"),
         };
+        // min_apply_latency floor is 3: batch1 applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let _ = subsystem.force_tick();
 
         subsystem.process(ServerInput::ClientMutation {
@@ -7070,6 +7444,9 @@ mod tests {
                 }],
             },
         });
+        // Batch2 submitted at tick 3 applies on its own 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied[0].operation_failures.len(), 1);
@@ -7110,6 +7487,9 @@ mod tests {
             ServerOutput::BroadcastSegmentMutationScheduled { scheduled: m, .. } => m.handle,
             _ => panic!(),
         };
+        // min_apply_latency floor is 3: batch1 applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let _ = subsystem.force_tick();
 
         subsystem.process(ServerInput::ClientMutation {
@@ -7130,6 +7510,9 @@ mod tests {
                 }],
             },
         });
+        // Batch2 submitted at tick 3 applies on its own 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied[0].operation_failures.len(), 1);
@@ -7149,11 +7532,11 @@ mod tests {
         use factory_core::production::Recipe;
         use factory_core::world::FactoryIdRef;
 
-        // floor = 1 for both batches: batch 1 schedules at apply_at_tick = 1,
-        // cancel at current = 0 stamps cancel_at_tick = min(0+1, 1-1) = 0
+        // floor = 3 for both batches: batch 1 schedules at apply_at_tick = 3,
+        // cancel at current = 0 stamps cancel_at_tick = min(0+3, 3-1) = 2
         // (< apply_at_tick — valid). Batch 2 also schedules at
-        // apply_at_tick = 1 and applies in the following force_tick.
-        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(1);
+        // apply_at_tick = 3 and applies on its 3rd force_tick.
+        let (mut subsystem, segment_id, cfg) = setup_with_segment_floor(3);
 
         let outputs = subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -7176,7 +7559,7 @@ mod tests {
         };
         let _ = subsystem.cancel_scheduled(batch1).expect("cancel");
 
-        // Batch 2 references the cancelled handle. Same floor (1)
+        // Batch 2 references the cancelled handle. Same floor (3)
         // already applied to the subsystem; no runtime override.
         subsystem.process(ServerInput::ClientMutation {
             client: ClientHandle(1),
@@ -7196,6 +7579,9 @@ mod tests {
                 }],
             },
         });
+        // min_apply_latency floor is 3: batch2 applies on the 3rd force_tick.
+        let _ = subsystem.force_tick();
+        let _ = subsystem.force_tick();
         let outputs = subsystem.force_tick();
         let applied = get_applied_mutations(&outputs);
         assert_eq!(applied[0].operation_failures.len(), 1);
@@ -7250,6 +7636,29 @@ mod tests {
             tick: server.current_tick(),
         });
 
+        // min_apply_latency floor is 3: scheduled at tick 0 (delay clamps up
+        // to 3), the RemoveWorld applies on the 3rd tick. Ticks 1 and 2 are
+        // lead-in — world_b survives. Re-ack before each try_tick.
+        let _ = server.try_tick();
+        assert!(
+            server.universe().world(world_b).is_some(),
+            "tick 1: not applied yet"
+        );
+        server.process(ServerInput::ClientTickAck {
+            client,
+            tick: server.current_tick(),
+        });
+        let _ = server.try_tick();
+        assert!(
+            server.universe().world(world_b).is_some(),
+            "tick 2: not applied yet"
+        );
+        server.process(ServerInput::ClientTickAck {
+            client,
+            tick: server.current_tick(),
+        });
+
+        // Tick 3 (apply_at_tick): the RemoveWorld applies.
         let tick_outs = server.try_tick();
 
         // World B gone from the server's universe; A intact.
@@ -7329,6 +7738,26 @@ mod tests {
             });
         }
 
+        // min_apply_latency floor is 3: scheduled at tick 0 (delay clamps up
+        // to 3), the RemoveWorld applies on the 3rd tick. Advance the two
+        // lead-in ticks (no unsubscribe emitted yet), re-acking each tick.
+        for _ in 0..2 {
+            let lead_in = server.try_tick();
+            assert!(
+                !lead_in
+                    .iter()
+                    .any(|o| matches!(o, ServerOutput::SendWorldUnsubscribed { .. })),
+                "lead-in tick: not applied yet"
+            );
+            for c in [subscribed, bystander] {
+                server.process(ServerInput::ClientTickAck {
+                    client: c,
+                    tick: server.current_tick(),
+                });
+            }
+        }
+
+        // Tick 3 (apply_at_tick): the RemoveWorld applies.
         let tick_outs = server.try_tick();
 
         let unsub_for = |target: ClientHandle| -> usize {

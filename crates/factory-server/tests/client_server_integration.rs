@@ -40,9 +40,11 @@ struct TestHarness {
 }
 
 impl TestHarness {
-    /// Creates a harness with one server segment and N clients assigned to it.
+    /// Creates a harness with one server segment and N clients assigned
+    /// to it, at the [`DEFAULT_MIN_APPLY_LATENCY`](factory_server::DEFAULT_MIN_APPLY_LATENCY)
+    /// floor (the GH #172 lead-time floor; was 1 pre-#172).
     fn new(num_clients: usize) -> Self {
-        Self::with_min_apply_latency(num_clients, 1)
+        Self::with_min_apply_latency(num_clients, factory_server::DEFAULT_MIN_APPLY_LATENCY)
     }
 
     /// Same as [`Self::new`] but with an explicit construction-time
@@ -313,14 +315,21 @@ fn mutation_propagates_to_all_clients() {
         }],
     );
 
-    // Tick once — mutation gets applied on server and distributed to clients
-    // (default delay = 1, so apply_at_tick = current + 1 = tick 2)
-    h.tick(); // tick 1 → applies mutations at tick 2... wait, let me think about timing.
+    // min_apply_latency floor is 3: submitted at tick 0, apply_at_tick = 3,
+    // so the mutation applies on the 3rd tick. Ticks 1 and 2 are lead-in —
+    // nothing applied yet on either side.
+    h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 1: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 1: not applied yet");
+    assert_eq!(h.client_storage_count(1), 1, "tick 1: not applied yet");
+    h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 2: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 2: not applied yet");
+    assert_eq!(h.client_storage_count(1), 1, "tick 2: not applied yet");
 
-    // The default delay is 1, so if submitted at tick 0 (current_tick),
-    // apply_at_tick = 0 + 1 = 1. The server applies mutations at current_tick + 1
-    // before universe.run(). First tick: current_tick = 0, applies mutations at tick 1.
-    // So after first tick, the mutation should be applied.
+    // Tick 3 (apply_at_tick): mutation applied on server and distributed
+    // to clients.
+    h.tick();
     assert_eq!(h.server_storage_count(), 2);
 
     // Clients should also have applied the mutation (via scheduled_mutations)
@@ -378,7 +387,18 @@ fn two_clients_mutate_same_segment_both_succeed() {
         }],
     );
 
-    // Tick applies both mutations
+    // min_apply_latency floor is 3: both mutations apply on the 3rd tick.
+    // Ticks 1 and 2 are lead-in — the count stays at the original 1.
+    h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 1: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 1: not applied yet");
+    assert_eq!(h.client_storage_count(1), 1, "tick 1: not applied yet");
+    h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 2: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 2: not applied yet");
+    assert_eq!(h.client_storage_count(1), 1, "tick 2: not applied yet");
+
+    // Tick 3 (apply_at_tick) applies both mutations.
     h.tick();
 
     // All three instances should agree: 1 original + 2 added = 3
@@ -430,9 +450,17 @@ fn multiple_mutations_same_tick_all_applied() {
         );
     }
 
+    // min_apply_latency floor is 3: all three mutations apply on the 3rd
+    // tick. Ticks 1 and 2 are lead-in — the count stays at the original 1.
     h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 1: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 1: not applied yet");
+    h.tick();
+    assert_eq!(h.server_storage_count(), 1, "tick 2: not applied yet");
+    assert_eq!(h.client_storage_count(0), 1, "tick 2: not applied yet");
 
-    // 1 original + 3 added = 4
+    // Tick 3 (apply_at_tick): 1 original + 3 added = 4
+    h.tick();
     assert_eq!(h.server_storage_count(), 4);
     assert_eq!(h.client_storage_count(0), 4);
 }
@@ -467,7 +495,7 @@ fn server_and_clients_stay_in_sync_over_many_ticks() {
 
 /// Helper to create a server with a production chain that produces items.
 fn setup_production_server() -> (DedicatedServer, SegmentId, SlotLimitConfigId) {
-    setup_production_server_with_floor(1)
+    setup_production_server_with_floor(factory_server::DEFAULT_MIN_APPLY_LATENCY)
 }
 
 fn setup_production_server_with_floor(
@@ -913,10 +941,10 @@ fn snapshot_includes_pending_mutations() {
 /// in its snapshot, so scheduled requests apply at the same tick on the
 /// late joiner as on the server and earlier clients.
 ///
-/// With the default 1-tick `min_apply_latency`, power-topology applies
-/// one tick after submission (matching the segment mutation floor).
-/// This test exercises the same-tick window: submit the request, have
-/// the late client join the universe *before* the next tick fires, and
+/// With the default `min_apply_latency` floor of 3, power-topology applies
+/// three ticks after submission (matching the segment mutation floor).
+/// This test exercises the still-pending window: submit the request, have
+/// the late client join the universe *before* the apply tick fires, and
 /// verify the snapshot carries the scheduled request.
 #[test]
 fn snapshot_includes_pending_power_topology() {
@@ -969,7 +997,29 @@ fn snapshot_includes_pending_power_topology() {
         "client B's snapshot should have rehydrated the pending power-topology request",
     );
 
-    // Run the apply tick and verify all three ended up with the same
+    // min_apply_latency floor is 3: the power-topology request was submitted
+    // at tick 0, so apply_at_tick = 3 and it applies on the 3rd force_tick.
+    // Dispatch the two lead-in ticks to both clients so their current_tick
+    // advances to the apply tick in lockstep (each client applies its own
+    // rehydrated/queued entry when its ReceiveTick reaches tick 3). No
+    // AppliedWorldMutation for request 77 fires before the apply tick.
+    for _ in 0..2 {
+        let lead_in = server.force_tick();
+        assert!(
+            !lead_in.iter().any(|o| matches!(
+                o,
+                ServerOutput::SendTick {
+                    world_mutations_applied,
+                    ..
+                } if world_mutations_applied.iter().any(|a| a.request_id == 77)
+            )),
+            "lead-in tick: power-topology not applied yet"
+        );
+        dispatch_to_client(&mut server, &lead_in, handle_a, &mut client_a);
+        dispatch_to_client(&mut server, &lead_in, handle_b, &mut client_b);
+    }
+
+    // Run the apply tick (tick 3) and verify all three ended up with the same
     // power-network state (both request-allocated nodes share one network).
     let tick_outputs = server.force_tick();
     // Intercept the SendTick to capture id_mappings from AppliedWorldMutation
@@ -1848,6 +1898,9 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
             },
         ],
     );
+    // min_apply_latency floor is 3: the AddFactory batch applies on the 3rd tick.
+    h.tick();
+    h.tick();
     h.tick();
 
     let live_ids: Vec<factory_types::FactoryId> = {
@@ -1883,6 +1936,10 @@ fn wire_validation_best_effort_reports_per_op_stale_ref() {
             ],
         },
     });
+    // The remove batch was submitted at tick 3; it applies on its own 3rd
+    // force_tick.
+    let _ = h.server.force_tick();
+    let _ = h.server.force_tick();
     let tick_outputs = h.server.force_tick();
 
     // Assertion: factory[0] IS removed (valid op applied), factory[1] is
@@ -1956,6 +2013,9 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
             },
         }],
     );
+    // min_apply_latency floor is 3: the AddRouter applies on the 3rd tick.
+    h.tick();
+    h.tick();
     h.tick();
 
     let router_id = {
@@ -1990,6 +2050,10 @@ fn wire_validation_stale_router_generation_in_add_edge_surfaces_as_op_failure() 
             }],
         },
     });
+    // The AddEdge batch was submitted at tick 3; it applies on its own 3rd
+    // force_tick.
+    let _ = h.server.force_tick();
+    let _ = h.server.force_tick();
     let tick_outputs = h.server.force_tick();
 
     let applied = tick_outputs.into_iter().find_map(|o| match o {
@@ -2423,7 +2487,10 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
         }],
     );
-    run_tick(&mut server, &mut client_a, &mut client_b);
+    // min_apply_latency floor is 3: each numbered step applies on its 3rd tick.
+    for _ in 0..3 {
+        run_tick(&mut server, &mut client_a, &mut client_b);
+    }
     let original_id = {
         let seg = server.universe().segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
@@ -2445,7 +2512,9 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             cascade: true,
         }],
     );
-    run_tick(&mut server, &mut client_a, &mut client_b);
+    for _ in 0..3 {
+        run_tick(&mut server, &mut client_a, &mut client_b);
+    }
 
     // 3. Add a new factory. The allocator reuses the freed slot and bumps
     //    its generation to 1.
@@ -2458,7 +2527,9 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             spec: FactorySpec::simple(vec![], vec![], 60, 0, 1, cfg),
         }],
     );
-    run_tick(&mut server, &mut client_a, &mut client_b);
+    for _ in 0..3 {
+        run_tick(&mut server, &mut client_a, &mut client_b);
+    }
     let reused_generation = {
         let seg = server.universe().segment(segment_id).unwrap();
         let seg = seg.lock().unwrap();
@@ -2492,7 +2563,9 @@ fn stale_generation_filter_matches_across_server_and_clients() {
             ticks_per_cycle: 30,
         }],
     );
-    run_tick(&mut server, &mut client_a, &mut client_b);
+    for _ in 0..3 {
+        run_tick(&mut server, &mut client_a, &mut client_b);
+    }
     check("stale-ref tick", &server, &client_a, &client_b);
 
     // Run a few more ticks to confirm sustained parity.
@@ -3048,6 +3121,11 @@ mod overlay_prediction {
         );
 
         // Tick to scheduled apply tick.
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
 
@@ -3131,6 +3209,11 @@ mod overlay_prediction {
                 h.dispatch_server_outputs(&server_outputs);
             }
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -3181,6 +3264,11 @@ mod overlay_prediction {
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 2);
 
         // Tick — both apply on same tick.
+        // min_apply_latency floor is 3: both ops submitted at tick 0 apply on
+        // the 3rd tick. Advance the two lead-in ticks (no apply yet), then
+        // capture the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let _ = tick_and_collect_all(&mut h);
         assert_eq!(h.clients[0].1.services().overlay().pending_count(), 0);
     }
@@ -3298,6 +3386,11 @@ mod overlay_prediction {
         // the server N times and only deliver applies on the first).
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
+        // min_apply_latency floor is 3: ops submitted at tick 0 apply on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs_a = outputs_for(&all, handle_a);
         let outputs_b = outputs_for(&all, handle_b);
@@ -3485,6 +3578,11 @@ mod overlay_storage_ops {
             &predictions[0],
             Some(OpPrediction::StorageSetSlot(None)),
         ));
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -3519,6 +3617,11 @@ mod overlay_storage_ops {
             }
             other => panic!("expected Predicted(Some(...)), got {other:?}"),
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -3700,6 +3803,11 @@ mod overlay_storage_ops {
                 h.dispatch_server_outputs(&server_outputs);
             }
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         let mismatches: Vec<_> = outputs
@@ -3827,6 +3935,11 @@ mod overlay_storage_ops {
 
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
+        // min_apply_latency floor is 3: ops submitted at tick 0 apply on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs_a = outputs_for(&all, handle_a);
         let outputs_b = outputs_for(&all, handle_b);
@@ -4097,6 +4210,11 @@ mod overlay_connection_buffer_ops {
             Some(OpPrediction::FactoryBufferPush(leftover)) => assert_eq!(*leftover, 0),
             other => panic!("expected Predicted(0), got {other:?}"),
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -4198,6 +4316,11 @@ mod overlay_connection_buffer_ops {
                 h.dispatch_server_outputs(&server_outputs);
             }
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -4390,6 +4513,11 @@ mod overlay_connection_buffer_ops {
             }
         }
 
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
 
@@ -4459,6 +4587,11 @@ mod overlay_connection_buffer_ops {
 
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
+        // min_apply_latency floor is 3: ops submitted at tick 0 apply on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs_a = outputs_for(&all, handle_a);
         let outputs_b = outputs_for(&all, handle_b);
@@ -4578,7 +4711,7 @@ mod overlay_abort {
     /// across participants. The station is added via `commit_segment_batch`
     /// after segment insertion (SegmentBuilder doesn't support stations).
     fn build_harness_with_station(num_clients: usize) -> TestHarness {
-        build_harness_with_station_floor(num_clients, 1)
+        build_harness_with_station_floor(num_clients, factory_server::DEFAULT_MIN_APPLY_LATENCY)
     }
 
     fn build_harness_with_station_floor(
@@ -4872,6 +5005,11 @@ mod overlay_abort {
             Some(OpPrediction::StationSlotAddItems(new_count)) => assert_eq!(*new_count, 25),
             other => panic!("expected Predicted(25), got {other:?}"),
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -4968,6 +5106,11 @@ mod overlay_abort {
                 h.dispatch_server_outputs(&server_outputs);
             }
         }
+        // min_apply_latency floor is 3: op submitted at tick 0 applies on the
+        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
+        // the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs = outputs_for(&all, h.clients[0].0);
         assert_eq!(
@@ -5106,10 +5249,10 @@ mod overlay_abort {
     #[test]
     fn cancel_unpredictable_only_batch_succeeds_with_empty_overlay() {
         // Cancel requires `cancel_at_tick < apply_at_tick`.
-        // Floor of 2 schedules at apply_at_tick = current+2, leaving
-        // a 1-tick window for the cancel broadcast. Floor is
-        // construction-only.
-        let mut h = build_harness_with_station_floor(1, 2);
+        // Floor of 3 schedules at apply_at_tick = current+3, leaving
+        // a 2-tick window for the cancel broadcast (cancel_at_tick =
+        // min(0+3, 3-1) = 2 < 3). Floor is construction-only.
+        let mut h = build_harness_with_station_floor(1, 3);
         // No observe_station call — predict_one returns None for
         // every op; no overlay entries staged.
 
@@ -5214,6 +5357,11 @@ mod overlay_abort {
 
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
+        // min_apply_latency floor is 3: the racing ops submitted at tick 0
+        // apply on the 3rd tick. Advance the two lead-in ticks (no apply yet),
+        // then capture the apply tick's outputs.
+        tick_and_collect_all(&mut h);
+        tick_and_collect_all(&mut h);
         let all = tick_and_collect_all(&mut h);
         let outputs_a = outputs_for(&all, handle_a);
         let outputs_b = outputs_for(&all, handle_b);
@@ -5606,9 +5754,8 @@ mod subscribe_protocol_tests {
         // Server schedules RemoveWorld(B). Capture the schedule outputs
         // and dispatch them so the client's
         // `scheduled_universe_mutations` queue gets the op for its own
-        // `apply_at_tick = current + 1` drain. Discarding these
-        // skips the apply path
-        // entirely.
+        // `apply_at_tick` drain (delay 1 clamps up to the floor of 3).
+        // Discarding these skips the apply path entirely.
         let (_handle, sched_outs) = server
             .schedule_server_universe_mutation(UniverseOp::RemoveWorld { world_id: world_b }, 1)
             .expect("schedule");
@@ -5632,6 +5779,60 @@ mod subscribe_protocol_tests {
             client: client_handle,
             tick: server.current_tick(),
         });
+
+        // min_apply_latency floor is 3: scheduled at tick 0 (delay clamps up
+        // to 3), the RemoveWorld op applies on the 3rd tick — on BOTH the
+        // server and (via the client's own queued drain in ReceiveTick) the
+        // client. Advance the two lead-in ticks, dispatching each to the
+        // client so its current_tick tracks the server; world_b survives on
+        // both sides until the apply tick. Re-ack each tick.
+        for _ in 0..2 {
+            let lead_in = server.try_tick();
+            for out in &lead_in {
+                match out {
+                    ServerOutput::SendSpatialTick { client: c, spatial } if *c == client_handle => {
+                        let _ = client.process(factory_client::ClientInput::ReceiveSpatialTick {
+                            spatial: spatial.clone(),
+                        });
+                    }
+                    ServerOutput::SendTick {
+                        client: c,
+                        tick,
+                        segment_mutations_applied,
+                        world_mutations_applied,
+                        world_checksums,
+                        ..
+                    } if *c == client_handle => {
+                        let _ = client.process(factory_client::ClientInput::ReceiveTick {
+                            tick: *tick,
+                            segment_mutations_applied: segment_mutations_applied.clone(),
+                            world_mutations_applied: world_mutations_applied.clone(),
+                            world_checksums: world_checksums.clone(),
+                        });
+                        // Lead-in: the op has not reached its apply tick, so
+                        // world_b is still present on the client.
+                        assert!(
+                            client.universe().world(world_b).is_some(),
+                            "lead-in tick: world_b not removed yet",
+                        );
+                    }
+                    _ => {}
+                }
+            }
+            // The RemoveWorld must not have applied on the server yet either.
+            assert!(
+                !lead_in
+                    .iter()
+                    .any(|o| matches!(o, ServerOutput::SendWorldUnsubscribed { .. })),
+                "lead-in tick: RemoveWorld not applied on server yet",
+            );
+            server.process(ServerInput::ClientTickAck {
+                client: client_handle,
+                tick: server.current_tick(),
+            });
+        }
+
+        // Tick 3 (apply_at_tick): the RemoveWorld applies.
         let server_outs = server.try_tick();
 
         // Dispatch the server's tick outputs to the client. The
@@ -6000,7 +6201,12 @@ mod world_removal_cascade_wire_routing {
     /// network — needed by the scheduler-pipeline wire-lockstep test's
     /// mid-stream station re-add, which must replicate
     /// [`add_demander_station`]'s spec over the wire.
-    pub(super) fn build_two_world_drone_server() -> (
+    pub(super) fn build_two_world_drone_server(
+        // Restart-only drone pipeline delay (replaces the removed
+        // `set_drone_pipeline_delay`); the server is paired at the GH
+        // #172 lead-time floor for it.
+        drone_pipeline_delay: factory_types::Ticks,
+    ) -> (
         DedicatedServer,
         WorldId,
         WorldId,
@@ -6032,9 +6238,13 @@ mod world_removal_cascade_wire_routing {
             vec![],
         );
 
-        let mut server = DedicatedServer::new(universe);
+        let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
+            universe,
+            factory_server::min_apply_latency_floor(drone_pipeline_delay),
+            factory_spatial::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
+        );
         // The drone network rides the
-        // server's owned (fresh) `SpatialSim` — first allocate ⇒
+        // server's owned `SpatialSim` — first allocate ⇒
         // deterministic `DroneNetworkId(0)`, the id the stations embed.
         let drone_network = server.spatial_mut().add_drone_network();
         debug_assert_eq!(
@@ -6121,7 +6331,7 @@ mod world_removal_cascade_wire_routing {
         // needs the spatial-side `station_index` correctly seeded for
         // the supplier/demander coordinate split).
         let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
-            build_two_world_drone_server();
+            build_two_world_drone_server(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY);
 
         let client_a_only = ClientHandle(1);
         let _ = register_client(&mut server, client_a_only, &[world_a]);
@@ -6366,12 +6576,12 @@ mod scheduler_pipeline_wire_lockstep {
     /// at that tick.
     #[test]
     fn pipeline_wire_lockstep_with_mid_stream_station_swap() {
-        let (mut server, world_a, world_b, sup_seg, dem_seg, drone_net, dem_net) =
-            build_two_world_drone_server();
         // A real pipeline window: decide@N enqueues at N+1, applies at
-        // enqueue+delay. Set BEFORE the clients join so the resync
-        // context ships the same delay to the mirrors.
-        server.spatial_mut().set_drone_pipeline_delay(3);
+        // enqueue+delay. The delay is restart-only config, set at server
+        // construction so the resync context ships the same delay to the
+        // mirrors.
+        let (mut server, world_a, world_b, sup_seg, dem_seg, drone_net, dem_net) =
+            build_two_world_drone_server(3);
 
         // FULL subscribes to both worlds (full lockstep oracle); SUB
         // to the supplier world only — its deliveries pin the
@@ -6933,27 +7143,42 @@ mod broadcast_filter_tests {
             scheduled
         );
 
-        // Apply-time filter: tick once. SendTick to client_b must have
-        // an empty `segment_mutations_applied` list (the world A
-        // mutation does not concern world B); SendTick to client_a
-        // must include it.
-        let outputs = server.force_tick();
-        let mut a_count = 0;
-        let mut b_count = 0;
-        for o in &outputs {
-            if let ServerOutput::SendTick {
-                client,
-                segment_mutations_applied,
-                ..
-            } = o
-            {
-                if *client == client_a {
-                    a_count = segment_mutations_applied.len();
-                } else if *client == client_b {
-                    b_count = segment_mutations_applied.len();
+        // Apply-time filter: the mutation was submitted at tick 0 and the
+        // min_apply_latency floor is 3, so it applies on the 3rd force_tick.
+        // Count client_a's `segment_mutations_applied` per tick. SendTick to
+        // client_b must always have an empty list (the world A mutation does
+        // not concern world B); SendTick to client_a includes it only on the
+        // apply tick.
+        let count_applied = |outputs: &[ServerOutput]| -> (usize, usize) {
+            let mut a = 0;
+            let mut b = 0;
+            for o in outputs {
+                if let ServerOutput::SendTick {
+                    client,
+                    segment_mutations_applied,
+                    ..
+                } = o
+                {
+                    if *client == client_a {
+                        a = segment_mutations_applied.len();
+                    } else if *client == client_b {
+                        b = segment_mutations_applied.len();
+                    }
                 }
             }
-        }
+            (a, b)
+        };
+
+        // Ticks 1 and 2 are lead-in — nothing applied yet for either client.
+        let (a1, b1) = count_applied(&server.force_tick());
+        assert_eq!(a1, 0, "tick 1: not applied yet");
+        assert_eq!(b1, 0, "tick 1: client_b never sees world A mutations");
+        let (a2, b2) = count_applied(&server.force_tick());
+        assert_eq!(a2, 0, "tick 2: not applied yet");
+        assert_eq!(b2, 0, "tick 2: client_b never sees world A mutations");
+
+        // Tick 3 (apply_at_tick): the mutation applies.
+        let (a_count, b_count) = count_applied(&server.force_tick());
         assert_eq!(
             a_count, 1,
             "client_a must see the world A mutation in SendTick"

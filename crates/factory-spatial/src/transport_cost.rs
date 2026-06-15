@@ -242,9 +242,12 @@ impl TransportCostConfigRegistry {
     }
 
     /// Iterates `(TransportCostConfigId, &TransportCostConfig)` pairs
-    /// in registration order. Used by validation hooks that need to
-    /// re-check existing configs against a changed environmental
-    /// parameter (e.g. `Universe::set_drone_pipeline_delay`).
+    /// in registration order. (Each config is soft-validated against
+    /// `drone_pipeline_delay` at registration time; the delay has no
+    /// runtime setter, though a snapshot / universe-context restore can
+    /// replace both the delay and the registry without re-running these
+    /// checks — see
+    /// [`SpatialSim::add_transport_cost_config`](crate::SpatialSim::add_transport_cost_config).)
     pub fn iter(&self) -> impl Iterator<Item = (TransportCostConfigId, &TransportCostConfig)> {
         self.configs
             .iter()

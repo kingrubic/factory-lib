@@ -146,9 +146,10 @@ pub struct SpatialSegmentMutationScheduled {
     pub operations: Vec<SpatialSegmentOp>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
-    /// Tick when all clients apply the mutation. May equal
-    /// `accepted_at_tick + 1` (immediate) or be further in the
-    /// future (construction delay, configured by the game layer).
+    /// Tick when all clients apply the mutation. At the earliest
+    /// `accepted_at_tick + min_apply_latency` (the GH #172 lead-time
+    /// floor, default 3); further in the future for a larger configured
+    /// floor or per-mutation delay.
     pub apply_at_tick: Ticks,
 }
 
