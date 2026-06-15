@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::cache::{SupplierCache, SupplierCandidate};
 use crate::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
+use crate::sim::ReconfigLockSnapshot;
 use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
 use factory_core::power::node_graph::bump_generation_on_allocate;
@@ -529,13 +530,36 @@ impl DroneNetwork {
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
     ) -> FlightInfoBatch {
+        // No reconfiguration locks (#172 P2) on this entry — the production
+        // scheduler pass uses `schedule_trips_with_locks`, threading the
+        // per-job snapshot. This bare entry (tests / lock-free callers) gates
+        // nothing.
+        self.schedule_trips_with_locks(
+            cost_config,
+            drone_pipeline_delay,
+            &ReconfigLockSnapshot::default(),
+        )
+    }
+
+    /// (#172 P2) `schedule_trips` carrying the frozen supplier
+    /// reconfiguration-lock snapshot the [`fulfill_demand`](Self::fulfill_demand)
+    /// gate consults. The production scheduler pass
+    /// ([`SpatialSim::run_drone_networks_with_pending`]) calls this so a slot
+    /// mid-reconfiguration is skipped as a supplier; [`Self::schedule_trips`]
+    /// delegates here with an empty snapshot.
+    pub(crate) fn schedule_trips_with_locks(
+        &mut self,
+        cost_config: &TransportCostConfig,
+        drone_pipeline_delay: Ticks,
+        reconfig_locks: &ReconfigLockSnapshot,
+    ) -> FlightInfoBatch {
         let mut flights = Vec::new();
 
         // Phase 1: PULL - demanders with available drones
-        flights.extend(self.schedule_pull_trips(cost_config, drone_pipeline_delay));
+        flights.extend(self.schedule_pull_trips(cost_config, drone_pipeline_delay, reconfig_locks));
 
         // Phase 2: PUSH - suppliers with drones for remaining demands
-        flights.extend(self.schedule_push_trips(cost_config, drone_pipeline_delay));
+        flights.extend(self.schedule_push_trips(cost_config, drone_pipeline_delay, reconfig_locks));
 
         flights
     }
@@ -556,6 +580,7 @@ impl DroneNetwork {
         &mut self,
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
+        reconfig_locks: &ReconfigLockSnapshot,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -632,6 +657,7 @@ impl DroneNetwork {
                 cost_config,
                 FlightDirection::Pull,
                 &mut flights,
+                reconfig_locks,
             ) {
                 fulfilled_keys.push(request_id);
                 // Decrement the demander's running budget by exactly
@@ -664,6 +690,7 @@ impl DroneNetwork {
         &mut self,
         cost_config: &TransportCostConfig,
         drone_pipeline_delay: Ticks,
+        reconfig_locks: &ReconfigLockSnapshot,
     ) -> FlightInfoBatch {
         let mut flights = Vec::new();
         let mut fulfilled_keys = Vec::new();
@@ -728,6 +755,7 @@ impl DroneNetwork {
                     cost_config,
                     FlightDirection::Push,
                     &mut flights,
+                    reconfig_locks,
                 ) {
                     fulfilled_keys.push(request_id);
                     break;
@@ -766,7 +794,21 @@ impl DroneNetwork {
         cost_config: &TransportCostConfig,
         direction: FlightDirection,
         flights: &mut FlightInfoBatch,
+        reconfig_locks: &ReconfigLockSnapshot,
     ) -> Option<RequestId> {
+        // (#172 P2) Supplier reconfiguration gate. If the supply slot is
+        // mid-reconfiguration (a scheduled retype whose apply lands within the
+        // withdraw horizon of THIS enqueue tick), skip the match: routing a
+        // flight now would stamp its withdraw at/after the retype and orphan
+        // the paired deposit (#170/#167). `current_tick` here is the enqueue
+        // clock (set via `network.set_tick(enqueue_tick)`), and the snapshot
+        // was pre-filtered to slots blocked at exactly this enqueue tick — so
+        // this is an O(log n) set lookup. Check ONLY the supplier endpoint
+        // (`candidate`), the same in PUSH and PULL; the demander side has a
+        // different (out-of-P2-scope) hazard.
+        if reconfig_locks.is_supplier_locked(candidate.station, candidate.slot) {
+            return None;
+        }
         let trip_cost = cost_config.cost_for_distance(distance).round_trip();
         let energy_cost = trip_cost.energy_cost;
         let travel_ticks = trip_cost.travel_ticks / 2;

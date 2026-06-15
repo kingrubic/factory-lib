@@ -26,8 +26,9 @@ use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
 use factory_types::{
-    DroneNetworkId, FlightId, PortId, RequestId, SegmentId, StationGeneration, StationId,
-    StationRef, StationSlotId, Ticks, TransportCostConfigId, TransportMode, WorldId,
+    DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
+    StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
+    TransportMode, WorldId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use tracing::info_span;
@@ -404,15 +405,61 @@ pub enum FlightStatus {
     DeliveryComplete,
 }
 
+/// (#172 P2) A server-only supplier-endpoint reconfiguration lock the drone
+/// scheduler honors. Stored on [`SpatialSim`] keyed
+/// `(StationRef, StationSlotId, ScheduledMutationHandle)`: the `(station,
+/// slot)` prefix scopes the gate (the lookup is by supplier endpoint), the
+/// handle suffix lets two reconfigs coexist on one slot and lets
+/// cancel / apply-fail cleanup remove exactly one. The gate derives its window
+/// from `apply_at_tick` (`A`) and the captured `drone_pipeline_delay` (`D`) —
+/// there is no stored `lock_start`/`lock_end`, which avoids a decide-frame /
+/// enqueue-frame mix-up.
+///
+/// NOT hashed / serialized / resynced (excluded from `spatial_snapshot` /
+/// `state_hash` by construction, like `last_outputs` / `scheduler_worker`, NOT
+/// the serialized `pending_outputs`): the scheduler is server-only, so the
+/// lock's EFFECT (suppressed flights) already rides the emitted wire flight
+/// set that client mirrors replay — no client/hash plumbing is needed.
+#[derive(Debug, Clone, Copy)]
+struct ReconfigLock {
+    /// The tick the scheduled reconfiguration applies (`A`).
+    apply_at_tick: Ticks,
+}
+
+/// (#172 P2) The frozen set of supplier slots whose routing is suppressed for
+/// one scheduler job. Flattened into [`SchedulerJob`] at the `pre_core`
+/// hand-off so the worker reads a stable input (the canonical lock store stays
+/// on the driver thread). Pre-computed by
+/// [`SpatialSim::snapshot_active_locks`] against the job's `enqueue_tick`: a
+/// supplier `(station, slot)` is blocked iff it has a lock with
+/// `A − D ≤ enqueue_tick ≤ A` (the withdraw-horizon window, in the enqueue
+/// frame). Because `enqueue_tick` and `D` are fixed for the whole job, the
+/// window can be evaluated once at snapshot time, leaving the gate an O(log n)
+/// set lookup.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ReconfigLockSnapshot {
+    blocked_suppliers: BTreeSet<(StationRef, StationSlotId)>,
+}
+
+impl ReconfigLockSnapshot {
+    /// Whether the supplier endpoint `(station, slot)` is reconfiguration-
+    /// locked for this job — the scheduler must skip a match that would source
+    /// a flight from it (routing now would stamp the withdraw at/after the
+    /// retype and orphan the paired deposit, #170/#167).
+    pub(crate) fn is_supplier_locked(&self, station: StationRef, slot: StationSlotId) -> bool {
+        self.blocked_suppliers.contains(&(station, slot))
+    }
+}
+
 /// One hand-off to the persistent scheduler worker. Owns
 /// everything the scheduler pass reads: the frozen per-segment
 /// `collected` snapshot, `Arc` clones of the network list (the worker
 /// owns `DroneNetwork` state from hand-off to join — the documented
 /// ownership contract on [`SpatialSim::drone_networks_iter`]), the two
 /// split clocks (see [`SpatialSim::run_drone_networks_with_pending`]),
-/// the delay, and a clone of the transport-cost registry (small config
+/// the delay, a clone of the transport-cost registry (small config
 /// struct; cloned per hand-off — revisit as `Arc` only if profiling
-/// objects).
+/// objects), and the frozen reconfiguration-lock snapshot (#172 P2).
 struct SchedulerJob {
     collected: CollectedPending,
     networks: Vec<(DroneNetworkId, Arc<Mutex<DroneNetwork>>)>,
@@ -420,6 +467,7 @@ struct SchedulerJob {
     decide_tick: Ticks,
     delay: Ticks,
     registry: TransportCostConfigRegistry,
+    reconfig_locks: ReconfigLockSnapshot,
 }
 
 /// The persistent SpatialSim-owned scheduler worker thread.
@@ -554,6 +602,21 @@ pub struct SpatialSim {
     /// boundary — the worker is always joined before `tick()` returns
     /// (so saves never have an in-flight job). Runtime-only.
     scheduler_job_in_flight: bool,
+    /// (#172 P2) Server-only supplier-endpoint reconfiguration locks the drone
+    /// scheduler honors, keyed
+    /// `(StationRef, StationSlotId, ScheduledMutationHandle)`. Installed at
+    /// schedule-accept ([`Self::install_reconfig_lock`]); flattened per job at
+    /// the `pre_core` hand-off (which also lazy-prunes the now-closed ones,
+    /// [`Self::snapshot_active_locks`]); removed by handle on cancel /
+    /// apply-fail ([`Self::remove_reconfig_locks_for_handle`]) and per station
+    /// on station removal ([`Self::consume_structural`]).
+    ///
+    /// **Runtime-only, never serialized** (excluded from `spatial_snapshot` /
+    /// `state_hash` / `to_save_bytes` / resync by construction, like
+    /// `last_outputs` / `scheduler_worker`): the lock's effect replicates via
+    /// the suppressed wire flights, so it needs no client/hash plumbing.
+    /// Always empty on a client mirror (no scheduler, no installs).
+    reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>,
 }
 
 impl SpatialSim {
@@ -576,6 +639,7 @@ impl SpatialSim {
             pending_outputs: None,
             scheduler_worker: None,
             scheduler_job_in_flight: false,
+            reconfig_locks: BTreeMap::new(),
         }
     }
 
@@ -2236,6 +2300,12 @@ impl SpatialSim {
         // `PortRemoved`; removals are rare user ops so the per-station
         // walk is fine.
         self.scrub_supplier_station_advertisements(station_ref);
+        // (#172 P2) Drop any supplier reconfiguration locks on the removed
+        // station (all slots, all handles). With no live-generation check in
+        // the scheduler hot path, station removal IS the ABA defense: a
+        // reused slot index cannot inherit a removed station's lock.
+        self.reconfig_locks
+            .retain(|(s, _slot, _handle), _| *s != station_ref);
     }
 
     /// Snapshots `(StationRef, DroneNetworkId)` for every live station on
@@ -2650,6 +2720,85 @@ impl SpatialSim {
         collected
     }
 
+    // =================================================================
+    // (#172 P2) Supplier reconfiguration locks. Server-only,
+    // non-serialized. Installed at schedule-accept, honored by the drone
+    // scheduler's `fulfill_demand` supplier gate, lazy-pruned at the
+    // per-tick hand-off, removed on cancel / apply-fail / station-removal.
+    // =================================================================
+
+    /// (#172 P2) Installs a supplier-endpoint reconfiguration lock for a
+    /// scheduled slot retype. Called at schedule-accept for each resolved
+    /// (`Existing`-ref) reconfig op in a scheduled batch; the caller has
+    /// already validated the station ref against core. `apply_at_tick` (`A`)
+    /// is the scheduled mutation's apply tick; the scheduler then refuses to
+    /// route a flight sourced from `(station, slot)` while
+    /// `A − drone_pipeline_delay ≤ enqueue_tick ≤ A` (the withdraw horizon).
+    ///
+    /// Handle-scoped: two overlapping reconfigs on one slot install two locks
+    /// (legal without the #174 accept gate), and cancel / apply-fail cleanup
+    /// removes exactly the affected one. Server-only by contract — never
+    /// called on a client mirror (which runs no scheduler).
+    pub fn install_reconfig_lock(
+        &mut self,
+        station: StationRef,
+        slot: StationSlotId,
+        handle: ScheduledMutationHandle,
+        apply_at_tick: Ticks,
+    ) {
+        self.reconfig_locks
+            .insert((station, slot, handle), ReconfigLock { apply_at_tick });
+    }
+
+    /// (#172 P2) Removes every reconfiguration lock installed under `handle`
+    /// (across all stations/slots of one scheduled mutation). The
+    /// cancel / apply-fail cleanup path: server-only ⇒ immediate removal is
+    /// safe (a cancelled or failed reconfig never applies, so resuming routing
+    /// cannot reopen the phantom).
+    pub fn remove_reconfig_locks_for_handle(&mut self, handle: ScheduledMutationHandle) {
+        self.reconfig_locks.retain(|(_, _, h), _| *h != handle);
+    }
+
+    /// (#172 P2) Number of installed reconfiguration locks. Observability hook
+    /// for tests + the server-side leak debug-assert; not a gameplay API.
+    #[doc(hidden)]
+    pub fn reconfig_lock_count(&self) -> usize {
+        self.reconfig_locks.len()
+    }
+
+    /// (#172 P2) Flattens the still-open reconfiguration locks into a frozen
+    /// per-job [`ReconfigLockSnapshot`] AND lazy-prunes the now-closed ones
+    /// from the canonical store. A lock is:
+    ///
+    /// * **pruned** iff `apply_at_tick < enqueue_tick` — its reconfiguration
+    ///   has already applied in core (before this hand-off), so the window has
+    ///   passed; this is the sole normal-apply removal;
+    /// * otherwise **kept**, and marked **blocking** for this job iff
+    ///   `apply_at_tick ≤ enqueue_tick + drone_pipeline_delay` (equivalently
+    ///   `A − D ≤ enqueue_tick ≤ A`, since a kept lock has `A ≥ enqueue_tick`).
+    ///   A far-future lock (`A > enqueue_tick + D`) is kept but not yet
+    ///   blocking — it starts blocking on a later tick when its window opens.
+    fn snapshot_active_locks(
+        &mut self,
+        enqueue_tick: Ticks,
+        drone_pipeline_delay: Ticks,
+    ) -> ReconfigLockSnapshot {
+        let mut blocked_suppliers = BTreeSet::new();
+        let horizon = enqueue_tick.saturating_add(drone_pipeline_delay);
+        self.reconfig_locks
+            .retain(|(station, slot, _handle), lock| {
+                if lock.apply_at_tick < enqueue_tick {
+                    false
+                } else {
+                    if lock.apply_at_tick <= horizon {
+                        blocked_suppliers.insert((*station, *slot));
+                    }
+                    true
+                }
+            });
+        ReconfigLockSnapshot { blocked_suppliers }
+    }
+
     /// Processes drone networks using pre-collected pending data.
     ///
     /// This variant does not access segments, enabling parallel execution
@@ -2689,6 +2838,7 @@ impl SpatialSim {
         decide_tick: Ticks,
         drone_pipeline_delay: Ticks,
         transport_cost_registry: &TransportCostConfigRegistry,
+        reconfig_locks: &ReconfigLockSnapshot,
     ) -> NetworkOutputs {
         // Scheduler decide-cost (`T_sched`) for the pipeline-overlap
         // analysis (GH #171). Runs on the `drone-scheduler` worker
@@ -2747,9 +2897,15 @@ impl SpatialSim {
             // Look up this network's transport cost config
             let cost_config = transport_cost_registry.get(network.transport_cost_config_id());
 
-            // Ingest demand requests and run scheduling
+            // Ingest demand requests and run scheduling. Pass the frozen
+            // reconfiguration-lock snapshot (#172 P2) so the supplier gate in
+            // `fulfill_demand` skips slots mid-reconfiguration.
             network.ingest_demand_requests(&network_demand_requests);
-            let new_flights = network.schedule_trips(cost_config, drone_pipeline_delay);
+            let new_flights = network.schedule_trips_with_locks(
+                cost_config,
+                drone_pipeline_delay,
+                reconfig_locks,
+            );
             outputs.flights.extend(new_flights);
 
             // Drop pending demands that aged past the network expiry and route a
@@ -2816,6 +2972,7 @@ impl SpatialSim {
                             decide_tick,
                             delay,
                             registry,
+                            reconfig_locks,
                         } = job;
                         let outputs = SpatialSim::run_drone_networks_with_pending(
                             &networks,
@@ -2824,6 +2981,7 @@ impl SpatialSim {
                             decide_tick,
                             delay,
                             &registry,
+                            &reconfig_locks,
                         );
                         if out_tx.send(outputs).is_err() {
                             break;
@@ -5192,6 +5350,21 @@ impl crate::composition::Addon for SpatialSim {
         // hand-off to join), and a registry clone. The worker computes
         // during `core_pre` + the wave + post_core's demand-gen;
         // `post_core`'s tail joins.
+        // (#172 P2) Flatten the open reconfiguration locks into a frozen
+        // snapshot for the worker (a stable, driver-owned input) AND lazy-
+        // prune the now-closed ones from the canonical store. This runs EVERY
+        // tick — not only when a scheduler job is handed off below — so a
+        // network-less or otherwise-idle server cannot accumulate expired
+        // locks (the prune is the sole normal-apply removal). On a client
+        // mirror / lock-free server the store is empty, so it is an O(1)
+        // no-op. No ordering hole: a scheduled reconfig applies in core at
+        // tick `A` (before this hand-off), and this hand-off (`enqueue_tick =
+        // A + 1 > A`) prunes its lock; the last decision the lock must block
+        // (`enqueue_tick = A`) was captured at the PREVIOUS tick's hand-off.
+        let enqueue_tick = current_tick.wrapping_add(1);
+        let delay = self.drone_pipeline_delay;
+        let reconfig_locks = self.snapshot_active_locks(enqueue_tick, delay);
+
         let collected = self.collect_pending_from_segments(core);
         if self.is_client_mirror || (self.drone_networks.is_empty() && collected.is_empty()) {
             drop(collected);
@@ -5204,10 +5377,11 @@ impl crate::composition::Addon for SpatialSim {
             let job = SchedulerJob {
                 collected,
                 networks,
-                enqueue_tick: current_tick.wrapping_add(1),
+                enqueue_tick,
                 decide_tick: current_tick,
-                delay: self.drone_pipeline_delay,
+                delay,
                 registry: self.transport_cost_registry.clone(),
+                reconfig_locks,
             };
             self.hand_off_scheduler_job(job);
         }
@@ -5469,5 +5643,100 @@ impl crate::composition::Addon for SpatialSim {
         // has an in-flight job to serialize. No-op on client mirrors
         // (no hand-off happened).
         self.recv_scheduler_outputs();
+    }
+}
+
+#[cfg(test)]
+mod reconfig_lock_window_tests {
+    //! (#172 P2) Exact window-boundary unit tests for
+    //! [`SpatialSim::snapshot_active_locks`] — the load-bearing gate math, in
+    //! isolation from the timing-fragile real scheduler. Pins
+    //! `block iff A − D ≤ enqueue_tick ≤ A` and `prune iff apply_at <
+    //! enqueue_tick` at the exact tick boundaries, so an off-by-one (e.g.
+    //! `<= horizon` → `< horizon`) is caught.
+    use super::*;
+    use factory_types::{StationId, StationSlotId};
+
+    fn supplier() -> StationRef {
+        StationRef {
+            segment: SegmentId::new(0, 0),
+            local: StationId::new(0),
+        }
+    }
+
+    #[test]
+    fn snapshot_active_locks_window_boundaries() {
+        const D: Ticks = 4;
+        const A: Ticks = 100;
+        let slot = StationSlotId(0);
+        let mut sim = SpatialSim::new();
+        sim.install_reconfig_lock(supplier(), slot, ScheduledMutationHandle(1), A);
+
+        // enqueue = A − D − 1 → withdraw at A − 1 (before the retype): SAFE,
+        // must NOT block; the lock is kept (still open).
+        let snap = sim.snapshot_active_locks(A - D - 1, D);
+        assert!(
+            !snap.is_supplier_locked(supplier(), slot),
+            "A − D − 1 must NOT block (its withdraw fires at A − 1, before the retype)",
+        );
+        assert_eq!(sim.reconfig_lock_count(), 1, "far-from-window lock is kept");
+
+        // enqueue = A − D → withdraw at A (== retype tick): UNSAFE, must block.
+        // This is the boundary an `apply_at <= horizon` → `< horizon` bug
+        // would wrongly let through.
+        let snap = sim.snapshot_active_locks(A - D, D);
+        assert!(
+            snap.is_supplier_locked(supplier(), slot),
+            "A − D must block (its withdraw fires at A, racing the retype)",
+        );
+        assert_eq!(sim.reconfig_lock_count(), 1);
+
+        // enqueue = A → the conservative upper bound: must block, kept.
+        let snap = sim.snapshot_active_locks(A, D);
+        assert!(
+            snap.is_supplier_locked(supplier(), slot),
+            "A must block (conservative upper bound)",
+        );
+        assert_eq!(
+            sim.reconfig_lock_count(),
+            1,
+            "lock kept while apply_at >= enqueue_tick"
+        );
+
+        // enqueue = A + 1 → the window has passed: must NOT block, and the
+        // lock is lazy-pruned (apply_at < enqueue_tick).
+        let snap = sim.snapshot_active_locks(A + 1, D);
+        assert!(
+            !snap.is_supplier_locked(supplier(), slot),
+            "A + 1 is past the window — must not block",
+        );
+        assert_eq!(
+            sim.reconfig_lock_count(),
+            0,
+            "the lock is lazy-pruned once apply_at < enqueue_tick",
+        );
+    }
+
+    #[test]
+    fn snapshot_active_locks_scopes_to_the_locked_endpoint() {
+        const D: Ticks = 2;
+        const A: Ticks = 50;
+        let mut sim = SpatialSim::new();
+        sim.install_reconfig_lock(supplier(), StationSlotId(0), ScheduledMutationHandle(1), A);
+        let snap = sim.snapshot_active_locks(A, D);
+
+        assert!(snap.is_supplier_locked(supplier(), StationSlotId(0)));
+        assert!(
+            !snap.is_supplier_locked(supplier(), StationSlotId(1)),
+            "a different slot on the same station is not locked",
+        );
+        let other_station = StationRef {
+            segment: SegmentId::new(0, 0),
+            local: StationId::new(1),
+        };
+        assert!(
+            !snap.is_supplier_locked(other_station, StationSlotId(0)),
+            "a different station is not locked",
+        );
     }
 }

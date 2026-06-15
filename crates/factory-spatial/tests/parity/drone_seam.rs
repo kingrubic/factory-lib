@@ -19,8 +19,8 @@ use factory_spatial::SpatialSim;
 use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
-    DroneNetworkId, FlightId, ItemType, Power, RequestId, SegmentId, StationId, StationRef,
-    StationSlotId, TransportMode,
+    DroneNetworkId, FlightId, ItemType, Power, RequestId, ScheduledMutationHandle, SegmentId,
+    StationId, StationRef, StationSlotId, Ticks, TransportMode,
 };
 
 const ITEM: ItemType = 1;
@@ -189,6 +189,79 @@ fn station_removal_mid_flight() {
         }
     });
     assert_or_record("station_removal_mid_flight", &traj);
+}
+
+/// (#172 P2) A supplier-slot retype scheduled mid-flight with a
+/// reconfiguration lock installed. At `RECONFIG_AT` the lock is installed
+/// (simulating the server's schedule-accept) with `apply_at_tick = A`; the
+/// supplier gate then suppresses routing across the withdraw horizon
+/// `[A − D, A]` so no flight's withdraw can race the retype that applies at
+/// `A` (the #170/#167 phantom: an orphaned `PortDeposit` after a skipped
+/// cross-item withdraw). New golden — P2 changes the scheduler's routing in
+/// the lock window and retypes the supplier at `A` (so the existing 7 goldens,
+/// which schedule no reconfig, stay byte-identical while this one records the
+/// lock-aware trajectory). Both execution modes record identical state because
+/// the lock is server-only deterministic state read off `apply_at_tick`.
+fn run_reconfig_mid_flight(thread_count: usize, golden: &str) {
+    // A different item so the post-retype supplier no longer matches the
+    // ITEM demanders — routing stops cleanly after the retype.
+    const OTHER_ITEM: ItemType = ITEM + 1;
+    const RECONFIG_AT: Ticks = 60;
+    // ≥ drone_pipeline_delay + 2 (the P1 floor); default delay D = 1.
+    const DELAY: Ticks = 4;
+    let apply_at = RECONFIG_AT + DELAY;
+    let supplier_seg = SegmentId::new(0, 0);
+    let supplier = StationRef {
+        segment: supplier_seg,
+        local: StationId::new(0),
+    };
+    let handle = ScheduledMutationHandle(1);
+    let mut installed = false;
+    let mut applied = false;
+
+    let (u, s) = build_drone_universe(thread_count);
+    let traj = record(u, s, DRONE_TICK_COUNT, |u, s, _tick| {
+        let ct = u.current_tick();
+        if ct == RECONFIG_AT && !installed {
+            // Server schedule-accept: install the supplier reconfiguration lock.
+            s.install_reconfig_lock(supplier, StationSlotId(0), handle, apply_at);
+            installed = true;
+        }
+        if ct == apply_at && !applied {
+            // The scheduled mutation applies at A (before this tick's
+            // scheduler hand-off prunes the now-closed lock). Retype A→B
+            // through the scheduled commit path (the op-gate accepts it).
+            let mut batch = SegmentMutationBatch::new();
+            batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(OTHER_ITEM));
+            s.commit_segment_batch_paired_scheduled(u, supplier_seg, batch)
+                .expect("supplier segment exists")
+                .expect("scheduled retype commits");
+            applied = true;
+        }
+    });
+    // The lock must have been installed and the retype applied — a degenerate
+    // golden (window never reached) would silently pass.
+    assert!(installed, "reconfig lock was never installed");
+    assert!(applied, "scheduled retype was never applied");
+    assert_or_record(golden, &traj);
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn reconfig_mid_flight_sequential() {
+    run_reconfig_mid_flight(1, "reconfig_mid_flight_seq");
+}
+
+#[cfg_attr(
+    not(feature = "wake-trace"),
+    ignore = "parity wake_traj oracle requires --features wake-trace (run under --all-features)"
+)]
+#[test]
+fn reconfig_mid_flight_parallel4() {
+    run_reconfig_mid_flight(4, "reconfig_mid_flight_par4");
 }
 
 /// Two-world cross-world PUSH topology: world A holds the PUSH-enabled
