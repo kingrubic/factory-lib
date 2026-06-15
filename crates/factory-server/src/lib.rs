@@ -51,7 +51,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{Universe, UniverseContext, apply_world_ops};
+use factory_core::world::{StationIdRef, Universe, UniverseContext, apply_world_ops};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -71,7 +71,7 @@ use factory_spatial::{ActiveFlight, NetworkOutputs, SpatialSim};
 use factory_spatial_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
-use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
+use factory_types::{ClientRequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId};
 use tracing::{debug, info, warn};
 
 /// Unique identifier for a connected client.
@@ -670,6 +670,15 @@ pub enum ScheduleError {
         current_tick: Ticks,
         requested_delay: Ticks,
     },
+    /// (#172 P2) A scheduled batch retypes a station slot via a cross-batch
+    /// (`PendingInScheduled`) reference. The referenced station may not exist
+    /// yet at this batch's accept tick, so the supplier reconfiguration lock
+    /// cannot be installed before the drain window opens — leaving a dispatch
+    /// window the P2 install can't cover. Rejected; schedule the station's
+    /// creation and its reconfiguration in separate batches (the creator
+    /// applies first, then the reconfig references it as `External`). A future
+    /// phase that installs at creator-resolve time may lift this.
+    CrossBatchReconfigUnsupported { segment: SegmentId },
 }
 
 /// Failures when cancelling a scheduled mutation via
@@ -1183,8 +1192,14 @@ impl DedicatedServer {
         ops: Vec<SegmentOp>,
         delay: Ticks,
     ) -> Result<(ScheduledMutationHandle, Vec<ServerOutput>), ScheduleError> {
-        self.server
-            .schedule_server_mutation(self.host.universe(), world_id, segment, ops, delay)
+        self.server.schedule_server_mutation(
+            self.host.universe(),
+            &mut self.spatial,
+            world_id,
+            segment,
+            ops,
+            delay,
+        )
     }
 
     /// Injects a server-origin scheduled power-topology request. Forwards
@@ -1224,6 +1239,7 @@ impl DedicatedServer {
     ) -> Result<Vec<ServerOutput>, CancelError> {
         self.server.cancel_scheduled(
             self.host.universe(),
+            &mut self.spatial,
             handle,
             CancellationReason::ServerRequested,
         )
@@ -1331,6 +1347,7 @@ impl ServerSubsystem {
     pub fn schedule_server_mutation(
         &mut self,
         universe: &Universe,
+        spatial: &mut SpatialSim,
         world_id: WorldId,
         segment: SegmentId,
         ops: Vec<SegmentOp>,
@@ -1369,6 +1386,16 @@ impl ServerSubsystem {
                 })?;
         let handle = self.allocate_handle();
         let origin = ScheduledMutationOrigin::Server;
+
+        // (#172 P2) Install supplier reconfiguration locks for any slot retype
+        // in this batch BEFORE it is stored/broadcast. A cross-batch
+        // (`PendingInScheduled`) retype ref rejects the schedule (the reject
+        // precedes any install, so nothing leaks).
+        if install_reconfig_locks_for_batch(universe, spatial, segment, &ops, handle, apply_at_tick)
+            .is_err()
+        {
+            return Err(ScheduleError::CrossBatchReconfigUnsupported { segment });
+        }
 
         let wire = SegmentMutationScheduled {
             request_id: 0,
@@ -1706,6 +1733,7 @@ impl ServerSubsystem {
     fn cancel_client_handles(
         &mut self,
         universe: &Universe,
+        spatial: &mut SpatialSim,
         client: ClientHandle,
     ) -> Vec<ServerOutput> {
         // Collect scheduled handles first so we aren't mutating
@@ -1724,7 +1752,12 @@ impl ServerSubsystem {
         for handle in scheduled_handles {
             // Disconnect is the authoritative cancel reason: this is a
             // server-driven teardown for a client that went away.
-            match self.cancel_scheduled(universe, handle, CancellationReason::ServerRequested) {
+            match self.cancel_scheduled(
+                universe,
+                spatial,
+                handle,
+                CancellationReason::ServerRequested,
+            ) {
                 Ok(mut o) => outputs.append(&mut o),
                 Err(_) => {
                     // Handle transitioned between the iteration snapshot
@@ -1768,6 +1801,7 @@ impl ServerSubsystem {
     pub fn cancel_scheduled(
         &mut self,
         universe: &Universe,
+        spatial: &mut SpatialSim,
         handle: ScheduledMutationHandle,
         reason: CancellationReason,
     ) -> Result<Vec<ServerOutput>, CancelError> {
@@ -1915,6 +1949,11 @@ impl ServerSubsystem {
             }
         };
         self.handle_index.remove(&handle);
+        // (#172 P2) Drop any supplier reconfiguration locks this handle
+        // installed: a cancelled reconfig never applies, so the scheduler can
+        // safely resume routing immediately (server-only ⇒ no lockstep
+        // concern). A no-op for non-segment / non-reconfig handles.
+        spatial.remove_reconfig_locks_for_handle(handle);
         debug!(
             "Cancelled scheduled entry handle={:?} family={:?} tick={} (reason={:?})",
             handle, family, tick, reason
@@ -2140,16 +2179,22 @@ impl<'a> ServerView<'a> {
             }
             ServerInput::ClientDisconnected { client } => {
                 self.server.clients.remove(&client);
-                let outputs = self.server.cancel_client_handles(self.universe, client);
+                let outputs =
+                    self.server
+                        .cancel_client_handles(self.universe, self.spatial, client);
                 info!("Client {:?} disconnected", client);
                 outputs
             }
             ServerInput::ClientConnected { client } => {
                 handle_client_connected_impl(self.universe, self.server, self.spatial, client)
             }
-            ServerInput::ClientMutation { client, request } => {
-                handle_client_mutation_impl(self.universe, self.server, client, request)
-            }
+            ServerInput::ClientMutation { client, request } => handle_client_mutation_impl(
+                self.universe,
+                self.server,
+                self.spatial,
+                client,
+                request,
+            ),
             ServerInput::ClientPowerTopology { client, request } => {
                 handle_client_power_topology_impl(self.universe, self.server, client, request)
             }
@@ -2157,7 +2202,13 @@ impl<'a> ServerView<'a> {
                 handle_client_spatial_mutation_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientCancelScheduledMutation { client, cancel } => {
-                handle_client_cancel_scheduled_impl(self.universe, self.server, client, cancel)
+                handle_client_cancel_scheduled_impl(
+                    self.universe,
+                    self.server,
+                    self.spatial,
+                    client,
+                    cancel,
+                )
             }
             ServerInput::ClientRequestResync {
                 client,
@@ -2177,7 +2228,13 @@ impl<'a> ServerView<'a> {
                 handle_client_subscribe_world_impl(self.universe, self.server, client, request)
             }
             ServerInput::ClientUnsubscribeWorld { client, request } => {
-                handle_client_unsubscribe_world_impl(self.universe, self.server, client, request)
+                handle_client_unsubscribe_world_impl(
+                    self.universe,
+                    self.server,
+                    self.spatial,
+                    client,
+                    request,
+                )
             }
         }
     }
@@ -2614,6 +2671,7 @@ fn handle_client_subscribe_world_impl(
 fn handle_client_unsubscribe_world_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
     client: ClientHandle,
     request: UnsubscribeWorld,
 ) -> Vec<ServerOutput> {
@@ -2676,7 +2734,12 @@ fn handle_client_unsubscribe_world_impl(
 
     let mut outputs: Vec<ServerOutput> = Vec::new();
     for handle in handles_to_cancel {
-        match server.cancel_scheduled(universe, handle, CancellationReason::ClientRequested) {
+        match server.cancel_scheduled(
+            universe,
+            spatial,
+            handle,
+            CancellationReason::ClientRequested,
+        ) {
             Ok(cancel_outputs) => outputs.extend(cancel_outputs),
             Err(err) => {
                 // Should not happen — the entry was just observed in the
@@ -2902,10 +2965,63 @@ fn handle_client_request_resync_impl(
     outputs
 }
 
+/// (#172 P2) Install supplier reconfiguration locks for the slot-retype ops
+/// (`SetStationSlotItemType` / `SetStationSlotMode`) in a scheduled segment
+/// batch, so the drone scheduler stops routing from those supply slots across
+/// each retype's withdraw horizon (`[apply_at − D, apply_at]`) and no flight's
+/// withdraw can race the retype (#170/#167).
+///
+/// Returns `Err(())` if any retype targets a cross-batch (`PendingInScheduled`)
+/// station — that station may not exist at this batch's accept, so the lock
+/// can't be placed; the caller rejects the whole schedule (and, because the
+/// reject happens before any install, nothing leaks). Intra-batch `Pending`
+/// refs are skipped (the add + reconfig apply atomically, so no slot exists
+/// mid-window). `External` refs to a live, generation-matching station get a
+/// lock keyed by `handle`; a stale/absent ref needs none (its reconfig is
+/// dropped at apply), and ABA *after* accept is handled by the station-removal
+/// cleanup in `SpatialSim::consume_structural`.
+///
+/// MUST run before the batch is stored/broadcast so a rejected schedule leaves
+/// no locks behind.
+fn install_reconfig_locks_for_batch(
+    universe: &Universe,
+    spatial: &mut SpatialSim,
+    segment: SegmentId,
+    ops: &[SegmentOp],
+    handle: ScheduledMutationHandle,
+    apply_at_tick: Ticks,
+) -> Result<(), ()> {
+    // First pass: a cross-batch retype rejects the whole schedule, so detect it
+    // before installing anything; collect the installable `External` targets.
+    let mut targets: Vec<(StationRef, StationSlotId)> = Vec::new();
+    for op in ops {
+        let (station, slot) = match op {
+            SegmentOp::SetStationSlotItemType { station, slot, .. }
+            | SegmentOp::SetStationSlotMode { station, slot, .. } => (station, *slot),
+            _ => continue,
+        };
+        match station {
+            StationIdRef::PendingInScheduled { .. } => return Err(()),
+            StationIdRef::Pending(_) => {}
+            StationIdRef::External { id, generation } => {
+                let r = StationRef::new(segment, *id);
+                if universe.validate_station_ref(r, generation.raw()).is_ok() {
+                    targets.push((r, slot));
+                }
+            }
+        }
+    }
+    for (r, slot) in targets {
+        spatial.install_reconfig_lock(r, slot, handle, apply_at_tick);
+    }
+    Ok(())
+}
+
 /// Free-function helper: validate and schedule a client mutation.
 fn handle_client_mutation_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
     client: ClientHandle,
     request: SegmentMutationRequest,
 ) -> Vec<ServerOutput> {
@@ -2974,6 +3090,33 @@ fn handle_client_mutation_impl(
 
     let handle = server.allocate_handle();
     let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
+
+    // (#172 P2) Install supplier reconfiguration locks for any slot retype in
+    // this batch BEFORE it is stored/broadcast. A cross-batch
+    // (`PendingInScheduled`) retype ref rejects the schedule (nothing installed).
+    if install_reconfig_locks_for_batch(
+        universe,
+        spatial,
+        request.segment_id,
+        &request.operations,
+        handle,
+        apply_at_tick,
+    )
+    .is_err()
+    {
+        return vec![ServerOutput::RejectMutation {
+            client,
+            rejection: SegmentMutationRejected {
+                request_id: request.request_id,
+                error: SegmentMutationErrorKind::InvalidOperation {
+                    reason: "cross-batch (PendingInScheduled) station reconfiguration is not \
+                             supported — schedule the station's creation and its reconfiguration \
+                             in separate batches"
+                        .to_string(),
+                },
+            },
+        }];
+    }
 
     let wire = SegmentMutationScheduled {
         request_id: request.request_id,
@@ -3275,6 +3418,7 @@ fn handle_client_spatial_mutation_impl(
 fn handle_client_cancel_scheduled_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
     client: ClientHandle,
     cancel: CancelScheduledMutation,
 ) -> Vec<ServerOutput> {
@@ -3329,6 +3473,7 @@ fn handle_client_cancel_scheduled_impl(
             // branch above for safety.
             match server.cancel_scheduled(
                 universe,
+                spatial,
                 cancel.handle,
                 CancellationReason::ClientRequested,
             ) {
@@ -3899,7 +4044,7 @@ fn execute_tick_impl(
     outputs.extend(universe_side_effect_outputs);
 
     // Drift detection — check after building tick outputs
-    let drift_outputs = check_client_drift_impl(universe, server, current);
+    let drift_outputs = check_client_drift_impl(universe, server, spatial, current);
     outputs.extend(drift_outputs);
 
     // TickCompleted event
@@ -4515,6 +4660,7 @@ fn filter_drone_outputs_for_client(
 fn check_client_drift_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
+    spatial: &mut SpatialSim,
     current: Ticks,
 ) -> Vec<ServerOutput> {
     let mut outputs = Vec::new();
@@ -4553,7 +4699,7 @@ fn check_client_drift_impl(
         .collect();
     for client in timed_out_clients {
         server.clients.remove(&client);
-        outputs.extend(server.cancel_client_handles(universe, client));
+        outputs.extend(server.cancel_client_handles(universe, spatial, client));
     }
 
     outputs
@@ -5519,7 +5665,12 @@ mod tests {
         let view = subsystem.view_mut();
         let cancels = view
             .server
-            .cancel_scheduled(view.universe, handle, CancellationReason::ServerRequested)
+            .cancel_scheduled(
+                view.universe,
+                view.spatial,
+                handle,
+                CancellationReason::ServerRequested,
+            )
             .expect("cancel should succeed");
         assert_eq!(cancels.len(), 1);
         match &cancels[0] {

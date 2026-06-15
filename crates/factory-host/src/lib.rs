@@ -503,10 +503,12 @@ impl ListenHost {
         ),
         ScheduleError,
     > {
-        let universe = self.client.universe();
+        // (#172 P2) Disjoint (&Universe, &mut SpatialSim) split so the schedule
+        // path can install supplier reconfiguration locks alongside the server.
+        let (universe, spatial) = self.client.universe_and_spatial_mut();
         let (handle, outputs) = self
             .server
-            .schedule_server_mutation(universe, world_id, segment, ops, delay)?;
+            .schedule_server_mutation(universe, spatial, world_id, segment, ops, delay)?;
         Ok((handle, translate_server_outputs(outputs)))
     }
 
@@ -540,8 +542,10 @@ impl ListenHost {
         &mut self,
         handle: factory_protocol::ScheduledMutationHandle,
     ) -> Result<Vec<LocalClientEvent>, CancelError> {
+        let (universe, spatial) = self.client.universe_and_spatial_mut();
         let outputs = self.server.cancel_scheduled(
-            self.client.universe(),
+            universe,
+            spatial,
             handle,
             CancellationReason::ServerRequested,
         )?;
