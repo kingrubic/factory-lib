@@ -607,9 +607,11 @@ pub struct SpatialSim {
     /// `(StationRef, StationSlotId, ScheduledMutationHandle)`. Installed at
     /// schedule-accept ([`Self::install_reconfig_lock`]); flattened per job at
     /// the `pre_core` hand-off (which also lazy-prunes the now-closed ones,
-    /// [`Self::snapshot_active_locks`]); removed by handle on cancel /
-    /// apply-fail ([`Self::remove_reconfig_locks_for_handle`]) and per station
-    /// on station removal ([`Self::consume_structural`]).
+    /// [`Self::snapshot_active_locks`]); removed by handle on cancel
+    /// ([`Self::remove_reconfig_locks_for_handle`]) and per station on station
+    /// removal ([`Self::consume_structural`]). Apply (success OR failure) needs
+    /// no explicit hook: by the reconfig's apply tick the lazy-prune has
+    /// already dropped the lock (its window has passed).
     ///
     /// **Runtime-only, never serialized** (excluded from `spatial_snapshot` /
     /// `state_hash` / `to_save_bytes` / resync by construction, like
@@ -2751,10 +2753,12 @@ impl SpatialSim {
     }
 
     /// (#172 P2) Removes every reconfiguration lock installed under `handle`
-    /// (across all stations/slots of one scheduled mutation). The
-    /// cancel / apply-fail cleanup path: server-only ⇒ immediate removal is
-    /// safe (a cancelled or failed reconfig never applies, so resuming routing
-    /// cannot reopen the phantom).
+    /// (across all stations/slots of one scheduled mutation). The cancel
+    /// cleanup path: server-only ⇒ immediate removal is safe (a cancelled
+    /// reconfig never applies, so resuming routing cannot reopen the phantom).
+    /// Apply-failure needs no call here — the failed reconfig's apply tick has
+    /// passed, so the next-tick `snapshot_active_locks` hand-off lazy-prunes
+    /// the lock.
     pub fn remove_reconfig_locks_for_handle(&mut self, handle: ScheduledMutationHandle) {
         self.reconfig_locks.retain(|(_, _, h), _| *h != handle);
     }

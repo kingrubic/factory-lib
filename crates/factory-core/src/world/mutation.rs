@@ -2717,14 +2717,16 @@ impl<'a> SegmentMutation<'a> {
     /// applies under [`ApplyContext::Scheduled`] so station-slot retypes
     /// (item-type / mode) are accepted rather than rejected by the op-gate.
     ///
-    /// Internal: this is the scheduled-mutation seam, not a casually
+    /// Internal (test-only): the scheduled-mutation seam, not a casually
     /// selectable flag. Production reconfig ops ride the wire (which always
-    /// schedules); this entry exists for the wire executor's path and for
-    /// `factory-core` inline tests that exercise retype-apply mechanics
-    /// directly.
-    #[doc(hidden)]
+    /// schedules and applies via the real registry); this `with_unlimited`
+    /// convenience exists only for `factory-core` inline tests that exercise
+    /// retype-apply mechanics directly. `#[cfg(test)]` so it is compiled out of
+    /// every production build — no caller (in- or cross-crate) can select
+    /// `Scheduled` (a 0-lead retype, bypassing the #172 server lock) through it.
+    #[cfg(test)]
     #[allow(clippy::result_large_err)]
-    pub fn commit_default_scheduled(self) -> Result<CommitResult, CommitFailures> {
+    pub(crate) fn commit_default_scheduled(self) -> Result<CommitResult, CommitFailures> {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
         self.commit_with_context(&registry, ApplyContext::Scheduled)
     }
