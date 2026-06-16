@@ -613,64 +613,94 @@ impl DroneNetwork {
                 continue;
             };
 
-            let supplier_match = self.supplier_cache.find_supplier_any_global_position(
-                request.item_type,
-                request.quantity.min(request.min_batch),
-                demander_coords,
-                &self.station_coords,
-            );
+            // (#178) Enumerate suppliers in scheduler-preference order (the
+            // same ranking `find_supplier_any_global_position` returns the
+            // single best of, but ALL of them) so a reconfiguration-locked
+            // best supplier falls back to the next-best, mirroring PUSH's
+            // iterate-and-skip. The first element equals the pre-#178 single
+            // best, and ONLY reconfiguration-locked candidates are skipped —
+            // the first non-locked candidate is handled exactly as before
+            // (today's transport-mode / min_batch give-up preserved), so this
+            // pass stays byte-identical whenever no lock is hit.
+            let candidates_sorted = self
+                .supplier_cache
+                .find_suppliers_any_global_position_sorted(
+                    request.item_type,
+                    request.quantity.min(request.min_batch),
+                    demander_coords,
+                    &self.station_coords,
+                );
 
-            let Some(candidate) = supplier_match else {
-                continue;
-            };
-
-            let distance = TransportDistance::between(&demander_coords, &candidate.coordinates);
-
-            // Read the demander's current per-pass budget.
-            let budget = demander_budget.entry(request.demander).or_insert((
-                request.available_local_drones,
-                request.available_global_drones,
-                request.available_energy,
-            ));
-            let has_local = budget.0 > 0;
-            let has_global = budget.1 > 0;
-            let avail_energy = budget.2;
-
-            let Some(transport_mode) =
-                cost_config.determine_transport_mode(distance, has_local, has_global, avail_energy)
-            else {
-                continue;
-            };
-
-            // PULL: demander dispatches and owns the drone.
-            if let Some(request_id) = Self::fulfill_demand(
-                &mut self.flight_arrays,
-                &mut self.supplier_cache,
-                self.id,
-                self.current_tick,
-                drone_pipeline_delay,
-                &request,
-                &candidate,
-                demander_coords,
-                distance,
-                transport_mode,
-                cost_config,
-                FlightDirection::Pull,
-                &mut flights,
-                reconfig_locks,
-            ) {
-                fulfilled_keys.push(request_id);
-                // Decrement the demander's running budget by exactly
-                // what fulfill_demand booked.
-                let energy_cost = cost_config
-                    .cost_for_distance(distance)
-                    .round_trip()
-                    .energy_cost;
-                match transport_mode {
-                    TransportMode::Local => budget.0 = budget.0.saturating_sub(1),
-                    TransportMode::Global => budget.1 = budget.1.saturating_sub(1),
+            for candidate in candidates_sorted {
+                // (#178) Skip a reconfiguration-locked supplier and try the
+                // next-best. `fulfill_demand` gates the lock internally too,
+                // but this pre-check is what enables the fallback: an internal
+                // `None` is indistinguishable from a min_batch reject (which
+                // must NOT fall back — that would change non-locked behavior).
+                if reconfig_locks.is_supplier_locked(candidate.station, candidate.slot) {
+                    continue;
                 }
-                budget.2 = budget.2.saturating_sub(energy_cost);
+
+                let distance = TransportDistance::between(&demander_coords, &candidate.coordinates);
+
+                // Read the demander's current per-pass budget.
+                let budget = demander_budget.entry(request.demander).or_insert((
+                    request.available_local_drones,
+                    request.available_global_drones,
+                    request.available_energy,
+                ));
+                let has_local = budget.0 > 0;
+                let has_global = budget.1 > 0;
+                let avail_energy = budget.2;
+
+                let Some(transport_mode) = cost_config.determine_transport_mode(
+                    distance,
+                    has_local,
+                    has_global,
+                    avail_energy,
+                ) else {
+                    // Transport-mode infeasible for the demander's budget —
+                    // give up on this demand (pre-#178 behavior; the fallback
+                    // is for locks only, not for mode/quantity rejection).
+                    break;
+                };
+
+                // PULL: demander dispatches and owns the drone.
+                if let Some(request_id) = Self::fulfill_demand(
+                    &mut self.flight_arrays,
+                    &mut self.supplier_cache,
+                    self.id,
+                    self.current_tick,
+                    drone_pipeline_delay,
+                    &request,
+                    &candidate,
+                    demander_coords,
+                    distance,
+                    transport_mode,
+                    cost_config,
+                    FlightDirection::Pull,
+                    &mut flights,
+                    reconfig_locks,
+                ) {
+                    fulfilled_keys.push(request_id);
+                    // Decrement the demander's running budget by exactly
+                    // what fulfill_demand booked.
+                    let energy_cost = cost_config
+                        .cost_for_distance(distance)
+                        .round_trip()
+                        .energy_cost;
+                    match transport_mode {
+                        TransportMode::Local => budget.0 = budget.0.saturating_sub(1),
+                        TransportMode::Global => budget.1 = budget.1.saturating_sub(1),
+                    }
+                    budget.2 = budget.2.saturating_sub(energy_cost);
+                }
+
+                // The first non-locked candidate decides this demand —
+                // whether it fulfilled or was rejected for quantity. Only a
+                // reconfiguration lock (the `continue` above) advances to the
+                // next candidate.
+                break;
             }
         }
 

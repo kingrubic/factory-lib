@@ -34,6 +34,8 @@ const ITEM_A: ItemType = 1;
 const ITEM_B: ItemType = 2;
 const SUPPLIER_SEG: SegmentId = SegmentId::new(0, 0);
 const DEMANDER_SEG: SegmentId = SegmentId::new(1, 0);
+/// (#178) Second supplier segment for the PULL fallback test.
+const SUPPLIER_SEG_2: SegmentId = SegmentId::new(2, 0);
 const POWER: Power = 5_000;
 
 fn supplier_ref() -> StationRef {
@@ -88,6 +90,65 @@ fn build_pull_pair(
         TEST_CFG,
     );
     (universe, spatial)
+}
+
+/// (#178) PULL topology with TWO same-world suppliers of `ITEM_A`:
+/// `SUPPLIER_SEG` (local distance 10 to the demander ⇒ the scheduler's best
+/// PULL pick) and `SUPPLIER_SEG_2` (local distance 20 ⇒ the fallback), plus a
+/// demander that owns drones. Both suppliers are stocked, so the only reason
+/// the scheduler would skip the best is a reconfiguration lock.
+fn build_pull_two_suppliers(delay: Ticks) -> (Universe, SpatialSim, SegmentId, SegmentId) {
+    let mut universe = Universe::new_sequential();
+    let mut spatial = SpatialSim::with_pipeline_delay(delay);
+    let world = universe.add_world(WorldCoords::default());
+    let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+
+    let (sup0_node, sup0_net) = add_power_network_in(&mut universe, world, POWER);
+    let (sup1_node, sup1_net) = add_power_network_in(&mut universe, world, POWER);
+    let (_dem_node, dem_net) = add_power_network_in(&mut universe, world, POWER);
+    let drone_net = spatial.add_drone_network();
+
+    // Supplier A: local distance 10 to the demander.
+    let sup0_seg = build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SUPPLIER_SEG,
+        sup0_node,
+        sup0_net,
+        drone_net,
+        ITEM_A,
+        GlobalPosition::at_origin(10, 0),
+        2000,
+        TEST_CFG,
+    );
+    // Supplier B: same world, local distance 20.
+    let sup1_seg = build_drone_supplier_segment(
+        &mut spatial,
+        &mut universe,
+        world,
+        SUPPLIER_SEG_2,
+        sup1_node,
+        sup1_net,
+        drone_net,
+        ITEM_A,
+        GlobalPosition::at_origin(0, 0),
+        2000,
+        TEST_CFG,
+    );
+    build_drone_demander_segment_with_drones(
+        &mut spatial,
+        &mut universe,
+        world,
+        DEMANDER_SEG,
+        dem_net,
+        drone_net,
+        ITEM_A,
+        GlobalPosition::at_origin(20, 0),
+        50,
+        TEST_CFG,
+    );
+    (universe, spatial, sup0_seg, sup1_seg)
 }
 
 fn supplier_slot_item_type(universe: &Universe) -> Option<ItemType> {
@@ -303,5 +364,91 @@ fn reconfig_lock_cleared_on_station_removal() {
         spatial.reconfig_lock_count(),
         0,
         "station removal must drop the removed station's reconfig locks",
+    );
+}
+
+/// (#178) PULL fallback past a reconfiguration-locked supplier. With the BEST
+/// supplier (`SUPPLIER_SEG`, the closest) held perpetually under a
+/// reconfiguration lock, the demander must fall back to the alternative
+/// (`SUPPLIER_SEG_2`) rather than stall the demand for the whole lock window.
+///
+/// Pre-#178, PULL selected only the single best supplier and, on lock
+/// rejection, gave up on the demand for that pass (routing zero flights) — so
+/// a demand whose best supplier was reconfiguring was delayed even when an
+/// alternative could serve it immediately. PUSH already iterated-and-skipped;
+/// this brings PULL in line for the lock case.
+#[test]
+fn reconfig_lock_pull_falls_back_to_alternative_supplier() {
+    const DELAY: Ticks = 4;
+
+    // Run the scenario, optionally holding `lock` (a supplier station)
+    // perpetually reconfiguration-locked, and return the set of distinct
+    // SUPPLIER stations all routed flights served from. Every flight here is
+    // PULL (the demander owns the drones; suppliers are not push-enabled), and
+    // for PULL the supplier is the NON-owner endpoint `flight.dst` (`flight.src`
+    // is the owner = demander). The builder's returned seg ids name the two
+    // supplier segments (not assumed from the `with_id` constants).
+    let run = |lock: Option<StationRef>| -> (BTreeSet<StationRef>, SegmentId, SegmentId) {
+        let (mut universe, mut spatial, sup0_seg, sup1_seg) = build_pull_two_suppliers(DELAY);
+        let mut suppliers: BTreeSet<StationRef> = BTreeSet::new();
+        for _ in 0..150 {
+            if let Some(sref) = lock {
+                // Roll the lock forward each tick so the locked supplier never
+                // leaves the [A − D, A] gate (same idiom as `flights_routed`).
+                let a = universe.current_tick() + DELAY;
+                spatial.install_reconfig_lock(
+                    sref,
+                    StationSlotId(0),
+                    ScheduledMutationHandle(1),
+                    a,
+                );
+            }
+            spatial.tick(&mut universe);
+            for af in spatial.active_flights() {
+                suppliers.insert(af.flight.dst);
+            }
+        }
+        (suppliers, sup0_seg, sup1_seg)
+    };
+
+    // Control (no lock): the scheduler consistently routes from ONE preferred
+    // supplier (the scheduler's best pick for this demand). Discover which —
+    // the topology, not this test, decides "best" — so the lock below targets
+    // the genuinely-preferred supplier and the fallback is non-vacuous.
+    let (control, sup0_seg, sup1_seg) = run(None);
+    assert_eq!(
+        control.len(),
+        1,
+        "control (non-vacuity): the scheduler must prefer exactly one supplier; got {control:?}",
+    );
+    let preferred = *control.iter().next().unwrap();
+    assert!(
+        preferred.segment == sup0_seg || preferred.segment == sup1_seg,
+        "the preferred supplier must be one of the two; got {preferred:?}",
+    );
+    let fallback_seg = if preferred.segment == sup0_seg {
+        sup1_seg
+    } else {
+        sup0_seg
+    };
+
+    // Locked: with the preferred supplier held under a reconfiguration lock,
+    // PULL falls back to the alternative — flights still route, ALL served from
+    // the fallback supplier's segment, NONE from the locked one. Pre-#178 this
+    // routed zero (PULL took only the single best and gave up when locked).
+    let (locked, _, _) = run(Some(preferred));
+    assert!(
+        !locked.is_empty(),
+        "fallback: PULL must still route flights when the preferred supplier is locked \
+         (pre-#178 this gave up → zero flights)",
+    );
+    assert!(
+        !locked.contains(&preferred),
+        "the locked preferred supplier must serve ZERO flights; got {locked:?}",
+    );
+    assert!(
+        locked.iter().all(|s| s.segment == fallback_seg),
+        "every fallback flight must be served by the alternative supplier \
+         (segment {fallback_seg:?}); got {locked:?}",
     );
 }
