@@ -207,6 +207,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     handle_lookup: &H,
     segment_id: SegmentId,
     mut operations: Vec<SegmentOp>,
+    reconfig_rejected: &[(u32, Ticks)],
 ) -> Result<WireApplyOutcome, WireApplyError> {
     use factory_core::world::FailureKind;
 
@@ -236,6 +237,10 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
             || unresolved_failures
                 .iter()
                 .any(|(idx, _)| *idx as usize == i)
+            // (#174) Accept-gate-rejected ops (reconfiguration conflict): the
+            // server marked these at accept; skip + report as a per-op failure
+            // (best-effort apply). Wire-carried, so all peers drop the same set.
+            || reconfig_rejected.iter().any(|(idx, _)| *idx as usize == i)
     };
     let (belt_remap, tank_remap) = build_pending_remap_tables(&operations, &is_dropped);
 
@@ -337,6 +342,24 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     }));
     failures.extend(cascade_failures);
 
+    // (#174) Report each accept-gate-rejected op as a per-op failure (it was
+    // skipped above via `is_dropped`). Skip any index already failed for
+    // another reason to avoid a duplicate entry. `retry_after` is the tick the
+    // conflicting reconfiguration applies — the unit is free after it.
+    for &(idx, retry_after) in reconfig_rejected {
+        if !failures.iter().any(|(i, _)| *i == idx) {
+            failures.push((
+                idx,
+                OperationFailureInfo {
+                    reason: format!(
+                        "station slot is reconfiguring; retry after tick {retry_after}"
+                    ),
+                    is_dependency_failure: false,
+                },
+            ));
+        }
+    }
+
     // 7. Re-key `op_results` from apply-time op_index (the position in
     //    `effective_ops`) back to original wire op_index, mirroring the
     //    builder-failure re-keying above. Dropped/failed ops stay `None`
@@ -430,6 +453,15 @@ pub struct SegmentMutationScheduled {
     pub segment_id: SegmentId,
     /// The operations being performed (same as request, possibly normalized).
     pub operations: Vec<SegmentOp>,
+    /// (#174) Operations the server's accept-gate rejected because they
+    /// targeted a unit with a pending reconfiguration: `(original op index,
+    /// retry_after_tick)`. These ops are **skipped at apply** and reported as
+    /// `AppliedSegmentMutation::operation_failures` (best-effort apply); the
+    /// rest of the batch applies. Empty for the common case. Rides the wire so
+    /// every peer skips the **same** ops deterministically — the conflict is a
+    /// server-only-lock decision made at accept, and the lock is gone by apply,
+    /// so peers cannot re-derive it. See `docs/claude/reconfiguration-lockout.md`.
+    pub reconfig_rejected: Vec<(u32, Ticks)>,
     /// Tick when the server validated and accepted the mutation.
     pub accepted_at_tick: Ticks,
     /// Tick when all clients apply the mutation. At the earliest
@@ -876,13 +908,6 @@ pub enum SegmentMutationErrorKind {
     },
     /// Another mutation is pending on overlapping entities.
     ConcurrentModification,
-    /// (#174) The batch targets a station/slot with a **pending
-    /// reconfiguration** (a scheduled slot retype / mode change accepted but
-    /// not yet applied). The server-side accept-gate rejects the whole batch
-    /// to keep a reconfiguring unit exclusive; `retry_after_tick` is the tick
-    /// the conflicting reconfiguration applies (the slot is free after it).
-    /// See `docs/claude/reconfiguration-lockout.md`.
-    ReconfigInProgress { retry_after_tick: Ticks },
     /// A `PendingInScheduled { handle, op_index }` cross-batch ref in
     /// the submitted batch could not be resolved at apply time.
     ///
@@ -1214,6 +1239,7 @@ mod tests {
             operations: vec![SegmentOp::ClearFactoryRecipe {
                 factory: FactoryIdRef::existing(FactoryId::new(0), FactoryGeneration::ZERO),
             }],
+            reconfig_rejected: vec![(0, 101)],
             accepted_at_tick: 100,
             apply_at_tick: 101,
         };
@@ -1227,6 +1253,7 @@ mod tests {
         assert_eq!(rt.accepted_at_tick, 100);
         assert_eq!(rt.apply_at_tick, 101);
         assert_eq!(rt.operations.len(), 1);
+        assert_eq!(rt.reconfig_rejected, vec![(0, 101)]);
     }
 
     #[test]
@@ -1239,6 +1266,7 @@ mod tests {
             origin: ScheduledMutationOrigin::Server,
             segment_id: SegmentId::new(2, 0),
             operations: vec![],
+            reconfig_rejected: Vec::new(),
             accepted_at_tick: 50,
             apply_at_tick: 55,
         };
@@ -1379,9 +1407,6 @@ mod tests {
             },
             SegmentMutationErrorKind::SegmentNotAssigned,
             SegmentMutationErrorKind::ConcurrentModification,
-            SegmentMutationErrorKind::ReconfigInProgress {
-                retry_after_tick: 42,
-            },
             SegmentMutationErrorKind::MutationFailed {
                 reason: "internal error".into(),
             },
@@ -1480,6 +1505,7 @@ mod tests {
                 slot: StationSlotId(0),
                 item_type: Some(ITEM_B),
             }],
+            &[],
         )
         .expect("segment present");
         assert!(
@@ -1494,6 +1520,85 @@ mod tests {
                 .item_type,
             Some(ITEM_B),
             "the wire retype must have changed the slot's item_type",
+        );
+    }
+
+    /// (#174) The shared wire executor skips each `reconfig_rejected` op (a unit
+    /// mid-reconfiguration, decided by the server's accept-gate) and reports it
+    /// as a per-op failure, while the rest of the batch applies (best-effort).
+    /// Server + client call this same function with the wire-carried set, so the
+    /// skip is identical on both — the determinism contract.
+    #[test]
+    fn apply_wire_segment_batch_skips_reconfig_rejected_ops() {
+        use crate::AppliedMappings;
+        use factory_core::drone::{StationConfig, StationSlotConfig};
+        use factory_core::logistics::SlotLimitConfig;
+        use factory_core::utils::builders::SegmentBuilder;
+        use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+        use factory_core::world::{StationIdRef, Universe};
+        use factory_spatial::SpatialSim;
+        use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+        use factory_types::{
+            DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
+            StationSlotId,
+        };
+        use std::collections::HashMap;
+
+        const ITEM_A: ItemType = 1;
+
+        let mut universe = Universe::new_sequential();
+        let mut spatial = SpatialSim::new();
+        let world = universe.add_world(WorldCoords::default());
+        spatial.add_drone_network();
+        let cfg = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let segment = SegmentBuilder::new().build_for_world(&universe, world);
+        let seg_id = spatial.add_segment(&mut universe, world, segment).unwrap();
+        {
+            let mut batch = SegmentMutationBatch::new();
+            batch.add_station(StationSpec {
+                config: StationConfig::new(vec![StationSlotConfig::supply(ITEM_A, 100, true)], cfg)
+                    .with_energy_buffer_capacity(1000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+                local_drones: DroneModeConfig::new(1),
+                global_drones: DroneModeConfig::default(),
+            });
+            spatial
+                .commit_segment_batch_paired(&mut universe, seg_id, batch)
+                .unwrap()
+                .unwrap();
+        }
+
+        let add = |q| SegmentOp::StationSlotAddItems {
+            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            slot: StationSlotId(0),
+            quantity: q,
+        };
+        let lookup: HashMap<ScheduledMutationHandle, AppliedMappings> = HashMap::new();
+        // op 0 applies; op 1 is reconfig-rejected (retry tick 99).
+        let outcome = apply_wire_segment_batch(
+            &mut universe,
+            &mut spatial,
+            &lookup,
+            seg_id,
+            vec![add(5), add(7)],
+            &[(1, 99)],
+        )
+        .expect("segment present");
+
+        assert!(
+            outcome
+                .failures
+                .iter()
+                .any(|(idx, info)| *idx == 1 && info.reason.contains("reconfiguring")),
+            "the reconfig-rejected op (index 1) must be reported as a failure; got {:?}",
+            outcome.failures,
+        );
+        assert!(
+            !outcome.failures.iter().any(|(idx, _)| *idx == 0),
+            "the non-rejected op (index 0) must apply (absent from failures); got {:?}",
+            outcome.failures,
         );
     }
 }

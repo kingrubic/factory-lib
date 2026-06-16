@@ -10,7 +10,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_core::world::{SegmentOp, StationIdRef, Universe};
-use factory_protocol::mutation::{SegmentMutationErrorKind, SegmentMutationRequest};
+use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{
     ClientHandle, DEFAULT_MIN_APPLY_LATENCY, DedicatedServer, ScheduleError, ServerInput,
     ServerOutput,
@@ -259,10 +259,12 @@ fn client_disconnect_removes_reconfig_lock() {
 }
 
 // =====================================================================
-// (#174) Player-mutation reconfiguration accept-gate. While a slot has a
-// pending reconfiguration (a scheduled retype accepted but not yet applied),
-// the server rejects a conflicting CLIENT op on it with `ReconfigInProgress`.
-// See docs/claude/reconfiguration-lockout.md.
+// (#174) Player-mutation reconfiguration accept-gate (per-op, best-effort).
+// While a slot has a pending reconfiguration (a scheduled retype accepted but
+// not yet applied), a conflicting CLIENT op on it is NOT whole-batch-rejected —
+// it is flagged on the scheduled wire (`reconfig_rejected`), skipped at apply,
+// and surfaces as a per-op `operation_failures` entry, while the rest of the
+// batch applies. See docs/claude/reconfiguration-lockout.md.
 // =====================================================================
 
 /// An `External`-ref item insertion on `slot` — a player content op that
@@ -275,26 +277,25 @@ fn add_items_op(slot: u32) -> SegmentOp {
     }
 }
 
-/// The `retry_after_tick` of a `ReconfigInProgress` rejection in `outputs`, or
-/// `None` if there is no such rejection.
-fn reconfig_reject_retry_tick(outputs: &[ServerOutput]) -> Option<Ticks> {
+/// The `reconfig_rejected` set the accept-gate stamped on the scheduled wire in
+/// `outputs`, or `None` if no segment mutation was scheduled (e.g. it was
+/// hard-rejected for an unrelated reason).
+fn scheduled_reconfig_rejected(outputs: &[ServerOutput]) -> Option<Vec<(u32, Ticks)>> {
     outputs.iter().find_map(|o| match o {
-        ServerOutput::RejectMutation { rejection, .. } => match &rejection.error {
-            SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick } => {
-                Some(*retry_after_tick)
-            }
-            _ => None,
-        },
+        ServerOutput::BroadcastSegmentMutationScheduled { scheduled, .. } => {
+            Some(scheduled.reconfig_rejected.clone())
+        }
         _ => None,
     })
 }
 
 /// Registers a world-assigned client and submits one client mutation batch on
-/// segment `seg_id`, returning the `process` outputs.
+/// segment `seg_id` as `request_id`, returning the `process` outputs.
 fn submit_client_batch(
     server: &mut DedicatedServer,
     seg_id: SegmentId,
     world: WorldId,
+    request_id: u64,
     ops: Vec<SegmentOp>,
 ) -> Vec<ServerOutput> {
     let client = ClientHandle(1);
@@ -302,99 +303,148 @@ fn submit_client_batch(
     server.process(ServerInput::ClientMutation {
         client,
         request: SegmentMutationRequest {
-            request_id: 1,
+            request_id,
             segment_id: seg_id,
             operations: ops,
         },
     })
 }
 
-/// A client content op on a slot with a pending reconfiguration is rejected
-/// with `ReconfigInProgress`, carrying the reconfig's apply tick as the retry
-/// hint. (The reconfig is server-origin, so it itself bypasses the gate.)
+/// Ticks the server up to `max_ticks`, returning the `(op_index, reason)`
+/// `operation_failures` of the first applied segment mutation whose
+/// `request_id` matches — i.e. the per-op apply outcome.
+fn apply_failures_for_request(
+    server: &mut DedicatedServer,
+    request_id: u64,
+    max_ticks: u32,
+) -> Option<Vec<(u32, String)>> {
+    for _ in 0..max_ticks {
+        for out in server.force_tick() {
+            if let ServerOutput::SendTick {
+                segment_mutations_applied,
+                ..
+            } = out
+            {
+                for applied in segment_mutations_applied.iter() {
+                    if applied.request_id == request_id {
+                        return Some(
+                            applied
+                                .operation_failures
+                                .iter()
+                                .map(|(idx, info)| (*idx, info.reason.clone()))
+                                .collect(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+/// A client content op on a slot with a pending reconfiguration is flagged on
+/// the scheduled wire (`reconfig_rejected`) with the reconfig's apply tick — NOT
+/// whole-batch-rejected. (The reconfig is server-origin, so it itself bypasses
+/// the gate; server at tick 0 ⇒ apply_at == DEFAULT_MIN_APPLY_LATENCY.)
 #[test]
-fn client_op_rejected_during_pending_reconfig() {
+fn conflicting_op_marked_reconfig_rejected_on_wire() {
     let (mut server, world, seg_id) = server_with_supply_station();
     server
         .schedule_server_mutation(world, seg_id, vec![retype_op()], DEFAULT_MIN_APPLY_LATENCY)
         .expect("schedule should succeed");
 
-    // Server at tick 0, so the lock's apply_at == DEFAULT_MIN_APPLY_LATENCY.
-    let outputs = submit_client_batch(&mut server, seg_id, world, vec![add_items_op(0)]);
+    let outputs = submit_client_batch(&mut server, seg_id, world, 1, vec![add_items_op(0)]);
+    assert!(
+        !outputs
+            .iter()
+            .any(|o| matches!(o, ServerOutput::RejectMutation { .. })),
+        "best-effort: the batch is scheduled, not whole-rejected; got {outputs:?}",
+    );
     assert_eq!(
-        reconfig_reject_retry_tick(&outputs),
-        Some(DEFAULT_MIN_APPLY_LATENCY),
-        "a player op on a reconfiguring slot must be rejected with the reconfig's apply tick \
-         as retry_after_tick; got {outputs:?}",
+        scheduled_reconfig_rejected(&outputs),
+        Some(vec![(0, DEFAULT_MIN_APPLY_LATENCY)]),
+        "op 0 (on the reconfiguring slot) must be flagged with the reconfig's apply tick; got {outputs:?}",
     );
 }
 
-/// A second retype on a slot already mid-reconfiguration is rejected (two
-/// concurrent retypes on one slot). The #174 accept-gate fires before the
-/// #172 P2-a op-gate is even reached.
+/// Slot-granularity: a client op on a DIFFERENT slot of the same station is not
+/// flagged — the lock is per-`(station, slot)`, not per-station.
 #[test]
-fn conflicting_retype_rejected_during_pending_reconfig() {
+fn non_conflicting_slot_op_not_marked() {
     let (mut server, world, seg_id) = server_with_supply_station();
     server
         .schedule_server_mutation(world, seg_id, vec![retype_op()], DEFAULT_MIN_APPLY_LATENCY)
         .expect("schedule should succeed");
 
-    let outputs = submit_client_batch(&mut server, seg_id, world, vec![retype_op()]);
-    assert!(
-        reconfig_reject_retry_tick(&outputs).is_some(),
-        "a second retype on a reconfiguring slot must be rejected; got {outputs:?}",
+    // slot 0 is reconfiguring; an op on slot 1 must NOT be flagged.
+    let outputs = submit_client_batch(&mut server, seg_id, world, 1, vec![add_items_op(1)]);
+    assert_eq!(
+        scheduled_reconfig_rejected(&outputs),
+        Some(vec![]),
+        "an op on a non-reconfiguring slot must not be flagged; got {outputs:?}",
     );
 }
 
-/// Slot-granularity: a client op on a DIFFERENT slot of the same station is
-/// accepted — the lock is per-`(station, slot)`, not per-station.
+/// Per-op, not whole-batch: in a mixed batch only the conflicting op is flagged.
 #[test]
-fn non_conflicting_slot_op_allowed_during_reconfig() {
+fn mixed_batch_flags_only_the_conflicting_op() {
     let (mut server, world, seg_id) = server_with_supply_station();
     server
         .schedule_server_mutation(world, seg_id, vec![retype_op()], DEFAULT_MIN_APPLY_LATENCY)
         .expect("schedule should succeed");
 
-    // slot 0 is reconfiguring; an op on slot 1 must NOT be rejected.
-    let outputs = submit_client_batch(&mut server, seg_id, world, vec![add_items_op(1)]);
-    assert!(
-        reconfig_reject_retry_tick(&outputs).is_none(),
-        "an op on a non-reconfiguring slot must be accepted; got {outputs:?}",
-    );
-}
-
-/// Whole-batch reject: a batch is rejected if ANY op conflicts, even when other
-/// ops are independently fine — and nothing in the batch is scheduled.
-#[test]
-fn whole_batch_rejected_if_any_op_conflicts() {
-    let (mut server, world, seg_id) = server_with_supply_station();
-    server
-        .schedule_server_mutation(world, seg_id, vec![retype_op()], DEFAULT_MIN_APPLY_LATENCY)
-        .expect("schedule should succeed");
-
-    // Batch: a fine op (slot 1) + a conflicting op (slot 0).
+    // Batch: op 0 = fine (slot 1), op 1 = conflicting (slot 0). Only op 1 flagged.
     let outputs = submit_client_batch(
         &mut server,
         seg_id,
         world,
+        1,
         vec![add_items_op(1), add_items_op(0)],
     );
-    assert!(
-        reconfig_reject_retry_tick(&outputs).is_some(),
-        "a batch with any conflicting op must be wholly rejected; got {outputs:?}",
-    );
-    // The gate returns early with ONLY the rejection — nothing was scheduled.
     assert_eq!(
-        outputs.len(),
-        1,
-        "a rejected batch must schedule nothing (whole-batch reject); got {outputs:?}",
+        scheduled_reconfig_rejected(&outputs),
+        Some(vec![(1, DEFAULT_MIN_APPLY_LATENCY)]),
+        "only the conflicting op (index 1) is flagged; the fine op (index 0) is not; got {outputs:?}",
+    );
+}
+
+/// End-to-end best-effort apply: the flagged op fails at apply with a
+/// "reconfiguring" `operation_failures` entry, while the non-conflicting op in
+/// the same batch applies (absent from the failures).
+#[test]
+fn reconfig_rejected_op_fails_at_apply_while_survivor_applies() {
+    let (mut server, world, seg_id) = server_with_supply_station();
+    server
+        .schedule_server_mutation(world, seg_id, vec![retype_op()], DEFAULT_MIN_APPLY_LATENCY)
+        .expect("schedule should succeed");
+
+    // op 0 = add to slot 1 (applies), op 1 = add to slot 0 (reconfiguring → skipped).
+    submit_client_batch(
+        &mut server,
+        seg_id,
+        world,
+        7,
+        vec![add_items_op(1), add_items_op(0)],
+    );
+
+    let failures = apply_failures_for_request(&mut server, 7, DEFAULT_MIN_APPLY_LATENCY + 3)
+        .expect("the client batch must apply");
+    assert!(
+        failures
+            .iter()
+            .any(|(idx, reason)| *idx == 1 && reason.contains("reconfiguring")),
+        "the conflicting op (index 1) must fail at apply with a reconfiguring reason; got {failures:?}",
+    );
+    assert!(
+        !failures.iter().any(|(idx, _)| *idx == 0),
+        "the non-conflicting op (index 0) must apply (absent from operation_failures); got {failures:?}",
     );
 }
 
 /// Window: once the reconfiguration applies (lock pruned), the slot is free and
-/// a previously-conflicting op is accepted.
+/// a previously-conflicting op is no longer flagged.
 #[test]
-fn op_allowed_after_reconfig_applies() {
+fn op_not_marked_after_reconfig_applies() {
     let (mut server, world, seg_id) = server_with_supply_station();
     let delay = DEFAULT_MIN_APPLY_LATENCY;
     server
@@ -410,9 +460,10 @@ fn op_allowed_after_reconfig_applies() {
         "the lock must be pruned after the reconfiguration applies",
     );
 
-    let outputs = submit_client_batch(&mut server, seg_id, world, vec![add_items_op(0)]);
-    assert!(
-        reconfig_reject_retry_tick(&outputs).is_none(),
-        "after the reconfiguration applies the slot is free; the op must be accepted; got {outputs:?}",
+    let outputs = submit_client_batch(&mut server, seg_id, world, 1, vec![add_items_op(0)]);
+    assert_eq!(
+        scheduled_reconfig_rejected(&outputs),
+        Some(vec![]),
+        "after the reconfiguration applies the slot is free; the op must not be flagged; got {outputs:?}",
     );
 }

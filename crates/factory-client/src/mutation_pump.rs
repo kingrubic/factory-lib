@@ -182,12 +182,16 @@ pub(crate) fn apply_scheduled_mutations_impl(
         // skipped the remap would either resolve those refs to a different
         // surviving entity or fail them as `DependencyFailed`, diverging
         // from the server's segment state.
+        // (#174) The accept-gate-rejected op set rides the wire so the client
+        // skips the same ops the server did (deterministic best-effort apply).
+        let reconfig_rejected = mutation.reconfig_rejected;
         let outcome = match factory_protocol::mutation::apply_wire_segment_batch(
             universe,
             spatial,
             &*handle_mappings,
             segment_id,
             mutation.operations,
+            &reconfig_rejected,
         ) {
             Ok(o) => o,
             Err(factory_protocol::mutation::WireApplyError::SegmentMissing) => {

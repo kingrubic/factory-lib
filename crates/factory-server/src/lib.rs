@@ -1457,9 +1457,19 @@ impl ServerSubsystem {
         // (#172 P2) Install supplier reconfiguration locks for any slot retype
         // in this batch BEFORE it is stored/broadcast. A cross-batch
         // (`PendingInScheduled`) retype ref rejects the schedule (the reject
-        // precedes any install, so nothing leaks).
-        if install_reconfig_locks_for_batch(universe, spatial, segment, &ops, handle, apply_at_tick)
-            .is_err()
+        // precedes any install, so nothing leaks). Server-origin mutations
+        // bypass the #174 player accept-gate (the server is authoritative), so
+        // there are no reconfiguration-rejected ops here.
+        if install_reconfig_locks_for_batch(
+            universe,
+            spatial,
+            segment,
+            &ops,
+            &[],
+            handle,
+            apply_at_tick,
+        )
+        .is_err()
         {
             return Err(ScheduleError::CrossBatchReconfigUnsupported { segment });
         }
@@ -1470,6 +1480,7 @@ impl ServerSubsystem {
             origin,
             segment_id: segment,
             operations: ops,
+            reconfig_rejected: Vec::new(),
             accepted_at_tick: current,
             apply_at_tick,
         };
@@ -3087,13 +3098,19 @@ fn install_reconfig_locks_for_batch(
     spatial: &mut SpatialSim,
     segment: SegmentId,
     ops: &[SegmentOp],
+    reconfig_rejected: &[(u32, Ticks)],
     handle: ScheduledMutationHandle,
     apply_at_tick: Ticks,
 ) -> Result<(), ()> {
     // First pass: a cross-batch retype rejects the whole schedule, so detect it
     // before installing anything; collect the installable `External` targets.
     let mut targets: Vec<(StationRef, StationSlotId)> = Vec::new();
-    for op in ops {
+    for (i, op) in ops.iter().enumerate() {
+        // (#174) A retype the accept-gate rejected (slot already reconfiguring)
+        // won't apply, so it installs no lock.
+        if reconfig_rejected.iter().any(|(idx, _)| *idx as usize == i) {
+            continue;
+        }
         let (station, slot) = match op {
             SegmentOp::SetStationSlotItemType { station, slot, .. }
             | SegmentOp::SetStationSlotMode { station, slot, .. } => (station, *slot),
@@ -3116,13 +3133,14 @@ fn install_reconfig_locks_for_batch(
     Ok(())
 }
 
-/// (#174) Player-mutation reconfiguration accept-gate. Returns
-/// `Some(retry_after_tick)` if any op in `ops` targets a station/slot with a
-/// **pending reconfiguration** (a scheduled retype / mode change accepted but
-/// not yet applied) — the server then rejects the WHOLE batch to keep the
-/// reconfiguring unit exclusive. `retry_after_tick` is the max apply tick
-/// across all conflicts (the batch can succeed once every conflicting unit is
-/// free). `None` ⇒ no conflict; schedule normally.
+/// (#174) Player-mutation reconfiguration accept-gate. Returns the
+/// `(original_op_index, retry_after_tick)` pairs for every op in `ops` that
+/// targets a station/slot with a **pending reconfiguration** (a scheduled
+/// retype / mode change accepted but not yet applied). These ops are carried
+/// on the wire and skipped at apply (best-effort), surfacing as per-op
+/// `operation_failures`; the rest of the batch applies. Empty ⇒ no conflict.
+/// `retry_after_tick` is the conflicting reconfiguration's apply tick — the
+/// unit is free after it.
 ///
 /// The conflict matrix lives here — a `SegmentOp` classification extending
 /// [`install_reconfig_locks_for_batch`]'s op-matching — and reads the
@@ -3135,7 +3153,7 @@ fn reconfig_conflict_in_batch(
     segment: SegmentId,
     ops: &[SegmentOp],
     current_tick: Ticks,
-) -> Option<Ticks> {
+) -> Vec<(u32, Ticks)> {
     fn existing(segment: SegmentId, station: &StationIdRef) -> Option<StationRef> {
         match station {
             StationIdRef::External { id, .. } => Some(StationRef::new(segment, *id)),
@@ -3143,8 +3161,8 @@ fn reconfig_conflict_in_batch(
         }
     }
 
-    let mut retry: Option<Ticks> = None;
-    for op in ops {
+    let mut rejected: Vec<(u32, Ticks)> = Vec::new();
+    for (i, op) in ops.iter().enumerate() {
         let conflict = match op {
             // Slot-granularity: the targeted `(station, slot)` itself — config
             // retypes AND content mutations (add/remove items).
@@ -3158,11 +3176,11 @@ fn reconfig_conflict_in_batch(
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
             _ => None,
         };
-        if let Some(t) = conflict {
-            retry = Some(retry.map_or(t, |r| r.max(t)));
+        if let Some(retry_after_tick) = conflict {
+            rejected.push((i as u32, retry_after_tick));
         }
     }
-    retry
+    rejected
 }
 
 /// Free-function helper: validate and schedule a client mutation.
@@ -3234,37 +3252,33 @@ fn handle_client_mutation_impl(
     // Schedule the mutation
     let current = universe.current_tick();
 
-    // (#174) Player-mutation reconfiguration accept-gate: reject the whole
-    // batch if any op targets a unit with a pending reconfiguration (exclusive
-    // reconfiguration). Server-side + server-only ⇒ replica-safe (a rejected
-    // request never enters replicated sim). See
-    // docs/claude/reconfiguration-lockout.md.
-    if let Some(retry_after_tick) =
-        reconfig_conflict_in_batch(spatial, request.segment_id, &request.operations, current)
-    {
-        return vec![ServerOutput::RejectMutation {
-            client,
-            rejection: SegmentMutationRejected {
-                request_id: request.request_id,
-                error: SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick },
-            },
-        }];
-    }
-
     let delay = server.effective_floor();
     let apply_at_tick = current + delay;
 
     let handle = server.allocate_handle();
     let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
 
-    // (#172 P2) Install supplier reconfiguration locks for any slot retype in
-    // this batch BEFORE it is stored/broadcast. A cross-batch
+    // (#174) Player-mutation reconfiguration accept-gate. Ops targeting a unit
+    // with a pending reconfiguration are NOT whole-batch-rejected — they ride
+    // the wire flagged so apply skips them (best-effort) and reports them as
+    // per-op `operation_failures`, while the rest of the batch applies
+    // ("a unit mid-reconfiguration is exclusive", at op granularity). The
+    // skip-set is the server's accept-time decision (the reconfig lock is
+    // server-only and gone by apply), carried on the wire so every peer skips
+    // the same ops deterministically. See docs/claude/reconfiguration-lockout.md.
+    let reconfig_rejected =
+        reconfig_conflict_in_batch(spatial, request.segment_id, &request.operations, current);
+
+    // (#172 P2) Install supplier reconfiguration locks for each NON-rejected
+    // slot retype in this batch BEFORE it is stored/broadcast (a rejected
+    // retype won't apply, so it installs no lock). A cross-batch
     // (`PendingInScheduled`) retype ref rejects the schedule (nothing installed).
     if install_reconfig_locks_for_batch(
         universe,
         spatial,
         request.segment_id,
         &request.operations,
+        &reconfig_rejected,
         handle,
         apply_at_tick,
     )
@@ -3290,6 +3304,7 @@ fn handle_client_mutation_impl(
         origin,
         segment_id: request.segment_id,
         operations: request.operations,
+        reconfig_rejected,
         accepted_at_tick: current,
         apply_at_tick,
     };
@@ -4594,6 +4609,7 @@ fn apply_single_mutation(
         handle,
         segment_id,
         operations,
+        reconfig_rejected,
         ..
     } = wire;
 
@@ -4615,6 +4631,7 @@ fn apply_single_mutation(
         },
         segment_id,
         operations,
+        &reconfig_rejected,
     ) {
         Ok(o) => o,
         Err(factory_protocol::mutation::WireApplyError::SegmentMissing) => {

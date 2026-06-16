@@ -85,16 +85,30 @@ all-locks-for-station on station removal (the ABA defense).
 ### 3. Player-mutation accept-gate (#174) — `factory-server` + `factory-spatial`
 
 When the server accepts a client mutation (`handle_client_mutation_impl`), it
-rejects the **whole batch** if any op **conflicts** with an open reconfig lock on
-the targeted unit, emitting
-`SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick }` (the conflicting
-lock's `apply_at_tick`, so the client knows when to retry). It reads the same
-server-only `reconfig_locks` via a new spatial predicate
+**flags** each op that **conflicts** with an open reconfig lock on the targeted
+unit. The batch is **still scheduled** — the flagged ops ride the wire on
+`SegmentMutationScheduled.reconfig_rejected: Vec<(op_index, retry_after_tick)>`,
+are **skipped at apply** (best-effort), and surface as per-op
+`AppliedSegmentMutation::operation_failures`; the rest of the batch applies. It
+reads the server-only `reconfig_locks` via a new spatial predicate
 (`SpatialSim::station_slot_reconfig_pending`); the conflict matrix (a `SegmentOp`
 classification) lives in `factory-server`, extending the existing
 `install_reconfig_locks_for_batch` op-classification pattern.
 
-**Conflict matrix** (op targeting a unit with an open reconfig lock → reject):
+**Best-effort, per-op (not whole-batch).** The apply path is inherently
+best-effort — there is no all-or-nothing rollback; `AppliedSegmentMutation`
+reports per-op `operation_failures` (see `factory-protocol/src/mutation.rs`'s
+"no all-or-nothing" contract). #174 rides that channel: only the conflicting
+ops are skipped, the survivors apply. The skip-set is the server's **accept-time**
+decision (the reconfig lock is server-only and gone by apply), so it is carried
+on the wire (`reconfig_rejected`) and every peer skips the **same** ops — the
+determinism contract for the shared executor
+`factory_protocol::apply_wire_segment_batch`. A retype the accept-gate flags
+installs **no** lock (it won't apply). A whole-batch *atomic* mode (reject at
+accept) is a deferred per-request/per-client flag; best-effort is the shipped
+default, matching the codebase's best-effort apply (#174 decision).
+
+**Conflict matrix** (op targeting a unit with an open reconfig lock → flagged + skipped):
 
 | `SegmentOp` | Conflicts | Granularity |
 |---|---|---|
@@ -111,26 +125,23 @@ current_tick` (scheduled, not yet applied) — **distinct** from the drone gate'
 `[A − D, A]` pickup horizon. Once the reconfig applies (and the lock is pruned), the
 unit is free again.
 
-**Whole-batch reject.** A batch is an atomic transaction (the
-imperative-mutation-API principle); rejecting the whole batch is consistent with
-`install_reconfig_locks_for_batch`'s whole-schedule reject on a cross-batch ref, and
-gives the client a simple retry (resubmit after `retry_after_tick`).
-
 #### Exclusivity semantics
 
 The gate catches **reconfig-then-op**: a conflicting op accepted *after* the reconfig
-is rejected until the reconfig applies. It does **not** retroactively stop an op
-accepted *before* the reconfig from applying first — that **op-then-reconfig**
-interleaving still yields the existing deterministic `item_loss` (unchanged
-baseline; the op was already accepted and scheduled before the lock existed). #174
-is "a unit mid-reconfiguration is exclusive," not "all `item_loss` is prevented."
-Fully closing op-then-reconfig would require gating the *reconfig*'s acceptance
-against pending non-reconfig ops too — deliberately out of scope.
+is flagged + skipped at apply (reported as `operation_failures`) until the reconfig
+applies. It does **not** retroactively stop an op accepted *before* the reconfig from
+applying first — that **op-then-reconfig** interleaving still yields the existing
+deterministic `item_loss` (unchanged baseline; the op was already accepted and
+scheduled before the lock existed). #174 is "a unit mid-reconfiguration is exclusive,"
+not "all `item_loss` is prevented." Fully closing op-then-reconfig would require gating
+the *reconfig*'s acceptance against pending non-reconfig ops too — deliberately out of
+scope.
 
-**Replica-safety.** Server-side and server-only: a rejected request never enters
-replicated sim, so peers never need to agree on the rejection (#172 §3c). The reject
-*winner* is server-arrival-ordered; a future *decentralized* accept-gate would need
-the hashed lock (#173) + the same-tick handle tiebreak (#175).
+**Replica-safety / determinism.** The surviving ops DO enter replicated sim, so peers
+must skip the **same** flagged ops — which is why the skip-set (`reconfig_rejected`)
+rides the wire rather than being re-derived (the lock is server-only and gone by apply).
+The flag *winner* is server-arrival-ordered; a future *decentralized* accept-gate would
+need the hashed lock (#173) + the same-tick handle tiebreak (#175).
 
 ## Cross-crate placement (authoritative)
 
@@ -143,7 +154,8 @@ the hashed lock (#173) + the same-tick handle tiebreak (#175).
 | **accept-gate reader** (`apply_at_tick > now`) | `factory-spatial` | `SpatialSim::station_slot_reconfig_pending` (#174) |
 | lock **install** + cleanup | `factory-server` | `install_reconfig_locks_for_batch`, cancel/disconnect/removal hooks |
 | **accept-gate decision + conflict matrix** | `factory-server` | `reconfig_conflict_in_batch` + `handle_client_mutation_impl` (#174) |
-| rejection wire kind | `factory-protocol` | `SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick }` (#174) |
+| skip-set wire field (rides to apply) | `factory-protocol` | `SegmentMutationScheduled.reconfig_rejected: Vec<(op_index, retry)>` (#174) |
+| apply-time skip + per-op failure | `factory-protocol` | `apply_wire_segment_batch` (`is_dropped` + `operation_failures`) (#174) |
 
 Rule of thumb: **state and its readers live in `factory-spatial`** (the lock is
 scheduler-only consumer state per the closed-core litmus); **`SegmentOp`
