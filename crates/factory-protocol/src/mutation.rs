@@ -876,6 +876,13 @@ pub enum SegmentMutationErrorKind {
     },
     /// Another mutation is pending on overlapping entities.
     ConcurrentModification,
+    /// (#174) The batch targets a station/slot with a **pending
+    /// reconfiguration** (a scheduled slot retype / mode change accepted but
+    /// not yet applied). The server-side accept-gate rejects the whole batch
+    /// to keep a reconfiguring unit exclusive; `retry_after_tick` is the tick
+    /// the conflicting reconfiguration applies (the slot is free after it).
+    /// See `docs/claude/reconfiguration-lockout.md`.
+    ReconfigInProgress { retry_after_tick: Ticks },
     /// A `PendingInScheduled { handle, op_index }` cross-batch ref in
     /// the submitted batch could not be resolved at apply time.
     ///
@@ -1372,6 +1379,9 @@ mod tests {
             },
             SegmentMutationErrorKind::SegmentNotAssigned,
             SegmentMutationErrorKind::ConcurrentModification,
+            SegmentMutationErrorKind::ReconfigInProgress {
+                retry_after_tick: 42,
+            },
             SegmentMutationErrorKind::MutationFailed {
                 reason: "internal error".into(),
             },

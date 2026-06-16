@@ -3116,6 +3116,55 @@ fn install_reconfig_locks_for_batch(
     Ok(())
 }
 
+/// (#174) Player-mutation reconfiguration accept-gate. Returns
+/// `Some(retry_after_tick)` if any op in `ops` targets a station/slot with a
+/// **pending reconfiguration** (a scheduled retype / mode change accepted but
+/// not yet applied) — the server then rejects the WHOLE batch to keep the
+/// reconfiguring unit exclusive. `retry_after_tick` is the max apply tick
+/// across all conflicts (the batch can succeed once every conflicting unit is
+/// free). `None` ⇒ no conflict; schedule normally.
+///
+/// The conflict matrix lives here — a `SegmentOp` classification extending
+/// [`install_reconfig_locks_for_batch`]'s op-matching — and reads the
+/// server-only locks via the `factory-spatial` accept-gate predicates. Only
+/// `External` station refs can name an existing (lockable) station; `Pending`
+/// / `PendingInScheduled` refs are new stations that cannot yet be under
+/// reconfiguration. See `docs/claude/reconfiguration-lockout.md`.
+fn reconfig_conflict_in_batch(
+    spatial: &SpatialSim,
+    segment: SegmentId,
+    ops: &[SegmentOp],
+    current_tick: Ticks,
+) -> Option<Ticks> {
+    fn existing(segment: SegmentId, station: &StationIdRef) -> Option<StationRef> {
+        match station {
+            StationIdRef::External { id, .. } => Some(StationRef::new(segment, *id)),
+            StationIdRef::Pending(_) | StationIdRef::PendingInScheduled { .. } => None,
+        }
+    }
+
+    let mut retry: Option<Ticks> = None;
+    for op in ops {
+        let conflict = match op {
+            // Slot-granularity: the targeted `(station, slot)` itself — config
+            // retypes AND content mutations (add/remove items).
+            SegmentOp::SetStationSlotItemType { station, slot, .. }
+            | SegmentOp::SetStationSlotMode { station, slot, .. }
+            | SegmentOp::StationSlotAddItems { station, slot, .. }
+            | SegmentOp::StationSlotRemoveItems { station, slot, .. } => existing(segment, station)
+                .and_then(|r| spatial.station_slot_reconfig_pending(r, *slot, current_tick)),
+            // Station-granularity: any slot on the station (a station-wide op).
+            SegmentOp::SetStationSlotLimitConfigId { station, .. } => existing(segment, station)
+                .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
+            _ => None,
+        };
+        if let Some(t) = conflict {
+            retry = Some(retry.map_or(t, |r| r.max(t)));
+        }
+    }
+    retry
+}
+
 /// Free-function helper: validate and schedule a client mutation.
 fn handle_client_mutation_impl(
     universe: &Universe,
@@ -3184,6 +3233,24 @@ fn handle_client_mutation_impl(
 
     // Schedule the mutation
     let current = universe.current_tick();
+
+    // (#174) Player-mutation reconfiguration accept-gate: reject the whole
+    // batch if any op targets a unit with a pending reconfiguration (exclusive
+    // reconfiguration). Server-side + server-only ⇒ replica-safe (a rejected
+    // request never enters replicated sim). See
+    // docs/claude/reconfiguration-lockout.md.
+    if let Some(retry_after_tick) =
+        reconfig_conflict_in_batch(spatial, request.segment_id, &request.operations, current)
+    {
+        return vec![ServerOutput::RejectMutation {
+            client,
+            rejection: SegmentMutationRejected {
+                request_id: request.request_id,
+                error: SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick },
+            },
+        }];
+    }
+
     let delay = server.effective_floor();
     let apply_at_tick = current + delay;
 

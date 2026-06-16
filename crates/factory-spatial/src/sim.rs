@@ -2870,6 +2870,52 @@ impl SpatialSim {
         self.reconfig_locks.len()
     }
 
+    /// (#174) Player-mutation accept-gate reader: the latest `apply_at_tick`
+    /// among open reconfiguration locks on slot `(station, slot)`, or `None`
+    /// if the slot has no pending reconfiguration. "Open" means
+    /// `apply_at_tick > current_tick` (scheduled, not yet applied) — a
+    /// **different** window from the drone scheduler's `[A − D, A]` pickup
+    /// horizon (`ReconfigLockSnapshot::is_supplier_locked`).
+    ///
+    /// The returned tick is the `retry_after_tick` the server hands the
+    /// client in `SegmentMutationErrorKind::ReconfigInProgress`: the slot is
+    /// free once *every* pending reconfig on it has applied, i.e. after the
+    /// **max** apply tick (overlapping reconfigs are legal, [`Self::install_reconfig_lock`]).
+    /// Reads the same server-only lock store; the conflict matrix that decides
+    /// *which* ops consult this lives in `factory-server`. See
+    /// `docs/claude/reconfiguration-lockout.md`.
+    pub fn station_slot_reconfig_pending(
+        &self,
+        station: StationRef,
+        slot: StationSlotId,
+        current_tick: Ticks,
+    ) -> Option<Ticks> {
+        self.reconfig_locks
+            .iter()
+            .filter(|((s, sl, _), lock)| {
+                *s == station && *sl == slot && lock.apply_at_tick > current_tick
+            })
+            .map(|(_, lock)| lock.apply_at_tick)
+            .max()
+    }
+
+    /// (#174) Station-granularity sibling of
+    /// [`Self::station_slot_reconfig_pending`]: the latest open-lock
+    /// `apply_at_tick` across **any** slot of `station`, or `None`. For ops
+    /// that touch the whole station (`SetStationSlotLimitConfigId`) rather
+    /// than one slot. Same `apply_at_tick > current_tick` window.
+    pub fn station_reconfig_pending(
+        &self,
+        station: StationRef,
+        current_tick: Ticks,
+    ) -> Option<Ticks> {
+        self.reconfig_locks
+            .iter()
+            .filter(|((s, _, _), lock)| *s == station && lock.apply_at_tick > current_tick)
+            .map(|(_, lock)| lock.apply_at_tick)
+            .max()
+    }
+
     /// (#172 P2) Flattens the still-open reconfiguration locks into a frozen
     /// per-job [`ReconfigLockSnapshot`] AND lazy-prunes the now-closed ones
     /// from the canonical store. A lock is:

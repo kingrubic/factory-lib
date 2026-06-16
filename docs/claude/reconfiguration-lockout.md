@@ -1,0 +1,177 @@
+# Reconfiguration Lockout
+
+Concurrent-actor gating around a **scheduled station-slot reconfiguration** — a slot
+retype (`SetStationSlotItemType`) or mode change (`SetStationSlotMode`). Three
+layers, landed across the #172 family and #174, all reading or writing **one
+server-only lock structure**.
+
+**This doc is the authoritative cross-crate placement map.** The mechanism spans
+`factory-core` ⊥ `factory-spatial` ⊥ `factory-server` ⊥ `factory-protocol`, so a
+refactor that moves code between crates must keep the [placement table](#cross-crate-placement-authoritative)
+current (maintenance clause at the end). For the substrate-vs-consumer rationale
+behind *why* a given piece lives where it does, see the litmus in
+[closed-core-boundary.md](closed-core-boundary.md) and the spatial-state
+classification in [spatial-boundary.md](spatial-boundary.md).
+
+## Why a lockout exists
+
+A slot retype invalidates assumptions a concurrent actor is mid-commit on. The
+sharpest case (#170): a drone withdraws OLD cargo, the slot retypes, the drone
+deposits the now-wrong item → a phantom. The general class (#172 §0): any actor —
+drone **or** player — touching a unit while it reconfigures.
+
+Today the **server is the sole serializer**: every mutation is scheduled with a
+`min_apply_latency` lead and applied deterministically in handle order, so there is
+no *determinism* race. The lockout is therefore two different things for the two
+actors:
+
+- **Correctness, for drones.** The #170 phantom is a real conservation bug. The
+  drone-scheduler lock (layer 2) closes it.
+- **Exclusivity policy, for players.** A conflicting player op otherwise resolves as
+  a *defined, deterministic* `item_loss` (the retype rebuilds the slot's buffer
+  filter at apply time; incompatible items land in `CommitResult::item_loss`). The
+  accept-gate (layer 3) makes "a unit mid-reconfiguration is exclusive" a rule
+  rather than letting the late op apply — it is **not** an `item_loss` eliminator
+  (see [exclusivity semantics](#exclusivity-semantics)).
+
+A *decentralized* decider (client-authoritative routing, #173) would turn the player
+case into a real determinism race too; that needs the lock promoted to
+hashed/replicated state (#173) plus a same-tick handle tiebreak (#175). Neither is
+built — **everything here is server-side and server-only.**
+
+## The three layers
+
+### 1. Zero-lead op-gate (#172 P2-a) — `factory-core`
+
+`commit_inner` (the universal commit choke point every batch funnels through)
+carries an `ApplyContext`:
+
+- **`Direct`** (every public/test/builder seam's default) — a batch containing
+  `SetStationSlotItemType` / `SetStationSlotMode` is **rejected**
+  (`MutationError::ReconfigRequiresScheduling`). Retypes MUST be scheduled, so they
+  always get a lock + lead time.
+- **`Scheduled`** (set only by the wire executor
+  `factory_protocol::apply_wire_segment_batch`) — accepts retypes; they apply at
+  `apply_at_tick`, after the lock has drained.
+
+The raw setters `StationConfigArrays::set_slot_{item_type,mode}` are `pub(crate)`.
+`ApplyContext` itself is `pub(crate)` (unnameable outside core). See **#177** for
+the accepted forgeable residual on the remaining `Scheduled` seam (sealing it is
+architecturally infeasible without relocating `apply_wire_segment_batch` into
+`factory-spatial`).
+
+### 2. Drone-scheduler lock (#172 P2-b) — `factory-spatial`
+
+```rust
+// SpatialSim — server-only, NOT serialized, NOT hashed (its effect replicates
+// via the suppressed wire flights, exactly like last_outputs/scheduler_worker).
+reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>
+struct ReconfigLock { apply_at_tick: Ticks }
+```
+
+The drone scheduler's `fulfill_demand` skips a **supplier** slot whose lock is open
+in the **pickup horizon** `[A − D, A]` (`A` = `apply_at_tick`, `D` =
+`drone_pipeline_delay`), read via `ReconfigLockSnapshot::is_supplier_locked` over
+the frozen per-tick `SchedulerJob`. By `A` every reserved flight has fired its
+withdraw on the OLD item legitimately → no orphaned deposit → no phantom, for any
+decider. PULL falls back to an alternative supplier past a locked one (#178); PUSH
+naturally iterates-and-skips.
+
+Install (`install_reconfig_locks_for_batch`, `factory-server`) happens at
+schedule-accept on **both** schedule paths (server- and client-origin); cleanup is
+lazy-prune-at-capture (normal apply), immediate on cancel/disconnect/apply-fail, and
+all-locks-for-station on station removal (the ABA defense).
+
+### 3. Player-mutation accept-gate (#174) — `factory-server` + `factory-spatial`
+
+When the server accepts a client mutation (`handle_client_mutation_impl`), it
+rejects the **whole batch** if any op **conflicts** with an open reconfig lock on
+the targeted unit, emitting
+`SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick }` (the conflicting
+lock's `apply_at_tick`, so the client knows when to retry). It reads the same
+server-only `reconfig_locks` via a new spatial predicate
+(`SpatialSim::station_slot_reconfig_pending`); the conflict matrix (a `SegmentOp`
+classification) lives in `factory-server`, extending the existing
+`install_reconfig_locks_for_batch` op-classification pattern.
+
+**Conflict matrix** (op targeting a unit with an open reconfig lock → reject):
+
+| `SegmentOp` | Conflicts | Granularity |
+|---|---|---|
+| `SetStationSlotItemType` | yes | slot — same `(station, slot)` (config) |
+| `SetStationSlotMode` | yes | slot (config) |
+| `StationSlotAddItems` | yes | slot (content) — *the issue's "insert while retooling" case* |
+| `StationSlotRemoveItems` | yes | slot (content) |
+| `SetStationSlotLimitConfigId` | yes | station — any locked slot on the station |
+| `RemoveStation` | **no** | terminal; #172 cleans up the lock on removal anyway |
+| `AddStation` + all storage / factory / belt / fluid / router ops | no | different entity |
+
+**Window.** A lock is "in progress" for the accept-gate while `apply_at_tick >
+current_tick` (scheduled, not yet applied) — **distinct** from the drone gate's
+`[A − D, A]` pickup horizon. Once the reconfig applies (and the lock is pruned), the
+unit is free again.
+
+**Whole-batch reject.** A batch is an atomic transaction (the
+imperative-mutation-API principle); rejecting the whole batch is consistent with
+`install_reconfig_locks_for_batch`'s whole-schedule reject on a cross-batch ref, and
+gives the client a simple retry (resubmit after `retry_after_tick`).
+
+#### Exclusivity semantics
+
+The gate catches **reconfig-then-op**: a conflicting op accepted *after* the reconfig
+is rejected until the reconfig applies. It does **not** retroactively stop an op
+accepted *before* the reconfig from applying first — that **op-then-reconfig**
+interleaving still yields the existing deterministic `item_loss` (unchanged
+baseline; the op was already accepted and scheduled before the lock existed). #174
+is "a unit mid-reconfiguration is exclusive," not "all `item_loss` is prevented."
+Fully closing op-then-reconfig would require gating the *reconfig*'s acceptance
+against pending non-reconfig ops too — deliberately out of scope.
+
+**Replica-safety.** Server-side and server-only: a rejected request never enters
+replicated sim, so peers never need to agree on the rejection (#172 §3c). The reject
+*winner* is server-arrival-ordered; a future *decentralized* accept-gate would need
+the hashed lock (#173) + the same-tick handle tiebreak (#175).
+
+## Cross-crate placement (authoritative)
+
+| Concern | Crate | Symbol |
+|---|---|---|
+| op-gate (`Direct` rejects retype) | `factory-core` | `commit_inner` + `ApplyContext` (`pub(crate)`) |
+| raw slot setters (gated `pub(crate)`) | `factory-core` | `StationConfigArrays::set_slot_{item_type,mode}` |
+| reconfig lock **state** | `factory-spatial` | `SpatialSim.reconfig_locks` (server-only, non-serialized) |
+| drone-scheduler reader (`[A−D, A]`) | `factory-spatial` | `ReconfigLockSnapshot::is_supplier_locked` |
+| **accept-gate reader** (`apply_at_tick > now`) | `factory-spatial` | `SpatialSim::station_slot_reconfig_pending` (#174) |
+| lock **install** + cleanup | `factory-server` | `install_reconfig_locks_for_batch`, cancel/disconnect/removal hooks |
+| **accept-gate decision + conflict matrix** | `factory-server` | `reconfig_conflict_in_batch` + `handle_client_mutation_impl` (#174) |
+| rejection wire kind | `factory-protocol` | `SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick }` (#174) |
+
+Rule of thumb: **state and its readers live in `factory-spatial`** (the lock is
+scheduler-only consumer state per the closed-core litmus); **`SegmentOp`
+classification and the accept/reject decision live in `factory-server`** (it already
+classifies ops to decide what to lock); the **op-gate is pure `factory-core`** (no
+spatial dependency).
+
+## Forward-compat (designed, not built)
+
+- **#173** — inter/intra-world routing split (client-authoritative): promotes the
+  lock from server-only to **hashed/replicated** `SegmentSpatialState` so each
+  client scheduler reads the identical window. The lockout *algorithm* is unchanged;
+  the authority transfer is the work.
+- **#174 decentralized accept-gate** — the accept-gate generalizes to a replicated
+  decision once #173 + #175 land (this doc covers only the server-side gate).
+- **#175** — deterministic same-tick `ScheduledMutationHandle` tiebreak across the
+  four order-sensitive mutation families (no-op under ordered transports; required
+  for unordered transports / a decentralized accept-gate).
+- **#176** — eager *visual* apply for reconfig UX (render overlay; no sim/wire
+  change).
+
+## Maintenance clause
+
+This table and the layer descriptions are the source of truth for **where** the
+reconfiguration-lockout pieces live and **why**. If a refactor moves any symbol
+between crates, update the [placement table](#cross-crate-placement-authoritative)
+in the same change — and if the substrate/consumer split itself shifts, reconcile
+the litmus in [closed-core-boundary.md](closed-core-boundary.md) /
+[spatial-boundary.md](spatial-boundary.md). Cross-check on any change to
+`ApplyContext`, `reconfig_locks`, `install_reconfig_locks_for_batch`, or
+`handle_client_mutation_impl`.

@@ -527,7 +527,16 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION 18 → 19` bumps in parallel;
 ///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (the substrate queue is core-resident).
-pub const PROTOCOL_VERSION: u32 = 34;
+/// - `35`: #174 — player-mutation reconfiguration accept-gate. New
+///   `SegmentMutationErrorKind::ReconfigInProgress { retry_after_tick }`
+///   variant (rejection carried in `SegmentMutationRejected` /
+///   `ServerOutput::RejectMutation`), so the rkyv archive shape of the
+///   error enum changes. `factory_core::world::SAVE_VERSION` unchanged (a
+///   wire-only rejection kind, never persisted); `SPATIAL_PROTOCOL_VERSION`
+///   unchanged (the accept-gate reads the existing server-only
+///   `reconfig_locks`, which are non-serialized). See
+///   `docs/claude/reconfiguration-lockout.md`.
+pub const PROTOCOL_VERSION: u32 = 35;
 
 // =============================================================================
 // Scheduled-mutation identity + origin
