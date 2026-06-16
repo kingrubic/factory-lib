@@ -7072,6 +7072,175 @@ mod scheduler_pipeline_wire_lockstep {
             sub_stats.flights,
         );
     }
+
+    /// GH #164 HEADLINE (M1 + M2): a client subscribed to ONLY the DEMANDER
+    /// world of a cross-world PUSH route converges its per-world hash.
+    ///
+    /// This is the subscription shape #164 was filed against. The demander
+    /// world (world_b) holds the non-owner endpoint: M2 (164-i) delivers the
+    /// held `Deposit`/`DeliveryCleanup`, and M1 (164-ii) ships the supplier's
+    /// capacity (the supplier lives in the UNHELD world_a) over the
+    /// `SpatialTick.capacity_updates` carrier so the demander's local
+    /// demand-gen reproduces the server's `reserved_incoming`. Without the
+    /// carrier the demander never sees a supplier, generates no demand, and
+    /// its world_b hash (core `reserved_incoming` + the spatial supplier
+    /// sub-cache) diverges within ~12 ticks.
+    #[test]
+    fn pipeline_wire_lockstep_demander_only_converges() {
+        // PUSH fixture: world_a = supplier (= owner), world_b = demander.
+        let (mut server, _world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server(3);
+
+        let sub_handle = ClientHandle(2);
+        let mut sub = NetworkedClient::new();
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut sub_stats = WireStats::default();
+
+        // Subscribe the one client to world_b (the DEMANDER world) ONLY — it
+        // holds the non-owner endpoint of every PUSH flight, and its demander
+        // depends on the carrier for the unheld world_a supplier's capacity.
+        {
+            let outs = register_client(&mut server, sub_handle, &[world_b]);
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: sub_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+        }
+
+        // Joined in lockstep on world_b.
+        assert_eq!(
+            sub.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+
+        let mut saw_dispatch = false;
+
+        for _ in 0..120 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let tick = server.current_tick();
+
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+
+            assert_no_resync_request(&sub_outputs, "sub", tick);
+
+            // The per-tick oracle: the demander-only subscriber's world-B hash
+            // tracks the server's. Without the M1 carrier the demander's
+            // demand-gen never fires (no visible supplier) and this diverges.
+            assert_eq!(
+                sub.universe().world_state_hash(world_b),
+                server.universe().world_state_hash(world_b),
+                "demander-only subscriber world-B hash diverged at tick {tick} (GH #164 M1+M2)"
+            );
+        }
+
+        // Non-vacuity: a real cross-world PUSH flight dispatched on the server
+        // (so the carrier-fed demand-gen actually fired) and the demander-only
+        // subscriber received its FlightInfo + held Deposit over the wire.
+        assert!(
+            saw_dispatch,
+            "no PUSH flight ever dispatched — the demander's carrier-fed demand-gen never fired \
+             (the carrier is the thing under test)",
+        );
+        assert!(
+            sub_stats.flights >= 1,
+            "the demander-only subscriber must receive ≥1 cross-world FlightInfo (saw {}) — \
+             without the M1 carrier the demander generates no demand and this run is vacuous",
+            sub_stats.flights,
+        );
+    }
+
+    /// GH #164 carrier EXACTNESS (§10.4 test 3): a FULLY-subscribed client
+    /// with no pending materializations receives an EMPTY `capacity_updates`
+    /// every tick — it holds (regenerates) every supplier world locally, so
+    /// shipping any update would double-count into its `local ⧺ wire` scatter.
+    /// Pins the complement filter's "materialized ⇒ don't ship" arm and the
+    /// no-over-ship property the per-tick convergence asserts can't isolate.
+    #[test]
+    fn pipeline_wire_lockstep_full_subscriber_empty_capacity_carrier() {
+        let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server(3);
+
+        let full_handle = ClientHandle(1);
+        let mut full = NetworkedClient::new();
+        full.set_client_id(factory_protocol::ClientId(full_handle.0));
+        let mut full_stats = WireStats::default();
+        {
+            let outs = register_client(&mut server, full_handle, &[world_a, world_b]);
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: full_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+        }
+
+        let mut saw_dispatch = false;
+        for _ in 0..60 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: full_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let tick = server.current_tick();
+            // Every SpatialTick to the full client carries an EMPTY carrier.
+            for o in &outs {
+                if let ServerOutput::SendSpatialTick { client, spatial } = o
+                    && *client == full_handle
+                {
+                    assert!(
+                        spatial.capacity_updates.is_empty(),
+                        "fully-subscribed client got a non-empty capacity carrier ({} updates) \
+                         at tick {tick} — every supplier world is materialized, so shipping any \
+                         double-counts",
+                        spatial.capacity_updates.len(),
+                    );
+                }
+            }
+            deliver(&mut full, full_handle, &outs, &mut full_stats);
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+        }
+
+        assert!(
+            saw_dispatch,
+            "fixture never dispatched a flight — empty-carrier assert would be vacuous",
+        );
+        // The full client stays converged on both worlds (no double-apply).
+        assert_eq!(
+            full.universe().world_state_hash(world_a),
+            server.universe().world_state_hash(world_a),
+        );
+        assert_eq!(
+            full.universe().world_state_hash(world_b),
+            server.universe().world_state_hash(world_b),
+        );
+    }
 }
 
 // =============================================================================

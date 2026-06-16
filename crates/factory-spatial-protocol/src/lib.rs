@@ -31,7 +31,7 @@ pub use factory_spatial::mutation;
 
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use factory_spatial_types::{CancelFlightRef, CancelOp};
-pub use factory_spatial_types::{DemandExpired, FlightInfo};
+pub use factory_spatial_types::{CapacityUpdate, DemandExpired, FlightInfo};
 
 use factory_spatial::mutation::AppliedSpatialSegmentMutation;
 use factory_types::{Ticks, WorldId};
@@ -132,6 +132,19 @@ pub struct SpatialTick {
     /// (alongside the core-side `world_checksums` comparison) and
     /// emits a single `RequestResync` if either mismatches.
     pub spatial_world_checksums: Arc<[(WorldId, u64)]>,
+    /// Per-tick supplier-capacity updates the client cannot regenerate
+    /// locally (GH #164 mechanism M1). The server ships the **complement**
+    /// of what each client can reproduce: capacity whose supplier world is
+    /// NOT materialized on the client AND whose `network_id` has a live
+    /// member station on a held segment. The client merges these into its
+    /// per-segment per-network supplier sub-caches during the paired
+    /// `N → N+1` run (`local ⧺ wire` scatter), so a demander-world-only
+    /// mirror's demand-gen reproduces the server's and its per-world spatial
+    /// hash converges. Empty `Arc<[_]>` for a fully-subscribed client (it
+    /// regenerates every supplier locally) and for clients with no
+    /// cross-world drone coupling. Filtered server-side per client like
+    /// `drone_outputs`; gated by the same replay cursor (`tick`).
+    pub capacity_updates: Arc<[CapacityUpdate]>,
 }
 
 impl SpatialTick {
@@ -149,6 +162,7 @@ impl SpatialTick {
             drone_outputs,
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
             spatial_world_checksums: Arc::from(Vec::new()),
+            capacity_updates: Arc::from(Vec::new()),
         }
     }
 }
@@ -388,7 +402,11 @@ impl SpatialTick {
 ///   `SpatialUniverseContext`), so the archive shape changes.
 ///   `factory_core::world::SAVE_VERSION 22 → 23` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 18;
+/// - `19`: GH #164 164-ii-b — `SpatialTick` gains the `capacity_updates:
+///   Arc<[CapacityUpdate]>` wire carrier (the M1 fix). New wire field only;
+///   `factory_core::world::SAVE_VERSION` and
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 19;
 
 #[cfg(test)]
 mod tests {
@@ -447,6 +465,7 @@ mod tests {
             drone_outputs: DroneSegmentOutputs::default(),
             spatial_segment_mutations_applied: Arc::from(Vec::new()),
             spatial_world_checksums: Arc::from(Vec::new()),
+            capacity_updates: Arc::from(Vec::new()),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let archived = rkyv::access::<ArchivedSpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -454,6 +473,7 @@ mod tests {
         assert!(archived.drone_outputs.flights.is_empty());
         assert!(archived.spatial_segment_mutations_applied.is_empty());
         assert!(archived.spatial_world_checksums.is_empty());
+        assert!(archived.capacity_updates.is_empty());
     }
 
     /// Round-trip with a non-empty
@@ -464,6 +484,7 @@ mod tests {
     #[test]
     fn spatial_tick_rkyv_roundtrip_with_world_checksums() {
         use factory_types::WorldId;
+        use factory_types::{DroneNetworkId, SegmentId, StationId, StationRef, StationSlotId};
         let st = SpatialTick {
             tick: 64,
             drone_outputs: DroneSegmentOutputs::default(),
@@ -472,6 +493,20 @@ mod tests {
                 (WorldId(0), 0xDEAD_BEEF_FEED_FACEu64),
                 (WorldId(2), 0x0123_4567_89AB_CDEFu64),
             ]),
+            // GH #164 carrier — a non-empty payload pins the new wire field's
+            // round-trip.
+            capacity_updates: Arc::from(vec![CapacityUpdate {
+                supplier: StationRef::new(SegmentId::new(3, 0), StationId::new(1)),
+                slot_id: StationSlotId(0),
+                item_type: 7,
+                available: 42,
+                network_id: DroneNetworkId(1),
+                tick: 63,
+                push_enabled: true,
+                available_local_drones: 2,
+                available_global_drones: 0,
+                available_energy: 1000,
+            }]),
         };
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&st).unwrap();
         let rt = rkyv::from_bytes::<SpatialTick, rkyv::rancor::Error>(&bytes).unwrap();
@@ -485,5 +520,10 @@ mod tests {
             rt.spatial_world_checksums[1],
             (WorldId(2), 0x0123_4567_89AB_CDEFu64)
         );
+        assert_eq!(rt.capacity_updates.len(), 1);
+        assert_eq!(rt.capacity_updates[0].item_type, 7);
+        assert_eq!(rt.capacity_updates[0].available, 42);
+        assert_eq!(rt.capacity_updates[0].network_id, DroneNetworkId(1));
+        assert_eq!(rt.capacity_updates[0].tick, 63);
     }
 }

@@ -273,7 +273,12 @@ impl ConcurrentNetworkedClient {
                 // the ingest's `host`/`spatial` borrows move to the
                 // consume site.
                 let sim_state = &mut sim.sim_state;
-                apply_drone_outputs(sim_state, spatial.tick, spatial.drone_outputs);
+                apply_drone_outputs(
+                    sim_state,
+                    spatial.tick,
+                    spatial.drone_outputs,
+                    spatial.capacity_updates,
+                );
                 // Mirror the bare-client path's
                 // stash of the per-world spatial checksums for the
                 // post-sync desync-detection loop. Always-stash (even
@@ -491,6 +496,8 @@ impl ConcurrentNetworkedClient {
                             // bundle — it references pre-resync state
                             // (mirrors `NetworkedClient::handle_resync_complete`).
                             sim_state.pending_drone_ingest = None;
+                            // GH #164 carrier: clear the paired capacity stash too.
+                            sim_state.pending_capacity_updates = None;
                         }
                         factory_protocol::ResyncKind::SubscribeDriven => {
                             // No cursor jump — buffered ticks

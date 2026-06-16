@@ -453,6 +453,17 @@ struct ClientState {
     acked_tick: Ticks,
     /// Drift detection sync state.
     sync_state: ClientSyncState,
+    /// Worlds this client is still MATERIALIZING (GH #164 carrier): a
+    /// world W maps to the `at_tick` of the per-world snapshot bundle the
+    /// server composed for it. Until the client's deterministic clock reaches
+    /// `at_tick` it has not applied W's bundle and cannot regenerate W's
+    /// supplier capacity locally — so the capacity carrier keeps shipping
+    /// W-sourced updates (for source ticks ≤ `at_tick`) instead of treating W
+    /// as held. Populated at bundle composition; retired once the source clock
+    /// passes `at_tick`; removed on unsubscribe / world destruction; cleared
+    /// (then re-populated) on a full resync. "Materialized" ≠ merely
+    /// "assigned" — see [`ClientState::assigned_worlds`].
+    materializing_worlds: BTreeMap<WorldId, Ticks>,
 }
 
 /// A mutation that has been accepted and is waiting to be applied.
@@ -2052,6 +2063,7 @@ impl ServerSubsystem {
                 assigned_worlds: Vec::new(),
                 acked_tick: current_tick,
                 sync_state: ClientSyncState::Healthy,
+                materializing_worlds: BTreeMap::new(),
             },
         );
     }
@@ -2517,6 +2529,7 @@ fn handle_client_connected_impl(
             assigned_worlds: Vec::new(),
             acked_tick: current,
             sync_state: ClientSyncState::Healthy,
+            materializing_worlds: BTreeMap::new(),
         },
     );
 
@@ -2758,6 +2771,9 @@ fn handle_client_unsubscribe_world_impl(
         .get_mut(&client)
         .expect("contains_key check above guarantees presence");
     state.assigned_worlds.retain(|w| *w != request.world_id);
+    // GH #164 carrier: drop any materialization deadline for the world the
+    // client just left (no longer held ⇒ no carrier).
+    state.materializing_worlds.remove(&request.world_id);
     debug!(
         "Client {:?} unsubscribed from world {:?} (request_id={:?})",
         client, request.world_id, request.request_id
@@ -2910,6 +2926,10 @@ fn handle_client_request_resync_impl(
     //    `apply_spatial_world_bundle` consumes the `existing_segments`
     //    `apply_world_snapshot` returns — but that is internal to the
     //    paired apply, independent of wire arrival order.)
+    // Worlds actually shipped a bundle this resync (excludes any skipped
+    // because they vanished from the universe mid-resync) — drives the GH #164
+    // `materializing_worlds` population below.
+    let mut shipped_worlds: Vec<WorldId> = Vec::new();
     for world_id in &worlds_to_ship {
         let Some(bundle) = build_world_snapshot_bundle(universe, server, *world_id) else {
             warn!(
@@ -2931,6 +2951,29 @@ fn handle_client_request_resync_impl(
             client,
             bundle: Box::new(bundle),
         });
+        shipped_worlds.push(*world_id);
+    }
+
+    // GH #164 carrier: mark every shipped world MATERIALIZING at this resync's
+    // `at_tick` (== `current`, the bundle composition tick — both read the same
+    // `universe.current_tick()`). Until the client's clock reaches it, the
+    // client has not applied that world's deferred bundle and cannot regenerate
+    // its supplier capacity, so the carrier keeps shipping it. A FULL resync
+    // re-ships every subscribed world ⇒ replace the set wholesale (clear BEFORE
+    // inserting, so the just-shipped worlds survive — clearing at the later
+    // `AwaitingResync` transition would wipe them); a subscribe-driven resync
+    // only ADDS the shipped world(s).
+    {
+        let state = server
+            .clients
+            .get_mut(&client)
+            .expect("client existence rechecked above");
+        if is_full_resync {
+            state.materializing_worlds.clear();
+        }
+        for world_id in &shipped_worlds {
+            state.materializing_worlds.insert(*world_id, current);
+        }
     }
 
     // 3. ResyncComplete terminator. Carries the authoritative
@@ -3691,6 +3734,9 @@ fn apply_pending_universe_mutations_impl(
                     continue;
                 }
                 state.assigned_worlds.retain(|w| *w != world_id);
+                // GH #164 carrier: a destroyed world is no longer held — drop
+                // its materialization deadline too.
+                state.materializing_worlds.remove(&world_id);
                 side_effect_outputs.push(ServerOutput::SendWorldUnsubscribed {
                     client: *client,
                     ack: factory_protocol::WorldUnsubscribed {
@@ -3777,8 +3823,24 @@ fn execute_tick_impl(
     // (`docs/claude/drone-subsystem.md` §5). Replay rejection runs at
     // the bundle level on the client via the surrounding `ServerTick.tick`,
     // so no per-message sequence is needed.
+    // Pre-advance SOURCE tick (GH #164 carrier): the capacity batch is
+    // generated this tick at `source_tick`; `spatial.tick()` then advances the
+    // core, so the wire envelope below is labelled with the post-advance
+    // `current` (= source_tick + 1). The `materializing_worlds` retire uses
+    // `source_tick`, NOT `current`, to avoid an off-by-one at the `at_tick`
+    // boundary (each `CapacityUpdate.tick` is its generation tick == source).
+    let source_tick = universe.current_tick();
     let network_outputs = spatial.tick(universe);
     let current = universe.current_tick();
+    // GH #164 carrier: recover this tick's gathered capacity batch (the
+    // non-projected scratch) and the per-world live-member-network index for
+    // the per-client complement filter below.
+    let capacity_updates = spatial.take_capacity_updates();
+    let world_member_networks = if capacity_updates.is_empty() {
+        BTreeMap::new()
+    } else {
+        spatial.world_member_networks(universe)
+    };
 
     // Research-blocked-bitmap detection. Runs *after*
     // `universe.run()` so `current_tick` already advanced to the
@@ -3986,6 +4048,12 @@ fn execute_tick_impl(
         // applied before `core.run()`" ordering. The replay-rejection
         // cursor keys off `SpatialTick.tick` (== `current`, the same
         // value as the paired `ServerTick.tick`).
+        let capacity_for_client = filter_capacity_updates_for_client(
+            &capacity_updates,
+            state,
+            &world_member_networks,
+            universe,
+        );
         outputs.push(ServerOutput::SendSpatialTick {
             client,
             spatial: SpatialTick {
@@ -3993,6 +4061,7 @@ fn execute_tick_impl(
                 drone_outputs,
                 spatial_segment_mutations_applied: spatial_mutations_for_client,
                 spatial_world_checksums,
+                capacity_updates: capacity_for_client,
             },
         });
         outputs.push(ServerOutput::SendTick {
@@ -4002,6 +4071,22 @@ fn execute_tick_impl(
             world_mutations_applied: world_mutations_for_client,
             world_checksums,
         });
+    }
+
+    // GH #164 carrier: retire materializing worlds whose bundle `at_tick` the
+    // SOURCE clock has now passed. Once `source_tick > at_tick` the client
+    // (lockstep) has applied that world's deferred bundle and regenerates its
+    // capacity locally, so the carrier stops treating it as materializing.
+    // Runs AFTER the per-client filter above used the entries, and keys off
+    // `source_tick` (pre-advance) — NOT the post-advance `current` — to match
+    // the per-update `u.tick <= at_tick` ship boundary (the equal-tick update
+    // is a harmless idempotent duplicate of the locally-regenerated one).
+    // Runs every tick (cheap — `retain` over an empty map for a
+    // fully-materialized client), independent of whether capacity shipped.
+    for state in server.clients.values_mut() {
+        state
+            .materializing_worlds
+            .retain(|_, at_tick| !factory_types::tick_is_after(source_tick, *at_tick));
     }
 
     // Apply-time mutation rejections (one per originating client).
@@ -4575,6 +4660,67 @@ fn bucket_drone_outputs_by_world(
         demand_expirations,
         flights,
     }
+}
+
+/// Builds a per-client capacity carrier (GH #164 mechanism M1) — the COMPLEMENT
+/// of what the client can regenerate locally. Ships a `CapacityUpdate` to the
+/// client iff:
+/// 1. its `network_id` has a live member station on one of the client's held
+///    worlds (so the client has a demander the supplier could feed), AND
+/// 2. the client cannot reproduce it locally — the supplier's world is
+///    unsubscribed, OR still MATERIALIZING for source ticks `<= at_tick` (the
+///    equal-tick boundary is a harmless idempotent duplicate once the world
+///    begins generating locally).
+///
+/// A fully-subscribed client with no pending materializations gets an empty
+/// slice (every supplier world is materialized ⇒ regenerated locally), as does
+/// a client with no drone coupling to any unheld supplier world.
+fn filter_capacity_updates_for_client(
+    capacity_updates: &[factory_spatial_types::CapacityUpdate],
+    state: &ClientState,
+    world_member_networks: &BTreeMap<
+        WorldId,
+        std::collections::BTreeSet<factory_types::DroneNetworkId>,
+    >,
+    universe: &Universe,
+) -> Arc<[factory_spatial_types::CapacityUpdate]> {
+    if capacity_updates.is_empty() {
+        return Arc::from(Vec::new());
+    }
+    // Networks reaching a held demander: union of member networks over the
+    // client's assigned worlds.
+    let held_networks: std::collections::BTreeSet<factory_types::DroneNetworkId> = state
+        .assigned_worlds
+        .iter()
+        .filter_map(|w| world_member_networks.get(w))
+        .flatten()
+        .copied()
+        .collect();
+    if held_networks.is_empty() {
+        return Arc::from(Vec::new());
+    }
+    let filtered: Vec<factory_spatial_types::CapacityUpdate> = capacity_updates
+        .iter()
+        .copied()
+        .filter(|u| {
+            if !held_networks.contains(&u.network_id) {
+                return false;
+            }
+            let Some(supplier_world) = universe.world_for_segment(u.supplier.segment) else {
+                return false; // supplier segment gone — nothing to ship
+            };
+            if !state.assigned_worlds.contains(&supplier_world) {
+                return true; // unsubscribed supplier world ⇒ ship
+            }
+            match state.materializing_worlds.get(&supplier_world) {
+                // materializing: ship while u.tick <= at_tick.
+                Some(at_tick) => !factory_types::tick_is_after(u.tick, *at_tick),
+                // fully materialized ⇒ client regenerates locally, don't ship.
+                None => false,
+            }
+        })
+        .collect();
+    Arc::from(filtered)
 }
 
 /// Builds a per-client [`DroneSegmentOutputs`] by flattening the

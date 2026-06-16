@@ -21,7 +21,7 @@ use factory_core::world::{
     CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
-use factory_spatial_types::{CancelFlightRef, CancelOp};
+use factory_spatial_types::{CancelFlightRef, CancelOp, CapacityUpdate};
 use factory_spatial_types::{
     DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
 };
@@ -619,6 +619,21 @@ pub struct SpatialSim {
     /// the suppressed wire flights, so it needs no client/hash plumbing.
     /// Always empty on a client mirror (no scheduler, no installs).
     reconfig_locks: BTreeMap<(StationRef, StationSlotId, ScheduledMutationHandle), ReconfigLock>,
+    /// **Non-projected transient scratch** (GH #164 carrier, server side).
+    /// This tick's gathered capacity batch (`all_capacity_updates` from
+    /// `sync_capacity_and_swap`), stashed for the per-client wire carrier and
+    /// drained by [`Self::take_capacity_updates`] after `tick()`. Like
+    /// `last_outputs`: never crosses a tick boundary, excluded by construction
+    /// from `spatial_snapshot` / `state_hash` / `to_save_bytes` / the wire.
+    /// Only populated on the server (`!is_client_mirror`); empty on a mirror.
+    last_capacity_updates: Vec<CapacityUpdate>,
+    /// **Non-projected transient scratch** (GH #164 carrier, client/mirror
+    /// side). Wire-carried capacity updates stashed by
+    /// [`Self::ingest_wire_capacity`] before a paired `tick()`, drained into
+    /// the local gather inside `sync_capacity_and_swap` (`local ⧺ wire`
+    /// scatter) and cleared there. Excluded from snapshot/hash/save by
+    /// construction (same rationale as `last_outputs`). Empty on the server.
+    pending_wire_capacity: Vec<CapacityUpdate>,
 }
 
 impl SpatialSim {
@@ -642,6 +657,8 @@ impl SpatialSim {
             scheduler_worker: None,
             scheduler_job_in_flight: false,
             reconfig_locks: BTreeMap::new(),
+            last_capacity_updates: Vec::new(),
+            pending_wire_capacity: Vec::new(),
         }
     }
 
@@ -719,6 +736,52 @@ impl SpatialSim {
     /// `last_outputs` scratch (see the field doc).
     pub fn take_outputs(&mut self) -> NetworkOutputs {
         std::mem::take(&mut self.last_outputs)
+    }
+
+    /// Takes this tick's gathered supplier-capacity batch (GH #164 carrier).
+    /// The server calls this after `tick()` to build the per-client
+    /// `SpatialTick.capacity_updates` complement filter. `mem::take` of the
+    /// non-projected `last_capacity_updates` scratch — empty on a mirror and
+    /// if called twice. See the field doc.
+    pub fn take_capacity_updates(&mut self) -> Vec<CapacityUpdate> {
+        std::mem::take(&mut self.last_capacity_updates)
+    }
+
+    /// Stashes wire-carried capacity updates (GH #164 carrier) for the NEXT
+    /// `tick()` to merge into its local gather (`local ⧺ wire`) inside
+    /// `sync_capacity_and_swap`. Client/mirror ingress only; call before the
+    /// paired `tick()`. Overwrites any un-consumed stash (one carrier per
+    /// tick by the wire's replay gate).
+    pub fn ingest_wire_capacity(&mut self, updates: Vec<CapacityUpdate>) {
+        self.pending_wire_capacity = updates;
+    }
+
+    /// The set of drone networks with a **live member station** on each
+    /// WORLD's segments (GH #164 carrier filter input): every segment's
+    /// `station_index` member networks folded by its owning world. The server
+    /// gates the per-client capacity carrier on this — an update ships to a
+    /// client only if a held world of that client has a live member of the
+    /// update's network (i.e. the client has a demander that the supplier
+    /// could feed).
+    pub fn world_member_networks(
+        &self,
+        core: &Universe,
+    ) -> BTreeMap<WorldId, BTreeSet<DroneNetworkId>> {
+        let mut out: BTreeMap<WorldId, BTreeSet<DroneNetworkId>> = BTreeMap::new();
+        for (seg_id, spatial) in &self.segment_spatial {
+            let Some(world) = core.world_for_segment(*seg_id) else {
+                continue;
+            };
+            let members = spatial
+                .lock()
+                .expect("spatial lock poisoned")
+                .station_index()
+                .member_networks();
+            if !members.is_empty() {
+                out.entry(world).or_default().extend(members);
+            }
+        }
+        out
     }
 }
 
@@ -3851,6 +3914,23 @@ impl SpatialSim {
                     .drone_queues_mut()
                     .get_outgoing_capacity(),
             );
+        }
+
+        // GH #164 carrier. A client MIRROR appends the wire-carried capacity
+        // it cannot regenerate locally (the supplier segment is unheld) to the
+        // gather batch — `local ⧺ wire` — so the partitioned scatter below
+        // routes those updates into the demander's network sub-cache. Wire
+        // updates BYPASS the IPC buffers (`outgoing/pending_capacity`): those
+        // stay segment-sourced on both peers (the byte-exact bar). The §10.2c
+        // ordering argument holds — every key originates on one source
+        // segment, so any subsequence-preserving concat yields the identical
+        // per-key merge. The SERVER has no wire input (`pending_wire_capacity`
+        // is always empty) and instead STASHES the local gather for the
+        // per-client carrier emit ([`Self::take_capacity_updates`]).
+        if self.is_client_mirror {
+            all_capacity_updates.append(&mut self.pending_wire_capacity);
+        } else {
+            self.last_capacity_updates = all_capacity_updates.clone();
         }
 
         // The SCATTER half (per-segment `apply_updates` +

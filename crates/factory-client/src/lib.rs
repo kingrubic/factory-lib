@@ -193,7 +193,7 @@ use factory_protocol::{
 };
 use factory_spatial::SpatialSim;
 use factory_spatial_protocol::{
-    DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
+    CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
 use factory_types::{
     ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId,
@@ -679,6 +679,15 @@ pub struct SimState {
     /// [`handle_spatial_universe_context_inner`] and the `ReceiveResyncComplete`
     /// Full branch).
     pub(crate) pending_drone_ingest: Option<(Ticks, DroneSegmentOutputs)>,
+    /// Wire-carried supplier capacity (GH #164 carrier), stashed under the
+    /// SAME replay gate + at the SAME `ReceiveSpatialTick` as
+    /// [`Self::pending_drone_ingest`] and consumed at the SAME post-mutation
+    /// point in `tick_sim_inner` — handed to
+    /// [`factory_spatial::SpatialSim::ingest_wire_capacity`] just before the
+    /// paired `tick()`, which merges it into the local gather (`local ⧺ wire`)
+    /// inside `sync_capacity_and_swap`. Cleared at every site that clears
+    /// `pending_drone_ingest` (full resync / context-install / disconnect).
+    pub(crate) pending_capacity_updates: Option<(Ticks, Arc<[CapacityUpdate]>)>,
 }
 
 impl SimState {
@@ -760,6 +769,7 @@ impl NetworkedClient {
                 deferred_world_bundles: std::collections::BTreeMap::new(),
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
                 pending_drone_ingest: None,
+                pending_capacity_updates: None,
             },
             services: ClientServices::new(),
         }
@@ -801,6 +811,7 @@ impl NetworkedClient {
                 deferred_world_bundles: std::collections::BTreeMap::new(),
                 pending_spatial_world_bundles: std::collections::BTreeMap::new(),
                 pending_drone_ingest: None,
+                pending_capacity_updates: None,
             },
             services: ClientServices::new(),
         }
@@ -1375,6 +1386,7 @@ impl NetworkedClient {
                 // snapshot already reflects authoritative drone state
                 // through `at_tick`, so the stash is superseded.
                 self.sim_state.pending_drone_ingest = None;
+                self.sim_state.pending_capacity_updates = None;
             }
             factory_protocol::ResyncKind::SubscribeDriven => {
                 // Subscribe-driven: universe cursor stays where it
@@ -1622,9 +1634,15 @@ impl NetworkedClient {
         if !matches!(self.sim_state.state, ClientState::Running) {
             return vec![];
         }
-        // Guard + cursor + stash only. The ingest is deferred
-        // to the paired `ReceiveTick`'s `tick_sim_inner` (post-mutation).
-        apply_drone_outputs(&mut self.sim_state, spatial.tick, spatial.drone_outputs);
+        // Guard + cursor + stash only (drone outputs AND the GH #164 capacity
+        // carrier, under one replay gate). The ingest is deferred to the paired
+        // `ReceiveTick`'s `tick_sim_inner` (post-mutation).
+        apply_drone_outputs(
+            &mut self.sim_state,
+            spatial.tick,
+            spatial.drone_outputs,
+            spatial.capacity_updates,
+        );
         // Stash the per-world SPATIAL checksums
         // for the post-sync desync-detection loop to fold in alongside
         // the core `world_checksums` plumbed through `handle_tick` from
@@ -1911,6 +1929,14 @@ pub fn tick_sim_inner(
     if let Some((server_tick, outputs)) = sim_state.pending_drone_ingest.take() {
         ingest_drone_outputs(host.universe(), spatial, server_tick, outputs);
     }
+    // GH #164 carrier: hand the stashed wire capacity to the SpatialSim so the
+    // paired `tick()`'s `sync_capacity_and_swap` merges it (`local ⧺ wire`)
+    // into the per-segment per-network supplier sub-caches. Same post-mutation
+    // consume point + same `current_tick` as the drone ingest above; `None`
+    // for server-mode sims.
+    if let Some((_server_tick, capacity_updates)) = sim_state.pending_capacity_updates.take() {
+        spatial.ingest_wire_capacity(capacity_updates.to_vec());
+    }
 
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
@@ -1962,7 +1988,12 @@ pub fn handle_tick_sim_phase_inner(
 /// desync the flight-commit energy reservation / station-slot
 /// ABA stamps against the server's post-mutation `enqueue_outputs`.
 /// See [`SimState::pending_drone_ingest`] for the full rationale.
-fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: DroneSegmentOutputs) {
+fn apply_drone_outputs(
+    sim_state: &mut SimState,
+    server_tick: Ticks,
+    outputs: DroneSegmentOutputs,
+    capacity_updates: Arc<[CapacityUpdate]>,
+) {
     if server_tick <= sim_state.last_drone_apply_tick {
         warn!(
             "Dropping stale drone bundle: server_tick={} <= cursor={}",
@@ -1988,6 +2019,16 @@ fn apply_drone_outputs(sim_state: &mut SimState, server_tick: Ticks, outputs: Dr
         server_tick
     );
     sim_state.pending_drone_ingest = Some((server_tick, outputs));
+    // GH #164 carrier: stash the capacity batch under the SAME accept decision.
+    // A SEPARATE replay gate would self-reject every same-tick carrier — the
+    // cursor was just advanced to `server_tick` above, so `server_tick <=
+    // last_drone_apply_tick` would now be true. Same overwrite tripwire.
+    debug_assert!(
+        sim_state.pending_capacity_updates.is_none(),
+        "pending_capacity_updates overwritten at tick {} (paired-protocol invariant)",
+        server_tick
+    );
+    sim_state.pending_capacity_updates = Some((server_tick, capacity_updates));
 }
 
 /// Routes a stashed drone/spatial bundle into the per-segment apply
@@ -2528,6 +2569,7 @@ pub fn handle_welcome_inner(
     // `Running` with a stale stash (session
     // boundary — complements the resync clears).
     sim_state.pending_drone_ingest = None;
+    sim_state.pending_capacity_updates = None;
 
     info!(
         "Received welcome with {} assigned worlds",
@@ -3045,6 +3087,7 @@ pub fn handle_universe_context_inner(
     // and the `ReceiveResyncComplete` Full branch). Covers both the bare
     // and concurrent `ReceiveUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
+    sim_state.pending_capacity_updates = None;
     // Wholesale-clear overlay + pending constructions on a
     // full-resync context apply. The applier rebuilt the universe's
     // world set from scratch; every in-flight prediction was made
@@ -3100,6 +3143,7 @@ pub fn handle_spatial_universe_context_inner(
     // reseed — it references pre-resync state. Covers both the bare and
     // concurrent `ReceiveSpatialUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
+    sim_state.pending_capacity_updates = None;
     vec![]
 }
 
@@ -3932,6 +3976,7 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     // miss the disconnect/welcome session
     // boundary; `handle_welcome_inner` also clears defensively.)
     sim_state.pending_drone_ingest = None;
+    sim_state.pending_capacity_updates = None;
     vec![]
 }
 
