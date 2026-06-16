@@ -2774,9 +2774,10 @@ impl<'a> SegmentMutation<'a> {
 
     /// `commit` worker carrying the [`ApplyContext`] the #172 P2 op-gate
     /// consults. [`Self::commit`] passes [`ApplyContext::Direct`]; the
-    /// scheduled-apply entry points (`commit_default_scheduled`,
-    /// `Universe::commit_segment_batch_scheduled`) pass
-    /// [`ApplyContext::Scheduled`] so slot-retype ops are accepted.
+    /// scheduled-apply entry points (`commit_default_scheduled` for tests,
+    /// `Universe::commit_segment_batch_paired_internal_scheduled` for the
+    /// spatial-paired wire path) pass [`ApplyContext::Scheduled`] so
+    /// slot-retype ops are accepted.
     #[allow(clippy::result_large_err)]
     pub(crate) fn commit_with_context(
         self,

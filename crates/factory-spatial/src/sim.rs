@@ -4481,6 +4481,21 @@ impl SpatialSim {
     ///
     /// Internal: the scheduled-mutation seam, not a casually selectable flag.
     /// Production reconfig ops ride the wire (which always schedules).
+    ///
+    /// **#177 — remaining forgeable seam (accepted residual).** This is the
+    /// last `#[doc(hidden)] pub` entry that selects `ApplyContext::Scheduled`
+    /// (the bare `Universe::commit_segment_batch_scheduled` was removed; its
+    /// only callers were tests, now rerouted here). A non-forgeable capability
+    /// that *only* `apply_wire_segment_batch` could mint is **architecturally
+    /// infeasible** at this layer: `factory-protocol` depends on
+    /// `factory-spatial`, so any token a downstream wire executor can mint
+    /// needs a `pub` constructor (forgeable), and `factory-spatial` cannot
+    /// require a `factory-protocol`-defined token (cycle). True sealing would
+    /// require relocating `apply_wire_segment_batch` into `factory-spatial` so
+    /// the seam + token constructor could go `pub(crate)` — out of proportion
+    /// to the threat (the gameplay #170 vector is closed regardless: real
+    /// reconfigs ride the wire, which always schedules). Deliberate misuse of
+    /// this internal entry is documented, not defended.
     #[doc(hidden)]
     #[allow(clippy::result_large_err)]
     pub fn commit_segment_batch_paired_scheduled(

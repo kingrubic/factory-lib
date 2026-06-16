@@ -1005,7 +1005,7 @@ fn set_station_slot_item_type_updates_config() {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), Some(ITEM_B));
         // Swap item_type from A to B. (#172 P2) retypes are scheduled-only.
-        universe.commit_segment_batch_scheduled(segment_id, batch)
+        spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1022,7 +1022,7 @@ fn set_station_slot_item_type_updates_config() {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_item_type(StationId::new(0), StationSlotId(0), None);
         // Clear item_type entirely. (#172 P2) retypes are scheduled-only.
-        universe.commit_segment_batch_scheduled(segment_id, batch)
+        spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1065,7 +1065,7 @@ fn set_station_slot_mode_updates_config() {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Demand);
         // Flip to Demand. (#172 P2) retypes are scheduled-only.
-        universe.commit_segment_batch_scheduled(segment_id, batch)
+        spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
@@ -1080,7 +1080,7 @@ fn set_station_slot_mode_updates_config() {
         let mut batch = SegmentMutationBatch::new();
         batch.set_station_slot_mode(StationId::new(0), StationSlotId(0), SlotMode::Disabled);
         // Disable the slot. (#172 P2) retypes are scheduled-only.
-        universe.commit_segment_batch_scheduled(segment_id, batch)
+        spatial.commit_segment_batch_paired_scheduled(&mut universe, segment_id, batch)
     }
     .unwrap()
     .unwrap();
