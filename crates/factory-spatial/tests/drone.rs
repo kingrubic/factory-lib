@@ -10,6 +10,7 @@ mod drone {
     mod flight_info_apply;
     mod inter_segment;
     mod outgoing_reservation;
+    mod owner_absent_enqueue;
     mod pipeline;
     mod reconfig_lock;
     mod routing_stranding;

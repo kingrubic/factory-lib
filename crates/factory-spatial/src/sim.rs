@@ -1314,50 +1314,69 @@ impl SpatialSim {
         // taking the segment lock TWICE would introduce a race window
         // where a structural mutation could bump the owner's generation
         // between the reserve and the stamp.
-        let owner_station_generation = if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
-            let mut seg = seg_arc.lock().expect("segment lock poisoned");
-            if !Self::reserve_flight_energy(&mut seg, flight) {
-                debug_assert!(
-                    false,
-                    "scheduler pre-check should have ensured available_energy >= energy_cost \
-                     (flight {:?}, src consumer {:?}, qty {})",
-                    flight.request_id, flight.src.local, flight.energy_cost
-                );
-                return;
-            }
-            seg.port_state()
-                .station_arrays()
-                .generation(flight.src.local.idx())
-                .unwrap_or_else(|| {
-                    // Fail-soft: unreachable here — the pre-pass
-                    // already validated the owner live — but keep release
-                    // builds panic-free. The ZERO stamp would be skipped by
-                    // the apply-side `is_valid` gate on a dead slot.
+        let owner_station_generation: Option<StationGeneration> =
+            if let Some(seg_arc) = core.segment_arc(flight.src.segment) {
+                let mut seg = seg_arc.lock().expect("segment lock poisoned");
+                if !Self::reserve_flight_energy(&mut seg, flight) {
                     debug_assert!(
                         false,
-                        "owner station idx {} OOB at flight commit \
-                         (pre-pass should have rejected)",
-                        flight.src.local.idx()
+                        "scheduler pre-check should have ensured available_energy >= energy_cost \
+                     (flight {:?}, src consumer {:?}, qty {})",
+                        flight.request_id, flight.src.local, flight.energy_cost
                     );
-                    StationGeneration::ZERO
-                })
-        } else {
-            // Owner segment absent — drop the flight. This branch IS
-            // reachable: the pre-pass (`reject_invalid_flight_targets`)
-            // only rejects dead/OOB stations on segments it HOLDS and
-            // skips absent segments, deliberately leaving the
-            // owner-segment-absent case to this branch (see that helper's
-            // "Segment absent → not this gate's concern" note).
-            //
-            // Known gap (GH #164): on a partially-subscribed mirror
-            // that holds the NON-owner endpoint (e.g. the demander of
-            // a PUSH flight), this wholesale drop also discards the
-            // held segment's `Deposit`/`DeliveryCleanup` — one of the
-            // two mechanisms that break per-world lockstep for that
-            // subscription shape (the other is the un-shipped
-            // demand-gen capacity inputs).
-            return;
-        };
+                    return;
+                }
+                let owner_gen = seg
+                    .port_state()
+                    .station_arrays()
+                    .generation(flight.src.local.idx())
+                    .unwrap_or_else(|| {
+                        // Fail-soft: unreachable here — the pre-pass
+                        // already validated the owner live — but keep release
+                        // builds panic-free. The ZERO stamp would be skipped by
+                        // the apply-side `is_valid` gate on a dead slot.
+                        debug_assert!(
+                            false,
+                            "owner station idx {} OOB at flight commit \
+                         (pre-pass should have rejected)",
+                            flight.src.local.idx()
+                        );
+                        StationGeneration::ZERO
+                    });
+                Some(owner_gen)
+            } else {
+                // Owner segment absent (GH #164 fix): in production wire
+                // ingress this is the partial-mirror case where the owner
+                // endpoint's world is unsubscribed but a NON-owner endpoint
+                // world IS held (the per-flight broadcast filter delivers to
+                // either-endpoint subscribers). Skip the owner-RESIDENT work
+                // — the energy reserve above (nothing to reserve on a segment
+                // we don't hold) and the `Dispatch`/`Return` spatial scheduler
+                // events below (guarded by `segment_spatial.get(&src)`, which
+                // is absent here in lockstep with the core segment) — but
+                // **fall through** to the per-target held-segment effects: the
+                // supplier `Withdraw` + outgoing reserve and the demander
+                // `Deposit` + `DeliveryCleanup` all enqueue on whichever target
+                // segment this peer DOES hold (each behind its own
+                // `if let Some(seg)` / `segment_spatial.get`). That is exactly
+                // the server's per-world projection for this segment, so a
+                // partially-subscribed mirror (demander-only × PUSH, or
+                // supplier-only × PULL) converges per-world instead of dropping
+                // the held effect. (If a synthetic/direct caller holds NEITHER
+                // endpoint, every per-target guard skips and this is a harmless
+                // no-op aside from the unconditional registry upsert.) `None`
+                // flags "no owner generation captured"; the only consumer (the
+                // owner spatial block) is unreachable when the owner is absent.
+                // The pre-pass (`flight_substrate_targets_valid`) validated all
+                // HELD targets and skipped the absent owner, so reaching here
+                // means the held targets are live. On the SERVER (holds every
+                // segment) this
+                // branch is unreachable — a removed owner's flights are dropped
+                // by the `enqueue_outputs` batch path's `target_never_enqueued`
+                // suppression, never per-flight ingest — so server behavior is
+                // byte-unchanged.
+                None
+            };
 
         // Direction selects which endpoint is supplier vs demander.
         // Pickup tick is always `dispatch_tick` (supply commitment).
@@ -1509,6 +1528,13 @@ impl SpatialSim {
         // skips on owner-station ABA.
         if let Some(spatial_mut) = self.segment_spatial.get(&flight.src.segment) {
             let mut spatial = spatial_mut.lock().expect("spatial lock poisoned");
+            // The owner segment is held (its `segment_spatial` entry exists
+            // ⇔ its core segment exists, the lockstep invariant), so Pass-1
+            // captured the owner generation above. `None` only arises on the
+            // owner-absent partial-mirror path (GH #164), which cannot reach
+            // this block.
+            let owner_station_generation = owner_station_generation
+                .expect("owner segment held implies generation captured in Pass-1 reserve");
             spatial.enqueue_scheduler_event(
                 flight.dispatch_tick,
                 SchedulerApplyEvent {

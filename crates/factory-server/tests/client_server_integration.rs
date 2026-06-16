@@ -6022,10 +6022,10 @@ mod world_removal_cascade_wire_routing {
     const CYCLE_TICKS: u16 = 5;
     const ENERGY_PER_TICK: u64 = 100;
     const SUPPLIER_DRONES: u16 = 2;
-    const SUPPLIER_INITIAL_ITEMS: u16 = 50;
-    const POWER_GEN: CompactPower = 5_000;
+    pub(super) const SUPPLIER_INITIAL_ITEMS: u16 = 50;
+    pub(super) const POWER_GEN: CompactPower = 5_000;
 
-    fn add_power_network(
+    pub(super) fn add_power_network(
         universe: &mut Universe,
         world_id: WorldId,
         power: CompactPower,
@@ -6047,7 +6047,7 @@ mod world_removal_cascade_wire_routing {
     /// station and its pre-staged items are added separately via
     /// [`add_push_supplier_station`] over the orchestrator's
     /// commit_segment_batch path.
-    fn build_push_supplier_segment(
+    pub(super) fn build_push_supplier_segment(
         segment_id: SegmentId,
         power_node: PowerNodeRef,
         cfg: SlotLimitConfigId,
@@ -6420,14 +6420,23 @@ mod world_removal_cascade_wire_routing {
 
 #[cfg(test)]
 mod scheduler_pipeline_wire_lockstep {
-    use super::world_removal_cascade_wire_routing::{ITEM_X, build_two_world_drone_server};
+    use super::world_removal_cascade_wire_routing::{
+        ITEM_X, POWER_GEN, SUPPLIER_INITIAL_ITEMS, add_power_network, build_push_supplier_segment,
+        build_two_world_drone_server,
+    };
     use super::*;
     use factory_core::drone::{StationConfig, StationSlotConfig};
+    use factory_core::logistics::{ConnectionBufferArrays, RouterArrays, Storage};
+    use factory_core::production::FactoryArrays;
     use factory_core::world::StationIdRef;
     use factory_core::world::mutation::StationSpec;
+    use factory_core::world::segment::Segment;
     use factory_spatial_protocol::SpatialTick;
-    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
-    use factory_types::{StationId, StationSlotId, Ticks};
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
+    use factory_types::{
+        DroneNetworkId, PowerNetworkRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
+        Ticks, WorldId,
+    };
 
     /// Wire-delivery counters for the non-vacuity asserts.
     #[derive(Default)]
@@ -6785,6 +6794,282 @@ mod scheduler_pipeline_wire_lockstep {
             full_stats.spatial_ticks, sub_stats.spatial_ticks,
             "every tick ships a SpatialTick to every client (empty bundles advance \
              the replay cursor)",
+        );
+    }
+
+    /// Adds a NON-push supplier station (`push_enabled=false`, **0
+    /// drones**) + pre-staged items: the supplier does NOT own drones and
+    /// cannot push, so in a PULL fixture it is the NON-owner endpoint
+    /// (`dst`). The `Withdraw` is the held effect a supplier-world-only
+    /// subscriber must apply on the owner-absent (GH #164 M2) path.
+    fn add_pull_supplier_station(
+        universe: &mut Universe,
+        spatial: &mut factory_spatial::SpatialSim,
+        segment_id: SegmentId,
+        drone_network: DroneNetworkId,
+        power_net: PowerNetworkRef,
+        coords: GlobalPosition,
+    ) -> StationId {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::supply(ITEM_X, 100, false)], // push_enabled=false
+                SlotLimitConfigId(0),
+            )
+            .with_energy_buffer_capacity(10_000),
+            coordinates: coords,
+            network_id: drone_network,
+            power_network_id: Some(power_net.local),
+            // 0 drones — the supplier is NOT the PULL owner.
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        });
+        let result = spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
+        let station_local = result.added_stations[0].as_ref().unwrap().0;
+
+        let mut batch = SegmentMutationBatch::new();
+        batch.station_slot_add_items(
+            StationIdRef::existing(station_local, StationGeneration::ZERO),
+            StationSlotId(0),
+            SUPPLIER_INITIAL_ITEMS,
+        );
+        spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
+        station_local
+    }
+
+    /// Adds a demander station that **owns `drones` local drones** → the
+    /// PULL owner (it dispatches its own drone to fetch cargo). The energy
+    /// buffer + power network let it charge for the round-trip energy cost
+    /// the PULL owner pays at dispatch.
+    fn add_pull_demander_station(
+        universe: &mut Universe,
+        spatial: &mut factory_spatial::SpatialSim,
+        segment_id: SegmentId,
+        drone_network: DroneNetworkId,
+        power_net: PowerNetworkRef,
+        coords: GlobalPosition,
+        drones: u16,
+    ) {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(ITEM_X, 100)],
+                SlotLimitConfigId(0),
+            )
+            .with_energy_buffer_capacity(10_000),
+            coordinates: coords,
+            network_id: drone_network,
+            power_network_id: Some(power_net.local),
+            // N drones — the demander OWNS the drones ⇒ PULL owner.
+            local_drones: DroneModeConfig::new(drones),
+            global_drones: DroneModeConfig::default(),
+        });
+        spatial
+            .commit_segment_batch_paired(universe, segment_id, batch)
+            .unwrap()
+            .unwrap();
+    }
+
+    /// PULL flip of [`build_two_world_drone_server`]: the supplier
+    /// (world_a) is the NON-owner (`push_enabled=false`, 0 drones) and the
+    /// demander (world_b) OWNS the drones ⇒ PULL flights with owner =
+    /// demander = world_b. A client subscribed to world_a (the supplier
+    /// world) only therefore holds the NON-owner endpoint — the GH #164 M2
+    /// owner-absent ingest path. The supplier still has a factory + belt +
+    /// storage feeding it and pre-staged stock, so PULL flights have cargo
+    /// to fetch.
+    #[allow(clippy::type_complexity)]
+    fn build_two_world_drone_server_pull(
+        drone_pipeline_delay: factory_types::Ticks,
+        demander_drones: u16,
+    ) -> (
+        DedicatedServer,
+        WorldId,
+        WorldId,
+        SegmentId,
+        SegmentId,
+        DroneNetworkId,
+        PowerNetworkRef,
+    ) {
+        let mut universe = Universe::new_sequential();
+        let _ = universe.add_slot_limit_config(SlotLimitConfig::unlimited());
+        let cfg = SlotLimitConfigId(0);
+
+        let world_a = universe.add_world(WorldCoords::default());
+        let world_b = universe.add_world(WorldCoords::new(1, 0, 0));
+
+        let (sup_node, sup_net) = add_power_network(&mut universe, world_a, POWER_GEN);
+        let (_dem_node, dem_net) = add_power_network(&mut universe, world_b, POWER_GEN);
+
+        // Supplier segment shell (factory + storage + belt) — reused from
+        // the PUSH fixture; the PULL flip is entirely in the station specs.
+        let supplier_seg = build_push_supplier_segment(SegmentId::new(0, 0), sup_node, cfg);
+        let demander_seg = Segment::with_id(
+            SegmentId::new(1, 0),
+            vec![],
+            FactoryArrays::new(),
+            RouterArrays::new(),
+            vec![Storage::new(1000, cfg)],
+            ConnectionBufferArrays::new(),
+            vec![],
+        );
+
+        let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
+            universe,
+            factory_server::min_apply_latency_floor(drone_pipeline_delay),
+            factory_spatial::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
+        );
+        let drone_network = server.spatial_mut().add_drone_network();
+        debug_assert_eq!(
+            drone_network,
+            DroneNetworkId(0),
+            "deterministic first DroneNetworkId"
+        );
+
+        let (supplier_seg_id, demander_seg_id) = {
+            let (u, s) = server.universe_and_spatial_both_mut();
+            let supplier_seg_id = s.add_segment(u, world_a, supplier_seg).unwrap();
+            add_pull_supplier_station(
+                u,
+                s,
+                supplier_seg_id,
+                drone_network,
+                sup_net,
+                GlobalPosition::at_origin(0, 0),
+            );
+            let demander_seg_id = s.add_segment(u, world_b, demander_seg).unwrap();
+            add_pull_demander_station(
+                u,
+                s,
+                demander_seg_id,
+                drone_network,
+                dem_net,
+                GlobalPosition::at_origin(80, 0),
+                demander_drones,
+            );
+            (supplier_seg_id, demander_seg_id)
+        };
+
+        (
+            server,
+            world_a,
+            world_b,
+            supplier_seg_id,
+            demander_seg_id,
+            drone_network,
+            dem_net,
+        )
+    }
+
+    /// GH #164 M2, wire-lockstep sibling of
+    /// [`pipeline_wire_lockstep_with_mid_stream_station_swap`] — but on a
+    /// **PULL** fixture so the supplier is the NON-owner and a
+    /// supplier-world-only subscriber holds the non-owner endpoint.
+    ///
+    /// The existing swap test runs PUSH, where supplier == owner, so the
+    /// owner-absent M2 path never bites a supplier-only subscriber. Here
+    /// the demander (world_b) owns the drones ⇒ PULL flights with owner =
+    /// demander; the world_a (supplier) subscriber receives each PULL
+    /// flight (the per-flight broadcast filter ships to clients covering
+    /// EITHER endpoint world) with its owner segment absent. Without the
+    /// M2 fix `enqueue_flight_events` would wholesale-`return` on the
+    /// absent owner and drop the held supplier `Withdraw`, diverging the
+    /// subscriber's world-A hash from the server's. With the fix the
+    /// owner-side work is skipped and the held `Withdraw` falls through, so
+    /// the per-tick world-A oracle holds.
+    ///
+    /// Focused on the supplier-only PULL convergence: no mid-stream swap,
+    /// no replay probe. Non-vacuity is pinned by (a) a real flight
+    /// dispatching on the server and (b) the subscriber receiving ≥1
+    /// `FlightInfo` over the wire (so the held `Withdraw` was actually
+    /// exercised).
+    #[test]
+    fn pipeline_wire_lockstep_pull_supplier_only_converges() {
+        // A real pipeline window (delay = 3). Demander owns 4 drones ⇒ PULL.
+        let (mut server, world_a, _world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
+            build_two_world_drone_server_pull(3, 4);
+
+        let sub_handle = ClientHandle(2);
+        let mut sub = NetworkedClient::new();
+        sub.set_client_id(factory_protocol::ClientId(sub_handle.0));
+        let mut sub_stats = WireStats::default();
+
+        // Subscribe the one client to world_a (the supplier world) ONLY —
+        // it holds the NON-owner endpoint of every PULL flight.
+        {
+            let outs = register_client(&mut server, sub_handle, &[world_a]);
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let outs = server.process(ServerInput::ClientRequestResync {
+                client: sub_handle,
+                at_tick: server.current_tick(),
+                local_checksum: None,
+                world_subset: None,
+            });
+            deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+        }
+
+        // Joined in lockstep on world_a.
+        assert_eq!(
+            sub.universe().world_state_hash(world_a),
+            server.universe().world_state_hash(world_a),
+        );
+
+        let mut saw_dispatch = false;
+
+        for _ in 0..120 {
+            let current = server.current_tick();
+            let _ = server.process(ServerInput::ClientTickAck {
+                client: sub_handle,
+                tick: current,
+            });
+            let outs = server.force_tick();
+            let sub_outputs = deliver(&mut sub, sub_handle, &outs, &mut sub_stats);
+            let tick = server.current_tick();
+
+            // A real PULL flight dispatched on the server at some tick.
+            if server.spatial().active_flights().count() > 0 {
+                saw_dispatch = true;
+            }
+
+            assert_no_resync_request(&sub_outputs, "sub", tick);
+
+            // The per-tick oracle: the supplier-only PULL subscriber's
+            // world-A hash tracks the server's. Pre-M2 the owner-absent
+            // wholesale return drops the held supplier `Withdraw` and this
+            // diverges.
+            assert_eq!(
+                sub.universe().world_state_hash(world_a),
+                server.universe().world_state_hash(world_a),
+                "supplier-only PULL subscriber world-A hash diverged at tick {tick} (GH #164 M2)"
+            );
+        }
+
+        // Non-vacuity: a genuine cross-world PULL flight dispatched on the
+        // server, and the supplier-only subscriber received its FlightInfo
+        // over the wire — so the held supplier `Withdraw` (owner absent)
+        // was really exercised, not skipped.
+        assert!(
+            saw_dispatch,
+            "no PULL flight ever dispatched on the server — the fixture never fed the pipeline \
+             (check demander drones / energy / supplier stock)",
+        );
+        assert!(
+            sub_stats.flights >= 1,
+            "the supplier-only PULL subscriber must receive ≥1 cross-world FlightInfo via the \
+             per-flight broadcast filter (saw {}) — without it the held Withdraw is never \
+             exercised and the convergence assert would be vacuous",
+            sub_stats.flights,
         );
     }
 }
