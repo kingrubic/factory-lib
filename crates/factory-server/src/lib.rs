@@ -3085,8 +3085,8 @@ fn handle_client_request_resync_impl(
 /// station — that station may not exist at this batch's accept, so the lock
 /// can't be placed; the caller rejects the whole schedule (and, because the
 /// reject happens before any install, nothing leaks). Intra-batch `Pending`
-/// refs are skipped (the add + reconfig apply atomically, so no slot exists
-/// mid-window). `External` refs to a live, generation-matching station get a
+/// refs are skipped (the add + reconfig apply together at the same tick, so no
+/// slot exists mid-window). `External` refs to a live, generation-matching station get a
 /// lock keyed by `handle`; a stale/absent ref needs none (its reconfig is
 /// dropped at apply), and ABA *after* accept is handled by the station-removal
 /// cleanup in `SpatialSim::consume_structural`.

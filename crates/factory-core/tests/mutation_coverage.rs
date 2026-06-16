@@ -2297,7 +2297,7 @@ fn test_intra_batch_pending_factory_ref_set_recipe_then_remove() {
         30,
     );
     mutation.remove_factory(pending);
-    let result = mutation.commit_default().expect("atomic commit");
+    let result = mutation.commit_default().expect("commit succeeds");
 
     // The factory was added and then removed in the same batch; id_map still
     // records the mapping because the factory existed at the time of recipe
@@ -2768,9 +2768,10 @@ fn test_wire_connect_fluid_input_rejects_tombstoned_node_with_not_found() {
 // =============================================================================
 
 /// Same-batch "port move": queue `disconnect_fluid_input(f, 0);
-/// connect_fluid_input(f, 0, new_node);` in one atomic commit. The batch
+/// connect_fluid_input(f, 0, new_node);` in one commit. The batch
 /// ordering (disconnects before connects) lets this succeed; if connects
-/// ran first, the batch would abort with `AlreadyAttached`.
+/// ran first, the connect would fail with `AlreadyAttached` (best-effort
+/// per-op: that op surfaces as a failure, it does not abort the batch).
 #[test]
 fn test_same_batch_fluid_port_move_succeeds() {
     use factory_core::utils::builders::SegmentBuilder;
@@ -2820,7 +2821,7 @@ fn test_same_batch_fluid_port_move_succeeds() {
         universe.commit_segment_batch(seg_id, batch)
     }
     .unwrap()
-    .expect("port move atomic commit should succeed");
+    .expect("port move commit should succeed");
 
     // Factory input now attached via new_node's network.
     let input_entity_node = universe.fluid_input_node(factory, 0);
@@ -2837,10 +2838,10 @@ fn test_same_batch_fluid_port_move_succeeds() {
 }
 
 /// Same-batch pair: `DisconnectFluidInput(f) + RemoveFactory(f)` must
-/// succeed under atomic commit. `apply_removal::Factory` cascades a full
+/// both succeed in one commit. `apply_removal::Factory` cascades a full
 /// fluid-port detach, so if disconnect ran AFTER `removals` the cascade
 /// would tombstone the factory first and the explicit disconnect would
-/// abort with `FactoryNotFound` — aborting the whole commit. The ordering
+/// fail with `FactoryNotFound`. The ordering
 /// constraint in `commit` (disconnects before `removals`) is the reason
 /// this works; this test pins it.
 #[test]
@@ -2884,7 +2885,7 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
         let mut batch = SegmentMutationBatch::new();
         batch.disconnect_fluid_input(factory_id, 0);
         batch.remove_factory(factory_id);
-        // Pair disconnect + remove in one atomic batch. Succeeds iff
+        // Pair disconnect + remove in one batch. Succeeds iff
         // disconnect runs before `removals` — the commit-ordering invariant.
         universe.commit_segment_batch(seg_id, batch)
     }
@@ -2896,7 +2897,7 @@ fn test_same_batch_disconnect_then_remove_factory_succeeds() {
     let segment = segment.lock().unwrap();
     assert!(
         !segment.factory_arrays().is_valid(factory_id),
-        "factory removed atomically with its port disconnect",
+        "factory removed in the same batch as its port disconnect",
     );
 }
 

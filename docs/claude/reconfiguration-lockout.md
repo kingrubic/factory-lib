@@ -104,9 +104,18 @@ decision (the reconfig lock is server-only and gone by apply), so it is carried
 on the wire (`reconfig_rejected`) and every peer skips the **same** ops — the
 determinism contract for the shared executor
 `factory_protocol::apply_wire_segment_batch`. A retype the accept-gate flags
-installs **no** lock (it won't apply). A whole-batch *atomic* mode (reject at
-accept) is a deferred per-request/per-client flag; best-effort is the shipped
-default, matching the codebase's best-effort apply (#174 decision).
+installs **no** lock (it won't apply). Best-effort is the shipped (and only)
+default, matching the codebase's best-effort apply (#174 decision). A whole-batch
+*atomic* reject-at-accept mode was considered and **declined** (#181): the apply
+layer has no all-or-nothing rollback (see `factory-protocol/src/mutation.rs`'s
+"no all-or-nothing" contract), and the originating use case — preview /
+"will this batch fail?" highlighting — is a client-side concern, served by the
+read-only pre-submit validators (`Universe::validate_wire_ops` /
+`collect_wire_validation_failures`; see the "Speculative / pre-submit validation"
+section of `docs/claude/api-guide.md`). The client validation is a *prediction*
+(stale refs / cross-world / pending-bounds / structural double-moves), not a
+guarantee — it cannot see the server-only reconfig lock, so it will not flag a
+reconfiguration conflict until #173 replicates the lock.
 
 **Conflict matrix** (op targeting a unit with an open reconfig lock → flagged + skipped):
 

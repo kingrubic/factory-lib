@@ -91,7 +91,7 @@ Watch for: new SoA fields missing from add/remove methods, tombstone leaks into 
 Watch for: non-deterministic batch ordering, stale classification after state changes, missing conflict edges for shared routers.
 
 ### Mutation System
-- **Atomic commits**: Additions, reconnections, removals, and recipe changes applied in phases
+- **Phased commits**: Additions, reconnections, removals, and recipe changes applied in phases (best-effort per-op — no all-or-nothing rollback)
 - **Pending IDs**: Forward references within a mutation batch resolve after commit via `CommitResult`
 - **Two removal modes**: `remove_X()` cascades to connected belts (removes them, items are lost). `remove_X_only()` leaves belts alive with dangling endpoints (items stall at front)
 - **Item displacement**: Removing buffers or changing recipes may displace items. These must be reported, not silently lost

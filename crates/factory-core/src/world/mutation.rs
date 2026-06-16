@@ -1,7 +1,9 @@
 //! Runtime modification API for segments.
 //!
 //! This module provides a batched mutation API for adding and removing nodes and edges
-//! from segments at runtime. Changes are queued and applied atomically on `commit()`.
+//! from segments at runtime. Changes are queued and applied as a batch on `commit()` —
+//! best-effort per-op (every op applies independently; failures are reported
+//! per-op, not all-or-nothing).
 //!
 //! # Usage
 //!
@@ -23,7 +25,7 @@
 //! // Remove existing nodes
 //! mutation.remove_factory(old_factory_id);
 //!
-//! // Apply all changes atomically
+//! // Apply all queued changes (best-effort per-op)
 //! let result = mutation.commit(&registry)?;
 //! ```
 //!
@@ -2523,7 +2525,7 @@ impl Default for SegmentMutationBatch {
 /// Supports two kinds of operations:
 ///
 /// - **Queued operations** (add, remove, reconnect, recipe changes, belt
-///   extend/shrink) are buffered and applied atomically on
+///   extend/shrink) are buffered and applied as a batch (best-effort per-op) on
 ///   [`commit`](Self::commit). If dropped without committing, queued changes
 ///   are discarded. These live on [`SegmentMutationBatch`]; `SegmentMutation`
 ///   reaches them via [`Deref`](std::ops::Deref), so callers continue to write
@@ -10425,7 +10427,7 @@ mod tests {
         let mut mutation = segment.begin_mutation();
         let pending = mutation.add_fluid_node();
         mutation.remove_fluid_node(pending);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_node = commit
             .fluid_node(pending)
@@ -10452,7 +10454,7 @@ mod tests {
         let b = mutation.add_fluid_node();
         mutation.connect_fluid_nodes(a, b);
         mutation.disconnect_fluid_nodes(a, b);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         assert_eq!(a, PendingFluidNodeId::from_position(0));
         assert_eq!(b, PendingFluidNodeId::from_position(1));
@@ -10526,7 +10528,7 @@ mod tests {
         let node = mutation.add_fluid_node();
         let tank = mutation.add_tank(node, 2_500);
         mutation.remove_tank(tank);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         assert_eq!(node, PendingFluidNodeId::from_position(0));
         assert_eq!(tank, PendingFluidTankId::from_position(0));
@@ -10614,7 +10616,7 @@ mod tests {
         mutation.attach_passive_fluid_source(source, node);
         mutation.detach_passive_fluid_source(source);
         mutation.remove_passive_fluid_source(source);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         assert_eq!(node, PendingFluidNodeId::from_position(0));
         assert_eq!(source, PendingPassiveFluidSourceId::from_position(0));
@@ -10670,7 +10672,7 @@ mod tests {
         let node = mutation.add_fluid_node();
         mutation.connect_fluid_input(factory, 0, node);
         mutation.connect_fluid_output(factory, 0, node);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         assert_eq!(node, PendingFluidNodeId::from_position(0));
         let real_factory = commit
@@ -10689,7 +10691,7 @@ mod tests {
         let mut mutation = segment.begin_mutation();
         mutation.disconnect_fluid_input(real_factory, 0);
         mutation.disconnect_fluid_output(real_factory, 0);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
         assert_eq!(
             commit.fluid_port_disconnections.len(),
             2,

@@ -735,10 +735,12 @@ impl<R> From<StaleRefError<R>> for WireStaleRefDetail {
 /// current per-array sidecars. Pending refs are skipped (their entity is
 /// being created right now; no generation is meaningful yet).
 ///
-/// Runs in one pass without allocating, returning on the first failure —
-/// the server then converts the failure into a wire-level rejection. Best
-/// effort commits still get a full apply; this pre-pass is purely for
-/// atomic / fail-fast validation.
+/// Runs in one pass without allocating, returning on the first failure.
+/// This is the read-only pre-submit / ghost-time check a client runs
+/// against its mirror to gate ghost placement (see the "Speculative /
+/// pre-submit validation" section of `docs/claude/api-guide.md`). The
+/// apply pipeline is best-effort per-op: a stale ref surfaces as an
+/// `operation_failures` entry, never a whole-batch rejection.
 pub fn validate_wire_ops(
     universe: &Universe,
     segment_id: SegmentId,
@@ -1690,7 +1692,7 @@ mod cascade_remap_tests {
 
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &ops);
-        let result = mutation.commit_default().expect("atomic commit");
+        let result = mutation.commit_default().expect("commit succeeds");
 
         // The pending factory was added, its recipe was set via a pending
         // ref, then it was removed via the same pending ref — all within
@@ -1730,7 +1732,7 @@ mod cascade_remap_tests {
 
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_node = commit.added_fluid_nodes[0]
             .as_ref()
@@ -1775,7 +1777,7 @@ mod cascade_remap_tests {
 
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_a = commit.added_fluid_nodes[0]
             .as_ref()
@@ -1826,7 +1828,7 @@ mod cascade_remap_tests {
 
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_tank = commit.added_fluid_tanks[0]
             .as_ref()
@@ -1876,7 +1878,7 @@ mod cascade_remap_tests {
 
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_source = commit.added_fluid_sources[0]
             .as_ref()
@@ -1943,7 +1945,7 @@ mod cascade_remap_tests {
         ];
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &forward_ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
 
         let real_factory = commit.added_factories[0]
             .as_ref()
@@ -1971,7 +1973,7 @@ mod cascade_remap_tests {
         ];
         let mut mutation = segment.begin_mutation();
         apply_ops_to_mutation(&mut mutation, &disconnect_ops);
-        let commit = mutation.commit_default().expect("atomic commit");
+        let commit = mutation.commit_default().expect("commit succeeds");
         assert_eq!(
             commit.fluid_port_disconnections.len(),
             2,

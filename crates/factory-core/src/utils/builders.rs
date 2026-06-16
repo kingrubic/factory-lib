@@ -1081,7 +1081,7 @@ impl SegmentBuilder {
             });
         }
 
-        // Commit all entities atomically
+        // Commit all queued entities in one batch
         mutation
             .commit(registry)
             .expect("SegmentBuilder mutation should not fail");

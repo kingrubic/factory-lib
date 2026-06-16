@@ -965,7 +965,7 @@ mod tests {
     }
 
     #[test]
-    fn valid_atomic_batch_passes() {
+    fn valid_batch_passes() {
         let mut universe = Universe::new();
         let world_id = universe.add_world(factory_spatial_types::WorldCoords::default());
         let world = universe.world(world_id).unwrap();

@@ -861,10 +861,10 @@ impl Segment {
     }
 
     /// Marks the execution order as dirty, requiring recomputation.
-    /// Begins a batched mutation transaction on this segment.
+    /// Begins a batched mutation on this segment.
     ///
     /// Returns a mutation handle that can be used to queue additions and removals.
-    /// Changes are applied atomically when `commit()` is called on the handle.
+    /// Queued changes are applied (best-effort per-op) when `commit()` is called on the handle.
     ///
     /// # Example
     ///
