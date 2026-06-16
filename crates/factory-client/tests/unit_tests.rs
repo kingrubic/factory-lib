@@ -3262,7 +3262,10 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     let cache_has_a = |c: &NetworkedClient, seg: SegmentId| -> bool {
         c.spatial()
             .with_segment_spatial(seg, |s| {
-                s.drone_queues().supplier_cache().has_supplier(ITEM_A, 1)
+                // GH #164: per-network sub-caches; single-network fixture ⇒ net 0.
+                s.drone_queues()
+                    .supplier_cache(factory_types::DroneNetworkId(0))
+                    .is_some_and(|cache| cache.has_supplier(ITEM_A, 1))
             })
             .unwrap_or(false)
     };
@@ -3302,7 +3305,10 @@ fn unsubscribe_scrubs_removed_world_supplier_from_surviving_segment_cache() {
     let observer_still_has_a = client
         .spatial()
         .with_segment_spatial(observer_seg_id, |s| {
-            s.drone_queues().supplier_cache().has_supplier(ITEM_A, 1)
+            // GH #164: per-network sub-caches; single-network fixture ⇒ net 0.
+            s.drone_queues()
+                .supplier_cache(factory_types::DroneNetworkId(0))
+                .is_some_and(|cache| cache.has_supplier(ITEM_A, 1))
         })
         .expect("world B's observer spatial state must survive world A's removal");
     assert!(

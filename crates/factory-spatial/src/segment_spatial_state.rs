@@ -899,10 +899,13 @@ fn process_station_demand_requests(
         // supplier row for this item exists (same- OR cross-position) —
         // the boolean the old `find_supplier_any_global_position(..).is_some()`
         // returned, without needing the (now registry-resident) coords.
+        // GH #164: consult ONLY this station's own network's sub-cache, so a
+        // co-located other-network supplier never produces a false positive.
+        // `None` (network never advertised here) ⇒ no potential supplier.
         let has_potential_supplier = spatial
             .drone_queues
-            .supplier_cache()
-            .has_supplier(info.item_type, 1);
+            .supplier_cache(network_id)
+            .is_some_and(|cache| cache.has_supplier(info.item_type, 1));
 
         if !has_potential_supplier {
             continue; // No potential supplier in local cache
@@ -1241,7 +1244,7 @@ mod tests {
         };
         spatial
             .drone_queues
-            .supplier_cache_mut()
+            .supplier_cache_mut(DroneNetworkId(0))
             .apply_updates(&[update]);
 
         (port, spatial, power_buffers)

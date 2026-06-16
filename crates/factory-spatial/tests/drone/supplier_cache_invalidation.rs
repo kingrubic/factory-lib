@@ -19,7 +19,7 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_spatial::SpatialSim;
 use factory_spatial_types::{GlobalPosition, WorldCoords};
-use factory_types::{ItemType, SegmentId, StationId, StationRef, StationSlotId};
+use factory_types::{DroneNetworkId, ItemType, SegmentId, StationId, StationRef, StationSlotId};
 
 use super::super::common::{
     ITEM_A, ITEM_B, add_power_network_in, build_drone_demander_segment,
@@ -44,7 +44,10 @@ const SUPPLIER_COORDS: GlobalPosition = GlobalPosition::at_origin(0, 0);
 fn cache_has_item_supplier(spatial: &SpatialSim, seg: SegmentId, item: ItemType) -> bool {
     spatial
         .with_segment_spatial(seg, |s| {
-            s.drone_queues().supplier_cache().has_supplier(item, 1)
+            // GH #164: per-network sub-caches; single-network fixture ⇒ net 0.
+            s.drone_queues()
+                .supplier_cache(DroneNetworkId(0))
+                .is_some_and(|c| c.has_supplier(item, 1))
         })
         .unwrap_or(false)
 }

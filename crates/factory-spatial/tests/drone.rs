@@ -5,6 +5,7 @@ mod common;
 
 mod drone {
     mod belt_station_integration;
+    mod cache_partition;
     mod deadline_and_clamp;
     mod drone_coordinates;
     mod flight_info_apply;

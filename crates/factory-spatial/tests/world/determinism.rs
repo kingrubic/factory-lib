@@ -288,12 +288,13 @@ fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
         // coords (at_origin(0, 0)) so the candidate resolves.
         let registry: std::collections::BTreeMap<StationRef, GlobalPosition> =
             std::iter::once((key_station, GlobalPosition::at_origin(0, 0))).collect();
-        let found = sp.drone_queues().supplier_cache().find_suppliers_sorted(
-            ITEM,
-            1,
-            GlobalPosition::at_origin(30, 0),
-            &registry,
-        );
+        // GH #164: per-network sub-caches — segment 2 is a net-0 demander, so
+        // its net-0 sub-cache holds the staged net-0 supplier.
+        let found = sp
+            .drone_queues()
+            .supplier_cache(DroneNetworkId(0))
+            .expect("segment 2's net-0 sub-cache exists (it has a net-0 demander)")
+            .find_suppliers_sorted(ITEM, 1, GlobalPosition::at_origin(30, 0), &registry);
         let entry = found
             .iter()
             .find(|c| c.station == key_station && c.slot == StationSlotId(0))

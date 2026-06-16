@@ -13,10 +13,13 @@
 //! [`crate::SpatialSim::queue_cancel`] queue at the stamped
 //! `apply_at_tick`.
 
+use std::collections::BTreeMap;
+
 use crate::cache::SupplierCache;
 use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure};
 use factory_types::{
-    PowerConsumerId, RequestId, SegmentId, StationId, StationRef, StationSlotId, Ticks,
+    DroneNetworkId, PowerConsumerId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
+    Ticks,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
@@ -72,8 +75,20 @@ pub struct DroneQueues {
     /// Dispatch failures for network to process.
     pending_dispatch_failures: Vec<DispatchFailure>,
 
-    /// Local supplier cache (updated from network broadcasts).
-    supplier_cache: SupplierCache,
+    /// Local supplier caches, **partitioned by drone network** (GH #164).
+    ///
+    /// One [`SupplierCache`] per network with a live member station on this
+    /// segment. The capacity scatter routes each `CapacityUpdate` into its
+    /// `network_id`'s sub-cache (dropping updates for networks with no live
+    /// member here), and demand-gen looks up only its own station's network's
+    /// sub-cache — so an A-network demander on a segment that also hosts a
+    /// B-network station never matches B's suppliers (the cross-network
+    /// false-positive the single-cache shape allowed). Partitioning is also
+    /// what makes the #164 wire capacity carrier cheap: the per-client filter
+    /// ships only the networks that reach a held segment. A sub-cache is
+    /// pruned when its last live member station leaves (the scatter drops
+    /// non-member sub-caches each tick — byte-exact with the end-of-tick hash).
+    supplier_caches: BTreeMap<DroneNetworkId, SupplierCache>,
     /// Ticks until next capacity broadcast.
     capacity_broadcast_countdown: Ticks,
 
@@ -98,7 +113,7 @@ impl PartialEq for DroneQueues {
             && self.pending_capacity == other.pending_capacity
             && self.pending_demand_requests == other.pending_demand_requests
             && self.pending_dispatch_failures == other.pending_dispatch_failures
-            && self.supplier_cache == other.supplier_cache
+            && self.supplier_caches == other.supplier_caches
             && self.capacity_broadcast_countdown == other.capacity_broadcast_countdown
     }
 }
@@ -112,7 +127,7 @@ impl Default for DroneQueues {
             pending_capacity: Vec::new(),
             pending_demand_requests: Vec::new(),
             pending_dispatch_failures: Vec::new(),
-            supplier_cache: SupplierCache::default(),
+            supplier_caches: BTreeMap::new(),
             capacity_broadcast_countdown: CAPACITY_BROADCAST_INTERVAL,
             segment_index: 0,
             segment_generation: 0,
@@ -205,16 +220,33 @@ impl DroneQueues {
         );
     }
 
-    // === Supplier cache ===
+    // === Supplier caches (per-network, GH #164) ===
 
-    /// Returns a reference to the supplier cache.
-    pub fn supplier_cache(&self) -> &SupplierCache {
-        &self.supplier_cache
+    /// Returns this segment's sub-cache for `network_id`, or `None` if the
+    /// network has no sub-cache here (no live member station, or none
+    /// advertised yet). Demand-gen reads its own station's network sub-cache.
+    pub fn supplier_cache(&self, network_id: DroneNetworkId) -> Option<&SupplierCache> {
+        self.supplier_caches.get(&network_id)
     }
 
-    /// Returns a mutable reference to the supplier cache.
-    pub fn supplier_cache_mut(&mut self) -> &mut SupplierCache {
-        &mut self.supplier_cache
+    /// Returns a mutable reference to `network_id`'s sub-cache, creating an
+    /// empty one if absent. The scatter calls this only for networks with a
+    /// live member station on this segment (so a created sub-cache is always
+    /// a real member's).
+    pub fn supplier_cache_mut(&mut self, network_id: DroneNetworkId) -> &mut SupplierCache {
+        self.supplier_caches.entry(network_id).or_default()
+    }
+
+    /// Returns the whole per-network sub-cache map (scrub iteration + the
+    /// #164 carrier merge + tests).
+    pub fn supplier_caches(&self) -> &BTreeMap<DroneNetworkId, SupplierCache> {
+        &self.supplier_caches
+    }
+
+    /// Mutable per-network sub-cache map — used by the scatter to prune
+    /// non-member sub-caches and by the per-sub-cache scrubs.
+    pub fn supplier_caches_mut(&mut self) -> &mut BTreeMap<DroneNetworkId, SupplierCache> {
+        &mut self.supplier_caches
     }
 
     // === Capacity carrier scrubs (config-change + removal invalidation) ===
@@ -339,7 +371,6 @@ impl DroneQueues {
 mod tests {
     use super::*;
     use factory_spatial_types::*;
-    use factory_types::*;
 
     fn station(index: u16) -> StationRef {
         StationRef::new(SegmentId::new(index, 0), StationId::new(0))

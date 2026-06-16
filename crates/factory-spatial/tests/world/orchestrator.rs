@@ -1032,6 +1032,31 @@ fn segment_local_capacity_broadcasting() {
         50,
     );
 
+    // GH #164: the per-segment cache is partitioned by network, so a segment
+    // only receives broadcasts for networks it has a LIVE MEMBER station on.
+    // Give segment 1 a net-0 demander so it receives net-0 broadcasts — but
+    // for a DIFFERENT item (`item_type + 1`, unsupplied) so no flight ever
+    // dispatches and the supplier's advertised capacity stays 50.
+    {
+        let mut batch = SegmentMutationBatch::new();
+        batch.add_station(StationSpec {
+            config: StationConfig::new(
+                vec![StationSlotConfig::demand(item_type + 1, 50)],
+                SlotLimitConfigId(0),
+            )
+            .with_energy_buffer_capacity(1000),
+            coordinates: GlobalPosition::at_origin(50, 50),
+            network_id: DroneNetworkId(0),
+            power_network_id: Some(power_network_id.local),
+            local_drones: DroneModeConfig::default(),
+            global_drones: DroneModeConfig::default(),
+        });
+        spatial
+            .commit_segment_batch_paired(&mut universe, segment_1_id, batch)
+            .unwrap()
+            .unwrap();
+    }
+
     // Verify initial state: segment 1's cache should be empty
     assert!(
         spatial
@@ -1040,8 +1065,10 @@ fn segment_local_capacity_broadcasting() {
             .lock()
             .unwrap()
             .drone_queues()
-            .supplier_cache()
-            .is_empty(),
+            // GH #164: per-network sub-caches — empty = no supplier in any.
+            .supplier_caches()
+            .values()
+            .all(|c| c.is_empty()),
         "Segment 1 cache should be empty initially"
     );
 
@@ -1054,10 +1081,15 @@ fn segment_local_capacity_broadcasting() {
         15,
     );
 
-    // Now segment 1's cache should have the supplier's capacity
+    // Now segment 1's cache should have the supplier's capacity. GH #164:
+    // segment 1 is a net-0 demander, so the broadcast populates its net-0
+    // sub-cache.
     let segment_1_lock = spatial.segment_spatial(segment_1_id).unwrap();
     let segment_1_guard = segment_1_lock.lock().unwrap();
-    let cache = segment_1_guard.drone_queues().supplier_cache();
+    let cache = segment_1_guard
+        .drone_queues()
+        .supplier_cache(DroneNetworkId(0))
+        .expect("segment 1's net-0 sub-cache exists after the broadcast");
 
     // Try to find the supplier in segment 1's cache. GH #166: the
     // construction-static coords live in a per-network registry the

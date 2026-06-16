@@ -2476,7 +2476,18 @@ impl SpatialSim {
                 continue;
             }
             let mut spatial = m.lock().expect("spatial lock poisoned");
-            f(spatial.drone_queues_mut().supplier_cache_mut());
+            // GH #164: the per-segment cache is partitioned by network — apply
+            // the scrub to each network's sub-cache. A removed/re-keyed
+            // supplier slot lives in exactly one sub-cache (its network's), so
+            // this scrubs it wherever it is; memberless sub-caches are pruned
+            // by the next scatter.
+            for cache in spatial
+                .drone_queues_mut()
+                .supplier_caches_mut()
+                .values_mut()
+            {
+                f(cache);
+            }
         }
     }
 
@@ -3862,10 +3873,29 @@ impl SpatialSim {
                 .expect("segment_spatial entry missing")
                 .lock()
                 .expect("spatial lock poisoned");
+            // GH #164: the per-segment supplier cache is partitioned by
+            // network. Compute the networks with a live member station here
+            // (non-NONE `station_index` rows — no core lock needed), PRUNE the
+            // sub-caches whose last member left, then route each update into
+            // its network's sub-cache (dropping non-member networks). Pruning
+            // here in the post_core scatter is byte-exact with the end-of-tick
+            // per-world hash: both peers run this identical scatter, and a
+            // station removed in this tick's pre_core mutation is already
+            // excluded from `members`. Routing one update at a time is a
+            // stable partition — each network's updates apply in batch
+            // (source-segment) order, preserving the §158/§164 per-key merge.
+            let members = spatial.station_index().member_networks();
             let queues = spatial.drone_queues_mut();
             queues
-                .supplier_cache_mut()
-                .apply_updates(all_capacity_updates);
+                .supplier_caches_mut()
+                .retain(|net, _| members.contains(net));
+            for update in all_capacity_updates {
+                if members.contains(&update.network_id) {
+                    queues
+                        .supplier_cache_mut(update.network_id)
+                        .apply_updates(std::slice::from_ref(update));
+                }
+            }
             queues.swap_buffers();
         });
     }

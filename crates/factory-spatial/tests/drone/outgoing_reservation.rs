@@ -243,8 +243,11 @@ fn cancel_release_pokes_early_capacity_broadcast() {
             .lock()
             .unwrap()
             .drone_queues()
-            .supplier_cache()
-            .is_empty()
+            // GH #164: per-network sub-caches — "empty" = no supplier cached
+            // in any network's sub-cache.
+            .supplier_caches()
+            .values()
+            .all(|c| c.is_empty())
     }
 
     // Dispatch far out so the Withdraw never fires before the cancel; the

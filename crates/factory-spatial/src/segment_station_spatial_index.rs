@@ -51,6 +51,8 @@
 //! overwrites all 10 columns through this struct's
 //! `add` reuse branch — fresh state).
 
+use std::collections::BTreeSet;
+
 use factory_core::drone::DroneError;
 use factory_core::utils::PackedBitmap;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
@@ -126,6 +128,22 @@ impl SegmentStationSpatialIndex {
     #[inline]
     pub fn network_id(&self, id: StationId) -> DroneNetworkId {
         self.network_ids.get(id.idx()).copied().unwrap_or_default()
+    }
+
+    /// The set of drone networks with a **live member station** on this
+    /// segment (GH #164): every distinct non-`NONE` `network_ids` entry.
+    ///
+    /// Removed stations are NONE'd (`clear_network_membership`, GH #166) and
+    /// non-drone stations carry `NONE`, so the non-NONE entries are exactly
+    /// the live drone-network members — no core `is_valid` join needed. Used
+    /// by the capacity scatter to scope each segment's per-network sub-caches
+    /// (route updates only for member networks; drop non-member sub-caches).
+    pub fn member_networks(&self) -> BTreeSet<DroneNetworkId> {
+        self.network_ids
+            .iter()
+            .copied()
+            .filter(|n| !n.is_none())
+            .collect()
     }
 
     /// Is this station awake? Returns `false` for an out-of-range id

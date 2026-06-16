@@ -380,7 +380,15 @@ impl SpatialTick {
 ///   snapshot + per-segment `DroneQueues` caches/queues), so the archive
 ///   shape changes. `factory_core::world::SAVE_VERSION 21 → 22` bumps in
 ///   parallel; `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 17;
+/// - `18`: GH #164 164-ii-a — the per-segment demand-gen supplier cache
+///   (`DroneQueues.supplier_cache`) partitions by drone network
+///   (`SupplierCache` → `BTreeMap<DroneNetworkId, SupplierCache>`). The cache
+///   rides the resync projection via the per-segment `DroneQueues`
+///   (`SpatialWorldBundle.segment_spatial_touching_world` /
+///   `SpatialUniverseContext`), so the archive shape changes.
+///   `factory_core::world::SAVE_VERSION 22 → 23` bumps in parallel;
+///   `factory_protocol::PROTOCOL_VERSION` unchanged.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 18;
 
 #[cfg(test)]
 mod tests {

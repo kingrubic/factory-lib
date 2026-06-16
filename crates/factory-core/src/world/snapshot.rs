@@ -576,7 +576,16 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   (`SegmentSpatialState.segment_spatial`), so the archive shape
 ///   changes. `SPATIAL_PROTOCOL_VERSION 16 → 17` bumps in parallel;
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SAVE_VERSION: u32 = 22;
+/// - `23`: GH #164 164-ii-a — the per-segment demand-gen supplier cache
+///   (`DroneQueues.supplier_cache`) partitions by drone network from a single
+///   `SupplierCache` to `BTreeMap<DroneNetworkId, SupplierCache>` (one
+///   sub-cache per network with a live member station on the segment). The
+///   cache rides the save via `DroneQueues`
+///   (`SegmentSpatialState.segment_spatial`), so the rkyv archive shape
+///   changes. `SPATIAL_PROTOCOL_VERSION 17 → 18` bumps in parallel (the cache
+///   also rides the resync projection); `factory_protocol::PROTOCOL_VERSION`
+///   unchanged.
+pub const SAVE_VERSION: u32 = 23;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
