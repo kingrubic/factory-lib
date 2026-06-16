@@ -1238,3 +1238,20 @@ fn listen_mode_spatial_mutation_roundtrip_fires_applied() {
         "single shared-memory apply: 2 initial + 3 = 5; got {total}"
     );
 }
+
+/// GH #179: `ListenHost::restore_spatial_snapshot` re-asserts the GH #172
+/// lead-time floor at restore (atomically, before the state swap), like its
+/// `DedicatedServer` sibling. The host's embedded `SpatialSim` runs the
+/// scheduler, so the floor applies — a restore that drifts
+/// `drone_pipeline_delay` above what `min_apply_latency` allows panics here
+/// rather than deferring to the next `server_view()`.
+#[test]
+#[should_panic(expected = "lead-time floor")]
+fn listen_mode_restore_spatial_snapshot_rejects_subfloor_delay() {
+    // Default host: min_apply_latency 3 (floor for the default delay-1
+    // spatial). A delay-5 restore needs floor 7 > 3 — must panic at restore.
+    let mut listen = ListenHost::new();
+    let donor = factory_spatial::SpatialSim::with_pipeline_delay(5);
+    let snap = donor.spatial_snapshot(listen.universe());
+    listen.restore_spatial_snapshot(snap);
+}

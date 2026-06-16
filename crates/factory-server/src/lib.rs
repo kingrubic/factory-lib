@@ -67,7 +67,7 @@ use factory_protocol::{
     ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
 };
-use factory_spatial::{ActiveFlight, NetworkOutputs, SpatialSim};
+use factory_spatial::{ActiveFlight, NetworkOutputs, SpatialSim, SpatialSnapshot};
 use factory_spatial_protocol::{
     DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -1050,8 +1050,64 @@ impl DedicatedServer {
     }
 
     /// Mutable view of the paired spatial/drone driver.
+    ///
+    /// **Restoring spatial state through this raw accessor is
+    /// off-contract.** [`SpatialSim::apply_spatial_snapshot`] /
+    /// [`SpatialSim::apply_spatial_universe_context`] REPLACE-apply
+    /// `drone_pipeline_delay`, which can drift it above what this server's
+    /// `min_apply_latency` was floored against (the GH #172 lead-time
+    /// contract). A raw restore here does **not** re-check the floor — the
+    /// violation only surfaces at the next [`ServerView::new`] (the next
+    /// tick). Use [`Self::restore_spatial_snapshot`] /
+    /// [`Self::restore_spatial_universe_context`], which re-assert the
+    /// floor atomically *before* swapping state.
     pub fn spatial_mut(&mut self) -> &mut SpatialSim {
         &mut self.spatial
+    }
+
+    /// Restores the paired spatial driver from a [`SpatialSnapshot`],
+    /// re-asserting the GH #172 lead-time floor (`min_apply_latency ≥
+    /// drone_pipeline_delay + 2`) against the snapshot's *effective*
+    /// (clamped) `drone_pipeline_delay` **before** swapping state.
+    ///
+    /// The blessed restore path. Unlike a raw
+    /// `spatial_mut().apply_spatial_snapshot(..)` — which defers the floor
+    /// check to the next [`ServerView::new`] — a floor-violating restore
+    /// panics here, atomically, leaving the paired sim untouched. The
+    /// assert runs against the *clamped* delay (the value
+    /// [`SpatialSim::apply_spatial_snapshot`] actually installs), so a
+    /// `drone_pipeline_delay` above [`MAX_DRONE_PIPELINE_DELAY`] is judged
+    /// at its clamped magnitude, not its raw one.
+    ///
+    /// # Panics
+    /// If the restored (clamped) `drone_pipeline_delay` would violate the
+    /// floor for this server's `min_apply_latency` (see
+    /// [`assert_mutation_lead_time_floor`]).
+    ///
+    /// [`MAX_DRONE_PIPELINE_DELAY`]: factory_spatial::policy::MAX_DRONE_PIPELINE_DELAY
+    pub fn restore_spatial_snapshot(&mut self, snapshot: SpatialSnapshot) {
+        assert_mutation_lead_time_floor(
+            self.server.min_apply_latency,
+            factory_spatial::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
+        );
+        self.spatial.apply_spatial_snapshot(snapshot);
+    }
+
+    /// Restores the drone/spatial universe-tier half from a
+    /// [`SpatialUniverseContext`], re-asserting the GH #172 lead-time floor
+    /// against the context's *effective* (clamped) `drone_pipeline_delay`
+    /// **before** swapping state. The universe-context sibling of
+    /// [`Self::restore_spatial_snapshot`]; see there for the contract.
+    ///
+    /// # Panics
+    /// If the restored (clamped) `drone_pipeline_delay` would violate the
+    /// floor for this server's `min_apply_latency`.
+    pub fn restore_spatial_universe_context(&mut self, context: SpatialUniverseContext) {
+        assert_mutation_lead_time_floor(
+            self.server.min_apply_latency,
+            factory_spatial::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
+        );
+        self.spatial.apply_spatial_universe_context(context);
     }
 
     /// Disjoint `(&Universe, &mut SpatialSim)` split for paired ops
@@ -7190,6 +7246,52 @@ mod tests {
         server.spatial_mut().apply_spatial_snapshot(snap);
         // Next tick re-validates (force_tick → ServerView::new): 3 < 5 + 2 = 7.
         let _ = server.force_tick();
+    }
+
+    /// GH #179: the blessed `DedicatedServer::restore_spatial_snapshot`
+    /// re-asserts the lead-time floor *at restore* — atomically, before the
+    /// state swap — so a floor-violating restore panics immediately, with no
+    /// intervening tick (contrast
+    /// `snapshot_raising_delay_past_floor_panics_at_next_tick`, which drives
+    /// the raw `spatial_mut()` escape hatch and defers the panic).
+    #[test]
+    #[should_panic(expected = "lead-time floor")]
+    fn restore_spatial_snapshot_rejects_subfloor_delay_at_restore() {
+        // Default server: min_apply_latency 3 (floor for delay 1). A delay-5
+        // restore needs floor 7 > 3 — must panic in `restore_spatial_snapshot`,
+        // before any `force_tick`.
+        let mut server = DedicatedServer::empty();
+        let donor = SpatialSim::with_pipeline_delay(5);
+        let snap = donor.spatial_snapshot(server.universe());
+        server.restore_spatial_snapshot(snap);
+    }
+
+    /// GH #179 (positive counterpart): a restore whose (clamped)
+    /// `drone_pipeline_delay` still satisfies the floor applies cleanly and
+    /// the server ticks.
+    #[test]
+    fn restore_spatial_snapshot_accepts_floor_satisfying_delay() {
+        // min_apply_latency 7 satisfies the floor for delay 5 (7 >= 5 + 2).
+        let mut server = DedicatedServer::empty_with_min_apply_latency(7);
+        let donor = SpatialSim::with_pipeline_delay(5);
+        let snap = donor.spatial_snapshot(server.universe());
+        server.restore_spatial_snapshot(snap);
+        assert_eq!(server.spatial().drone_pipeline_delay(), 5);
+        // The post-restore pairing is valid, so the tick choke point
+        // (`ServerView::new`) does not panic.
+        let _ = server.force_tick();
+    }
+
+    /// GH #179: the universe-context sibling
+    /// `DedicatedServer::restore_spatial_universe_context` enforces the same
+    /// at-restore floor check.
+    #[test]
+    #[should_panic(expected = "lead-time floor")]
+    fn restore_spatial_universe_context_rejects_subfloor_delay_at_restore() {
+        let mut server = DedicatedServer::empty();
+        let donor = SpatialSim::with_pipeline_delay(5);
+        let ctx = donor.spatial_universe_context(server.universe());
+        server.restore_spatial_universe_context(ctx);
     }
 
     /// GH #172: the `pub` `ServerView::new` cannot pair a sub-floor

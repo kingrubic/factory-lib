@@ -424,8 +424,61 @@ impl ListenHost {
     }
 
     /// Mutable view of the paired spatial/drone driver.
+    ///
+    /// **Restoring spatial state through this raw accessor is
+    /// off-contract.** The embedded `SpatialSim` runs the scheduler
+    /// (`SpatialSim::new()`), so the GH #172 lead-time floor applies; a
+    /// raw `apply_spatial_snapshot` / `apply_spatial_universe_context`
+    /// here can drift `drone_pipeline_delay` above what this host's
+    /// `min_apply_latency` was floored against without re-checking the
+    /// floor (it surfaces only at the next [`server_view`](Self::server_view)).
+    /// Use [`Self::restore_spatial_snapshot`] /
+    /// [`Self::restore_spatial_universe_context`], which re-assert the
+    /// floor atomically *before* swapping state.
     pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
         self.client.spatial_mut()
+    }
+
+    /// Restores the embedded spatial driver from a
+    /// [`SpatialSnapshot`](factory_spatial::SpatialSnapshot), re-asserting
+    /// the GH #172 lead-time floor against the snapshot's *effective*
+    /// (clamped) `drone_pipeline_delay` **before** swapping state. The
+    /// host-level sibling of
+    /// [`factory_server::DedicatedServer::restore_spatial_snapshot`]; see
+    /// there for the contract.
+    ///
+    /// # Panics
+    /// If the restored (clamped) `drone_pipeline_delay` would violate the
+    /// floor for this host's `min_apply_latency`.
+    pub fn restore_spatial_snapshot(&mut self, snapshot: factory_spatial::SpatialSnapshot) {
+        factory_server::assert_mutation_lead_time_floor(
+            self.server.effective_floor(),
+            factory_spatial::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
+        );
+        self.client.spatial_mut().apply_spatial_snapshot(snapshot);
+    }
+
+    /// Restores the drone/spatial universe-tier half from a
+    /// [`SpatialUniverseContext`](factory_spatial::SpatialUniverseContext),
+    /// re-asserting the GH #172 lead-time floor against the context's
+    /// *effective* (clamped) `drone_pipeline_delay` **before** swapping
+    /// state. The universe-context sibling of
+    /// [`Self::restore_spatial_snapshot`].
+    ///
+    /// # Panics
+    /// If the restored (clamped) `drone_pipeline_delay` would violate the
+    /// floor for this host's `min_apply_latency`.
+    pub fn restore_spatial_universe_context(
+        &mut self,
+        context: factory_spatial::SpatialUniverseContext,
+    ) {
+        factory_server::assert_mutation_lead_time_floor(
+            self.server.effective_floor(),
+            factory_spatial::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
+        );
+        self.client
+            .spatial_mut()
+            .apply_spatial_universe_context(context);
     }
 
     /// Disjoint `(&Universe, &mut SpatialSim)` split (the standard
