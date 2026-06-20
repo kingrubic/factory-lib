@@ -73,6 +73,7 @@ pub fn handle_retention_cutoff(current_tick: Ticks) -> Ticks {
     current_tick.saturating_sub(LIVENESS_TIMEOUT_TICKS)
 }
 
+use factory_addon_types::AddonTag;
 use factory_core::world::WorldIdMappings;
 use factory_types::{ClientRequestId, SegmentId, Ticks, WorldId};
 use mutation::{AppliedSegmentMutation, SegmentIdMappings, SegmentMutationScheduled};
@@ -86,6 +87,15 @@ use rkyv::{Archive, Deserialize, Serialize};
 /// Wire-format consumers should continue importing it from
 /// `factory_protocol` for uniform naming.
 pub use factory_core::world::UniverseContext;
+
+/// The connect-time build-compatibility handshake types (#182 P3 / #185),
+/// re-exported from `factory-addon-types` so embedders name them uniformly
+/// alongside [`ClientHello`] / [`ServerWelcome`], which carry a
+/// [`BuildCompat`]. The embedder compares the two ends' descriptors with
+/// [`BuildCompat::check_against`] at connect and refuses on a
+/// [`BuildCompatMismatch`]. See [`local_build_compat`] for the local
+/// descriptor.
+pub use factory_addon_types::{BuildCompat, BuildCompatMismatch};
 
 /// Resync-flavor discriminator. Per-world snapshot payloads ship per
 /// subscribed world during full resync and subscribe-driven resync
@@ -284,6 +294,13 @@ pub struct ServerWelcome {
     pub assigned_worlds: Vec<WorldId>,
     /// Current tick when client joins.
     pub initial_tick: Ticks,
+    /// The server build's [`BuildCompat`] descriptor (#182 P3 / #185).
+    /// The client cross-checks it against its own with
+    /// [`BuildCompat::check_against`] and aborts the join on a mismatch —
+    /// symmetric with the server's check of [`ClientHello::build_compat`],
+    /// so either end can be the one to refuse. The server embedder stamps
+    /// it via [`local_build_compat`].
+    pub build_compat: BuildCompat,
 }
 
 /// Acknowledgment that a [`SubscribeWorld`] request landed: the client now
@@ -357,8 +374,14 @@ pub struct ClientHello {
     /// Segment the client wants as their "home" segment.
     /// Server will assign all segments reachable via belt edges.
     pub requested_home_segment: SegmentId,
-    /// Protocol version for compatibility checking.
-    pub protocol_version: u32,
+    /// The client build's [`BuildCompat`] descriptor — the core wire
+    /// version plus the compiled addon set's `(tag, wire_version)` vector
+    /// (#182 P3 / #185). The server embedder compares it against its own
+    /// (via [`BuildCompat::check_against`]) at connect and refuses on a
+    /// [`BuildCompatMismatch`], so a version-skewed build can't silently
+    /// desync lockstep. The client embedder stamps it via
+    /// [`local_build_compat`].
+    pub build_compat: BuildCompat,
 }
 
 /// Tick acknowledgment from client.
@@ -552,7 +575,37 @@ pub struct UnsubscribeWorld {
 ///   This constant is a dead discipline marker (never runtime-compared; the
 ///   embedder owns the connect-time check — real version coordination is
 ///   deferred to P3 #185); the bump records that the envelope shape changed.
-pub const PROTOCOL_VERSION: u32 = 36;
+/// - `37`: #182 P3 (#185) — version-coordination handshake. The dead
+///   `ClientHello.protocol_version: u32` is replaced by a
+///   [`BuildCompat`] descriptor (core wire version + the compiled addon
+///   set's `(tag, wire_version)` vector), and [`ServerWelcome`] gains the
+///   symmetric field, changing both archives' shapes. The constant stops
+///   being a dead marker: it is now the `core_version` token
+///   [`local_build_compat`] stamps into the descriptor the embedder
+///   compares at connect (so a version-skewed addon set refuses instead of
+///   silently desyncing lockstep). `SPATIAL_PROTOCOL_VERSION` becomes
+///   load-bearing as the spatial addon's wire version (via
+///   `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`);
+///   `SAVE_VERSION` unchanged (handshake data is connect-time only, never
+///   persisted, and the sim is untouched). See
+///   `docs/plans/addon-decouple-182.md` §8.
+pub const PROTOCOL_VERSION: u32 = 37;
+
+/// Build the **local** build's [`BuildCompat`] descriptor for the
+/// connect-time handshake (#182 P3 / #185), binding `core_version` to
+/// [`PROTOCOL_VERSION`] so the embedder cannot mis-supply the core token.
+///
+/// `addons` is the compiled addon set's `(tag, wire_version)` vector **in
+/// registration order** — at N=1 the single
+/// `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`. The matched
+/// server and client both call this with the same set (Regime 1), stamp
+/// the result into their [`ClientHello`] / [`ServerWelcome`], and compare
+/// the two ends with [`BuildCompat::check_against`]; a future
+/// `compose_addons!` macro (P4) assembles the vector from the type-level
+/// set instead of the caller passing it.
+pub fn local_build_compat(addons: Vec<(AddonTag, u32)>) -> BuildCompat {
+    BuildCompat::new(PROTOCOL_VERSION, addons)
+}
 
 // =============================================================================
 // Scheduled-mutation identity + origin
@@ -775,7 +828,7 @@ mod tests {
     fn client_hello_serialization_roundtrip() {
         let hello = ClientHello {
             requested_home_segment: SegmentId::new(42, 0),
-            protocol_version: PROTOCOL_VERSION,
+            build_compat: local_build_compat(vec![(AddonTag(0), 19)]),
         };
 
         let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&hello).unwrap();
@@ -783,6 +836,36 @@ mod tests {
 
         // Access the inner value of the archived SegmentId
         assert_eq!(archived.requested_home_segment.index, 42);
-        assert_eq!(archived.protocol_version, PROTOCOL_VERSION);
+        // The descriptor survives the round-trip: core token == PROTOCOL_VERSION,
+        // and the single addon entry (tag 0, wire 19) is preserved in order.
+        assert_eq!(archived.build_compat.core_version, PROTOCOL_VERSION);
+        assert_eq!(archived.build_compat.addons.len(), 1);
+        assert_eq!(archived.build_compat.addons[0].0.0, 0);
+        assert_eq!(archived.build_compat.addons[0].1, 19);
+    }
+
+    /// Demonstrates the embedder's connect-time check (#182 P3 / #185): the
+    /// library never compares versions itself, so this stands in for the
+    /// out-of-tree networking layer that routes `ClientHello` / builds
+    /// `ServerWelcome` and refuses a skewed peer. `local_build_compat`
+    /// stamps `core_version = PROTOCOL_VERSION`; the embedder pairs the
+    /// compiled addon set's `(tag, wire_version)` entries (at N=1 the
+    /// spatial entry) and calls `check_against`.
+    #[test]
+    fn build_compat_handshake_accepts_matched_and_refuses_skew() {
+        let addon_set = vec![(AddonTag(0), 19)];
+
+        // Matched server+client builds (Regime 1) agree by construction.
+        let client = local_build_compat(addon_set.clone());
+        let server = local_build_compat(addon_set.clone());
+        assert_eq!(server.check_against(&client), Ok(()));
+
+        // A client carrying a skewed spatial wire version is refused — the
+        // addon-set difference is reported for diagnostics.
+        let skewed_client = local_build_compat(vec![(AddonTag(0), 20)]);
+        assert!(matches!(
+            server.check_against(&skewed_client),
+            Err(BuildCompatMismatch::AddonSet { .. })
+        ));
     }
 }

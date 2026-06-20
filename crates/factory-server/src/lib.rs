@@ -5491,14 +5491,28 @@ mod tests {
             } => {
                 assert_eq!(*client, ClientHandle(1));
                 assert!(assigned_worlds.is_empty());
+                // The server embedder stamps its build-compat descriptor onto
+                // the welcome it constructs from `SendWelcome` (#182 P3 / #185):
+                // core token = PROTOCOL_VERSION, addon set = the spatial entry.
                 ServerWelcome {
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
+                    build_compat: factory_protocol::local_build_compat(vec![
+                        factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                    ]),
                 }
             }
             other => panic!("Expected SendWelcome, got {:?}", other),
         };
-        let _ = welcome;
+        // A client built from the same matched source agrees by construction;
+        // the embedder would refuse on `Err` instead of completing the join.
+        let client_hello_compat = factory_protocol::local_build_compat(vec![
+            factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+        ]);
+        assert_eq!(
+            welcome.build_compat.check_against(&client_hello_compat),
+            Ok(())
+        );
 
         // Uniform addon-then-core emit —
         // SendAddonUniverseCtx precedes SendUniverseContext.

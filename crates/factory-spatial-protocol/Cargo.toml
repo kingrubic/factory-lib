@@ -9,6 +9,11 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# #182 P3 (#185): `SPATIAL_BUILD_COMPAT_ENTRY` names `AddonTag` to pair the
+# spatial addon's tag with its wire version for the connect-time handshake.
+# Already reachable transitively via `factory-spatial`; the direct dep lets
+# the const's type name it.
+factory-addon-types = { workspace = true }
 # factory-spatial Step 5c-ii: the `Spatial*` carriers moved to
 # `factory-spatial`; this crate re-exports them FROM there (one-way
 # `factory-spatial-protocol → factory-spatial`; no back-edge ⇒ no

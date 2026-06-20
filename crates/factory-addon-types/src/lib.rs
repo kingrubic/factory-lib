@@ -10,9 +10,11 @@
 //!
 //! P0 (#183) populates it with the two types the composite save path
 //! needs: [`AddonTag`] (the per-addon section tag) and [`AddonError`]
-//! (the addon-side save/load failure). Later phases grow it with the
-//! wire `MsgKind` / `Subscription` primitives (P2) — see
-//! `docs/plans/addon-decouple-182.md` §5.
+//! (the addon-side save/load failure); the wire-framing helpers
+//! ([`encode_addon_frame`] / [`decode_addon_frame`]) arrive with P2.
+//! P3 (#185) adds the connect-time [`BuildCompat`] handshake descriptor
+//! and its [`BuildCompatMismatch`] diagnostic. See
+//! `docs/plans/addon-decouple-182.md` §5/§8.
 
 #![forbid(unsafe_code)]
 
@@ -47,6 +49,111 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
     RkyvSerialize,
 )]
 pub struct AddonTag(pub u16);
+
+/// The connect-time **build-compatibility descriptor** (#182 P3 / #185).
+///
+/// A version-skewed addon set silently desyncs lockstep, so connect must
+/// gate on build agreement. In Regime 1 (matched server+client builds
+/// compiled from the same source — see
+/// `docs/plans/addon-decouple-182.md` §8/§18) the whole build's wire
+/// identity collapses to: the **core wire version** plus the
+/// `(tag, wire_version)` of every compiled addon, **in registration
+/// order**. Both ends carry this in their handshake
+/// (`factory_protocol::{ClientHello, ServerWelcome}`) and the embedder
+/// compares them at connect, refusing on mismatch.
+///
+/// The descriptor carries the full **vector** (not just a fingerprint)
+/// so a mismatch is *diagnosable* — [`check_against`](Self::check_against)
+/// reports whether the core version or the addon set differs, and which.
+/// Equality is structural and **order-sensitive**: registration order is
+/// part of the identity (matched builds agree by construction, so a
+/// differing order is itself a build skew ⇒ refuse). A compact
+/// const-folded fingerprint over the same data is a Regime-2 / P4
+/// `compose_addons!` concern, deliberately not built here.
+///
+/// `core_version` is the embedder-supplied core wire token
+/// (`factory_protocol::PROTOCOL_VERSION`, stamped by
+/// `factory_protocol::local_build_compat`); `addons` pairs each addon's
+/// [`AddonTag`] with its wire version (at N=1 the single
+/// `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`).
+#[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
+pub struct BuildCompat {
+    /// The core wire-protocol version (`factory_protocol::PROTOCOL_VERSION`).
+    pub core_version: u32,
+    /// `(tag, wire_version)` for the compiled addon set, in registration
+    /// order. Empty for a no-addon build.
+    pub addons: Vec<(AddonTag, u32)>,
+}
+
+impl BuildCompat {
+    /// Construct a descriptor directly. Most embedders use
+    /// `factory_protocol::local_build_compat` instead, which binds
+    /// `core_version` to `PROTOCOL_VERSION` so the core token can't be
+    /// mis-supplied.
+    pub fn new(core_version: u32, addons: Vec<(AddonTag, u32)>) -> Self {
+        Self {
+            core_version,
+            addons,
+        }
+    }
+
+    /// Compare this (local) descriptor against a `remote` peer's,
+    /// returning `Ok(())` when the builds are compatible and a
+    /// [`BuildCompatMismatch`] (with both sides, for diagnostics) when
+    /// they are not.
+    ///
+    /// This is a **pure comparison**, not a negotiation: Regime 1 requires
+    /// identical sets, so the first difference (core version, then addon
+    /// set) is fatal. The embedder calls this at connect and refuses on
+    /// `Err` — the library performs no transport or refuse action itself.
+    pub fn check_against(&self, remote: &BuildCompat) -> Result<(), BuildCompatMismatch> {
+        if self.core_version != remote.core_version {
+            return Err(BuildCompatMismatch::CoreVersion {
+                local: self.core_version,
+                remote: remote.core_version,
+            });
+        }
+        if self.addons != remote.addons {
+            return Err(BuildCompatMismatch::AddonSet {
+                local: self.addons.clone(),
+                remote: remote.addons.clone(),
+            });
+        }
+        Ok(())
+    }
+}
+
+/// Why two [`BuildCompat`] descriptors are incompatible — the diagnosable
+/// outcome of [`BuildCompat::check_against`]. Local diagnostic only; never
+/// serialized onto the wire.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BuildCompatMismatch {
+    /// The core wire-protocol versions differ.
+    CoreVersion { local: u32, remote: u32 },
+    /// The addon `(tag, wire_version)` sets differ — an addon present on
+    /// only one side, a version skew, or a different registration order.
+    AddonSet {
+        local: Vec<(AddonTag, u32)>,
+        remote: Vec<(AddonTag, u32)>,
+    },
+}
+
+impl fmt::Display for BuildCompatMismatch {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            BuildCompatMismatch::CoreVersion { local, remote } => write!(
+                f,
+                "core wire-protocol version mismatch: local {local}, remote {remote}"
+            ),
+            BuildCompatMismatch::AddonSet { local, remote } => write!(
+                f,
+                "addon build-compat set mismatch: local {local:?}, remote {remote:?}"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for BuildCompatMismatch {}
 
 /// An addon-side failure surfaced through the typed save facet
 /// (`factory_composition::AddonSave::load`).
@@ -139,4 +246,78 @@ where
     let mut aligned = AlignedVec::<16>::new();
     aligned.extend_from_slice(bytes);
     rkyv::from_bytes::<T, RancorError>(&aligned)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample() -> BuildCompat {
+        BuildCompat::new(37, vec![(AddonTag(0), 19)])
+    }
+
+    #[test]
+    fn build_compat_rkyv_roundtrip() {
+        let bc = sample();
+        let bytes = encode_addon_frame(&bc);
+        let back: BuildCompat = decode_addon_frame(&bytes).expect("valid frame");
+        assert_eq!(bc, back);
+    }
+
+    #[test]
+    fn matched_builds_are_compatible() {
+        assert_eq!(sample().check_against(&sample()), Ok(()));
+    }
+
+    #[test]
+    fn core_version_skew_refuses() {
+        let local = sample();
+        let remote = BuildCompat::new(36, vec![(AddonTag(0), 19)]);
+        assert_eq!(
+            local.check_against(&remote),
+            Err(BuildCompatMismatch::CoreVersion {
+                local: 37,
+                remote: 36,
+            })
+        );
+        // Core version is checked first, so it masks a simultaneous addon skew.
+        let remote2 = BuildCompat::new(36, vec![(AddonTag(0), 20)]);
+        assert!(matches!(
+            local.check_against(&remote2),
+            Err(BuildCompatMismatch::CoreVersion { .. })
+        ));
+    }
+
+    #[test]
+    fn addon_version_skew_refuses() {
+        let local = sample();
+        let remote = BuildCompat::new(37, vec![(AddonTag(0), 20)]);
+        assert_eq!(
+            local.check_against(&remote),
+            Err(BuildCompatMismatch::AddonSet {
+                local: vec![(AddonTag(0), 19)],
+                remote: vec![(AddonTag(0), 20)],
+            })
+        );
+    }
+
+    #[test]
+    fn missing_addon_refuses() {
+        let local = sample();
+        let remote = BuildCompat::new(37, vec![]);
+        assert!(matches!(
+            local.check_against(&remote),
+            Err(BuildCompatMismatch::AddonSet { .. })
+        ));
+    }
+
+    #[test]
+    fn registration_order_is_part_of_identity() {
+        let local = BuildCompat::new(37, vec![(AddonTag(0), 19), (AddonTag(1), 3)]);
+        let remote = BuildCompat::new(37, vec![(AddonTag(1), 3), (AddonTag(0), 19)]);
+        assert!(matches!(
+            local.check_against(&remote),
+            Err(BuildCompatMismatch::AddonSet { .. })
+        ));
+    }
 }

@@ -7998,6 +7998,11 @@ mod boot_migration_tests {
             } if *client == client_handle => Some(ServerWelcome {
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
+                // The embedder stamps its build-compat descriptor (#182 P3 /
+                // #185); these tests exercise welcome semantics, not the check.
+                build_compat: factory_protocol::local_build_compat(vec![
+                    factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                ]),
             }),
             _ => None,
         });
@@ -8036,6 +8041,11 @@ mod boot_migration_tests {
             } if *client == client_handle => Some(ServerWelcome {
                 assigned_worlds: assigned_worlds.clone(),
                 initial_tick: *initial_tick,
+                // The embedder stamps its build-compat descriptor (#182 P3 /
+                // #185); these tests exercise welcome semantics, not the check.
+                build_compat: factory_protocol::local_build_compat(vec![
+                    factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                ]),
             }),
             _ => None,
         });

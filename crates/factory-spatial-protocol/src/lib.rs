@@ -408,6 +408,21 @@ impl SpatialTick {
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
 pub const SPATIAL_PROTOCOL_VERSION: u32 = 19;
 
+/// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
+/// pair the connect-time handshake folds into
+/// [`factory_addon_types::BuildCompat`] (#182 P3 / #185).
+///
+/// Pairs the addon's section tag ([`factory_spatial::SPATIAL_ADDON_TAG`])
+/// with its wire version ([`SPATIAL_PROTOCOL_VERSION`]) at their single
+/// source of truth — this `-protocol` crate is the one place that can name
+/// both (it depends on `factory-spatial` for the tag and owns the version
+/// constant). The embedder assembles
+/// `factory_protocol::local_build_compat(vec![SPATIAL_BUILD_COMPAT_ENTRY])`
+/// without re-deriving (and risking mis-pairing) either half. This makes
+/// both constants load-bearing — each was a dead marker before P3.
+pub const SPATIAL_BUILD_COMPAT_ENTRY: (factory_addon_types::AddonTag, u32) =
+    (factory_spatial::SPATIAL_ADDON_TAG, SPATIAL_PROTOCOL_VERSION);
+
 #[cfg(test)]
 mod tests {
     use super::*;

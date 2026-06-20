@@ -9,6 +9,12 @@ license.workspace = true
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# #182 P3 (#185): the connect-time handshake. `ClientHello`/`ServerWelcome`
+# carry a `factory_addon_types::BuildCompat` (core wire version + the
+# compiled addon set's `(tag, wire_version)` vector). A leaf edge — this
+# crate already reaches `factory-addon-types` transitively via
+# `factory-composition`; the direct dep lets the messages name `BuildCompat`.
+factory-addon-types = { workspace = true }
 # #182 P2 (surface 2): the inbound scheduled-apply executor
 # (`apply_wire_segment_batch` / `apply_universe_op`) reaches the paired
 # addon through `factory_composition::ScheduledApplyHook` (a core-typed,
