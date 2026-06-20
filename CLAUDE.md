@@ -12,7 +12,8 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 - [Architecture](docs/claude/architecture.md) — modules, systems, buffer design, SoA placement
 - [Patterns](docs/claude/patterns.md) — safe borrowing patterns
 - [Future Work](docs/claude/future-work.md) — serialization notes
-- [Review Checklists](docs/claude/review-checklists.md) — Rust quality + domain checklists for code review
+- [Review Checklists](docs/claude/review-checklists.md) — Rust quality + domain checklists for *code* review (the `/factory-lib-review` skill's standards)
+- [Design Review](docs/claude/design-review.md) — constrained-mandate adversarial review of a *design doc* before implementation (deferral-list injection, reframed BLOCKING bar, file-don't-fold) — keeps codex/gemini from ratcheting complexity into a design
 - [Networking](docs/claude/networking.md) — client-server architecture, protocol messages, mutation flow
 - [Multiplayer](docs/claude/multiplayer.md) — lockstep model, tickrate decisions, deployment modes, prediction-as-overlay rationale
 - [ID Generation Sidecar](docs/claude/id-generation.md) — narrow IDs + per-array sidecars + wire-ingress validation (why not `{index, gen}` types)

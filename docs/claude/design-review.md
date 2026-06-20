@@ -1,0 +1,53 @@
+# Design-doc review (constrained-mandate adversarial review)
+
+For running an external adversarial reviewer (Codex / Gemini) over a **design document** — a `docs/plans/*` plan or an architecture proposal — **before** implementation. This is the design-lane companion to [`review-checklists.md`](review-checklists.md) + the `/factory-lib-review` skill, which review *code* (a diff). **Do not** use the commit-review skill for a design doc, and do not use this mandate for a code diff.
+
+## Why a different (narrower) mandate
+
+A reviewer is rewarded for thoroughness. Pointed at a *design*, that instinct manufactures nits and "you could also handle X" — which **ratchet complexity into the design** (each round only adds). Three forces compound it: the reviewer **lacks the deferral context** (so it flags deliberate minimalism as a gap), it **optimizes robustness-in-isolation** (not minimal-sufficient-for-this-phase), and a **GO-gate** ("iterate until it says GO") inverts authority toward satisfying the reviewer.
+
+So a design review must be **constrained**: orient it toward *fatal flaws / soundness / does-it-meet-its-stated-goal*, and away from *scope / completeness / polish* — those are product/architecture calls **you** own, not the reviewer's. The reviewer's high-value zone is correctness (determinism holes, "this won't actually work"); its low-value zone is "could be more general/complete." Aim it at the former.
+
+## The five levers — bake these into every design-review prompt
+
+1. **Inject the deferral list.** Paste the design's "out of scope / deferred / known-limitations" and say: *do NOT flag these as gaps or recommend pulling them forward.*
+2. **Reframe the BLOCKING bar.** BLOCKING = *the design is incorrect or will fail its stated goal* — **not** *could be more robust/general/complete.*
+3. **Frame the design as DECIDED.** *"These decisions are locked, with rationale (in the doc). Find FATAL FLAWS in the locked design given the constraints and the minimal-sufficient goal. Do not propose alternative designs or scope additions."*
+4. **File-don't-fold.** A good-but-out-of-scope finding → a GH issue (the deferral mechanism), never folded into this phase. Acknowledged, not absorbed.
+5. **You decide, not a GO-gate.** One round (two if a real BLOCKING surfaces); you triage; you decide GO. Codex/Gemini inform — they never gate. A "NO-GO on nits" is yours to override.
+
+Triage extends the standing *"verify a must-fix vs source before acting"* rule with **"…and is it in-scope for *this* phase?"** — `BLOCKING` → address; `SHOULD` → judgment; `NIT`/`FUTURE` → file or drop.
+
+## Reusable prompt template
+
+Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec --sandbox read-only -c model_reasoning_effort="high" -`, with `dangerouslyDisableSandbox: true`; Gemini sibling analogous).
+
+```
+You are an adversarial reviewer of a DESIGN DOCUMENT (not code) for factory-lib, BEFORE
+implementation. Read <DESIGN_DOC_PATH> in full.
+
+MANDATE — review ONLY for:
+  - fatal flaws: the design is INCORRECT, will FAIL its stated goal, or breaks a hard
+    constraint (this project: deterministic lockstep / byte-identity where claimed /
+    <phase constraints, e.g. "no factory-core change">).
+  - soundness gaps that make the design not work as written.
+Do NOT review for: nits, style, naming, future-proofing, generality, "you could also
+handle X", or scope additions. Those are deliberate product/architecture calls.
+
+DELIBERATELY DEFERRED — do NOT flag these as gaps or recommend pulling them forward:
+  <paste the design's "out of scope" / deferred / known-limitations list>
+
+THE DESIGN IS DECIDED. The decisions are locked with rationale in the doc. Find FATAL
+FLAWS in the LOCKED design given the constraints and the minimal-sufficient goal. Do not
+propose alternative designs.
+
+OUTPUT — one finding per line, tagged:
+  BLOCKING — incorrect / will fail its goal. Justify WHY fatal-now (not "would be better").
+  SHOULD   — an in-scope soundness improvement.
+  NIT      — minor; must not expand scope.
+  FUTURE   — valid but out-of-scope; will be FILED as an issue, not fixed now.
+Default to GO unless there is a BLOCKING finding. For each BLOCKING, cite the exact
+section and why it is fatal-now rather than deferrable.
+```
+
+Rounds 2+: challenge each finding, demand specifics, drop undefendable ones (Codex/Gemini mechanics per the commit-review skill) — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded.

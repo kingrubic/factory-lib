@@ -2,6 +2,8 @@
 
 Single source of truth for code review standards. Used by the `/factory-lib-review` skill and referenced from CLAUDE.md.
 
+> Reviewing a **design doc** (a `docs/plans/*` plan), not a code diff? Use the *constrained* mandate in [`design-review.md`](design-review.md) instead — a code-review reviewer aimed at a design ratchets in complexity (nits / "also handle X" / deferred work). This file is for *code*.
+
 ## Rust Quality Checklist
 
 ### Ownership & Borrowing
