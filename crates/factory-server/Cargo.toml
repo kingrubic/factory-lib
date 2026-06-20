@@ -23,6 +23,7 @@ sanity-check = [
 
 [dependencies]
 factory-types = { workspace = true }
+factory-addon-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
 # #182 P1: drive the per-tick path through the generic addon-agnostic

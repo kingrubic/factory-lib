@@ -4427,6 +4427,14 @@ impl SpatialSim {
     }
 }
 
+/// The spatial/drone reference addon's compile-time wire/save tag — the
+/// canonical single source of truth both wire ends and the composite-save
+/// path agree on (Regime 1). The first (and, in P0/P2, only) registered
+/// addon. Re-exported at the crate root so `factory-server` /
+/// `factory-client` / `factory-host` route addon wire frames by it without
+/// each hard-coding the `u16`.
+pub const SPATIAL_ADDON_TAG: factory_addon_types::AddonTag = factory_addon_types::AddonTag(0);
+
 /// The drone subsystem's composite-save section (#182 P0).
 ///
 /// `SpatialSim` is the reference [`AddonSave`](crate::composition::AddonSave)
@@ -4437,9 +4445,9 @@ impl SpatialSim {
 /// the inherent [`Self::to_save_bytes`] / [`Self::from_save_bytes`] /
 /// [`Self::state_hash`] are thin wrappers over that generic path.
 impl crate::composition::AddonSave for SpatialSim {
-    /// The spatial/drone reference addon's section tag. The first (and,
-    /// in P0, only) registered addon.
-    const TAG: factory_addon_types::AddonTag = factory_addon_types::AddonTag(0);
+    /// The spatial/drone reference addon's section tag (the canonical
+    /// [`SPATIAL_ADDON_TAG`]).
+    const TAG: factory_addon_types::AddonTag = SPATIAL_ADDON_TAG;
 
     type SaveState = crate::spatial_snapshot::SpatialSnapshot;
 

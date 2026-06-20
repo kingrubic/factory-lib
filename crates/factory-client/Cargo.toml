@@ -11,6 +11,7 @@ sanity-check = ["factory-core/sanity-check"]
 
 [dependencies]
 factory-types = { workspace = true }
+factory-addon-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 # factory-client cannot function without segment-side dirty-tracking
 # bitmaps — declare the feature here so any binary depending on

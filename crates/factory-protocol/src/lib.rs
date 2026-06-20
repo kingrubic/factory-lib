@@ -539,7 +539,20 @@ pub struct UnsubscribeWorld {
 ///   `SPATIAL_PROTOCOL_VERSION` unchanged (the accept-gate reads the existing
 ///   server-only, non-serialized `reconfig_locks`). See
 ///   `docs/claude/reconfiguration-lockout.md`.
-pub const PROTOCOL_VERSION: u32 = 35;
+/// - `36`: #182 P2 (#184) — generic addon wire envelope. The 6 server-side
+///   `Spatial*` wire variants (`ServerInput::ClientSpatialMutation` +
+///   `ServerOutput::Send/Broadcast/RejectSpatial*`) and the 5 client-side
+///   `ReceiveSpatial*` variants collapse to a small generic tagged-frame
+///   family (`SendAddonTick` / `SendAddonUniverseCtx` /
+///   `SendAddonWorldSnapshot` / `BroadcastAddonScheduled` /
+///   `RejectAddonMutation` / `ClientAddonMutation`, each carrying an
+///   `factory_addon_types::AddonTag` + an `rkyv::AlignedVec` payload). The
+///   spatial payload *types* are unchanged — only the envelope framing —
+///   so `SPATIAL_PROTOCOL_VERSION` and `SAVE_VERSION` are both unchanged.
+///   This constant is a dead discipline marker (never runtime-compared; the
+///   embedder owns the connect-time check — real version coordination is
+///   deferred to P3 #185); the bump records that the envelope shape changed.
+pub const PROTOCOL_VERSION: u32 = 36;
 
 // =============================================================================
 // Scheduled-mutation identity + origin

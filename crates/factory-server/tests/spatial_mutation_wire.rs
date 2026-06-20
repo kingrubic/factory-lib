@@ -15,6 +15,7 @@
 
 use std::sync::Arc;
 
+use factory_addon_types::{decode_addon_frame, encode_addon_frame};
 use factory_client::NetworkedClient;
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
@@ -27,10 +28,12 @@ use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_protocol::CancelScheduledMutation;
 use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
+use factory_spatial::SPATIAL_ADDON_TAG;
 use factory_spatial::mutation::{
-    SpatialMutationRejectionReason, SpatialSegmentMutationRequest, SpatialSegmentMutationScheduled,
-    SpatialSegmentOp, StationWireRef,
+    SpatialMutationRejectionReason, SpatialSegmentMutationRejected, SpatialSegmentMutationRequest,
+    SpatialSegmentMutationScheduled, SpatialSegmentOp, StationWireRef,
 };
+use factory_spatial_protocol::SpatialTick;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::StationSlotId;
 use factory_types::{
@@ -167,9 +170,10 @@ fn end_to_end_request_schedule_broadcast_apply() {
             change: DroneCountChange::Add(3),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
 
     // Schedule broadcast — recipients pre-filtered to subscribers of
@@ -177,10 +181,13 @@ fn end_to_end_request_schedule_broadcast_apply() {
     let scheduled = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled {
+            ServerOutput::BroadcastAddonScheduled {
                 recipients,
-                scheduled,
-            } if recipients.contains(&client_handle) => Some(scheduled.clone()),
+                tag,
+                payload,
+            } if recipients.contains(&client_handle) && *tag == SPATIAL_ADDON_TAG => {
+                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
+            }
             _ => None,
         })
         .expect("schedule broadcast emitted");
@@ -208,7 +215,8 @@ fn end_to_end_request_schedule_broadcast_apply() {
     let applied_count: usize = tick_outputs
         .iter()
         .filter_map(|o| match o {
-            ServerOutput::SendSpatialTick { spatial, .. } => {
+            ServerOutput::SendAddonTick { tag, payload, .. } if *tag == SPATIAL_ADDON_TAG => {
+                let spatial = decode_addon_frame::<SpatialTick>(payload).unwrap();
                 Some(spatial.spatial_segment_mutations_applied.len())
             }
             _ => None,
@@ -258,15 +266,22 @@ fn cancel_pre_apply_removes_pending_entry() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
-                Some(scheduled.handle)
+            ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
+                if *tag == SPATIAL_ADDON_TAG =>
+            {
+                Some(
+                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
+                        .unwrap()
+                        .handle,
+                )
             }
             _ => None,
         })
@@ -322,15 +337,22 @@ fn explicit_cancel_for_tombstoned_segment_still_broadcasts_to_owning_world() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
-                Some(scheduled.handle)
+            ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
+                if *tag == SPATIAL_ADDON_TAG =>
+            {
+                Some(
+                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
+                        .unwrap()
+                        .handle,
+                )
             }
             _ => None,
         })
@@ -394,9 +416,10 @@ fn disconnect_auto_cancels_pending_entry() {
             change: DroneCountChange::Add(1),
         }],
     };
-    s.server.process(ServerInput::ClientSpatialMutation {
+    s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     assert_eq!(pending_spatial_count(&s.server), 1);
 
@@ -431,9 +454,10 @@ fn unsubscribe_world_auto_cancels_spatial_entries() {
             change: DroneCountChange::Add(1),
         }],
     };
-    s.server.process(ServerInput::ClientSpatialMutation {
+    s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     assert_eq!(pending_spatial_count(&s.server), 1);
 
@@ -473,15 +497,22 @@ fn apply_time_segment_missing_broadcasts_cancelled() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let handle = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
-                Some(scheduled.handle)
+            ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
+                if *tag == SPATIAL_ADDON_TAG =>
+            {
+                Some(
+                    decode_addon_frame::<SpatialSegmentMutationScheduled>(payload)
+                        .unwrap()
+                        .handle,
+                )
             }
             _ => None,
         })
@@ -560,17 +591,20 @@ fn awaiting_resync_schedule_rejected() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let rejected = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::RejectSpatialMutation { client, rejection }
-                if *client == client_handle =>
-            {
-                Some(rejection.clone())
+            ServerOutput::RejectAddonMutation {
+                client,
+                tag,
+                payload,
+            } if *client == client_handle && *tag == SPATIAL_ADDON_TAG => {
+                Some(decode_addon_frame::<SpatialSegmentMutationRejected>(payload).unwrap())
             }
             _ => None,
         })
@@ -647,9 +681,10 @@ fn same_tick_segment_and_spatial_segment_both_apply() {
             change: DroneCountChange::Add(3),
         }],
     };
-    s.server.process(ServerInput::ClientSpatialMutation {
+    s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request: spatial_req,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial_req),
     });
 
     // Tick to apply all families in order. Both pending entries land
@@ -732,9 +767,10 @@ fn lockstep_two_clients_converge_after_apply() {
             change: DroneCountChange::Add(4),
         }],
     };
-    s.server.process(ServerInput::ClientSpatialMutation {
+    s.server.process(ServerInput::ClientAddonMutation {
         client: originator_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     // min_apply_latency = 3: the op applies on the 3rd force_tick
     // (apply_at_tick = 0 + 3, drained as current_tick advances 2 → 3).
@@ -794,15 +830,18 @@ fn build_spatial_world_bundle_includes_pending_mutations() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: client_handle,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let scheduled = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
-                Some(scheduled.clone())
+            ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
+                if *tag == SPATIAL_ADDON_TAG =>
+            {
+                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
             }
             _ => None,
         })
@@ -832,10 +871,10 @@ fn build_spatial_world_bundle_includes_pending_mutations() {
 
 /// Two clients in the same world. Client A submits a request that
 /// schedule-time rejects (AwaitingResync). The reject ServerOutput
-/// targets client A only — no other client sees a `RejectSpatialMutation`
+/// targets client A only — no other client sees a `RejectAddonMutation`
 /// for this request. Mirrors the segment-family
 /// `RejectMutation { client, .. }` per-client targeting; the wire
-/// surface is `ServerOutput::RejectSpatialMutation { client, .. }` so
+/// surface is `ServerOutput::RejectAddonMutation { client, .. }` so
 /// the embedder must route only to the originator.
 #[test]
 fn reject_not_delivered_to_non_originating_client() {
@@ -850,9 +889,10 @@ fn reject_not_delivered_to_non_originating_client() {
         factory_server::ClientSyncState::AwaitingResync,
     );
 
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: originator,
-        request: SpatialSegmentMutationRequest {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialSegmentMutationRequest {
             request_id: 7,
             segment_id: s.segment_id,
             operations: vec![SpatialSegmentOp::SetStationDroneCount {
@@ -863,26 +903,26 @@ fn reject_not_delivered_to_non_originating_client() {
                 mode: TransportMode::Local,
                 change: DroneCountChange::Add(1),
             }],
-        },
+        }),
     });
 
-    // Originator: exactly one RejectSpatialMutation.
+    // Originator: exactly one RejectAddonMutation.
     let originator_rejects: Vec<_> = outputs
         .iter()
-        .filter(|o| matches!(o, ServerOutput::RejectSpatialMutation { client, .. } if *client == originator))
+        .filter(|o| matches!(o, ServerOutput::RejectAddonMutation { client, .. } if *client == originator))
         .collect();
     assert_eq!(originator_rejects.len(), 1);
 
-    // Other client: zero RejectSpatialMutation.
+    // Other client: zero RejectAddonMutation.
     let other_rejects: Vec<_> = outputs
         .iter()
         .filter(
-            |o| matches!(o, ServerOutput::RejectSpatialMutation { client, .. } if *client == other),
+            |o| matches!(o, ServerOutput::RejectAddonMutation { client, .. } if *client == other),
         )
         .collect();
     assert!(
         other_rejects.is_empty(),
-        "non-originating client must not receive RejectSpatialMutation, got {:?}",
+        "non-originating client must not receive RejectAddonMutation, got {:?}",
         other_rejects
     );
 }
@@ -914,9 +954,10 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
     s.server.register_client_for_test(client_b, &[world_b]);
 
     // Submit a spatial mutation against world 0 (client A's world).
-    s.server.process(ServerInput::ClientSpatialMutation {
+    s.server.process(ServerInput::ClientAddonMutation {
         client: client_a,
-        request: SpatialSegmentMutationRequest {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialSegmentMutationRequest {
             request_id: 1,
             segment_id: s.segment_id,
             operations: vec![SpatialSegmentOp::SetStationDroneCount {
@@ -927,7 +968,7 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
                 mode: TransportMode::Local,
                 change: DroneCountChange::Add(1),
             }],
-        },
+        }),
     });
 
     // Tick: server applies + emits per-client SpatialTick. With
@@ -939,7 +980,16 @@ fn spatial_tick_applied_stream_filtered_per_assigned_worlds() {
     let mut a_applied = 0usize;
     let mut b_applied = 0usize;
     for o in &tick_outputs {
-        if let ServerOutput::SendSpatialTick { client, spatial } = o {
+        if let ServerOutput::SendAddonTick {
+            client,
+            tag,
+            payload,
+        } = o
+        {
+            if *tag != SPATIAL_ADDON_TAG {
+                continue;
+            }
+            let spatial = decode_addon_frame::<SpatialTick>(payload).unwrap();
             let len = spatial.spatial_segment_mutations_applied.len();
             if *client == client_a {
                 a_applied += len;
@@ -988,15 +1038,18 @@ fn client_resync_rehydrates_scheduled_spatial() {
             change: DroneCountChange::Add(1),
         }],
     };
-    let outputs = s.server.process(ServerInput::ClientSpatialMutation {
+    let outputs = s.server.process(ServerInput::ClientAddonMutation {
         client: originator,
-        request,
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&request),
     });
     let scheduled = outputs
         .iter()
         .find_map(|o| match o {
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled { scheduled, .. } => {
-                Some(scheduled.clone())
+            ServerOutput::BroadcastAddonScheduled { tag, payload, .. }
+                if *tag == SPATIAL_ADDON_TAG =>
+            {
+                Some(decode_addon_frame::<SpatialSegmentMutationScheduled>(payload).unwrap())
             }
             _ => None,
         })
@@ -1036,14 +1089,18 @@ fn client_resync_rehydrates_scheduled_spatial() {
         assigned_worlds: vec![s.world_id],
         initial_tick: s.server.universe().current_tick(),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
-        spatial: Box::new(spatial_ctx),
+    client.process(factory_client::ClientInput::ReceiveAddonUniverseContext {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial_ctx),
     });
     client.process(factory_client::ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialWorldSnapshot {
-        spatial: Box::new(spatial_bundle),
+    let spatial_world = spatial_bundle.world_id;
+    client.process(factory_client::ClientInput::ReceiveAddonWorldSnapshot {
+        tag: SPATIAL_ADDON_TAG,
+        world: spatial_world,
+        payload: Box::new(encode_addon_frame(&spatial_bundle)),
     });
     client.process(factory_client::ClientInput::ReceiveWorldSnapshot {
         bundle: Box::new(core_bundle),
@@ -1111,14 +1168,18 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
         assigned_worlds: vec![s.world_id],
         initial_tick: s.server.universe().current_tick(),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
-        spatial: Box::new(spatial_ctx),
+    client.process(factory_client::ClientInput::ReceiveAddonUniverseContext {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial_ctx),
     });
     client.process(factory_client::ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialWorldSnapshot {
-        spatial: Box::new(spatial_bundle),
+    let spatial_world = spatial_bundle.world_id;
+    client.process(factory_client::ClientInput::ReceiveAddonWorldSnapshot {
+        tag: SPATIAL_ADDON_TAG,
+        world: spatial_world,
+        payload: Box::new(encode_addon_frame(&spatial_bundle)),
     });
     client.process(factory_client::ClientInput::ReceiveWorldSnapshot {
         bundle: Box::new(core_bundle),
@@ -1143,7 +1204,10 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
         accepted_at_tick: client.universe().current_tick(),
         apply_at_tick,
     };
-    client.process(factory_client::ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled));
+    client.process(factory_client::ClientInput::ReceiveAddonScheduled {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&scheduled),
+    });
 
     // Confirm the entry is queued.
     {
@@ -1233,14 +1297,18 @@ fn client_cancelled_drains_scheduled_spatial_before_apply() {
         assigned_worlds: vec![s.world_id],
         initial_tick: s.server.universe().current_tick(),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialUniverseContext {
-        spatial: Box::new(spatial_ctx),
+    client.process(factory_client::ClientInput::ReceiveAddonUniverseContext {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial_ctx),
     });
     client.process(factory_client::ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),
     });
-    client.process(factory_client::ClientInput::ReceiveSpatialWorldSnapshot {
-        spatial: Box::new(spatial_bundle),
+    let spatial_world = spatial_bundle.world_id;
+    client.process(factory_client::ClientInput::ReceiveAddonWorldSnapshot {
+        tag: SPATIAL_ADDON_TAG,
+        world: spatial_world,
+        payload: Box::new(encode_addon_frame(&spatial_bundle)),
     });
     client.process(factory_client::ClientInput::ReceiveWorldSnapshot {
         bundle: Box::new(core_bundle),
@@ -1267,7 +1335,10 @@ fn client_cancelled_drains_scheduled_spatial_before_apply() {
         accepted_at_tick: client_tick,
         apply_at_tick,
     };
-    client.process(factory_client::ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled));
+    client.process(factory_client::ClientInput::ReceiveAddonScheduled {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&scheduled),
+    });
 
     // Server cancels and broadcasts to the client. cancel_at_tick is
     // strictly less than apply_at_tick per the protocol invariant.

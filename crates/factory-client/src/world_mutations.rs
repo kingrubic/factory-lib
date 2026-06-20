@@ -831,9 +831,15 @@ impl<'a> WorldMutator<'a> {
             segment_id: segment,
             operations,
         };
+        // Encode the typed request into the generic outbound addon frame
+        // (#182 P2 thin-layer encode; tag 0 = spatial). The embedder ships
+        // it to the server's `ServerInput::ClientAddonMutation`.
         Ok(SubmissionAck {
             request_id,
-            outputs: vec![ClientOutput::SendSpatialSegmentMutationRequest(request)],
+            outputs: vec![ClientOutput::SendAddonMutationRequest {
+                tag: crate::SPATIAL_ADDON_TAG,
+                payload: factory_addon_types::encode_addon_frame(&request),
+            }],
             // No overlay predictions for spatial wire ops — the
             // post-apply cache refresh flows through the
             // `mark_stations_dirty_batch` cross-crate seam.

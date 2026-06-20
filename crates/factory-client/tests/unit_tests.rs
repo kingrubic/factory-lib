@@ -19,6 +19,7 @@
 
 use std::sync::Arc;
 
+use factory_addon_types::encode_addon_frame;
 use factory_client::factory_core::logistics::{ConnectionBufferArrays, RouterArrays};
 use factory_client::factory_core::production::FactoryArrays;
 use factory_client::factory_core::utils::builders::SegmentBuilder;
@@ -35,6 +36,7 @@ use factory_protocol::mutation::{
 };
 use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
+use factory_spatial::SPATIAL_ADDON_TAG;
 use factory_spatial_protocol::{DroneSegmentOutputs, SpatialTick};
 use factory_types::{
     FactoryGeneration, FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId,
@@ -118,8 +120,9 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![server_world];
 
-    let sp_outputs = client.process(ClientInput::ReceiveSpatialUniverseContext {
-        spatial: Box::new(spatial),
+    let sp_outputs = client.process(ClientInput::ReceiveAddonUniverseContext {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial),
     });
     assert!(
         sp_outputs.is_empty(),
@@ -2650,11 +2653,12 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // First delivery: tick=2, cursor was 0 → applies. Sample the
     // post-apply state for the after-replay equality check below.
     // Drone outputs ride the paired
-    // `ReceiveSpatialTick` (emitted immediately before the core
+    // `ReceiveAddonTick` (emitted immediately before the core
     // `ReceiveTick`); the replay-rejection cursor is
     // `SpatialTick.tick` (same value as `ReceiveTick.tick`).
-    let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick::new_drone_only(2, bundle()),
+    let _ = client.process(ClientInput::ReceiveAddonTick {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialTick::new_drone_only(2, bundle())),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
@@ -2666,8 +2670,12 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // Run a few empty ticks past the original to give the apply
     // queue time to drain whatever events were scheduled.
     for tick in 3..6 {
-        let _ = client.process(ClientInput::ReceiveSpatialTick {
-            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
+        let _ = client.process(ClientInput::ReceiveAddonTick {
+            tag: SPATIAL_ADDON_TAG,
+            payload: encode_addon_frame(&SpatialTick::new_drone_only(
+                tick,
+                DroneSegmentOutputs::default(),
+            )),
         });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
@@ -2691,8 +2699,9 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // The replay drop is enforced by `apply_drone_outputs` against
     // `SpatialTick.tick`; the paired core `ReceiveTick` carries no
     // drone payload.
-    let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick::new_drone_only(2, bundle()),
+    let _ = client.process(ClientInput::ReceiveAddonTick {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialTick::new_drone_only(2, bundle())),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 2,
@@ -2701,8 +2710,9 @@ fn bundle_replay_dropped_by_tick_cursor() {
         world_checksums: std::sync::Arc::from([]),
     });
     // Replay-older-tick: tick=1 is < cursor → dropped.
-    let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick::new_drone_only(1, bundle()),
+    let _ = client.process(ClientInput::ReceiveAddonTick {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialTick::new_drone_only(1, bundle())),
     });
     let _ = client.process(ClientInput::ReceiveTick {
         tick: 1,
@@ -2713,8 +2723,12 @@ fn bundle_replay_dropped_by_tick_cursor() {
     // Run a couple of empty ticks past the original to give any
     // accidentally-applied bundle time to drain.
     for tick in 6..9 {
-        let _ = client.process(ClientInput::ReceiveSpatialTick {
-            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
+        let _ = client.process(ClientInput::ReceiveAddonTick {
+            tag: SPATIAL_ADDON_TAG,
+            payload: encode_addon_frame(&SpatialTick::new_drone_only(
+                tick,
+                DroneSegmentOutputs::default(),
+            )),
         });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
@@ -2748,7 +2762,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// server reserves/stamps NEW and that `enqueue_flight_events` ==
 /// `enqueue_outputs` when both are *called* post-mutation. But it calls those
 /// entry points directly; it never drives the client wire path
-/// `ReceiveSpatialTick` → stash → `ReceiveTick` → `tick_sim_inner` →
+/// `ReceiveAddonTick` → stash → `ReceiveTick` → `tick_sim_inner` →
 /// `ingest_drone_outputs`. So a misplaced stash consumption (e.g. ingesting
 /// *before* the mutation-apply families, or never
 /// consuming the stash) would still pass it. This test closes that gap: it
@@ -2768,7 +2782,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 ///      them as two separate `apply_wire_segment_batch` calls — the remove
 ///      frees slot 0, the add's freelist pop reuses it (a single
 ///      batch applies ADDS before REMOVES and would tail-append, NOT reuse).
-///   3. `ReceiveSpatialTick { SpatialTick::new_drone_only(1, bundle) }` —
+///   3. `ReceiveAddonTick { SpatialTick::new_drone_only(1, bundle) }` —
 ///      a synthetic Push flight whose `src.local == X` (owner == slot 0) with
 ///      `dispatch_tick = 2`. `handle_spatial_tick` stashes it on
 ///      `SimState::pending_drone_ingest` (tick 1 > cursor 0 passes the replay
@@ -2970,14 +2984,15 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
         return_tick: apply_at_tick + 5,
     };
     let dispatch_tick = flight.dispatch_tick;
-    let _ = client.process(ClientInput::ReceiveSpatialTick {
-        spatial: SpatialTick::new_drone_only(
+    let _ = client.process(ClientInput::ReceiveAddonTick {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&SpatialTick::new_drone_only(
             apply_at_tick,
             DroneSegmentOutputs {
                 flights: vec![flight],
                 demand_expirations: vec![],
             },
-        ),
+        )),
     });
 
     // --- Paired ReceiveTick: drains the remove+add, THEN ingests ----------
@@ -3027,12 +3042,16 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     );
 
     // --- Tick to dispatch_tick: the Dispatch event fires (iff stamped NEW).
-    // Each `ReceiveTick` is preceded by an empty `ReceiveSpatialTick` per the
+    // Each `ReceiveTick` is preceded by an empty `ReceiveAddonTick` per the
     // paired protocol (cursor advance; no stash to ingest).
     let mut tick = apply_at_tick + 1;
     while client.current_tick() < dispatch_tick + 1 {
-        let _ = client.process(ClientInput::ReceiveSpatialTick {
-            spatial: SpatialTick::new_drone_only(tick, DroneSegmentOutputs::default()),
+        let _ = client.process(ClientInput::ReceiveAddonTick {
+            tag: SPATIAL_ADDON_TAG,
+            payload: encode_addon_frame(&SpatialTick::new_drone_only(
+                tick,
+                DroneSegmentOutputs::default(),
+            )),
         });
         let _ = client.process(ClientInput::ReceiveTick {
             tick,
@@ -3109,8 +3128,9 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
     let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![world_a, world_b];
 
-    let _ = client.process(ClientInput::ReceiveSpatialUniverseContext {
-        spatial: Box::new(spatial),
+    let _ = client.process(ClientInput::ReceiveAddonUniverseContext {
+        tag: SPATIAL_ADDON_TAG,
+        payload: encode_addon_frame(&spatial),
     });
     let _ = client.process(ClientInput::ReceiveUniverseContext {
         context: Box::new(ctx),

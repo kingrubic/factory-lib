@@ -177,6 +177,7 @@ pub use factory_types::{ResearchContribution, ResearchTypeId};
 
 use std::sync::Arc;
 
+use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
@@ -191,7 +192,7 @@ use factory_protocol::{
     ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
     UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
 };
-use factory_spatial::SpatialSim;
+use factory_spatial::{SPATIAL_ADDON_TAG, SpatialSim};
 use factory_spatial_protocol::{
     CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
@@ -225,7 +226,7 @@ pub enum ClientInput {
     /// Received tick data from server.
     ///
     /// The per-tick drone outputs ride
-    /// the paired [`Self::ReceiveSpatialTick`], which the server emits
+    /// the paired [`Self::ReceiveAddonTick`], which the server emits
     /// **immediately before** this `ReceiveTick` (same `tick`) so the
     /// client ingests them (via `apply_drone_outputs`) before this
     /// input advances the sim.
@@ -247,16 +248,17 @@ pub enum ClientInput {
         /// server can fan the same allocation out to all clients.
         world_checksums: Arc<[(WorldId, u64)]>,
     },
-    /// Per-tick spatial (drone) envelope, paired with
-    /// [`Self::ReceiveTick`]. The server
-    /// emits it **immediately before** the paired `ReceiveTick` for the
-    /// same `tick`; the client applies `spatial.drone_outputs` (enqueue
-    /// flight events / queue demand-expired applies) on receipt, before
-    /// the paired `ReceiveTick` advances the sim — the
-    /// "drone outputs applied before `core.run()`" ordering.
-    /// Replay rejection runs at the bundle level via `SpatialTick::tick`
-    /// (a single cursor; `ReceiveTick.tick` is not consulted).
-    ReceiveSpatialTick { spatial: SpatialTick },
+    /// Per-tick addon envelope, paired with [`Self::ReceiveTick`] — the
+    /// generic per-tick wire frame (#182 P2). The server emits it
+    /// **immediately before** the paired `ReceiveTick` for the same
+    /// `tick`; the client decodes `payload` by `tag` and applies the
+    /// addon's per-tick outputs (at N=1 the spatial `SpatialTick`'s
+    /// `drone_outputs` — enqueue flight events / queue demand-expired
+    /// applies) on receipt, before the paired `ReceiveTick` advances the
+    /// sim — the "addon outputs applied before `core.run()`" ordering.
+    /// Replay rejection runs at the bundle level via the decoded payload's
+    /// own cursor (`SpatialTick::tick`; `ReceiveTick.tick` is not consulted).
+    ReceiveAddonTick { tag: AddonTag, payload: AlignedVec },
     /// Received a mutation scheduled broadcast from server.
     ReceiveSegmentMutationScheduled(SegmentMutationScheduled),
     /// Received a mutation rejection from server (for our request).
@@ -265,24 +267,24 @@ pub enum ClientInput {
     ReceiveWorldMutationScheduled(WorldMutationScheduled),
     /// Received a power-topology rejection from server (for our request).
     ReceiveWorldMutationRejected(WorldMutationRejected),
-    /// Received a spatial-segment mutation
-    /// scheduled broadcast from server. Parallel to
-    /// [`Self::ReceiveSegmentMutationScheduled`] for the spatial wire
-    /// family. Client queues the entry into `scheduled_spatial` keyed
-    /// by `apply_at_tick`; at apply tick, `apply_scheduled_spatial_mutations_impl`
-    /// drains it and calls `apply_wire_spatial_segment_batch` (the
-    /// same function the server's apply pipeline calls — lockstep).
-    ReceiveSpatialSegmentMutationScheduled(
-        factory_spatial::mutation::SpatialSegmentMutationScheduled,
-    ),
-    /// Received a spatial-segment mutation
-    /// rejection from server (for our request). Parallel to
-    /// [`Self::ReceiveSegmentMutationRejected`] for the spatial wire
-    /// family. Carries the schedule-time rejection reason
-    /// (`SpatialMutationRejectionReason`); apply-time per-op failures
-    /// surface in `SpatialTick.spatial_segment_mutations_applied`
-    /// instead.
-    ReceiveSpatialMutationRejected(factory_spatial::mutation::SpatialSegmentMutationRejected),
+    /// Received a scheduled addon-tier mutation broadcast from server —
+    /// the generic inbound schedule broadcast (#182 P2). Parallel to
+    /// [`Self::ReceiveSegmentMutationScheduled`] for the addon wire
+    /// family. The client decodes `payload` by `tag` (at N=1 a
+    /// `SpatialSegmentMutationScheduled`) and queues the entry into
+    /// `scheduled_spatial` keyed by `apply_at_tick`; at apply tick,
+    /// `apply_scheduled_spatial_mutations_impl` drains it and calls
+    /// `apply_wire_spatial_segment_batch` (the same function the server's
+    /// apply pipeline calls — lockstep).
+    ReceiveAddonScheduled { tag: AddonTag, payload: AlignedVec },
+    /// Received an addon-tier mutation rejection from server (for our
+    /// request) — the generic inbound reject (#182 P2). Parallel to
+    /// [`Self::ReceiveSegmentMutationRejected`] for the addon wire
+    /// family. `payload` decodes (by `tag`) to the typed schedule-time
+    /// rejection (at N=1 a `SpatialSegmentMutationRejected` carrying a
+    /// `SpatialMutationRejectionReason`); apply-time per-op failures
+    /// surface on the per-tick addon frame instead.
+    ReceiveAddonMutationRejected { tag: AddonTag, payload: AlignedVec },
     /// Server-origin universe-tier mutation scheduled for a
     /// future tick. Universally broadcast — every connected client
     /// queues the entry by its `apply_at_tick` and applies
@@ -307,18 +309,17 @@ pub enum ClientInput {
     /// [`Universe::apply_universe_context`] (REPLACE semantics) so the
     /// client universe-tier state lockstep with the server in one shot.
     ReceiveUniverseContext { context: Box<UniverseContext> },
-    /// Universe-tier drone/spatial boot/replace payload, paired with
-    /// [`Self::ReceiveUniverseContext`].
-    /// The server emits it **immediately before** the paired
-    /// `ReceiveUniverseContext` at welcome / full-resync; applied via
-    /// [`SpatialSim::apply_spatial_universe_context`] (the two appliers
-    /// touch disjoint state, so order is immaterial). The
+    /// Universe-tier addon boot/replace payload, paired with
+    /// [`Self::ReceiveUniverseContext`] — the generic universe-tier resync
+    /// frame (#182 P2). The server emits it **immediately before** the
+    /// paired `ReceiveUniverseContext` at welcome / full-resync; the client
+    /// decodes `payload` by `tag` (at N=1 a `SpatialUniverseContext`) and
+    /// applies it via [`SpatialSim::apply_spatial_universe_context`] (the
+    /// two appliers touch disjoint state, so order is immaterial). The
     /// client also reads `spatial.assigned_worlds` /
-    /// `spatial.last_drone_apply_tick` off this half (the
-    /// authoritative subscription stamp).
-    ReceiveSpatialUniverseContext {
-        spatial: Box<SpatialUniverseContext>,
-    },
+    /// `spatial.last_drone_apply_tick` off this half (the authoritative
+    /// subscription stamp).
+    ReceiveAddonUniverseContext { tag: AddonTag, payload: AlignedVec },
     /// Per-world snapshot bundle. Arrives one per
     /// subscribed world during a resync stream (after
     /// `SendUniverseContext` on full resync, by itself on
@@ -326,21 +327,26 @@ pub enum ClientInput {
     /// [`Universe::apply_world_snapshot`] (REPLACE) and the SimState
     /// pending-mutation rehydrate path. The paired per-world
     /// drone/spatial half arrives in the immediately-preceding
-    /// [`Self::ReceiveSpatialWorldSnapshot`]; this (core) input is the
+    /// [`Self::ReceiveAddonWorldSnapshot`]; this (core) input is the
     /// trigger that pairs them and runs the defer-or-apply decision.
     ReceiveWorldSnapshot {
         bundle: Box<factory_protocol::WorldSnapshotBundle>,
     },
-    /// Per-world drone/spatial resync payload, paired with
-    /// [`Self::ReceiveWorldSnapshot`]. The
-    /// server emits it **immediately before** the paired
-    /// `ReceiveWorldSnapshot` for the same world; the client stashes it
-    /// (keyed by `world_id`) and the paired `ReceiveWorldSnapshot`
-    /// (the trigger) pops it and applies both halves together (core
-    /// then spatial — `Universe::apply_spatial_world_bundle` consumes
-    /// the `existing_segments` the core `apply_world_snapshot`
-    /// returns).
-    ReceiveSpatialWorldSnapshot { spatial: Box<SpatialWorldBundle> },
+    /// Per-world addon resync payload, paired with
+    /// [`Self::ReceiveWorldSnapshot`] — the generic per-world resync frame
+    /// (#182 P2). The server emits it **immediately before** the paired
+    /// `ReceiveWorldSnapshot` for the same `world`; the client stashes the
+    /// frame (keyed by `(world, tag)`) and the paired `ReceiveWorldSnapshot`
+    /// (the trigger) pops every registered addon's stashed frame for that
+    /// world and applies all halves together (core then addon — the spatial
+    /// `apply_spatial_world_bundle` consumes the `existing_segments` the
+    /// core `apply_world_snapshot` returns). `payload` decodes (by `tag`)
+    /// to the typed bundle (at N=1 a `SpatialWorldBundle`).
+    ReceiveAddonWorldSnapshot {
+        tag: AddonTag,
+        world: WorldId,
+        payload: Box<AlignedVec>,
+    },
     /// Resync stream terminator. Drains the buffered-inputs
     /// queue (catch-up), resets `sim_state.assigned_worlds` from the
     /// bundled authoritative subscription set, and clears
@@ -415,11 +421,15 @@ pub enum ClientOutput {
     },
     /// A power-topology request was applied at this tick (includes id mappings).
     WorldMutationApplied(Box<AppliedWorldMutation>),
-    /// Send a spatial-segment mutation
-    /// request to the server. Mirrors
-    /// [`Self::SendSegmentMutationRequest`] for the spatial wire
-    /// family.
-    SendSpatialSegmentMutationRequest(factory_spatial::mutation::SpatialSegmentMutationRequest),
+    /// Send an addon-tier mutation request to the server — the generic
+    /// outbound wire request (#182 P2). Mirrors
+    /// [`Self::SendSegmentMutationRequest`] for the addon wire family. The
+    /// embedder ships `payload` (the rkyv-encoded typed request — at N=1 a
+    /// `SpatialSegmentMutationRequest`, `tag` 0) to the server's
+    /// `ServerInput::ClientAddonMutation`. The encode is done by the
+    /// client's thin layer at request time; the client core never names the
+    /// typed request.
+    SendAddonMutationRequest { tag: AddonTag, payload: AlignedVec },
     /// A spatial-segment mutation we
     /// requested was accepted and scheduled by the server. Mirrors
     /// [`Self::SegmentMutationAccepted`].
@@ -720,6 +730,43 @@ pub struct NetworkedClient {
     spatial: SpatialSim,
 }
 
+/// The client-side addon collection: a **borrowing view** over the paired
+/// addon(s), quarantining the concrete addon type out of the client's tick
+/// path (#182 P2). Mirror of `factory_server::ServerAddons`.
+///
+/// At N=1 it borrows the single paired [`SpatialSim`]. Constructed at the
+/// [`NetworkedClient::tick_sim`] / `factory-host` listen-host tick boundary
+/// from a `&mut SpatialSim` and threaded through [`tick_sim_inner`]; the
+/// tick drive goes through `tick_slice` and the apply-pipeline / ingest
+/// helpers reach the addon through `spatial_mut`, so `tick_sim_inner` never
+/// names `SpatialSim`. The inbound wire frames are decoded + applied by the
+/// thin-layer handlers on [`NetworkedClient`] (`apply_addon_*`), the analog
+/// of `ServerAddons`'s produce methods.
+pub struct ClientAddons<'a> {
+    spatial: &'a mut SpatialSim,
+}
+
+impl<'a> ClientAddons<'a> {
+    /// Wraps the paired spatial driver as the N=1 addon collection.
+    pub fn new(spatial: &'a mut SpatialSim) -> Self {
+        Self { spatial }
+    }
+
+    /// The per-tick `&mut [&mut dyn Addon]` slice the
+    /// [`factory_composition::CompositionDriver`] ticks. At N=1 a
+    /// single-element array over the paired spatial driver.
+    fn tick_slice(&mut self) -> [&mut dyn factory_composition::Addon; 1] {
+        [self.spatial]
+    }
+
+    /// Mutable access to the paired spatial driver for the apply-pipeline /
+    /// ingest helpers that thread the addon (`apply_scheduled_*_impl`,
+    /// `ingest_drone_outputs`, `ingest_wire_capacity`).
+    fn spatial_mut(&mut self) -> &mut SpatialSim {
+        self.spatial
+    }
+}
+
 /// Transient bundle of `&mut Universe + &mut ClientServices` for the few
 /// remaining single-segment cache-sync paths (e.g.
 /// [`ClientView::commit_segment_batch`]).
@@ -925,11 +972,12 @@ impl NetworkedClient {
     /// dirty bitmap state into the render caches — the universe-op
     /// scrub doesn't replace that pass.
     pub fn tick_sim(&mut self) -> Vec<ClientOutput> {
+        let mut addons = ClientAddons::new(&mut self.spatial);
         tick_sim_inner(
             &mut self.host,
             &mut self.sim_state,
             &mut self.services,
-            &mut self.spatial,
+            &mut addons,
         )
     }
 
@@ -1252,7 +1300,7 @@ impl NetworkedClient {
                 world_mutations_applied,
                 world_checksums,
             ),
-            ClientInput::ReceiveSpatialTick { spatial } => self.handle_spatial_tick(spatial),
+            ClientInput::ReceiveAddonTick { tag, payload } => self.apply_addon_tick(tag, &payload),
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
                 self.handle_segment_mutation_scheduled(scheduled)
             }
@@ -1265,11 +1313,11 @@ impl NetworkedClient {
             ClientInput::ReceiveWorldMutationRejected(rejected) => {
                 self.handle_world_mutation_rejected(rejected)
             }
-            ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled) => {
-                self.handle_spatial_segment_mutation_scheduled(scheduled)
+            ClientInput::ReceiveAddonScheduled { tag, payload } => {
+                self.apply_addon_scheduled(tag, &payload)
             }
-            ClientInput::ReceiveSpatialMutationRejected(rejected) => {
-                self.handle_spatial_mutation_rejected(rejected)
+            ClientInput::ReceiveAddonMutationRejected { tag, payload } => {
+                self.apply_addon_mutation_rejected(tag, &payload)
             }
             ClientInput::ReceiveUniverseMutationScheduled(scheduled) => {
                 handle_universe_mutation_scheduled_inner(&mut self.sim_state, scheduled)
@@ -1281,8 +1329,8 @@ impl NetworkedClient {
             ClientInput::ReceiveUniverseContext { context } => {
                 self.handle_universe_context(*context)
             }
-            ClientInput::ReceiveSpatialUniverseContext { spatial } => {
-                self.handle_spatial_universe_context(*spatial)
+            ClientInput::ReceiveAddonUniverseContext { tag, payload } => {
+                self.apply_addon_universe_context(tag, &payload)
             }
             ClientInput::ReceiveWorldSubscribed(ack) => {
                 handle_world_subscribed_inner(self.host.universe_mut(), &mut self.sim_state, ack)
@@ -1297,16 +1345,11 @@ impl NetworkedClient {
                 &mut self.spatial,
                 ack,
             ),
-            ClientInput::ReceiveSpatialWorldSnapshot { spatial } => {
-                // Stash the spatial half;
-                // the paired `ReceiveWorldSnapshot` (the very next
-                // world bundle, server emits spatial-then-core) pops
-                // it and runs the defer-or-apply decision on the pair.
-                self.sim_state
-                    .pending_spatial_world_bundles
-                    .insert(spatial.world_id, *spatial);
-                vec![]
-            }
+            ClientInput::ReceiveAddonWorldSnapshot {
+                tag,
+                world,
+                payload,
+            } => self.stash_addon_world_snapshot(tag, world, &payload),
             ClientInput::ReceiveWorldSnapshot { bundle } => {
                 self.handle_world_snapshot_bundle(*bundle)
             }
@@ -1554,6 +1597,112 @@ impl NetworkedClient {
         scheduled: WorldMutationScheduled,
     ) -> Vec<ClientOutput> {
         handle_world_mutation_scheduled_inner(&mut self.sim_state, scheduled)
+    }
+
+    // -- Generic addon wire-frame decode/route (the client thin layer; #182
+    // P2). Each `apply_addon_*` decodes the generic `(tag, payload)` frame by
+    // `tag` and delegates to the typed `handle_spatial_*` path below. At N=1
+    // only the spatial addon (tag 0) is registered; a malformed payload or an
+    // unregistered tag is dropped (logged) rather than crashing the client.
+    // The `process` dispatch routes to these and never names the addon's wire
+    // types — the analog of `ServerAddons`'s produce methods.
+
+    fn apply_addon_tick(&mut self, tag: AddonTag, payload: &[u8]) -> Vec<ClientOutput> {
+        if tag != SPATIAL_ADDON_TAG {
+            warn!("dropping addon tick frame for unregistered tag {tag:?}");
+            return vec![];
+        }
+        match decode_addon_frame::<SpatialTick>(payload) {
+            Ok(spatial) => self.handle_spatial_tick(spatial),
+            Err(e) => {
+                warn!("dropping malformed spatial addon tick frame: {e}");
+                vec![]
+            }
+        }
+    }
+
+    fn apply_addon_scheduled(&mut self, tag: AddonTag, payload: &[u8]) -> Vec<ClientOutput> {
+        if tag != SPATIAL_ADDON_TAG {
+            warn!("dropping addon scheduled frame for unregistered tag {tag:?}");
+            return vec![];
+        }
+        match decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationScheduled>(
+            payload,
+        ) {
+            Ok(scheduled) => self.handle_spatial_segment_mutation_scheduled(scheduled),
+            Err(e) => {
+                warn!("dropping malformed spatial addon scheduled frame: {e}");
+                vec![]
+            }
+        }
+    }
+
+    fn apply_addon_mutation_rejected(
+        &mut self,
+        tag: AddonTag,
+        payload: &[u8],
+    ) -> Vec<ClientOutput> {
+        if tag != SPATIAL_ADDON_TAG {
+            warn!("dropping addon reject frame for unregistered tag {tag:?}");
+            return vec![];
+        }
+        match decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationRejected>(
+            payload,
+        ) {
+            Ok(rejected) => self.handle_spatial_mutation_rejected(rejected),
+            Err(e) => {
+                warn!("dropping malformed spatial addon reject frame: {e}");
+                vec![]
+            }
+        }
+    }
+
+    fn apply_addon_universe_context(&mut self, tag: AddonTag, payload: &[u8]) -> Vec<ClientOutput> {
+        if tag != SPATIAL_ADDON_TAG {
+            warn!("dropping addon universe-context frame for unregistered tag {tag:?}");
+            return vec![];
+        }
+        match decode_addon_frame::<SpatialUniverseContext>(payload) {
+            Ok(spatial) => self.handle_spatial_universe_context(spatial),
+            Err(e) => {
+                warn!("dropping malformed spatial addon universe-context frame: {e}");
+                vec![]
+            }
+        }
+    }
+
+    /// Stash the decoded per-world addon bundle; the paired
+    /// `ReceiveWorldSnapshot` (the very next world bundle — the server emits
+    /// addon-then-core) is the trigger that pops it and runs the
+    /// defer-or-apply decision on the pair. At N=1 the typed
+    /// `pending_spatial_world_bundles` map IS the per-`(world, tag)` stash
+    /// for the single registered addon; P4 generalizes it to N addons.
+    fn stash_addon_world_snapshot(
+        &mut self,
+        tag: AddonTag,
+        world: WorldId,
+        payload: &[u8],
+    ) -> Vec<ClientOutput> {
+        if tag != SPATIAL_ADDON_TAG {
+            warn!("dropping addon world-snapshot frame for unregistered tag {tag:?}");
+            return vec![];
+        }
+        match decode_addon_frame::<SpatialWorldBundle>(payload) {
+            Ok(bundle) => {
+                debug_assert_eq!(
+                    bundle.world_id, world,
+                    "addon world-snapshot frame's wire `world` must match the encoded bundle"
+                );
+                self.sim_state
+                    .pending_spatial_world_bundles
+                    .insert(world, bundle);
+                vec![]
+            }
+            Err(e) => {
+                warn!("dropping malformed spatial addon world-snapshot frame: {e}");
+                vec![]
+            }
+        }
     }
 
     fn handle_spatial_segment_mutation_scheduled(
@@ -1855,7 +2004,7 @@ pub fn tick_sim_inner(
     host: &mut factory_core::SimHost,
     sim_state: &mut SimState,
     services: &mut crate::services::ClientServices,
-    spatial: &mut SpatialSim,
+    addons: &mut ClientAddons,
 ) -> Vec<ClientOutput> {
     if !matches!(sim_state.state, ClientState::Running) {
         return vec![];
@@ -1882,11 +2031,11 @@ pub fn tick_sim_inner(
         host.universe_mut(),
         sim_state,
         services,
-        spatial,
+        addons.spatial_mut(),
     );
     mutation_pump::apply_scheduled_mutations_impl(
         host.universe_mut(),
-        spatial,
+        addons.spatial_mut(),
         &mut sim_state.requests.scheduled_mutations,
         &mut sim_state.requests.handle_mappings,
         &mut sim_state.requests.handle_mapping_apply_ticks,
@@ -1899,7 +2048,7 @@ pub fn tick_sim_inner(
     // identical entries in the identical order at the identical tick).
     mutation_pump::apply_scheduled_spatial_mutations_impl(
         host.universe_mut(),
-        spatial,
+        addons.spatial_mut(),
         &mut sim_state.requests.scheduled_spatial,
         &mut sim_state.requests.request_to_handle,
     );
@@ -1927,7 +2076,7 @@ pub fn tick_sim_inner(
     // (listen-host) sims, which never stash — `drone_outputs` are not
     // re-ingested there (single authoritative `SpatialSim`).
     if let Some((server_tick, outputs)) = sim_state.pending_drone_ingest.take() {
-        ingest_drone_outputs(host.universe(), spatial, server_tick, outputs);
+        ingest_drone_outputs(host.universe(), addons.spatial_mut(), server_tick, outputs);
     }
     // GH #164 carrier: hand the stashed wire capacity to the SpatialSim so the
     // paired `tick()`'s `sync_capacity_and_swap` merges it (`local ⧺ wire`)
@@ -1935,22 +2084,22 @@ pub fn tick_sim_inner(
     // consume point + same `current_tick` as the drone ingest above; `None`
     // for server-mode sims.
     if let Some((_server_tick, capacity_updates)) = sim_state.pending_capacity_updates.take() {
-        spatial.ingest_wire_capacity(capacity_updates.to_vec());
+        addons
+            .spatial_mut()
+            .ingest_wire_capacity(capacity_updates.to_vec());
     }
 
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
-    // #182 P1: drive the tick through the generic `CompositionDriver`
-    // instead of the concrete `SpatialSim::tick`. Byte-identical —
+    // #182 P1/P2: drive the tick through the generic `CompositionDriver` over
+    // the addon collection's tick-slice instead of the concrete
+    // `SpatialSim::tick`, never naming `SpatialSim`. Byte-identical —
     // `SpatialSim::tick` is `run([self]); take_outputs()` internally. The
     // mirror client discards the outputs (it ingests drone state from the
     // wire pre-tick), but still drains `take_outputs` to clear the
     // non-projected scratch exactly as `tick()` did.
-    factory_composition::CompositionDriver::run(
-        host.universe_mut(),
-        &mut [spatial as &mut dyn factory_composition::Addon],
-    );
-    let _ = spatial.take_outputs();
+    factory_composition::CompositionDriver::run(host.universe_mut(), &mut addons.tick_slice());
+    let _ = addons.spatial_mut().take_outputs();
     world_run_span.exit();
 
     let tick = host.universe().current_tick();
@@ -1976,7 +2125,10 @@ pub fn handle_tick_sim_phase_inner(
     services: &mut crate::services::ClientServices,
     spatial: &mut SpatialSim,
 ) -> Vec<ClientOutput> {
-    tick_sim_inner(host, sim_state, services, spatial)
+    // Construction edge (#182 P2): wrap the paired driver as the addon
+    // collection before threading it into the addon-agnostic `tick_sim_inner`.
+    let mut addons = ClientAddons::new(spatial);
+    tick_sim_inner(host, sim_state, services, &mut addons)
 }
 
 /// Bundle-level replay-rejection + cursor advance for a paired
@@ -2635,6 +2787,35 @@ pub fn handle_welcome_inner(
 ///   No id mappings are carried on the universe-tier applied payload
 ///   (none of today's ops mint wire-visible ids), so no information
 ///   is lost.
+/// Effective tick of a generic per-tick addon frame
+/// ([`ClientInput::ReceiveAddonTick`]) — the thin-layer decode of the tick
+/// the typed payload carries (at N=1 `SpatialTick::tick`). `None` on an
+/// unregistered tag or malformed payload (treated as not-stale → applied,
+/// where `apply_drone_outputs`' own replay cursor is the backstop).
+fn addon_tick_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
+    if tag != SPATIAL_ADDON_TAG {
+        return None;
+    }
+    decode_addon_frame::<SpatialTick>(payload)
+        .ok()
+        .map(|t| t.tick)
+}
+
+/// Apply tick of a generic scheduled addon frame
+/// ([`ClientInput::ReceiveAddonScheduled`]) — the thin-layer decode of the
+/// `apply_at_tick` the typed payload carries (at N=1
+/// `SpatialSegmentMutationScheduled::apply_at_tick`). `None` on an
+/// unregistered tag or malformed payload (treated as not-stale → applied,
+/// where the apply-tick drain / handler dedupe is the backstop).
+fn addon_scheduled_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
+    if tag != SPATIAL_ADDON_TAG {
+        return None;
+    }
+    decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationScheduled>(payload)
+        .ok()
+        .map(|s| s.apply_at_tick)
+}
+
 pub(crate) fn is_stale_buffered_input(
     input: &ClientInput,
     at_tick: Ticks,
@@ -2644,15 +2825,20 @@ pub(crate) fn is_stale_buffered_input(
         factory_protocol::ResyncKind::Full => match input {
             ClientInput::ReceiveTick { tick, .. } => *tick <= at_tick,
             // Paired with `ReceiveTick`
-            // (same `tick`) — drop the spatial half on the same
+            // (same `tick`) — drop the addon half on the same
             // staleness predicate so a dropped core tick's drone
             // ingest is dropped too (also covered defensively by
             // `apply_drone_outputs`' own `tick <= last_drone_apply_tick`
-            // cursor, which full resync resets to `at_tick`).
-            ClientInput::ReceiveSpatialTick { spatial } => spatial.tick <= at_tick,
+            // cursor, which full resync resets to `at_tick`). The tick is
+            // decoded from the opaque payload by the thin-layer helper.
+            ClientInput::ReceiveAddonTick { tag, payload } => {
+                addon_tick_frame_tick(*tag, payload).is_some_and(|t| t <= at_tick)
+            }
             ClientInput::ReceiveSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveWorldMutationScheduled(s) => s.apply_at_tick <= at_tick,
-            ClientInput::ReceiveSpatialSegmentMutationScheduled(s) => s.apply_at_tick <= at_tick,
+            ClientInput::ReceiveAddonScheduled { tag, payload } => {
+                addon_scheduled_frame_tick(*tag, payload).is_some_and(|t| t <= at_tick)
+            }
             ClientInput::ReceiveUniverseMutationScheduled(s) => s.apply_at_tick <= at_tick,
             ClientInput::ReceiveUniverseMutationApplied(a) => a.apply_at_tick <= at_tick,
             ClientInput::ReceiveCancelled(c) => c.cancel_at_tick <= at_tick,
@@ -2670,22 +2856,22 @@ pub(crate) fn is_stale_buffered_input(
 
 pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
     match input {
-        // Apply immediately — resync-bundle stream. The spatial
+        // Apply immediately — resync-bundle stream. The addon
         // siblings ride the same stream:
-        // `ReceiveSpatialUniverseContext` applies immediately like its
-        // core pair; `ReceiveSpatialWorldSnapshot` applies immediately
-        // too (it only stashes the spatial half for the paired core
+        // `ReceiveAddonUniverseContext` applies immediately like its
+        // core pair; `ReceiveAddonWorldSnapshot` applies immediately
+        // too (it only stashes the addon half for the paired core
         // `ReceiveWorldSnapshot` trigger).
         ClientInput::ReceiveUniverseContext { .. }
-        | ClientInput::ReceiveSpatialUniverseContext { .. }
+        | ClientInput::ReceiveAddonUniverseContext { .. }
         | ClientInput::ReceiveWorldSnapshot { .. }
-        | ClientInput::ReceiveSpatialWorldSnapshot { .. }
+        | ClientInput::ReceiveAddonWorldSnapshot { .. }
         | ClientInput::ReceiveResyncComplete { .. }
         // Apply immediately — pure-rejection has no state to race
         // with the resync apply.
         | ClientInput::ReceiveSegmentMutationRejected(_)
         | ClientInput::ReceiveWorldMutationRejected(_)
-        | ClientInput::ReceiveSpatialMutationRejected(_)
+        | ClientInput::ReceiveAddonMutationRejected { .. }
         | ClientInput::ReceiveSubscribeRejected(_)
         // Connection-shutdown signals are processed regardless of
         // sync state.
@@ -2695,15 +2881,15 @@ pub(crate) fn is_bufferable_during_resync(input: &ClientInput) -> bool {
         | ClientInput::ReceiveWelcome { .. } => false,
 
         // Buffer everything else — these mutate state that the
-        // resync stream is rewriting. `ReceiveSpatialTick` buffers
+        // resync stream is rewriting. `ReceiveAddonTick` buffers
         // alongside its paired `ReceiveTick`
-        // so the spatial-then-core arrival order is preserved
+        // so the addon-then-core arrival order is preserved
         // through the FIFO drain.
         ClientInput::ReceiveTick { .. }
-        | ClientInput::ReceiveSpatialTick { .. }
+        | ClientInput::ReceiveAddonTick { .. }
         | ClientInput::ReceiveSegmentMutationScheduled(_)
         | ClientInput::ReceiveWorldMutationScheduled(_)
-        | ClientInput::ReceiveSpatialSegmentMutationScheduled(_)
+        | ClientInput::ReceiveAddonScheduled { .. }
         | ClientInput::ReceiveUniverseMutationScheduled(_)
         | ClientInput::ReceiveUniverseMutationApplied(_)
         | ClientInput::ReceiveCancelled(_)
@@ -3118,7 +3304,7 @@ pub fn handle_universe_context_inner(
 }
 
 /// Free-fn body for
-/// [`ClientInput::ReceiveSpatialUniverseContext`]. Applies the
+/// [`ClientInput::ReceiveAddonUniverseContext`]. Applies the
 /// drone/spatial universe-tier sibling via
 /// [`SpatialSim::apply_spatial_universe_context`] and mirrors the two
 /// client-only fields (`assigned_worlds`, `last_drone_apply_tick`)

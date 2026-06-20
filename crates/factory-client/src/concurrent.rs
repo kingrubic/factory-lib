@@ -60,6 +60,8 @@ use crate::{
     handle_world_subscribed_inner, handle_world_unsubscribed_inner, is_bufferable_during_resync,
     is_stale_buffered_input, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
+use factory_addon_types::decode_addon_frame;
+use factory_spatial_protocol::{SpatialTick, SpatialUniverseContext, SpatialWorldBundle};
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
 /// so the long-phase `tick_sim_inner` can hold one lock guard while
@@ -130,7 +132,8 @@ impl ConcurrentNetworkedClient {
             sim_state,
             spatial,
         } = &mut *sim;
-        tick_sim_inner(host, sim_state, &mut services, spatial)
+        let mut addons = crate::ClientAddons::new(spatial);
+        tick_sim_inner(host, sim_state, &mut services, &mut addons)
     }
 
     /// Phase 2 (sync render caches). Acquires both locks: sim (for
@@ -257,11 +260,18 @@ impl ConcurrentNetworkedClient {
                 }
                 outputs
             }
-            ClientInput::ReceiveSpatialTick { spatial } => {
+            ClientInput::ReceiveAddonTick { tag, payload } => {
                 // Mirrors the bare
-                // `NetworkedClient::handle_spatial_tick`: sim-mutex only,
-                // `ClientState::Running` guard mirroring the paired
-                // `ReceiveTick`.
+                // `NetworkedClient::apply_addon_tick` →
+                // `handle_spatial_tick`: decode the generic frame, then
+                // sim-mutex only, `ClientState::Running` guard mirroring
+                // the paired `ReceiveTick`.
+                if tag != crate::SPATIAL_ADDON_TAG {
+                    return vec![];
+                }
+                let Ok(spatial) = decode_addon_frame::<SpatialTick>(&payload) else {
+                    return vec![];
+                };
                 let mut sim = self.sim.lock();
                 if !matches!(sim.sim_state.state, ClientState::Running) {
                     return vec![];
@@ -327,17 +337,24 @@ impl ConcurrentNetworkedClient {
                     *context,
                 )
             }
-            ClientInput::ReceiveSpatialUniverseContext { spatial } => {
+            ClientInput::ReceiveAddonUniverseContext { tag, payload } => {
                 // Mirrors the bare
-                // `NetworkedClient::handle_spatial_universe_context`:
-                // sim-mutex only (no overlay/pending clear — that
-                // stays with the core `ReceiveUniverseContext`). The
-                // server emits this immediately before the core
-                // context; the two appliers touch disjoint `Universe`
-                // fields (order immaterial).
+                // `NetworkedClient::apply_addon_universe_context` →
+                // `handle_spatial_universe_context`: decode the generic
+                // frame, then sim-mutex only (no overlay/pending clear —
+                // that stays with the core `ReceiveUniverseContext`). The
+                // server emits this immediately before the core context;
+                // the two appliers touch disjoint `Universe` fields
+                // (order immaterial).
+                if tag != crate::SPATIAL_ADDON_TAG {
+                    return vec![];
+                }
+                let Ok(spatial) = decode_addon_frame::<SpatialUniverseContext>(&payload) else {
+                    return vec![];
+                };
                 let mut sim = self.sim.lock();
                 // `SimSlot.spatial` (the `SpatialSim`) bound as
-                // `spatial_sim`; the wire `spatial` is the
+                // `spatial_sim`; the decoded `spatial` is the
                 // `SpatialUniverseContext`.
                 let SimSlot {
                     host,
@@ -348,7 +365,7 @@ impl ConcurrentNetworkedClient {
                     host.universe_mut(),
                     sim_state,
                     spatial_sim,
-                    *spatial,
+                    spatial,
                 )
             }
             ClientInput::ReceiveSegmentMutationScheduled(scheduled) => {
@@ -383,11 +400,27 @@ impl ConcurrentNetworkedClient {
                 let mut sim = self.sim.lock();
                 handle_world_mutation_rejected_inner(&mut sim.sim_state, rejected)
             }
-            ClientInput::ReceiveSpatialSegmentMutationScheduled(scheduled) => {
+            ClientInput::ReceiveAddonScheduled { tag, payload } => {
+                if tag != crate::SPATIAL_ADDON_TAG {
+                    return vec![];
+                }
+                let Ok(scheduled) = decode_addon_frame::<
+                    factory_spatial::mutation::SpatialSegmentMutationScheduled,
+                >(&payload) else {
+                    return vec![];
+                };
                 let mut sim = self.sim.lock();
                 handle_spatial_segment_mutation_scheduled_inner(&mut sim.sim_state, scheduled)
             }
-            ClientInput::ReceiveSpatialMutationRejected(rejected) => {
+            ClientInput::ReceiveAddonMutationRejected { tag, payload } => {
+                if tag != crate::SPATIAL_ADDON_TAG {
+                    return vec![];
+                }
+                let Ok(rejected) = decode_addon_frame::<
+                    factory_spatial::mutation::SpatialSegmentMutationRejected,
+                >(&payload) else {
+                    return vec![];
+                };
                 let mut sim = self.sim.lock();
                 handle_spatial_mutation_rejected_inner(&mut sim.sim_state, rejected)
             }
@@ -435,18 +468,29 @@ impl ConcurrentNetworkedClient {
                     ack,
                 )
             }
-            ClientInput::ReceiveSpatialWorldSnapshot { spatial } => {
+            ClientInput::ReceiveAddonWorldSnapshot {
+                tag,
+                world,
+                payload,
+            } => {
                 // Mirrors the bare
-                // client: sim-mutex only; stash the spatial half
-                // keyed by `world_id`. The paired `ReceiveWorldSnapshot`
-                // (the very next world bundle — server emits
-                // spatial-then-core) pops it inside
+                // client: decode the generic frame, sim-mutex only; stash
+                // the addon half keyed by `world`. The paired
+                // `ReceiveWorldSnapshot` (the very next world bundle —
+                // server emits addon-then-core) pops it inside
                 // `handle_world_snapshot_bundle_inner` and runs the
                 // defer-or-apply decision on the pair.
+                if tag != crate::SPATIAL_ADDON_TAG {
+                    return vec![];
+                }
+                let Ok(bundle) = decode_addon_frame::<SpatialWorldBundle>(&payload) else {
+                    return vec![];
+                };
+                debug_assert_eq!(bundle.world_id, world);
                 let mut sim = self.sim.lock();
                 sim.sim_state
                     .pending_spatial_world_bundles
-                    .insert(spatial.world_id, *spatial);
+                    .insert(world, bundle);
                 vec![]
             }
             ClientInput::ReceiveWorldSnapshot { bundle } => {

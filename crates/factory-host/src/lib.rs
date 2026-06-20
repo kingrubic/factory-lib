@@ -76,6 +76,7 @@
 
 pub mod concurrent;
 
+use factory_addon_types::decode_addon_frame;
 use factory_client::factory_core::fluid::{FluidConnectionMutationResult, FluidNodeError};
 use factory_client::factory_core::logistics::SlotLimitConfig;
 use factory_client::factory_core::power::{
@@ -101,6 +102,7 @@ use factory_server::{
     CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
     ServerSubsystem, ServerView,
 };
+use factory_spatial_protocol::SpatialTick;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId,
@@ -1220,10 +1222,14 @@ pub(crate) fn tick_sim_inner(
                 )
             }
             LocalClientRequest::SpatialMutation(request) => {
+                // Encode the typed request into the generic inbound addon
+                // frame (#182 P2; tag 0 = spatial) — the same shape a
+                // networked client's `SendAddonMutationRequest` ships.
                 ServerView::new(host.universe_mut(), server, spatial).process(
-                    ServerInput::ClientSpatialMutation {
+                    ServerInput::ClientAddonMutation {
                         client: LISTEN_HOST_LOCAL_CLIENT,
-                        request,
+                        tag: factory_spatial::SPATIAL_ADDON_TAG,
+                        payload: factory_addon_types::encode_addon_frame(&request),
                     },
                 )
             }
@@ -1328,11 +1334,18 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     });
                 }
             }
-            ServerOutput::BroadcastSpatialSegmentMutationScheduled {
+            ServerOutput::BroadcastAddonScheduled {
                 recipients,
-                scheduled,
-            } => {
-                if recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
+                tag,
+                payload,
+            } if tag == factory_spatial::SPATIAL_ADDON_TAG => {
+                // Decode the generic addon-scheduled frame (#182 P2) to the
+                // typed spatial scheduled-mutation to surface a local-client
+                // ack.
+                if let Ok(scheduled) = decode_addon_frame::<
+                    factory_spatial::mutation::SpatialSegmentMutationScheduled,
+                >(&payload)
+                    && recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
                     && matches!(
                         scheduled.origin,
                         factory_protocol::ScheduledMutationOrigin::Client(_)
@@ -1364,13 +1377,24 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                     error: rejection.error,
                 });
             }
-            ServerOutput::RejectSpatialMutation { client, rejection }
-                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            ServerOutput::RejectAddonMutation {
+                client,
+                tag,
+                payload,
+            } if client == LISTEN_HOST_LOCAL_CLIENT
+                && tag == factory_spatial::SPATIAL_ADDON_TAG =>
             {
-                events.push(LocalClientEvent::SpatialMutationRejected {
-                    request_id: rejection.request_id,
-                    error: rejection.error,
-                });
+                // Decode the generic addon reject frame (#182 P2) to the
+                // typed spatial schedule-time rejection.
+                if let Ok(rejection) = decode_addon_frame::<
+                    factory_spatial::mutation::SpatialSegmentMutationRejected,
+                >(&payload)
+                {
+                    events.push(LocalClientEvent::SpatialMutationRejected {
+                        request_id: rejection.request_id,
+                        error: rejection.error,
+                    });
+                }
             }
             ServerOutput::RejectPowerTopology { client, rejection }
                 if client == LISTEN_HOST_LOCAL_CLIENT =>
@@ -1400,7 +1424,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // Non-local-client `SendTick` / `RejectMutation` are outputs
             // addressed to other registered clients (e.g. synthetic test
             // handles) and are not observable at the local client boundary.
-            // Surface SpatialTick's
+            // Surface the spatial tick frame's
             // `spatial_segment_mutations_applied` for the local client
             // (mirrors the `SendTick.segment_mutations_applied` drain
             // above). The shared-memory rationale that keeps
@@ -1409,20 +1433,28 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // info is server-authoritative output that the embedder
             // needs to reconcile against its own
             // `LocalClientRequest::SpatialMutation` submissions (same
-            // contract as `SegmentMutationApplied`).
-            ServerOutput::SendSpatialTick { client, spatial }
-                if client == LISTEN_HOST_LOCAL_CLIENT =>
+            // contract as `SegmentMutationApplied`). The generic
+            // `SendAddonTick` frame (#182 P2) is decoded back to the typed
+            // `SpatialTick` here.
+            ServerOutput::SendAddonTick {
+                client,
+                tag,
+                payload,
+            } if client == LISTEN_HOST_LOCAL_CLIENT
+                && tag == factory_spatial::SPATIAL_ADDON_TAG =>
             {
-                for applied in spatial.spatial_segment_mutations_applied.iter() {
-                    events.push(LocalClientEvent::SpatialMutationApplied(Box::new(
-                        applied.clone(),
-                    )));
+                if let Ok(spatial) = decode_addon_frame::<SpatialTick>(&payload) {
+                    for applied in spatial.spatial_segment_mutations_applied.iter() {
+                        events.push(LocalClientEvent::SpatialMutationApplied(Box::new(
+                            applied.clone(),
+                        )));
+                    }
                 }
             }
             ServerOutput::SendTick { .. }
             | ServerOutput::SendWelcome { .. }
             | ServerOutput::SendUniverseContext { .. }
-            // The spatial-tier paired
+            // The addon-tier paired
             // envelopes are boundary-invisible for the same reason
             // `SendUniverseContext` is a no-op here — the
             // listen-host runs server + client against ONE shared
@@ -1432,14 +1464,14 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // bundle). Silence is mandatory, not optional. The
             // exhaustive match forces this explicit decision.
             //
-            // Note: the `SendSpatialTick` arm
+            // Note: the `SendAddonTick` arm
             // above splits off the `spatial_segment_mutations_applied`
-            // surface for the local client. The remaining `SendSpatialTick`
+            // surface for the local client. The remaining `SendAddonTick`
             // pattern below catches NON-local-client recipients
-            // (synthetic test handles).
-            | ServerOutput::SendSpatialTick { .. }
-            | ServerOutput::SendSpatialUniverseContext { .. }
-            | ServerOutput::SendSpatialWorldSnapshot { .. }
+            // (synthetic test handles) and any non-spatial addon tag.
+            | ServerOutput::SendAddonTick { .. }
+            | ServerOutput::SendAddonUniverseCtx { .. }
+            | ServerOutput::SendAddonWorldSnapshot { .. }
             // Per-world snapshot + resync terminator are
             // wire-only payloads. Same rationale as
             // `SendUniverseContext` — the shared universe is already
@@ -1450,7 +1482,10 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             | ServerOutput::ResyncComplete { .. }
             | ServerOutput::RejectMutation { .. }
             | ServerOutput::RejectPowerTopology { .. }
-            | ServerOutput::RejectSpatialMutation { .. }
+            // Non-local-client / non-spatial-tag `RejectAddonMutation`
+            // (the local spatial reject is handled by the guarded arm
+            // above).
+            | ServerOutput::RejectAddonMutation { .. }
             | ServerOutput::TickCompleted { .. }
             | ServerOutput::SendWorldSubscribed { .. }
             | ServerOutput::SendSubscribeRejected { .. }
@@ -1461,7 +1496,11 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
             // apply have already taken effect in shared memory by the time
             // these broadcasts surface.
             | ServerOutput::BroadcastUniverseMutationScheduled { .. }
-            | ServerOutput::BroadcastAppliedUniverseMutation { .. } => {}
+            | ServerOutput::BroadcastAppliedUniverseMutation { .. }
+            // Non-spatial-tag addon schedule broadcast (the local spatial
+            // ack is handled by the guarded arm above; no other addon is
+            // registered at N=1).
+            | ServerOutput::BroadcastAddonScheduled { .. } => {}
         }
     }
     events

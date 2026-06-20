@@ -18,6 +18,10 @@
 
 use core::fmt;
 
+use rkyv::api::high::{HighDeserializer, HighSerializer, HighValidator};
+use rkyv::bytecheck::CheckBytes;
+use rkyv::rancor::Error as RancorError;
+use rkyv::ser::allocator::ArenaHandle;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
 /// Compile-time wire/save tag for one addon, agreed by the matched
@@ -68,3 +72,71 @@ impl fmt::Display for AddonError {
 }
 
 impl std::error::Error for AddonError {}
+
+// ============================================================================
+// Generic addon wire framing (#182 P2)
+// ============================================================================
+//
+// The addon wire envelope (`factory-server`'s `ServerOutput::SendAddon*` /
+// `factory-client`'s `ClientInput::ReceiveAddon*`) carries an [`AddonTag`]
+// plus an opaque [`AlignedVec`] payload. These two helpers are the **only**
+// serde the generic envelope touches: the thin per-addon layer
+// (`ServerAddons` / `ClientAddons`) calls [`encode_addon_frame`] on a
+// **typed** addon wire message to build the payload, and
+// [`decode_addon_frame`] to recover the typed value on the far side. The
+// server/client *cores* never see `&[u8]` — exactly the Regime-1 confinement
+// the composite save path already applies (`factory_composition::SaveBlob`).
+//
+// Bytes leave addon code only at this boundary; the tag (matched
+// server↔client builds, Regime 1) routes a frame back to the addon that
+// produced it. A 16-byte-aligned buffer is required for the checked decode —
+// a payload that travelled as a plain `Vec<u8>` (e.g. a network embedder that
+// rebuilt the frame from a socket read) carries no rkyv alignment guarantee,
+// so [`decode_addon_frame`] copies into an [`AlignedVec`] first (same pattern
+// as `factory_composition::from_save_bytes`).
+
+/// The 16-byte-aligned byte buffer the generic addon wire envelope carries
+/// as its opaque payload. Re-exported from `rkyv` so the envelope-bearing
+/// crates (`factory-server` / `factory-client` / `factory-host`) name it
+/// through the addon-wire leaf rather than taking a direct `rkyv` dependency
+/// just for the wire framing.
+pub use rkyv::util::AlignedVec;
+
+/// rkyv serializer strategy the wire-framing helpers drive (the
+/// `rkyv::to_bytes` high-level path: 16-byte-aligned [`AlignedVec`] writer +
+/// arena allocator + the `rancor` error).
+type WireSerializer<'a> = HighSerializer<AlignedVec, ArenaHandle<'a>, RancorError>;
+/// rkyv validator strategy backing the checked [`decode_addon_frame`] path.
+type WireValidator<'a> = HighValidator<'a, RancorError>;
+/// rkyv deserializer strategy backing [`decode_addon_frame`].
+type WireDeserializer = HighDeserializer<RancorError>;
+
+/// Serialize a **typed** addon wire message into the opaque payload the
+/// generic envelope carries.
+///
+/// Infallible for well-formed messages (rkyv high-level serialization of an
+/// owned, valid value does not fail); a panic here indicates a serializer
+/// misconfiguration, not runtime data.
+pub fn encode_addon_frame<T>(msg: &T) -> AlignedVec
+where
+    T: for<'a> RkyvSerialize<WireSerializer<'a>>,
+{
+    rkyv::to_bytes::<RancorError>(msg).expect("addon wire frame rkyv serialization is infallible")
+}
+
+/// Recover a **typed** addon wire message from an envelope payload.
+///
+/// Copies `bytes` into a 16-byte-aligned buffer before the checked decode so
+/// a payload with no inherent rkyv alignment (e.g. one rebuilt from a network
+/// read) is handled correctly. Returns the rkyv validation/deserialization
+/// error on malformed input rather than panicking — a networked embedder can
+/// surface a corrupt frame instead of aborting.
+pub fn decode_addon_frame<T>(bytes: &[u8]) -> Result<T, RancorError>
+where
+    T: Archive,
+    T::Archived: for<'a> CheckBytes<WireValidator<'a>> + RkyvDeserialize<T, WireDeserializer>,
+{
+    let mut aligned = AlignedVec::<16>::new();
+    aligned.extend_from_slice(bytes);
+    rkyv::from_bytes::<T, RancorError>(&aligned)
+}
