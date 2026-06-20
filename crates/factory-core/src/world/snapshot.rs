@@ -585,7 +585,17 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   changes. `SPATIAL_PROTOCOL_VERSION 17 → 18` bumps in parallel (the cache
 ///   also rides the resync projection); `factory_protocol::PROTOCOL_VERSION`
 ///   unchanged.
-pub const SAVE_VERSION: u32 = 23;
+/// - `24`: GH #183 (#182 P0) — save assembly moves off `SpatialSim` onto
+///   the composition layer and the blob generalizes: the fixed 2-field
+///   `SaveBlob { universe, spatial }` becomes
+///   `factory_composition::SaveBlob { universe, addons: Vec<(AddonTag, Vec<u8>)> }`
+///   (each addon's typed `AddonSave::SaveState` serialized into one tagged,
+///   independently-encoded section). Spatial is the only addon, so the
+///   section vector has length one — behaviour is identical, but the rkyv
+///   archive shape changes (added section framing). Save-only: no wire
+///   change — `SPATIAL_PROTOCOL_VERSION` and `factory_protocol::PROTOCOL_VERSION`
+///   both unchanged.
+pub const SAVE_VERSION: u32 = 24;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob

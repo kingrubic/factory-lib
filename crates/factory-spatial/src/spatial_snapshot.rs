@@ -1,6 +1,6 @@
 //! Spatial-tier serialization siblings.
 //!
-//! The core save/wire carriers ([`UniverseSnapshot`] /
+//! The core save/wire carriers ([`UniverseSnapshot`](factory_core::world::UniverseSnapshot) /
 //! [`UniverseContext`](factory_core::world::UniverseContext) /
 //! `WorldSnapshotBundle`) are drone-free; the drone/spatial serialized
 //! surface lives in the dedicated `Spatial*` siblings here, so the
@@ -30,7 +30,6 @@ use crate::network::DroneNetwork;
 use crate::segment_spatial_state::SegmentSpatialState;
 use crate::sim::ActiveFlight;
 use crate::transport_cost::TransportCostConfigRegistry;
-use factory_core::world::UniverseSnapshot;
 use factory_spatial_types::CancelOp;
 use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
@@ -38,7 +37,7 @@ use std::collections::BTreeMap;
 use std::fmt;
 
 /// Save-path spatial sibling of
-/// [`UniverseSnapshot`].
+/// [`UniverseSnapshot`](factory_core::world::UniverseSnapshot).
 ///
 /// Carries the drone/spatial half of a save.
 /// Produced by [`SpatialSim::spatial_snapshot`] and consumed by
@@ -78,7 +77,7 @@ pub struct SpatialSnapshot {
     /// Per-segment scheduler-facing spatial state (`drone_queues` +
     /// `pending_requests`). Built in the **same
     /// world-major / ascending-`SegmentId`-within-world order** as
-    /// [`UniverseSnapshot::segments`]
+    /// [`UniverseSnapshot::segments`](factory_core::world::UniverseSnapshot::segments)
     /// (`Universe::segment_ids()`), and consumed by
     /// `SpatialSim::apply_spatial_snapshot` into `SpatialSim.segment_spatial`.
     pub segment_spatial: Vec<(SegmentId, SegmentSpatialState)>,
@@ -258,21 +257,4 @@ impl fmt::Debug for SpatialWorldBundle {
             )
             .finish()
     }
-}
-
-/// Versioned save-blob wrapper pairing the core
-/// [`UniverseSnapshot`] with its
-/// spatial sibling [`SpatialSnapshot`].
-///
-/// `SpatialSim::to_save_bytes` serializes
-/// `SaveBlob { core.snapshot(), self.spatial_snapshot(core) }`;
-/// `SpatialSim::from_save_bytes` deserializes the blob, calls
-/// `Universe::from_snapshot(blob.universe)`, then applies
-/// `blob.spatial` via `apply_spatial_snapshot`. `SpatialSim::state_hash`
-/// hashes the rkyv bytes of this same blob so it covers the core and
-/// spatial state together.
-#[derive(Archive, RkyvSerialize, RkyvDeserialize)]
-pub struct SaveBlob {
-    pub universe: UniverseSnapshot,
-    pub spatial: SpatialSnapshot,
 }

@@ -1,0 +1,12 @@
+[package]
+name = "factory-addon-types"
+description = "Leaf crate: shared, addon-agnostic primitives for the factory-lib addon framework (AddonTag wire/save tag + AddonError) — named by factory-composition and every addon, depends on nothing but rkyv"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+rkyv = { workspace = true }
+
+[lints]
+workspace = true

@@ -34,12 +34,12 @@ client-cache-tracking = ["factory-core/client-cache-tracking"]
 [dependencies]
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
+factory-addon-types = { workspace = true }
 factory-composition = { workspace = true }
 factory-core = { workspace = true }
 rkyv = { workspace = true }
 tracing = { workspace = true }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
-flate2 = "1"
 
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }

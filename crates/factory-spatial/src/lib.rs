@@ -58,6 +58,6 @@ pub use queues::{CAPACITY_BROADCAST_INTERVAL, DroneQueues, PendingRequest};
 pub use segment_spatial_state::SegmentSpatialState;
 pub use segment_station_spatial_index::SegmentStationSpatialIndex;
 pub use sim::{ActiveFlight, FlightStatus, SpatialSim};
-pub use spatial_snapshot::{SaveBlob, SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
+pub use spatial_snapshot::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
 pub use transport::TransportDistance;
 pub use transport_cost::{TransportCostConfig, TransportCostConfigRegistry, TripCost};

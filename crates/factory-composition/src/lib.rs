@@ -219,6 +219,9 @@
 use factory_core::world::Universe;
 use tracing::info_span;
 
+mod save;
+pub use save::{AddonSave, SaveBlob, from_save_bytes, state_hash, to_save_bytes};
+
 /// One subsystem layered on top of the closed `factory-core` sim.
 ///
 /// The orchestrator advances core tick `N → N+1` by calling, in order,

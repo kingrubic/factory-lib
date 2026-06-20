@@ -4308,25 +4308,22 @@ impl SpatialSim {
         self.segment_spatial = segment_spatial;
     }
 
-    /// Returns a 64-bit hash of the canonical universe state.
+    /// Returns a 64-bit hash of the canonical universe + spatial state.
     ///
-    /// MVP implementation: serializes the combined
-    /// `SaveBlob { core.snapshot(), self.spatial_snapshot(core) }` via
-    /// rkyv and hashes the resulting bytes with xxh3. Correct by
-    /// construction — anything excluded from `UniverseSnapshot` **and**
+    /// Thin wrapper over the composition-level composite fold
+    /// ([`factory_composition::state_hash`](crate::composition::state_hash)),
+    /// which mixes the core snapshot hash with this addon's own
+    /// [`AddonSave::state_hash`](crate::composition::AddonSave::state_hash)
+    /// (the spatial-only hash) keyed by the spatial
+    /// [`AddonTag`](factory_addon_types::AddonTag). Correct
+    /// by construction — anything excluded from `UniverseSnapshot` **and**
     /// `SpatialSnapshot` is correctly excluded from the hash.
     ///
     /// Intended for determinism tests and lockstep desync detection.
-    /// *Canonical-but-slow*: allocates the full serialized buffer on
+    /// *Canonical-but-slow*: allocates the serialized core buffer on
     /// every call.
     pub fn state_hash(&self, core: &Universe) -> u64 {
-        let blob = crate::spatial_snapshot::SaveBlob {
-            universe: core.snapshot(),
-            spatial: self.spatial_snapshot(core),
-        };
-        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&blob)
-            .expect("SaveBlob rkyv serialization is infallible for valid worlds");
-        xxhash_rust::xxh3::xxh3_64(&bytes)
+        crate::composition::state_hash(core, self)
     }
 
     /// Returns a 64-bit hash of the per-world spatial-side state for
@@ -4393,82 +4390,81 @@ impl SpatialSim {
     /// Serializes the paired `(core, self)` into a self-contained,
     /// versioned save blob.
     ///
-    /// Returns a `Vec<u8>` containing the 8-byte magic
-    /// [`SAVE_MAGIC`](factory_core::world::SAVE_MAGIC), a little-endian
-    /// [`SAVE_VERSION`](factory_core::world::SAVE_VERSION), and the
-    /// gzip-compressed rkyv-encoded
-    /// `SaveBlob { core.snapshot(), self.spatial_snapshot(core) }`
-    /// (the drone/spatial half rides the
-    /// `spatial` field). The caller owns the bytes and chooses the
-    /// transport. This function does not touch the filesystem.
+    /// Thin wrapper over the composition-level composite assembly
+    /// ([`factory_composition::to_save_bytes`](crate::composition::to_save_bytes)):
+    /// the 8-byte magic [`SAVE_MAGIC`](factory_core::world::SAVE_MAGIC),
+    /// a little-endian [`SAVE_VERSION`](factory_core::world::SAVE_VERSION),
+    /// and the gzip-compressed rkyv-encoded composite `SaveBlob` whose one
+    /// addon section is this addon's
+    /// [`SpatialSnapshot`](crate::spatial_snapshot::SpatialSnapshot). The caller owns
+    /// the bytes and chooses the transport. This does not touch the
+    /// filesystem.
     pub fn to_save_bytes(
         &self,
         core: &Universe,
     ) -> Result<Vec<u8>, factory_core::world::SaveError> {
-        use std::io::Write;
-
-        use factory_core::world::{SAVE_MAGIC, SAVE_VERSION, SaveError};
-
-        let blob = crate::spatial_snapshot::SaveBlob {
-            universe: core.snapshot(),
-            spatial: self.spatial_snapshot(core),
-        };
-        let rkyv_bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&blob)
-            .map_err(|e| SaveError::Rkyv(e.to_string()))?;
-
-        let mut out = Vec::with_capacity(SAVE_MAGIC.len() + 4 + rkyv_bytes.len() / 2);
-        out.extend_from_slice(SAVE_MAGIC);
-        out.extend_from_slice(&SAVE_VERSION.to_le_bytes());
-
-        let mut encoder = flate2::write::GzEncoder::new(out, flate2::Compression::default());
-        encoder.write_all(&rkyv_bytes)?;
-        let out = encoder.finish()?;
-        Ok(out)
+        crate::composition::to_save_bytes(core, self)
     }
 
     /// Reconstructs the paired `(Universe, SpatialSim)` from a save
     /// blob previously produced by [`Self::to_save_bytes`].
     ///
-    /// Rejects blobs with the wrong magic or a version that does not
-    /// match [`SAVE_VERSION`](factory_core::world::SAVE_VERSION). The
-    /// returned universe uses a single-worker thread pool; reconstruct
-    /// via `Universe::new_with_threads` / `Universe::new_with_pool` to
-    /// restore parallelism.
+    /// Thin wrapper over the composition-level
+    /// [`factory_composition::from_save_bytes`](crate::composition::from_save_bytes):
+    /// it rejects a wrong magic / mismatched
+    /// [`SAVE_VERSION`](factory_core::world::SAVE_VERSION) / non-spatial
+    /// section set, loads the spatial section onto a fresh
+    /// `SpatialSim::new()`, and returns both halves. The returned universe
+    /// uses a single-worker thread pool; reconstruct via
+    /// `Universe::new_with_threads` / `Universe::new_with_pool` to restore
+    /// parallelism.
     pub fn from_save_bytes(
         bytes: &[u8],
     ) -> Result<(Universe, SpatialSim), factory_core::world::SaveError> {
-        use std::io::Read;
-
-        use factory_core::world::{SAVE_MAGIC, SAVE_VERSION, SaveError};
-
-        let header_len = SAVE_MAGIC.len() + 4;
-        if bytes.len() < header_len {
-            return Err(SaveError::BadMagic);
-        }
-        if &bytes[..SAVE_MAGIC.len()] != SAVE_MAGIC {
-            return Err(SaveError::BadMagic);
-        }
-        let mut version_bytes = [0u8; 4];
-        version_bytes.copy_from_slice(&bytes[SAVE_MAGIC.len()..header_len]);
-        let version = u32::from_le_bytes(version_bytes);
-        if version != SAVE_VERSION {
-            return Err(SaveError::VersionMismatch {
-                found: version,
-                expected: SAVE_VERSION,
-            });
-        }
-
-        let mut decoder = flate2::read::GzDecoder::new(&bytes[header_len..]);
-        let mut rkyv_bytes = Vec::new();
-        decoder.read_to_end(&mut rkyv_bytes)?;
-
-        let blob =
-            rkyv::from_bytes::<crate::spatial_snapshot::SaveBlob, rkyv::rancor::Error>(&rkyv_bytes)
-                .map_err(|e| SaveError::Rkyv(e.to_string()))?;
-        let universe = Universe::from_snapshot(blob.universe);
         let mut spatial = SpatialSim::new();
-        spatial.apply_spatial_snapshot(blob.spatial);
+        let universe = crate::composition::from_save_bytes(bytes, &mut spatial)?;
         Ok((universe, spatial))
+    }
+}
+
+/// The drone subsystem's composite-save section (#182 P0).
+///
+/// `SpatialSim` is the reference [`AddonSave`](crate::composition::AddonSave)
+/// — its typed `SaveState` is the
+/// [`SpatialSnapshot`](crate::spatial_snapshot::SpatialSnapshot), reusing
+/// [`Self::spatial_snapshot`] / [`Self::apply_spatial_snapshot`]. The
+/// composition layer assembles this section alongside core's snapshot;
+/// the inherent [`Self::to_save_bytes`] / [`Self::from_save_bytes`] /
+/// [`Self::state_hash`] are thin wrappers over that generic path.
+impl crate::composition::AddonSave for SpatialSim {
+    /// The spatial/drone reference addon's section tag. The first (and,
+    /// in P0, only) registered addon.
+    const TAG: factory_addon_types::AddonTag = factory_addon_types::AddonTag(0);
+
+    type SaveState = crate::spatial_snapshot::SpatialSnapshot;
+
+    fn save(&self, core: &Universe) -> Self::SaveState {
+        self.spatial_snapshot(core)
+    }
+
+    fn load(
+        &mut self,
+        _core: &Universe,
+        state: Self::SaveState,
+    ) -> Result<(), factory_addon_types::AddonError> {
+        // `apply_spatial_snapshot` is infallible (REPLACE-apply onto a
+        // fresh driver), so the load never errors.
+        self.apply_spatial_snapshot(state);
+        Ok(())
+    }
+
+    fn state_hash(&self, core: &Universe) -> u64 {
+        // The addon's own canonical hash — the spatial half only. The
+        // composite fold (`factory_composition::state_hash`) mixes this
+        // with the core snapshot hash.
+        let bytes = rkyv::to_bytes::<rkyv::rancor::Error>(&self.spatial_snapshot(core))
+            .expect("SpatialSnapshot rkyv serialization is infallible for valid worlds");
+        xxhash_rust::xxh3::xxh3_64(&bytes)
     }
 }
 

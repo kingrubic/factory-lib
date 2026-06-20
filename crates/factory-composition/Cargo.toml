@@ -1,13 +1,17 @@
 [package]
 name = "factory-composition"
-description = "Generic multi-addon tick orchestrator (Addon/CompositionDriver) over the closed factory-core deterministic sim — addon-agnostic, no spatial/drone knowledge; re-exported by factory-spatial as factory_spatial::composition"
+description = "Generic multi-addon tick orchestrator (Addon/CompositionDriver) + composite save assembly (AddonSave/SaveBlob) over the closed factory-core deterministic sim — addon-agnostic, no spatial/drone knowledge; re-exported by factory-spatial as factory_spatial::composition"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 
 [dependencies]
 factory-core = { workspace = true }
+factory-addon-types = { workspace = true }
+rkyv = { workspace = true }
 tracing = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+flate2 = "1"
 
 [lints]
 workspace = true
