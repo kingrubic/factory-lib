@@ -3702,7 +3702,7 @@ fn handle_client_power_topology_impl(
 /// Schedule-time validation surface
 /// ([`factory_spatial::mutation::SpatialMutationRejectionReason`]):
 /// - `AwaitingResync` — client is mid-resync; reject with
-///   `RejectSpatialMutation`. Belt-and-suspenders for the client-side
+///   `RejectAddonMutation`. Belt-and-suspenders for the client-side
 ///   gate.
 /// - `Unauthorized` — segment's owning world is not in the client's
 ///   `assigned_worlds` (or the segment is orphan / cross-world, both
@@ -5351,7 +5351,7 @@ mod tests {
             &[factory_types::WorldId(0)],
         );
 
-        // Expect exactly: SendWelcome + SendSpatialUniverseContext +
+        // Expect exactly: SendWelcome + SendAddonUniverseCtx +
         // SendUniverseContext (uniform
         // spatial-then-core emit — the spatial sibling is emitted
         // immediately *before* the core context) + SendWorldSubscribed.
@@ -6297,8 +6297,8 @@ mod tests {
         let outputs = subsystem.try_tick();
 
         // Each client also gets a
-        // paired `SendSpatialTick` (emitted immediately before its
-        // `SendTick`). 2 clients × (SendSpatialTick + SendTick) + 1
+        // paired `SendAddonTick` (emitted immediately before its
+        // `SendTick`). 2 clients × (SendAddonTick + SendTick) + 1
         // TickCompleted = 5.
         assert_eq!(outputs.len(), 5);
         assert!(

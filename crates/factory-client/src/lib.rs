@@ -609,7 +609,7 @@ pub struct SimState {
     /// Transient handoff slot for the per-world
     /// SPATIAL checksums received on `SpatialTick.spatial_world_checksums`
     /// (the spatial sibling of `ServerTick.world_checksums`). The paired
-    /// `ReceiveSpatialTick` handler ([`NetworkedClient::handle_spatial_tick`]
+    /// `ReceiveAddonTick` handler ([`NetworkedClient::handle_spatial_tick`]
     /// and the `concurrent.rs` mirror) stashes the value here so the
     /// post-sync phase ([`handle_tick_post_sync_phase_inner`]) can
     /// fold it into the desync-detection loop alongside the core
@@ -651,7 +651,7 @@ pub struct SimState {
         )>,
     >,
     /// The per-world `SpatialWorldBundle`
-    /// half, stashed on `ReceiveSpatialWorldSnapshot` (which the
+    /// half, stashed on `ReceiveAddonWorldSnapshot` (which the
     /// server emits **immediately before** the paired
     /// `ReceiveWorldSnapshot`) and popped by the paired
     /// `ReceiveWorldSnapshot` — the core half is the trigger that runs
@@ -663,7 +663,7 @@ pub struct SimState {
     pub(crate) pending_spatial_world_bundles:
         std::collections::BTreeMap<WorldId, factory_spatial_protocol::SpatialWorldBundle>,
     /// Deferred drone/spatial ingest stash. The paired
-    /// `ReceiveSpatialTick` handler ([`apply_drone_outputs`]) performs
+    /// `ReceiveAddonTick` handler ([`apply_drone_outputs`]) performs
     /// the bundle-level replay guard + cursor advance and, on pass,
     /// stashes the validated `(server_tick, DroneSegmentOutputs)` here
     /// instead of ingesting immediately. [`tick_sim_inner`] consumes it
@@ -683,14 +683,14 @@ pub struct SimState {
     /// ticks, and same-tick drain semantics match an
     /// inline ingest — only the *state* the ingest reads is
     /// post-mutation. Always `None` between the consume and
-    /// the next `ReceiveSpatialTick`; cleared on full resync /
+    /// the next `ReceiveAddonTick`; cleared on full resync /
     /// context-install (the stash references pre-resync state — see
     /// [`handle_universe_context_inner`] /
     /// [`handle_spatial_universe_context_inner`] and the `ReceiveResyncComplete`
     /// Full branch).
     pub(crate) pending_drone_ingest: Option<(Ticks, DroneSegmentOutputs)>,
     /// Wire-carried supplier capacity (GH #164 carrier), stashed under the
-    /// SAME replay gate + at the SAME `ReceiveSpatialTick` as
+    /// SAME replay gate + at the SAME `ReceiveAddonTick` as
     /// [`Self::pending_drone_ingest`] and consumed at the SAME post-mutation
     /// point in `tick_sim_inner` — handed to
     /// [`factory_spatial::SpatialSim::ingest_wire_capacity`] just before the
@@ -1765,7 +1765,7 @@ impl NetworkedClient {
     }
 
     /// Receives the per-tick drone/spatial
-    /// sibling. The server emits `ReceiveSpatialTick` **immediately
+    /// sibling. The server emits `ReceiveAddonTick` **immediately
     /// before** the paired `ReceiveTick` (same `tick`).
     ///
     /// This performs only the bundle-level replay guard +
@@ -1883,7 +1883,7 @@ impl NetworkedClient {
         }
 
         // The drone outputs for this tick
-        // were already ingested by the paired `ReceiveSpatialTick`
+        // were already ingested by the paired `ReceiveAddonTick`
         // (emitted immediately before this `ReceiveTick`); the sim
         // phase just advances the universe over the already-queued
         // events. `ReceiveTick.tick` is not read by the client —
@@ -2068,7 +2068,7 @@ pub fn tick_sim_inner(
     // station-generation ABA stamps inside `enqueue_flight_events`
     // read post-mutation universe state, symmetric with the server's
     // `enqueue_outputs` (which runs after `execute_tick_impl`'s mutation
-    // apply). `current_tick` is unchanged from the `ReceiveSpatialTick`
+    // apply). `current_tick` is unchanged from the `ReceiveAddonTick`
     // stash site (no `advance_tick` runs between), so the past-tick
     // guard / enqueue ticks / same-tick drain semantics match an
     // inline ingest — only the *state* the ingest reads is
@@ -2113,7 +2113,7 @@ pub fn tick_sim_inner(
 /// here and re-borrow for the post-sync phase without contention.
 ///
 /// The per-tick drone outputs were
-/// ingested by the paired `ReceiveSpatialTick` (emitted by the server
+/// ingested by the paired `ReceiveAddonTick` (emitted by the server
 /// **immediately before** the paired `ReceiveTick`) via
 /// [`apply_drone_outputs`] — universe-queue ingest only, no sim
 /// advance. This phase just advances the universe over the
@@ -2132,7 +2132,7 @@ pub fn handle_tick_sim_phase_inner(
 }
 
 /// Bundle-level replay-rejection + cursor advance for a paired
-/// `ReceiveSpatialTick`, **stashing** the validated bundle for a
+/// `ReceiveAddonTick`, **stashing** the validated bundle for a
 /// post-mutation ingest rather than ingesting it inline.
 ///
 /// Drops the entire `outputs` bundle if `server_tick <=
@@ -2145,7 +2145,7 @@ pub fn handle_tick_sim_phase_inner(
 /// **after** the tick's four mutation-apply families.
 ///
 /// The guard + cursor replay
-/// semantics **stay** on `ReceiveSpatialTick`; only the *ingest*
+/// semantics **stay** on `ReceiveAddonTick`; only the *ingest*
 /// defers. An inline (pre-mutation) ingest would
 /// desync the flight-commit energy reservation / station-slot
 /// ABA stamps against the server's post-mutation `enqueue_outputs`.
@@ -2165,9 +2165,9 @@ fn apply_drone_outputs(
     }
     sim_state.last_drone_apply_tick = server_tick;
     // Stash for post-mutation ingest in `tick_sim_inner`. In
-    // the paired protocol the server emits `SendSpatialTick` immediately
+    // the paired protocol the server emits `SendAddonTick` immediately
     // before `SendTick`, so a non-empty stash is always consumed by the
-    // very next `ReceiveTick`; a second `ReceiveSpatialTick` arriving
+    // very next `ReceiveTick`; a second `ReceiveAddonTick` arriving
     // first would only happen on a server bug (and the monotonic cursor
     // above already rejects a non-advancing tick). Overwriting would
     // silently DROP the prior bundle (a lockstep desync, NOT benign — the
@@ -2176,7 +2176,7 @@ fn apply_drone_outputs(
     // ordered transport — assert it.
     debug_assert!(
         sim_state.pending_drone_ingest.is_none(),
-        "pending_drone_ingest overwritten at tick {}: a ReceiveSpatialTick \
+        "pending_drone_ingest overwritten at tick {}: a ReceiveAddonTick \
          arrived before the paired ReceiveTick consumed the prior bundle",
         server_tick
     );
@@ -2210,7 +2210,7 @@ fn apply_drone_outputs(
 /// mutation-apply families, before `spatial.tick`) so the flight-commit
 /// energy reservation + station-generation stamps read the same
 /// post-mutation universe state the server's `enqueue_outputs` reads.
-/// `current_tick` is identical to the `ReceiveSpatialTick` stash
+/// `current_tick` is identical to the `ReceiveAddonTick` stash
 /// site (no `advance_tick` runs between it and this
 /// point), so the past-tick guard, enqueue ticks, and same-tick drain
 /// semantics match an inline ingest.
@@ -2400,7 +2400,7 @@ pub fn handle_tick_post_sync_phase_inner(
     // the server.
     //
     // Also fold in the per-world SPATIAL
-    // checksums stashed by the paired `ReceiveSpatialTick` handler
+    // checksums stashed by the paired `ReceiveAddonTick` handler
     // (always-`take` to clear the stash even when empty so a previous
     // tick's value doesn't leak forward). Mismatch on either core or
     // spatial half triggers the same single-`RequestResync` flow.
@@ -2934,7 +2934,7 @@ pub fn handle_world_snapshot_bundle_inner(
 ) -> Vec<ClientOutput> {
     // Pop the paired `SpatialWorldBundle`
     // the server emitted immediately before this core bundle (stashed
-    // by the `ReceiveSpatialWorldSnapshot` handler). This (core) input
+    // by the `ReceiveAddonWorldSnapshot` handler). This (core) input
     // is the trigger that runs the defer-or-apply decision on the
     // pair; the two halves defer and apply together (core then
     // spatial — `apply_spatial_world_bundle` consumes the
@@ -3272,7 +3272,7 @@ pub fn handle_universe_context_inner(
     // `last_drone_apply_tick` live on
     // `SpatialUniverseContext`, not `UniverseContext`; the paired
     // `handle_spatial_universe_context_inner` (the server emits
-    // `SendSpatialUniverseContext` immediately before
+    // `SendAddonUniverseCtx` immediately before
     // `SendUniverseContext`, so it ran first) already stamped
     // `sim_state.assigned_worlds` / `last_drone_apply_tick`. This
     // applier just consumes the core context.
@@ -3337,7 +3337,7 @@ pub fn handle_spatial_universe_context_inner(
     sim_state.last_drone_apply_tick = last_drone_apply_tick;
     // Drop any stashed drone bundle alongside the cursor
     // reseed — it references pre-resync state. Covers both the bare and
-    // concurrent `ReceiveSpatialUniverseContext` paths (both call here).
+    // concurrent `ReceiveAddonUniverseContext` paths (both call here).
     sim_state.pending_drone_ingest = None;
     sim_state.pending_capacity_updates = None;
     vec![]
@@ -4165,7 +4165,7 @@ pub fn handle_disconnected_inner(sim_state: &mut SimState) -> Vec<ClientOutput> 
     sim_state.requests.handle_mapping_apply_ticks.clear();
     // Drop any stashed drone bundle — it is per-session
     // state referencing the disconnecting session's universe. A disconnect
-    // can land between a `ReceiveSpatialTick` (stash) and its paired
+    // can land between a `ReceiveAddonTick` (stash) and its paired
     // `ReceiveTick` (consume); without this, the stale bundle would be
     // consumed against the next session's state after reconnect, or leak
     // forever if the client never runs again. (The resync clears alone

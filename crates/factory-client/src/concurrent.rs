@@ -198,7 +198,7 @@ impl ConcurrentNetworkedClient {
                 // `ReceiveTick.tick` is not
                 // read — the drone-output ingest + its
                 // replay-rejection cursor live on the paired
-                // `ReceiveSpatialTick` (emitted immediately before this
+                // `ReceiveAddonTick` (emitted immediately before this
                 // input).
                 let mut sim = self.sim.lock();
                 // Outer guard mirrors the bare `NetworkedClient::handle_tick`:
@@ -499,7 +499,7 @@ impl ConcurrentNetworkedClient {
                 // the segments being REPLACE'd, so this takes both
                 // locks (sim then services). `handle_world_snapshot_bundle_inner`
                 // pops the paired spatial half (stashed by the
-                // immediately-preceding `ReceiveSpatialWorldSnapshot`)
+                // immediately-preceding `ReceiveAddonWorldSnapshot`)
                 // and applies/defers the pair.
                 let mut sim = self.sim.lock();
                 let SimSlot {

@@ -60,8 +60,8 @@ pub struct ClientRequestBookkeeping {
     /// for future application, keyed by `apply_at_tick`. Parallel to
     /// [`Self::scheduled_mutations`] for the spatial wire family
     /// (`factory_spatial::mutation::SpatialSegmentOp`). Populated on
-    /// receipt of `BroadcastSpatialSegmentMutationScheduled`
-    /// (`ClientInput::ReceiveSpatialSegmentMutationScheduled`); drained
+    /// receipt of `BroadcastAddonScheduled`
+    /// (`ClientInput::ReceiveAddonScheduled`); drained
     /// at the matching apply tick by
     /// [`crate::mutation_pump::apply_scheduled_spatial_mutations_impl`].
     pub scheduled_spatial:

@@ -139,7 +139,7 @@ pub enum LocalClientRequest {
     PowerTopology(WorldMutationRequest),
     /// Request a spatial-segment mutation
     /// (e.g. `SetStationDroneCount`). Routed through
-    /// `ServerView::process(ServerInput::ClientSpatialMutation)` — the
+    /// `ServerView::process(ServerInput::ClientAddonMutation)` — the
     /// same pipeline a networked client's
     /// `SpatialSegmentMutationRequest` takes. Acceptance fires as
     /// [`LocalClientEvent::SpatialMutationAccepted`]; apply fires as
