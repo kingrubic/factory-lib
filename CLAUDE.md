@@ -2,7 +2,9 @@
 
 This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
 
-**Reference docs** (read on demand from `docs/claude/`):
+**Docs are split by rot-rate.** **Architecture** lives in `docs/claude/` (durable, maintained, maintenance-clauses — how things work). **Implementation plans** live in `docs/plans/` (in-flight workstream plans grounded in current code — phasing, coupling sweeps, review; **pruned when the workstream lands**, with the enduring architecture distilled into `docs/claude/` on completion). Currently in `docs/plans/`: `addon-decouple-182.md` (the #182 addon-framework + topology plan). See `docs/plans/README.md`.
+
+**Reference docs** (architecture; read on demand from `docs/claude/`):
 - [Test Organization](docs/claude/test-organization.md) — test directory layout, conventions
 - [API Guide](docs/claude/api-guide.md) — layer hierarchy, usage examples, quick reference table
 - [Client Integration](docs/claude/client-integration.md) — game-loop walkthrough for `NetworkedClient` and `ListenHost`, event handling, rendering, troubleshooting
