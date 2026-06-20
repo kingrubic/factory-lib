@@ -1,6 +1,16 @@
 # Design-doc review (constrained-mandate adversarial review)
 
-For running an external adversarial reviewer (Codex / Gemini) over a **design document** — a `docs/plans/*` plan or an architecture proposal — **before** implementation. This is the design-lane companion to [`review-checklists.md`](review-checklists.md) + the `/factory-lib-review` skill, which review *code* (a diff). **Do not** use the commit-review skill for a design doc, and do not use this mandate for a code diff.
+For running an external adversarial reviewer (**Codex only**) over a **design document** — a `docs/plans/*` plan or an architecture proposal — **before** implementation. This is the design-lane companion to [`review-checklists.md`](review-checklists.md) + the `/factory-lib-review` skill, which review *code* (a diff). **Do not** use the commit-review skill for a design doc, and do not use this mandate for a code diff.
+
+> **Gemini is deliberately excluded from design review** — it's too weak on design and just distracts (manufactures noise). Codex only here. Gemini stays in the *commit/diff* lane (the `/factory-lib-review` skill), where line-by-line breadth earns its keep.
+
+## When to run it & who initiates
+
+**Trigger — the agent flags this; you shouldn't have to ask.** A phase that introduces a *new wire/protocol format, a new cross-crate seam, a genuinely new abstraction, or determinism-sensitive logic* warrants a design review (e.g. #182 **P2** wire generalization, the topology seam). Mechanical / already-settled phases (P0 save-delegation, P3 handshake) **skip it** — straight to the commit-review skill.
+
+**Initiation — middle path, not auto-launch and not wait-to-be-asked.** The agent grounds the implementation design, **presents it to the user to lock**, and **flags** that it warrants a review. It **checks back before launching** — the review is expensive (multi-round Codex) and the GO gate is the user's. On approval it runs the constrained review, returns findings triaged, and **the user decides GO** — reviewers inform, never gate.
+
+**Sequence:** design → user locks it → constrained design review (validates the *locked* design) → user decides GO → implement. The "decided framing" lever below depends on the design being user-blessed *before* the review.
 
 ## Why a different (narrower) mandate
 
@@ -14,13 +24,13 @@ So a design review must be **constrained**: orient it toward *fatal flaws / soun
 2. **Reframe the BLOCKING bar.** BLOCKING = *the design is incorrect or will fail its stated goal* — **not** *could be more robust/general/complete.*
 3. **Frame the design as DECIDED.** *"These decisions are locked, with rationale (in the doc). Find FATAL FLAWS in the locked design given the constraints and the minimal-sufficient goal. Do not propose alternative designs or scope additions."*
 4. **File-don't-fold.** A good-but-out-of-scope finding → a GH issue (the deferral mechanism), never folded into this phase. Acknowledged, not absorbed.
-5. **You decide, not a GO-gate.** One round (two if a real BLOCKING surfaces); you triage; you decide GO. Codex/Gemini inform — they never gate. A "NO-GO on nits" is yours to override.
+5. **You decide, not a GO-gate.** One round (two if a real BLOCKING surfaces); you triage; you decide GO. Codex informs — it never gates. A "NO-GO on nits" is yours to override.
 
 Triage extends the standing *"verify a must-fix vs source before acting"* rule with **"…and is it in-scope for *this* phase?"** — `BLOCKING` → address; `SHOULD` → judgment; `NIT`/`FUTURE` → file or drop.
 
 ## Reusable prompt template
 
-Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec --sandbox read-only -c model_reasoning_effort="high" -`, with `dangerouslyDisableSandbox: true`; Gemini sibling analogous).
+Fill the `<…>` slots, save to `.tmp/design-review-prompt.txt`, and pipe to the reviewer (same mechanics as `/factory-lib-review` Step 2c: `cat .tmp/design-review-prompt.txt | codex exec --sandbox read-only -c model_reasoning_effort="high" -`, with `dangerouslyDisableSandbox: true`).
 
 ```
 You are an adversarial reviewer of a DESIGN DOCUMENT (not code) for factory-lib, BEFORE
@@ -50,4 +60,4 @@ Default to GO unless there is a BLOCKING finding. For each BLOCKING, cite the ex
 section and why it is fatal-now rather than deferrable.
 ```
 
-Rounds 2+: challenge each finding, demand specifics, drop undefendable ones (Codex/Gemini mechanics per the commit-review skill) — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded.
+Rounds 2+: challenge each finding, demand specifics, drop undefendable ones (Codex `exec resume --last` mechanics per the commit-review skill's Step 2c) — but **the orchestrator decides GO**, and out-of-scope-but-valid findings are filed, not folded.
