@@ -18,6 +18,11 @@ factory-spatial-types = { workspace = true }
 # and any consumer asking for it propagates to all builds of factory-core
 # in the same dep tree).
 factory-core = { workspace = true, features = ["client-cache-tracking"] }
+# #182 P1: drive the per-tick path through the generic addon-agnostic
+# `CompositionDriver` rather than the concrete `SpatialSim::tick` — depend
+# on it directly instead of reaching it through `factory-spatial`'s
+# `composition` re-export.
+factory-composition = { workspace = true }
 # factory-spatial Step 5c-ii: the client owns a mirror `SpatialSim`
 # (`SpatialSim::new_client_mirror()`) paired with its mirror
 # `Universe`; the scheduler never runs client-side (the dissolved

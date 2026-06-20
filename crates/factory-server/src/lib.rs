@@ -3968,7 +3968,17 @@ fn execute_tick_impl(
     // `source_tick`, NOT `current`, to avoid an off-by-one at the `at_tick`
     // boundary (each `CapacityUpdate.tick` is its generation tick == source).
     let source_tick = universe.current_tick();
-    let network_outputs = spatial.tick(universe);
+    // #182 P1: drive the tick through the generic `CompositionDriver`
+    // (the addon-agnostic orchestrator) instead of the concrete
+    // `SpatialSim::tick`. This is exactly what `SpatialSim::tick` does
+    // internally (`run([self]); take_outputs()`), so it is byte-identical;
+    // the server simply no longer routes the tick through the concrete
+    // addon's convenience wrapper.
+    factory_composition::CompositionDriver::run(
+        universe,
+        &mut [spatial as &mut dyn factory_composition::Addon],
+    );
+    let network_outputs = spatial.take_outputs();
     let current = universe.current_tick();
     // GH #164 carrier: recover this tick's gathered capacity batch (the
     // non-projected scratch) and the per-world live-member-network index for

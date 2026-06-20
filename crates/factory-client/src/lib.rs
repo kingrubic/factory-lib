@@ -1940,7 +1940,17 @@ pub fn tick_sim_inner(
 
     let world_run_span =
         tracing::info_span!("world_run", tick = host.universe().current_tick()).entered();
-    spatial.tick(host.universe_mut());
+    // #182 P1: drive the tick through the generic `CompositionDriver`
+    // instead of the concrete `SpatialSim::tick`. Byte-identical —
+    // `SpatialSim::tick` is `run([self]); take_outputs()` internally. The
+    // mirror client discards the outputs (it ingests drone state from the
+    // wire pre-tick), but still drains `take_outputs` to clear the
+    // non-projected scratch exactly as `tick()` did.
+    factory_composition::CompositionDriver::run(
+        host.universe_mut(),
+        &mut [spatial as &mut dyn factory_composition::Addon],
+    );
+    let _ = spatial.take_outputs();
     world_run_span.exit();
 
     let tick = host.universe().current_tick();

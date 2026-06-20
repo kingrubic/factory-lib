@@ -25,6 +25,11 @@ sanity-check = [
 factory-types = { workspace = true }
 factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
+# #182 P1: drive the per-tick path through the generic addon-agnostic
+# `CompositionDriver` rather than the concrete `SpatialSim::tick` — depend
+# on it directly instead of reaching it through `factory-spatial`'s
+# `composition` re-export.
+factory-composition = { workspace = true }
 # factory-spatial Step 5c-ii: the embedder pairs a `SpatialSim` with
 # the `Universe` (the drone subsystem moved off `Universe` onto the
 # external driver). `universe.run()` → `spatial.tick(&mut universe)`;
