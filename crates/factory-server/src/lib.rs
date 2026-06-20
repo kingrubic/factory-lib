@@ -855,11 +855,39 @@ pub struct ServerSubsystem {
 pub struct ServerView<'a> {
     universe: &'a mut Universe,
     server: &'a mut ServerSubsystem,
-    /// The paired spatial/drone driver
-    /// borrowed disjointly alongside `universe`/`server`. Threaded
-    /// from `DedicatedServer::spatial` (server-mode) or the
-    /// `factory-host` listen-host's owned `SpatialSim`.
+    /// The embedder's registered addon collection, borrowing the paired
+    /// spatial/drone driver disjointly alongside `universe`/`server`.
+    /// Threaded from `DedicatedServer::spatial` (server-mode) or the
+    /// `factory-host` listen-host's owned `SpatialSim`, wrapped at
+    /// [`ServerView::new`] (#182 P2). The tick path and wire fan-out go
+    /// through this collection's methods rather than naming `SpatialSim`
+    /// directly — the N=1 stand-in for the eventual macro-generated
+    /// addon set.
+    addons: ServerAddons<'a>,
+}
+
+/// The server-side addon collection: a **borrowing view** over the
+/// embedder's registered addon(s), quarantining the concrete addon
+/// type(s) out of the server's tick loop and wire fan-out (#182 P2).
+///
+/// At N=1 it borrows the single paired [`SpatialSim`]. Constructed at the
+/// [`ServerView::new`] boundary from a `&mut SpatialSim` (so the
+/// `factory-host` listen-host, which shares one `SpatialSim` between its
+/// server and client roles, keeps passing a `&mut SpatialSim` — no host
+/// ripple). The wire-produce methods (per-tick fan-out, resync builders)
+/// live here as the thin typed layer; `execute_tick_impl` and the
+/// per-client emit loop call them via generic addon frames and never name
+/// `SpatialSim`. The eventual P4 `compose_addons!` macro generates the
+/// N-addon equivalent of this view.
+pub struct ServerAddons<'a> {
     spatial: &'a mut SpatialSim,
+}
+
+impl<'a> ServerAddons<'a> {
+    /// Wraps the paired spatial driver as the N=1 addon collection.
+    fn new(spatial: &'a mut SpatialSim) -> Self {
+        Self { spatial }
+    }
 }
 
 /// Lower bound on `min_apply_latency` for the mutation lead-time
@@ -2244,7 +2272,7 @@ impl<'a> ServerView<'a> {
         Self {
             universe,
             server,
-            spatial,
+            addons: ServerAddons::new(spatial),
         }
     }
 
@@ -2260,17 +2288,20 @@ impl<'a> ServerView<'a> {
                 self.server.clients.remove(&client);
                 let outputs =
                     self.server
-                        .cancel_client_handles(self.universe, self.spatial, client);
+                        .cancel_client_handles(self.universe, self.addons.spatial, client);
                 info!("Client {:?} disconnected", client);
                 outputs
             }
-            ServerInput::ClientConnected { client } => {
-                handle_client_connected_impl(self.universe, self.server, self.spatial, client)
-            }
+            ServerInput::ClientConnected { client } => handle_client_connected_impl(
+                self.universe,
+                self.server,
+                self.addons.spatial,
+                client,
+            ),
             ServerInput::ClientMutation { client, request } => handle_client_mutation_impl(
                 self.universe,
                 self.server,
-                self.spatial,
+                self.addons.spatial,
                 client,
                 request,
             ),
@@ -2284,7 +2315,7 @@ impl<'a> ServerView<'a> {
                 handle_client_cancel_scheduled_impl(
                     self.universe,
                     self.server,
-                    self.spatial,
+                    self.addons.spatial,
                     client,
                     cancel,
                 )
@@ -2297,7 +2328,7 @@ impl<'a> ServerView<'a> {
             } => handle_client_request_resync_impl(
                 self.universe,
                 self.server,
-                self.spatial,
+                self.addons.spatial,
                 client,
                 at_tick,
                 local_checksum,
@@ -2310,7 +2341,7 @@ impl<'a> ServerView<'a> {
                 handle_client_unsubscribe_world_impl(
                     self.universe,
                     self.server,
-                    self.spatial,
+                    self.addons.spatial,
                     client,
                     request,
                 )
@@ -2330,12 +2361,12 @@ impl<'a> ServerView<'a> {
             );
             return vec![];
         }
-        execute_tick_impl(self.universe, self.server, self.spatial)
+        execute_tick_impl(self.universe, self.server, &mut self.addons)
     }
 
     /// Forces a tick to advance regardless of client acknowledgments.
     pub fn force_tick(&mut self) -> Vec<ServerOutput> {
-        execute_tick_impl(self.universe, self.server, self.spatial)
+        execute_tick_impl(self.universe, self.server, &mut self.addons)
     }
 }
 
@@ -3907,8 +3938,14 @@ fn apply_pending_universe_mutations_impl(
 fn execute_tick_impl(
     universe: &mut Universe,
     server: &mut ServerSubsystem,
-    spatial: &mut SpatialSim,
+    addons: &mut ServerAddons,
 ) -> Vec<ServerOutput> {
+    // #182 P2 (2a): the tick path is threaded the addon collection
+    // rather than the concrete `SpatialSim`. 2b moves the wire fan-out
+    // onto `ServerAddons` methods (returning generic addon frames) so
+    // this body stops naming spatial; for now it extracts the inner
+    // driver so the existing spatial-typed helpers are byte-identical.
+    let spatial = &mut *addons.spatial;
     // Universe-tier ops apply first so segment / world apply
     // and the tick itself observe the post-universe state — e.g.
     // `SetResearchCap` / `UpdateResearchBlocked` need to land before
@@ -5896,7 +5933,7 @@ mod tests {
         let view = subsystem.view_mut();
         let _ = factory_protocol::mutation::apply_universe_op(
             view.universe,
-            view.spatial,
+            view.addons.spatial,
             UniverseOp::UpdateResearchBlocked {
                 bitmap: stale.clone(),
             },
@@ -5963,7 +6000,7 @@ mod tests {
             .server
             .cancel_scheduled(
                 view.universe,
-                view.spatial,
+                view.addons.spatial,
                 handle,
                 CancellationReason::ServerRequested,
             )
