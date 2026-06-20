@@ -287,6 +287,53 @@ pub trait Addon {
     fn post_core(&mut self, core: &Universe);
 }
 
+/// The caller-supplied inbound-apply hook the **shared scheduled-apply
+/// executor** (`factory_protocol::mutation::apply_wire_segment_batch` /
+/// `apply_universe_op`) drives at the three points where it must reach the
+/// paired addon (#182 P2, surface 2). Object-safe and **named in terms of
+/// `factory-core` types only**, so `factory-protocol` can depend on
+/// `factory-composition` (core-only) instead of on a concrete addon crate —
+/// dropping the historical `factory-protocol → factory-spatial` edge (and
+/// landing the #177 seal: `commit_segment_batch_paired_scheduled` stops being
+/// a `#[doc(hidden)] pub` forgeable surface).
+///
+/// At N=1 the only implementor is `factory_spatial::SpatialSim`; its method
+/// bodies are the *existing* `commit_segment_batch_paired_scheduled` /
+/// `cascade_drone_state_for_removed_world` + `remove_world_cache` logic,
+/// reached through the trait at the *same* points with the *same*
+/// `ApplyContext::Scheduled` and the *same* server-side
+/// cascade-before-core-drop ordering — so committed state is byte-identical.
+/// The addon's mode (`is_client_mirror`) stays addon-internal, exposed
+/// *through* the hook rather than removed.
+pub trait ScheduledApplyHook {
+    /// Whether the paired addon is a client-mirror (trust-mode apply) vs the
+    /// authoritative server. Gates the server-only research-bitmap
+    /// revalidation and the server-only world-removal drone cascade.
+    fn is_client_mirror(&self) -> bool;
+
+    /// Commit a wire segment batch under `ApplyContext::Scheduled`, keeping
+    /// the addon's per-segment state in lockstep with core's commit. `None`
+    /// if the target segment is gone (tombstoned between schedule and apply).
+    fn commit_segment_batch_scheduled(
+        &mut self,
+        core: &mut Universe,
+        segment: factory_core::factory_types::SegmentId,
+        batch: factory_core::world::SegmentMutationBatch,
+    ) -> Option<Result<factory_core::world::CommitResult, factory_core::world::CommitFailures>>;
+
+    /// Apply a world removal: the addon owns the
+    /// cascade-(server-only)-then-core-drop ordering and any addon-side
+    /// cache scrub, returning core's [`RemovedWorldCache`] so the caller can
+    /// drive the rest of the world-removal outcome.
+    ///
+    /// [`RemovedWorldCache`]: factory_core::world::RemovedWorldCache
+    fn on_world_removed(
+        &mut self,
+        core: &mut Universe,
+        world: factory_core::factory_types::WorldId,
+    ) -> Option<factory_core::world::RemovedWorldCache>;
+}
+
 /// The generic, addon-agnostic composition orchestrator. Stateless —
 /// it owns only the per-tick *sequencing* of the closed-core seams and
 /// the registered addons.

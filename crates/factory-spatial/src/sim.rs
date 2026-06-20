@@ -4476,6 +4476,40 @@ impl crate::composition::AddonSave for SpatialSim {
     }
 }
 
+/// The shared scheduled-apply hook (#182 P2, surface 2): the three points
+/// where `factory_protocol`'s inbound-apply executor must reach the paired
+/// drone driver, expressed in `factory-core` types so the protocol crate no
+/// longer names `SpatialSim`. Each body is the *existing* method, reached at
+/// the *same* point with the *same* ordering — committed state is unchanged.
+impl crate::composition::ScheduledApplyHook for SpatialSim {
+    fn is_client_mirror(&self) -> bool {
+        SpatialSim::is_client_mirror(self)
+    }
+
+    fn commit_segment_batch_scheduled(
+        &mut self,
+        core: &mut Universe,
+        segment: SegmentId,
+        batch: SegmentMutationBatch,
+    ) -> Option<Result<CommitResult, CommitFailures>> {
+        self.commit_segment_batch_paired_scheduled(core, segment, batch)
+    }
+
+    fn on_world_removed(
+        &mut self,
+        core: &mut Universe,
+        world: WorldId,
+    ) -> Option<factory_core::world::RemovedWorldCache> {
+        // Server-only drone cascade BEFORE core drops the world (mirrors
+        // the pre-extraction `apply_universe_op` ordering); the mirror's
+        // own bookkeeping scrub rides inside `remove_world_cache`.
+        if !self.is_client_mirror() {
+            self.cascade_drone_state_for_removed_world(core, world);
+        }
+        self.remove_world_cache(core, world)
+    }
+}
+
 // =============================================================================
 // Station commit + joined station accessors.
 // The paired commit bookends `factory-core`'s commit so the

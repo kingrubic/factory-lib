@@ -203,7 +203,7 @@ pub enum WireApplyError {
 /// `SegmentOp` slice they broadcast / received.
 pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     universe: &mut factory_core::world::Universe,
-    spatial: &mut factory_spatial::SpatialSim,
+    hook: &mut dyn factory_composition::ScheduledApplyHook,
     handle_lookup: &H,
     segment_id: SegmentId,
     mut operations: Vec<SegmentOp>,
@@ -273,15 +273,17 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     // window to commit only.
     let mut batch = SegmentMutationBatch::new();
     apply_ops_to_batch(&mut batch, &effective_ops);
-    // Route through the spatial
-    // paired commit so the spatial-owned `SegmentStationSpatialIndex`
-    // mirrors any station adds/removes in lockstep with core. This is the
-    // shared scheduled-apply executor (server scheduled-apply + the client
+    // Route through the addon's
+    // paired commit hook so the addon-owned per-segment index (the
+    // spatial `SegmentStationSpatialIndex`) mirrors any station
+    // adds/removes in lockstep with core. This is the shared
+    // scheduled-apply executor (server scheduled-apply + the client
     // mutation pump both reach here), so it drives the SCHEDULED op-context
     // (#172 P2): station-slot retypes ride the wire, which always schedules,
     // so they are accepted here — the direct (0-lead) commit path rejects
-    // them.
-    let result = spatial.commit_segment_batch_paired_scheduled(universe, segment_id, batch);
+    // them. The hook (`ScheduledApplyHook`, core-typed) replaces the former
+    // direct `factory_spatial::SpatialSim` edge (#182 P2 / #177 seal).
+    let result = hook.commit_segment_batch_scheduled(universe, segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
         Some(Err(cf)) => (cf.partial_result, cf.failures),
@@ -748,7 +750,7 @@ pub struct AppliedUniverseMutation {
 /// [`apply_pending_universe_mutations_impl`]: ../../factory_server/index.html
 pub fn apply_universe_op(
     universe: &mut factory_core::world::Universe,
-    spatial: &mut factory_spatial::SpatialSim,
+    hook: &mut dyn factory_composition::ScheduledApplyHook,
     op: UniverseOp,
 ) -> UniverseOpOutcome {
     // `UniverseOp` is `#[non_exhaustive]` for downstream consumers,
@@ -787,7 +789,7 @@ pub fn apply_universe_op(
         // brings factories that had hit their cap back into the active
         // queue on the tick after the cap raise / drain.
         UniverseOp::UpdateResearchBlocked { bitmap } => {
-            if !spatial.is_client_mirror() {
+            if !hook.is_client_mirror() {
                 let proposed = universe.proposed_research_blocked_bitmap();
                 if proposed != bitmap {
                     // Stale: state moved during the apply window
@@ -852,10 +854,9 @@ pub fn apply_universe_op(
         // the cascade; on the server that scrub is a debug-asserted
         // no-op because the cascade above already cleared it.
         UniverseOp::RemoveWorld { world_id } => {
-            if !spatial.is_client_mirror() {
-                spatial.cascade_drone_state_for_removed_world(universe, world_id);
-            }
-            let world_removed = spatial.remove_world_cache(universe, world_id);
+            // The addon owns the cascade-(server-only)-then-core-drop
+            // ordering + its own cache scrub behind `on_world_removed`.
+            let world_removed = hook.on_world_removed(universe, world_id);
             UniverseOpOutcome { world_removed }
         }
     }
