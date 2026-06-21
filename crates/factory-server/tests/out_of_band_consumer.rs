@@ -22,6 +22,7 @@
 
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::logistics::SlotLimitConfig;
+use factory_core::utils::TombstonedArrays;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{
     SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef,
@@ -456,5 +457,208 @@ fn out_of_band_consumer_deterministic_sequential_vs_parallel() {
         "spatial state_hash must match between sequential and parallel runs",
     );
 
-    // (c) covered by #119 station-slot ABA tests
+    // (c) covered by #119 station-slot ABA tests (and, on the out-of-band
+    // consumer's mutation-API path, by
+    // `immediate_withdraw_skips_stale_station_generation` below).
+}
+
+/// Reads the live generation of station `idx` on `segment` via the
+/// generation sidecar — the `factory-server` analog of the spatial
+/// tests' `live_generation` helper. A fresh station reads
+/// `StationGeneration::ZERO`; a slot reused after removal reads the next
+/// generation.
+fn live_station_generation(
+    server: &DedicatedServer,
+    segment: SegmentId,
+    idx: u16,
+) -> StationGeneration {
+    server
+        .universe()
+        .segment(segment)
+        .unwrap()
+        .lock()
+        .unwrap()
+        .port_state()
+        .station_arrays()
+        .generation(idx as usize)
+        .expect("station slot is live")
+}
+
+/// Schedules a server-origin batch (`delay=0`, clamped to the relevant
+/// latency floor) and ticks until it has applied — i.e. until the pending
+/// mutation count returns to its pre-schedule value. Works for both lanes:
+/// `Immediate` ops apply at `IMMEDIATE_APPLY_LATENCY`, `Scheduled`
+/// (structural) ops at `effective_floor`. Asserts forward progress so a
+/// stuck schedule fails loudly instead of looping forever.
+fn apply_ops_via_server(
+    server: &mut DedicatedServer,
+    world: WorldId,
+    segment: SegmentId,
+    ops: Vec<SegmentOp>,
+) {
+    let before = server.pending_mutation_count();
+    server
+        .schedule_server_mutation(world, segment, ops, 0)
+        .unwrap();
+    assert_eq!(
+        server.pending_mutation_count(),
+        before + 1,
+        "the scheduled batch should be pending before it applies",
+    );
+    // The Scheduled floor (effective_floor) is the larger of the two lanes,
+    // so this many ticks is a safe upper bound for either lane to apply.
+    let bound = server.sidecar().effective_floor() as usize + 1;
+    for _ in 0..bound {
+        if server.pending_mutation_count() == before {
+            return;
+        }
+        server.force_tick();
+    }
+    assert_eq!(
+        server.pending_mutation_count(),
+        before,
+        "scheduled batch must apply within the latency floor",
+    );
+}
+
+/// Test 4 — the (c) case the mock skipped, on the out-of-band consumer's
+/// own mutation-API path: an `Immediate` `WithdrawEnergy` stamped for a
+/// STALE station generation MUST skip cleanly when the station slot was
+/// removed and reused by a NEW station, WITHOUT debiting the new occupant.
+///
+/// This is the combat-shaped version of the #119 station-slot ABA defense.
+/// The general substrate/spatial cases live in
+/// `factory-spatial/tests/drone/station_slot_aba.rs`; this proves the gate
+/// holds for the turret's `WithdrawEnergy` op routed through
+/// `schedule_server_mutation` (the same path `MockTurret::fire_batch`
+/// feeds), so a turret that decided to fire BEFORE a same-slot reconfig
+/// can't debit the new occupant.
+#[test]
+fn immediate_withdraw_skips_stale_station_generation() {
+    // The new occupant's battery charge. Distinct from the original charge
+    // so a debit of the wrong row would be unambiguous.
+    const E_NEW: CompactEnergy = SHOT_ENERGY * 4;
+
+    // Build the turret world. Station(0) starts at generation ZERO with a
+    // charged battery; the exact initial charge doesn't matter — we remove
+    // and replace the station before any withdraw lands.
+    let mut tw = build_turret_world(Universe::new_sequential, /*ammo=*/ 1, SHOT_ENERGY * 8);
+
+    // Sanity: the original station is at the fresh (ZERO) generation.
+    assert_eq!(
+        live_station_generation(&tw.server, tw.segment, 0),
+        StationGeneration::ZERO,
+        "the original station starts at generation ZERO",
+    );
+
+    // --- Reconfigure the slot: remove then re-add to force slot reuse. ---
+    // The mutation pipeline runs ADDS before REMOVES within a single batch,
+    // so a single remove+add batch would tail-append rather than reuse the
+    // slot. Splitting into two separately-applied batches forces the add's
+    // freelist pop to land back on slot 0 with a bumped generation.
+
+    // Batch 1: remove station 0 (structural / Scheduled). Apply it.
+    apply_ops_via_server(
+        &mut tw.server,
+        tw.world,
+        tw.segment,
+        vec![SegmentOp::RemoveStation {
+            station: StationIdRef::existing(tw.station.local, StationGeneration::ZERO),
+            cascade: false,
+        }],
+    );
+
+    // Batch 2: add a NEW station that reuses slot 0 (a fresh generation).
+    apply_ops_via_server(
+        &mut tw.server,
+        tw.world,
+        tw.segment,
+        vec![SegmentOp::AddStation {
+            spec: StationSpec {
+                config: StationConfig::new(
+                    vec![StationSlotConfig::supply(AMMO_ITEM, 100, true)],
+                    SlotLimitConfigId(0),
+                )
+                .with_energy_buffer_capacity(1_000_000),
+                coordinates: GlobalPosition::at_origin(0, 0),
+                network_id: DroneNetworkId(0),
+                power_network_id: None,
+                local_drones: DroneModeConfig::new(0),
+                global_drones: DroneModeConfig::default(),
+            },
+        }],
+    );
+
+    // The reused slot is once again `StationId(0)`, but with a bumped
+    // generation. Confirm it advanced past ZERO — otherwise the stale stamp
+    // below would coincidentally match and the test would be vacuous.
+    let reused = StationRef::new(tw.segment, StationId::new(0));
+    let new_gen = live_station_generation(&tw.server, tw.segment, 0);
+    assert_ne!(
+        new_gen,
+        StationGeneration::ZERO,
+        "the reused slot's generation must advance past ZERO (got {new_gen:?})",
+    );
+
+    // Charge the NEW station's battery to a known E_NEW (the original
+    // charge landed on the now-tombstoned row's PowerConsumerId; the
+    // re-added station gets a fresh one starting at zero energy).
+    {
+        let seg_arc = tw.server.universe().segment(reused.segment).unwrap();
+        let mut seg = seg_arc.lock().unwrap();
+        let consumer_id = seg
+            .port_state()
+            .station_arrays()
+            .power_consumer_id(reused.local);
+        seg.power_buffers_mut().add_energy(consumer_id, E_NEW);
+    }
+    assert_eq!(
+        tw.server.universe().station_energy_level(reused).unwrap(),
+        E_NEW,
+        "the new station's battery is charged to E_NEW before the stale withdraw",
+    );
+
+    // --- The stale withdraw: gen-0 stamp against the now-gen-N slot. ---
+    // As if a turret decided to fire before the reconfig, its
+    // `WithdrawEnergy` still carries the OLD (ZERO) generation. It schedules
+    // fine (generation claims are validated at APPLY time, not at schedule)
+    // and is skipped at apply by the #119 station-generation gate.
+    apply_ops_via_server(
+        &mut tw.server,
+        tw.world,
+        tw.segment,
+        vec![SegmentOp::WithdrawEnergy {
+            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            qty: SHOT_ENERGY,
+        }],
+    );
+
+    // The gate held: the stale-generation withdraw debited nothing.
+    assert_eq!(
+        tw.server.universe().station_energy_level(reused).unwrap(),
+        E_NEW,
+        "stale-generation WithdrawEnergy debited the new occupant nothing \
+         (the #119 station-generation gate skipped it)",
+    );
+
+    // --- CONTROL (non-vacuity): the SAME withdraw, with the CORRECT
+    // current generation of the reused station, MUST debit it. This proves
+    // the withdraw mechanism works on the reused slot and that ONLY the
+    // stale generation is gated — otherwise the assertion above could pass
+    // vacuously (e.g. if withdraws never applied on this slot at all).
+    apply_ops_via_server(
+        &mut tw.server,
+        tw.world,
+        tw.segment,
+        vec![SegmentOp::WithdrawEnergy {
+            station: StationIdRef::existing(StationId::new(0), new_gen),
+            qty: SHOT_ENERGY,
+        }],
+    );
+    assert_eq!(
+        tw.server.universe().station_energy_level(reused).unwrap(),
+        E_NEW - SHOT_ENERGY,
+        "control: a correct-generation WithdrawEnergy DOES debit the new \
+         occupant by SHOT_ENERGY — only the stale generation was gated",
+    );
 }
