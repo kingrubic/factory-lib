@@ -33,6 +33,18 @@ default-filter = "not test(stress_full)"
 filter = "test(stress)"
 slow-timeout = { period = "180s", terminate-after = 1 }
 
+# `slow_belt_backup_maintains_invariants` deliberately simulates a slow,
+# backed-up belt over many ticks; with sanity-check's per-tick invariant
+# validation it runs ~5.5s in isolation — close enough to the 10s default that
+# CPU contention from the parallel suite (or a preceding cold `cargo doc` build
+# in the pre-commit hook) starves it past the deadline. It is not a
+# `*stress*`-named test, so it would otherwise fall through to the 10s default;
+# give it the stress-tier ceiling. NOT a correctness flake — it always passes
+# given CPU.
+[[profile.default.overrides]]
+filter = "test(slow_belt_backup_maintains_invariants)"
+slow-timeout = { period = "180s", terminate-after = 1 }
+
 # ci is typically slower than local dev, so 3x multiplier for their timeouts
 [profile.ci]
 # CI profile: don't fail fast so we see all failures
@@ -45,6 +57,12 @@ default-filter = "not test(stress_full)"
 
 [[profile.ci.overrides]]
 filter = "test(stress)"
+slow-timeout = { period = "540s", terminate-after = 1 }
+
+# See the matching `default` override: heavy sanity-check invariant test near
+# the per-profile margin, given the stress-tier ceiling.
+[[profile.ci.overrides]]
+filter = "test(slow_belt_backup_maintains_invariants)"
 slow-timeout = { period = "540s", terminate-after = 1 }
 
 # Dedicated full-scale stress profile (used by .github/workflows/stress-tests.yml).
