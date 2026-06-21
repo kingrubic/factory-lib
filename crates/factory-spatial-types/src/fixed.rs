@@ -13,9 +13,8 @@
 //! `2^32`; a 3-D squared sum is `< 3 · 2^64 < 2^66`, and the scaled `isqrt`
 //! input `< 2^(66 + 2·FRAC_BITS)` stays inside `u128` for any `FRAC_BITS ≤ 30`.
 //!
-//! **Phase 1a (this commit) is additive** — the type is introduced and tested
-//! but no call site uses it yet, so parity goldens HOLD. Phase 1b switches the
-//! `WorldCoords` / `LocalCoords` metric and the `transport_cost` math onto it.
+//! Used by the `WorldCoords` / `LocalCoords` distance metric and the
+//! `transport_cost` trip-cost math (both in `factory-spatial`).
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
@@ -107,14 +106,27 @@ impl Fixed {
         Self::hypot_raw(dx as i128 * dx as i128 + dy as i128 * dy as i128 + dz as i128 * dz as i128)
     }
 
-    /// `isqrt(sum_of_squares · 2^(2·FRAC_BITS))` = `sqrt(sum_of_squares)` in
-    /// Q-format. `sum_sq` is a non-negative square sum (`< 2^66` for `i32`
-    /// deltas); the `<< 2·FRAC_BITS` scaling keeps it inside `u128`.
+    /// `sqrt(sum_of_squares)` in Q-format, **rounded to nearest** (not floored)
+    /// so the metric is an unbiased quantization of the true Euclidean distance
+    /// — exact when `sum_sq` scaled is a perfect square (e.g. integer 3-4-5
+    /// triples). A bare `isqrt` floors, which systematically undershoots the
+    /// distance and (through the `ceil`'d cost math) undercharges by up to a sub-
+    /// quantum at high rates. `sum_sq` is a non-negative square sum (`< 2^66`
+    /// for `i32` deltas); the `<< 2·FRAC_BITS` scaling keeps it inside `u128`.
     #[inline]
     fn hypot_raw(sum_sq: i128) -> Fixed {
         debug_assert!(sum_sq >= 0, "square sum is non-negative");
         let scaled = (sum_sq as u128) << (2 * FRAC_BITS);
-        Fixed(scaled.isqrt() as i64)
+        let root = scaled.isqrt();
+        // Round to nearest: step up iff `scaled` is past the midpoint `r²+r`
+        // between `r²` and `(r+1)²`. Exact (no step) when `scaled` is a perfect
+        // square. `root ≤ 2^49`, so `root*root` stays in `u128`.
+        let rounded = if scaled - root * root > root {
+            root + 1
+        } else {
+            root
+        };
+        Fixed(rounded as i64)
     }
 
     /// `ceil(self · factor)` as an integer, in `u128` (caller saturates to the
@@ -234,13 +246,14 @@ mod tests {
         let d = Fixed::hypot2(1, 1);
         assert_eq!(d.floor_to_int(), 1);
         assert_eq!(d.ceil_to_int(), 2);
-        // within 1 raw unit of the true scaled value
-        let true_raw = ((2.0_f64.sqrt()) * (1i64 << FRAC_BITS) as f64) as i64;
-        assert!(
-            (d.raw() - true_raw).abs() <= 1,
-            "d={} true={}",
+        // exactly the round-to-nearest of the true scaled value.
+        let true_round = (2.0_f64.sqrt() * (1i64 << FRAC_BITS) as f64).round() as i64;
+        assert_eq!(
             d.raw(),
-            true_raw
+            true_round,
+            "d={} true_round={}",
+            d.raw(),
+            true_round
         );
     }
 
