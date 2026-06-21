@@ -11,6 +11,9 @@
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};
 
+pub mod fixed;
+pub use fixed::{FRAC_BITS, Fixed};
+
 /// Position of a `World` within the Universe coordinate space.
 ///
 /// Worlds are at discrete integer positions. Cross-World drone distance uses
