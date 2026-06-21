@@ -84,13 +84,13 @@ use crate::world::graph::{
 use crate::world::segment::NO_EDGE;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactFluidVolume, DroneNetworkId,
-    FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId, FluidNodeGeneration,
-    FluidNodeId, FluidProducerId, FluidRate, FluidRequirement, FluidTankGeneration, FluidTankId,
-    FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration, PassiveFluidSourceId, PortId,
-    Power, PowerNetworkId, PowerNodeId, PowerRole, ResearchContribution, RouterGeneration,
-    RouterId, ScheduledMutationHandle, SlotLimitConfigId, StationGeneration, StationId,
-    StationSlotId, StorageGeneration, StorageId,
+    BeltDistance, BeltGeneration, BeltId, BeltSpeed, CompactEnergy, CompactFluidVolume,
+    DroneNetworkId, FactoryGeneration, FactoryId, FluidConsumerId, FluidNetworkId,
+    FluidNodeGeneration, FluidNodeId, FluidProducerId, FluidRate, FluidRequirement,
+    FluidTankGeneration, FluidTankId, FluidVolume, ItemBatch, NodeId, PassiveFluidSourceGeneration,
+    PassiveFluidSourceId, PortId, Power, PowerNetworkId, PowerNodeId, PowerRole,
+    ResearchContribution, RouterGeneration, RouterId, ScheduledMutationHandle, SlotLimitConfigId,
+    StationGeneration, StationId, StationSlotId, StorageGeneration, StorageId,
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::{HashMap, HashSet};
@@ -1529,6 +1529,9 @@ pub enum OpResult {
     StationSlotAddItems(u16),
     /// `station_slot_remove_items` — count of items actually removed.
     StationSlotRemoveItems(u16),
+    /// `withdraw_energy` — amount of energy actually withdrawn (clamped
+    /// to the station's unreserved buffer charge). (#186)
+    WithdrawEnergy(CompactEnergy),
 }
 
 // =============================================================================
@@ -2452,6 +2455,14 @@ pub(crate) enum PendingOperation {
         station: BuilderStationRef,
         slot: StationSlotId,
         quantity: u16,
+    },
+    /// Withdraw unreserved energy from a station's energy buffer. Energy
+    /// is per-station (no slot). Wakes the station via the dirty mark.
+    /// Returns the amount actually withdrawn via
+    /// `OpResult::WithdrawEnergy`. (#186)
+    WithdrawEnergy {
+        station: BuilderStationRef,
+        qty: CompactEnergy,
     },
 }
 
@@ -3537,6 +3548,9 @@ impl SegmentMutationBatch {
                         op_index,
                         &mut result,
                     );
+                }
+                StationSlotItemOp::WithdrawEnergy { qty, .. } => {
+                    apply_withdraw_energy(segment, sid, qty, op_index, &mut result);
                 }
             }
         }
@@ -4686,6 +4700,22 @@ impl SegmentMutationBatch {
         });
         self
     }
+
+    /// Queues a `withdraw_energy`. Writes `OpResult::WithdrawEnergy`
+    /// with the amount actually withdrawn (clamped to the station's
+    /// unreserved energy-buffer charge). Energy is per-station, so there
+    /// is no slot argument. (#186)
+    pub fn withdraw_energy(
+        &mut self,
+        station: impl Into<BuilderStationRef>,
+        qty: CompactEnergy,
+    ) -> &mut Self {
+        self.pending.push(PendingOperation::WithdrawEnergy {
+            station: station.into(),
+            qty,
+        });
+        self
+    }
 }
 
 // =============================================================================
@@ -5183,6 +5213,10 @@ fn categorize_operations(pending: Vec<PendingOperation>) -> CategorizedOps {
                         quantity,
                     },
                 ));
+            }
+            PendingOperation::WithdrawEnergy { station, qty } => {
+                station_slot_item_ops
+                    .push((op_index, StationSlotItemOp::WithdrawEnergy { station, qty }));
             }
         }
     }
@@ -6694,6 +6728,45 @@ fn apply_station_slot_remove_items(
     };
     result.port_observables.push(observable);
     result.op_results[op_index] = Some(OpResult::StationSlotRemoveItems(removed));
+}
+
+/// Applies a queued [`PendingOperation::WithdrawEnergy`] op: best-effort
+/// debits `min(qty, unreserved_charge)` from the station's energy buffer,
+/// marks the station dirty, and writes `OpResult::WithdrawEnergy(withdrawn)`
+/// into `result.op_results[op_index]`. The energy analog of
+/// [`apply_station_slot_remove_items`] — energy is per-station, so there is
+/// no slot. (#186)
+fn apply_withdraw_energy(
+    segment: &mut Segment,
+    station_id: StationId,
+    qty: CompactEnergy,
+    op_index: usize,
+    result: &mut CommitResult,
+) {
+    // Skip (no `OpResult`) if the station is gone — same tombstone guard
+    // as the item op (which keys off the slot's item count).
+    let arrays = segment.port_state.station_arrays();
+    if !arrays.is_valid(station_id) {
+        return;
+    }
+    // Disjoint borrows: read `consumer_id` from `port_state` first, then
+    // mutate `power_buffers`. `withdraw_unreserved` clamps to the
+    // unreserved margin so a reserved drone withdrawal still finds its
+    // claimed energy; it never touches `reserved_energy`.
+    let consumer_id = arrays.power_consumer_id(station_id);
+    let withdrawn = segment.power_buffers.withdraw_unreserved(consumer_id, qty);
+    segment.mark_station_dirty(station_id);
+    // Commit-time observable carrying the updated energy to clients. Energy
+    // is exposed through the per-station energy endpoint, addressed via the
+    // `StationSlotId(0)` convention `CorePort` uses for the energy node.
+    let observable = {
+        let segment_id = segment.id();
+        let port = &segment.port_state;
+        let power = &segment.power_buffers;
+        port.snapshot_port_observable(segment_id, station_id, StationSlotId(0), power)
+    };
+    result.port_observables.push(observable);
+    result.op_results[op_index] = Some(OpResult::WithdrawEnergy(withdrawn));
 }
 
 fn apply_storage_slot_limit_config_id(
@@ -8630,6 +8703,15 @@ enum StationSlotItemOp {
         slot: StationSlotId,
         quantity: u16,
     },
+    /// Withdraw unreserved energy from the station's energy buffer.
+    /// Carried in this bin (alongside the slot item ops) so it shares the
+    /// station-ref dep_failed → resolve → is_valid pre-pass and applies in
+    /// **wire order** with the rest of the station-content family. Energy
+    /// is per-station, so there is no `slot`. (#186)
+    WithdrawEnergy {
+        station: BuilderStationRef,
+        qty: CompactEnergy,
+    },
 }
 
 impl StationSlotItemOp {
@@ -8637,7 +8719,9 @@ impl StationSlotItemOp {
     /// commit pipeline's dep_failed → resolve → is_valid pre-pass.
     fn station_ref(&self) -> &BuilderStationRef {
         match self {
-            Self::Add { station, .. } | Self::Remove { station, .. } => station,
+            Self::Add { station, .. }
+            | Self::Remove { station, .. }
+            | Self::WithdrawEnergy { station, .. } => station,
         }
     }
 }

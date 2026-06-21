@@ -211,7 +211,8 @@ pub fn collect_referenced_handles(ops: &[SegmentOp], out: &mut Vec<ScheduledMuta
             | SegmentOp::SetStationSlotMode { station, .. }
             | SegmentOp::SetStationSlotLimitConfigId { station, .. }
             | SegmentOp::StationSlotAddItems { station, .. }
-            | SegmentOp::StationSlotRemoveItems { station, .. } => push_station(station, out),
+            | SegmentOp::StationSlotRemoveItems { station, .. }
+            | SegmentOp::WithdrawEnergy { station, .. } => push_station(station, out),
             SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
                 push_belt(belt, out)
             }
@@ -320,7 +321,8 @@ fn op_has_cross_batch_ref(op: &SegmentOp) -> bool {
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => is_cb_station(station),
+        | SegmentOp::StationSlotRemoveItems { station, .. }
+        | SegmentOp::WithdrawEnergy { station, .. } => is_cb_station(station),
         SegmentOp::RemoveBelt { belt } | SegmentOp::DisconnectBeltEnd { belt, .. } => {
             is_cb_belt(belt)
         }
@@ -574,7 +576,8 @@ fn rewrite_op_refs<H: HandleMappingLookup>(
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => {
+        | SegmentOp::StationSlotRemoveItems { station, .. }
+        | SegmentOp::WithdrawEnergy { station, .. } => {
             rewrite_ref!(
                 station,
                 WireRefKind::Station,

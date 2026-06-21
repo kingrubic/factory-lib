@@ -3430,6 +3430,8 @@ fn reconfig_conflict_in_batch(
             // Station-granularity: any slot on the station (a station-wide op).
             SegmentOp::SetStationSlotLimitConfigId { station, .. } => existing(segment, station)
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
+            // `WithdrawEnergy` falls through as non-conflicting for phase 1
+            // (#186 phase 2 refines this).
             _ => None,
         };
         if let Some(retry_after_tick) = conflict {

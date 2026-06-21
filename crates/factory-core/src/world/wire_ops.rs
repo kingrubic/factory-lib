@@ -23,9 +23,9 @@ use crate::world::mutation::{
 use crate::world::orchestrator::Universe;
 use crate::world::ref_validation::StaleRefError;
 use factory_types::{
-    BeltRef, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef, FluidVolume,
-    ItemType, PassiveFluidSourceRef, RouterRef, SegmentId, SlotLimitConfigId, StationRef,
-    StationSlotId, StorageRef,
+    BeltRef, CompactEnergy, CompactFluidVolume, FactoryRef, FluidNodeRef, FluidRate, FluidTankRef,
+    FluidVolume, ItemType, PassiveFluidSourceRef, RouterRef, SegmentId, SlotLimitConfigId,
+    StationRef, StationSlotId, StorageRef,
 };
 use rkyv::{Archive, Deserialize, Serialize};
 
@@ -336,6 +336,16 @@ pub enum SegmentOp {
         slot: StationSlotId,
         quantity: u16,
     },
+    /// Withdraw up to `qty` of **unreserved** energy from a station's
+    /// energy buffer (clamped to the buffer's currently unreserved
+    /// charge). Energy is per-station, so there is no `slot` field. Maps
+    /// to `SegmentMutationBatch::withdraw_energy`. Wakes the station via
+    /// the dirty mark. Returns the amount actually withdrawn via
+    /// `OpResult::WithdrawEnergy`. (#186)
+    WithdrawEnergy {
+        station: StationIdRef,
+        qty: CompactEnergy,
+    },
 }
 
 // =============================================================================
@@ -615,6 +625,9 @@ pub fn apply_ops_to_batch(m: &mut crate::world::mutation::SegmentMutationBatch, 
             } => {
                 m.station_slot_remove_items(*station, *slot, *quantity);
             }
+            SegmentOp::WithdrawEnergy { station, qty } => {
+                m.withdraw_energy(*station, *qty);
+            }
         }
     }
 }
@@ -878,7 +891,8 @@ fn validate_op_at_index(
         | SegmentOp::SetStationSlotMode { station, .. }
         | SegmentOp::SetStationSlotLimitConfigId { station, .. }
         | SegmentOp::StationSlotAddItems { station, .. }
-        | SegmentOp::StationSlotRemoveItems { station, .. } => {
+        | SegmentOp::StationSlotRemoveItems { station, .. }
+        | SegmentOp::WithdrawEnergy { station, .. } => {
             if let StationIdRef::External { id, generation } = station {
                 let r = StationRef::new(segment_id, *id);
                 universe
@@ -1239,7 +1253,8 @@ pub fn remap_pending_refs_in_op(
         | SegmentOp::FactoryBufferPush { .. }
         | SegmentOp::FactoryBufferPull { .. }
         | SegmentOp::StationSlotAddItems { .. }
-        | SegmentOp::StationSlotRemoveItems { .. } => Ok(()),
+        | SegmentOp::StationSlotRemoveItems { .. }
+        | SegmentOp::WithdrawEnergy { .. } => Ok(()),
     }
 }
 
@@ -1509,7 +1524,8 @@ mod cascade_remap_tests {
                 | SegmentOp::FactoryBufferPush { .. }
                 | SegmentOp::FactoryBufferPull { .. }
                 | SegmentOp::StationSlotAddItems { .. }
-                | SegmentOp::StationSlotRemoveItems { .. } => "no-pending-belt-or-tank",
+                | SegmentOp::StationSlotRemoveItems { .. }
+                | SegmentOp::WithdrawEnergy { .. } => "no-pending-belt-or-tank",
             }
         }
         // Spot-check one variant from each class to keep the test

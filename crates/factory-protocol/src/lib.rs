@@ -589,7 +589,13 @@ pub struct UnsubscribeWorld {
 ///   `SAVE_VERSION` unchanged (handshake data is connect-time only, never
 ///   persisted, and the sim is untouched). See
 ///   `docs/plans/addon-decouple-182.md` §8.
-pub const PROTOCOL_VERSION: u32 = 37;
+/// - `38`: #186 phase 1 — new `WithdrawEnergy` `SegmentOp` variant changes the
+///   `SegmentOp` rkyv archive shape. The op debits unreserved energy from a
+///   station's energy buffer (the energy analog of `StationSlotRemoveItems`).
+///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
+///   persisted); `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   (a core wire op, no spatial payload).
+pub const PROTOCOL_VERSION: u32 = 38;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake (#182 P3 / #185), binding `core_version` to
