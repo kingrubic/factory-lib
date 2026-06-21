@@ -70,11 +70,22 @@ TODAY
   factory-spatial-protocol   drone wire
 
 END-STATE
-  factory-spatial-types*     coords + fixed-point + metric        ← the substrate building block; combat deps this
-  factory-drone(-types)      FlightInfo, CancelOp, drone wire enums
-  factory-drone              driver / scheduler / networks         (today's factory-spatial)
-  factory-drone-protocol     (today's factory-spatial-protocol)
+  factory-spatial-types*     coords + fixed-point + metric + DroneModeConfig   ← substrate leaf; combat deps this
+  factory-drone              FlightInfo/CancelOp/… (drone wire payload types) + driver/scheduler/networks   (today's factory-spatial)
+  factory-drone-protocol     wire envelopes (SpatialTick / DroneSegmentOutputs); deps factory-drone   (today's factory-spatial-protocol)
 ```
+**Wire-type home — DECIDED: no separate `factory-drone-types` leaf; the drone wire
+payload types (`FlightInfo`, `CancelOp`, …) live in `factory-drone` itself.** Rationale:
+(a) the leaf held them only so the *closed core* could name them without a spatial dep —
+that need is gone (Phase 1 verified core has zero code dep; the ~3 doc-links are de-linked
+in 2a); (b) `factory-drone-protocol` already deps `factory-drone` (one-way), so it reaches
+them there; (c) they *can't* live in the protocol crate — the driver uses them internally
+(`NetworkOutputs`) and must not dep protocol (cycle-break); (d) nothing needs them without
+the driver, so a `-types` leaf would be a crate with no consumer the driver doesn't already
+serve (contrast `factory-addon-types`, which has without-driver consumers). **Exception:**
+`DroneModeConfig` STAYS in `factory-spatial-types` — `factory-core` + `factory-protocol`
+code-depend it (it rides `StationSpec` on the core wire), so it must stay core-reachable.
+
 \* **Naming — OPEN (owner to confirm).** Either keep `factory-spatial-types` as the
 substrate leaf (convention-consistent with `factory-types`; the freed
 `factory-spatial` name stays unused for now), **or** promote it to `factory-spatial`
