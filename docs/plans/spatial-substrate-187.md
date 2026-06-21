@@ -123,8 +123,18 @@ name then, with the leaf beneath it.
 
 ### Phase 2 — crate split (mechanical, goldens HOLD byte-identical)
 - **2a:** split the mixed leaf — move the drone wire enums (`FlightInfo`, `CancelOp`,
-  `DemandExpired`, `CapacityUpdate`, …) out of `factory-spatial-types` to the drone
-  side. Pure move (same rkyv layout); no version bump.
+  `DemandExpired`, `CapacityUpdate`, `DemandRequest`, `DispatchFailure`,
+  `DispatchFailureReason`, `FlightDirection`, `FlightDisposition`, `CancelFlightRef`)
+  out of `factory-spatial-types` to the drone side; the leaf keeps
+  `WorldCoords`/`LocalCoords`/`GlobalPosition`/`WorldGeometry`/`DroneModeConfig` +
+  `Fixed` + the metric. **Verified:** `factory-core` has **zero code dependency** on
+  those enums (its only leaf `use` imports are
+  `WorldCoords`/`WorldGeometry`/`GlobalPosition`/`DroneModeConfig`); the ~3
+  references to `FlightInfo`/`FlightDisposition`/the `messages` module in core
+  (`drone/mod.rs`, `drone/segment_state.rs`) are **doc-comment intra-doc links**.
+  Moving the enums breaks those links and the `cargo doc` deny-broken-links gate, so
+  2a must repoint/de-link them (core can't intra-doc-link the drone crate). Pure move
+  (same rkyv layout); no version bump.
 - **2b:** rename `factory-spatial` → `factory-drone`, `factory-spatial-protocol` →
   `factory-drone-protocol`; update the ~30 import sites
   (server/client/host/protocol); the `factory_spatial::composition` re-export becomes
