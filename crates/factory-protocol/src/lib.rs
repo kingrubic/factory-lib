@@ -595,7 +595,11 @@ pub struct UnsubscribeWorld {
 ///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
 ///   persisted); `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (a core wire op, no spatial payload).
-pub const PROTOCOL_VERSION: u32 = 38;
+/// - `39`: #187 phase 1b — `LocalCoords` drops `z` (the within-world frame is
+///   2-D); `StationSpec.coordinates: GlobalPosition` (the `AddStation`
+///   core-wire op) reshapes its rkyv archive. `factory_core::world::SAVE_VERSION`
+///   and `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` bump in parallel.
+pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake (#182 P3 / #185), binding `core_version` to

@@ -6,7 +6,7 @@
 //!
 //! Cost configuration and registries are in [`crate::transport_cost`].
 
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{Fixed, GlobalPosition};
 use factory_types::TransportMode;
 
 // =============================================================================
@@ -20,9 +20,9 @@ use factory_types::TransportMode;
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum TransportDistance {
     /// Intra-world flight. Distance is in the local frame.
-    Local(f32),
+    Local(Fixed),
     /// Cross-world flight. Distance is between the two worlds.
-    Global(f32),
+    Global(Fixed),
 }
 
 impl TransportDistance {
@@ -60,7 +60,8 @@ mod tests {
         let a = GlobalPosition::at_origin(0, 0);
         let b = GlobalPosition::at_origin(3, 4);
         match TransportDistance::between(&a, &b) {
-            TransportDistance::Local(d) => assert!((d - 5.0).abs() < 1e-3),
+            // 3-4-5 is an exact Pythagorean triple.
+            TransportDistance::Local(d) => assert_eq!(d, Fixed::from_int(5)),
             other => panic!("expected Local, got {other:?}"),
         }
     }
@@ -71,8 +72,8 @@ mod tests {
         let b = GlobalPosition::new(WorldCoords::new(3, 4, 0), LocalCoords::new(0, 0));
         match TransportDistance::between(&a, &b) {
             TransportDistance::Global(d) => {
-                // Local coords are ignored for cross-world.
-                assert!((d - 5.0).abs() < 1e-3);
+                // Local coords are ignored for cross-world. 3-4-5 exact.
+                assert_eq!(d, Fixed::from_int(5));
             }
             other => panic!("expected Global, got {other:?}"),
         }

@@ -406,7 +406,12 @@ impl SpatialTick {
 ///   Arc<[CapacityUpdate]>` wire carrier (the M1 fix). New wire field only;
 ///   `factory_core::world::SAVE_VERSION` and
 ///   `factory_protocol::PROTOCOL_VERSION` unchanged.
-pub const SPATIAL_PROTOCOL_VERSION: u32 = 19;
+/// - `20`: #187 phase 1b — `FlightInfo.{src_pos, dst_pos}: GlobalPosition`
+///   reshapes (`LocalCoords` drops `z`), and the `f32` → deterministic
+///   fixed-point metric re-values the f32-derived trip costs the flight
+///   carrier ships. `factory_core::world::SAVE_VERSION` and
+///   `factory_protocol::PROTOCOL_VERSION` bump in parallel.
+pub const SPATIAL_PROTOCOL_VERSION: u32 = 20;
 
 /// The spatial addon's **build-compat entry** — the `(tag, wire_version)`
 /// pair the connect-time handshake folds into

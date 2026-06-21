@@ -12,7 +12,7 @@ use std::collections::btree_map::Entry;
 
 use crate::transport::TransportDistance;
 use factory_spatial_types::CapacityUpdate;
-use factory_spatial_types::GlobalPosition;
+use factory_spatial_types::{Fixed, GlobalPosition};
 use factory_types::{
     CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode, tick_is_after,
     tick_later,
@@ -139,14 +139,14 @@ pub struct SupplierCache {
 
 /// Local distance from a demander to a candidate, used as the sort key in
 /// the same-global-position `find_*` paths. Recomputed in the comparator
-/// (rather than carried alongside each candidate in a parallel `f32` Vec
+/// (rather than carried alongside each candidate in a parallel `Fixed` Vec
 /// that the lookup would only strip again) so those paths allocate once.
 /// The find filters already require a same-position distance, so the
-/// `INFINITY` fallback is never reached for a retained candidate.
-fn sort_distance(demander: GlobalPosition, candidate: &SupplierCandidate) -> f32 {
+/// max-distance fallback is never reached for a retained candidate.
+fn sort_distance(demander: GlobalPosition, candidate: &SupplierCandidate) -> Fixed {
     demander
         .local_distance_to(&candidate.coordinates)
-        .unwrap_or(f32::INFINITY)
+        .unwrap_or(Fixed::from_raw(i64::MAX))
 }
 
 impl SupplierCache {
@@ -223,7 +223,7 @@ impl SupplierCache {
         demander_coords: GlobalPosition,
         coords: &BTreeMap<StationRef, GlobalPosition>,
     ) -> Option<SupplierCandidate> {
-        let mut best: Option<(SupplierCandidate, f32)> = None;
+        let mut best: Option<(SupplierCandidate, Fixed)> = None;
 
         for ((cached_item_type, station, slot), row) in &self.rows {
             // Filter by item type and minimum quantity (the `candidate`
@@ -281,7 +281,7 @@ impl SupplierCache {
         }
 
         // No same-global-position supplier found, look for cross-global-position suppliers (closest first)
-        let mut best: Option<(SupplierCandidate, f32)> = None;
+        let mut best: Option<(SupplierCandidate, Fixed)> = None;
 
         for ((cached_item_type, station, slot), row) in &self.rows {
             if *cached_item_type != item_type {
@@ -365,8 +365,7 @@ impl SupplierCache {
         cross_global.sort_by(|a, b| {
             demander_coords
                 .world_distance_to(&a.coordinates)
-                .partial_cmp(&demander_coords.world_distance_to(&b.coordinates))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .cmp(&demander_coords.world_distance_to(&b.coordinates))
         });
         results.extend(cross_global);
         results
@@ -400,9 +399,7 @@ impl SupplierCache {
             .collect();
 
         results.sort_by(|a, b| {
-            sort_distance(demander_coords, a)
-                .partial_cmp(&sort_distance(demander_coords, b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            sort_distance(demander_coords, a).cmp(&sort_distance(demander_coords, b))
         });
         results
     }
@@ -457,9 +454,7 @@ impl SupplierCache {
             .collect();
 
         results.sort_by(|a, b| {
-            sort_distance(demander_coords, a)
-                .partial_cmp(&sort_distance(demander_coords, b))
-                .unwrap_or(std::cmp::Ordering::Equal)
+            sort_distance(demander_coords, a).cmp(&sort_distance(demander_coords, b))
         });
         results
     }
@@ -529,8 +524,7 @@ impl SupplierCache {
         cross_global.sort_by(|a, b| {
             demander_coords
                 .world_distance_to(&a.coordinates)
-                .partial_cmp(&demander_coords.world_distance_to(&b.coordinates))
-                .unwrap_or(std::cmp::Ordering::Equal)
+                .cmp(&demander_coords.world_distance_to(&b.coordinates))
         });
         results.extend(cross_global);
         results
@@ -1282,7 +1276,7 @@ mod tests {
 
     fn round_trip_energy(distance: TransportDistance) -> CompactEnergy {
         match distance {
-            TransportDistance::Local(d) => (d * 2.0).ceil() as CompactEnergy,
+            TransportDistance::Local(d) => d.mul_ceil_int(2) as CompactEnergy,
             TransportDistance::Global(_) => 200,
         }
     }

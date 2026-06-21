@@ -7,8 +7,18 @@
 //! consumer-domain and lives here.
 
 use crate::transport::TransportDistance;
+use factory_spatial_types::Fixed;
 use factory_types::{CompactEnergy, Ticks, TransportCostConfigId, TransportMode};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
+
+/// Saturating cast `u128` → `u32`. The trip-cost outputs are `u32`
+/// (`CompactEnergy` / `Ticks`); the fixed-point cost helpers
+/// ([`Fixed::mul_ceil_int`] / [`Fixed::div_ceil_int`]) return `u128` so large
+/// 3-D coordinate distances can't overflow mid-computation (codex-r1).
+#[inline]
+fn saturating_u32(v: u128) -> u32 {
+    v.min(u32::MAX as u128) as u32
+}
 
 // =============================================================================
 // TransportCostConfig
@@ -79,15 +89,16 @@ impl TransportCostConfig {
     /// Calculates the one-way cost for a Local transport trip.
     ///
     /// Returns `TripCost::impossible()` if distance is `None` (different global positions).
-    pub fn local_cost(&self, distance: Option<f32>) -> TripCost {
+    pub fn local_cost(&self, distance: Option<Fixed>) -> TripCost {
         let Some(distance) = distance else {
             return TripCost::impossible();
         };
 
-        let energy_cost = self.local_static_energy
-            + (distance * self.local_energy_per_distance as f32).ceil() as CompactEnergy;
+        let energy_cost = self.local_static_energy.saturating_add(saturating_u32(
+            distance.mul_ceil_int(self.local_energy_per_distance as u64),
+        ));
         let distance_ticks = if self.local_distance_per_tick > 0 {
-            (distance / self.local_distance_per_tick as f32).ceil() as Ticks
+            saturating_u32(distance.div_ceil_int(self.local_distance_per_tick as u64))
         } else {
             0
         };
@@ -107,11 +118,12 @@ impl TransportCostConfig {
     ///
     /// `global_distance` is the Euclidean distance between global-space coordinates.
     /// Stations at the same global position have `global_distance = 0.0`.
-    pub fn global_cost(&self, global_distance: f32) -> TripCost {
-        let energy_cost = self.global_static_energy
-            + (global_distance * self.global_energy_per_distance as f32).ceil() as CompactEnergy;
+    pub fn global_cost(&self, global_distance: Fixed) -> TripCost {
+        let energy_cost = self.global_static_energy.saturating_add(saturating_u32(
+            global_distance.mul_ceil_int(self.global_energy_per_distance as u64),
+        ));
         let distance_ticks = if self.global_distance_per_tick > 0 {
-            (global_distance / self.global_distance_per_tick as f32).ceil() as Ticks
+            saturating_u32(global_distance.div_ceil_int(self.global_distance_per_tick as u64))
         } else {
             0
         };
@@ -315,7 +327,7 @@ impl TripCost {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
+    use factory_spatial_types::{Fixed, GlobalPosition, LocalCoords, WorldCoords};
 
     fn test_config() -> TransportCostConfig {
         TransportCostConfig {
@@ -364,7 +376,7 @@ mod tests {
     #[test]
     fn local_cost_zero_distance() {
         let config = test_config();
-        let cost = config.local_cost(Some(0.0));
+        let cost = config.local_cost(Some(Fixed::from_int(0)));
         // energy = 10 + 0 = 10 (static only)
         assert_eq!(cost.energy_cost, 10);
         // ticks = 5 + 0 = 5 (static only)
@@ -379,7 +391,7 @@ mod tests {
     fn global_cost_same_position() {
         let config = test_config();
         // Same global position: global_distance = 0
-        let cost = config.global_cost(0.0);
+        let cost = config.global_cost(Fixed::from_int(0));
         // energy = 100 + ceil(0 * 0) = 100 (static only)
         assert_eq!(cost.energy_cost, 100);
         // ticks = 10 + 0 (distance_per_tick=0, instant) = 10
@@ -390,7 +402,7 @@ mod tests {
     fn global_cost_cross_position() {
         let config = test_config();
         // Cross-position with global_distance=50, default per-distance=0, so still static only
-        let cost = config.global_cost(50.0);
+        let cost = config.global_cost(Fixed::from_int(50));
         assert_eq!(cost.energy_cost, 100);
         assert_eq!(cost.travel_ticks, 10);
     }
@@ -401,7 +413,7 @@ mod tests {
         config.global_energy_per_distance = 1;
         config.global_distance_per_tick = 20;
 
-        let cost = config.global_cost(100.0);
+        let cost = config.global_cost(Fixed::from_int(100));
         // energy = 100 + ceil(100 * 1) = 200
         assert_eq!(cost.energy_cost, 200);
         // ticks = 10 + ceil(100 / 20) = 15
@@ -429,13 +441,21 @@ mod tests {
         let config = test_config();
 
         // Global distance: local drone only → no mode available
-        let mode =
-            config.determine_transport_mode(TransportDistance::Global(5.0), true, false, 10000);
+        let mode = config.determine_transport_mode(
+            TransportDistance::Global(Fixed::from_int(5)),
+            true,
+            false,
+            10000,
+        );
         assert_eq!(mode, None);
 
         // Global distance: global drone → uses global
-        let mode =
-            config.determine_transport_mode(TransportDistance::Global(5.0), false, true, 10000);
+        let mode = config.determine_transport_mode(
+            TransportDistance::Global(Fixed::from_int(5)),
+            false,
+            true,
+            10000,
+        );
         assert_eq!(mode, Some(TransportMode::Global));
     }
 
@@ -443,8 +463,12 @@ mod tests {
     fn determine_mode_local_uses_local() {
         let config = test_config();
         // Local distance: both drone types available → uses Local (no fallback to Global)
-        let mode =
-            config.determine_transport_mode(TransportDistance::Local(10.0), true, true, 10000);
+        let mode = config.determine_transport_mode(
+            TransportDistance::Local(Fixed::from_int(10)),
+            true,
+            true,
+            10000,
+        );
         assert_eq!(mode, Some(TransportMode::Local));
     }
 
@@ -455,15 +479,24 @@ mod tests {
         // Local round trip energy = (10 + ceil(100*2)) * 2 = 210 * 2 = 420
         // Has both drone types, but only 300 energy → not enough for local
         // No fallback to global for local distance
-        let mode =
-            config.determine_transport_mode(TransportDistance::Local(100.0), true, true, 300);
+        let mode = config.determine_transport_mode(
+            TransportDistance::Local(Fixed::from_int(100)),
+            true,
+            true,
+            300,
+        );
         assert_eq!(mode, None);
     }
 
     #[test]
     fn determine_mode_insufficient_energy() {
         let config = test_config();
-        let mode = config.determine_transport_mode(TransportDistance::Local(100.0), true, true, 10);
+        let mode = config.determine_transport_mode(
+            TransportDistance::Local(Fixed::from_int(100)),
+            true,
+            true,
+            10,
+        );
         assert_eq!(mode, None);
     }
 

@@ -595,7 +595,13 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   archive shape changes (added section framing). Save-only: no wire
 ///   change — `SPATIAL_PROTOCOL_VERSION` and `factory_protocol::PROTOCOL_VERSION`
 ///   both unchanged.
-pub const SAVE_VERSION: u32 = 24;
+/// - `25`: #187 phase 1b — `LocalCoords` drops its `z` field (the within-world
+///   frame is 2-D) and the distance metric moves `f32` → deterministic
+///   fixed-point. `GlobalPosition` (embedded in station/world snapshot state)
+///   reshapes, so the rkyv archive changes; the fixed-point metric also
+///   re-values the f32-derived trip costs. `PROTOCOL_VERSION` and
+///   `SPATIAL_PROTOCOL_VERSION` bump in parallel.
+pub const SAVE_VERSION: u32 = 25;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
