@@ -3479,11 +3479,9 @@ mod overlay_prediction {
         // the server N times and only deliver applies on the first).
         let handle_a = h.clients[0].0;
         let handle_b = h.clients[1].0;
-        // min_apply_latency floor is 3: ops submitted at tick 0 apply on the
-        // 3rd tick. Advance the two lead-in ticks (no apply yet), then capture
-        // the apply tick's outputs.
-        tick_and_collect_all(&mut h);
-        tick_and_collect_all(&mut h);
+        // `StoragePull` is an Immediate-lane op (#186 phase 2): ops submitted at
+        // tick 0 apply at tick 0 + IMMEDIATE_APPLY_LATENCY (1), so the apply (and
+        // the loser's mismatch) lands on the first tick — no lead-in ticks.
         let all = tick_and_collect_all(&mut h);
         let outputs_a = outputs_for(&all, handle_a);
         let outputs_b = outputs_for(&all, handle_b);

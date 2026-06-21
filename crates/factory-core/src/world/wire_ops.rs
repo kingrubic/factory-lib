@@ -348,6 +348,53 @@ pub enum SegmentOp {
     },
 }
 
+/// The connect-time apply-latency lane a scheduled segment mutation rides
+/// (#186 phase 2). The single `min_apply_latency` floor bundles four
+/// guarantees (lockstep delivery, a cancel window, the #172 reconfiguration
+/// drain horizon, and reservation settling); an op pays only for the ones it
+/// needs. See `docs/plans/combat-seam-latency-tiers.md` §5.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LatencyClass {
+    /// Best-effort, fire-and-forget consumption that needs **none** of the
+    /// extra guarantees — only the irreducible lockstep-delivery floor. The
+    /// server applies an `Immediate` batch at the minimal latency instead of
+    /// the drone-driven reconfiguration floor.
+    Immediate,
+    /// Everything else: the op may be cancelled, invalidates in-flight effects
+    /// (retype/remove/restructure), reserves resources, or participates in a
+    /// schedule-order=apply-order guard. Keeps the existing lead-time floor.
+    Scheduled,
+}
+
+impl SegmentOp {
+    /// Classify this op into its apply-latency lane (#186 phase 2).
+    ///
+    /// An op is [`LatencyClass::Immediate`] iff it satisfies **all** of the
+    /// §5.4 checklist (plan `docs/plans/combat-seam-latency-tiers.md`): not
+    /// cancellable, does not invalidate in-flight effects (no
+    /// retype/remove/restructure), reserves nothing, is best-effort /
+    /// infallible-at-apply (a clamped adjustment), and participates in no
+    /// schedule-order=apply-order guard. The lane is **conservative by
+    /// default** — anything not explicitly vetted here stays `Scheduled`.
+    ///
+    /// The vetted `Immediate` set is deliberately narrow (the combat
+    /// out-of-band consumer's two ops): [`SegmentOp::WithdrawEnergy`] (debits
+    /// only unreserved energy) and [`SegmentOp::StoragePull`] (best-effort
+    /// item pull from a storage container). Neither targets a station slot's
+    /// item **type**, so neither can race a slot retype (the only thing the
+    /// `Immediate`-lane latency reduction would otherwise expose) — both are
+    /// absent from the #174 reconfiguration conflict matrix. Widen this set
+    /// only by re-running the §5.4 checklist for the new op.
+    pub fn latency_class(&self) -> LatencyClass {
+        match self {
+            SegmentOp::WithdrawEnergy { .. } | SegmentOp::StoragePull { .. } => {
+                LatencyClass::Immediate
+            }
+            _ => LatencyClass::Scheduled,
+        }
+    }
+}
+
 // =============================================================================
 // Wire → runtime executor
 // =============================================================================

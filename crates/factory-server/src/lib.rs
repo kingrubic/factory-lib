@@ -52,7 +52,7 @@ use std::sync::Arc;
 
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
-use factory_core::world::{StationIdRef, Universe, UniverseContext, apply_world_ops};
+use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -824,6 +824,19 @@ pub struct ServerSubsystem {
     /// floors within a session would violate that and require a
     /// deeper redesign (multi-slot target queue, RTT-observed
     /// per-batch floors — multiplayer.md open question #2).
+    ///
+    /// **The #186 phase-2 `Immediate` segment lane does NOT reopen this.**
+    /// `UpdateResearchBlocked` is a **universe-tier** mutation; its pipeline
+    /// keeps this single fixed floor untouched, so its guard holds. The
+    /// `Immediate` lane ([`IMMEDIATE_APPLY_LATENCY`], via
+    /// [`segment_batch_floor`]) is a **second *fixed* lane on the segment
+    /// tier only** — not a variable/RTT floor — so schedule-order=apply-order
+    /// still holds *within* each lane. Cross-lane segment reordering is safe
+    /// because the only `Immediate` ops (`WithdrawEnergy` / `StoragePull`) are
+    /// best-effort, clamped, reserve-free, allocate no cross-batch handles,
+    /// and are #119-generation-gated — no segment-tier guard depends on a
+    /// global cross-family segment apply order. See
+    /// `docs/plans/combat-seam-latency-tiers.md` §5.3.
     min_apply_latency: Ticks,
     /// Monotonic sequence counter for server-origin
     /// [`ScheduledMutationHandle`] allocation. Combined with
@@ -1123,6 +1136,47 @@ pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
 /// sub-floor latency.
 pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
     min_apply_latency_floor(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY);
+
+/// Apply latency for an [`LatencyClass::Immediate`] segment batch (#186
+/// phase 2) — the irreducible **lockstep-delivery floor**.
+///
+/// `1` is exactly the pre-#172 `min_apply_latency` default: a mutation
+/// accepted at tick `T` is broadcast in `T`'s stream and applied by every
+/// peer at `T + 1`, and the apply drain already requires
+/// `apply_at_tick >= current_tick + 1` (the field invariant on
+/// `ServerSubsystem::min_apply_latency`). The #172 raise to
+/// `drone_pipeline_delay + 2` was **purely** for reconfiguration-drain safety
+/// (a mid-flight slot retype, [`min_apply_latency_floor`]) — a guarantee an
+/// `Immediate` best-effort consumption op needs none of (it neither retypes
+/// nor reserves, and is #119-generation-gated against a racing removal). So
+/// it rides the original, lockstep-proven floor while `Scheduled` ops keep
+/// the drone floor. See `docs/plans/combat-seam-latency-tiers.md` §5.5.
+///
+/// A deeper network tick-buffer would raise this to the buffer depth (still
+/// ≪ the reconfiguration floor); that RTT-observed variant is deferred.
+pub const IMMEDIATE_APPLY_LATENCY: Ticks = 1;
+
+/// The apply-latency floor for a segment batch, by its op set (#186 phase 2).
+///
+/// Returns [`IMMEDIATE_APPLY_LATENCY`] iff the batch is **non-empty and every
+/// op is [`LatencyClass::Immediate`]** — a mixed batch (any `Scheduled` op)
+/// conservatively takes the whole `scheduled_floor`, since one batch commits
+/// atomically at a single `apply_at_tick`. This is a **second fixed lane**,
+/// not a variable/RTT floor: within each lane schedule-order = apply-order
+/// still holds (one floor per lane), and only segment-tier ops are split —
+/// the universe tier (e.g. `UpdateResearchBlocked`'s single-slot-target
+/// guard) keeps its single fixed floor untouched.
+fn segment_batch_floor(ops: &[SegmentOp], scheduled_floor: Ticks) -> Ticks {
+    let all_immediate = !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| op.latency_class() == LatencyClass::Immediate);
+    if all_immediate {
+        IMMEDIATE_APPLY_LATENCY
+    } else {
+        scheduled_floor
+    }
+}
 
 /// Panics if `min_apply_latency` is below the [`min_apply_latency_floor`]
 /// for `drone_pipeline_delay` (the GH #172 lead-time contract). Called at
@@ -1673,7 +1727,11 @@ impl ServerSubsystem {
         }
 
         let current = universe.current_tick();
-        let floor = self.effective_floor();
+        // #186 phase 2: an all-`Immediate` server-origin batch (e.g. a combat
+        // turret's ammo/energy consumption) may apply at the lockstep floor;
+        // the caller's `delay` is still honored if larger. A mixed/`Scheduled`
+        // batch keeps the reconfiguration floor.
+        let floor = segment_batch_floor(&ops, self.effective_floor());
         let effective_delay = delay.max(floor);
         if delay < floor {
             debug!(
@@ -3510,7 +3568,10 @@ fn handle_client_mutation_impl(
     // Schedule the mutation
     let current = universe.current_tick();
 
-    let delay = server.effective_floor();
+    // #186 phase 2: an all-`Immediate` batch (best-effort consumption —
+    // `WithdrawEnergy` / `StoragePull`) applies at the lockstep floor; any
+    // `Scheduled` op pulls the whole batch onto the reconfiguration floor.
+    let delay = segment_batch_floor(&request.operations, server.effective_floor());
     let apply_at_tick = current + delay;
 
     let handle = server.allocate_handle();
@@ -5255,8 +5316,61 @@ mod tests {
     use super::*;
     use factory_core::logistics::SlotLimitConfig;
     use factory_core::utils::builders::SegmentBuilder;
-    use factory_core::world::StorageSpec;
-    use factory_types::SlotLimitConfigId;
+    use factory_core::world::{StorageIdRef, StorageSpec};
+    use factory_types::{
+        SlotLimitConfigId, StationGeneration, StationId, StorageGeneration, StorageId,
+    };
+
+    // #186 phase 2: the apply-latency-lane classification + floor selection.
+    fn immediate_withdraw_op() -> SegmentOp {
+        SegmentOp::WithdrawEnergy {
+            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            qty: 10,
+        }
+    }
+    fn immediate_pull_op() -> SegmentOp {
+        SegmentOp::StoragePull {
+            storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
+            max_stacks: 1,
+            stack_size: 1,
+        }
+    }
+    fn scheduled_op() -> SegmentOp {
+        SegmentOp::SetStationSlotLimitConfigId {
+            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
+            config_id: SlotLimitConfigId(0),
+        }
+    }
+
+    #[test]
+    fn latency_class_vets_only_the_narrow_immediate_set() {
+        assert_eq!(
+            immediate_withdraw_op().latency_class(),
+            LatencyClass::Immediate
+        );
+        assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
+        // A non-pull storage op + a structural op stay Scheduled (conservative
+        // default — only WithdrawEnergy / StoragePull are vetted Immediate).
+        assert_eq!(scheduled_op().latency_class(), LatencyClass::Scheduled);
+    }
+
+    #[test]
+    fn segment_batch_floor_picks_the_lane() {
+        let sched: Ticks = 7; // a stand-in scheduled (reconfiguration) floor
+
+        // All-Immediate batch → the lockstep floor.
+        assert_eq!(
+            segment_batch_floor(&[immediate_withdraw_op(), immediate_pull_op()], sched),
+            IMMEDIATE_APPLY_LATENCY
+        );
+        // One Scheduled op pulls the whole atomic batch onto the drone floor.
+        assert_eq!(
+            segment_batch_floor(&[immediate_withdraw_op(), scheduled_op()], sched),
+            sched
+        );
+        // Empty batch is conservatively Scheduled (never the fast lane).
+        assert_eq!(segment_batch_floor(&[], sched), sched);
+    }
 
     /// Test sugar wrapper: forwards to
     /// [`DedicatedServer::register_client_for_test`] so the inline
