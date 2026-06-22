@@ -667,7 +667,7 @@ pub enum UniverseOp {
     },
     /// Destructively remove a world from the universe.
     /// Runs the station-removal cascade for every station in every
-    /// segment of the world (emits [`DemandExpired`] events for
+    /// segment of the world (emits `DemandExpired` events for
     /// in-flight flights touching those stations) and then drops the
     /// world via
     /// [`factory_core::world::Universe::remove_world_cache`]. Drone
@@ -690,8 +690,6 @@ pub enum UniverseOp {
     /// `assigned_worlds` and emits a [`crate::WorldUnsubscribed`]
     /// with [`crate::UnsubscribeReason::WorldRemoved`] per affected
     /// client.
-    ///
-    /// [`DemandExpired`]: factory_spatial_types::DemandExpired
     RemoveWorld { world_id: factory_types::WorldId },
 }
 

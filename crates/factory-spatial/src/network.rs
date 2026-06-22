@@ -13,16 +13,16 @@ use std::sync::{Arc, Mutex};
 
 use crate::cache::{SupplierCache, SupplierCandidate};
 use crate::flight::{FlightArrays, FlightCleanupDisposition, FlightRequest};
+use crate::messages::{
+    CancelOp, CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition,
+    FlightInfo,
+};
 use crate::sim::ReconfigLockSnapshot;
 use crate::transport::TransportDistance;
 use crate::transport_cost::TransportCostConfig;
 use factory_core::power::node_graph::bump_generation_on_allocate;
 use factory_core::utils::DenseMap;
-use factory_spatial_types::CancelOp;
-use factory_spatial_types::{
-    CapacityUpdate, DemandRequest, DispatchFailure, FlightDirection, FlightDisposition, FlightInfo,
-    GlobalPosition,
-};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
     CompactEnergy, DroneNetworkId, FlightId, RequestId, SegmentId, StationRef, StationSlotId,
     Ticks, TransportCostConfigId, TransportMode,

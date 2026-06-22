@@ -21,6 +21,13 @@
 pub mod cache;
 pub mod drone_coord;
 pub mod flight;
+/// The drone/spatial IPC wire enums (`FlightInfo`, `CancelOp`,
+/// `DemandExpired`, `CapacityUpdate`, …). Consumer-domain wire types —
+/// the closed core never names them; they live here on the driver side
+/// and ride the `factory-spatial-protocol` carriers (which re-export
+/// them from this crate). Moved out of the `factory-spatial-types`
+/// substrate leaf in #187 Phase 2a.
+pub mod messages;
 pub mod mutation;
 pub mod network;
 pub mod policy;
@@ -48,6 +55,10 @@ pub use drone_coord::{CollectedPending, NetworkOutputs};
 pub use flight::{
     DroneFlightState, FlightArrays, FlightCleanupDisposition, FlightCleanupEntry, FlightRequest,
     ObservedFlightState,
+};
+pub use messages::{
+    CancelFlightRef, CancelOp, CapacityUpdate, DemandExpired, DemandRequest, DispatchFailure,
+    DispatchFailureReason, FlightDirection, FlightDisposition, FlightInfo,
 };
 pub use network::DroneNetwork;
 pub use policy::{

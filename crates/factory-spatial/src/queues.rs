@@ -8,7 +8,7 @@
 //! Only the segment → network direction lives here; there are no
 //! per-kind incoming queues — flight events are applied
 //! through [`factory_core::drone::SegmentPortState`]'s tick-keyed apply
-//! queue populated from [`factory_spatial_types::FlightInfo`]
+//! queue populated from [`crate::messages::FlightInfo`]
 //! broadcasts. Cancellations apply through the
 //! [`crate::SpatialSim::queue_cancel`] queue at the stamped
 //! `apply_at_tick`.
@@ -16,7 +16,7 @@
 use std::collections::BTreeMap;
 
 use crate::cache::SupplierCache;
-use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure};
+use crate::messages::{CapacityUpdate, DemandRequest, DispatchFailure};
 use factory_types::{
     DroneNetworkId, PowerConsumerId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
     Ticks,
@@ -370,7 +370,7 @@ impl DroneQueues {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use factory_spatial_types::*;
+    use crate::messages::*;
 
     fn station(index: u16) -> StationRef {
         StationRef::new(SegmentId::new(index, 0), StationId::new(0))

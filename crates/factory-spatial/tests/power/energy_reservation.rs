@@ -8,7 +8,8 @@
 
 use factory_core::world::Universe;
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{FlightDirection, FlightDisposition, FlightInfo, GlobalPosition};
+use factory_spatial::{FlightDirection, FlightDisposition, FlightInfo};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, PowerConsumerId, RequestId, SegmentId, StationId,
     StationRef, StationSlotId, TransportMode,
@@ -159,14 +160,14 @@ fn cancel_before_dispatch_releases_reservation() {
 
     // Queue a cancel for an early apply tick (before dispatch).
     let cancel_apply_tick = current + 1;
-    spatial.queue_cancel(factory_spatial_types::CancelOp {
+    spatial.queue_cancel(factory_spatial::CancelOp {
         correlation: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_spatial_types::CancelFlightRef {
+        flight: Some(factory_spatial::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),
@@ -224,14 +225,14 @@ fn cancel_after_apply_no_op_on_reservation() {
     // Now cancel — the substrate Withdraw is no longer queued, so
     // sweep finds nothing of `EffectKind::EnergyWithdraw` to release.
     let cancel_apply_tick = universe.current_tick() + 1;
-    spatial.queue_cancel(factory_spatial_types::CancelOp {
+    spatial.queue_cancel(factory_spatial::CancelOp {
         correlation: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_spatial_types::CancelFlightRef {
+        flight: Some(factory_spatial::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),
@@ -412,14 +413,14 @@ fn converted_disposition_retains_energy_reservation() {
     // Queue a Converted cancel BEFORE dispatch_tick.
     let cancel_apply_tick = current + 1;
     let new_return_tick = dispatch_tick + 10;
-    spatial.queue_cancel(factory_spatial_types::CancelOp {
+    spatial.queue_cancel(factory_spatial::CancelOp {
         correlation: flight.request_id,
         network_id: flight.network_id,
         flight_id: flight.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::Converted { new_return_tick },
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_spatial_types::CancelFlightRef {
+        flight: Some(factory_spatial::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),

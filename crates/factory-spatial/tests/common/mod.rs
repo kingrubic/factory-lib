@@ -33,9 +33,8 @@ use factory_core::world::mutation::{OpResult, SegmentMutationBatch};
 use factory_core::world::segment::Segment;
 use factory_core::world::{StationSpec, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{
-    DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition, WorldCoords,
-};
+use factory_spatial::{FlightDirection, FlightInfo};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId, ITEM_SIZE,
     ItemType, Power, PowerConsumerId, PowerNetworkRef, PowerNodeRef, RequestId, SegmentId,

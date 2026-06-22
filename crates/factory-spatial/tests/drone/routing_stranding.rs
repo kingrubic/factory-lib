@@ -23,8 +23,9 @@
 
 use factory_core::logistics::SlotLimitConfig;
 use factory_core::world::{SegmentMutationBatch, Universe};
+use factory_spatial::FlightDirection;
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{FlightDirection, GlobalPosition, WorldCoords};
+use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{ItemType, SegmentId, StationId, StationSlotId};
 
 use crate::common::{

@@ -29,9 +29,9 @@
 // API parity — consumers see `factory_spatial_protocol::mutation::*`.
 pub use factory_spatial::mutation;
 
+pub use factory_spatial::{CancelFlightRef, CancelOp};
+pub use factory_spatial::{CapacityUpdate, DemandExpired, FlightInfo};
 pub use factory_spatial::{SpatialSnapshot, SpatialUniverseContext, SpatialWorldBundle};
-pub use factory_spatial_types::{CancelFlightRef, CancelOp};
-pub use factory_spatial_types::{CapacityUpdate, DemandExpired, FlightInfo};
 
 use factory_spatial::mutation::AppliedSpatialSegmentMutation;
 use factory_types::{Ticks, WorldId};
@@ -438,8 +438,8 @@ mod tests {
     /// byte-for-byte. Catches schema regressions on the wire shape.
     #[test]
     fn drone_segment_outputs_rkyv_roundtrip() {
+        use factory_spatial::{FlightDirection, FlightInfo};
         use factory_spatial_types::GlobalPosition;
-        use factory_spatial_types::{FlightDirection, FlightInfo};
         use factory_types::{
             DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
             TransportMode,

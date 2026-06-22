@@ -1828,8 +1828,8 @@ fn demand_for_segment(
     network_id: DroneNetworkId,
     segment: SegmentId,
     sequence: u32,
-) -> factory_spatial_types::DemandRequest {
-    factory_spatial_types::DemandRequest {
+) -> factory_spatial::DemandRequest {
+    factory_spatial::DemandRequest {
         request_id: factory_types::RequestId::from_segment(segment, sequence),
         network_id,
         demander: factory_types::StationRef {

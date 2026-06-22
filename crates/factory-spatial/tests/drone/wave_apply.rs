@@ -33,9 +33,10 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::{
     BeltEndpointRef, PendingEdgeSpec, SegmentMutationBatch, StationSpec,
 };
+use factory_spatial::FlightDisposition;
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{CancelFlightRef, CancelOp};
-use factory_spatial_types::{DroneModeConfig, FlightDisposition, GlobalPosition, WorldCoords};
+use factory_spatial::{CancelFlightRef, CancelOp};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, SegmentId, SlotLimitConfigId, StationGeneration,
     StationId, StationRef, StationSlotId, StorageId, StorageRef, TICK_NEVER, TransportMode,

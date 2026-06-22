@@ -5331,7 +5331,8 @@ fn factory_cache_buffer_push_visible_same_frame() {
 fn drone_count_cache_refresh_after_dispatch_and_return() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition};
+    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
     };
@@ -5550,7 +5551,8 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 fn demander_cache_refresh_after_cross_segment_push_deposit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition};
+    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
     };

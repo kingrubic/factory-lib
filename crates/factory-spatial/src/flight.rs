@@ -8,8 +8,7 @@ use factory_types::{
 };
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 
-use factory_spatial_types::CancelFlightRef;
-use factory_spatial_types::FlightDirection;
+use crate::messages::{CancelFlightRef, FlightDirection};
 
 // =============================================================================
 // Flight Request
@@ -115,7 +114,7 @@ pub struct ObservedFlightState {
 #[derive(Debug, Clone, Copy)]
 pub struct FlightCleanupEntry {
     /// Network-local identifier of the cancelled flight. Carried so
-    /// the wire-side [`factory_spatial_types::DemandExpired`] can
+    /// the wire-side [`crate::messages::DemandExpired`] can
     /// name the affected flight; per-segment apply queues key drop
     /// operations on `(network_id, flight_id)`.
     pub flight_id: FlightId,
@@ -129,7 +128,7 @@ pub struct FlightCleanupEntry {
     /// already been delivered and this field is informational only.
     pub demander_segment: SegmentId,
     /// Network the cancelled flight belonged to. Carried so the
-    /// [`CancelOp`](factory_spatial_types::CancelOp) payload can name
+    /// [`CancelOp`](crate::messages::CancelOp) payload can name
     /// its source network.
     pub network_id: DroneNetworkId,
     /// New `arrival_tick` set by the cleanup pass when the flight is
@@ -156,7 +155,7 @@ pub struct FlightCleanupEntry {
 /// flight that touched the removed station.
 ///
 /// Internal — the wire-side counterpart is
-/// [`factory_spatial_types::FlightDisposition`], which is a superset
+/// [`crate::messages::FlightDisposition`], which is a superset
 /// (it adds `AgedOut` for pre-dispatch / age-based expiries that have
 /// no flight to clean up). `cleanup_for_removed_station` only ever
 /// returns one of the three variants below.

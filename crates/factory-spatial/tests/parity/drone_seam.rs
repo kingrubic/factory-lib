@@ -16,7 +16,7 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::wake_trace;
 use factory_core::world::{SegmentMutationBatch, Universe};
 use factory_spatial::SpatialSim;
-use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
+use factory_spatial::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial_types::{GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, Power, RequestId, ScheduledMutationHandle, SegmentId,

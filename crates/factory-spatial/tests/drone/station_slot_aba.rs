@@ -35,8 +35,9 @@
 use factory_core::drone::{StationConfig, StationSlotConfig};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
+use factory_spatial::{FlightDirection, FlightDisposition};
 use factory_spatial::{NetworkOutputs, SpatialSim};
-use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightDisposition, GlobalPosition};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, PowerConsumerId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
 };
@@ -264,14 +265,14 @@ fn t1_energy_cancel_release_skipped_on_aba() {
 
     // Queue a cancel for flight_A BEFORE its dispatch_tick.
     let cancel_apply_tick = current + 1;
-    spatial.queue_cancel(factory_spatial_types::CancelOp {
+    spatial.queue_cancel(factory_spatial::CancelOp {
         correlation: flight_a.request_id,
         network_id: flight_a.network_id,
         flight_id: flight_a.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_spatial_types::CancelFlightRef {
+        flight: Some(factory_spatial::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),
@@ -1250,14 +1251,14 @@ fn t7_item_outgoing_cancel_release_skipped_on_aba() {
 
     // Cancel flight_A BEFORE its dispatch_tick.
     let cancel_apply_tick = current + 1;
-    spatial.queue_cancel(factory_spatial_types::CancelOp {
+    spatial.queue_cancel(factory_spatial::CancelOp {
         correlation: flight_a.request_id,
         network_id: flight_a.network_id,
         flight_id: flight_a.flight_id,
         demander_segment: demander_seg,
         disposition: FlightDisposition::OwnerKilledOutbound,
         apply_at_tick: cancel_apply_tick,
-        flight: Some(factory_spatial_types::CancelFlightRef {
+        flight: Some(factory_spatial::CancelFlightRef {
             src_segment: supplier_seg,
             dst_segment: demander_seg,
             src_station: StationId::new(0),

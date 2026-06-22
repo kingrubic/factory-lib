@@ -230,7 +230,7 @@ fn drone_parallel_trajectory_matches_sequential() {
 /// in the same within-batch order.
 #[test]
 fn duplicate_same_key_capacity_updates_resolve_by_position_any_worker_count() {
-    use factory_spatial_types::CapacityUpdate;
+    use factory_spatial::CapacityUpdate;
     use factory_types::{DroneNetworkId, StationId, StationRef, StationSlotId};
 
     let mut observed = Vec::new();

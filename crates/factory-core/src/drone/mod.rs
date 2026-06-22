@@ -11,7 +11,8 @@
 //!   (lives in the `factory-spatial` crate)
 //! - `DroneNetwork` - Network-scoped supply/demand matching
 //!   (in `factory-spatial`)
-//! - [`Messages`](factory_spatial_types::messages) - IPC message types for queue-based communication
+//! - `messages` - IPC message types for queue-based communication
+//!   (in `factory-spatial`)
 //! - `SupplierCache` - Network-level supplier capacity cache
 //!   (in `factory-spatial`)
 //! - `DroneQueues` - Double-buffered IPC between segments and networks
@@ -83,8 +84,8 @@
 //! The reverse direction (network-to-segment per-flight side-effects)
 //! flows through the [`SegmentPortState`](crate::drone::SegmentPortState)-owned
 //! tick-keyed generic effect-apply queue populated from
-//! [`messages::FlightInfo`](factory_spatial_types::messages::FlightInfo)
-//! broadcasts — see
+//! `FlightInfo` broadcasts (the drone wire enum lives in
+//! `factory-spatial`) — see
 //! [`SegmentPortState::enqueue_effect`](crate::drone::SegmentPortState::enqueue_effect)
 //! +
 //! [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)

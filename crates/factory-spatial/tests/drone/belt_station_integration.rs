@@ -8,10 +8,8 @@ use factory_core::world::mutation::{
 };
 use factory_core::world::{StorageSpec, Universe};
 use factory_spatial::{CAPACITY_BROADCAST_INTERVAL, SpatialSim, TransportCostConfig};
-use factory_spatial_types::{CancelFlightRef, CancelOp};
-use factory_spatial_types::{
-    DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
-};
+use factory_spatial::{CancelFlightRef, CancelOp, FlightDirection, FlightDisposition, FlightInfo};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FactoryId, FlightId, ItemType, PowerNetworkRef, PowerNodeRef, RequestId,
     SegmentId, SlotLimitConfigId, StationId, StationRef, StationSlotId, StorageId, StorageRef,

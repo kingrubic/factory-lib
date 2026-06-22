@@ -10,8 +10,8 @@
 use std::collections::BTreeMap;
 use std::collections::btree_map::Entry;
 
+use crate::messages::CapacityUpdate;
 use crate::transport::TransportDistance;
-use factory_spatial_types::CapacityUpdate;
 use factory_spatial_types::{Fixed, GlobalPosition};
 use factory_types::{
     CompactEnergy, ItemType, StationRef, StationSlotId, Ticks, TransportMode, tick_is_after,

@@ -9,8 +9,8 @@
 //! owns and the embedder fans out to clients; it never names the wire
 //! envelopes.
 
+use crate::messages::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
 use crate::network::CancelBatch;
-use factory_spatial_types::{CapacityUpdate, DemandRequest, DispatchFailure, FlightInfo};
 use factory_types::DroneNetworkId;
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;

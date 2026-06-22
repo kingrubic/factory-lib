@@ -16,8 +16,9 @@ use factory_core::world::Universe;
 use factory_core::world::mutation::SegmentMutationBatch;
 use factory_spatial::SpatialSim;
 use factory_spatial::drone_coord::NetworkOutputs;
-use factory_spatial_types::{CancelFlightRef, CancelOp};
-use factory_spatial_types::{FlightDirection, FlightDisposition, FlightInfo, GlobalPosition};
+use factory_spatial::{CancelFlightRef, CancelOp};
+use factory_spatial::{FlightDirection, FlightDisposition, FlightInfo};
+use factory_spatial_types::GlobalPosition;
 use factory_types::{
     DroneNetworkId, FlightId, ItemType, RequestId, SegmentId, StationId, StationRef, StationSlotId,
     TransportMode,

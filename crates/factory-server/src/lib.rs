@@ -5010,9 +5010,9 @@ struct BucketedDroneOutputs {
     /// — never the render-only `active_flights` registry). For
     /// `AgedOut` (`flight: None`) we fall back to `demander_segment`'s
     /// world.
-    demand_expirations: BTreeMap<WorldId, Vec<factory_spatial_types::CancelOp>>,
+    demand_expirations: BTreeMap<WorldId, Vec<factory_spatial::CancelOp>>,
     /// Broadcast-per-flight `FlightInfo` payloads.
-    flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>>,
+    flights: BTreeMap<WorldId, Vec<factory_spatial::FlightInfo>>,
 }
 
 /// Pre-buckets [`NetworkOutputs`] by owning
@@ -5022,7 +5022,7 @@ fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &NetworkOutputs,
 ) -> BucketedDroneOutputs {
-    let mut flights: BTreeMap<WorldId, Vec<factory_spatial_types::FlightInfo>> = BTreeMap::new();
+    let mut flights: BTreeMap<WorldId, Vec<factory_spatial::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
         let src_world = universe.world_for_segment(flight.src.segment);
         let dst_world = universe.world_for_segment(flight.dst.segment);
@@ -5036,8 +5036,7 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
-    let mut demand_expirations: BTreeMap<WorldId, Vec<factory_spatial_types::CancelOp>> =
-        BTreeMap::new();
+    let mut demand_expirations: BTreeMap<WorldId, Vec<factory_spatial::CancelOp>> = BTreeMap::new();
     for cancel in &network_outputs.demand_expirations {
         // Fan out to both endpoint worlds from the op's own
         // emission-composed flight ref —
@@ -5087,14 +5086,14 @@ fn bucket_drone_outputs_by_world(
 /// slice (every supplier world is materialized ⇒ regenerated locally), as does
 /// a client with no drone coupling to any unheld supplier world.
 fn filter_capacity_updates_for_client(
-    capacity_updates: &[factory_spatial_types::CapacityUpdate],
+    capacity_updates: &[factory_spatial::CapacityUpdate],
     state: &ClientState,
     world_member_networks: &BTreeMap<
         WorldId,
         std::collections::BTreeSet<factory_types::DroneNetworkId>,
     >,
     universe: &Universe,
-) -> Arc<[factory_spatial_types::CapacityUpdate]> {
+) -> Arc<[factory_spatial::CapacityUpdate]> {
     if capacity_updates.is_empty() {
         return Arc::from(Vec::new());
     }
@@ -5110,7 +5109,7 @@ fn filter_capacity_updates_for_client(
     if held_networks.is_empty() {
         return Arc::from(Vec::new());
     }
-    let filtered: Vec<factory_spatial_types::CapacityUpdate> = capacity_updates
+    let filtered: Vec<factory_spatial::CapacityUpdate> = capacity_updates
         .iter()
         .copied()
         .filter(|u| {
@@ -5151,7 +5150,7 @@ fn filter_drone_outputs_for_client(
     // once. Order across the union of buckets is stable because
     // BTreeMap iterates in WorldId order and we walk
     // `assigned_worlds` in caller-supplied order.
-    let mut flights: Vec<factory_spatial_types::FlightInfo> = Vec::new();
+    let mut flights: Vec<factory_spatial::FlightInfo> = Vec::new();
     let mut seen_flights: std::collections::BTreeSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
@@ -5174,14 +5173,14 @@ fn filter_drone_outputs_for_client(
     // disposition)` alone would collapse DISTINCT same-tick `AgedOut`
     // cancels, which all share `FlightId::NONE`, leaking every
     // demander after the first on multi-expiry ticks.
-    let mut demand_expirations: Vec<factory_spatial_types::CancelOp> = Vec::new();
+    let mut demand_expirations: Vec<factory_spatial::CancelOp> = Vec::new();
     let mut seen_expirations: std::collections::HashSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
         factory_types::RequestId,
         factory_types::SegmentId,
         factory_types::Ticks,
-        factory_spatial_types::FlightDisposition,
+        factory_spatial::FlightDisposition,
     )> = std::collections::HashSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.demand_expirations.get(w) {
@@ -8621,8 +8620,8 @@ mod tests {
     /// demander after the first — if that regresses, this test trips.
     #[test]
     fn multi_aged_out_cancels_fan_out_distinctly() {
-        use factory_spatial_types::CancelOp;
-        use factory_spatial_types::FlightDisposition;
+        use factory_spatial::CancelOp;
+        use factory_spatial::FlightDisposition;
         use factory_types::{DroneNetworkId, FlightId, RequestId};
 
         let mut universe = Universe::new();

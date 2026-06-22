@@ -6113,7 +6113,8 @@ mod world_removal_cascade_wire_routing {
     use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
     use factory_core::world::segment::Segment;
     use factory_protocol::mutation::UniverseOp;
-    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightDisposition};
+    use factory_spatial::{FlightDirection, FlightDisposition};
+    use factory_spatial_types::DroneModeConfig;
     use factory_spatial_types::{GlobalPosition, WorldCoords};
     use factory_types::{
         BeltDistance, BeltId, BeltSpeed, CompactPower, DroneNetworkId, FactoryId, FlightId,

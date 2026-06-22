@@ -26,11 +26,11 @@
 //! [`SpatialSim::apply_spatial_world_bundle`]: crate::sim::SpatialSim::apply_spatial_world_bundle
 
 use crate::drone_coord::NetworkOutputs;
+use crate::messages::CancelOp;
 use crate::network::DroneNetwork;
 use crate::segment_spatial_state::SegmentSpatialState;
 use crate::sim::ActiveFlight;
 use crate::transport_cost::TransportCostConfigRegistry;
-use factory_spatial_types::CancelOp;
 use factory_types::{DroneNetworkId, SegmentId, Ticks, WorldId};
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use std::collections::BTreeMap;

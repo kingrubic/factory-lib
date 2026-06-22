@@ -78,9 +78,8 @@ pub struct SegmentPortState {
     /// Addons are pure producers on this channel. Cancellations sweep
     /// through [`SegmentPortState::sweep_effects`] (addon `pre_core`
     /// work, always before the wave drain), with optional re-queue at
-    /// `new_return_tick` for the
-    /// [`factory_spatial_types::FlightDisposition::Converted`]
-    /// disposition.
+    /// `new_return_tick` for the `FlightDisposition::Converted`
+    /// disposition (the wire enum lives in `factory-spatial`).
     ///
     /// **BTreeMap** for deterministic iteration order across server
     /// and client mirrors. Inner `Vec` order is retained — within a

@@ -12,6 +12,10 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
+use crate::messages::{
+    CancelFlightRef, CancelOp, CapacityUpdate, DemandExpired, FlightDirection, FlightDisposition,
+    FlightInfo,
+};
 use factory_core::drone::effect::StructuralEvent;
 use factory_core::drone::effect::{CoreEffect, CorePort, EffectKind, EnqueuedEffect};
 use factory_core::drone::station::StationSlotOps;
@@ -21,10 +25,7 @@ use factory_core::world::{
     CommitFailures, CommitResult, DroneCountChange, PendingStationId, Segment,
     SegmentMutationBatch, Universe,
 };
-use factory_spatial_types::{CancelFlightRef, CancelOp, CapacityUpdate};
-use factory_spatial_types::{
-    DemandExpired, DroneModeConfig, FlightDirection, FlightDisposition, FlightInfo, GlobalPosition,
-};
+use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::{
     DroneNetworkId, FlightId, PortId, RequestId, ScheduledMutationHandle, SegmentId,
     StationGeneration, StationId, StationRef, StationSlotId, Ticks, TransportCostConfigId,
@@ -376,7 +377,7 @@ pub struct ActiveFlight {
 /// Renderer-visible lifecycle of a flight in [`ActiveFlight`].
 ///
 /// Mirrors the disposition matrix in
-/// [`factory_spatial_types::FlightDisposition`]:
+/// [`crate::messages::FlightDisposition`]:
 ///
 /// * `Active` — flight in progress per the original `FlightInfo` ticks.
 /// * `ConvertedReturning { new_return_tick }` — owner→destination
@@ -2660,7 +2661,7 @@ impl SpatialSim {
     /// the `(station_ref, network_id)` pairs are collected in
     /// deterministic order ⇒ a deterministic `cleanup_*` call sequence.
     ///
-    /// [`DemandExpired`]: factory_spatial_types::DemandExpired
+    /// [`DemandExpired`]: crate::messages::DemandExpired
     pub fn cascade_drone_state_for_removed_world(&mut self, core: &Universe, world_id: WorldId) {
         // Between-tick ingress: with a scheduler job in flight the
         // worker owns DroneNetwork state — see the panic-poisoning
@@ -3949,7 +3950,7 @@ impl SpatialSim {
         // perturb). The post-gen broadcast above has fully completed
         // (broadcast-barrier return), so every segment's demand-gen /
         // rebroadcast output is visible here.
-        let mut all_capacity_updates: Vec<factory_spatial_types::CapacityUpdate> = Vec::new();
+        let mut all_capacity_updates: Vec<crate::messages::CapacityUpdate> = Vec::new();
         for (seg_id, _segment_arc) in core.all_segments_with_ids() {
             all_capacity_updates.extend(
                 self.segment_spatial

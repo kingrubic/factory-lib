@@ -22,10 +22,10 @@
 //! small, fast test.
 
 use factory_core::world::Universe;
+use factory_spatial::{CancelFlightRef, CancelOp};
+use factory_spatial::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_spatial::{FlightStatus, SpatialSim};
 use factory_spatial_types::GlobalPosition;
-use factory_spatial_types::{CancelFlightRef, CancelOp};
-use factory_spatial_types::{DemandExpired, FlightDirection, FlightDisposition, FlightInfo};
 use factory_types::{
     DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
     TransportMode,
@@ -428,9 +428,9 @@ fn snapshot_preserves_drone_pipeline_delay() {
 /// single `OwnerKilledReturning` `DemandExpired` is emitted.
 #[test]
 fn cleanup_for_removed_station_emits_owner_killed_returning() {
+    use factory_spatial::CapacityUpdate;
     use factory_spatial::DroneNetwork;
     use factory_spatial::transport_cost::TransportCostConfig;
-    use factory_spatial_types::CapacityUpdate;
     use factory_types::{RequestId, TransportCostConfigId};
 
     let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
@@ -466,7 +466,7 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
     };
     network.ingest_capacity_updates(&[cap]);
 
-    let demand = factory_spatial_types::DemandRequest {
+    let demand = factory_spatial::DemandRequest {
         request_id: RequestId::new(0, 0, 1),
         network_id: DroneNetworkId(0),
         demander,
@@ -513,9 +513,9 @@ fn cleanup_for_removed_station_emits_owner_killed_returning() {
 /// silently returned false, but Pickup/Delivery still fired (ghost cargo).
 #[test]
 fn supplier_cache_reservation_blocks_push_over_scheduling() {
+    use factory_spatial::CapacityUpdate;
     use factory_spatial::DroneNetwork;
     use factory_spatial::transport_cost::TransportCostConfig;
-    use factory_spatial_types::CapacityUpdate;
     use factory_types::{CompactEnergy, ItemType, RequestId, TransportCostConfigId};
 
     let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
@@ -556,7 +556,7 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
     network.ingest_capacity_updates(&[cap]);
 
     // Two PUSH demands from different demanders (no demander drones).
-    let demand1 = factory_spatial_types::DemandRequest {
+    let demand1 = factory_spatial::DemandRequest {
         request_id: RequestId::new(0, 0, 1),
         network_id: DroneNetworkId(0),
         demander: demander1,
@@ -569,7 +569,7 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
         available_global_drones: 0,
         available_energy: 0,
     };
-    let demand2 = factory_spatial_types::DemandRequest {
+    let demand2 = factory_spatial::DemandRequest {
         request_id: RequestId::new(0, 0, 2),
         demander: demander2,
         ..demand1
@@ -593,9 +593,9 @@ fn supplier_cache_reservation_blocks_push_over_scheduling() {
 /// demands report `has_available_local_drone == true` and both match.
 #[test]
 fn demander_reservation_blocks_pull_over_scheduling() {
+    use factory_spatial::CapacityUpdate;
     use factory_spatial::DroneNetwork;
     use factory_spatial::transport_cost::TransportCostConfig;
-    use factory_spatial_types::CapacityUpdate;
     use factory_types::{ItemType, RequestId, TransportCostConfigId};
 
     let mut network = DroneNetwork::new(DroneNetworkId(0), TransportCostConfigId(0));
@@ -649,7 +649,7 @@ fn demander_reservation_blocks_pull_over_scheduling() {
 
     // Two PULL demands from the SAME demander, each saying
     // "I have 1 local drone" (the demander's actual state).
-    let make_demand = |req_id, slot| factory_spatial_types::DemandRequest {
+    let make_demand = |req_id, slot| factory_spatial::DemandRequest {
         request_id: req_id,
         network_id: DroneNetworkId(0),
         demander,

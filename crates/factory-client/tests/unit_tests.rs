@@ -2574,7 +2574,8 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
-    use factory_spatial_types::{DroneModeConfig, FlightDirection, FlightInfo};
+    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_spatial_types::DroneModeConfig;
     use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         DroneNetworkId, FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId,
@@ -2826,10 +2827,9 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     // `factory_core::world::SegmentOp`); reuse it for the wire-scheduled
     // remove/add ops.
     use factory_protocol::ScheduledMutationOrigin;
+    use factory_spatial::{FlightDirection, FlightInfo};
     use factory_spatial_protocol::DroneSegmentOutputs;
-    use factory_spatial_types::{
-        DroneModeConfig, FlightDirection, FlightInfo, GlobalPosition, LocalCoords, WorldCoords,
-    };
+    use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
     };

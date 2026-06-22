@@ -246,9 +246,3 @@ impl DroneModeConfig {
         Self { drone_count }
     }
 }
-
-/// IPC message types for queue-based drone logistics — kept in this
-/// leaf crate so the closed core can name the drone/spatial wire enums
-/// without a spatial dep.
-pub mod messages;
-pub use messages::*;

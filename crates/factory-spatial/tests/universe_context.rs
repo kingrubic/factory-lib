@@ -38,8 +38,8 @@ fn seeded_server_universe() -> (Universe, SpatialSim) {
     // projection round-trip has something to carry. Build the
     // FlightInfo directly (bypassing the scheduler) — this test
     // exercises the wire shape, not the simulation.
+    use factory_spatial::{FlightDirection, FlightInfo};
     use factory_spatial_types::GlobalPosition;
-    use factory_spatial_types::{FlightDirection, FlightInfo};
     use factory_types::{
         DroneNetworkId, FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId,
         TransportMode,
