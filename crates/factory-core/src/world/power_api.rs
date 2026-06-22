@@ -2476,7 +2476,12 @@ impl World {
 
     /// Drains energy from an active power buffer.
     ///
-    /// Returns `Ok(())` if the full amount was consumed.
+    /// Returns `Ok(())` if the full amount was consumed, or
+    /// [`ActivePowerBufferError`] if the buffer is missing or holds less than
+    /// `amount`. This strict variant backs the client/host prediction path;
+    /// the out-of-band combat seam uses
+    /// [`Self::drain_active_power_buffer_best_effort`]. The actual subtraction
+    /// is shared with the best-effort variant (single lookup site).
     pub fn drain_active_power_buffer(
         &mut self,
         id: ActivePowerBufferId,
@@ -2485,16 +2490,80 @@ impl World {
         if !self.active_power_buffer_arrays.is_valid(id) {
             return Err(ActivePowerBufferError::BufferNotFound(id));
         }
-        let idx = id.idx();
-        if self.active_power_buffer_arrays.charge[idx] >= amount {
-            self.active_power_buffer_arrays.charge[idx] -= amount;
-            Ok(())
-        } else {
-            Err(ActivePowerBufferError::InsufficientCharge {
-                available: self.active_power_buffer_arrays.charge[idx],
+        let available = self.active_power_buffer_arrays.charge[id.idx()];
+        if available < amount {
+            return Err(ActivePowerBufferError::InsufficientCharge {
+                available,
                 requested: amount,
-            })
+            });
         }
+        let drained = self.drain_active_power_buffer_best_effort(id, amount);
+        debug_assert_eq!(drained, amount, "guarded by the available >= amount check");
+        Ok(())
+    }
+
+    /// Best-effort, infallible-at-apply drain of an active power buffer:
+    /// debits `min(amount, charge)` and returns the amount actually drained
+    /// (0 for an invalid/tombstoned id — stale-id calls silently no-op).
+    ///
+    /// This is the **out-of-band consumer** seam (a combat turret draining
+    /// its battery, the energy analog of a best-effort `StoragePull`). Unlike
+    /// the strict [`Self::drain_active_power_buffer`] — which the client/host
+    /// prediction path uses and which *fails* on insufficient charge — this
+    /// clamps, making `PowerTopologyOp::DrainActivePowerBuffer` qualify for the
+    /// world-tier `Immediate` apply-latency lane (`factory_server`'s
+    /// `world_batch_floor` §3.1 #4: best-effort / infallible-at-apply). The
+    /// turret reads `active_power_buffer_charge` from its snapshot each tick,
+    /// so a stale over-read merely clamps here rather than erroring.
+    ///
+    /// This does **no** generation check — the wire path uses
+    /// [`Self::drain_active_power_buffer_checked`] for that. Direct callers
+    /// already hold a fresh id.
+    pub fn drain_active_power_buffer_best_effort(
+        &mut self,
+        id: ActivePowerBufferId,
+        amount: CompactEnergy,
+    ) -> CompactEnergy {
+        if !self.active_power_buffer_arrays.is_valid(id) {
+            return 0;
+        }
+        let idx = id.idx();
+        let drained = amount.min(self.active_power_buffer_arrays.charge[idx]);
+        self.active_power_buffer_arrays.charge[idx] -= drained;
+        drained
+    }
+
+    /// Generation-gated best-effort drain — the apply-time defense for the
+    /// out-of-band combat drain, the world-tier analog of the segment tier's
+    /// #119 station-generation gate.
+    ///
+    /// If `claimed_generation` does not match the live slot generation (the
+    /// buffer was removed and the slot reused by a *new* active power buffer
+    /// between the consumer's read and this apply), the drain is **skipped**
+    /// — it debits nothing and returns 0 — so a stale combat drain never
+    /// touches the new occupant. On a match (or a still-live original) it
+    /// delegates to [`Self::drain_active_power_buffer_best_effort`]. Returns
+    /// the amount actually drained.
+    pub fn drain_active_power_buffer_checked(
+        &mut self,
+        id: ActivePowerBufferId,
+        claimed_generation: u16,
+        amount: CompactEnergy,
+    ) -> CompactEnergy {
+        // `check_tombstoned_generation` folds the liveness check and the
+        // generation comparison; an Err means tombstoned OR reused-with-a-
+        // different-generation. Either way, skip (best-effort, no failure).
+        if crate::world::ref_validation::check_tombstoned_generation(
+            &self.active_power_buffer_arrays,
+            id,
+            id,
+            claimed_generation,
+        )
+        .is_err()
+        {
+            return 0;
+        }
+        self.drain_active_power_buffer_best_effort(id, amount)
     }
 
     /// Returns info about an active power buffer.

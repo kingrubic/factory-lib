@@ -984,6 +984,31 @@ impl<'a> WorldMut<'a> {
         self.world_data_mut().drain_active_power_buffer(id, amount)
     }
 
+    /// Best-effort, infallible-at-apply drain (the out-of-band combat-turret
+    /// seam): clamps to current charge and returns the amount drained. See
+    /// [`World::drain_active_power_buffer_best_effort`](crate::world::World::drain_active_power_buffer_best_effort).
+    pub fn drain_active_power_buffer_best_effort(
+        &mut self,
+        id: ActivePowerBufferId,
+        amount: CompactEnergy,
+    ) -> CompactEnergy {
+        self.world_data_mut()
+            .drain_active_power_buffer_best_effort(id, amount)
+    }
+
+    /// Generation-gated best-effort drain (the wire-apply path for the combat
+    /// drain): skips on a stale/reused-slot generation. See
+    /// [`World::drain_active_power_buffer_checked`](crate::world::World::drain_active_power_buffer_checked).
+    pub fn drain_active_power_buffer_checked(
+        &mut self,
+        id: ActivePowerBufferId,
+        claimed_generation: u16,
+        amount: CompactEnergy,
+    ) -> CompactEnergy {
+        self.world_data_mut()
+            .drain_active_power_buffer_checked(id, claimed_generation, amount)
+    }
+
     // -------------------------------------------------------------------------
     // Cyclic generators.
     // -------------------------------------------------------------------------

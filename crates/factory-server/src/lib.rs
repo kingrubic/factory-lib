@@ -827,13 +827,16 @@ pub struct ServerSubsystem {
     /// `UpdateResearchBlocked` is a **universe-tier** mutation; its pipeline
     /// keeps this single fixed floor untouched, so its guard holds. The
     /// `Immediate` lane ([`IMMEDIATE_APPLY_LATENCY`], via
-    /// [`segment_batch_floor`]) is a **second *fixed* lane on the segment
-    /// tier only** — not a variable/RTT floor — so schedule-order=apply-order
-    /// still holds *within* each lane. Cross-lane segment reordering is safe
-    /// because the only `Immediate` ops (`WithdrawEnergy` / `StoragePull`) are
-    /// best-effort, clamped, reserve-free, allocate no cross-batch handles,
-    /// and are #119-generation-gated — no segment-tier guard depends on a
-    /// global cross-family segment apply order. See
+    /// [`segment_batch_floor`] on the segment tier and [`world_batch_floor`]
+    /// on the world-power-topology tier) is a **second *fixed* lane** — not a
+    /// variable/RTT floor — so schedule-order=apply-order still holds *within*
+    /// each lane. Cross-lane reordering is safe because every `Immediate` op
+    /// (the segment-tier `StoragePull`, the world-tier `DrainActivePowerBuffer`)
+    /// is best-effort, clamped, reserve-free, and allocates no cross-batch
+    /// handles — no tier guard depends on a global cross-family apply order, and
+    /// each op's target is generation-gated at apply against slot reuse
+    /// (`StoragePull` via the #119 station-generation gate; the drain via
+    /// `drain_active_power_buffer_checked`'s buffer-generation gate). See
     /// `docs/plans/combat-seam-latency-tiers.md` §5.3.
     min_apply_latency: Ticks,
     /// Monotonic sequence counter for server-origin
@@ -1165,6 +1168,36 @@ pub const IMMEDIATE_APPLY_LATENCY: Ticks = 1;
 /// the universe tier (e.g. `UpdateResearchBlocked`'s single-slot-target
 /// guard) keeps its single fixed floor untouched.
 fn segment_batch_floor(ops: &[SegmentOp], scheduled_floor: Ticks) -> Ticks {
+    let all_immediate = !ops.is_empty()
+        && ops
+            .iter()
+            .all(|op| op.latency_class() == LatencyClass::Immediate);
+    if all_immediate {
+        IMMEDIATE_APPLY_LATENCY
+    } else {
+        scheduled_floor
+    }
+}
+
+/// The apply-latency floor for a **world-power-topology** batch, by its op set
+/// (#186) — the world-tier sibling of [`segment_batch_floor`].
+///
+/// Returns [`IMMEDIATE_APPLY_LATENCY`] iff the batch is **non-empty and every
+/// op is [`LatencyClass::Immediate`]** ([`PowerTopologyOp::latency_class`]) —
+/// i.e. an all-`DrainActivePowerBuffer` batch, the combat out-of-band
+/// consumer's energy debit against a turret's **active power buffer**. Any
+/// topology op (add/remove/attach/detach/connect/disconnect) pulls the whole
+/// atomic batch back onto `scheduled_floor`.
+///
+/// This is the same *fixed* second lane the segment tier got: within each lane
+/// schedule-order = apply-order still holds. The drain is best-effort, clamped,
+/// and reserve-free; a stale-but-reused buffer slot is caught at apply by
+/// `drain_active_power_buffer_checked`'s generation gate (the world-tier analog
+/// of the #119 station-generation gate). Only **server-origin** world batches
+/// (`schedule_server_power_topology`) ride this lane; client/player-origin
+/// world mutations keep the full floor (the out-of-band combat consumer that
+/// motivates the lane is server-origin). See [`PowerTopologyOp::latency_class`].
+fn world_batch_floor(ops: &[PowerTopologyOp], scheduled_floor: Ticks) -> Ticks {
     let all_immediate = !ops.is_empty()
         && ops
             .iter()
@@ -1823,7 +1856,12 @@ impl ServerSubsystem {
         }
 
         let current = universe.current_tick();
-        let floor = self.effective_floor();
+        // #186: an all-`Immediate` world batch (best-effort
+        // `DrainActivePowerBuffer` — a turret draining its active power buffer)
+        // rides the lockstep floor; any topology op pulls it onto the
+        // reconfiguration floor. The caller-requested `delay` still wins when
+        // larger (an upper layer may deliberately schedule further out).
+        let floor = world_batch_floor(&ops, self.effective_floor());
         let effective_delay = delay.max(floor);
         if delay < floor {
             debug!(
@@ -3486,8 +3524,9 @@ fn reconfig_conflict_in_batch(
             // Station-granularity: any slot on the station (a station-wide op).
             SegmentOp::SetStationSlotLimitConfigId { station, .. } => existing(segment, station)
                 .and_then(|r| spatial.station_reconfig_pending(r, current_tick)),
-            // `WithdrawEnergy` falls through as non-conflicting for phase 1
-            // (#186 phase 2 refines this).
+            // Best-effort consumption (`StoragePull`) falls through as
+            // non-conflicting — it touches no slot item *type*, so it cannot
+            // race a reconfiguration. (#186)
             _ => None,
         };
         if let Some(retry_after_tick) = conflict {
@@ -3566,9 +3605,9 @@ fn handle_client_mutation_impl(
     // Schedule the mutation
     let current = universe.current_tick();
 
-    // #186 phase 2: an all-`Immediate` batch (best-effort consumption —
-    // `WithdrawEnergy` / `StoragePull`) applies at the lockstep floor; any
-    // `Scheduled` op pulls the whole batch onto the reconfiguration floor.
+    // #186 phase 2: an all-`Immediate` segment batch (best-effort consumption
+    // — `StoragePull`) applies at the lockstep floor; any `Scheduled` op pulls
+    // the whole batch onto the reconfiguration floor.
     let delay = segment_batch_floor(&request.operations, server.effective_floor());
     let apply_at_tick = current + delay;
 
@@ -3713,6 +3752,12 @@ fn handle_client_power_topology_impl(
     };
 
     let current = universe.current_tick();
+    // Client/player-origin world mutations always keep the full reconfiguration
+    // floor — they do NOT get the `Immediate` lane (`world_batch_floor`, unlike
+    // the segment tier's client path). The world `Immediate` lane exists solely
+    // for the out-of-band combat consumer's `DrainActivePowerBuffer`, which is
+    // server-origin (`schedule_server_power_topology`); there is no player-origin
+    // consumer that needs sub-floor latency, so this path stays conservative.
     let apply_at_tick = current + server.effective_floor();
 
     let handle = server.allocate_handle();
@@ -5318,13 +5363,7 @@ mod tests {
         SlotLimitConfigId, StationGeneration, StationId, StorageGeneration, StorageId,
     };
 
-    // #186 phase 2: the apply-latency-lane classification + floor selection.
-    fn immediate_withdraw_op() -> SegmentOp {
-        SegmentOp::WithdrawEnergy {
-            station: StationIdRef::existing(StationId::new(0), StationGeneration::ZERO),
-            qty: 10,
-        }
-    }
+    // #186: the apply-latency-lane classification + floor selection.
     fn immediate_pull_op() -> SegmentOp {
         SegmentOp::StoragePull {
             storage: StorageIdRef::existing(StorageId::new(0), StorageGeneration::ZERO),
@@ -5338,17 +5377,39 @@ mod tests {
             config_id: SlotLimitConfigId(0),
         }
     }
+    // The combat consumer's energy debit is a world-tier op: a best-effort
+    // drain of a turret's active power buffer.
+    fn immediate_drain_op() -> PowerTopologyOp {
+        PowerTopologyOp::DrainActivePowerBuffer {
+            id: factory_core::world::ActivePowerBufferIdRef::External {
+                id: factory_types::ActivePowerBufferId::new(0),
+                generation: 0,
+            },
+            amount: 50,
+        }
+    }
+    fn scheduled_topology_op() -> PowerTopologyOp {
+        PowerTopologyOp::AddActivePowerBuffer {
+            capacity: 1000,
+            charge_rate: 10,
+        }
+    }
 
     #[test]
     fn latency_class_vets_only_the_narrow_immediate_set() {
+        // Segment tier: only `StoragePull` is Immediate (the ammo pull).
+        assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
+        assert_eq!(scheduled_op().latency_class(), LatencyClass::Scheduled);
+        // World tier: only `DrainActivePowerBuffer` is Immediate (the energy
+        // debit). Buffer lifecycle / topology ops stay Scheduled.
         assert_eq!(
-            immediate_withdraw_op().latency_class(),
+            immediate_drain_op().latency_class(),
             LatencyClass::Immediate
         );
-        assert_eq!(immediate_pull_op().latency_class(), LatencyClass::Immediate);
-        // A non-pull storage op + a structural op stay Scheduled (conservative
-        // default — only WithdrawEnergy / StoragePull are vetted Immediate).
-        assert_eq!(scheduled_op().latency_class(), LatencyClass::Scheduled);
+        assert_eq!(
+            scheduled_topology_op().latency_class(),
+            LatencyClass::Scheduled
+        );
     }
 
     #[test]
@@ -5357,16 +5418,34 @@ mod tests {
 
         // All-Immediate batch → the lockstep floor.
         assert_eq!(
-            segment_batch_floor(&[immediate_withdraw_op(), immediate_pull_op()], sched),
+            segment_batch_floor(&[immediate_pull_op(), immediate_pull_op()], sched),
             IMMEDIATE_APPLY_LATENCY
         );
         // One Scheduled op pulls the whole atomic batch onto the drone floor.
         assert_eq!(
-            segment_batch_floor(&[immediate_withdraw_op(), scheduled_op()], sched),
+            segment_batch_floor(&[immediate_pull_op(), scheduled_op()], sched),
             sched
         );
         // Empty batch is conservatively Scheduled (never the fast lane).
         assert_eq!(segment_batch_floor(&[], sched), sched);
+    }
+
+    #[test]
+    fn world_batch_floor_picks_the_lane() {
+        let sched: Ticks = 7;
+
+        // All-Immediate (drain-only) world batch → the lockstep floor.
+        assert_eq!(
+            world_batch_floor(&[immediate_drain_op(), immediate_drain_op()], sched),
+            IMMEDIATE_APPLY_LATENCY
+        );
+        // A topology op pulls the whole atomic batch onto the floor.
+        assert_eq!(
+            world_batch_floor(&[immediate_drain_op(), scheduled_topology_op()], sched),
+            sched
+        );
+        // Empty batch is conservatively Scheduled.
+        assert_eq!(world_batch_floor(&[], sched), sched);
     }
 
     /// Test sugar wrapper: forwards to

@@ -922,3 +922,117 @@ fn active_power_buffer_info_query() {
     assert_eq!(info.node, Some(node.local));
     assert!(info.network.is_some());
 }
+
+// =========================================================================
+// ABA gate: stale-generation drain against a reused slot (#186 follow-up)
+// =========================================================================
+
+/// The world-tier analog of the #119 station-generation gate: a
+/// `DrainActivePowerBuffer` carrying a STALE generation (its buffer slot was
+/// removed and reused by a NEW active power buffer) MUST be skipped at apply
+/// — `drain_active_power_buffer_checked` debits nothing rather than draining
+/// the new occupant. The control proves the same drain with the CURRENT
+/// generation DOES debit, so the assertion isn't vacuous.
+#[test]
+fn stale_generation_drain_skips_reused_slot() {
+    use factory_core::world::{ActivePowerBufferIdRef, PowerTopologyOp, WorldOp, apply_world_ops};
+    use factory_types::ActivePowerBufferId;
+
+    let mut universe = Universe::new_sequential();
+    let world = universe.add_world(factory_spatial::WorldCoords::default());
+    let node = factory_types::PowerNodeRef::new(
+        world,
+        universe.world_mut(world).unwrap().add_power_node(),
+    );
+    let pg = universe
+        .world_mut(world)
+        .unwrap()
+        .add_passive_generator(1_000_000);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_passive_generator(pg, node)
+        .unwrap();
+
+    // Original buffer at slot 0, generation ZERO; charge it to 200.
+    let buf0 = universe
+        .world_mut(world)
+        .unwrap()
+        .add_active_power_buffer(10_000, 200);
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_active_power_buffer(buf0, node)
+        .unwrap();
+    tick_core(&mut universe);
+
+    // Remove it, then add a NEW buffer that reuses slot 0 with a bumped
+    // generation. The freelist pop returns the just-freed index 0.
+    universe
+        .world_mut(world)
+        .unwrap()
+        .remove_active_power_buffer(buf0)
+        .unwrap();
+    let buf1 = universe
+        .world_mut(world)
+        .unwrap()
+        .add_active_power_buffer(10_000, 200);
+    assert_eq!(
+        buf1,
+        ActivePowerBufferId::new(0),
+        "the new buffer must reuse slot 0 (same index, bumped generation)",
+    );
+    universe
+        .world_mut(world)
+        .unwrap()
+        .attach_active_power_buffer(buf1, node)
+        .unwrap();
+    tick_core(&mut universe);
+
+    let charge_before = universe
+        .world(world)
+        .and_then(|w| w.active_power_buffer_charge(buf1))
+        .unwrap();
+    assert!(charge_before > 0, "the reused buffer charged this tick");
+
+    // --- Stale drain: generation ZERO against the now-generation-1 slot. ---
+    let stale = WorldOp::PowerTopology(PowerTopologyOp::DrainActivePowerBuffer {
+        id: ActivePowerBufferIdRef::External {
+            id: ActivePowerBufferId::new(0),
+            generation: 0,
+        },
+        amount: 50,
+    });
+    let result = apply_world_ops(&mut universe.world_mut(world).unwrap(), &[stale]);
+    assert!(
+        result.op_failures.is_empty(),
+        "a gated drain is a silent skip, not an op_failure",
+    );
+    assert_eq!(
+        universe
+            .world(world)
+            .and_then(|w| w.active_power_buffer_charge(buf1))
+            .unwrap(),
+        charge_before,
+        "stale-generation drain debited the reused slot nothing (the gate skipped it)",
+    );
+
+    // --- Control: the CURRENT generation (1) DOES debit. ---
+    let current = WorldOp::PowerTopology(PowerTopologyOp::DrainActivePowerBuffer {
+        id: ActivePowerBufferIdRef::External {
+            id: ActivePowerBufferId::new(0),
+            generation: 1,
+        },
+        amount: 50,
+    });
+    let result = apply_world_ops(&mut universe.world_mut(world).unwrap(), &[current]);
+    assert!(result.op_failures.is_empty());
+    assert_eq!(
+        universe
+            .world(world)
+            .and_then(|w| w.active_power_buffer_charge(buf1))
+            .unwrap(),
+        charge_before - 50,
+        "control: a correct-generation drain DOES debit by exactly the amount",
+    );
+}

@@ -572,10 +572,30 @@ fn apply_active_power_buffer_op(
             Ok(())
         }
         PowerTopologyOp::DrainActivePowerBuffer { id, amount } => {
-            let id = resolve_apb(id, &pending.apbs, op_index)?;
-            world
-                .drain_active_power_buffer(id, *amount)
-                .map_err(|e| apply_failed(op_index, &e))?;
+            let apb_id = resolve_apb(id, &pending.apbs, op_index)?;
+            // Best-effort / infallible-at-apply: a turret's out-of-band drain
+            // clamps to the buffer's current charge rather than failing, so
+            // `DrainActivePowerBuffer` qualifies for the world-tier `Immediate`
+            // apply-latency lane. It produces no `op_failures` entry and no
+            // drained-amount result — a clamped or gated drain is silent; the
+            // out-of-band consumer reconciles via its next `active_power_buffer_charge`
+            // snapshot read, not the apply result.
+            //
+            // ABA gate: an `External` ref carries the generation the consumer
+            // observed; `drain_active_power_buffer_checked` skips the debit if
+            // the slot was removed and reused by a new buffer (generation
+            // mismatch) — the world-tier analog of the #119 station-generation
+            // gate, applied here because `resolve_apb` resolves by index alone.
+            // A `PendingInBatch` ref names a buffer added earlier in *this*
+            // batch, so it has no stale-generation hazard.
+            match id {
+                ActivePowerBufferIdRef::External { generation, .. } => {
+                    world.drain_active_power_buffer_checked(apb_id, *generation, *amount);
+                }
+                ActivePowerBufferIdRef::PendingInBatch(_) => {
+                    world.drain_active_power_buffer_best_effort(apb_id, *amount);
+                }
+            }
             Ok(())
         }
         _ => unreachable!("apply_active_power_buffer_op dispatched with non-apb op"),

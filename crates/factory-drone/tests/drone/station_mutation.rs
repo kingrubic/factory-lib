@@ -5,14 +5,14 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::{FactoryBuilder, SegmentBuilder};
 use factory_core::world::Universe;
 use factory_core::world::mutation::{
-    BeltEndpointRef, ConnectionTarget, DroneCountChange, MutationError, OpResult, PendingEdgeSpec,
+    BeltEndpointRef, ConnectionTarget, DroneCountChange, MutationError, PendingEdgeSpec,
     SegmentMutationBatch, StationSpec,
 };
 use factory_drone::SpatialSim;
 use factory_spatial::{DroneModeConfig, GlobalPosition};
 use factory_types::{
-    CompactEnergy, DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId,
-    StationRef, StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
+    DroneNetworkId, FactoryId, ItemType, PowerNodeRef, SlotLimitConfigId, StationId, StationRef,
+    StationSlotId, StorageId, StorageRef, TransportMode, WorldId,
 };
 
 const ITEM_A: ItemType = 1;
@@ -263,109 +263,6 @@ fn station_energy_level_starts_at_zero() {
     };
     let energy = universe.station_energy_level(station_ref).unwrap();
     assert_eq!(energy, 0);
-}
-
-// =========================================================================
-// Write: withdraw_energy (#186)
-// =========================================================================
-
-/// Directly charges `amount` into the station's energy buffer (the
-/// `power_network_id: None` station never charges itself). Locks the
-/// segment, resolves the `PowerConsumerId` from the station-id, and calls
-/// `add_energy`.
-fn charge_station_energy(universe: &Universe, station: StationRef, amount: CompactEnergy) {
-    let seg_arc = universe.segment(station.segment).unwrap();
-    let mut seg = seg_arc.lock().unwrap();
-    let consumer_id = seg
-        .port_state()
-        .station_arrays()
-        .power_consumer_id(station.local);
-    seg.power_buffers_mut().add_energy(consumer_id, amount);
-}
-
-/// Queues + commits a single `withdraw_energy`, returning the amount
-/// actually withdrawn from `OpResult::WithdrawEnergy`.
-fn withdraw_energy_via_queue(
-    universe: &mut Universe,
-    station: StationRef,
-    qty: CompactEnergy,
-) -> CompactEnergy {
-    let mut batch = SegmentMutationBatch::new();
-    batch.withdraw_energy(station.local, qty);
-    let commit = universe
-        .commit_segment_batch(station.segment, batch)
-        .expect("segment exists")
-        .expect("withdraw_energy should not fail at commit level");
-    match commit.op_results.into_iter().next().flatten() {
-        Some(OpResult::WithdrawEnergy(withdrawn)) => withdrawn,
-        other => panic!("expected OpResult::WithdrawEnergy, got {other:?}"),
-    }
-}
-
-#[test]
-fn withdraw_energy_debits_buffer() {
-    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
-    let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
-
-    {
-        let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .unwrap();
-
-    let station_ref = StationRef {
-        segment: segment_id,
-        local: StationId::new(0),
-    };
-
-    // Charge the buffer to N, then withdraw q < N.
-    let n: CompactEnergy = 800;
-    let q: CompactEnergy = 300;
-    charge_station_energy(&universe, station_ref, n);
-    assert_eq!(universe.station_energy_level(station_ref).unwrap(), n);
-
-    let withdrawn = withdraw_energy_via_queue(&mut universe, station_ref, q);
-    assert_eq!(withdrawn, q, "withdrawing q < N returns q");
-    assert_eq!(
-        universe.station_energy_level(station_ref).unwrap(),
-        n - q,
-        "buffer drops by exactly the withdrawn amount"
-    );
-}
-
-#[test]
-fn withdraw_energy_clamps_to_available() {
-    let (mut universe, mut spatial, world, power_node, cfg) = setup_world();
-    let segment = build_source_segment(&universe, world, power_node, cfg);
-    let segment_id = spatial.add_segment(&mut universe, world, segment).unwrap();
-
-    {
-        let mut batch = SegmentMutationBatch::new();
-        batch.add_station(supply_station_spec(ITEM_A));
-        spatial.commit_segment_batch_paired(&mut universe, segment_id, batch)
-    }
-    .unwrap()
-    .unwrap();
-
-    let station_ref = StationRef {
-        segment: segment_id,
-        local: StationId::new(0),
-    };
-
-    // Charge N, then ask for more than N: clamps to N, draining the buffer.
-    let n: CompactEnergy = 250;
-    charge_station_energy(&universe, station_ref, n);
-
-    let withdrawn = withdraw_energy_via_queue(&mut universe, station_ref, n + 1_000);
-    assert_eq!(withdrawn, n, "withdraw exceeding available clamps to N");
-    assert_eq!(
-        universe.station_energy_level(station_ref).unwrap(),
-        0,
-        "buffer fully drained"
-    );
 }
 
 // =========================================================================

@@ -599,7 +599,18 @@ pub struct UnsubscribeWorld {
 ///   2-D); `StationSpec.coordinates: GlobalPosition` (the `AddStation`
 ///   core-wire op) reshapes its rkyv archive. `factory_core::world::SAVE_VERSION`
 ///   and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` bump in parallel.
-pub const PROTOCOL_VERSION: u32 = 39;
+/// - `40`: combat-seam fix — the `SegmentOp::WithdrawEnergy` variant (the
+///   #186 energy debit against a **drone-station** power buffer) is **removed**,
+///   reshaping the `SegmentOp` rkyv archive. Combat turrets now drain their own
+///   **active power buffer** (the consumer-priority battery primitive) via the
+///   existing world-tier `PowerTopologyOp::DrainActivePowerBuffer`, made
+///   best-effort/clamped so it qualifies for the new world-tier `Immediate`
+///   apply-latency lane (`factory_server::world_batch_floor`). No new wire
+///   field (the lane only changes the server-computed `apply_at_tick`).
+///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
+///   persisted; no sim state field changed);
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged.
+pub const PROTOCOL_VERSION: u32 = 40;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
 /// connect-time handshake (#182 P3 / #185), binding `core_version` to

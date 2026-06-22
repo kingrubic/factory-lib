@@ -226,6 +226,48 @@ pub enum PowerTopologyOp {
     },
 }
 
+impl PowerTopologyOp {
+    /// Classify this world-tier op into its apply-latency lane (#186) — the
+    /// world-power-topology sibling of
+    /// [`SegmentOp::latency_class`](crate::world::SegmentOp::latency_class).
+    ///
+    /// Only [`PowerTopologyOp::DrainActivePowerBuffer`] is
+    /// [`LatencyClass::Immediate`](crate::world::LatencyClass): it is the combat out-of-band consumer's
+    /// energy debit (draining a turret's **active power buffer**), and it
+    /// satisfies the §3.1 checklist — not cancellable, invalidates no
+    /// in-flight effect (a clamped charge subtract, never a retype/remove of
+    /// the buffer), reserves nothing, and is best-effort / infallible-at-apply
+    /// (the wire apply uses
+    /// [`drain_active_power_buffer_best_effort`](crate::world::World::drain_active_power_buffer_best_effort)).
+    ///
+    /// **ABA safety.** If a buffer slot is removed and reused by a *new* active
+    /// power buffer between the consumer's read and the drain's apply, the
+    /// drain must not hit the new occupant. This is closed at apply time by
+    /// `drain_active_power_buffer_checked` (used by the wire apply for an
+    /// `External` ref): it compares the ref's generation against the live slot
+    /// generation and **skips** the debit on a mismatch — the world-tier analog
+    /// of the segment tier's #119 station-generation gate, needed here because
+    /// `resolve_apb` resolves by index alone. Best-effort clamping is a second
+    /// line of defense: a freshly-`Add`ed buffer starts at `charge = 0` (it is
+    /// filled only later, in the core tick's `fill_active_power_buffers`, after
+    /// the pre-tick mutation apply), so even an ungated same-tick reuse would
+    /// debit 0. No generation gate runs on the *scheduling* path for either
+    /// origin (the `validate_power_topology_ops` ingress validator is the
+    /// embedder's pre-submit tool, not on the server accept/apply pipeline) —
+    /// the gate is purely apply-time.
+    ///
+    /// Every **topology** op (add/remove/attach/detach a buffer, connect /
+    /// disconnect nodes, …) restructures the network and stays `Scheduled`
+    /// (the conservative default).
+    pub fn latency_class(&self) -> crate::world::LatencyClass {
+        use crate::world::LatencyClass;
+        match self {
+            PowerTopologyOp::DrainActivePowerBuffer { .. } => LatencyClass::Immediate,
+            _ => LatencyClass::Scheduled,
+        }
+    }
+}
+
 // =============================================================================
 // World-scope op family wrapper
 // =============================================================================

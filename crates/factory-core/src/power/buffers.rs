@@ -311,39 +311,6 @@ impl StationPowerBuffers {
         self.waiting_for_power.clear_bit(idx);
     }
 
-    /// Best-effort debit of **unreserved** energy from a consumer's buffer —
-    /// the energy analog of
-    /// [`SegmentStationArrays::remove_unreserved_items`](crate::drone::station::SegmentStationArrays::remove_unreserved_items).
-    ///
-    /// Used by the standalone `WithdrawEnergy` mutation op (an out-of-band
-    /// substrate consumer — e.g. a combat turret draining its battery, #186),
-    /// **distinct** from the reserved drone path [`Self::consume_amount`].
-    /// Withdraws `min(qty, available_energy)` — only what no flight has
-    /// reserved — and decrements `energy_buffers` **alone**, leaving
-    /// `reserved_energy` untouched. This preserves the
-    /// `reserved_energy[i] <= energy_buffers[i]` invariant: it only ever takes
-    /// from the unreserved margin, so a reserved drone withdrawal that fires
-    /// later still finds its claimed energy. No prior reserve, no precondition
-    /// assert (the clamp makes it infallible), no wake.
-    ///
-    /// Returns the amount actually withdrawn (0 for a tombstoned/invalid
-    /// consumer — stale-id calls silently no-op via [`Self::is_valid`]).
-    #[must_use]
-    pub fn withdraw_unreserved(
-        &mut self,
-        id: PowerConsumerId,
-        qty: CompactEnergy,
-    ) -> CompactEnergy {
-        if !self.is_valid(id) {
-            return 0;
-        }
-        let idx = id.idx();
-        let available = self.energy_buffers[idx].saturating_sub(self.reserved_energy[idx]);
-        let withdrawn = qty.min(available);
-        self.energy_buffers[idx] = self.energy_buffers[idx].saturating_sub(withdrawn);
-        withdrawn
-    }
-
     /// Add energy to a consumer's buffer (for direct charging).
     pub fn add_energy(&mut self, id: PowerConsumerId, amount: CompactEnergy) {
         if !self.is_valid(id) {
@@ -566,48 +533,6 @@ mod tests {
             buffers.fill_station_buffers(&satisfactions, &networks);
         }
         assert_eq!(buffers.buffer_level(id), 1000);
-    }
-
-    #[test]
-    fn withdraw_unreserved_protects_reserved_energy() {
-        // The #186 B1 invariant: a standalone `WithdrawEnergy` (combat turret
-        // draining its battery) must NEVER drain energy a drone flight has
-        // reserved — it takes only the unreserved margin, preserving
-        // `reserved_energy <= energy_buffers`.
-        let (mut buffers, id, _network) = make_buffers(1000, 100);
-        buffers.add_energy(id, 100);
-        assert!(buffers.slot_reserve_energy(id, 80));
-
-        // available = 100 − 80 = 20; asking for 50 yields only the unreserved 20.
-        let withdrawn = buffers.withdraw_unreserved(id, 50);
-        assert_eq!(withdrawn, 20, "withdraw clamps to the unreserved margin");
-        assert_eq!(
-            buffers.buffer_level(id),
-            80,
-            "buffer dropped by exactly the unreserved take; the reserved 80 is intact"
-        );
-        assert_eq!(
-            buffers.available_energy(id),
-            0,
-            "all unreserved energy consumed; reserved (80) now equals buffer (80)"
-        );
-
-        // The reservation survived intact: its owner's later drone withdrawal
-        // (`consume_amount`, which debug-asserts reserved >= amount AND
-        // buffer >= amount) still finds its full 80 — proving the unreserved
-        // withdrawal never touched the reserved column or the invariant.
-        buffers.consume_amount(id, 80);
-        assert_eq!(buffers.buffer_level(id), 0);
-        assert_eq!(buffers.available_energy(id), 0);
-    }
-
-    #[test]
-    fn withdraw_unreserved_on_invalid_consumer_is_noop() {
-        let (mut buffers, id, _network) = make_buffers(1000, 100);
-        buffers.add_energy(id, 100);
-        buffers.remove_consumer(id);
-        // Tombstoned consumer: best-effort withdraw is a clean 0, no panic.
-        assert_eq!(buffers.withdraw_unreserved(id, 50), 0);
     }
 
     #[test]

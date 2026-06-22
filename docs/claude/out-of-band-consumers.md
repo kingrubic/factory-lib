@@ -11,26 +11,31 @@ Two ways a subsystem composes on top of `factory-core`:
 
 The motivating consumer is **combat** (a downstream, closed-source layer). Combat is out-of-band *by force*: it ticks at 2× the core rate (64 vs 32 TPS), so its sub-tick messages have no factory-lib tick to ride. Its entire factory coupling is tiny and binary-bridged: **two reads + two writes**, with the game binary translating between combat's opaque `building_id`s and factory IDs. It needs **none** of the in-band addon framework (typed `AddonWire` / `compose_addons!` / the multi-cursor journal / `SegmentAddonView` / `AddonCtx`) — that framework is deferred with no consumer.
 
+**A turret is a storage + an active power buffer — *not* a drone station.** The combat seam consumes from two existing substrate primitives, both first-class and neither drone-coupled:
+
+- **ammo magazine** = a `Storage` container, and
+- **battery** = an **active power buffer** (`ActivePowerBufferId`). Active power buffers charge from network satisfaction each tick at the **same priority as factories** (`World::fill_active_power_buffers` → `report_consumer_online`), own their charge locally, and are drained by external code via the API. This is the correct battery primitive for a turret. It is distinct from two siblings it must *not* be confused with: **accumulators / energy buffers** (`EnergyBufferId`) only soak up production *surplus* into `PowerNetwork.pool_level` (backup power, never the consumer-priority draw a turret needs), and **station power buffers** (`StationPowerBuffers`, keyed by `PowerConsumerType::Station`) are the **drone-station**-specific, reservation-coupled per-trip battery — binding a turret to one made no sense.
+
 ## 2. The consumer contract
 
 > An out-of-band consumer runs beside the core loop. Each core tick it reads a **consistent snapshot** (captured at the post-`run()` boundary) of the substrate state it needs, decides, and feeds its effects back as **`Immediate`-lane mutation batches** through the same replicated, deterministic, generation-gated ingress players use. It never runs inside `CompositionDriver` and registers no in-band wire facet.
 
-**Read half — already served by the observation API.** The embedder projects existing core reads into its per-tick snapshot. For a combat turret (modelled as a *storage container* = ammo magazine + a *station energy buffer* = battery):
+**Read half — already served by the observation API.** The embedder projects existing core reads into its per-tick snapshot. For a combat turret (a *storage container* = ammo magazine + an *active power buffer* = battery):
 
 | Consumer needs | Core read |
 |---|---|
 | ammo available | `Universe::storage_item_count(StorageRef)` |
-| battery charge | `Universe::station_energy_level(StationRef)` |
+| battery charge | `World::active_power_buffer_charge(ActivePowerBufferId)` |
 | power-network satisfaction | `Segment::factory_satisfaction(FactoryId)` |
 
-**Write half — the mutation API, not the effect seam.** Consumption rides `SegmentMutationBatch` → `schedule_server_mutation` (server-origin) or the client-mutation path — the *same* scheduled → broadcast → generation-gated apply pipeline player mutations use, so it replicates to all peers deterministically. The addon-internal substrate effect seam (`CoreEffect::Port*`, [closed-core-boundary.md](closed-core-boundary.md)) is **not** the embedder ingress: it is station-slot-only, reservation-coupled, and replicated through the spatial addon's own wire.
+**Write half — the mutation API, not the effect seam.** Consumption rides the *same* scheduled → broadcast → generation-gated apply pipeline player mutations use, so it replicates to all peers deterministically. The addon-internal substrate effect seam (`CoreEffect::Port*`, [closed-core-boundary.md](closed-core-boundary.md)) is **not** the embedder ingress. Ammo is a **segment** op (`SegmentMutationBatch` → `schedule_server_mutation`); the battery drain is a **world** op (`PowerTopologyOp` → `schedule_server_power_topology`) because active power buffers are world-scoped (attached to a power node).
 
-| Consumption | Op | Notes |
+| Consumption | Op (tier) | Notes |
 |---|---|---|
-| spend 1 ammo | `SegmentOp::StoragePull` | best-effort pull from a storage container |
-| drain N energy | `SegmentOp::WithdrawEnergy` | **debits only *unreserved* energy** (`StationPowerBuffers::withdraw_unreserved`, `min(qty, buffer_level − reserved_energy)`) — the energy analog of `remove_unreserved_items`. Preserves `reserved_energy ≤ energy_buffers`, so a drone flight's reserved energy is never drained out from under it. |
+| spend 1 ammo | `SegmentOp::StoragePull` (segment) | best-effort pull from a storage container |
+| drain N energy | `PowerTopologyOp::DrainActivePowerBuffer` (world) | the **already-existing** active-power-buffer drain, made **best-effort/clamped** at the wire apply (`World::drain_active_power_buffer_best_effort`, `min(amount, charge)`) so it is infallible-at-apply and qualifies for the `Immediate` lane. (The strict `drain_active_power_buffer` → `Result` stays for the client/host prediction path.) |
 
-Item consumption needs no new op (`StoragePull`/`StorageTakeSlot`/`StationSlotRemoveItems` already remove items from storage and station slots). The one genuinely new op is `WithdrawEnergy` — the missing symmetric energy debit.
+Both ops already existed — combat needed **no new op**, only to stop reaching for the drone-station `StationPowerBuffers` and use the active-power-buffer drain that was there all along. The lone code addition is the best-effort drain variant.
 
 ## 3. Per-op apply-latency tiers
 
@@ -43,12 +48,12 @@ A scheduled mutation's apply latency is **not** one global number. The single `m
 | G3 | **reconfig drain horizon** (#172) — in-flight effects settle before retype/remove | the op *invalidates* in-flight effects | `drone_pipeline_delay + 1` |
 | G4 | **reservation/exclusivity** | the op is transactional (drone flights) | ≥ settle window |
 
-Two lanes, picked per **atomic batch** (`factory_server::segment_batch_floor`):
+Two lanes, picked per **atomic batch** — on the segment tier by `factory_server::segment_batch_floor` (`SegmentOp::latency_class`) and on the world-power-topology tier by `factory_server::world_batch_floor` (`PowerTopologyOp::latency_class`):
 
-- **`Immediate`** (`LatencyClass::Immediate`, `factory_core::world::SegmentOp::latency_class`) — needs none of G2/G3/G4, so it applies at `IMMEDIATE_APPLY_LATENCY = 1`. This is the *pre-#172* lockstep-proven floor: the #172 raise to `drone_pipeline_delay + 2` was **purely** reconfiguration-drain safety, which best-effort consumption needs none of.
+- **`Immediate`** (`LatencyClass::Immediate`) — needs none of G2/G3/G4, so it applies at `IMMEDIATE_APPLY_LATENCY = 1`. This is the *pre-#172* lockstep-proven floor: the #172 raise to `drone_pipeline_delay + 2` was **purely** reconfiguration-drain safety, which best-effort consumption needs none of.
 - **`Scheduled`** — anything that can cancel, invalidate in-flight effects, or reserve. Keeps the reconfiguration floor (`ServerSubsystem::min_apply_latency`, ≥ `drone_pipeline_delay + 2`). A batch is `Immediate` **iff non-empty and every op is `Immediate`** (one `Scheduled` op pulls the whole atomic batch onto the floor).
 
-Only the **segment** tier is split; world / universe / spatial tiers keep the single floor.
+The **segment** and **world-power-topology** tiers are split (each gets the same *fixed* second lane); the universe / spatial tiers keep the single floor.
 
 ### 3.1 Classification checklist (the rule for new ops / tiers)
 
@@ -60,19 +65,19 @@ An op is `Immediate` iff **all** hold (conservative default `Scheduled`):
 4. **best-effort / infallible-at-apply** — a clamped adjustment; bounded over/under-application is acceptable,
 5. **participates in no schedule-order = apply-order guard** (§3.2).
 
-The vetted `Immediate` set is deliberately narrow: **`WithdrawEnergy` + `StoragePull`**. Neither targets a station-slot item *type*, so neither can race a slot retype, and both are absent from the #174 conflict matrix. Adding an op means re-running this checklist. A *new* tier means identifying a guarantee neither lane provides and justifying its floor from that guarantee.
+The vetted `Immediate` set is deliberately narrow: **`StoragePull`** (segment) + **`DrainActivePowerBuffer`** (world). `StoragePull` targets no station-slot item *type*, so it can't race a slot retype, and it's absent from the #174 conflict matrix. `DrainActivePowerBuffer` is a clamped charge subtract that restructures nothing; a stale-but-reused buffer slot is caught **at apply** by `drain_active_power_buffer_checked`'s generation gate (the world-tier analog of the #119 station-generation gate — needed because `resolve_apb` resolves by index alone), so the drain skips rather than debiting a new occupant. Adding an op means re-running this checklist. A *new* tier means identifying a guarantee neither lane provides and justifying its floor from that guarantee.
 
 ### 3.2 Why a second fixed lane is lockstep-safe
 
-The two safety properties, both already in the tree:
+The safety properties, all already in the tree:
 
-- **#119 station-generation gate** defends an `Immediate` consumption racing a `Scheduled` removal/reuse of its target (skip on generation mismatch). Its limit: it catches tombstone/reuse, **not** a slot *retype* — which is why the `Immediate` set excludes station-slot item ops, and why `Immediate` ops still pass the per-op #174 conflict gate (the lane changes only `apply_at_tick`, never the conflict check).
-- **schedule-order = apply-order** is preserved because `min_apply_latency` stays *immutable per lane*: the only guard relying on it (`UpdateResearchBlocked`'s single-slot `pending_research_bitmap_target`) is **universe-tier** — untouched by the segment split — and the segment tier has no equivalent global cross-family order guard. `Immediate` ops are best-effort/clamped/reserve-free and allocate no cross-batch handles, so cross-lane reorder can't corrupt. The second lane is a *fixed* lane, not a variable/RTT floor (that deeper redesign stays deferred).
+- **Apply-time generation gate against slot reuse.** A segment `StoragePull` racing a `Scheduled` removal/reuse of its storage is caught by the generation gating storage ops already use. A world `DrainActivePowerBuffer` is caught by `drain_active_power_buffer_checked`: it compares the ref's generation against the live slot generation **at apply** and skips on mismatch, so a stale drain never debits a buffer that reused the slot. (This is needed because the `validate_power_topology_ops` ingress validator is the embedder's pre-submit tool — it is **not** on the server accept/apply pipeline — and `resolve_apb` resolves by index alone.) Best-effort clamping is a second line of defense: a freshly-`Add`ed buffer starts at `charge = 0` (filled only later, in the core tick's `fill_active_power_buffers`, after the pre-tick apply), so even an ungated same-tick reuse debits 0. Neither `Immediate` op targets a station-slot item *type*, so neither can race a slot retype, and the lane changes only `apply_at_tick`, never any conflict check.
+- **schedule-order = apply-order** is preserved because the floor stays *immutable per lane*: the only guard relying on it (`UpdateResearchBlocked`'s single-slot `pending_research_bitmap_target`) is **universe-tier** — untouched by the segment/world splits — and neither the segment nor the world-power-topology tier has an equivalent global cross-family order guard. `Immediate` ops are best-effort/clamped/reserve-free and allocate no cross-batch handles, so cross-lane reorder can't corrupt. Each second lane is a *fixed* lane, not a variable/RTT floor (that deeper redesign stays deferred). The world `Immediate` lane is **server-origin only** (`schedule_server_power_topology`); client/player-origin world mutations keep the full floor.
 
 ## 4. The proof (test mock)
 
-`crates/factory-server/tests/out_of_band_consumer.rs` is a **test-only** combat-turret-shaped consumer (there is no shipped `ConstructionSubsystem`). A `MockTurret` runs beside a `DedicatedServer` loop, reads ammo + energy, and fires an `Immediate` `{StoragePull, WithdrawEnergy}` batch via `schedule_server_mutation`. It proves: (a) the read→decide→writeback loop drives deterministic decrement (exact shot/ammo/energy deltas, stops at its limiter); (b) the `Immediate` batch applies at `current + 1` while a `Scheduled` batch applies at `current + effective_floor` (a real split); (c) byte-identical `state_hash` across sequential vs 4-thread parallel runs. The #119-racing-removal case is covered by the existing #119 station-slot ABA tests.
+`crates/factory-server/tests/out_of_band_consumer.rs` is a **test-only** combat-turret-shaped consumer (there is no shipped `ConstructionSubsystem`). A `MockTurret` (a `Storage` magazine + an `ActivePowerBuffer` battery — **no station**) runs beside a `DedicatedServer` loop, reads ammo + battery charge, and fires two `Immediate` batches: a segment `StoragePull` via `schedule_server_mutation` and a world `DrainActivePowerBuffer` via `schedule_server_power_topology`. It proves: (a) the read→decide→writeback loop drives deterministic decrement (exact shot/ammo/energy deltas, stops at its limiter); (b) both `Immediate` ops apply at `current + 1` while a structural world op (`AddActivePowerBuffer`) applies at `current + effective_floor` (a real split on *both* tiers); (c) byte-identical `state_hash` across sequential vs 4-thread parallel runs (the core hash folds the world-scoped buffer charge the drain mutates).
 
 ## Maintenance
 
-Keep §2's read/write tables and §3.1's vetted `Immediate` set in sync with the code: the readers (`storage_item_count` / `station_energy_level` / `factory_satisfaction`), `SegmentOp::latency_class` (the `Immediate` arm), `segment_batch_floor`, and `IMMEDIATE_APPLY_LATENCY`. If the `Immediate` set grows, the new op must pass §3.1's checklist and the reasoning recorded. If combat (or another out-of-band consumer) lands a second read/write, add it to §2. The in-band addon framework remains deferred until a real *in-band* second addon exists — if one appears, that is a separate seam (see [spatial-boundary.md](spatial-boundary.md)), not this one.
+Keep §2's read/write tables and §3.1's vetted `Immediate` set in sync with the code: the readers (`storage_item_count` / `active_power_buffer_charge` / `factory_satisfaction`), `SegmentOp::latency_class` + `PowerTopologyOp::latency_class` (the `Immediate` arms), `segment_batch_floor` + `world_batch_floor`, `drain_active_power_buffer_best_effort`, and `IMMEDIATE_APPLY_LATENCY`. If the `Immediate` set grows, the new op must pass §3.1's checklist and the reasoning recorded. If combat (or another out-of-band consumer) lands a second read/write, add it to §2. The in-band addon framework remains deferred until a real *in-band* second addon exists — if one appears, that is a separate seam (see [spatial-boundary.md](spatial-boundary.md)), not this one.
