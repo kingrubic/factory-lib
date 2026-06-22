@@ -1,5 +1,5 @@
 //! Write-only, deterministic wake-event recorder for the determinism parity
-//! harness (`crates/factory-spatial/tests/parity/`). Gated behind the
+//! harness (`crates/factory-drone/tests/parity/`). Gated behind the
 //! `wake-trace` Cargo feature.
 //!
 //! ## The byte-identical-behavior invariant
@@ -28,11 +28,11 @@ pub enum WakeKind {
     Router = 1,
     /// `BeltSleepArrays::wake` (belts, incl. station-slot belt neighbours).
     Belt = 2,
-    /// `factory_spatial::SegmentStationSpatialIndex::wake` — immediate
+    /// `factory_drone::SegmentStationSpatialIndex::wake` — immediate
     /// station wake (no target tick). Discriminant `3` is golden-pinned —
     /// NEVER renumber.
     Station = 3,
-    /// `factory_spatial::SegmentStationSpatialIndex::schedule_wake` —
+    /// `factory_drone::SegmentStationSpatialIndex::schedule_wake` —
     /// timed station wake (discriminant `4` is golden-pinned).
     StationScheduled = 4,
 }
@@ -46,7 +46,7 @@ mod imp {
 
     struct WakeTraceState {
         /// Ambient tick of the wake context, set once per orchestrator tick
-        /// by `factory_spatial::composition::CompositionDriver::run` (see the
+        /// by `factory_drone::composition::CompositionDriver::run` (see the
         /// public `set_current_tick` doc below) and
         /// by the harness around between-tick mutation batches. Immediate
         /// station wakes take no tick argument, so this supplies their event
@@ -144,7 +144,7 @@ use crate::Ticks;
 /// Sets the ambient tick for subsequent immediate station wakes.
 ///
 /// **Caller contract:** the sole production
-/// caller is `factory_spatial::composition::CompositionDriver::run`
+/// caller is `factory_drone::composition::CompositionDriver::run`
 /// (the multi-addon orchestrator), which calls this once per
 /// orchestrator tick immediately after entering the `world_tick`
 /// span — BEFORE any addon hook. Keeping the call out of addon hooks
@@ -152,7 +152,7 @@ use crate::Ticks;
 /// calling this
 /// mid-tick would corrupt the byte-identity bucket the parity oracle
 /// asserts). The parity-test harness also sets it explicitly at
-/// scenario boundaries (`crates/factory-spatial/tests/parity/`) for
+/// scenario boundaries (`crates/factory-drone/tests/parity/`) for
 /// scenario isolation; those are not within-tick advances.
 ///
 /// **Setting this once per production tick** + the per-tick bucket
@@ -164,7 +164,7 @@ use crate::Ticks;
 /// and the [`crate::world::mutation::CommitResult::port_observables`]
 /// commit-time wake channel).
 ///
-/// **Do not call this from a `factory_spatial::composition::Addon`
+/// **Do not call this from a `factory_drone::composition::Addon`
 /// hook.** The orchestrator owns the call. Calling it mid-tick from an
 /// addon corrupts the bucket and breaks the byte-identity argument.
 #[inline]

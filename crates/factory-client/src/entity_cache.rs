@@ -29,7 +29,7 @@ use std::hash::Hash;
 use factory_core::logistics::SlotLimitConfigRegistry;
 use factory_core::world::WorldRef;
 use factory_core::world::segment::Segment;
-use factory_spatial::SegmentSpatialState;
+use factory_drone::SegmentSpatialState;
 use factory_types::Ticks;
 
 /// Trait for entity IDs used in observation caches.
@@ -94,7 +94,7 @@ pub trait SyncFromSegment {
 /// spatial-owned per-station state.
 /// Currently only `StationCacheEntry` — its cached `StationInfo`
 /// carries `coordinates` / `network_id`, which live on
-/// `factory_spatial::SegmentStationSpatialIndex`.
+/// `factory_drone::SegmentStationSpatialIndex`.
 ///
 /// Migrate other entries here when they need spatial state; do **not**
 /// extend [`SyncFromSegment`] with a spatial parameter — that would

@@ -101,7 +101,7 @@ where
 // this helper (power_network / drone_network) don't have wire consumers
 // yet. The gate comes off when one does.
 // `pub` (not `pub(super)`) because
-// `factory_spatial::SpatialSim::validate_drone_network_ref` (which owns
+// `factory_drone::SpatialSim::validate_drone_network_ref` (which owns
 // `drone_networks` / `drone_network_generations`) calls this
 // cross-crate. Re-exported from `factory_core::world` (see `world::mod`).
 #[inline]

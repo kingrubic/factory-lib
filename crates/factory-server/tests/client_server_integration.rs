@@ -21,11 +21,11 @@ use factory_types::{
 // #182 P2: the spatial-specific wire variants were replaced by a generic
 // addon-tagged envelope. Typed spatial payloads are rkyv-encoded into an
 // opaque `AlignedVec` carried by generic `*Addon*` variants, tagged with
-// `factory_spatial::SPATIAL_ADDON_TAG`. These helpers re-establish the
+// `factory_drone::SPATIAL_ADDON_TAG`. These helpers re-establish the
 // typed view at the test boundary without changing any wire bytes.
 use factory_addon_types::{decode_addon_frame, encode_addon_frame};
-use factory_spatial::SPATIAL_ADDON_TAG;
-use factory_spatial_protocol::SpatialTick;
+use factory_drone::SPATIAL_ADDON_TAG;
+use factory_drone_protocol::SpatialTick;
 
 /// Test sugar wrapper: forwards to
 /// [`DedicatedServer::register_client_for_test`] so the integration
@@ -4967,7 +4967,7 @@ mod overlay_abort {
     /// `SpatialSim::add_segment` / `insert_segment`).
     fn add_station(
         universe: &mut Universe,
-        spatial: &mut factory_spatial::SpatialSim,
+        spatial: &mut factory_drone::SpatialSim,
         segment: SegmentId,
         drone_net: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -6112,8 +6112,8 @@ mod world_removal_cascade_wire_routing {
     };
     use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
     use factory_core::world::segment::Segment;
+    use factory_drone::{FlightDirection, FlightDisposition};
     use factory_protocol::mutation::UniverseOp;
-    use factory_spatial::{FlightDirection, FlightDisposition};
     use factory_spatial_types::DroneModeConfig;
     use factory_spatial_types::{GlobalPosition, WorldCoords};
     use factory_types::{
@@ -6220,7 +6220,7 @@ mod world_removal_cascade_wire_routing {
     /// segment-builder doesn't take StationSpec.
     fn add_push_supplier_station(
         universe: &mut Universe,
-        spatial: &mut factory_spatial::SpatialSim,
+        spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -6264,7 +6264,7 @@ mod world_removal_cascade_wire_routing {
 
     fn add_demander_station(
         universe: &mut Universe,
-        spatial: &mut factory_spatial::SpatialSim,
+        spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -6345,7 +6345,7 @@ mod world_removal_cascade_wire_routing {
         let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
             universe,
             factory_server::min_apply_latency_floor(drone_pipeline_delay),
-            factory_spatial::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
+            factory_drone::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
         );
         // The drone network rides the
         // server's owned `SpatialSim` — first allocate ⇒
@@ -6435,7 +6435,7 @@ mod world_removal_cascade_wire_routing {
         // needs the spatial-side `station_index` correctly seeded for
         // the supplier/demander coordinate split).
         let (mut server, world_a, world_b, _sup_seg, _dem_seg, _drone_net, _dem_net) =
-            build_two_world_drone_server(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY);
+            build_two_world_drone_server(factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY);
 
         let client_a_only = ClientHandle(1);
         let _ = register_client(&mut server, client_a_only, &[world_a]);
@@ -6514,7 +6514,7 @@ mod world_removal_cascade_wire_routing {
 // protocol path: server `SpatialSim::take_outputs()` → `SpatialTick` →
 // rkyv encode/decode → client `enqueue_flight_events` / `queue_cancel`
 // ingest → lockstep convergence. The `SpatialSim`-level mirror test
-// (`factory-spatial/tests/drone/pipeline.rs`) hand-feeds the server's
+// (`factory-drone/tests/drone/pipeline.rs`) hand-feeds the server's
 // outputs to a mirror and is structurally blind to wire-path timing
 // asymmetries (the class GH #122 fixed); this module pins, per tick,
 // that the per-world core hashes converge across a server, a
@@ -6541,7 +6541,7 @@ mod scheduler_pipeline_wire_lockstep {
     use factory_core::world::StationIdRef;
     use factory_core::world::mutation::StationSpec;
     use factory_core::world::segment::Segment;
-    use factory_spatial_protocol::SpatialTick;
+    use factory_drone_protocol::SpatialTick;
     use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
     use factory_types::{
         DroneNetworkId, PowerNetworkRef, SegmentId, SlotLimitConfigId, StationId, StationSlotId,
@@ -6933,7 +6933,7 @@ mod scheduler_pipeline_wire_lockstep {
     /// subscriber must apply on the owner-absent (GH #164 M2) path.
     fn add_pull_supplier_station(
         universe: &mut Universe,
-        spatial: &mut factory_spatial::SpatialSim,
+        spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -6978,7 +6978,7 @@ mod scheduler_pipeline_wire_lockstep {
     /// the PULL owner pays at dispatch.
     fn add_pull_demander_station(
         universe: &mut Universe,
-        spatial: &mut factory_spatial::SpatialSim,
+        spatial: &mut factory_drone::SpatialSim,
         segment_id: SegmentId,
         drone_network: DroneNetworkId,
         power_net: PowerNetworkRef,
@@ -7052,7 +7052,7 @@ mod scheduler_pipeline_wire_lockstep {
         let mut server = DedicatedServer::with_min_apply_latency_and_spatial(
             universe,
             factory_server::min_apply_latency_floor(drone_pipeline_delay),
-            factory_spatial::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
+            factory_drone::SpatialSim::with_pipeline_delay(drone_pipeline_delay),
         );
         let drone_network = server.spatial_mut().add_drone_network();
         debug_assert_eq!(
@@ -7345,7 +7345,7 @@ mod scheduler_pipeline_wire_lockstep {
                 } = o
                     && *client == full_handle
                 {
-                    assert_eq!(*tag, factory_spatial::SPATIAL_ADDON_TAG);
+                    assert_eq!(*tag, factory_drone::SPATIAL_ADDON_TAG);
                     let spatial =
                         factory_addon_types::decode_addon_frame::<SpatialTick>(payload).unwrap();
                     assert!(
@@ -8000,7 +8000,7 @@ mod boot_migration_tests {
                 // The embedder stamps its build-compat descriptor (#182 P3 /
                 // #185); these tests exercise welcome semantics, not the check.
                 build_compat: factory_protocol::local_build_compat(vec![
-                    factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                    factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
                 ]),
             }),
             _ => None,
@@ -8043,7 +8043,7 @@ mod boot_migration_tests {
                 // The embedder stamps its build-compat descriptor (#182 P3 /
                 // #185); these tests exercise welcome semantics, not the check.
                 build_compat: factory_protocol::local_build_compat(vec![
-                    factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                    factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
                 ]),
             }),
             _ => None,

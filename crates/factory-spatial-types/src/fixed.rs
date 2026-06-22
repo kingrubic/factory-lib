@@ -14,7 +14,7 @@
 //! input `< 2^(66 + 2·FRAC_BITS)` stays inside `u128` for any `FRAC_BITS ≤ 30`.
 //!
 //! Used by the `WorldCoords` / `LocalCoords` distance metric and the
-//! `transport_cost` trip-cost math (both in `factory-spatial`).
+//! `transport_cost` trip-cost math (both in `factory-drone`).
 
 use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 use serde::{Deserialize, Serialize};

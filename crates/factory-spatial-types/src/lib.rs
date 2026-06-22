@@ -3,7 +3,7 @@
 //! The leaf "types" crate of the spatial layer: world/local coordinates
 //! and global position. Keeping these in a leaf crate lets the spatial
 //! layer own its own primitives — and lets `factory-core` name them —
-//! without `factory-core` gaining a `factory-spatial` (driver) edge.
+//! without `factory-core` gaining a `factory-drone` (driver) edge.
 //!
 //! The coordinate *storage* (`i32` fields) is determinism-inert — no `Ord`,
 //! never a map key, never read by the closed-core tick. The *distance metric*
@@ -220,7 +220,7 @@ impl WorldGeometry {
 /// `available + in_flight == drone_count` is read only by the spatial
 /// scheduler, never by the closed core. Lives in this leaf crate so the
 /// `factory-core` `StationSpec` wire-op carrier can name it cross-crate
-/// without a `factory-core → factory-spatial` normal-dep edge — same
+/// without a `factory-core → factory-drone` normal-dep edge — same
 /// pattern as [`GlobalPosition`].
 #[derive(
     Debug,

@@ -6,7 +6,7 @@
 //! boundary: consumer-domain — only the spatial scheduler
 //! reads `drone_count` for the conservation invariant). Per-network
 //! transport cost configuration (`TransportCostConfig`,
-//! `TransportCostConfigRegistry`) lives in the `factory-spatial`
+//! `TransportCostConfigRegistry`) lives in the `factory-drone`
 //! crate's `transport_cost` module.
 
 use factory_types::{CompactEnergy, CompactPower, ItemType, SlotLimitConfigId};
@@ -214,7 +214,7 @@ impl StationSlotConfig {
 ///
 /// The drone-count slice
 /// (`local_drones` / `global_drones`, both `DroneModeConfig`) lives on
-/// `factory-spatial`'s `SegmentStationSpatialIndex` (closed-core
+/// `factory-drone`'s `SegmentStationSpatialIndex` (closed-core
 /// boundary). `StationConfig`
 /// carries only the substrate fields that core's per-tick simulation
 /// reads (slots — port logic; energy buffer / charge rate — power

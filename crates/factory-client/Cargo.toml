@@ -21,10 +21,10 @@ factory-spatial-types = { workspace = true }
 factory-core = { workspace = true, features = ["client-cache-tracking"] }
 # #182 P1: drive the per-tick path through the generic addon-agnostic
 # `CompositionDriver` rather than the concrete `SpatialSim::tick` — depend
-# on it directly instead of reaching it through `factory-spatial`'s
+# on it directly instead of reaching it through `factory-drone`'s
 # `composition` re-export.
 factory-composition = { workspace = true }
-# factory-spatial Step 5c-ii: the client owns a mirror `SpatialSim`
+# factory-drone Step 5c-ii: the client owns a mirror `SpatialSim`
 # (`SpatialSim::new_client_mirror()`) paired with its mirror
 # `Universe`; the scheduler never runs client-side (the dissolved
 # `is_client_mirror` run-gate, site #6).
@@ -36,9 +36,9 @@ factory-composition = { workspace = true }
 # a no-op AND the surrounding `affected_stations` collect+sort+dedup
 # is stripped, so client builds need it on. Same logic as the
 # `factory-core` declaration above.
-factory-spatial = { workspace = true, features = ["client-cache-tracking"] }
+factory-drone = { workspace = true, features = ["client-cache-tracking"] }
 factory-protocol = { workspace = true }
-factory-spatial-protocol = { workspace = true }
+factory-drone-protocol = { workspace = true }
 tracing = { workspace = true }
 # Powers `ConcurrentNetworkedClient` (Mutex<SimSlot> + RwLock<ClientServices>).
 # Mandatory because the wrapper is part of the always-compiled API surface.

@@ -14,7 +14,7 @@
 //!    (e.g. `state_hash`, client sync, test fixtures).
 //! 2. **Versioned save blob** via `SpatialSim::to_save_bytes` /
 //!    `SpatialSim::from_save_bytes` (the combined core⊕spatial save
-//!    blob lives on the `factory-spatial`
+//!    blob lives on the `factory-drone`
 //!    driver) — wraps the snapshot in a header + gzip
 //!    encoding so callers can persist it, stream it, or checksum it. This
 //!    layer does not touch the filesystem; it emits and consumes
@@ -171,7 +171,7 @@ pub struct UniverseSnapshot {
     // `drone_network_generations`, `transport_cost_registry`,
     // `drone_pipeline_delay`, `pending_demand_expired_applies`,
     // `segment_spatial`) lives in the sibling
-    // `factory_spatial::SpatialSnapshot`, paired with this snapshot in
+    // `factory_drone::SpatialSnapshot`, paired with this snapshot in
     // the save blob + combined `state_hash` via `SaveBlob`.
 }
 
@@ -249,7 +249,7 @@ pub struct UniverseContext {
     // `pending_demand_expired_applies`, `active_flights_projection`,
     // and `assigned_worlds` — the per-recipient filter key for the
     // projection) lives in the sibling
-    // `factory_spatial::SpatialUniverseContext`, shipped alongside
+    // `factory_drone::SpatialUniverseContext`, shipped alongside
     // this `UniverseContext` at welcome/full-resync.
 }
 
@@ -285,20 +285,20 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 /// Version history:
 /// - `0`: Placeholder. Reset from `17` after confirming no external
 ///   consumers depended on the running counter.
-/// - `1`: factory-spatial Step 1 — `SegmentDroneState`'s per-segment
+/// - `1`: factory-drone Step 1 — `SegmentDroneState`'s per-segment
 ///   apply queue changed from `BTreeMap<Ticks, Vec<(DroneEventKind,
 ///   FlightInfo)>>` to the generic `BTreeMap<Ticks,
 ///   Vec<EnqueuedEffect>>` (drone-agnostic `CoreEffect` + correlation +
 ///   kind tag; no inlined `FlightInfo`). rkyv layout change only —
 ///   simulation behavior is byte-identical (wake_traj unchanged).
-/// - `2`: factory-spatial Step 3 — station-slot re-typed to a generic
+/// - `2`: factory-drone Step 3 — station-slot re-typed to a generic
 ///   `PortId { station, slot }` newtype: `NodeId::StationSlot(StationId,
 ///   StationSlotId)` / `GraphNode::StationSlot(..)` → `::Port(PortId)`
 ///   and `CorePort { segment, station, slot }` → `{ segment, port:
 ///   PortId }`. rkyv layout change only (save format + `EnqueuedEffect`
 ///   shape) — simulation behavior is byte-identical (wake_traj
 ///   unchanged).
-/// - `3`: factory-spatial Step 4a — `SegmentDroneState` split into the
+/// - `3`: factory-drone Step 4a — `SegmentDroneState` split into the
 ///   core port endpoint `SegmentPortState` (`station_arrays` +
 ///   `effect_apply_queue`) and the scheduler-facing
 ///   `SegmentSpatialState` (`drone_queues` + `pending_requests`), both
@@ -307,7 +307,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   effect_apply_queue, drone_queues, pending_requests`); pure
 ///   field-relocation — simulation behavior is byte-identical (wake_traj
 ///   unchanged).
-/// - `4`: factory-spatial Step 5a-i — Blocker B (B1):
+/// - `4`: factory-drone Step 5a-i — Blocker B (B1):
 ///   `SegmentSpatialState` relocated off core `Segment` into
 ///   `Universe.segment_spatial`. The serialized `Segment` is now
 ///   drone-free; a sibling `segment_spatial: Vec<(SegmentId,
@@ -316,26 +316,26 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `Segment` rides `WorldSnapshotBundle.segments`). Pure storage
 ///   relocation, value- and order-identical — simulation behavior is
 ///   byte-identical (wake_traj unchanged); rkyv layout changes.
-/// - `5`: factory-spatial Step 5a-ii — the `Spatial*` protocol/save
+/// - `5`: factory-drone Step 5a-ii — the `Spatial*` protocol/save
 ///   split. The drone/spatial serialized surface
 ///   (`drone_networks`, `drone_network_generations`,
 ///   `transport_cost_registry`, `drone_pipeline_delay`,
 ///   `pending_demand_expired_applies`, and the 5a-i `segment_spatial`
 ///   sibling) regrouped out of the monolithic `UniverseSnapshot` into
-///   the sibling `SpatialSnapshot` (factory-spatial Step 5c-ii: in
-///   the `factory-spatial` crate);
+///   the sibling `SpatialSnapshot` (factory-drone Step 5c-ii: in
+///   the `factory-drone` crate);
 ///   the save blob is now
 ///   `SaveBlob``{ universe,
 ///   spatial }` and `Universe::state_hash` hashes that combined blob.
 ///   `UniverseContext` / `WorldSnapshotBundle` / `ServerTick`
 ///   correspondingly shed their drone fields into
 ///   `SpatialUniverseContext` / `SpatialWorldBundle` / `SpatialTick`
-///   (a new sibling `factory-spatial-protocol` crate exposes the wire
+///   (a new sibling `factory-drone-protocol` crate exposes the wire
 ///   halves; PROTOCOL 25→26 too). Pure regrouping —
 ///   `pending_demand_expired_applies` stays `Vec<DemandExpired>` (the
 ///   element-type change is α / 5b). Simulation behavior is
 ///   byte-identical (wake_traj unchanged); rkyv layout changes.
-/// - `6`: factory-spatial Step 5b (P-α) — the self-contained
+/// - `6`: factory-drone Step 5b (P-α) — the self-contained
 ///   `CancelOp`. `pending_demand_expired_applies` (and the
 ///   `SpatialUniverseContext` / `SpatialWorldBundle` / per-tick
 ///   `DroneSegmentOutputs` carriers) element type changed
@@ -344,27 +344,27 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   `Option<CancelFlightRef>` composed at emission from the
 ///   authoritative `FlightArrays`). `Universe::cancel` no longer reads
 ///   the render-only `active_flights`; the sweep is lockstep-safe at
-///   every `drone_pipeline_delay`. `factory-spatial-protocol`'s
+///   every `drone_pipeline_delay`. `factory-drone-protocol`'s
 ///   `SPATIAL_PROTOCOL_VERSION` 1→2; `factory-protocol`'s
 ///   `PROTOCOL_VERSION` is **unchanged** (no `factory-protocol`
 ///   serialized type carries drone state post-5a). Wake behavior is
 ///   byte-identical at the parity gate (`drone_pipeline_delay = 1`); the
 ///   rkyv element type changes so `state_hash` / `state_traj`
 ///   re-records.
-/// - `7`: factory-spatial Phase 7a-i (closed-core boundary) — the
+/// - `7`: factory-drone Phase 7a-i (closed-core boundary) — the
 ///   per-station `coordinates` / `network_ids` columns relocated out
 ///   of `SegmentStationArrays` to the spatial-owned
-///   `factory_spatial::SegmentStationSpatialIndex`. `UniverseSnapshot`
+///   `factory_drone::SegmentStationSpatialIndex`. `UniverseSnapshot`
 ///   segments lose two SoA columns; the spatial save (`SpatialSnapshot`,
 ///   `SPATIAL_PROTOCOL_VERSION` 2→3) gains them. `factory-protocol`'s
 ///   `PROTOCOL_VERSION` is **unchanged** — `StationInfo` keeps its wire
 ///   shape (joined spatial-side). Simulation behavior is byte-identical
 ///   (wake_traj unchanged); the rkyv layout changes so `state_traj`
 ///   re-records.
-/// - `8`: factory-spatial Phase 7a-ii (closed-core boundary) — the
+/// - `8`: factory-drone Phase 7a-ii (closed-core boundary) — the
 ///   per-station `is_awake` / `wake_at_tick` SoA columns relocated out
 ///   of `SegmentStationArrays` to the spatial-owned
-///   `factory_spatial::SegmentStationSpatialIndex` (extending the
+///   `factory_drone::SegmentStationSpatialIndex` (extending the
 ///   7a-i index). Two transitional core→spatial write-channels
 ///   (`CommitResult.stations_woken` for commit-time mutation-apply
 ///   helpers; `Segment.pending_station_wakes` `#[rkyv(with = Skip)]`
@@ -379,12 +379,12 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   and the per-tick bucket is sorted before hashing; the channel
 ///   drains stay within one ambient tick); `state_traj` re-records at
 ///   the SAVE bump.
-/// - `9`: factory-spatial Phase 7a-iii (closed-core boundary) — the
+/// - `9`: factory-drone Phase 7a-iii (closed-core boundary) — the
 ///   per-station drone reservoir (4 `available_*` / `in_flight_*` SoA
 ///   columns) AND the `StationConfig` drone-count slice
 ///   (`local_drones` / `global_drones`, both `DroneModeConfig`)
 ///   relocated out of `SegmentStationArrays`/`StationConfig` to the
-///   spatial-owned `factory_spatial::SegmentStationSpatialIndex`
+///   spatial-owned `factory_drone::SegmentStationSpatialIndex`
 ///   (extending the 7a-ii index to 10 columns total). The
 ///   conservation invariant `available + in_flight == drone_count`
 ///   moves with the data to the spatial-side
@@ -395,7 +395,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   and applied, and on success woke and marked dirty); **Phase 7e
 ///   Commit B (#108) retired the channel together with the apply
 ///   helper and the wire-op variant** — the wire op relocated to
-///   `factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`,
+///   `factory_drone_protocol::SpatialSegmentOp::SetStationDroneCount`,
 ///   applied directly via the pub
 ///   `SpatialSim::apply_station_drone_count_change` seam (no core
 ///   bridging). `StationSpec` gains 2 new top-level
@@ -411,7 +411,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   relocated wake — `spatial.station_index.wake(sid)` on success —
 ///   fires within the same ambient `wake_trace::current_tick`
 ///   bucket); `state_traj` re-records at the SAVE bump.
-/// - `10`: factory-spatial Phase 7b (closed-core boundary, #105) —
+/// - `10`: factory-drone Phase 7b (closed-core boundary, #105) —
 ///   substrate seam agent-vocab cleanup. `CoreEffect::StationDrone`
 ///   (with `StationDroneDir`, `mode: TransportMode`,
 ///   `energy: CompactEnergy`) deleted; `CoreEffect::PortEnergyWithdraw
@@ -423,7 +423,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   decrement at dispatch_tick + reservoir increment + wake at
 ///   return_tick) move to a new spatial-side queue
 ///   `SegmentSpatialState.scheduler_apply_queue: BTreeMap<Ticks,
-///   Vec<SchedulerApplyEvent>>` in `factory-spatial` (the
+///   Vec<SchedulerApplyEvent>>` in `factory-drone` (the
 ///   `SPATIAL_PROTOCOL_VERSION 5 → 6` bump). The bundled wire
 ///   replication path (`WorldSnapshotBundle.segments` carries
 ///   `Segment` with the changed `EnqueuedEffect` shape) means
@@ -434,7 +434,7 @@ pub const SAVE_MAGIC: &[u8; 8] = b"FLIBSAVE";
 ///   apply used (`CompositionDriver::run` sets the tick; the drains run
 ///   in `pre_core` before any `advance_tick`).
 ///   `state_traj` re-records once at the bump.
-/// - `11`: factory-spatial GH #116 — `DroneQueues` seed fix. Pre-fix,
+/// - `11`: factory-drone GH #116 — `DroneQueues` seed fix. Pre-fix,
 ///   `SpatialSim::add_segment` / `insert_segment` / `seed_segment_spatial`
 ///   seeded `DroneQueues.segment_index/segment_generation` with the
 ///   pre-`set_id` `Segment::id()` placeholder, which for any
@@ -605,7 +605,7 @@ pub const SAVE_VERSION: u32 = 25;
 
 /// Error returned by `SpatialSim::to_save_bytes` /
 /// `SpatialSim::from_save_bytes` (the combined core⊕spatial save blob
-/// lives on the `factory-spatial` driver; this error type stays core).
+/// lives on the `factory-drone` driver; this error type stays core).
 #[derive(Debug)]
 pub enum SaveError {
     /// Gzip encoding or decoding error. Gzip is buffered in-memory, so an

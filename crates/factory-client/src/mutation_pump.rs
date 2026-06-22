@@ -15,10 +15,10 @@ use std::collections::{BTreeMap, HashMap};
 
 use factory_core::world::Universe;
 use factory_core::world::apply_world_ops;
+use factory_drone::SpatialSim;
 use factory_protocol::mutation::SegmentMutationScheduled;
 use factory_protocol::power_topology::WorldMutationScheduled;
 use factory_protocol::{AppliedMappings, ScheduledMutationHandle};
-use factory_spatial::SpatialSim;
 use factory_types::{SegmentId, Ticks};
 
 use crate::services::ClientServices;
@@ -231,10 +231,10 @@ pub(crate) fn apply_scheduled_mutations_impl(
 /// Drain spatial-segment mutations scheduled
 /// to apply at the next tick boundary. Sibling to
 /// [`apply_scheduled_mutations_impl`] for the spatial wire family
-/// (`factory_spatial::mutation::SpatialSegmentOp`).
+/// (`factory_drone::mutation::SpatialSegmentOp`).
 ///
 /// Calls
-/// [`factory_spatial::mutation::apply_wire_spatial_segment_batch`] —
+/// [`factory_drone::mutation::apply_wire_spatial_segment_batch`] —
 /// the **same** function the server's
 /// `apply_pending_spatial_mutations_impl` calls — so server and client
 /// apply byte-identical effective ops to byte-identical spatial state
@@ -251,10 +251,7 @@ pub(crate) fn apply_scheduled_mutations_impl(
 pub(crate) fn apply_scheduled_spatial_mutations_impl(
     universe: &mut Universe,
     spatial: &mut SpatialSim,
-    scheduled: &mut BTreeMap<
-        Ticks,
-        Vec<factory_spatial::mutation::SpatialSegmentMutationScheduled>,
-    >,
+    scheduled: &mut BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialSegmentMutationScheduled>>,
     request_to_handle: &mut HashMap<u64, ScheduledMutationHandle>,
 ) {
     let apply_tick = universe.current_tick() + 1;
@@ -275,7 +272,7 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
         // Single source of truth: same function the server's
         // `apply_pending_spatial_mutations_impl` calls. Load-bearing
         // for lockstep determinism.
-        match factory_spatial::mutation::apply_wire_spatial_segment_batch(
+        match factory_drone::mutation::apply_wire_spatial_segment_batch(
             universe,
             spatial,
             segment_id,
@@ -295,7 +292,7 @@ pub(crate) fn apply_scheduled_spatial_mutations_impl(
                     );
                 }
             }
-            Err(factory_spatial::mutation::SpatialWireApplyError::SegmentMissing) => {
+            Err(factory_drone::mutation::SpatialWireApplyError::SegmentMissing) => {
                 tracing::warn!(
                     "Client spatial mutation request_id={request_id} handle={handle:?}: \
                      segment {segment_id:?} missing at apply time",

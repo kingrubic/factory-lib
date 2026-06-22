@@ -29,6 +29,8 @@ use factory_client::{
     CancelError, ClientInput, ClientOutput, ClientState, NetworkedClient, RenderTick,
     SlotLimitConfig,
 };
+use factory_drone::SPATIAL_ADDON_TAG;
+use factory_drone_protocol::{DroneSegmentOutputs, SpatialTick};
 use factory_host::{ListenHost, LocalClientEvent};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentIdMappings, SegmentMutationErrorKind, SegmentMutationRejected,
@@ -36,8 +38,6 @@ use factory_protocol::mutation::{
 };
 use factory_protocol::{CancellationReason, Cancelled, ScheduledMutationHandle};
 use factory_server::{ClientHandle, ServerInput};
-use factory_spatial::SPATIAL_ADDON_TAG;
-use factory_spatial_protocol::{DroneSegmentOutputs, SpatialTick};
 use factory_types::{
     FactoryGeneration, FactoryId, FactoryRef, PoweredEntityId, SegmentId, SlotLimitConfigId,
     StationGeneration, WorldId,
@@ -94,7 +94,7 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     // emits SendUniverseContext with the authoritative subscription set;
     // client's local mirror snaps to match.
     use factory_client::factory_core::world::{Universe, UniverseContext};
-    use factory_spatial::ActiveFlight;
+    use factory_drone::ActiveFlight;
 
     let mut client = NetworkedClient::new();
     let _ = client.process(ClientInput::ReceiveWelcome {
@@ -115,7 +115,7 @@ fn receive_universe_context_applies_state_and_overwrites_assigned_worlds() {
     // (spatial paired immediately with the core context — the two
     // appliers touch disjoint fields). Stamping `assigned_worlds` on
     // the spatial half achieves the identical client-side adoption.
-    let server_spatial = factory_spatial::SpatialSim::new();
+    let server_spatial = factory_drone::SpatialSim::new();
     let ctx = server.universe_context_snapshot();
     let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![server_world];
@@ -2574,7 +2574,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
     use factory_client::factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_client::factory_core::world::StationSpec;
     use factory_client::factory_core::world::mutation::SegmentMutationBatch;
-    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial_types::DroneModeConfig;
     use factory_spatial_types::{GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
@@ -2758,7 +2758,7 @@ fn bundle_replay_dropped_by_tick_cursor() {
 /// POST-mutation through the *real* `NetworkedClient` plumbing.
 ///
 /// The spatial-side invariant test
-/// (`factory-spatial/tests/drone/station_slot_aba.rs::
+/// (`factory-drone/tests/drone/station_slot_aba.rs::
 /// c1_post_mutation_ingest_reserves_new_on_both_paths`) already proves the
 /// server reserves/stamps NEW and that `enqueue_flight_events` ==
 /// `enqueue_outputs` when both are *called* post-mutation. But it calls those
@@ -2826,9 +2826,9 @@ fn c1_client_wire_path_ingest_stamps_new_post_mutation() {
     // `factory_protocol::mutation` (a re-export of
     // `factory_core::world::SegmentOp`); reuse it for the wire-scheduled
     // remove/add ops.
+    use factory_drone::{FlightDirection, FlightInfo};
+    use factory_drone_protocol::DroneSegmentOutputs;
     use factory_protocol::ScheduledMutationOrigin;
-    use factory_spatial::{FlightDirection, FlightInfo};
-    use factory_spatial_protocol::DroneSegmentOutputs;
     use factory_spatial_types::{DroneModeConfig, GlobalPosition, LocalCoords, WorldCoords};
     use factory_types::{
         FlightId, ItemType, RequestId, StationId, StationRef, StationSlotId, Ticks, TransportMode,
@@ -3123,7 +3123,7 @@ fn receive_world_unsubscribed_drops_world_from_local_universe() {
     let mut server = Universe::new_sequential();
     let world_a = server.add_world(factory_spatial_types::WorldCoords::new(0, 0, 0));
     let world_b = server.add_world(factory_spatial_types::WorldCoords::new(1, 0, 0));
-    let server_spatial = factory_spatial::SpatialSim::new();
+    let server_spatial = factory_drone::SpatialSim::new();
     let ctx = server.universe_context_snapshot();
     let mut spatial = server_spatial.spatial_universe_context(&server);
     spatial.assigned_worlds = vec![world_a, world_b];

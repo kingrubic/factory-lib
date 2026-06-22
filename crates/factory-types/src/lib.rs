@@ -1578,7 +1578,7 @@ pub struct ResearchContribution {
     PartialEq,
     Eq,
     // `Ord` so `(SegmentId, StationId, TransportMode)` can key the
-    // deterministic BTreeMaps in factory-spatial's enqueue
+    // deterministic BTreeMaps in factory-drone's enqueue
     // availability gate.
     PartialOrd,
     Ord,
@@ -1680,7 +1680,7 @@ impl ScheduledMutationHandle {
 /// not depend on factory-server. Conversions live at the server boundary.
 ///
 /// Lives in `factory-types` (the leaf primitives crate) so both
-/// `factory-protocol` and `factory-spatial-protocol` can name it without
+/// `factory-protocol` and `factory-drone-protocol` can name it without
 /// either depending on the other.
 #[derive(
     Archive,

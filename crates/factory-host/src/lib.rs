@@ -91,6 +91,7 @@ use factory_client::factory_core::world::mutation::{
 use factory_client::factory_core::world::segment::Segment;
 use factory_client::factory_core::world::{AddSegmentError, Universe};
 use factory_client::{ClientView, ClientWorldMut, EntityCache, LocalBeltCache, NetworkedClient};
+use factory_drone_protocol::SpatialTick;
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRequest,
 };
@@ -102,7 +103,6 @@ use factory_server::{
     CancelError, LISTEN_HOST_LOCAL_CLIENT, ScheduleError, ServerInput, ServerOutput,
     ServerSubsystem, ServerView,
 };
-use factory_spatial_protocol::SpatialTick;
 use factory_types::{
     ActivePowerBufferId, CompactEnergy, CompactPower, FactoryId, FactoryRef, FluidNetworkRef,
     FluidNodeId, FluidNodeRef, FluidRate, FluidTankId, FluidVolume, PassiveFluidSourceId,
@@ -145,7 +145,7 @@ pub enum LocalClientRequest {
     /// [`LocalClientEvent::SpatialMutationAccepted`]; apply fires as
     /// [`LocalClientEvent::SpatialMutationApplied`]; rejection fires
     /// as [`LocalClientEvent::SpatialMutationRejected`].
-    SpatialMutation(factory_spatial::mutation::SpatialSegmentMutationRequest),
+    SpatialMutation(factory_drone::mutation::SpatialSegmentMutationRequest),
     /// Force a resync. Listen-host shares memory with the server so in
     /// practice the local and server checksums always match and this
     /// variant is exercised only by tests, but it exists so the
@@ -223,15 +223,15 @@ pub enum LocalClientEvent {
     /// [`Self::SegmentMutationRejected`] for the spatial wire family.
     SpatialMutationRejected {
         request_id: u64,
-        error: factory_spatial::mutation::SpatialMutationRejectionReason,
+        error: factory_drone::mutation::SpatialMutationRejectionReason,
     },
     /// The server applied a spatial-segment
     /// mutation at this tick. Carries the full
-    /// [`factory_spatial::mutation::AppliedSpatialSegmentMutation`]
+    /// [`factory_drone::mutation::AppliedSpatialSegmentMutation`]
     /// (request_id + handle + segment_id + operations + per-op
     /// failures). Mirrors [`Self::SegmentMutationApplied`] for the
     /// spatial wire family.
-    SpatialMutationApplied(Box<factory_spatial::mutation::AppliedSpatialSegmentMutation>),
+    SpatialMutationApplied(Box<factory_drone::mutation::AppliedSpatialSegmentMutation>),
     /// A scheduled mutation or power-topology request (either submitted
     /// by the local client or injected server-origin) was cancelled
     /// before its `apply_at_tick`. Fires on every client — originators
@@ -421,7 +421,7 @@ impl ListenHost {
     /// Delegates to the owned
     /// `NetworkedClient` (the shared single-process universe is
     /// server-authoritative — `SpatialSim::new()` runs the scheduler).
-    pub fn spatial(&self) -> &factory_spatial::SpatialSim {
+    pub fn spatial(&self) -> &factory_drone::SpatialSim {
         self.client.spatial()
     }
 
@@ -437,12 +437,12 @@ impl ListenHost {
     /// Use [`Self::restore_spatial_snapshot`] /
     /// [`Self::restore_spatial_universe_context`], which re-assert the
     /// floor atomically *before* swapping state.
-    pub fn spatial_mut(&mut self) -> &mut factory_spatial::SpatialSim {
+    pub fn spatial_mut(&mut self) -> &mut factory_drone::SpatialSim {
         self.client.spatial_mut()
     }
 
     /// Restores the embedded spatial driver from a
-    /// [`SpatialSnapshot`](factory_spatial::SpatialSnapshot), re-asserting
+    /// [`SpatialSnapshot`](factory_drone::SpatialSnapshot), re-asserting
     /// the GH #172 lead-time floor against the snapshot's *effective*
     /// (clamped) `drone_pipeline_delay` **before** swapping state. The
     /// host-level sibling of
@@ -452,16 +452,16 @@ impl ListenHost {
     /// # Panics
     /// If the restored (clamped) `drone_pipeline_delay` would violate the
     /// floor for this host's `min_apply_latency`.
-    pub fn restore_spatial_snapshot(&mut self, snapshot: factory_spatial::SpatialSnapshot) {
+    pub fn restore_spatial_snapshot(&mut self, snapshot: factory_drone::SpatialSnapshot) {
         factory_server::assert_mutation_lead_time_floor(
             self.server.effective_floor(),
-            factory_spatial::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
+            factory_drone::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
         );
         self.client.spatial_mut().apply_spatial_snapshot(snapshot);
     }
 
     /// Restores the drone/spatial universe-tier half from a
-    /// [`SpatialUniverseContext`](factory_spatial::SpatialUniverseContext),
+    /// [`SpatialUniverseContext`](factory_drone::SpatialUniverseContext),
     /// re-asserting the GH #172 lead-time floor against the context's
     /// *effective* (clamped) `drone_pipeline_delay` **before** swapping
     /// state. The universe-context sibling of
@@ -472,11 +472,11 @@ impl ListenHost {
     /// floor for this host's `min_apply_latency`.
     pub fn restore_spatial_universe_context(
         &mut self,
-        context: factory_spatial::SpatialUniverseContext,
+        context: factory_drone::SpatialUniverseContext,
     ) {
         factory_server::assert_mutation_lead_time_floor(
             self.server.effective_floor(),
-            factory_spatial::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
+            factory_drone::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
         );
         self.client
             .spatial_mut()
@@ -485,7 +485,7 @@ impl ListenHost {
 
     /// Disjoint `(&Universe, &mut SpatialSim)` split (the standard
     /// disjoint-field-borrow accessor).
-    pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut factory_spatial::SpatialSim) {
+    pub fn universe_and_spatial_mut(&mut self) -> (&Universe, &mut factory_drone::SpatialSim) {
         self.client.universe_and_spatial_mut()
     }
 
@@ -709,7 +709,7 @@ impl ListenHost {
         &mut ServerSubsystem,
         &mut factory_client::SimState,
         &mut factory_client::ClientServices,
-        &mut factory_spatial::SpatialSim,
+        &mut factory_drone::SpatialSim,
     ) {
         let (host, sim_state, services, spatial) = self.client.split_mut();
         (host, &mut self.server, sim_state, services, spatial)
@@ -726,7 +726,7 @@ impl ListenHost {
         ServerSubsystem,
         factory_client::SimState,
         factory_client::ClientServices,
-        factory_spatial::SpatialSim,
+        factory_drone::SpatialSim,
     ) {
         let (host, sim_state, services, spatial) = self.client.into_parts();
         (host, self.server, sim_state, services, spatial)
@@ -740,7 +740,7 @@ impl ListenHost {
         server: ServerSubsystem,
         sim_state: factory_client::SimState,
         services: factory_client::ClientServices,
-        spatial: factory_spatial::SpatialSim,
+        spatial: factory_drone::SpatialSim,
     ) -> Self {
         Self {
             client: NetworkedClient::from_parts(host, sim_state, services, spatial),
@@ -1192,7 +1192,7 @@ impl ListenHost {
 pub(crate) fn tick_sim_inner(
     host: &mut factory_core::SimHost,
     server: &mut ServerSubsystem,
-    spatial: &mut factory_spatial::SpatialSim,
+    spatial: &mut factory_drone::SpatialSim,
     inputs: Vec<LocalClientRequest>,
 ) -> Vec<LocalClientEvent> {
     // Step 1: stamp liveness for the local client so the liveness
@@ -1228,7 +1228,7 @@ pub(crate) fn tick_sim_inner(
                 ServerView::new(host.universe_mut(), server, spatial).process(
                     ServerInput::ClientAddonMutation {
                         client: LISTEN_HOST_LOCAL_CLIENT,
-                        tag: factory_spatial::SPATIAL_ADDON_TAG,
+                        tag: factory_drone::SPATIAL_ADDON_TAG,
                         payload: factory_addon_types::encode_addon_frame(&request),
                     },
                 )
@@ -1338,12 +1338,12 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 recipients,
                 tag,
                 payload,
-            } if tag == factory_spatial::SPATIAL_ADDON_TAG => {
+            } if tag == factory_drone::SPATIAL_ADDON_TAG => {
                 // Decode the generic addon-scheduled frame (#182 P2) to the
                 // typed spatial scheduled-mutation to surface a local-client
                 // ack.
                 if let Ok(scheduled) = decode_addon_frame::<
-                    factory_spatial::mutation::SpatialSegmentMutationScheduled,
+                    factory_drone::mutation::SpatialSegmentMutationScheduled,
                 >(&payload)
                     && recipients.contains(&LISTEN_HOST_LOCAL_CLIENT)
                     && matches!(
@@ -1382,12 +1382,12 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tag,
                 payload,
             } if client == LISTEN_HOST_LOCAL_CLIENT
-                && tag == factory_spatial::SPATIAL_ADDON_TAG =>
+                && tag == factory_drone::SPATIAL_ADDON_TAG =>
             {
                 // Decode the generic addon reject frame (#182 P2) to the
                 // typed spatial schedule-time rejection.
                 if let Ok(rejection) = decode_addon_frame::<
-                    factory_spatial::mutation::SpatialSegmentMutationRejected,
+                    factory_drone::mutation::SpatialSegmentMutationRejected,
                 >(&payload)
                 {
                     events.push(LocalClientEvent::SpatialMutationRejected {
@@ -1441,7 +1441,7 @@ fn translate_server_outputs(outputs: Vec<ServerOutput>) -> Vec<LocalClientEvent>
                 tag,
                 payload,
             } if client == LISTEN_HOST_LOCAL_CLIENT
-                && tag == factory_spatial::SPATIAL_ADDON_TAG =>
+                && tag == factory_drone::SPATIAL_ADDON_TAG =>
             {
                 if let Ok(spatial) = decode_addon_frame::<SpatialTick>(&payload) {
                     for applied in spatial.spatial_segment_mutations_applied.iter() {

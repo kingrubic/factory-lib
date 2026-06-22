@@ -53,6 +53,10 @@ use std::sync::Arc;
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame, encode_addon_frame};
 use factory_core::CHECKSUM_INTERVAL_TICKS;
 use factory_core::world::{LatencyClass, StationIdRef, Universe, UniverseContext, apply_world_ops};
+use factory_drone::{ActiveFlight, NetworkOutputs, SPATIAL_ADDON_TAG, SpatialSim, SpatialSnapshot};
+use factory_drone_protocol::{
+    DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
+};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled, SegmentOp, WireStaleRefDetail,
@@ -67,12 +71,6 @@ use factory_protocol::{
     CancelScheduledMutation, CancellationReason, Cancelled, ClientId, SERVER_ORIGIN_PREFIX,
     ScheduledMutationHandle, ScheduledMutationOrigin, SubscribeRejected, SubscribeRejectionReason,
     SubscribeWorld, UnsubscribeWorld, WorldSnapshotBundle, WorldSubscribed, WorldUnsubscribed,
-};
-use factory_spatial::{
-    ActiveFlight, NetworkOutputs, SPATIAL_ADDON_TAG, SpatialSim, SpatialSnapshot,
-};
-use factory_spatial_protocol::{
-    DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
 use factory_types::{ClientRequestId, SegmentId, StationRef, StationSlotId, Ticks, WorldId};
 use tracing::{debug, info, warn};
@@ -113,9 +111,9 @@ pub enum ServerInput {
     },
     /// Client requests an addon-tier mutation — the generic inbound wire
     /// surface (#182 P2). `payload` is the rkyv-encoded typed addon request
-    /// (at N=1 a `factory_spatial::mutation::SpatialSegmentMutationRequest`
+    /// (at N=1 a `factory_drone::mutation::SpatialSegmentMutationRequest`
     /// for the spatial addon, `tag` 0 — the wire surface for
-    /// [`factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`]).
+    /// [`factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount`]).
     /// The server core never decodes it; `ServerAddons::validate_and_schedule`
     /// routes by `tag` to the typed validate/schedule path. Validation routes
     /// match the core segment family: schedule-time
@@ -160,7 +158,7 @@ pub enum ServerInput {
     /// delta-resync optimisations and are not load-bearing for the
     /// snapshot response itself.
     ///
-    /// [`SpatialSim::state_hash`]: factory_spatial::SpatialSim::state_hash
+    /// [`SpatialSim::state_hash`]: factory_drone::SpatialSim::state_hash
     ClientRequestResync {
         client: ClientHandle,
         at_tick: Ticks,
@@ -271,7 +269,7 @@ pub enum ServerOutput {
     /// against each client's `assigned_worlds` (same filter as the
     /// segment-family broadcast). `payload` is the rkyv-encoded typed
     /// scheduled-mutation (at N=1
-    /// `factory_spatial::mutation::SpatialSegmentMutationScheduled`, tag 0);
+    /// `factory_drone::mutation::SpatialSegmentMutationScheduled`, tag 0);
     /// `tag` routes it back to the addon on the client.
     BroadcastAddonScheduled {
         recipients: Vec<ClientHandle>,
@@ -420,7 +418,7 @@ pub enum ServerOutput {
     /// reject (#182 P2; sent only to the originating client). Mirrors
     /// [`Self::RejectMutation`] for the addon wire family. `payload` is the
     /// rkyv-encoded typed rejection (at N=1
-    /// `factory_spatial::mutation::SpatialSegmentMutationRejected`, tag 0).
+    /// `factory_drone::mutation::SpatialSegmentMutationRejected`, tag 0).
     /// Apply-time hard failures use [`Self::BroadcastCancelled`] with
     /// `CancellationReason::ApplyFailed` instead (apply-time happens
     /// after the schedule broadcast went out, so cancel-broadcast is
@@ -647,13 +645,13 @@ struct ScheduledUniverseMutation {
 /// the spatial wire family. The wire payload is reshipped verbatim in
 /// [`ServerOutput::BroadcastAddonScheduled`] and re-applied
 /// at `apply_at_tick` via
-/// `factory_spatial::mutation::apply_wire_spatial_segment_batch` (the
+/// `factory_drone::mutation::apply_wire_spatial_segment_batch` (the
 /// single source of truth that both server and client invoke for
 /// lockstep determinism).
 struct ScheduledSpatialMutation {
     /// Wire payload reshipped on broadcast and re-applied at
     /// `apply_at_tick`. Sole owner of the op until drain.
-    wire: factory_spatial::mutation::SpatialSegmentMutationScheduled,
+    wire: factory_drone::mutation::SpatialSegmentMutationScheduled,
     /// Originating client for client-origin entries; carried as `None`
     /// for server-origin. Read by
     /// [`ServerSubsystem::find_handle_originator`] to enforce wire-
@@ -797,7 +795,7 @@ pub struct ServerSubsystem {
     /// Spatial-segment-tier mutations queued
     /// for future application, keyed by apply tick. Parallel to
     /// [`Self::pending_segment_mutations`] for the spatial wire family
-    /// (`factory_spatial::mutation::SpatialSegmentOp`). Drained in the
+    /// (`factory_drone::mutation::SpatialSegmentOp`). Drained in the
     /// same pre-tick slot via `apply_pending_spatial_mutations_impl`,
     /// slotted between segment and power-topology so the apply order
     /// is: Universe → Segment → SpatialSegment → PowerTopology.
@@ -964,7 +962,7 @@ impl<'a> ServerAddons<'a> {
         universe: &Universe,
         server: &ServerSubsystem,
         current: Ticks,
-        spatial_applied: &[factory_spatial::mutation::AppliedSpatialSegmentMutation],
+        spatial_applied: &[factory_drone::mutation::AppliedSpatialSegmentMutation],
         world_hashes: &BTreeMap<WorldId, u64>,
     ) -> BTreeMap<ClientHandle, Vec<(AddonTag, AlignedVec)>> {
         // Recover this tick's drone outputs + the GH #164 capacity batch
@@ -1000,7 +998,7 @@ impl<'a> ServerAddons<'a> {
         // deep-clone of the inner `AppliedSpatialSegmentMutation` payloads.
         let mut spatial_buckets: BTreeMap<
             WorldId,
-            Vec<factory_spatial::mutation::AppliedSpatialSegmentMutation>,
+            Vec<factory_drone::mutation::AppliedSpatialSegmentMutation>,
         > = BTreeMap::new();
         for m in spatial_applied {
             if let Some(w) = universe.world_for_segment(m.segment_id) {
@@ -1009,7 +1007,7 @@ impl<'a> ServerAddons<'a> {
         }
         let spatial_buckets: BTreeMap<
             WorldId,
-            Arc<[factory_spatial::mutation::AppliedSpatialSegmentMutation]>,
+            Arc<[factory_drone::mutation::AppliedSpatialSegmentMutation]>,
         > = spatial_buckets
             .into_iter()
             .map(|(w, v)| (w, Arc::<[_]>::from(v)))
@@ -1045,7 +1043,7 @@ impl<'a> ServerAddons<'a> {
             // `assigned_worlds` (single-world clients get the bucket's
             // `Arc::clone` directly; multi-world clients merge).
             let spatial_mutations_for_client: Arc<
-                [factory_spatial::mutation::AppliedSpatialSegmentMutation],
+                [factory_drone::mutation::AppliedSpatialSegmentMutation],
             > = arc_for_assigned_worlds(&spatial_buckets, &state.assigned_worlds);
 
             let capacity_for_client = filter_capacity_updates_for_client(
@@ -1088,7 +1086,7 @@ impl<'a> ServerAddons<'a> {
         payload: &[u8],
     ) -> Vec<ServerOutput> {
         if tag == SPATIAL_ADDON_TAG {
-            match decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationRequest>(
+            match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationRequest>(
                 payload,
             ) {
                 Ok(request) => {
@@ -1129,13 +1127,13 @@ pub const fn min_apply_latency_floor(drone_pipeline_delay: Ticks) -> Ticks {
 
 /// Default `min_apply_latency` for a server / listen-host paired with a
 /// default-delay [`SpatialSim`]: the [`min_apply_latency_floor`] for
-/// [`factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY`]. Raised from
+/// [`factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY`]. Raised from
 /// 1 (pre-#172) so the default authoritative server satisfies the
 /// lockout floor; single-player's synchronous-mutation feel is restored
 /// by the deferred eager-visual-apply overlay (GH #176), not by a
 /// sub-floor latency.
 pub const DEFAULT_MIN_APPLY_LATENCY: Ticks =
-    min_apply_latency_floor(factory_spatial::policy::DEFAULT_DRONE_PIPELINE_DELAY);
+    min_apply_latency_floor(factory_drone::policy::DEFAULT_DRONE_PIPELINE_DELAY);
 
 /// Apply latency for an [`LatencyClass::Immediate`] segment batch (#186
 /// phase 2) — the irreducible **lockstep-delivery floor**.
@@ -1375,11 +1373,11 @@ impl DedicatedServer {
     /// floor for this server's `min_apply_latency` (see
     /// [`assert_mutation_lead_time_floor`]).
     ///
-    /// [`MAX_DRONE_PIPELINE_DELAY`]: factory_spatial::policy::MAX_DRONE_PIPELINE_DELAY
+    /// [`MAX_DRONE_PIPELINE_DELAY`]: factory_drone::policy::MAX_DRONE_PIPELINE_DELAY
     pub fn restore_spatial_snapshot(&mut self, snapshot: SpatialSnapshot) {
         assert_mutation_lead_time_floor(
             self.server.min_apply_latency,
-            factory_spatial::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
+            factory_drone::policy::clamp_drone_pipeline_delay(snapshot.drone_pipeline_delay),
         );
         self.spatial.apply_spatial_snapshot(snapshot);
     }
@@ -1396,7 +1394,7 @@ impl DedicatedServer {
     pub fn restore_spatial_universe_context(&mut self, context: SpatialUniverseContext) {
         assert_mutation_lead_time_floor(
             self.server.min_apply_latency,
-            factory_spatial::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
+            factory_drone::policy::clamp_drone_pipeline_delay(context.drone_pipeline_delay),
         );
         self.spatial.apply_spatial_universe_context(context);
     }
@@ -2850,7 +2848,7 @@ pub fn build_spatial_world_bundle(
     // (`world_for_segment(...) == Some(world_id)`) as the core
     // bundle's `pending_segment_mutations` collection.
     let pending_spatial_segment_mutations: Vec<
-        factory_spatial::mutation::SpatialSegmentMutationScheduled,
+        factory_drone::mutation::SpatialSegmentMutationScheduled,
     > = server
         .pending_spatial_segment_mutations
         .values()
@@ -3458,7 +3456,7 @@ fn install_reconfig_locks_for_batch(
 ///
 /// The conflict matrix lives here — a `SegmentOp` classification extending
 /// [`install_reconfig_locks_for_batch`]'s op-matching — and reads the
-/// server-only locks via the `factory-spatial` accept-gate predicates. Only
+/// server-only locks via the `factory-drone` accept-gate predicates. Only
 /// `External` station refs can name an existing (lockable) station; `Pending`
 /// / `PendingInScheduled` refs are new stations that cannot yet be under
 /// reconfiguration. See `docs/claude/reconfiguration-lockout.md`.
@@ -3763,7 +3761,7 @@ fn handle_client_power_topology_impl(
 /// [`handle_client_mutation_impl`] for the spatial wire family.
 ///
 /// Schedule-time validation surface
-/// ([`factory_spatial::mutation::SpatialMutationRejectionReason`]):
+/// ([`factory_drone::mutation::SpatialMutationRejectionReason`]):
 /// - `AwaitingResync` — client is mid-resync; reject with
 ///   `RejectAddonMutation`. Belt-and-suspenders for the client-side
 ///   gate.
@@ -3792,9 +3790,9 @@ fn handle_client_power_topology_impl(
 fn reject_spatial_mutation(
     client: ClientHandle,
     request_id: u64,
-    error: factory_spatial::mutation::SpatialMutationRejectionReason,
+    error: factory_drone::mutation::SpatialMutationRejectionReason,
 ) -> ServerOutput {
-    let rejection = factory_spatial::mutation::SpatialSegmentMutationRejected { request_id, error };
+    let rejection = factory_drone::mutation::SpatialSegmentMutationRejected { request_id, error };
     ServerOutput::RejectAddonMutation {
         client,
         tag: SPATIAL_ADDON_TAG,
@@ -3806,7 +3804,7 @@ fn handle_client_spatial_mutation_impl(
     universe: &Universe,
     server: &mut ServerSubsystem,
     client: ClientHandle,
-    request: factory_spatial::mutation::SpatialSegmentMutationRequest,
+    request: factory_drone::mutation::SpatialSegmentMutationRequest,
 ) -> Vec<ServerOutput> {
     let Some(client_state) = server.clients.get(&client) else {
         warn!(
@@ -3822,7 +3820,7 @@ fn handle_client_spatial_mutation_impl(
         return vec![reject_spatial_mutation(
             client,
             request.request_id,
-            factory_spatial::mutation::SpatialMutationRejectionReason::AwaitingResync,
+            factory_drone::mutation::SpatialMutationRejectionReason::AwaitingResync,
         )];
     }
 
@@ -3835,7 +3833,7 @@ fn handle_client_spatial_mutation_impl(
         return vec![reject_spatial_mutation(
             client,
             request.request_id,
-            factory_spatial::mutation::SpatialMutationRejectionReason::Unauthorized,
+            factory_drone::mutation::SpatialMutationRejectionReason::Unauthorized,
         )];
     }
 
@@ -3843,7 +3841,7 @@ fn handle_client_spatial_mutation_impl(
         return vec![reject_spatial_mutation(
             client,
             request.request_id,
-            factory_spatial::mutation::SpatialMutationRejectionReason::UnknownSegment,
+            factory_drone::mutation::SpatialMutationRejectionReason::UnknownSegment,
         )];
     }
 
@@ -3856,7 +3854,7 @@ fn handle_client_spatial_mutation_impl(
             return vec![reject_spatial_mutation(
                 client,
                 request.request_id,
-                factory_spatial::mutation::SpatialMutationRejectionReason::DelayOverflow,
+                factory_drone::mutation::SpatialMutationRejectionReason::DelayOverflow,
             )];
         }
     };
@@ -3864,7 +3862,7 @@ fn handle_client_spatial_mutation_impl(
     let handle = server.allocate_handle();
     let origin = ScheduledMutationOrigin::Client(ClientId(client.0));
 
-    let wire = factory_spatial::mutation::SpatialSegmentMutationScheduled {
+    let wire = factory_drone::mutation::SpatialSegmentMutationScheduled {
         request_id: request.request_id,
         handle,
         origin,
@@ -4698,11 +4696,11 @@ fn apply_pending_mutations_impl(
 /// `rejections` carries any `BroadcastCancelled(ApplyFailed)` outputs
 /// the apply pipeline emits when a scheduled spatial mutation's target
 /// segment is gone at apply time
-/// ([`factory_spatial::mutation::SpatialWireApplyError::SegmentMissing`]).
+/// ([`factory_drone::mutation::SpatialWireApplyError::SegmentMissing`]).
 /// Mirrors the segment-family pattern (`apply_pending_mutations_impl`'s
 /// `BroadcastCancelled` on apply failure with no originator).
 struct AppliedSpatialSegmentMutationsOutcome {
-    applied: Vec<factory_spatial::mutation::AppliedSpatialSegmentMutation>,
+    applied: Vec<factory_drone::mutation::AppliedSpatialSegmentMutation>,
     rejections: Vec<ServerOutput>,
 }
 
@@ -4713,7 +4711,7 @@ struct AppliedSpatialSegmentMutationsOutcome {
 ///
 /// Drains `server.pending_spatial_segment_mutations` for the current
 /// apply tick; for each, calls
-/// [`factory_spatial::mutation::apply_wire_spatial_segment_batch`]
+/// [`factory_drone::mutation::apply_wire_spatial_segment_batch`]
 /// (the single source of truth that the client's
 /// `apply_scheduled_spatial_mutations_impl` also calls — load-bearing
 /// for lockstep determinism). Each successful apply transitions the
@@ -4756,7 +4754,7 @@ fn apply_pending_spatial_mutations_impl(
         let operations = mutation.wire.operations;
         let originator = mutation.originator;
         let owning_world = mutation.owning_world;
-        match factory_spatial::mutation::apply_wire_spatial_segment_batch(
+        match factory_drone::mutation::apply_wire_spatial_segment_batch(
             universe, spatial, segment_id, operations,
         ) {
             Ok(outcome) => {
@@ -4774,7 +4772,7 @@ fn apply_pending_spatial_mutations_impl(
                     AppliedMappings::SpatialSegment { segment_id },
                     apply_tick,
                 );
-                applied.push(factory_spatial::mutation::AppliedSpatialSegmentMutation {
+                applied.push(factory_drone::mutation::AppliedSpatialSegmentMutation {
                     request_id,
                     handle,
                     segment_id,
@@ -4782,7 +4780,7 @@ fn apply_pending_spatial_mutations_impl(
                     operation_failures: outcome.operation_failures,
                 });
             }
-            Err(factory_spatial::mutation::SpatialWireApplyError::SegmentMissing) => {
+            Err(factory_drone::mutation::SpatialWireApplyError::SegmentMissing) => {
                 // Apply-time hard failure: the target segment is gone
                 // (tombstoned between schedule and apply). Mirrors the
                 // segment-family pattern in `apply_pending_mutations_impl`:
@@ -5010,9 +5008,9 @@ struct BucketedDroneOutputs {
     /// — never the render-only `active_flights` registry). For
     /// `AgedOut` (`flight: None`) we fall back to `demander_segment`'s
     /// world.
-    demand_expirations: BTreeMap<WorldId, Vec<factory_spatial::CancelOp>>,
+    demand_expirations: BTreeMap<WorldId, Vec<factory_drone::CancelOp>>,
     /// Broadcast-per-flight `FlightInfo` payloads.
-    flights: BTreeMap<WorldId, Vec<factory_spatial::FlightInfo>>,
+    flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>>,
 }
 
 /// Pre-buckets [`NetworkOutputs`] by owning
@@ -5022,7 +5020,7 @@ fn bucket_drone_outputs_by_world(
     universe: &Universe,
     network_outputs: &NetworkOutputs,
 ) -> BucketedDroneOutputs {
-    let mut flights: BTreeMap<WorldId, Vec<factory_spatial::FlightInfo>> = BTreeMap::new();
+    let mut flights: BTreeMap<WorldId, Vec<factory_drone::FlightInfo>> = BTreeMap::new();
     for flight in &network_outputs.flights {
         let src_world = universe.world_for_segment(flight.src.segment);
         let dst_world = universe.world_for_segment(flight.dst.segment);
@@ -5036,7 +5034,7 @@ fn bucket_drone_outputs_by_world(
         }
     }
 
-    let mut demand_expirations: BTreeMap<WorldId, Vec<factory_spatial::CancelOp>> = BTreeMap::new();
+    let mut demand_expirations: BTreeMap<WorldId, Vec<factory_drone::CancelOp>> = BTreeMap::new();
     for cancel in &network_outputs.demand_expirations {
         // Fan out to both endpoint worlds from the op's own
         // emission-composed flight ref —
@@ -5086,14 +5084,14 @@ fn bucket_drone_outputs_by_world(
 /// slice (every supplier world is materialized ⇒ regenerated locally), as does
 /// a client with no drone coupling to any unheld supplier world.
 fn filter_capacity_updates_for_client(
-    capacity_updates: &[factory_spatial::CapacityUpdate],
+    capacity_updates: &[factory_drone::CapacityUpdate],
     state: &ClientState,
     world_member_networks: &BTreeMap<
         WorldId,
         std::collections::BTreeSet<factory_types::DroneNetworkId>,
     >,
     universe: &Universe,
-) -> Arc<[factory_spatial::CapacityUpdate]> {
+) -> Arc<[factory_drone::CapacityUpdate]> {
     if capacity_updates.is_empty() {
         return Arc::from(Vec::new());
     }
@@ -5109,7 +5107,7 @@ fn filter_capacity_updates_for_client(
     if held_networks.is_empty() {
         return Arc::from(Vec::new());
     }
-    let filtered: Vec<factory_spatial::CapacityUpdate> = capacity_updates
+    let filtered: Vec<factory_drone::CapacityUpdate> = capacity_updates
         .iter()
         .copied()
         .filter(|u| {
@@ -5150,7 +5148,7 @@ fn filter_drone_outputs_for_client(
     // once. Order across the union of buckets is stable because
     // BTreeMap iterates in WorldId order and we walk
     // `assigned_worlds` in caller-supplied order.
-    let mut flights: Vec<factory_spatial::FlightInfo> = Vec::new();
+    let mut flights: Vec<factory_drone::FlightInfo> = Vec::new();
     let mut seen_flights: std::collections::BTreeSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
@@ -5173,14 +5171,14 @@ fn filter_drone_outputs_for_client(
     // disposition)` alone would collapse DISTINCT same-tick `AgedOut`
     // cancels, which all share `FlightId::NONE`, leaking every
     // demander after the first on multi-expiry ticks.
-    let mut demand_expirations: Vec<factory_spatial::CancelOp> = Vec::new();
+    let mut demand_expirations: Vec<factory_drone::CancelOp> = Vec::new();
     let mut seen_expirations: std::collections::HashSet<(
         factory_types::DroneNetworkId,
         factory_types::FlightId,
         factory_types::RequestId,
         factory_types::SegmentId,
         factory_types::Ticks,
-        factory_spatial::FlightDisposition,
+        factory_drone::FlightDisposition,
     )> = std::collections::HashSet::new();
     for w in assigned_worlds {
         if let Some(b) = buckets.demand_expirations.get(w) {
@@ -5613,7 +5611,7 @@ mod tests {
                     assigned_worlds: assigned_worlds.clone(),
                     initial_tick: *initial_tick,
                     build_compat: factory_protocol::local_build_compat(vec![
-                        factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+                        factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
                     ]),
                 }
             }
@@ -5622,7 +5620,7 @@ mod tests {
         // A client built from the same matched source agrees by construction;
         // the embedder would refuse on `Err` instead of completing the join.
         let client_hello_compat = factory_protocol::local_build_compat(vec![
-            factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
+            factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY,
         ]);
         assert_eq!(
             welcome.build_compat.check_against(&client_hello_compat),
@@ -8620,8 +8618,8 @@ mod tests {
     /// demander after the first — if that regresses, this test trips.
     #[test]
     fn multi_aged_out_cancels_fan_out_distinctly() {
-        use factory_spatial::CancelOp;
-        use factory_spatial::FlightDisposition;
+        use factory_drone::CancelOp;
+        use factory_drone::FlightDisposition;
         use factory_types::{DroneNetworkId, FlightId, RequestId};
 
         let mut universe = Universe::new();

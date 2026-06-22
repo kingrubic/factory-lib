@@ -10,7 +10,7 @@
 //! `&[u8]` ever reaches addon code.
 //!
 //! The composite blob ([`SaveBlob`]) and the assembly live here — **not**
-//! in `factory-core` (no core→addon edge) and **not** in `factory-spatial`
+//! in `factory-core` (no core→addon edge) and **not** in `factory-drone`
 //! (the assembly is not welded to one addon). The only `factory-core`
 //! touch the whole phase needs is the `SAVE_VERSION` bump, because the
 //! blob layout changed.

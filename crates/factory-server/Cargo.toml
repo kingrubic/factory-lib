@@ -17,7 +17,7 @@ default = []
 # build `NetworkedClient`s.
 sanity-check = [
     "factory-core/sanity-check",
-    "factory-spatial/sanity-check",
+    "factory-drone/sanity-check",
     "factory-client/sanity-check",
 ]
 
@@ -28,16 +28,16 @@ factory-spatial-types = { workspace = true }
 factory-core = { workspace = true }
 # #182 P1: drive the per-tick path through the generic addon-agnostic
 # `CompositionDriver` rather than the concrete `SpatialSim::tick` — depend
-# on it directly instead of reaching it through `factory-spatial`'s
+# on it directly instead of reaching it through `factory-drone`'s
 # `composition` re-export.
 factory-composition = { workspace = true }
-# factory-spatial Step 5c-ii: the embedder pairs a `SpatialSim` with
+# factory-drone Step 5c-ii: the embedder pairs a `SpatialSim` with
 # the `Universe` (the drone subsystem moved off `Universe` onto the
 # external driver). `universe.run()` → `spatial.tick(&mut universe)`;
 # drone-API reads → `spatial.*`.
-factory-spatial = { workspace = true }
+factory-drone = { workspace = true }
 factory-protocol = { workspace = true }
-factory-spatial-protocol = { workspace = true }
+factory-drone-protocol = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]

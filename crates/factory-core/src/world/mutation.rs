@@ -1632,7 +1632,7 @@ pub struct CommitResult {
     /// `apply_station_slot_remove_items`) during the inner commit pass.
     /// One push per apply call, unconditional.
     ///
-    /// **Drain**: `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// **Drain**: `factory_drone::SpatialSim::commit_segment_batch_paired`
     /// drains this Vec after its add-mirror loop and applies
     /// `spatial.station_index.wake(obs.port.port.station)` per
     /// observable.
@@ -1663,7 +1663,7 @@ pub struct CommitResult {
     /// `network_id` is joined spatial-side at consume time from
     /// `SegmentStationSpatialIndex::network_id` (`on_removed` is a no-op
     /// so the column-mirror leaves the stale-but-correct value at the
-    /// just-tombstoned slot). See `crates/factory-spatial/src/network.rs`'s
+    /// just-tombstoned slot). See `crates/factory-drone/src/network.rs`'s
     /// `cleanup_for_removed_station` for the cleanup contract.
     ///
     /// Carrier-clean: the events carry no `network_id` — the consume
@@ -1675,7 +1675,7 @@ pub struct CommitResult {
     /// — one `(station, slot)` per `SetItemType` that actually changed
     /// the item type and per `SetMode` that actually changed the mode.
     ///
-    /// **Drain**: `factory_spatial::SpatialSim::commit_segment_batch_paired`
+    /// **Drain**: `factory_drone::SpatialSim::commit_segment_batch_paired`
     /// reads this (from the normalized `Ok` / `Err.partial_result`) and
     /// scrubs the slot's now-stale supplier advertisement from every
     /// drone-network cache, every per-segment demand-gen cache, and the
@@ -2071,7 +2071,7 @@ pub struct RouterSpec {
 /// precedent as `coordinates` / `network_id`:
 /// they ride on `StationSpec` so the wire `AddStation` op carries the
 /// data, but the storage column lives on
-/// `factory_spatial::SegmentStationSpatialIndex`. The paired commit API
+/// `factory_drone::SegmentStationSpatialIndex`. The paired commit API
 /// (`SpatialSim::commit_segment_batch_paired`) pre-extracts the
 /// drone-count fields into its `add_seeds` before driving core's commit.
 #[derive(Debug, Clone, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -2470,9 +2470,9 @@ pub(crate) enum PendingOperation {
 /// drone count for one [`TransportMode`](factory_types::TransportMode).
 ///
 /// Public + rkyv-derivable so the wire
-/// `factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`
+/// `factory_drone_protocol::SpatialSegmentOp::SetStationDroneCount`
 /// variant can carry the same enum across the network. (The wire op
-/// itself lives on `factory-spatial-protocol`'s `SpatialSegmentOp`;
+/// itself lives on `factory-drone-protocol`'s `SpatialSegmentOp`;
 /// this enum stays on `factory-core` because it's a
 /// generic payload shape, not a wire op.)
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
@@ -2807,7 +2807,7 @@ impl<'a> SegmentMutation<'a> {
         // removals, which
         // requires station_index entries to have been seeded.
         // Station-bearing commits go through
-        // `factory_spatial::SpatialSim::commit_segment_batch_paired`.
+        // `factory_drone::SpatialSim::commit_segment_batch_paired`.
         #[cfg(feature = "sanity-check")]
         debug_assert!(
             batch.station_adds_iter().next().is_none()
@@ -2833,7 +2833,7 @@ impl<'a> SegmentMutation<'a> {
     /// Bypasses the bare-commit station-op assertion that
     /// [`Self::commit`] enforces. Used by
     /// [`crate::world::Universe::commit_segment_batch_paired_internal`]
-    /// (hence `factory_spatial::SpatialSim::commit_segment_batch_paired` —
+    /// (hence `factory_drone::SpatialSim::commit_segment_batch_paired` —
     /// the canonical caller) and by `factory-core` inline tests that
     /// cannot construct a `SpatialSim`.
     ///
@@ -2859,7 +2859,7 @@ impl<'a> SegmentMutation<'a> {
     /// op-gate consults. [`Self::commit_no_assert`] passes
     /// [`ApplyContext::Direct`]; the paired scheduled-apply path
     /// (`Universe::commit_segment_batch_paired_internal_scheduled`, reached
-    /// from `factory_spatial::SpatialSim::commit_segment_batch_paired_scheduled`)
+    /// from `factory_drone::SpatialSim::commit_segment_batch_paired_scheduled`)
     /// passes [`ApplyContext::Scheduled`].
     #[allow(clippy::result_large_err)]
     pub(crate) fn commit_no_assert_with_context(
@@ -2882,7 +2882,7 @@ impl<'a> SegmentMutation<'a> {
     /// `commit_default` counterpart of [`Self::commit_no_assert`] — an
     /// unlimited slot-limit registry + the bare-commit assertion
     /// bypass. Used by `factory-core` inline tests that queue station
-    /// ops but cannot construct a `factory_spatial::SpatialSim`.
+    /// ops but cannot construct a `factory_drone::SpatialSim`.
     #[allow(clippy::result_large_err)]
     pub fn commit_default_no_assert(self) -> Result<CommitResult, CommitFailures> {
         let (registry, _) = SlotLimitConfigRegistry::with_unlimited();
@@ -3386,7 +3386,7 @@ impl SegmentMutationBatch {
         }
         // There is no `station_drone_ops` bin —
         // `SetStationDroneCount` is a
-        // `factory_spatial_protocol::SpatialSegmentOp`. The spatial
+        // `factory_drone_protocol::SpatialSegmentOp`. The spatial
         // wire pipeline drives the apply directly via
         // `SpatialSim::apply_station_drone_count_change`; no
         // `PendingOperation` for it lands here.
@@ -4530,10 +4530,10 @@ impl SegmentMutationBatch {
 
     // =========================================================================
     // Drone Queued Operations: none here — drone-count mutation is
-    // `factory-spatial-protocol`'s wire op + apply pipeline. There are
+    // `factory-drone-protocol`'s wire op + apply pipeline. There are
     // no builders for it on this batch; callers issue the spatial wire
     // op via
-    // `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+    // `factory_drone_protocol::mutation::apply_wire_spatial_segment_batch`
     // (or, in production, route through the spatial mutation envelope).
     // =========================================================================
 
@@ -10079,10 +10079,10 @@ mod tests {
     }
 
     // `round_trip_item_flow_after_reconnection` lives in
-    // `crates/factory-spatial/tests/mutation_round_trip.rs`: it drives
+    // `crates/factory-drone/tests/mutation_round_trip.rs`: it drives
     // `SpatialSim::tick`, which a factory-core
     // in-`src` `#[cfg(test)]` module can't reach (`factory-core`
-    // carries no `factory-spatial` edge, not even dev). That file
+    // carries no `factory-drone` edge, not even dev). That file
     // duplicates the `empty_segment`/`TEST_CONFIG_ID` helpers it
     // shares with this `mod tests`; everything here is core/`Segment`
     // only.

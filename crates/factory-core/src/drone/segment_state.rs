@@ -7,12 +7,12 @@
 //!   `effect_apply_queue`. Lives in `factory-core` as
 //!   `Segment.port_state`.
 //! * Its scheduler-facing sibling `SegmentSpatialState` (in the
-//!   `factory-spatial` crate, owned per-segment by `SpatialSim`) holds
+//!   `factory-drone` crate, owned per-segment by `SpatialSim`) holds
 //!   `drone_queues` (IPC double-buffer + supplier cache) and
 //!   `pending_requests` (the `RequestId → reserved_qty` ledger).
 //!
 //! Operations that need *both* structs are free functions in
-//! `factory_spatial::segment_spatial_state` taking disjoint `&mut`
+//! `factory_drone::segment_spatial_state` taking disjoint `&mut`
 //! borrows of the pair.
 
 use std::collections::BTreeMap;
@@ -32,7 +32,7 @@ use super::station::{SegmentStationArrays, StationSlotOps};
 /// Return type of
 /// [`SegmentPortState::collect_demand_slots_with_min_batch`], consumed
 /// field-by-field by
-/// `factory_spatial::segment_spatial_state::generate_demand_requests`
+/// `factory_drone::segment_spatial_state::generate_demand_requests`
 /// cross-crate.
 pub struct DemandSlotInfo {
     pub slot_id: StationSlotId,
@@ -59,7 +59,7 @@ pub struct SegmentPortState {
     /// Segment-local station storage (SoA for performance).
     ///
     /// `pub`: the
-    /// `factory_spatial::segment_spatial_state` free fns
+    /// `factory_drone::segment_spatial_state` free fns
     /// (`apply_scheduler_event` / `generate_demand_requests` / …) + the
     /// `SpatialSim` cancel-lane access this field directly cross-crate
     /// (disjoint-field borrows).
@@ -79,7 +79,7 @@ pub struct SegmentPortState {
     /// through [`SegmentPortState::sweep_effects`] (addon `pre_core`
     /// work, always before the wave drain), with optional re-queue at
     /// `new_return_tick` for the `FlightDisposition::Converted`
-    /// disposition (the wire enum lives in `factory-spatial`).
+    /// disposition (the wire enum lives in `factory-drone`).
     ///
     /// **BTreeMap** for deterministic iteration order across server
     /// and client mirrors. Inner `Vec` order is retained — within a
@@ -98,7 +98,7 @@ pub struct SegmentPortState {
     /// that). A second tick-time call fires `debug_assert!` pointing at
     /// the channel-ownership contract: each core→addon channel has
     /// **exactly one** consuming addon per orchestrator tick (see the
-    /// `factory_spatial::composition::Addon` doc); a second drainer
+    /// `factory_drone::composition::Addon` doc); a second drainer
     /// silently gets an empty Vec (`BTreeMap::remove` semantics) without
     /// this guard. `#[cfg(debug_assertions)]` — zero release cost.
     /// `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
@@ -207,7 +207,7 @@ impl SegmentPortState {
     /// enqueue — same-tick included — lands before the drain regardless
     /// of slice order; the canonical producer of a stale entry is a
     /// **`post_core`** same-tick enqueue (a `post_core` producer must
-    /// future-stamp `>= tick + 1` — see the factory-spatial
+    /// future-stamp `>= tick + 1` — see the factory-drone
     /// `composition` module doc, "The in-wave apply contract").
     /// Debug-asserted; drain ticks must therefore be visited in
     /// serially nondecreasing order.
@@ -234,7 +234,7 @@ impl SegmentPortState {
              effect was enqueued for a tick whose drain already ran and can never be applied. \
              Core drains this queue at the wave head, after every addon's pre_core — \
              a post_core producer must future-stamp (>= current_tick + 1; see the \
-             factory-spatial `composition` module doc, \"The in-wave apply contract\").",
+             factory-drone `composition` module doc, \"The in-wave apply contract\").",
             self.effect_apply_queue
                 .iter()
                 .find(|(k, _)| factory_types::tick_is_after(tick, **k))
@@ -262,13 +262,13 @@ impl SegmentPortState {
     /// `SpatialSim::cancel` — the
     /// substrate-side kind mask narrows to the effects the
     /// disposition sweeps. The disposition-to-mask
-    /// table lives in `factory_spatial::sim::cancel_sweep_kinds`:
+    /// table lives in `factory_drone::sim::cancel_sweep_kinds`:
     /// `OwnerKilledOutbound` → `[EnergyWithdraw, Withdraw, Deposit]`
     /// (all three substrate kinds); `OwnerKilledReturning` → `[]`
     /// (the substrate side has no Return — Return is spatial-only);
     /// `Converted` → `[Withdraw, Deposit]` (cargo half only);
     /// `AgedOut` → empty mask = no-op. The parallel spatial-side
-    /// `scheduler_apply_queue` (in `factory_spatial::SegmentSpatialState`)
+    /// `scheduler_apply_queue` (in `factory_drone::SegmentSpatialState`)
     /// is swept by its `sweep_scheduler_events` with the matching
     /// `SchedulerEventKindTag` mask.
     ///
@@ -309,7 +309,7 @@ impl SegmentPortState {
     /// has no queued reservation variant; demand-gen
     /// applies it under the live segment lock.
     // `pub`:
-    // `factory_spatial::segment_spatial_state::generate_demand_requests`
+    // `factory_drone::segment_spatial_state::generate_demand_requests`
     // calls this cross-crate.
     pub fn apply_port_reserve(&mut self, port: CorePort, qty: u16) -> bool {
         self.station_arrays
@@ -320,7 +320,7 @@ impl SegmentPortState {
     /// node's power buffer. **No wake.** Returns `false` iff the
     /// supplier slot is dead OR `available_energy < qty` — the
     /// flight-commit caller `debug_assert!`s the bool, since the
-    /// scheduler pre-check at `factory_spatial::network::*::schedule_*_trips`'
+    /// scheduler pre-check at `factory_drone::network::*::schedule_*_trips`'
     /// transport-mode arm guarantees `true` in practice.
     ///
     /// Applied **in place at flight commit** (never enqueued onto
@@ -364,7 +364,7 @@ impl SegmentPortState {
     /// (`wake_station_slot_neighbors` post-consume) overrides these
     /// fields from its just-consumed `(wake_downstream, wake_upstream)`
     /// locals when those represent the authoritative transition state.
-    // `pub`: the `factory_spatial::segment_spatial_state` demand-gen /
+    // `pub`: the `factory_drone::segment_spatial_state` demand-gen /
     // capacity free fns call this cross-crate.
     pub fn snapshot_port_observable(
         &self,
@@ -408,7 +408,7 @@ impl SegmentPortState {
         // misrepresent the slot's spendable energy. This observable now
         // feeds only the wake channels; the capacity rebroadcast computes
         // its own post-reservation energy independently in
-        // `factory_spatial::segment_spatial_state::broadcast_station_capacity`.
+        // `factory_drone::segment_spatial_state::broadcast_station_capacity`.
         let available_energy = power_buffers.available_energy(consumer_id);
 
         let (became_non_empty, became_non_full) = self
@@ -457,7 +457,7 @@ impl SegmentPortState {
 
     /// Collects demand slot information including min_batch and max_batch for each slot.
     // `pub`:
-    // `factory_spatial::segment_spatial_state::generate_demand_requests`
+    // `factory_drone::segment_spatial_state::generate_demand_requests`
     // calls this cross-crate.
     pub fn collect_demand_slots_with_min_batch(
         &self,

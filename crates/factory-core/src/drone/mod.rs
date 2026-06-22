@@ -8,15 +8,15 @@
 //!
 //! - [`SegmentStationArrays`](crate::drone::station::SegmentStationArrays) - Segment-local station storage
 //! - `FlightArrays` - In-flight drone tracking and cargo management
-//!   (lives in the `factory-spatial` crate)
+//!   (lives in the `factory-drone` crate)
 //! - `DroneNetwork` - Network-scoped supply/demand matching
-//!   (in `factory-spatial`)
+//!   (in `factory-drone`)
 //! - `messages` - IPC message types for queue-based communication
-//!   (in `factory-spatial`)
+//!   (in `factory-drone`)
 //! - `SupplierCache` - Network-level supplier capacity cache
-//!   (in `factory-spatial`)
+//!   (in `factory-drone`)
 //! - `DroneQueues` - Double-buffered IPC between segments and networks
-//!   (in `factory-spatial`)
+//!   (in `factory-drone`)
 //!
 //! # Design
 //!
@@ -70,7 +70,7 @@
 //!
 //! ## Queue Buffer Swapping
 //!
-//! `DroneQueues` (in `factory-spatial`) double-buffers the
+//! `DroneQueues` (in `factory-drone`) double-buffers the
 //! segment-to-network outgoing direction:
 //!
 //! - **Outgoing buffers**: Segments write to `outgoing_*` during Phase 2
@@ -85,7 +85,7 @@
 //! flows through the [`SegmentPortState`](crate::drone::SegmentPortState)-owned
 //! tick-keyed generic effect-apply queue populated from
 //! `FlightInfo` broadcasts (the drone wire enum lives in
-//! `factory-spatial`) — see
+//! `factory-drone`) — see
 //! [`SegmentPortState::enqueue_effect`](crate::drone::SegmentPortState::enqueue_effect)
 //! +
 //! [`SegmentPortState::drain_effects_at`](crate::drone::SegmentPortState::drain_effects_at)
@@ -94,7 +94,7 @@
 //!
 //! ## Stale Data Tolerance
 //!
-//! The network's `SupplierCache` (in `factory-spatial`) is intentionally
+//! The network's `SupplierCache` (in `factory-drone`) is intentionally
 //! stale (updated at sync barriers).
 //! This enables parallel execution but means:
 //!
@@ -103,14 +103,14 @@
 //! - Dispatch failures are expected and handled via re-scheduling
 //!
 //! The `DroneNetwork::handle_dispatch_failures` method (in
-//! `factory-spatial`)
+//! `factory-drone`)
 //! moves failed demands back to pending for the next scheduling cycle.
 
 // The scheduler-side modules (`cache`, `flight`, `network`, `queues`,
 // `segment_spatial_state`, `transport`, `transport_cost`) live in the
-// `factory-spatial` crate. The generic two-lane seam vocab (`effect`) +
+// `factory-drone` crate. The generic two-lane seam vocab (`effect`) +
 // the belt-coupled core port endpoint (`config`, `segment_state`,
-// `station`) live here; `factory_spatial::*` names them via
+// `station`) live here; `factory_drone::*` names them via
 // `factory_core::drone::*` (spatial→core, allowed). No `core → spatial`
 // Cargo edge.
 pub mod config;
@@ -223,8 +223,8 @@ pub use station::SegmentStationArrays;
 // `ObservedFlightState`/`DroneNetwork`/`CAPACITY_BROADCAST_INTERVAL`/
 // `DroneQueues`/`PendingRequest`/`SegmentSpatialState`/
 // `TransportDistance`/`TransportCostConfig`/`TransportCostConfigRegistry`/
-// `TripCost` are re-exported from `factory_spatial::*` (the modules
+// `TripCost` are re-exported from `factory_drone::*` (the modules
 // live there). Scheduler timing policy (demand-expiry horizon, the
 // pending-request deadline + slack, the `drone_pipeline_delay` clamp,
-// flight-leg bounds) lives in `factory_spatial::policy` — consumer
+// flight-leg bounds) lives in `factory_drone::policy` — consumer
 // vocabulary with no core reader.

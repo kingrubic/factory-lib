@@ -18,18 +18,18 @@ factory-addon-types = { workspace = true }
 # #182 P2 (surface 2): the inbound scheduled-apply executor
 # (`apply_wire_segment_batch` / `apply_universe_op`) reaches the paired
 # addon through `factory_composition::ScheduledApplyHook` (a core-typed,
-# object-safe trait) instead of naming `factory_spatial::SpatialSim`. This
-# REPLACES the former normal `factory-spatial` edge (now dev-only, for the
-# in-crate apply tests) — dropping `factory-protocol → factory-spatial` and
+# object-safe trait) instead of naming `factory_drone::SpatialSim`. This
+# REPLACES the former normal `factory-drone` edge (now dev-only, for the
+# in-crate apply tests) — dropping `factory-protocol → factory-drone` and
 # landing the #177 seal. `cargo tree -p factory-protocol -e normal` no longer
-# reaches `factory-spatial`.
+# reaches `factory-drone`.
 factory-composition = { workspace = true }
 rkyv = { workspace = true }
 
 [dev-dependencies]
 # Tests construct a concrete `SpatialSim` to exercise the apply path through
 # the `ScheduledApplyHook` impl; the production edge is composition-only.
-factory-spatial = { workspace = true }
+factory-drone = { workspace = true }
 
 [lints]
 workspace = true

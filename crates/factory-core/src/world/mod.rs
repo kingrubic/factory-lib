@@ -22,8 +22,8 @@ pub mod wire_ops;
 
 // The drone/spatial scheduler surface (`NetworkOutputs`/`CollectedPending`,
 // `SpatialSnapshot`/`SpatialUniverseContext`/`SpatialWorldBundle`/
-// `SaveBlob`) lives in the `factory-spatial` crate. Downstream names
-// it via `factory_spatial::*` (and `factory-spatial-protocol`
+// `SaveBlob`) lives in the `factory-drone` crate. Downstream names
+// it via `factory_drone::*` (and `factory-drone-protocol`
 // re-exports the `Spatial*` carriers from there). No `core → spatial`
 // Cargo edge.
 pub use compiled_state::{CompiledSegmentState, DecompileReason, ExternalInput, ExternalOutput};
@@ -39,7 +39,7 @@ pub use mutation::{
     StationSpec, StorageIdRef, StorageSpec,
 };
 // The render-only flight registry lives in
-// `factory_spatial::{ActiveFlight, FlightStatus}` with the `SpatialSim`
+// `factory_drone::{ActiveFlight, FlightStatus}` with the `SpatialSim`
 // driver.
 pub use orchestrator::{
     AddSegmentError, InsertError, RemovedWorldCache, SegmentEntityError, Universe, World,
@@ -51,7 +51,7 @@ pub use power_wire_ops::{
 };
 pub use power_wire_validate::{validate_power_topology_ops, validate_world_ops};
 // `check_dense_map_generation` is re-exported `pub` so
-// `factory_spatial::SpatialSim::validate_drone_network_ref` can call
+// `factory_drone::SpatialSim::validate_drone_network_ref` can call
 // it cross-crate.
 pub use ref_validation::{StaleRefError, check_dense_map_generation};
 pub use segment::Segment;

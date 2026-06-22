@@ -80,7 +80,7 @@
 //!
 //! ```ignore
 //! use factory_composition::CompositionDriver;
-//! use factory_spatial::SpatialSim; // re-exports this crate as `factory_spatial::composition`
+//! use factory_drone::SpatialSim; // re-exports this crate as `factory_drone::composition`
 //!
 //! // Slice order fixes hook order (deterministic), but the substrate
 //! // effect lane is slice-order-independent: core drains it at the
@@ -95,7 +95,7 @@
 //! [`CompositionDriver`] (the orchestrator consumes core's `pub` seams
 //! cross-crate, never the reverse); the closed-core
 //! boundary (`cargo tree -p factory-core` names neither
-//! `factory-spatial` nor `factory-composition` on any edge type;
+//! `factory-drone` nor `factory-composition` on any edge type;
 //! `tests/closed_core_boundary.rs`) is untouched. Core's seam surface
 //! is addon-agnostic: the wave-head apply
 //! (`Segment::apply_due_port_effects`) and the observation-channel
@@ -113,7 +113,7 @@
 //!   current_tick + 1`) — the wave drain for this tick already ran.
 //! * `scheduler_apply_queue` keeps its existing single-owner story:
 //!   it is drone-private by construction (the enum + every enqueue
-//!   site live in factory-spatial), drained by the drone addon's own
+//!   site live in factory-drone), drained by the drone addon's own
 //!   `pre_core`.
 //! * The drone addon's own enqueue paths — the server
 //!   `enqueue_outputs` and the client wire-ingest — stamp everything
@@ -161,7 +161,7 @@
 //!   `rebuild_pickup_broadcasts`; the observables feed the spatial
 //!   `is_awake` wakes).
 //! - Per-segment `SegmentSpatialState::drain_scheduler_events_at`
-//!   (addon-resident, factory-spatial) — **runtime debug-asserted**,
+//!   (addon-resident, factory-drone) — **runtime debug-asserted**,
 //!   same shape as the two core-resident drains. Reset inside
 //!   the addon's first hook (`SpatialSim::pre_core` →
 //!   `SpatialSim::reset_segment_spatial_drain_counters`) — addon owns
@@ -189,7 +189,7 @@
 //! `SchedulerEventKind::DeliveryCleanup` variant on the addon-resident
 //! `scheduler_apply_queue`, enqueued only by the drone subsystem at
 //! flight commit (the enum and its enqueue sites live in
-//! factory-spatial; Rust visibility doesn't enforce the contract,
+//! factory-drone; Rust visibility doesn't enforce the contract,
 //! composition discipline does). A second consumer can therefore plug
 //! into the substrate seam with any `correlation` value without
 //! disturbing drone state; each consumer owns its own correlation
@@ -293,11 +293,11 @@ pub trait Addon {
 /// paired addon (#182 P2, surface 2). Object-safe and **named in terms of
 /// `factory-core` types only**, so `factory-protocol` can depend on
 /// `factory-composition` (core-only) instead of on a concrete addon crate —
-/// dropping the historical `factory-protocol → factory-spatial` edge (and
+/// dropping the historical `factory-protocol → factory-drone` edge (and
 /// landing the #177 seal: `commit_segment_batch_paired_scheduled` stops being
 /// a `#[doc(hidden)] pub` forgeable surface).
 ///
-/// At N=1 the only implementor is `factory_spatial::SpatialSim`; its method
+/// At N=1 the only implementor is `factory_drone::SpatialSim`; its method
 /// bodies are the *existing* `commit_segment_batch_paired_scheduled` /
 /// `cascade_drone_state_for_removed_world` + `remove_world_cache` logic,
 /// reached through the trait at the *same* points with the *same*

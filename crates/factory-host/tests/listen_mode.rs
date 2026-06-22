@@ -23,12 +23,12 @@ use factory_client::factory_types::{
     DroneNetworkId, FactoryId, ItemType, PowerRole, SlotLimitConfigId, StationId, TransportMode,
     WorldId,
 };
+use factory_drone::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
 use factory_host::{ListenHost, LocalClientEvent, LocalClientRequest};
 use factory_protocol::mutation::{SegmentMutationRequest, SegmentOp};
 use factory_protocol::power_topology::{
     PassiveGeneratorIdRef, PowerNodeIdRef, PowerTopologyOp, WorldMutationRequest,
 };
-use factory_spatial::mutation::{SpatialSegmentMutationRequest, SpatialSegmentOp, StationWireRef};
 
 fn empty_segment() -> Segment {
     Segment::new(
@@ -1251,7 +1251,7 @@ fn listen_mode_restore_spatial_snapshot_rejects_subfloor_delay() {
     // Default host: min_apply_latency 3 (floor for the default delay-1
     // spatial). A delay-5 restore needs floor 7 > 3 — must panic at restore.
     let mut listen = ListenHost::new();
-    let donor = factory_spatial::SpatialSim::with_pipeline_delay(5);
+    let donor = factory_drone::SpatialSim::with_pipeline_delay(5);
     let snap = donor.spatial_snapshot(listen.universe());
     listen.restore_spatial_snapshot(snap);
 }

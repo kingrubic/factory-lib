@@ -282,7 +282,7 @@ pub fn apply_wire_segment_batch<H: crate::resolver::HandleMappingLookup>(
     // (#172 P2): station-slot retypes ride the wire, which always schedules,
     // so they are accepted here — the direct (0-lead) commit path rejects
     // them. The hook (`ScheduledApplyHook`, core-typed) replaces the former
-    // direct `factory_spatial::SpatialSim` edge (#182 P2 / #177 seal).
+    // direct `factory_drone::SpatialSim` edge (#182 P2 / #177 seal).
     let result = hook.commit_segment_batch_scheduled(universe, segment_id, batch);
     let (commit_result, builder_failures) = match result {
         Some(Ok(r)) => (r, Vec::new()),
@@ -1441,7 +1441,7 @@ mod tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial::SpatialSim;
+        use factory_drone::SpatialSim;
         use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
             DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,
@@ -1535,7 +1535,7 @@ mod tests {
         use factory_core::utils::builders::SegmentBuilder;
         use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
         use factory_core::world::{StationIdRef, Universe};
-        use factory_spatial::SpatialSim;
+        use factory_drone::SpatialSim;
         use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
         use factory_types::{
             DroneNetworkId, ItemType, ScheduledMutationHandle, StationGeneration, StationId,

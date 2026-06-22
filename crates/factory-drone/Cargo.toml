@@ -1,0 +1,49 @@
+[package]
+name = "factory-drone"
+description = "Spatial/drone subsystem for factory-lib — the external SpatialSim driver layered on the closed factory-core deterministic sim (drone networks, flights, scheduler, segment spatial state, cancel-lane, spatial save/snapshot)"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[features]
+default = []
+# factory-drone Step 5c-ii: the drone modules + the parity oracle
+# `git mv`'d here keep their `#[cfg(feature = "sanity-check")]` /
+# `#[cfg(feature = "wake-trace")]` gates. These forward to
+# `factory-core`'s same-named features so the cross-crate invariant
+# `debug_assert!`s (`FlightArrays::sanity_check`) and the write-only
+# wake-trace recorder (`factory_core::utils::wake_trace`, driven by the
+# relocated parity harness) activate under the workspace
+# `--features sanity-check` per-commit gate exactly as before the move.
+#
+# `client-cache-tracking` (post-Phase-7 review P4): gates the per-flight
+# Dispatch/Return cache-freshness `affected_stations` collect + sort +
+# dedup + `mark_stations_dirty_batch` block in `SpatialSim::pre_core`'s
+# due-effect drain (the ex-`apply_due_effects` hook, folded at #128).
+# Without the feature `factory-core`'s `mark_stations_dirty_batch` is a
+# no-op (per `factory-core/src/utils/cache_tracking.rs`); pre-fix the
+# pre-call Vec/sort/dedup work still ran every busy tick on server-only
+# builds. Forwards to `factory-core/client-cache-tracking` so the cache
+# bitmap mutators are also live. `sanity-check` implies it (mirrors
+# the factory-core convention), so the per-commit dev gate always has
+# it enabled.
+sanity-check = ["factory-core/sanity-check", "client-cache-tracking"]
+wake-trace = ["factory-core/wake-trace"]
+client-cache-tracking = ["factory-core/client-cache-tracking"]
+
+[dependencies]
+factory-types = { workspace = true }
+factory-spatial-types = { workspace = true }
+factory-addon-types = { workspace = true }
+factory-composition = { workspace = true }
+factory-core = { workspace = true }
+rkyv = { workspace = true }
+tracing = { workspace = true }
+xxhash-rust = { version = "0.8", features = ["xxh3"] }
+
+[dev-dependencies]
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tracing-chrome = "0.7"
+
+[lints]
+workspace = true

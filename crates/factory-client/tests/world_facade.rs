@@ -101,7 +101,7 @@ fn station_ref_from_other_world_returns_none() {
     let st_a = StationRef::new(seg_a, StationId::new(0));
     // `WorldRef` has no `station_info` /
     // `station_coords` (`coordinates`/`network_id`
-    // live in `factory_spatial`). `station_energy_level` is the
+    // live in `factory_drone`). `station_energy_level` is the
     // per-world station accessor — it carries the
     // cross-world `contains_segment` guard, so a `StationRef` into
     // world A's segment resolves to `None` through world B's facade,

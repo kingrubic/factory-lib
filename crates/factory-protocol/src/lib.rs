@@ -134,7 +134,7 @@ pub enum ResyncKind {
 /// `pending_world_mutations`, and `handle_id_mappings` fields — those
 /// decompose into the client's `ClientRequestBookkeeping`. The
 /// per-world drone/spatial half ships alongside this bundle as a
-/// `factory_spatial_protocol::SpatialWorldBundle`; the client
+/// `factory_drone_protocol::SpatialWorldBundle`; the client
 /// wire-receive path applies both in `handle_world_snapshot_inner`.
 ///
 /// **REPLACE semantics on apply**: every previously-installed segment
@@ -206,7 +206,7 @@ impl std::fmt::Debug for WorldSnapshotBundle {
 /// (`docs/claude/server-roadmap.md` §6.4).
 ///
 /// `SpatialSegment` is the terminal marker for
-/// the spatial-wire family (`factory_spatial::mutation::SpatialSegmentOp`).
+/// the spatial-wire family (`factory_drone::mutation::SpatialSegmentOp`).
 /// Empty-payload by construction: `SpatialSegmentOp` has no `Add*`
 /// variants ⇒ no pending→real id remapping ⇒ no resolver lookup. The
 /// `segment_id` is retained for diagnostics and to keep the variant
@@ -244,12 +244,12 @@ pub enum AppliedMappings {
 ///
 /// The per-tick drone outputs (broadcast-per-flight `FlightInfo` +
 /// cancel ops) ride the sibling
-/// `factory_spatial_protocol::SpatialTick` envelope; the embedder
+/// `factory_drone_protocol::SpatialTick` envelope; the embedder
 /// ships it alongside this `ServerTick`, paired by `tick`.
 #[derive(Archive, Deserialize, Serialize, Debug, Clone)]
 pub struct ServerTick {
     /// Current simulation tick. Equals the paired
-    /// `factory_spatial_protocol::SpatialTick::tick`, which carries the
+    /// `factory_drone_protocol::SpatialTick::tick`, which carries the
     /// drone-output replay-rejection cursor (`tick <=
     /// last_drone_apply_tick`). With reliable in-order transport
     /// (TCP/QUIC) and one `ServerTick` per tick, this is sufficient
@@ -432,29 +432,29 @@ pub struct UnsubscribeWorld {
 /// need cross-build compatibility — bump when such a consumer appears
 /// and begin a changelog here.
 ///
-/// - `25`: factory-spatial Step 5a-i — Blocker B (B1).
+/// - `25`: factory-drone Step 5a-i — Blocker B (B1).
 ///   `SegmentSpatialState` relocated off core `Segment`; `Segment`
 ///   rides the wire via [`WorldSnapshotBundle::segments`], so its
 ///   drone-free serialized shape + the (5a-i) per-world
 ///   `segment_spatial_touching_world` sibling were a PROTOCOL change
 ///   (paired SAVE 3→4). Pure storage relocation — simulation behavior
 ///   byte-identical (wake_traj unchanged).
-/// - `26`: factory-spatial Step 5a-ii — the `Spatial*` protocol/save
+/// - `26`: factory-drone Step 5a-ii — the `Spatial*` protocol/save
 ///   split. [`WorldSnapshotBundle`] shed its per-world drone/spatial
 ///   resync surface (`active_flights_touching_world`,
 ///   `pending_demand_expired_applies_touching_world`, the 5a-i
 ///   `segment_spatial_touching_world` sibling) into the sibling
-///   `factory_spatial_protocol::SpatialWorldBundle`; [`ServerTick`]
+///   `factory_drone_protocol::SpatialWorldBundle`; [`ServerTick`]
 ///   shed `drone_outputs` (and `DroneSegmentOutputs` itself moved
-///   verbatim) into `factory_spatial_protocol::SpatialTick`. Pure
+///   verbatim) into `factory_drone_protocol::SpatialTick`. Pure
 ///   regrouping — `pending_demand_expired_applies` stays
 ///   `Vec<DemandExpired>` (the element-type change is α / 5b);
 ///   simulation behavior byte-identical (wake_traj unchanged).
-/// - `27`: factory-spatial Phase 7a-iii (closed-core boundary) —
+/// - `27`: factory-drone Phase 7a-iii (closed-core boundary) —
 ///   `SegmentOp::AddStation` carries the widened `StationSpec`. Phase
 ///   7a-iii relocates the per-station drone reservoir + the
 ///   `StationConfig` drone-count slice (`local_drones` /
-///   `global_drones`) to `factory_spatial`'s
+///   `global_drones`) to `factory_drone`'s
 ///   `SegmentStationSpatialIndex`. `StationSpec` gains 2 new top-level
 ///   fields (`local_drones: DroneModeConfig`,
 ///   `global_drones: DroneModeConfig`) so the wire `AddStation` op
@@ -462,42 +462,42 @@ pub struct UnsubscribeWorld {
 ///   (slots, energy buffer, charge rate, slot-limit-config-id). The
 ///   rkyv layout of `SegmentOp::AddStation { spec: StationSpec }`
 ///   changes ⇒ `PROTOCOL_VERSION` bumps. `factory_core::world::SAVE_VERSION`
-///   8→9; `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 4→5
+///   8→9; `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` 4→5
 ///   (the relocated columns ride the spatial snapshot).
-/// - `28`: factory-spatial Phase 7b (closed-core boundary, #105) —
+/// - `28`: factory-drone Phase 7b (closed-core boundary, #105) —
 ///   substrate seam agent-vocab cleanup. `CoreEffect::StationDrone` (with
 ///   `StationDroneDir`, mode, energy) deleted from
 ///   `factory-core/src/drone/effect.rs`; replaced by the substrate-only
 ///   `CoreEffect::PortEnergyWithdraw { node, qty }` (energy half) plus
 ///   spatial-side `SchedulerEventKind::{Dispatch | Return}` on
-///   `factory-spatial`'s new `SegmentSpatialState.scheduler_apply_queue`
+///   `factory-drone`'s new `SegmentSpatialState.scheduler_apply_queue`
 ///   (reservoir + wake half). `EffectKind` renames + reduces:
 ///   `Dispatch → EnergyWithdraw`, `Pickup → Withdraw`, `Delivery →
 ///   Deposit`, `Return` dropped. The wire bump tracks the changed
 ///   `EnqueuedEffect` rkyv shape, which rides
 ///   `WorldSnapshotBundle.segments` via `Segment.port_state.effect_apply_queue`.
 ///   `factory_core::world::SAVE_VERSION` 9→10;
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 5→6
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` 5→6
 ///   (`SegmentSpatialState.scheduler_apply_queue` rides
 ///   `SpatialSnapshot.segment_spatial`).
-/// - `29`: factory-spatial Phase 7e Commit B (closed-core boundary, #108)
+/// - `29`: factory-drone Phase 7e Commit B (closed-core boundary, #108)
 ///   — `SegmentOp::SetStationDroneCount` variant removed from
 ///   `factory_core::world::wire_ops::SegmentOp`. The variant relocated
-///   to `factory_spatial_protocol::mutation::SpatialSegmentOp` (Phase
+///   to `factory_drone_protocol::mutation::SpatialSegmentOp` (Phase
 ///   7e Commit A `af64cd4` added the destination; Commit B deletes
 ///   the source). Wire-shape change: archived enum loses a variant
 ///   ⇒ rkyv layout shifts. `SegmentMutationRequest.operations`,
 ///   `SegmentMutationScheduled.operations`,
 ///   `AppliedSegmentMutation.operations` all carry the narrowed
 ///   `Vec<SegmentOp>`. `factory_core::world::SAVE_VERSION` unchanged;
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   at 7 (Commit B does NOT yet bundle `AppliedSpatialSegmentMutation`
 ///   into `SpatialTick` — server/client wire integration deferred to
-///   a follow-up commit; the wire op exists in factory-spatial-protocol
+///   a follow-up commit; the wire op exists in factory-drone-protocol
 ///   and is directly testable via
-///   `factory_spatial_protocol::mutation::apply_wire_spatial_segment_batch`
+///   `factory_drone_protocol::mutation::apply_wire_spatial_segment_batch`
 ///   but is not yet plumbed through `factory-server` / `factory-client`).
-/// - `30`: factory-spatial Phase 7e-followup (closed-core boundary, #115)
+/// - `30`: factory-drone Phase 7e-followup (closed-core boundary, #115)
 ///   — server/client wire-envelope integration for the relocated
 ///   `SpatialSegmentOp::SetStationDroneCount`. `AppliedMappings` gains
 ///   a `SpatialSegment { segment_id }` variant for the spatial-family
@@ -506,7 +506,7 @@ pub struct UnsubscribeWorld {
 ///   Add* variants). The variant rides
 ///   `WorldSnapshotBundle.handle_id_mappings` ⇒ rkyv enum shape change.
 ///   `factory_core::world::SAVE_VERSION` unchanged;
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` 7→8 (the
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` 7→8 (the
 ///   paired `SpatialTick.spatial_segment_mutations_applied` field +
 ///   `SpatialWorldBundle.pending_spatial_segment_mutations` resync
 ///   field).
@@ -519,7 +519,7 @@ pub struct UnsubscribeWorld {
 ///   so the rkyv archive shape of every `EnqueuedEffect` changes.
 ///   `factory_core::world::SAVE_VERSION 11 → 12` (the same shape change
 ///   plus the new `StationPowerBuffers.reserved_energy` SoA column);
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (the spatial wire carries `DroneSegmentOutputs{flights,
 ///   demand_expirations}` and `SegmentSpatialState`, neither of which
 ///   embeds `CoreEffect`).
@@ -529,7 +529,7 @@ pub struct UnsubscribeWorld {
 ///   rkyv archive). Same wire path as #118 (`CoreEffect` rides via
 ///   `UniverseSnapshot.segments` → `effect_apply_queue`).
 ///   `factory_core::world::SAVE_VERSION 13 → 14` bumps in parallel.
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (stamps are LOCAL captures by each peer in `enqueue_flight_events`
 ///   / `collect_flight_events`; `FlightInfo` is not widened).
 /// - `33`: #149 — fluid node-ID reuse hardening. `FluidNodeGraph` gains a
@@ -538,7 +538,7 @@ pub struct UnsubscribeWorld {
 ///   reuse + ABA defense. The graph rides the wire via `Segment` in
 ///   `WorldSnapshotBundle.segments` / `UniverseSnapshot.segments`, so its rkyv
 ///   archive shape changes. `factory_core::world::SAVE_VERSION 15 → 16` bumps
-///   in parallel. `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION`
+///   in parallel. `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION`
 ///   unchanged (the fluid node graph is core, not spatial). The wire ref shape
 ///   is unchanged — `FluidNodeIdRef::External { id, generation }` already
 ///   carried a `u16` generation; only its value is now meaningful.
@@ -548,7 +548,7 @@ pub struct UnsubscribeWorld {
 ///   from the payload variant). The queue rides the wire via `Segment`
 ///   in `WorldSnapshotBundle.segments` / `UniverseSnapshot.segments`.
 ///   `factory_core::world::SAVE_VERSION 18 → 19` bumps in parallel;
-///   `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (the substrate queue is core-resident).
 /// - `35`: #174 — player-mutation reconfiguration accept-gate (per-op,
 ///   best-effort apply). `SegmentMutationScheduled` gains
@@ -585,7 +585,7 @@ pub struct UnsubscribeWorld {
 ///   compares at connect (so a version-skewed addon set refuses instead of
 ///   silently desyncing lockstep). `SPATIAL_PROTOCOL_VERSION` becomes
 ///   load-bearing as the spatial addon's wire version (via
-///   `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`);
+///   `factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY`);
 ///   `SAVE_VERSION` unchanged (handshake data is connect-time only, never
 ///   persisted, and the sim is untouched). See
 ///   `docs/plans/addon-decouple-182.md` §8.
@@ -593,12 +593,12 @@ pub struct UnsubscribeWorld {
 ///   `SegmentOp` rkyv archive shape. The op debits unreserved energy from a
 ///   station's energy buffer (the energy analog of `StationSlotRemoveItems`).
 ///   `factory_core::world::SAVE_VERSION` unchanged (a transient wire op, never
-///   persisted); `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
+///   persisted); `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` unchanged
 ///   (a core wire op, no spatial payload).
 /// - `39`: #187 phase 1b — `LocalCoords` drops `z` (the within-world frame is
 ///   2-D); `StationSpec.coordinates: GlobalPosition` (the `AddStation`
 ///   core-wire op) reshapes its rkyv archive. `factory_core::world::SAVE_VERSION`
-///   and `factory_spatial_protocol::SPATIAL_PROTOCOL_VERSION` bump in parallel.
+///   and `factory_drone_protocol::SPATIAL_PROTOCOL_VERSION` bump in parallel.
 pub const PROTOCOL_VERSION: u32 = 39;
 
 /// Build the **local** build's [`BuildCompat`] descriptor for the
@@ -607,7 +607,7 @@ pub const PROTOCOL_VERSION: u32 = 39;
 ///
 /// `addons` is the compiled addon set's `(tag, wire_version)` vector **in
 /// registration order** — at N=1 the single
-/// `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`. The matched
+/// `factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY`. The matched
 /// server and client both call this with the same set (Regime 1), stamp
 /// the result into their [`ClientHello`] / [`ServerWelcome`], and compare
 /// the two ends with [`BuildCompat::check_against`]; a future
@@ -624,7 +624,7 @@ pub fn local_build_compat(addons: Vec<(AddonTag, u32)>) -> BuildCompat {
 // `ClientId`, `ScheduledMutationOrigin`, `ScheduledMutationHandle`, and
 // `SERVER_ORIGIN_PREFIX` all live in `factory-types` (the leaf
 // primitives crate) so both `factory-protocol` and
-// `factory-spatial-protocol` can name them without either depending on
+// `factory-drone-protocol` can name them without either depending on
 // the other. Re-exported here so existing `factory_protocol::{ClientId,
 // ScheduledMutationOrigin, ...}` import paths keep working.
 pub use factory_types::{

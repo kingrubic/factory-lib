@@ -18,10 +18,10 @@ factory-types = { path = "crates/factory-types" }
 factory-spatial-types = { path = "crates/factory-spatial-types" }
 factory-addon-types = { path = "crates/factory-addon-types" }
 factory-composition = { path = "crates/factory-composition" }
-factory-spatial = { path = "crates/factory-spatial" }
+factory-drone = { path = "crates/factory-drone" }
 factory-core = { path = "crates/factory-core" }
 factory-protocol = { path = "crates/factory-protocol" }
-factory-spatial-protocol = { path = "crates/factory-spatial-protocol" }
+factory-drone-protocol = { path = "crates/factory-drone-protocol" }
 factory-server = { path = "crates/factory-server" }
 factory-client = { path = "crates/factory-client" }
 factory-host = { path = "crates/factory-host" }

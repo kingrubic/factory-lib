@@ -25,7 +25,7 @@ sanity-check = ["client-cache-tracking"]
 client-cache-tracking = []
 # `wake-trace` enables a write-only, deterministic recorder of every
 # (entity_kind, entity_id, wake_tick) wake event, used solely by the
-# determinism parity harness (factory-spatial extraction). The sim never
+# determinism parity harness (factory-drone extraction). The sim never
 # reads the trace, so behavior is byte-identical whether the feature is on
 # or off — that invariant is what makes it a valid byte-identical-behavior
 # oracle. Off by default; test/harness only; never enabled in production.
@@ -43,10 +43,10 @@ xxhash-rust = { version = "0.8", features = ["xxh3"] }
 [dev-dependencies]
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-chrome = "0.7"
-# `factory-core` carries no `factory-spatial` edge — the closed-core
+# `factory-core` carries no `factory-drone` edge — the closed-core
 # boundary keeps the lib graph acyclic
-# (`factory-spatial → factory-core` is the only NORMAL edge). CI gate
-# at `crates/factory-spatial/tests/closed_core_boundary.rs`.
+# (`factory-drone → factory-core` is the only NORMAL edge). CI gate
+# at `crates/factory-drone/tests/closed_core_boundary.rs`.
 
 [lints]
 workspace = true

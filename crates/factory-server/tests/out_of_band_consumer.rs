@@ -2,7 +2,7 @@
 //!
 //! Proves the pattern a combat-turret-shaped subsystem would use: an
 //! out-of-band consumer that runs *beside* the core loop (NOT inside
-//! `CompositionDriver` / as a `factory_spatial::composition::Addon`),
+//! `CompositionDriver` / as a `factory_drone::composition::Addon`),
 //! reads a snapshot of factory state each tick, decides, and feeds
 //! consumption back through the public mutation API as an `Immediate`-lane
 //! server-origin `SegmentMutationBatch`.
@@ -28,8 +28,8 @@ use factory_core::world::mutation::{
     SegmentMutationBatch, StationIdRef, StationSpec, StorageIdRef,
 };
 use factory_core::world::{SegmentOp, Universe};
+use factory_drone::SpatialSim;
 use factory_server::{DedicatedServer, IMMEDIATE_APPLY_LATENCY, ServerOutput};
-use factory_spatial::SpatialSim;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     CompactEnergy, DroneNetworkId, ItemType, SegmentId, SlotLimitConfigId, StationGeneration,
@@ -528,7 +528,7 @@ fn apply_ops_via_server(
 ///
 /// This is the combat-shaped version of the #119 station-slot ABA defense.
 /// The general substrate/spatial cases live in
-/// `factory-spatial/tests/drone/station_slot_aba.rs`; this proves the gate
+/// `factory-drone/tests/drone/station_slot_aba.rs`; this proves the gate
 /// holds for the turret's `WithdrawEnergy` op routed through
 /// `schedule_server_mutation` (the same path `MockTurret::fire_batch`
 /// feeds), so a turret that decided to fire BEFORE a same-slot reconfig

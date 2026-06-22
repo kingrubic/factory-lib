@@ -179,6 +179,10 @@ use std::sync::Arc;
 
 use factory_addon_types::{AddonTag, AlignedVec, decode_addon_frame};
 use factory_core::world::{Universe, UniverseContext};
+use factory_drone::{SPATIAL_ADDON_TAG, SpatialSim};
+use factory_drone_protocol::{
+    CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
+};
 use factory_protocol::mutation::{
     AppliedSegmentMutation, SegmentMutationErrorKind, SegmentMutationRejected,
     SegmentMutationRequest, SegmentMutationScheduled,
@@ -191,10 +195,6 @@ use factory_protocol::{
     AppliedMappings, CancelScheduledMutation, CancellationReason, Cancelled,
     ScheduledMutationHandle, SubscribeRejected, SubscribeRejectionReason, SubscribeWorld,
     UnsubscribeWorld, WorldSubscribed, WorldUnsubscribed,
-};
-use factory_spatial::{SPATIAL_ADDON_TAG, SpatialSim};
-use factory_spatial_protocol::{
-    CapacityUpdate, DroneSegmentOutputs, SpatialTick, SpatialUniverseContext, SpatialWorldBundle,
 };
 use factory_types::{
     ActivePowerBufferId, ClientRequestId, DroneNetworkId, FactoryRef, SegmentId, SlotLimitConfigId,
@@ -443,12 +443,12 @@ pub enum ClientOutput {
     /// `SpatialTick.spatial_segment_mutations_applied`).
     SpatialMutationRejected {
         request_id: u64,
-        error: factory_spatial::mutation::SpatialMutationRejectionReason,
+        error: factory_drone::mutation::SpatialMutationRejectionReason,
     },
     /// A spatial-segment mutation was
     /// applied at this tick. Carries the per-op failures (which may
     /// be empty if all ops applied cleanly).
-    SpatialMutationApplied(Box<factory_spatial::mutation::AppliedSpatialSegmentMutation>),
+    SpatialMutationApplied(Box<factory_drone::mutation::AppliedSpatialSegmentMutation>),
     /// A scheduled mutation (segment or power-topology) was cancelled
     /// before its `apply_at_tick`. Emitted to every client — originators
     /// tear down any locally-shown ghost; non-originators roll back any
@@ -647,7 +647,7 @@ pub struct SimState {
         Ticks,
         Vec<(
             factory_protocol::WorldSnapshotBundle,
-            factory_spatial_protocol::SpatialWorldBundle,
+            factory_drone_protocol::SpatialWorldBundle,
         )>,
     >,
     /// The per-world `SpatialWorldBundle`
@@ -661,7 +661,7 @@ pub struct SimState {
     /// core half the very next world bundle). Always empty between
     /// resync streams.
     pub(crate) pending_spatial_world_bundles:
-        std::collections::BTreeMap<WorldId, factory_spatial_protocol::SpatialWorldBundle>,
+        std::collections::BTreeMap<WorldId, factory_drone_protocol::SpatialWorldBundle>,
     /// Deferred drone/spatial ingest stash. The paired
     /// `ReceiveAddonTick` handler ([`apply_drone_outputs`]) performs
     /// the bundle-level replay guard + cursor advance and, on pass,
@@ -693,7 +693,7 @@ pub struct SimState {
     /// SAME replay gate + at the SAME `ReceiveAddonTick` as
     /// [`Self::pending_drone_ingest`] and consumed at the SAME post-mutation
     /// point in `tick_sim_inner` — handed to
-    /// [`factory_spatial::SpatialSim::ingest_wire_capacity`] just before the
+    /// [`factory_drone::SpatialSim::ingest_wire_capacity`] just before the
     /// paired `tick()`, which merges it into the local gather (`local ⧺ wire`)
     /// inside `sync_capacity_and_swap`. Cleared at every site that clears
     /// `pending_drone_ingest` (full resync / context-install / disconnect).
@@ -1521,7 +1521,7 @@ impl NetworkedClient {
     /// Registers a transport cost config and returns its ID.
     pub fn add_transport_cost_config(
         &mut self,
-        config: factory_spatial::TransportCostConfig,
+        config: factory_drone::TransportCostConfig,
     ) -> TransportCostConfigId {
         self.spatial.add_transport_cost_config(config)
     }
@@ -1533,7 +1533,7 @@ impl NetworkedClient {
     pub fn set_transport_cost_config(
         &mut self,
         id: TransportCostConfigId,
-        config: factory_spatial::TransportCostConfig,
+        config: factory_drone::TransportCostConfig,
     ) -> bool {
         self.spatial.set_transport_cost_config(id, config)
     }
@@ -1626,7 +1626,7 @@ impl NetworkedClient {
             warn!("dropping addon scheduled frame for unregistered tag {tag:?}");
             return vec![];
         }
-        match decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationScheduled>(
+        match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationScheduled>(
             payload,
         ) {
             Ok(scheduled) => self.handle_spatial_segment_mutation_scheduled(scheduled),
@@ -1646,9 +1646,8 @@ impl NetworkedClient {
             warn!("dropping addon reject frame for unregistered tag {tag:?}");
             return vec![];
         }
-        match decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationRejected>(
-            payload,
-        ) {
+        match decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationRejected>(payload)
+        {
             Ok(rejected) => self.handle_spatial_mutation_rejected(rejected),
             Err(e) => {
                 warn!("dropping malformed spatial addon reject frame: {e}");
@@ -1707,14 +1706,14 @@ impl NetworkedClient {
 
     fn handle_spatial_segment_mutation_scheduled(
         &mut self,
-        scheduled: factory_spatial::mutation::SpatialSegmentMutationScheduled,
+        scheduled: factory_drone::mutation::SpatialSegmentMutationScheduled,
     ) -> Vec<ClientOutput> {
         handle_spatial_segment_mutation_scheduled_inner(&mut self.sim_state, scheduled)
     }
 
     fn handle_spatial_mutation_rejected(
         &mut self,
-        rejected: factory_spatial::mutation::SpatialSegmentMutationRejected,
+        rejected: factory_drone::mutation::SpatialSegmentMutationRejected,
     ) -> Vec<ClientOutput> {
         handle_spatial_mutation_rejected_inner(&mut self.sim_state, rejected)
     }
@@ -2811,7 +2810,7 @@ fn addon_scheduled_frame_tick(tag: AddonTag, payload: &[u8]) -> Option<Ticks> {
     if tag != SPATIAL_ADDON_TAG {
         return None;
     }
-    decode_addon_frame::<factory_spatial::mutation::SpatialSegmentMutationScheduled>(payload)
+    decode_addon_frame::<factory_drone::mutation::SpatialSegmentMutationScheduled>(payload)
         .ok()
         .map(|s| s.apply_at_tick)
 }
@@ -3849,7 +3848,7 @@ pub fn handle_world_mutation_rejected_inner(
 #[doc(hidden)]
 pub fn handle_spatial_segment_mutation_scheduled_inner(
     sim_state: &mut SimState,
-    scheduled: factory_spatial::mutation::SpatialSegmentMutationScheduled,
+    scheduled: factory_drone::mutation::SpatialSegmentMutationScheduled,
 ) -> Vec<ClientOutput> {
     let request_id = scheduled.request_id;
     let apply_at_tick = scheduled.apply_at_tick;
@@ -3904,7 +3903,7 @@ pub fn handle_spatial_segment_mutation_scheduled_inner(
 #[doc(hidden)]
 pub fn handle_spatial_mutation_rejected_inner(
     sim_state: &mut SimState,
-    rejected: factory_spatial::mutation::SpatialSegmentMutationRejected,
+    rejected: factory_drone::mutation::SpatialSegmentMutationRejected,
 ) -> Vec<ClientOutput> {
     let request_id = rejected.request_id;
     let was_ours = sim_state.requests.pending.remove(&request_id).is_some()

@@ -64,15 +64,15 @@ pub struct StationSlotInfo {
 /// The `factory-core`-owned half of [`StationInfo`] — every field
 /// except `coordinates` / `network_id` and the
 /// 4 drone count fields, which all live on
-/// `factory_spatial::SegmentStationSpatialIndex` (closed-core
+/// `factory_drone::SegmentStationSpatialIndex` (closed-core
 /// boundary).
 ///
 /// Built by [`crate::world::Segment::station_info_core_fields`];
-/// `factory_spatial::SpatialSim::station_info` joins it with the
+/// `factory_drone::SpatialSim::station_info` joins it with the
 /// spatial-side `coordinates` / `network_id` / 4 drone counts to
 /// rebuild the full [`StationInfo`]. Cache freshness for the joined
 /// view is maintained by the per-flight `mark_stations_dirty_batch`
-/// calls in `factory_spatial::SpatialSim`.
+/// calls in `factory_drone::SpatialSim`.
 #[derive(Debug, Clone, Default)]
 pub struct StationInfoCoreFields {
     /// Station configuration.
@@ -779,7 +779,7 @@ pub struct SegmentStationArrays {
     // === HOT PATH (every drone scheduling tick) ===
     // The per-station `is_awake`
     // and `wake_at_tick` SoA columns live on
-    // `factory_spatial::SegmentStationSpatialIndex` (closed-core
+    // `factory_drone::SegmentStationSpatialIndex` (closed-core
     // boundary) — only the spatial
     // scheduler reads/writes them; core's deterministic tick never
     // does. Core sites that would otherwise fire a station wake push
@@ -796,13 +796,13 @@ pub struct SegmentStationArrays {
     // reservoir (4 `available_*` / `in_flight_*` columns) AND the
     // `StationConfig` drone-count slice (`local_drones` /
     // `global_drones`, both `DroneModeConfig`) also live on
-    // `factory_spatial::SegmentStationSpatialIndex` — only the spatial
+    // `factory_drone::SegmentStationSpatialIndex` — only the spatial
     // scheduler reads/mutates the reservoir; core's deterministic tick
     // never does. The conservation invariant
     // `available + in_flight == drone_count` is enforced by
     // the spatial-side `sanity_check_against_is_alive`.
     // Drone-count changes apply through the spatial wire op
-    // (`factory_spatial_protocol::SpatialSegmentOp::SetStationDroneCount`)
+    // (`factory_drone_protocol::SpatialSegmentOp::SetStationDroneCount`)
     // directly via the pub
     // `SpatialSim::apply_station_drone_count_change` seam — no core
     // bridging.
@@ -813,7 +813,7 @@ pub struct SegmentStationArrays {
     // === WARM PATH (scheduling decisions) ===
     // The per-station `coordinates`
     // and `network_ids` columns live on
-    // `factory_spatial::SegmentStationSpatialIndex` (closed-core
+    // `factory_drone::SegmentStationSpatialIndex` (closed-core
     // boundary) — only the spatial
     // scheduler reads them; core's deterministic tick never does.
     /// Segment-local power consumer ID.
@@ -975,7 +975,7 @@ impl SegmentStationArrays {
         }
         let idx = id.idx();
         // The `is_awake`/`wake_at_tick` columns live on
-        // `factory_spatial::SegmentStationSpatialIndex`.
+        // `factory_drone::SegmentStationSpatialIndex`.
         // The spatial index leaves removed slots' wake state stale
         // (no-op removal); demand-gen's explicit `is_valid` skip
         // prevents reads on tombstoned slots, and slot reuse via
@@ -1052,13 +1052,13 @@ impl SegmentStationArrays {
 
     // There are intentionally no `coordinates` / `set_coordinates` /
     // `network_id` accessors here (closed-core boundary) — read
-    // them via `factory_spatial::SegmentStationSpatialIndex` instead.
+    // them via `factory_drone::SegmentStationSpatialIndex` instead.
     // Likewise the reservoir accessors
     // (`available_drones` / `available_drones_for_mode` /
     // `in_flight_drones_for_mode` / `has_any_drone`) and mutators
     // (`set_drone_count` / `dispatch_drone[_for_mode]` /
     // `return_drone[_for_mode]`) live on
-    // `factory_spatial::SegmentStationSpatialIndex`.
+    // `factory_drone::SegmentStationSpatialIndex`.
     // The reservoir is consumer-domain; only the spatial
     // scheduler touches it.
 
@@ -1328,9 +1328,9 @@ impl SegmentStationArrays {
 
     // There is intentionally no `awake_stations()` accessor here
     // (closed-core boundary): `is_awake` lives on
-    // `factory_spatial::SegmentStationSpatialIndex`, and the one
+    // `factory_drone::SegmentStationSpatialIndex`, and the one
     // station-iterating consumer
-    // (`factory_spatial::segment_spatial_state::generate_demand_requests`)
+    // (`factory_drone::segment_spatial_state::generate_demand_requests`)
     // iterates via `0..station_arrays().len()` with an explicit
     // `is_valid` skip + `spatial.station_index.is_awake(id)` check.
 
@@ -1609,7 +1609,7 @@ impl SegmentStationArrays {
     /// The spatial-side columns (`is_awake` / `wake_at_tick` / the 4
     /// reservoir columns) and the conservation invariant
     /// `available + in_flight == drone_count` are checked by
-    /// `factory_spatial::SegmentStationSpatialIndex::sanity_check_against_is_alive`
+    /// `factory_drone::SegmentStationSpatialIndex::sanity_check_against_is_alive`
     /// (called from `SpatialSim::sanity_check` post-segment).
     #[cfg(feature = "sanity-check")]
     pub fn sanity_check(&self) {
@@ -1827,7 +1827,7 @@ mod tests {
 
     /// Helper: creates a simple StationConfig with `slot_count` unconfigured slots.
     /// No drone-count parameter — drone-count config
-    /// lives on `factory_spatial::SegmentStationSpatialIndex`. Tests that need
+    /// lives on `factory_drone::SegmentStationSpatialIndex`. Tests that need
     /// drone-count semantics live alongside the spatial-side methods.
     fn simple_config(slot_count: usize) -> StationConfig {
         let slots: Vec<StationSlotConfig> = (0..slot_count)
@@ -1844,7 +1844,7 @@ mod tests {
 
     // Wake-state and drone-reservoir initialization/dispatch/return/
     // drone-count tests live with the columns they exercise in
-    // `crates/factory-spatial/src/segment_station_spatial_index.rs`.
+    // `crates/factory-drone/src/segment_station_spatial_index.rs`.
     // What lives here: tests that exercise the substrate-only
     // state (slot_states / configs / power_consumer_ids).
 

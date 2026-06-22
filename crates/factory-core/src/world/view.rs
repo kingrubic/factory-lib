@@ -281,8 +281,8 @@ impl<'a> WorldRef<'a> {
 
     // There is no `WorldRef::station_info` / `WorldRef::station_coords`:
     // `coordinates` / `network_id` are spatial-side state on
-    // `factory_spatial::SegmentStationSpatialIndex`, and the joined
-    // accessors live on `factory_spatial::SpatialSim::{station_info,
+    // `factory_drone::SegmentStationSpatialIndex`, and the joined
+    // accessors live on `factory_drone::SpatialSim::{station_info,
     // station_coords}`.
 
     pub fn station_energy_level(&self, station: StationRef) -> Option<CompactEnergy> {
@@ -294,7 +294,7 @@ impl<'a> WorldRef<'a> {
 
     // There is no `WorldRef::station_drone_counts`: drone counts are
     // spatial-side state, and the joined accessor lives on
-    // `factory_spatial::SpatialSim::station_drone_counts`.
+    // `factory_drone::SpatialSim::station_drone_counts`.
 
     // -------------------------------------------------------------------------
     // Power reads. Networks/nodes live per-world; `PowerNetworkRef` /

@@ -210,9 +210,9 @@ pub struct ClientWorldMut<'a> {
     requests: &'a mut ClientRequestBookkeeping,
     /// The paired spatial driver, threaded
     /// alongside `core` so [`Self::commit_segment_batch`] can route
-    /// through [`factory_spatial::SpatialSim::commit_segment_batch_paired`]
+    /// through [`factory_drone::SpatialSim::commit_segment_batch_paired`]
     /// (the canonical station-aware commit).
-    spatial: &'a mut factory_spatial::SpatialSim,
+    spatial: &'a mut factory_drone::SpatialSim,
     /// Snapshot of `SimState.awaiting_resync` at the
     /// `world_mut()` entry point. Forwarded to [`WorldMutator`] so
     /// player-input gates can fire without a fresh `SimState`
@@ -225,7 +225,7 @@ impl<'a> ClientWorldMut<'a> {
         core: WorldMut<'a>,
         services: &'a mut ClientServices,
         requests: &'a mut ClientRequestBookkeeping,
-        spatial: &'a mut factory_spatial::SpatialSim,
+        spatial: &'a mut factory_drone::SpatialSim,
         awaiting_resync: bool,
     ) -> Self {
         Self {
@@ -911,7 +911,7 @@ pub struct ObservationMut<'a> {
     /// The paired spatial driver, threaded
     /// alongside `universe` so station-observation syncs can join the
     /// spatial-owned `coordinates` / `network_id`.
-    spatial: &'a factory_spatial::SpatialSim,
+    spatial: &'a factory_drone::SpatialSim,
     world_id: WorldId,
 }
 
@@ -919,7 +919,7 @@ impl<'a> ObservationMut<'a> {
     pub(crate) fn new(
         services: &'a mut ClientServices,
         universe: &'a mut Universe,
-        spatial: &'a factory_spatial::SpatialSim,
+        spatial: &'a factory_drone::SpatialSim,
         world_id: WorldId,
     ) -> Self {
         Self {
@@ -939,7 +939,7 @@ impl<'a> ObservationMut<'a> {
     pub fn from_parts(
         services: &'a mut ClientServices,
         universe: &'a mut Universe,
-        spatial: &'a factory_spatial::SpatialSim,
+        spatial: &'a factory_drone::SpatialSim,
         world_id: WorldId,
     ) -> Self {
         Self::new(services, universe, spatial, world_id)

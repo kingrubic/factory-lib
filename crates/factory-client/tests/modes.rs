@@ -5320,7 +5320,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 /// `pre_core` therefore collects the owner station IDs from drained
 /// scheduler events
 /// and calls `segment.mark_stations_dirty_batch(&affected_stations)`
-/// after the drain (`crates/factory-spatial/src/sim.rs`).
+/// after the drain (`crates/factory-drone/src/sim.rs`).
 /// This test exercises a synthetic flight injected via
 /// `SpatialSim::enqueue_flight_events`, ticks past both `dispatch_tick`
 /// and `return_tick`, and asserts the observed cache entry reports the
@@ -5331,7 +5331,7 @@ fn factory_cache_buffer_push_visible_same_frame() {
 fn drone_count_cache_refresh_after_dispatch_and_return() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,
@@ -5528,7 +5528,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 /// `PortDeposit` arm
 /// mutates `item_count` (and `reserved_incoming` when a pending
 /// request exists), while the per-flight owner-station
-/// `mark_stations_dirty_batch` block in `crates/factory-spatial/src/sim.rs`
+/// `mark_stations_dirty_batch` block in `crates/factory-drone/src/sim.rs`
 /// only collects OWNER stations from `SchedulerEventKind::{Dispatch,
 /// Return}`. For a `Push` flight, the demander is on `dst.segment`
 /// (different from the owner = `src.segment` = supplier); for a `Pull`
@@ -5551,7 +5551,7 @@ fn drone_count_cache_refresh_after_dispatch_and_return() {
 fn demander_cache_refresh_after_cross_segment_push_deposit() {
     use factory_core::drone::{StationConfig, StationSlotConfig};
     use factory_core::world::mutation::StationSpec;
-    use factory_spatial::{FlightDirection, FlightInfo};
+    use factory_drone::{FlightDirection, FlightInfo};
     use factory_spatial_types::{DroneModeConfig, GlobalPosition};
     use factory_types::{
         FlightId, RequestId, SegmentId, StationId, StationRef, StationSlotId, TransportMode,

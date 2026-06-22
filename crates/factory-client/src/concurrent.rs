@@ -43,7 +43,7 @@ use parking_lot::{Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
 
 use factory_core::SimHost;
 use factory_core::world::Universe;
-use factory_spatial::SpatialSim;
+use factory_drone::SpatialSim;
 use factory_types::WorldId;
 
 use crate::{
@@ -61,7 +61,7 @@ use crate::{
     is_stale_buffered_input, sync_render_caches_inner, tick_sim_inner, world::ObservationMut,
 };
 use factory_addon_types::decode_addon_frame;
-use factory_spatial_protocol::{SpatialTick, SpatialUniverseContext, SpatialWorldBundle};
+use factory_drone_protocol::{SpatialTick, SpatialUniverseContext, SpatialWorldBundle};
 
 /// Sim-side state held under one Mutex. Carved out of `NetworkedClient`
 /// so the long-phase `tick_sim_inner` can hold one lock guard while
@@ -405,7 +405,7 @@ impl ConcurrentNetworkedClient {
                     return vec![];
                 }
                 let Ok(scheduled) = decode_addon_frame::<
-                    factory_spatial::mutation::SpatialSegmentMutationScheduled,
+                    factory_drone::mutation::SpatialSegmentMutationScheduled,
                 >(&payload) else {
                     return vec![];
                 };
@@ -417,7 +417,7 @@ impl ConcurrentNetworkedClient {
                     return vec![];
                 }
                 let Ok(rejected) = decode_addon_frame::<
-                    factory_spatial::mutation::SpatialSegmentMutationRejected,
+                    factory_drone::mutation::SpatialSegmentMutationRejected,
                 >(&payload) else {
                     return vec![];
                 };

@@ -10,12 +10,12 @@ use factory_core::logistics::SlotLimitConfig;
 use factory_core::utils::builders::SegmentBuilder;
 use factory_core::world::mutation::{SegmentMutationBatch, StationSpec};
 use factory_core::world::{SegmentOp, StationIdRef, Universe};
+use factory_drone::SpatialSim;
 use factory_protocol::mutation::SegmentMutationRequest;
 use factory_server::{
     ClientHandle, DEFAULT_MIN_APPLY_LATENCY, DedicatedServer, ScheduleError, ServerInput,
     ServerOutput,
 };
-use factory_spatial::SpatialSim;
 use factory_spatial_types::{DroneModeConfig, GlobalPosition, WorldCoords};
 use factory_types::{
     DroneNetworkId, ItemType, PowerNodeRef, ScheduledMutationHandle, SegmentId, StationGeneration,

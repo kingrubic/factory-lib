@@ -5,7 +5,7 @@
 //! an agent (drone, bot, hand). Agent-side mutations (the drone
 //! reservoir, scheduler wakes) live entirely in the consumer crate's
 //! own per-segment scheduler-apply queue
-//! (`factory_spatial::segment_spatial_state::SchedulerApplyEvent`).
+//! (`factory_drone::segment_spatial_state::SchedulerApplyEvent`).
 //! See [`closed-core-boundary.md`](../../../../docs/claude/closed-core-boundary.md)
 //! §2.1 for the exhaustive seam vocabulary.
 //!
@@ -26,13 +26,13 @@
 //!   per cancellable substrate-effect variant (the in-place `*Reserve`
 //!   variants have no kind tag). Agent-side scheduler events use a
 //!   separate kind enum
-//!   (`factory_spatial::segment_spatial_state::SchedulerEventKindTag`).
+//!   (`factory_drone::segment_spatial_state::SchedulerEventKindTag`).
 //! * [`PortObservable`] — the pure-core port-supply
 //!   observable projection. Carries substrate-only fields
 //!   (`{port, station_present, available, push_enabled,
 //!   available_energy, became_non_full, became_non_empty}`). Consumed
 //!   by the `Segment.port_observables` wake channel (drained by
-//!   `factory_spatial::SpatialSim`'s commit-time + tick-time paths).
+//!   `factory_drone::SpatialSim`'s commit-time + tick-time paths).
 //! * The per-tick applied-withdraw log core appends — one
 //!   `(StationId, StationGeneration)` record per applied
 //!   [`CoreEffect::PortWithdraw`], naming the supplier station (plus its
@@ -67,9 +67,9 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 /// ([`crate::world::Segment::apply_due_port_effects`]) never touches
 /// the drone's `pending_requests` ledger. The demander-side cleanup is
 /// a drone-private
-/// `factory_spatial::SchedulerEventKind::DeliveryCleanup { demander }`
+/// `factory_drone::SchedulerEventKind::DeliveryCleanup { demander }`
 /// event on `SegmentSpatialState.scheduler_apply_queue` (the enum
-/// lives in `factory-spatial`; only the drone subsystem can enqueue
+/// lives in `factory-drone`; only the drone subsystem can enqueue
 /// this variant). A
 /// second composition addon may therefore emit `PortDeposit` with
 /// any `correlation` value (including ones colliding with live drone
@@ -80,7 +80,7 @@ use rkyv::{Archive, Deserialize as RkyvDeserialize, Serialize as RkyvSerialize};
 ///
 /// See `docs/claude/closed-core-boundary.md` §5 for the full
 /// extensibility analysis and the regression test
-/// `crates/factory-spatial/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
+/// `crates/factory-drone/tests/composition.rs::substrate_port_deposit_does_not_touch_drone_pending_requests`.
 pub type CoreCorrelationId = RequestId;
 
 /// The belt-coupled port endpoint identity: a cross-segment reference
@@ -167,7 +167,7 @@ pub enum CoreEffect {
     /// bookkeeping** — precondition is a prior in-place
     /// [`crate::drone::SegmentPortState::apply_port_energy_reserve`]
     /// for ≥ `qty` on this node (applied at
-    /// flight commit in `factory_spatial::SpatialSim::enqueue_outputs`
+    /// flight commit in `factory_drone::SpatialSim::enqueue_outputs`
     /// or `enqueue_flight_events`). Decrements both
     /// `energy_buffers[consumer]` and `reserved_energy[consumer]`.
     /// No wake. Carried with [`EffectKind::EnergyWithdraw`].

@@ -75,7 +75,7 @@ pub struct AddonTag(pub u16);
 /// (`factory_protocol::PROTOCOL_VERSION`, stamped by
 /// `factory_protocol::local_build_compat`); `addons` pairs each addon's
 /// [`AddonTag`] with its wire version (at N=1 the single
-/// `factory_spatial_protocol::SPATIAL_BUILD_COMPAT_ENTRY`).
+/// `factory_drone_protocol::SPATIAL_BUILD_COMPAT_ENTRY`).
 #[derive(Debug, Clone, PartialEq, Eq, Archive, RkyvDeserialize, RkyvSerialize)]
 pub struct BuildCompat {
     /// The core wire-protocol version (`factory_protocol::PROTOCOL_VERSION`).

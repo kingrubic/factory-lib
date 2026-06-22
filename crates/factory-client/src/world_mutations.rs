@@ -59,13 +59,13 @@ pub struct ClientRequestBookkeeping {
     /// Spatial-segment mutations scheduled
     /// for future application, keyed by `apply_at_tick`. Parallel to
     /// [`Self::scheduled_mutations`] for the spatial wire family
-    /// (`factory_spatial::mutation::SpatialSegmentOp`). Populated on
+    /// (`factory_drone::mutation::SpatialSegmentOp`). Populated on
     /// receipt of `BroadcastAddonScheduled`
     /// (`ClientInput::ReceiveAddonScheduled`); drained
     /// at the matching apply tick by
     /// [`crate::mutation_pump::apply_scheduled_spatial_mutations_impl`].
     pub scheduled_spatial:
-        BTreeMap<Ticks, Vec<factory_spatial::mutation::SpatialSegmentMutationScheduled>>,
+        BTreeMap<Ticks, Vec<factory_drone::mutation::SpatialSegmentMutationScheduled>>,
     /// `request_id → server-allocated handle` map, populated on
     /// [`SegmentMutationScheduled`] / [`WorldMutationScheduled`] broadcast
     /// receipt. Used by [`WorldMutator::cancel`] to look up the
@@ -787,7 +787,7 @@ impl<'a> WorldMutator<'a> {
 
     /// Submit a spatial-segment mutation
     /// request (the wire surface for
-    /// [`factory_spatial::mutation::SpatialSegmentOp::SetStationDroneCount`]).
+    /// [`factory_drone::mutation::SpatialSegmentOp::SetStationDroneCount`]).
     ///
     /// Mirrors [`Self::request_segment`] for the spatial wire family
     /// but is simpler: no overlay predictions (spatial wire ops are not
@@ -803,7 +803,7 @@ impl<'a> WorldMutator<'a> {
     pub fn request_spatial_segment(
         &mut self,
         segment: SegmentId,
-        operations: Vec<factory_spatial::mutation::SpatialSegmentOp>,
+        operations: Vec<factory_drone::mutation::SpatialSegmentOp>,
     ) -> Result<SubmissionAck, WorldMutationError> {
         if self.awaiting_resync {
             return Err(WorldMutationError::AwaitingResync);
@@ -826,7 +826,7 @@ impl<'a> WorldMutator<'a> {
             .pending
             .insert(request_id, self.universe.current_tick());
 
-        let request = factory_spatial::mutation::SpatialSegmentMutationRequest {
+        let request = factory_drone::mutation::SpatialSegmentMutationRequest {
             request_id,
             segment_id: segment,
             operations,

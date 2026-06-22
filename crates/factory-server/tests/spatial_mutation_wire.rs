@@ -25,15 +25,15 @@ use factory_core::world::mutation::StationIdRef;
 use factory_core::world::mutation::{DroneCountChange, StationSpec};
 use factory_core::world::wire_ops::SegmentOp;
 use factory_core::world::{SegmentMutationBatch, Universe};
-use factory_protocol::CancelScheduledMutation;
-use factory_protocol::mutation::SegmentMutationRequest;
-use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
-use factory_spatial::SPATIAL_ADDON_TAG;
-use factory_spatial::mutation::{
+use factory_drone::SPATIAL_ADDON_TAG;
+use factory_drone::mutation::{
     SpatialMutationRejectionReason, SpatialSegmentMutationRejected, SpatialSegmentMutationRequest,
     SpatialSegmentMutationScheduled, SpatialSegmentOp, StationWireRef,
 };
-use factory_spatial_protocol::SpatialTick;
+use factory_drone_protocol::SpatialTick;
+use factory_protocol::CancelScheduledMutation;
+use factory_protocol::mutation::SegmentMutationRequest;
+use factory_server::{ClientHandle, DedicatedServer, ServerInput, ServerOutput};
 use factory_spatial_types::{DroneModeConfig, GlobalPosition};
 use factory_types::StationSlotId;
 use factory_types::{
@@ -632,7 +632,7 @@ fn awaiting_resync_schedule_rejected() {
 //
 // Note: the SpatialSegment wire-op family deliberately has no
 // `Pending` ref variant (no cross-batch ref support; see the
-// `StationWireRef` rustdoc in `crates/factory-spatial/src/mutation.rs`),
+// `StationWireRef` rustdoc in `crates/factory-drone/src/mutation.rs`),
 // so the canonical
 // "AddStation then SetStationDroneCount in the same batch" scenario is
 // impossible — `StationSpec.local_drones`/`global_drones` carry the
@@ -1109,7 +1109,7 @@ fn client_resync_rehydrates_scheduled_spatial() {
     // Inspect the client's `scheduled_spatial` queue: it must carry
     // the rehydrated entry keyed by `apply_at_tick`.
     let bookkeeping = client.requests_for_test();
-    let entries: Vec<&factory_spatial::mutation::SpatialSegmentMutationScheduled> = bookkeeping
+    let entries: Vec<&factory_drone::mutation::SpatialSegmentMutationScheduled> = bookkeeping
         .scheduled_spatial
         .values()
         .flat_map(|v| v.iter())
@@ -1136,7 +1136,7 @@ fn client_resync_rehydrates_scheduled_spatial() {
 #[test]
 fn client_apply_scheduled_spatial_drains_and_applies() {
     use factory_client::NetworkedClient;
-    use factory_spatial::mutation::SpatialSegmentMutationScheduled;
+    use factory_drone::mutation::SpatialSegmentMutationScheduled;
 
     let s = setup(1);
 
@@ -1262,8 +1262,8 @@ fn client_apply_scheduled_spatial_drains_and_applies() {
 #[test]
 fn client_cancelled_drains_scheduled_spatial_before_apply() {
     use factory_client::NetworkedClient;
+    use factory_drone::mutation::SpatialSegmentMutationScheduled;
     use factory_protocol::{Cancelled, ScheduledMutationHandle};
-    use factory_spatial::mutation::SpatialSegmentMutationScheduled;
     use factory_types::ScheduledMutationOrigin;
 
     let s = setup(1);

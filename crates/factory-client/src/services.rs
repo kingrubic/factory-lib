@@ -764,7 +764,7 @@ impl ClientServices {
         &mut self,
         world_id: Option<WorldId>,
         segment: &Segment,
-        spatial: &factory_spatial::SpatialSim,
+        spatial: &factory_drone::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -1005,7 +1005,7 @@ impl ClientServices {
     pub fn sync_entities(
         &mut self,
         segment: &mut Segment,
-        spatial: &factory_spatial::SpatialSim,
+        spatial: &factory_drone::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -1465,7 +1465,7 @@ impl ClientServices {
     pub fn sync_stations(
         &mut self,
         segment: &Segment,
-        spatial: &factory_spatial::SpatialSim,
+        spatial: &factory_drone::SpatialSim,
         slot_limit_registry: &SlotLimitConfigRegistry,
         tick: Ticks,
     ) {
@@ -1504,7 +1504,7 @@ impl ClientServices {
     pub fn sync_single_station(
         &mut self,
         universe: &Universe,
-        spatial: &factory_spatial::SpatialSim,
+        spatial: &factory_drone::SpatialSim,
         segment_id: SegmentId,
         station_id: StationId,
     ) {
@@ -1545,7 +1545,7 @@ impl ClientServices {
     pub fn sync_observed_stations(
         &mut self,
         universe: &Universe,
-        spatial: &factory_spatial::SpatialSim,
+        spatial: &factory_drone::SpatialSim,
         segment_id: SegmentId,
     ) {
         let Some(segment_arc) = universe.segment(segment_id) else {

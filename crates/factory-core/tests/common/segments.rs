@@ -1,7 +1,7 @@
 //! Shared segment builders for integration tests.
 //!
 //! Drone-station builders live in
-//! `crates/factory-spatial/tests/common/mod.rs` instead — they take
+//! `crates/factory-drone/tests/common/mod.rs` instead — they take
 //! `&mut SpatialSim` to drive the paired
 //! `commit_segment_batch_paired`, which `factory-core` does not
 //! depend on (closed-core boundary).

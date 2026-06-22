@@ -27,7 +27,7 @@ use factory_types::{
 /// Run a single tick of the closed deterministic core, for tests that
 /// don't need the drone subsystem.
 ///
-/// The production tick path is `factory_spatial::SpatialSim::tick`,
+/// The production tick path is `factory_drone::SpatialSim::tick`,
 /// which composes core's four `pub` closed-tick seams
 /// (`prepare_sync_bitmaps_all`, `run_closed_tick_core_pre`,
 /// `run_closed_tick_core_wave`, `advance_tick`) with the spatial
@@ -64,7 +64,7 @@ use factory_types::{
 /// (`generate_demand_requests`, `maybe_broadcast_capacity_updates`,
 /// `take_port_observables`, `sync_capacity_and_swap`, the per-flight
 /// scheduler-event drain, etc.) that this helper does NOT perform —
-/// those tests live in `crates/factory-spatial/tests/` and drive
+/// those tests live in `crates/factory-drone/tests/` and drive
 /// ticks through a real `SpatialSim`.
 pub fn tick_core(universe: &mut Universe) {
     factory_core::utils::wake_trace::set_current_tick(universe.current_tick());

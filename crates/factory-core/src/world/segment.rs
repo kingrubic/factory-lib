@@ -185,7 +185,7 @@ pub struct Segment {
     /// Segment-local belt-coupled **core port endpoint**: station
     /// storage + the generic effect-apply queue.
     ///
-    /// `pub` (not `pub(super)`) because the `factory_spatial::SpatialSim`
+    /// `pub` (not `pub(super)`) because the `factory_drone::SpatialSim`
     /// cancel lane accesses this field directly cross-crate (disjoint
     /// field borrow — `seg.port_state.station_arrays_mut()`).
     pub port_state: SegmentPortState,
@@ -221,7 +221,7 @@ pub struct Segment {
     /// * `wake_station` (unconditional per call, sole caller
     ///   `prepare_and_run_segment` for power-buffer-charged stations).
     ///
-    /// **Drain**: `factory_spatial::SpatialSim::post_core` calls
+    /// **Drain**: `factory_drone::SpatialSim::post_core` calls
     /// `take_port_observables()` per segment before
     /// `generate_demand_requests` reads spatial `is_awake`, and
     /// applies `spatial.station_index.wake(obs.port.port.station)`
@@ -247,7 +247,7 @@ pub struct Segment {
     /// at tick start). A second tick-time call fires `debug_assert!`
     /// pointing at the channel-ownership contract: each core→addon
     /// channel has **exactly one** consuming addon per orchestrator
-    /// tick (see `factory_spatial::composition::Addon`); a second
+    /// tick (see `factory_drone::composition::Addon`); a second
     /// drainer silently gets an empty Vec (`mem::take` semantics)
     /// without this guard. `#[cfg(debug_assertions)]` — zero release
     /// cost. `#[rkyv(with = Skip)]` — excluded from save / `state_hash`
@@ -1341,7 +1341,7 @@ impl Segment {
     //
     // `Segment` has no drone-scheduler methods and no `Segment` method
     // names `SegmentSpatialState` (no `core -> spatial` edge). The
-    // scheduler (`factory_spatial::segment_spatial_state` free fns,
+    // scheduler (`factory_drone::segment_spatial_state` free fns,
     // driven by `SpatialSim`) reaches this segment's port endpoint
     // through the `Segment::port_power_parts_mut()` disjoint-tuple
     // accessor (`port_state`/`power_buffers`/`id`/`current_tick`).
@@ -2236,7 +2236,7 @@ impl Segment {
 
     /// Cross-crate drain of the per-segment
     /// **tick-time** [`PortObservable`] log. Called by
-    /// `factory_spatial::SpatialSim::post_core` to apply tick-time
+    /// `factory_drone::SpatialSim::post_core` to apply tick-time
     /// station wakes onto the spatial-owned `is_awake`. The
     /// counterpart commit-time channel rides
     /// `crate::world::mutation::CommitResult.port_observables` (a
@@ -2268,7 +2268,7 @@ impl Segment {
                 "Segment::take_port_observables called {} times this orchestrator tick on \
                  segment {:?} — channel-ownership contract violated. At most one composition \
                  addon may drain `port_observables` per tick (see CompositionDriver / Addon \
-                 docs in factory-spatial).",
+                 docs in factory-drone).",
                 self.port_observables_drain_count,
                 self.id
             );
@@ -2279,7 +2279,7 @@ impl Segment {
     /// Cross-crate drain of the per-segment per-tick applied-withdraw
     /// log (`(StationId, StationGeneration)` records) filled by the
     /// wave-head [`Self::apply_due_port_effects`]. Called by
-    /// `factory_spatial::SpatialSim::post_core` to feed
+    /// `factory_drone::SpatialSim::post_core` to feed
     /// `segment_spatial_state::rebuild_pickup_broadcasts` — which dedups
     /// the touched stations and re-advertises each one's capacity live
     /// against post-Dispatch reservoir state.
@@ -2302,7 +2302,7 @@ impl Segment {
                 "Segment::take_applied_port_withdraws called {} times this orchestrator tick \
                  on segment {:?} — channel-ownership contract violated. At most one \
                  composition addon may drain `applied_port_withdraws` per tick (see \
-                 CompositionDriver / Addon docs in factory-spatial).",
+                 CompositionDriver / Addon docs in factory-drone).",
                 self.applied_port_withdraws_drain_count,
                 self.id
             );
@@ -2312,7 +2312,7 @@ impl Segment {
 
     /// Non-destructive length read of the
     /// `applied_port_withdraws` field for the
-    /// `factory_spatial::SpatialSim::pre_core` "empty at tick boundary"
+    /// `factory_drone::SpatialSim::pre_core` "empty at tick boundary"
     /// sanity-check (same shape as
     /// [`Self::port_observables_len_for_sanity_check`]).
     pub fn applied_port_withdraws_len_for_sanity_check(&self) -> usize {
@@ -2339,7 +2339,7 @@ impl Segment {
 
     /// Non-destructive length read of the
     /// `port_observables` field for the
-    /// `factory_spatial::SpatialSim::pre_core` "empty at
+    /// `factory_drone::SpatialSim::pre_core` "empty at
     /// tick boundary" sanity-check. Returns the current Vec length
     /// without taking ownership; cross-crate-callable via this
     /// narrower `pub` accessor (so we don't have to widen the field
@@ -2352,11 +2352,11 @@ impl Segment {
     /// state — every [`StationInfo`](crate::drone::StationInfo) field
     /// **except** `coordinates` / `network_id`
     /// and the 4 drone count fields, which
-    /// all live on `factory_spatial::SegmentStationSpatialIndex` under
+    /// all live on `factory_drone::SegmentStationSpatialIndex` under
     /// the closed-core boundary. `None` if the id is out of range or
     /// refers to a tombstoned slot.
     ///
-    /// `factory_spatial::SpatialSim::station_info` joins this with the
+    /// `factory_drone::SpatialSim::station_info` joins this with the
     /// spatial-side `coordinates` / `network_id` / 4 drone counts to
     /// rebuild the full `StationInfo`.
     ///
@@ -2407,8 +2407,8 @@ impl Segment {
     }
 
     // There is no `Segment::station_drone_counts` — the drone reservoir
-    // lives on `factory_spatial::SegmentStationSpatialIndex`;
-    // the joined accessor lives on `factory_spatial::SpatialSim::station_drone_counts`.
+    // lives on `factory_drone::SegmentStationSpatialIndex`;
+    // the joined accessor lives on `factory_drone::SpatialSim::station_drone_counts`.
 
     /// Clears and resizes all per-tick sync bitmaps to match current entity counts.
     ///
